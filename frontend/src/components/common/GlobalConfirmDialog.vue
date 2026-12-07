@@ -1,33 +1,46 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useConfirmDialogState } from '@/composables/useConfirmDialog'
 
 const { state, confirmAction, cancelAction } = useConfirmDialogState()
 const inputRef = ref<InstanceType<typeof Input> | null>(null)
+const dialogSurfaceRef = ref<HTMLElement | null>(null)
 
 watch(
-  () => state.open,
-  async (open) => {
-    if (open && state.mode === 'prompt') {
-      await nextTick()
+  () => [state.open, state.openSeq] as const,
+  async ([open]) => {
+    if (!open) return
+    await nextTick()
+    if (state.mode === 'prompt') {
       const el = (inputRef.value as any)?.$el as HTMLInputElement | undefined
       if (el && typeof el.focus === 'function') {
         el.focus()
         if (typeof el.select === 'function') el.select()
+        return
       }
     }
+    dialogSurfaceRef.value?.focus()
   },
 )
 
-function onKeydown(e: KeyboardEvent) {
+function onWindowKeydown(e: KeyboardEvent) {
   if (!state.open) return
   if (e.key === 'Escape') {
     e.preventDefault()
+    e.stopPropagation()
     cancelAction()
   }
 }
+
+onMounted(() => {
+  window.addEventListener('keydown', onWindowKeydown, true)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onWindowKeydown, true)
+})
 </script>
 
 <template>
@@ -37,10 +50,11 @@ function onKeydown(e: KeyboardEvent) {
         v-if="state.open"
         class="fixed inset-0 z-[110] flex items-center justify-center bg-black/45 p-4 backdrop-blur-sm"
         @click.self="cancelAction"
-        @keydown="onKeydown"
       >
         <div
-          class="modal-surface w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-[24px] p-5 shadow-2xl sm:rounded-[28px] sm:p-6"
+          ref="dialogSurfaceRef"
+          tabindex="-1"
+          class="modal-surface w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-[24px] p-5 shadow-2xl outline-none sm:rounded-[28px] sm:p-6"
           role="dialog"
           aria-modal="true"
           :aria-label="state.title"

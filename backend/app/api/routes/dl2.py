@@ -117,6 +117,7 @@ async def dl2_redirect_endpoint(
     q: str | None = Query(default=None),
     mode: str | None = Query(default=None),
     token: str | None = Query(default=None),
+    edge_ticket: str | None = Query(default=None),
     fid: str | None = Query(default=None),
     pc: str | None = Query(default=None),
     aid: int | None = Query(default=None),
@@ -138,11 +139,16 @@ async def dl2_redirect_endpoint(
         if use_override_db:
             playback_opts = _run_with_request_db(request, db, get_dl2_playback_options)
         else:
-            def _load_playback_opts() -> dict[str, Any]:
-                with session_scope(auto_commit=False) as sdb:
-                    return get_dl2_playback_options(sdb)
+            from app.services.dl2_redirect_parts.pool_cache import run_in_dl2_playback_pool
+            from app.services.dl2_redirect_parts.router import get_cached_dl2_playback_options_fast
 
-            playback_opts = await asyncio.to_thread(_load_playback_opts)
+            playback_opts = get_cached_dl2_playback_options_fast()
+            if playback_opts is None:
+                def _load_playback_opts() -> dict[str, Any]:
+                    with session_scope(auto_commit=False) as sdb:
+                        return get_dl2_playback_options(sdb)
+
+                playback_opts = await run_in_dl2_playback_pool(_load_playback_opts)
 
         if str(playback_opts.get("token_state") or "") == "unknown":
             raise ApiError(
@@ -150,27 +156,58 @@ async def dl2_redirect_endpoint(
                 message="播放鉴权配置暂时不可用，请稍后重试",
                 http_status=503,
             )
+        # P2-2 (M-18): FastAPI 路由已解码 {path:path} 一次，此处 decode=False 且下游 already_decoded=True 防双重/三重 unquote
+        clean_path = normalize_dl2_path(path, decode=False)
         expected_token = str(playback_opts.get("dl2_url_token") or "").strip()
+        edge_allowed_drives: set[str] | None = None
         if expected_token:
             provided_token = str(token or request.headers.get("x-dl2-token") or "").strip()
-            if not provided_token or not secrets.compare_digest(provided_token, expected_token):
+            token_ok = bool(provided_token and secrets.compare_digest(provided_token, expected_token))
+            if not token_ok and edge_ticket:
+                from app.services.edge_gateway import verify_edge_fallback_ticket
+
+                if use_override_db:
+                    ticket_ok, edge_allowed_drives = _run_with_request_db(
+                        request,
+                        db,
+                        lambda sdb: verify_edge_fallback_ticket(
+                            edge_ticket,
+                            drive_key=drive_key,
+                            clean_path=clean_path,
+                            url_token=expected_token,
+                            db=sdb,
+                        ),
+                    )
+                else:
+                    from app.services.dl2_redirect_parts.pool_cache import run_in_dl2_playback_pool
+
+                    ticket_ok, edge_allowed_drives = await run_in_dl2_playback_pool(
+                        lambda: verify_edge_fallback_ticket(
+                            edge_ticket,
+                            drive_key=drive_key,
+                            clean_path=clean_path,
+                            url_token=expected_token,
+                            db_engine=db_engine,
+                        )
+                    )
+                token_ok = bool(ticket_ok)
+            if not token_ok:
                 raise ApiError(
                     code="DL2_TOKEN_INVALID",
                     message="播放直链鉴权 Token 无效或缺失",
                     http_status=403,
                 )
 
+        client_ip = get_client_ip(request)
         eff_quality = resolve_effective_quark_quality(
             drive_key,
             playback_opts,
-            client_ip=get_client_ip(request),
+            client_ip=client_ip,
             explicit_quality=q,
         )
 
         cache_ttl = get_dl2_cache_ttl()
         ua = str(request.headers.get("user-agent") or "")
-        # P2-2 (M-18): FastAPI 路由已解码 {path:path} 一次，此处 decode=False 且下游 already_decoded=True 防双重/三重 unquote
-        clean_path = normalize_dl2_path(path, decode=False)
         # v2.50.0 (B-01/B-02/M-03/M-04): 严格校验 HMAC 签名锚点，未签名或篡改一律静默丢弃回退 DB 路径查表
         clean_hint_fid, clean_hint_pc, clean_hint_aid, clean_hint_size, hint_verified = verify_dl2_anchor(
             drive_key=drive_key,
@@ -192,6 +229,7 @@ async def dl2_redirect_endpoint(
                     drive_key,
                     clean_path,
                     user_agent=ua,
+                    client_ip=client_ip,
                     nocache=(int(nocache or 0) == 1),
                     is_head=is_head,
                     quality=eff_quality,
@@ -201,16 +239,20 @@ async def dl2_redirect_endpoint(
                     hint_account_id=clean_hint_aid,
                     hint_size=clean_hint_size,
                     hint_trusted=hint_verified,
+                    allowed_drive_keys=edge_allowed_drives,
                 )
 
             link, cache_state, resolve_ms, hop_ms = _run_with_request_db(request, db, _resolve_with_override)
         else:
+            from app.services.dl2_redirect_parts.pool_cache import async_probe_gate, run_in_dl2_playback_pool
+
             def _resolve_in_thread():
                 return resolve_for_redirect_in_fresh_session(
                     db_engine,
                     drive_key,
                     clean_path,
                     user_agent=ua,
+                    client_ip=client_ip,
                     nocache=(int(nocache or 0) == 1),
                     is_head=is_head,
                     quality=eff_quality,
@@ -220,9 +262,42 @@ async def dl2_redirect_endpoint(
                     hint_account_id=clean_hint_aid,
                     hint_size=clean_hint_size,
                     hint_trusted=hint_verified,
+                    allowed_drive_keys=edge_allowed_drives,
                 )
 
-            link, cache_state, resolve_ms, hop_ms = await asyncio.to_thread(_resolve_in_thread)
+            async with async_probe_gate(ua, is_head=is_head):
+                link, cache_state, resolve_ms, hop_ms = await run_in_dl2_playback_pool(_resolve_in_thread)
+
+        # P0-R1 (M-02): 主解析出口二次核验实际落点账号所属网盘严格处于边缘节点白名单内
+        if edge_allowed_drives is not None and int(link.account_id or 0) > 0:
+            from app.services.edge_gateway import verify_edge_resolved_account_drive
+
+            if use_override_db:
+                drive_ok, actual_dkey = _run_with_request_db(
+                    request,
+                    db,
+                    lambda sdb: verify_edge_resolved_account_drive(
+                        int(link.account_id),
+                        edge_allowed_drives,
+                        db=sdb,
+                    ),
+                )
+            else:
+                from app.services.dl2_redirect_parts.pool_cache import run_in_dl2_playback_pool
+
+                drive_ok, actual_dkey = await run_in_dl2_playback_pool(
+                    lambda: verify_edge_resolved_account_drive(
+                        int(link.account_id),
+                        edge_allowed_drives,
+                        db_engine=refresh_bind,
+                    )
+                )
+            if not drive_ok:
+                raise Dl2Error(
+                    "EDGE_DRIVE_FORBIDDEN",
+                    f"安全拦截：实际解析落点网盘「{actual_dkey or 'unknown'}」不在该边缘节点白名单内",
+                    http_status=403,
+                )
 
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
         dl2_stats.record_success(
@@ -302,7 +377,14 @@ async def dl2_redirect_endpoint(
             def _evict_on_auth() -> None:
                 aid = int(active_account["id"] or 0)
                 if aid > 0:
-                    dl2_adapter_cache.pop(aid)
+                    from app.services.dl2_redirect_parts.pool_cache import evict_account_adapter_everywhere
+                    from app.services.dl2_redirect_parts.primitives import DL2_SUPPORTED
+
+                    evict_account_adapter_everywhere(
+                        aid,
+                        drive_type=DL2_SUPPORTED.get(drive_key),
+                        account_name=active_account["name"],
+                    )
                     record_dl2_auth_failure(
                         aid,
                         active_account["name"],
@@ -320,6 +402,7 @@ async def dl2_redirect_endpoint(
                     drive_key,
                     clean_path,
                     user_agent=ua,
+                    client_ip=client_ip,
                     nocache=True,
                     is_head=False,
                     quality=eff_quality,
@@ -329,7 +412,23 @@ async def dl2_redirect_endpoint(
                     hint_account_id=clean_hint_aid,
                     hint_size=clean_hint_size,
                     hint_trusted=hint_verified,
+                    allowed_drive_keys=edge_allowed_drives,
                 )
+                # P0-R1 (M-02): 流式代理刷链出口二次核验实际落点账号所属网盘严格处于白名单内
+                if edge_allowed_drives is not None and int(refreshed.account_id or 0) > 0:
+                    from app.services.edge_gateway import verify_edge_resolved_account_drive
+
+                    drive_ok, actual_dkey = verify_edge_resolved_account_drive(
+                        int(refreshed.account_id),
+                        edge_allowed_drives,
+                        db_engine=refresh_bind,
+                    )
+                    if not drive_ok:
+                        raise Dl2Error(
+                            "EDGE_DRIVE_FORBIDDEN",
+                            f"安全拦截：实际解析落点网盘「{actual_dkey or 'unknown'}」不在该边缘节点白名单内",
+                            http_status=403,
+                        )
                 active_account["id"] = int(refreshed.account_id or 0)
                 active_account["name"] = str(refreshed.account_name or "")
                 return refreshed.url, refreshed.upstream_headers
@@ -347,6 +446,7 @@ async def dl2_redirect_endpoint(
                 file_size=link.size,
                 on_auth_error=_evict_on_auth,
                 refresh_upstream=_refresh_upstream,
+                proxy_url=str(getattr(link, "proxy_url", "") or ""),
             )
         if is_head:
             is_m3u8 = ".m3u8" in str(link.url or "").lower()
@@ -354,12 +454,15 @@ async def dl2_redirect_endpoint(
             if is_m3u8:
                 head_headers["Content-Type"] = "application/vnd.apple.mpegurl"
             else:
-                total_size, content_type = await asyncio.to_thread(
-                    probe_redirect_head_meta,
-                    link.url,
-                    cached_size=link.size,
-                    clean_path=clean_path,
-                    user_agent=ua,
+                from app.services.dl2_redirect_parts.pool_cache import run_in_dl2_playback_pool
+
+                total_size, content_type = await run_in_dl2_playback_pool(
+                    lambda: probe_redirect_head_meta(
+                        link.url,
+                        cached_size=link.size,
+                        clean_path=clean_path,
+                        user_agent=ua,
+                    )
                 )
                 head_headers["Accept-Ranges"] = "bytes"
                 head_headers["Content-Type"] = content_type
@@ -422,6 +525,10 @@ class Dl2InternalSyncIn(BaseModel):
     account_id: int | None = None
     drive_type: str | None = None
     account_name: str | None = None
+    old_account_name: str | None = None
+    account_deleted: bool = False
+    invalidate_accounts: bool = False
+    accounts: list[dict[str, Any]] | None = None
 
 
 def _ensure_loopback_request(request: Request) -> None:
@@ -470,6 +577,10 @@ def post_dl2_internal_sync(payload: Dl2InternalSyncIn, request: Request) -> dict
         account_id=payload.account_id,
         drive_type=payload.drive_type,
         account_name=payload.account_name,
+        old_account_name=payload.old_account_name,
+        account_deleted=bool(payload.account_deleted),
+        invalidate_accounts=bool(payload.invalidate_accounts),
+        accounts=payload.accounts,
     )
 
 

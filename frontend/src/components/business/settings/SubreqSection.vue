@@ -33,15 +33,18 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SettingCard } from '@/components/ui/setting-card'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
-import { TASK_WRITE } from '@/constants/permissions'
+import { DRIVE_ACCOUNT_READ, SUBREQ_WRITE } from '@/constants/permissions'
 import { parseServerDate } from '@/lib/datetime'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { useAuthStore } from '@/stores/auth'
 
 const auth = useAuthStore()
-const canWrite = computed(() => auth.permissions.length === 0 || auth.permissions.includes(TASK_WRITE))
+const canWrite = computed(() => auth.permissions.includes(SUBREQ_WRITE))
+const canReadDriveAccounts = computed(() => auth.permissions.includes(DRIVE_ACCOUNT_READ))
 const { toast } = useToast()
+const { confirm: confirmDialog, prompt: promptDialog } = useConfirmDialog()
 
 type DriveAccountBrief = {
   id: number
@@ -197,7 +200,7 @@ async function loadAll() {
     const [cfg, channels, driveList] = await Promise.all([
       fetchSubreqSettings(),
       fetchSubreqChannels(),
-      fetchDriveAccounts().catch(() => []),
+      canReadDriveAccounts.value ? fetchDriveAccounts().catch(() => []) : Promise.resolve([]),
     ])
     globalEnabled.value = Boolean(cfg.enabled)
     hydrateChannels(channels)
@@ -331,7 +334,14 @@ async function handleApprove(item: SubreqItem) {
 
 async function handleReject(item: SubreqItem) {
   if (!canWrite.value || busyRequestId.value !== null) return
-  const reason = window.prompt(`拒绝「${item.title}」的原因（可选）：`, '暂不收录')
+  const reason = await promptDialog({
+    title: `拒绝求片「${item.title}」`,
+    description: '可填写拒绝原因（留空将使用默认说明），提交后状态会标记为已拒绝。',
+    defaultValue: '暂不收录',
+    placeholder: '例如：暂不收录 / 已有更高画质版本',
+    confirmText: '确认拒绝',
+    variant: 'destructive',
+  })
   if (reason === null) return
   busyRequestId.value = item.id
   try {
@@ -347,7 +357,13 @@ async function handleReject(item: SubreqItem) {
 
 async function handleDelete(item: SubreqItem) {
   if (!canWrite.value || busyRequestId.value !== null) return
-  if (!window.confirm(`确定删除订阅请求 #${item.id}「${item.title}」吗？`)) return
+  const ok = await confirmDialog({
+    title: `确认删除求片请求「${item.title}」？`,
+    description: `将永久删除求片记录 #${item.id}，不影响已创建的追剧任务。`,
+    confirmText: '确认删除',
+    variant: 'destructive',
+  })
+  if (!ok) return
   busyRequestId.value = item.id
   try {
     await deleteSubreq(item.id)

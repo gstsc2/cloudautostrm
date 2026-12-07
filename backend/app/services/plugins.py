@@ -87,27 +87,46 @@ def update_plugin(
         except Exception:
             existing = {}
         existing_dict = existing if isinstance(existing, dict) else {}
-        url_keys = ("url", "endpoint", "base_url", "host", "host_port", "webhook_url", "callback_url", "api_url", "server_url")
+        _url_exact_keys = ("url", "endpoint", "host", "host_port", "webhook")
+        _url_suffixes = ("_url", "_urls", "_webhook", "_webhooks", "_endpoint", "_endpoints")
 
-        def _norm_url(kl_name: str, raw_val: str) -> str:
-            if not raw_val:
-                return ""
-            if raw_val.lower().startswith(("http://", "https://")):
-                return raw_val
-            if kl_name == "host_port":
-                return f"http://{raw_val}"
-            return ""
+        def _is_url_key(kl_name: str) -> bool:
+            return kl_name in _url_exact_keys or kl_name.endswith(_url_suffixes)
+
+        def _extract_urls(kl_name: str, raw_val: Any) -> list[str]:
+            if raw_val is None:
+                return []
+            if isinstance(raw_val, (list, tuple)):
+                raw_items = [str(x or "").strip() for x in raw_val]
+            else:
+                text = str(raw_val).strip()
+                if not text:
+                    return []
+                if kl_name.endswith(("_urls", "_webhooks", "_endpoints")):
+                    raw_items = [seg.strip() for seg in text.replace("\r", "\n").replace("\n", ",").split(",")]
+                else:
+                    raw_items = [text]
+            urls_out: list[str] = []
+            for item in raw_items:
+                if not item:
+                    continue
+                if kl_name == "host_port" and not item.lower().startswith(("http://", "https://")):
+                    urls_out.append(f"http://{item}")
+                else:
+                    urls_out.append(item)
+            return urls_out
 
         origin_changed = False
         for key, val in config.items():
             kl = str(key).lower()
-            if kl not in url_keys:
+            if not _is_url_key(kl):
                 continue
-            new_u = _norm_url(kl, str(val or "").strip())
-            old_u = _norm_url(kl, str(existing_dict.get(key) or "").strip())
-            if new_u and old_u and not is_same_origin(new_u, old_u):
-                origin_changed = True
-                break
+            new_urls = _extract_urls(kl, val)
+            old_urls = _extract_urls(kl, existing_dict.get(key))
+            if new_urls:
+                if not old_urls or any(not any(is_same_origin(nu, ou) for ou in old_urls) for nu in new_urls):
+                    origin_changed = True
+                    break
         if origin_changed:
             for sk, sv in existing_dict.items():
                 if not is_secret_key(str(sk)) or not str(sv or "").strip():
@@ -123,16 +142,16 @@ def update_plugin(
         merged = merge_preserved_secrets(config, existing_dict)
         for key, val in merged.items():
             kl = str(key).lower()
-            sval = str(val or "").strip()
-            if not sval:
-                continue
-            if kl in url_keys:
-                norm_u = _norm_url(kl, sval)
-                if norm_u:
+            if _is_url_key(kl):
+                for norm_u in _extract_urls(kl, val):
                     try:
                         validate_outbound_url(norm_u)
                     except ValueError as exc:
                         raise bad_request("PLUGIN_CONFIG_URL_INVALID", f"插件参数 {key} 不合法：{exc}") from exc
+                continue
+            sval = str(val or "").strip()
+            if not sval:
+                continue
             if kl in ("strm_save_dir", "save_dir", "output_dir") and sval.startswith("/"):
                 try:
                     validate_local_organize_path(sval, field_name=key)

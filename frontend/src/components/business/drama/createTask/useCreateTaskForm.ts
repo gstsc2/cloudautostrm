@@ -2116,7 +2116,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     const out: string[] = []
     for (const a of accountsData.value || []) {
       if (a.enabled === false) continue
-      const status = String((a as any).runtime_status || '').trim()
+      const status = String(a.runtime_status || '').trim()
       if (status && status !== 'active') continue
       const dt = String(a.drive_type || '').trim()
       if (dt && !out.includes(dt)) out.push(dt)

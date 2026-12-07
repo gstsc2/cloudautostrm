@@ -444,8 +444,10 @@ def run_scheduled_plugin_now(
     try:
         cls, _ = _load_verified_custom_plugin_class(module_name)
     except Exception as exc:
+        from app.core.net_safety import mask_secrets, scrub_sensitive_text
+
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
-        msg = f"加载或安全复检失败：{exc}"
+        msg = f"加载或安全复检失败：{mask_secrets(scrub_sensitive_text(str(exc), max_len=240))}"
         _append_exec_history(plugin_key, hook=f"schedule.{triggered_by}", ok=False, duration_ms=elapsed_ms, message=msg)
         _update_plugin_runtime_state(plugin_key, runtime_status="error", last_error=msg, db=db)
         return {
@@ -526,13 +528,15 @@ def run_scheduled_plugin_now(
     )
     elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
     if ok_run:
+        from app.core.net_safety import mask_secrets, scrub_sensitive_text
+
         out_preview = ""
         if output is not None:
             try:
-                out_preview = json.dumps(output, ensure_ascii=False, default=str)[:300]
+                out_preview = mask_secrets(scrub_sensitive_text(json.dumps(output, ensure_ascii=False, default=str), max_len=300))
             except Exception as dump_exc:
                 logger.debug("format scheduled plugin output fallback key=%s: %s", plugin_key, dump_exc)
-                out_preview = str(output)[:300]
+                out_preview = mask_secrets(scrub_sensitive_text(str(output), max_len=300))
         msg = f"定时插件执行成功（耗时 {elapsed_ms} ms）" + (f"：{out_preview}" if out_preview else "")
         _update_plugin_runtime_state(plugin_key, runtime_status="active", last_error=None, db=db)
         return {

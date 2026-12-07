@@ -28,7 +28,7 @@ import { useConfirm } from '@/composables/useConfirm'
 import { useToast } from '@/composables/useToast'
 import { useDriveAccountsQuery } from '@/hooks/queries/extensions'
 import { useMagicRegexRulesQuery } from '@/hooks/queries/settings'
-import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
+import { DRIVE_ACCOUNT_READ, TASK_RUN, TASK_WRITE } from '@/constants/permissions'
 import { formatBytes } from '@/lib/capacity'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import {
@@ -70,8 +70,9 @@ const auth = useAuthStore()
 const router = useRouter()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const canRun = computed(() => auth.permissions.includes(TASK_RUN))
+const canReadDriveAccounts = computed(() => auth.permissions.includes(DRIVE_ACCOUNT_READ))
 const { toast } = useToast()
-const { data: driveAccounts } = useDriveAccountsQuery()
+const { data: driveAccounts } = useDriveAccountsQuery(() => canReadDriveAccounts.value)
 const { data: magicRegexData } = useMagicRegexRulesQuery()
 const availableDriveAccounts = computed(() =>
   (driveAccounts.value || []).filter((acc) => acc.enabled !== false),
@@ -399,7 +400,7 @@ function resolveQuickFixForError(msg: string): { fixLabel?: string; fixPath?: st
     return { fixLabel: '去配置 TMDB Key', fixPath: '/settings?section=engines&sub=tmdb' }
   }
   if (/AI|大模型|OpenAI|LLM/i.test(s)) {
-    return { fixLabel: '去配置 AI 模型', fixPath: '/settings?section=ai' }
+    return { fixLabel: '去配置 AI 模型', fixPath: '/settings?section=engines&sub=ai' }
   }
   if (/Cookie|cookie|登录|过期|失效|Token|token|鉴权|未找到账号|未授权|401|账号/i.test(s)) {
     return { fixLabel: '去网盘账号修复', fixPath: '/drives' }
@@ -992,9 +993,14 @@ async function submitTask() {
   taskDialog.submitting = true
   taskDialogError.value = null
   try {
-    const sourcePayload: MonitorSourcePayload = {
-      name: (taskDialog.isEdit && resolvedSourceId && sourceById(resolvedSourceId)?.name)
-        ? String(sourceById(resolvedSourceId)?.name)
+    const existingSource = taskDialog.isEdit && resolvedSourceId > 0 ? sourceById(resolvedSourceId) : undefined
+    const editingTask = taskDialog.isEdit ? tasks.value.find((t) => t.id === taskDialog.id) : undefined
+    const hasOtherEnabledSibling =
+      resolvedSourceId > 0 &&
+      tasks.value.some((t) => t.source_id === resolvedSourceId && t.id !== taskDialog.id && t.enabled)
+    const baseSourceFields = {
+      name: (taskDialog.isEdit && existingSource?.name)
+        ? String(existingSource.name)
         : `${form.name.trim()}（监控源）`,
       source_type: sform.source_type,
       dir_path: sform.dir_path.trim(),
@@ -1002,22 +1008,31 @@ async function submitTask() {
       poll_seconds: Number(sform.poll_seconds) || 0,
       monitor_mode: (sform.monitor_mode || 'auto') as MonitorMode,
       settle_scans: Math.max(0, Number(sform.settle_scans) || 0),
-      video_exts: (taskDialog.isEdit && resolvedSourceId)
-        ? (sourceById(resolvedSourceId)?.video_exts ?? null)
-        : null,
       exclude_keywords: sform.exclude_keywords.trim() || null,
-      enabled: Boolean(form.enabled),
-    }
-    if (!isLocalSourceForm.value) {
-      sourcePayload.account_name = sform.account_name.trim()
+      enabled: Boolean(form.enabled) || hasOtherEnabledSibling,
+      ...(!isLocalSourceForm.value ? { account_name: sform.account_name.trim() } : {}),
     }
     if (taskDialog.isEdit && resolvedSourceId > 0) {
-      await updateMonitorSource(resolvedSourceId, sourcePayload)
+      const updatePayload: Partial<MonitorSourcePayload> = {
+        ...baseSourceFields,
+        ...(existingSource !== undefined ? { video_exts: existingSource.video_exts ?? null } : {}),
+      }
+      await updateMonitorSource(resolvedSourceId, updatePayload)
     } else {
-      const createdSource = await createMonitorSource(sourcePayload)
+      const createPayload: MonitorSourcePayload = {
+        ...baseSourceFields,
+        video_exts: null,
+      }
+      const createdSource = await createMonitorSource(createPayload)
       resolvedSourceId = createdSource.id
       createdInlineSourceId = createdSource.id
     }
+
+    const existingDedupeBy = editingTask?.redundant_config?.dedupe_by
+    const preservedDedupeBy =
+      Array.isArray(existingDedupeBy) && existingDedupeBy.length > 0
+        ? [...existingDedupeBy]
+        : ['target_name', 'size']
 
     // refresh_config 刻意不提交（后端 PATCH 用 exclude_unset，不传就保持原值）
     const payload: OrganizeTaskPayload = {
@@ -1032,14 +1047,18 @@ async function submitTask() {
               root: form.redundant_root.trim() || '/冗余',
               layout: form.redundant_layout,
               keep_days: Math.max(0, Number(form.redundant_keep_days) || 0),
-              dedupe_by: ['target_name', 'size'],
+              dedupe_by: preservedDedupeBy,
               redundant_on_dedupe: form.conflict_policy === 'upgrade' ? true : Boolean(form.redundant_on_dedupe),
             }
-          : null,
+          : taskDialog.isEdit && editingTask?.redundant_config
+            ? editingTask.redundant_config
+            : null,
       wash_rules:
         form.dedupe_policy === 'keep_best' || form.conflict_policy === 'upgrade'
           ? buildWashRulesPayload()
-          : null,
+          : taskDialog.isEdit && editingTask?.wash_rules
+            ? editingTask.wash_rules
+            : null,
       action_type: form.action_type,
       media_type: form.media_type,
       dir_layout: form.dir_layout,
@@ -1336,7 +1355,7 @@ function confirmTaskDirPicker(chosen?: string) {
 function handlePlan(row: OrganizeTaskItem) {
   confirm.ask({
     title: '生成计划',
-    description: `对「${row.name}」生成整理计划？计划模式（dry-run）只扫描网盘并出计划表，不会移动或重命名任何文件。`,
+    description: `对「${row.name}」生成整理计划？试运行模式只扫描网盘并生成预演计划表，不会移动或重命名任何文件。`,
     confirmText: '开始',
     onConfirm: async () => {
       try {
@@ -1437,8 +1456,18 @@ defineExpose({
           <option value="dry_run">试运行</option>
           <option value="apply">直接执行</option>
         </select>
+        <select
+          v-if="storageFilterOptions.length > 6"
+          v-model="taskStorageFilter"
+          class="h-9 w-full rounded-xl border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs sm:w-44"
+          title="按存储与网盘账号筛选监控目录"
+        >
+          <option v-for="opt in storageFilterOptions" :key="opt.key" :value="opt.key">
+            {{ opt.label }}
+          </option>
+        </select>
         <div
-          v-if="storageFilterOptions.length > 2"
+          v-else-if="storageFilterOptions.length > 2"
           class="flex flex-wrap items-center gap-1 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-1"
         >
           <button
@@ -1606,7 +1635,7 @@ defineExpose({
               variant="outline"
               size="sm"
               class="h-7 rounded-lg px-2 text-[11px] text-amber-700 dark:text-amber-300"
-              :disabled="!canRun"
+              :disabled="!canWrite"
               @click="handleApply(row)"
             >
               <Zap class="mr-1 h-3 w-3" />
@@ -2025,7 +2054,7 @@ defineExpose({
             {{
               taskDialog.form.conflict_policy === 'upgrade'
                 ? '智能洗版冗余区设置（被替换的旧低画质版与洗版淘汰副本将安全移入此目录，绝不硬删，支持一键还原）'
-                : '冗余区设置（F-059：与目标库平级，不参与 STRM 生成；同名不同大小将标为待确认避免误移）'
+                : '冗余区设置（与目标库平级，不参与 STRM 生成；同名不同大小将标为待确认避免误移）'
             }}
           </div>
           <div class="grid gap-3 sm:grid-cols-3">
@@ -2260,7 +2289,7 @@ defineExpose({
             <div class="flex items-center justify-between gap-2">
               <span class="field-label">AI 兜底识别</span>
               <router-link
-                to="/settings?section=ai"
+                to="/settings?section=engines&sub=ai"
                 class="mb-1 text-[11px] font-medium text-[hsl(var(--primary))] hover:underline"
               >
                 配置 AI

@@ -230,6 +230,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         self._open_access_token = str(self._cookie_kv.get("open_access_token") or "").strip()
         self._open_token_expires_at = float(self._parse_time_to_ts(self._cookie_kv.get("open_token_expires_at")) or 0)
         self._open_token_lock = threading.Lock()
+        self._web_login_lock = threading.Lock()
         self._protocol = (self._cookie_kv.get("protocol") or "web").lower()
 
         self._device_type = self._cookie_kv.get("deviceType") or self._cookie_kv.get("devicetype") or "M2007J20CI"
@@ -356,11 +357,10 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         return 0
 
     def _build_headers(self) -> Dict[str, str]:
-        if self._protocol == "android":
+        # M-13: 不在 self._session.headers 中长期挂载 authorization/Authorization，避免污染 _share_request 或 CDN 探活
+        if getattr(self, "_protocol", "web") == "android":
             return {
                 "content-type": "application/json",
-                "authorization": self._authorization,
-                "Authorization": self._authorization,
                 "LoginUuid": self._login_uuid,
                 "user-agent": f"123pan/v{self.ANDROID_X_APP_VERSION}({self._os_version};{self.ANDROID_DEVICE_BRAND})",
                 "accept-encoding": "gzip",
@@ -374,8 +374,6 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             }
         return {
             "content-type": "application/json",
-            "authorization": self._authorization,
-            "Authorization": self._authorization,
             "LoginUuid": self._login_uuid,
             "Accept": "*/*",
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
@@ -398,12 +396,17 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         base_url: Optional[str] = None,
         headers: Optional[Dict[str, str]] = None,
         timeout: Any = (10, 25),
+        include_auth: bool = True,
     ) -> Dict:
-        self._throttle_request()
+        # v2.54.0: _request_with_retry 内已统一调用 _throttle_request()，移除此处重复限速避免 123 吞吐折半
         url = path
         if not url.startswith("http://") and not url.startswith("https://"):
             base = base_url or self._api_base
             url = f"{base}{path}"
+        req_headers = dict(headers or {})
+        if include_auth and self._authorization:
+            if not any(str(k).lower() == "authorization" for k in req_headers):
+                req_headers["Authorization"] = self._authorization
         start = time.time()
         try:
             resp = self._request_with_retry(
@@ -412,7 +415,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 session=self._session,
                 params=params,
                 json=json_data,
-                headers=headers,
+                headers=req_headers or None,
                 timeout=timeout,
             )
             data = resp.json()
@@ -571,8 +574,10 @@ class Pan123Adapter(BaseCloudDriveAdapter):
 
     def _set_authorization(self, authorization: str):
         self._authorization = authorization or ""
-        self._session.headers["authorization"] = self._authorization
-        self._session.headers["Authorization"] = self._authorization
+        # M-13: 仅按请求透传 Authorization，确保 self._session.headers 不持有全局 Authorization 防止并发覆盖与外泄
+        if getattr(self, "_session", None) is not None and hasattr(self._session, "headers"):
+            self._session.headers.pop("authorization", None)
+            self._session.headers.pop("Authorization", None)
 
     def export_runtime_config(self) -> Dict[str, Any]:
         cfg = dict(self.config or {})
@@ -612,20 +617,50 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         if not self._user_name or not self._password:
             logger.warning(f"[123pan] login skipped: missing username/password account={self._account_name}")
             return {"code": 401, "message": "用户名或密码为空", "data": None}
-        payload = {"type": 1, "passport": self._user_name, "password": self._password}
-        res = self._request("POST", "https://login.123pan.com/api/user/sign_in", json_data=payload, timeout=30)
-        if res.get("code") not in (0, 200) or not (res.get("data") or {}).get("token"):
-            fallback = self._request("POST", "/b/api/user/sign_in", json_data=payload, timeout=30)
-            if fallback.get("code") in (0, 200) and (fallback.get("data") or {}).get("token"):
-                res = fallback
-        if res.get("code") in (0, 200) and (res.get("data") or {}).get("token"):
-            token = res["data"]["token"]
-            self._set_authorization(f"Bearer {token}")
-            self._save_cookie_string()
-            logger.info(f"[123pan] login ok: account={self._account_name}")
-        else:
-            logger.warning(f"[123pan] login failed: account={self._account_name} resp={self._summarize_response(res)}")
-        return res
+        prev_auth = self._authorization
+        with self._web_login_lock:
+            # 并发双检：等待锁期间若已被其他并发线程登录成功，直接复用新 Authorization 避免重复登录竞态
+            if self._authorization and self._authorization != prev_auth:
+                return {"code": 200, "message": "ok", "data": {"token": self._authorization.removeprefix("Bearer ").strip()}}
+            # M-13: 接入跨进程令牌刷新锁，防止 :8000 / :8001 双进程并发登录互相顶号
+            from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
+
+            real_account_name = str(getattr(self, "account_name", None) or self._account_name or "").strip() or None
+            with token_refresh_lock_context(self.DRIVE_TYPE, real_account_name) as latest_cfg:
+                if isinstance(latest_cfg, dict):
+                    db_auth = str(latest_cfg.get("authorization") or latest_cfg.get("Authorization") or "").strip()
+                    if db_auth and db_auth != prev_auth:
+                        self._set_authorization(db_auth)
+                        return {"code": 200, "message": "ok", "data": {"token": db_auth.removeprefix("Bearer ").strip()}}
+                    if latest_cfg.get("__lock_timeout__"):
+                        logger.warning("[123pan] Web 登录跨进程锁超时，跳过并发登录 account=%s", self._account_name)
+                        return {"code": 429, "message": "登录锁竞争超时，请稍后重试", "data": None}
+                payload = {"type": 1, "passport": self._user_name, "password": self._password}
+                res = self._request(
+                    "POST",
+                    "https://login.123pan.com/api/user/sign_in",
+                    json_data=payload,
+                    timeout=30,
+                    include_auth=False,
+                )
+                if res.get("code") not in (0, 200) or not (res.get("data") or {}).get("token"):
+                    fallback = self._request(
+                        "POST",
+                        "/b/api/user/sign_in",
+                        json_data=payload,
+                        timeout=30,
+                        include_auth=False,
+                    )
+                    if fallback.get("code") in (0, 200) and (fallback.get("data") or {}).get("token"):
+                        res = fallback
+                if res.get("code") in (0, 200) and (res.get("data") or {}).get("token"):
+                    token = res["data"]["token"]
+                    self._set_authorization(f"Bearer {token}")
+                    self._save_cookie_string()
+                    logger.info(f"[123pan] login ok: account={self._account_name}")
+                else:
+                    logger.warning(f"[123pan] login failed: account={self._account_name} resp={self._summarize_response(res)}")
+                return res
 
     # ----------------------------------------------------------------
     #  v2.30.0: 123 云盘手机号 + 短信验证码登录
@@ -781,10 +816,16 @@ class Pan123Adapter(BaseCloudDriveAdapter):
     # ----------------------------------------------------------------
 
     def _has_openapi_credentials(self) -> bool:
-        return bool((self._open_client_id and self._open_client_secret) or self._open_access_token)
+        cid = str(getattr(self, "_open_client_id", "") or "").strip()
+        csec = str(getattr(self, "_open_client_secret", "") or "").strip()
+        tok = str(getattr(self, "_open_access_token", "") or "").strip()
+        return bool((cid and csec) or tok)
 
     def _has_web_credentials(self) -> bool:
-        return bool(self._authorization or (self._user_name and self._password))
+        return bool(
+            getattr(self, "_authorization", "")
+            or (getattr(self, "_user_name", "") and getattr(self, "_password", ""))
+        )
 
     def _ensure_open_api_token(self, *, force_refresh: bool = False, failed_token: str = "") -> str:
         """v2.50.0 (M-09/M-12): 接入跨进程 token_refresh_lock_context + failed_token 双检，去除重复 _throttle_request 叠睡。"""
@@ -898,7 +939,8 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             is_auth_fail = status_code == 401 or (isinstance(data, dict) and data.get("code") == 401)
             if is_auth_fail and not refreshed_once and self._open_client_id and self._open_client_secret:
                 refreshed_once = True
-                new_tok = self._ensure_open_api_token(force_refresh=True)
+                # v2.54.0: 透传 failed_token=token 触发内存与跨进程 DB 双检，杜绝 50 并发 401 重复刷新令牌风暴
+                new_tok = self._ensure_open_api_token(force_refresh=True, failed_token=token)
                 if new_tok:
                     token = new_tok
                     continue
@@ -1431,12 +1473,40 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         except ValueError as exc:
             raise RuntimeError(f"非法的 123 文件 ID：{fid_str}") from exc
 
+        def _is_non_fallback_123_err(err_text: str, code_val: Any = None) -> bool:
+            low = str(err_text or "").lower()
+            if str(code_val or "") in ("401", "403", "429"):
+                return True
+            return any(
+                kw in low
+                for kw in (
+                    "429",
+                    "今日流量",
+                    "流量已达上限",
+                    "流量不足",
+                    "日流量",
+                    "今日下载",
+                    "配额",
+                    "超出每日",
+                    "quota",
+                    "traffic",
+                    "限流",
+                    "频控",
+                    "频繁",
+                    "风控",
+                    "rate limit",
+                    "too many requests",
+                )
+            )
+
         if self._has_openapi_credentials():
             try:
                 open_url = self._get_downurl_openapi_v2(fid_int)
                 if open_url:
                     return open_url
             except Exception as exc:
+                if _is_non_fallback_123_err(str(exc)):
+                    raise RuntimeError(f"123 OpenAPI 触发限流或流量配额上限: {exc}") from exc
                 if not self._has_web_credentials():
                     raise RuntimeError(f"123 OpenAPI 获取直链失败: {exc}") from exc
                 logger.warning("[123pan] OpenAPI download_info failed fid=%s, falling back to Web API: %s", fid_int, exc)
@@ -1457,7 +1527,11 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         signed_url = self._sign_path_123("https://yun.123pan.com/b/api/file/download_info")
         res = self._request("POST", signed_url, json_data=body, timeout=25)
         if not isinstance(res, dict) or res.get("code") not in (0, 200):
-            # 回退当前 _api_base
+            first_msg = str((res or {}).get("message") or "")
+            first_code = (res or {}).get("code") if isinstance(res, dict) else None
+            if _is_non_fallback_123_err(first_msg, first_code):
+                raise RuntimeError(f"123 获取下载信息触发限流/流量上限（code={first_code}）: {first_msg}")
+            # 非限流/配额错误才回退当前 _api_base
             alt_url = self._sign_path_123(f"{self._api_base}/b/api/file/download_info")
             res = self._request("POST", alt_url, json_data=body, timeout=25)
         if not isinstance(res, dict) or res.get("code") not in (0, 200):
@@ -1478,13 +1552,15 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             except Exception as exc:
                 logger.debug("[123pan] base64 decode params skipped: %s", exc)
 
-        # 对齐 OpenList：做一次不自动跳转的 GET 提取最终直链（302 Location 或 JSON data.redirect_url）
+        # 对齐 OpenList：做一次不自动跳转的 GET 提取最终直链（复用连接池与单账号代理，且显式禁发 Authorization 防向第三方 CDN 泄密）
         probe_headers = {
             "Referer": "https://yun.123pan.com/",
             "User-Agent": str(user_agent or self.WEB_USER_AGENT),
+            "Authorization": None,
+            "authorization": None,
         }
         try:
-            probe_resp = requests.get(candidate_url, headers=probe_headers, allow_redirects=False, stream=True, timeout=15)
+            probe_resp = self._session.get(candidate_url, headers=probe_headers, allow_redirects=False, stream=True, timeout=(8, 15))
             try:
                 if probe_resp.status_code in (301, 302, 303, 307, 308):
                     loc = str(probe_resp.headers.get("Location") or "").strip()

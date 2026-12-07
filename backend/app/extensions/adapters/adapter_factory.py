@@ -76,6 +76,28 @@ class AdapterFactory:
         return bool(getattr(adapter_cls, "supports_move", False))
 
     @classmethod
+    def supports_sign_in(cls, drive_type: str | None) -> bool:
+        """查询指定网盘类型是否支持每日签到（依据适配器类是否覆写 sign_in）。"""
+        key = str(drive_type or "").strip().lower()
+        if not key or key == "local":
+            return False
+        if key == "189":
+            key = "cloud189"
+        adapter_cls = cls.ADAPTER_MAP.get(key)
+        if adapter_cls is None:
+            return False
+        return bool(adapter_cls.supports_sign_in_capability())
+
+    @classmethod
+    def sign_in_supported_drive_types(cls) -> List[str]:
+        """返回全部支持签到的网盘类型代码列表。"""
+        return [
+            code
+            for code, adapter_cls in cls.ADAPTER_MAP.items()
+            if bool(adapter_cls.supports_sign_in_capability())
+        ]
+
+    @classmethod
     def _make_cache_key(
         cls,
         drive_type: str,
@@ -157,14 +179,35 @@ class AdapterFactory:
                     account_name=account_name,
                     no_login=no_login,
                 )
-                # v2.46.1: 统一加固全部网盘适配器 HTTP 连接池（pool_maxsize=32），消除默认 10 连接瓶颈
+                # v2.46.1 / v2.54.0: 统一加固全部网盘适配器 HTTP 连接池（pool_maxsize=32）并按账号绑定独立可选代理
+                from app.core.net_safety import normalize_account_proxy_url
                 from app.extensions.runtime.drive_op import configure_session_pool
 
-                for sess_attr in ("session", "_session", "auth_session"):
+                raw_proxy = str((runtime_config or {}).get("proxy_url") or "").strip()
+                norm_proxy = normalize_account_proxy_url(raw_proxy) if raw_proxy else ""
+
+                for sess_attr in ("session", "_session", "auth_session", "_open_session", "_proapi_life_session", "_market_session"):
                     sess_obj = getattr(adapter, sess_attr, None)
                     if sess_obj is not None and hasattr(sess_obj, "mount"):
                         configure_session_pool(sess_obj, pool_connections=16, pool_maxsize=32)
+                        if norm_proxy:
+                            sess_obj.trust_env = False
+                            sess_obj.proxies = {"http": norm_proxy, "https": norm_proxy}
                 setattr(adapter, "account_name", account_name or "")
+                # v2.54.0: 同一 (drive_type, account_name) 新配置覆盖旧缓存键，防止 50 号 2h 令牌轮换泄漏 Session
+                if account_name:
+                    prefix_dt = str(drive_type or "").strip()
+                    prefix_an = str(account_name or "").strip()
+                    for old_k in list(cls._instance_cache.keys()):
+                        if old_k == cache_key:
+                            continue
+                        if isinstance(old_k, tuple) and len(old_k) >= 2:
+                            if str(old_k[0] or "") == prefix_dt and str(old_k[1] or "") == prefix_an:
+                                cls._instance_cache.pop(old_k, None)
+                        else:
+                            parts = str(old_k).split(":", 3)
+                            if len(parts) >= 2 and parts[0] == prefix_dt and parts[1] == prefix_an:
+                                cls._instance_cache.pop(old_k, None)
                 cls._instance_cache[cache_key] = adapter
                 return adapter
             except Exception as e:
@@ -423,10 +466,12 @@ class AccountManager:
         needed_types = set()
 
         for task in tasklist:
-            # 任务指定了账户名
-            if account_name := task.get("account_name"):
+            # 任务已显式指定账户名时精准只初始化该账户，避免 40 个同类型账号串行重登风暴
+            account_name = str(task.get("account_name") or "").strip()
+            if account_name:
                 needed_names.add(account_name)
-            # 根据分享链接判断网盘类型
+                continue
+            # 未指定账户名时再根据分享链接判断网盘类型
             if shareurl := task.get("shareurl", ""):
                 if drive_type := AdapterFactory.get_drive_type_by_url(shareurl):
                     needed_types.add(drive_type)
@@ -446,7 +491,7 @@ class AccountManager:
 
     def _init_adapters(self, adapters: Dict[str, "BaseCloudDriveAdapter"]) -> int:
         """
-        初始化指定的适配器集合
+        初始化指定的适配器集合（已活跃实例跳过重复 init，避免数十账号重复串行探活）
         Args:
             adapters: 需要初始化的适配器字典
         Returns:
@@ -456,6 +501,10 @@ class AccountManager:
         if not hasattr(self, "last_init_errors"):
             self.last_init_errors: Dict[str, str] = {}
         for name, adapter in adapters.items():
+            if getattr(adapter, "is_active", False):
+                success_count += 1
+                self.last_init_errors.pop(name, None)
+                continue
             try:
                 ok = bool(adapter.init())
             except Exception as exc:

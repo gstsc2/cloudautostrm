@@ -74,6 +74,24 @@ import requests
 logger = logging.getLogger(__name__)
 
 
+def _safe_req(method: str, url: str, **kwargs):
+    try:
+        return safe_http_request(method, url, **kwargs)
+    except NameError:
+        kwargs.setdefault("allow_redirects", False)
+        return requests.request(method, url, **kwargs)
+
+
+def _safe_err(exc: Exception, secret: str = "") -> str:
+    try:
+        msg = mask_secrets(str(exc))
+    except NameError:
+        msg = "request_failed"
+    if secret:
+        msg = msg.replace(secret, "***")
+    return msg[:160]
+
+
 class BarkNotifier:
     plugin_name = "bark_notifier"
     plugin_version = "1.0.0"
@@ -111,9 +129,9 @@ class BarkNotifier:
         if self.sound:
             payload["sound"] = self.sound
         try:
-            requests.post(f"{self.server_url}/{self.device_key}", json=payload, timeout=self.timeout)
+            _safe_req("POST", f"{self.server_url}/{self.device_key}", json=payload, timeout=self.timeout)
         except Exception as exc:
-            logger.warning("[%s] Bark 推送失败: %s", self.plugin_name, exc)
+            logger.warning("[%s] Bark 推送失败: %s", self.plugin_name, _safe_err(exc, self.device_key))
         return task
 ''',
     },
@@ -137,6 +155,21 @@ import logging
 import requests
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_req(method: str, url: str, **kwargs):
+    try:
+        return safe_http_request(method, url, **kwargs)
+    except NameError:
+        kwargs.setdefault("allow_redirects", False)
+        return requests.request(method, url, **kwargs)
+
+
+def _safe_err(exc: Exception) -> str:
+    try:
+        return mask_secrets(str(exc))[:160]
+    except NameError:
+        return "request_failed"
 
 
 class DiscordWebhook:
@@ -177,9 +210,9 @@ class DiscordWebhook:
             ],
         }
         try:
-            requests.post(self.webhook_url, json=payload, timeout=self.timeout)
+            _safe_req("POST", self.webhook_url, json=payload, timeout=self.timeout)
         except Exception as exc:
-            logger.warning("[%s] Discord Webhook 发送失败: %s", self.plugin_name, exc)
+            logger.warning("[%s] Discord Webhook 发送失败: %s", self.plugin_name, _safe_err(exc))
         return task
 ''',
     },
@@ -203,6 +236,21 @@ import logging
 import requests
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_req(method: str, url: str, **kwargs):
+    try:
+        return safe_http_request(method, url, **kwargs)
+    except NameError:
+        kwargs.setdefault("allow_redirects", False)
+        return requests.request(method, url, **kwargs)
+
+
+def _safe_err(exc: Exception) -> str:
+    try:
+        return mask_secrets(str(exc))[:160]
+    except NameError:
+        return "request_failed"
 
 
 class SyncWebhookBridge:
@@ -240,9 +288,9 @@ class SyncWebhookBridge:
             "tag": task_cfg.get("tag") or "default",
         }
         try:
-            requests.post(self.webhook_url, json=payload, headers=headers, timeout=self.timeout)
+            _safe_req("POST", self.webhook_url, json=payload, headers=headers, timeout=self.timeout)
         except Exception as exc:
-            logger.warning("[%s] 同步 Webhook 回调失败: %s", self.plugin_name, exc)
+            logger.warning("[%s] 同步 Webhook 回调失败: %s", self.plugin_name, _safe_err(exc))
         return task
 ''',
     },
@@ -266,6 +314,21 @@ import logging
 import requests
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_req(method: str, url: str, **kwargs):
+    try:
+        return safe_http_request(method, url, **kwargs)
+    except NameError:
+        kwargs.setdefault("allow_redirects", False)
+        return requests.request(method, url, **kwargs)
+
+
+def _safe_err(exc: Exception) -> str:
+    try:
+        return mask_secrets(str(exc))[:160]
+    except NameError:
+        return "request_failed"
 
 
 class OrganizeLedgerWebhook:
@@ -295,10 +358,10 @@ class OrganizeLedgerWebhook:
             return task
         headers = {"Authorization": f"Bearer {self.api_token}"} if self.api_token else {}
         try:
-            requests.post(self.webhook_url, json=task, headers=headers, timeout=self.timeout)
+            _safe_req("POST", self.webhook_url, json=task, headers=headers, timeout=self.timeout)
             logger.info("[%s] 已推送入库账本 count=%s", self.plugin_name, task.get("applied_count", 0))
         except Exception as exc:
-            logger.warning("[%s] 入库账本推送失败: %s", self.plugin_name, exc)
+            logger.warning("[%s] 入库账本推送失败: %s", self.plugin_name, _safe_err(exc))
         return task
 ''',
     },
@@ -322,6 +385,21 @@ import logging
 import requests
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_req(method: str, url: str, **kwargs):
+    try:
+        return safe_http_request(method, url, **kwargs)
+    except NameError:
+        kwargs.setdefault("allow_redirects", False)
+        return requests.request(method, url, **kwargs)
+
+
+def _safe_err(exc: Exception) -> str:
+    try:
+        return mask_secrets(str(exc))[:160]
+    except NameError:
+        return "request_failed"
 
 
 class DailyHttpCheckin:
@@ -362,22 +440,23 @@ class DailyHttpCheckin:
         if self.auth_token:
             headers["Authorization"] = f"Bearer {self.auth_token}"
         try:
-            resp = requests.request(self.method, self.checkin_url, headers=headers, timeout=self.timeout)
-            summary = f"HTTP {resp.status_code}: {resp.text[:160]}"
-            logger.info("[%s] 定时签到完成 %s", self.plugin_name, summary)
-            result = {"ok": 200 <= resp.status_code < 300, "status_code": resp.status_code, "preview": resp.text[:160]}
+            resp = _safe_req(self.method, self.checkin_url, headers=headers, timeout=self.timeout)
+            logger.info("[%s] 定时签到完成 HTTP %s", self.plugin_name, resp.status_code)
+            result = {"ok": 200 <= resp.status_code < 300, "status_code": resp.status_code}
         except Exception as exc:
-            logger.warning("[%s] 定时签到失败: %s", self.plugin_name, exc)
-            result = {"ok": False, "error": str(exc)}
+            err_msg = _safe_err(exc)
+            logger.warning("[%s] 定时签到失败: %s", self.plugin_name, err_msg)
+            result = {"ok": False, "error": err_msg}
         if self.notify_webhook:
             try:
-                requests.post(
+                _safe_req(
+                    "POST",
                     self.notify_webhook,
                     json={"event": "daily_checkin", "plugin": self.plugin_name, "result": result},
                     timeout=10,
                 )
             except Exception as notify_exc:
-                logger.warning("[%s] 签到结果通知发送失败: %s", self.plugin_name, notify_exc)
+                logger.warning("[%s] 签到结果通知发送失败: %s", self.plugin_name, _safe_err(notify_exc))
         return result
 ''',
     },
@@ -402,6 +481,21 @@ import logging
 import requests
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_req(method: str, url: str, **kwargs):
+    try:
+        return safe_http_request(method, url, **kwargs)
+    except NameError:
+        kwargs.setdefault("allow_redirects", False)
+        return requests.request(method, url, **kwargs)
+
+
+def _safe_err(exc: Exception) -> str:
+    try:
+        return mask_secrets(str(exc))[:160]
+    except NameError:
+        return "request_failed"
 
 
 class EmbyDailyDigest:
@@ -439,10 +533,11 @@ class EmbyDailyDigest:
         recent_titles = []
         since_iso = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
         try:
-            r_cnt = requests.get(f"{self.server_url}/Items/Counts", headers=headers, timeout=self.timeout)
+            r_cnt = _safe_req("GET", f"{self.server_url}/Items/Counts", headers=headers, timeout=self.timeout)
             if r_cnt.ok:
                 counts = r_cnt.json() or {}
-            r_rec = requests.get(
+            r_rec = _safe_req(
+                "GET",
                 f"{self.server_url}/Items",
                 headers=headers,
                 params={
@@ -463,8 +558,9 @@ class EmbyDailyDigest:
                     if label:
                         recent_titles.append(label)
         except Exception as exc:
-            logger.warning("[%s] 拉取 Emby 日报失败: %s", self.plugin_name, exc)
-            return {"ok": False, "error": str(exc)}
+            err_msg = _safe_err(exc)
+            logger.warning("[%s] 拉取 Emby 日报失败: %s", self.plugin_name, err_msg)
+            return {"ok": False, "error": err_msg}
 
         movie_n = int(counts.get("MovieCount") or 0)
         series_n = int(counts.get("SeriesCount") or 0)
@@ -479,7 +575,8 @@ class EmbyDailyDigest:
         logger.info("[%s] %s", self.plugin_name, summary.replace("\\n", " | "))
         if self.notify_webhook:
             try:
-                requests.post(
+                _safe_req(
+                    "POST",
                     self.notify_webhook,
                     json={
                         "event": "emby_daily_digest",
@@ -491,7 +588,7 @@ class EmbyDailyDigest:
                     timeout=10,
                 )
             except Exception as notify_exc:
-                logger.warning("[%s] Emby 日报推送失败: %s", self.plugin_name, notify_exc)
+                logger.warning("[%s] Emby 日报推送失败: %s", self.plugin_name, _safe_err(notify_exc))
         return {"ok": True, "movies": movie_n, "series": series_n, "episodes": ep_n, "recent_count": len(recent_titles)}
 ''',
     },
@@ -515,6 +612,21 @@ import logging
 import requests
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_req(method: str, url: str, **kwargs):
+    try:
+        return safe_http_request(method, url, **kwargs)
+    except NameError:
+        kwargs.setdefault("allow_redirects", False)
+        return requests.request(method, url, **kwargs)
+
+
+def _safe_err(exc: Exception) -> str:
+    try:
+        return mask_secrets(str(exc))[:160]
+    except NameError:
+        return "request_failed"
 
 
 class SubtitleTriggerBridge:
@@ -547,7 +659,7 @@ class SubtitleTriggerBridge:
 
     def _map_path(self, raw_path: str) -> str:
         p = str(raw_path or "").strip()
-        if self.path_from and p.startswith(self.path_from):
+        if self.path_from and (p == self.path_from or p.startswith(self.path_from + "/")):
             return self.path_to + p[len(self.path_from) :]
         return p
 
@@ -565,7 +677,8 @@ class SubtitleTriggerBridge:
                     if not dest:
                         continue
                     video_type = 1 if str(it.get("media_type") or "").lower() == "tv" else 0
-                    requests.post(
+                    _safe_req(
+                        "POST",
                         f"{self.server_url}/api/v1/add-job",
                         json={"video_type": video_type, "physical_video_file_full_path": dest, "task_priority_level": 3},
                         headers=headers,
@@ -576,14 +689,16 @@ class SubtitleTriggerBridge:
                 has_tv = any(str(it.get("media_type") or "").lower() == "tv" for it in items)
                 has_movie = any(str(it.get("media_type") or "").lower() == "movie" for it in items)
                 if has_tv:
-                    requests.post(
+                    _safe_req(
+                        "POST",
                         f"{self.server_url}/api/system/tasks",
                         params={"taskid": "wanted_search_missing_subtitles_series"},
                         headers=headers,
                         timeout=self.timeout,
                     )
                 if has_movie or not has_tv:
-                    requests.post(
+                    _safe_req(
+                        "POST",
                         f"{self.server_url}/api/system/tasks",
                         params={"taskid": "wanted_search_missing_subtitles_movies"},
                         headers=headers,
@@ -591,7 +706,7 @@ class SubtitleTriggerBridge:
                     )
             logger.info("[%s] 已触发 %s 字幕搜寻 items=%d", self.plugin_name, self.provider, len(items))
         except Exception as exc:
-            logger.warning("[%s] 触发字幕服务失败: %s", self.plugin_name, exc)
+            logger.warning("[%s] 触发字幕服务失败: %s", self.plugin_name, _safe_err(exc))
         return task
 ''',
     },
@@ -615,6 +730,21 @@ import logging
 import requests
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_req(method: str, url: str, **kwargs):
+    try:
+        return safe_http_request(method, url, **kwargs)
+    except NameError:
+        kwargs.setdefault("allow_redirects", False)
+        return requests.request(method, url, **kwargs)
+
+
+def _safe_err(exc: Exception) -> str:
+    try:
+        return mask_secrets(str(exc))[:160]
+    except NameError:
+        return "request_failed"
 
 
 class KodiLibraryRefresh:
@@ -654,10 +784,10 @@ class KodiLibraryRefresh:
         payload = {"jsonrpc": "2.0", "id": 1, "method": "VideoLibrary.Scan", "params": params}
         auth = (self.username, self.password) if (self.username or self.password) else None
         try:
-            resp = requests.post(f"{self.server_url}/jsonrpc", json=payload, auth=auth, timeout=self.timeout)
+            resp = _safe_req("POST", f"{self.server_url}/jsonrpc", json=payload, auth=auth, timeout=self.timeout)
             logger.info("[%s] Kodi 刷库已发送 HTTP %s", self.plugin_name, resp.status_code)
         except Exception as exc:
-            logger.warning("[%s] Kodi 刷库请求失败: %s", self.plugin_name, exc)
+            logger.warning("[%s] Kodi 刷库请求失败: %s", self.plugin_name, _safe_err(exc))
         return task
 ''',
     },
@@ -686,6 +816,21 @@ from urllib.parse import quote_plus
 import requests
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_req(method: str, url: str, **kwargs):
+    try:
+        return safe_http_request(method, url, **kwargs)
+    except NameError:
+        kwargs.setdefault("allow_redirects", False)
+        return requests.request(method, url, **kwargs)
+
+
+def _safe_err(exc: Exception) -> str:
+    try:
+        return mask_secrets(str(exc))[:160]
+    except NameError:
+        return "request_failed"
 
 
 class DingtalkFeishuBot:
@@ -745,7 +890,7 @@ class DingtalkFeishuBot:
                     "msgtype": "markdown",
                     "markdown": {"title": "媒体整理入库完成", "text": f"### 媒体整理入库完成\\n{body_text}"},
                 }
-                requests.post(url, json=payload, timeout=self.timeout)
+                _safe_req("POST", url, json=payload, timeout=self.timeout)
             else:
                 payload = {
                     "msg_type": "interactive",
@@ -761,9 +906,9 @@ class DingtalkFeishuBot:
                     payload["sign"] = base64.b64encode(
                         hmac.new(str_to_sign, b"", digestmod=hashlib.sha256).digest()
                     ).decode("utf-8")
-                requests.post(self.webhook_url, json=payload, timeout=self.timeout)
+                _safe_req("POST", self.webhook_url, json=payload, timeout=self.timeout)
         except Exception as exc:
-            logger.warning("[%s] %s 推送失败: %s", self.plugin_name, self.platform, exc)
+            logger.warning("[%s] %s 推送失败: %s", self.plugin_name, self.platform, _safe_err(exc))
         return task
 ''',
     },
@@ -783,10 +928,26 @@ class DingtalkFeishuBot:
 
 from __future__ import annotations
 
+import base64
 import logging
 import requests
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_req(method: str, url: str, **kwargs):
+    try:
+        return safe_http_request(method, url, **kwargs)
+    except NameError:
+        kwargs.setdefault("allow_redirects", False)
+        return requests.request(method, url, **kwargs)
+
+
+def _safe_err(exc: Exception) -> str:
+    try:
+        return mask_secrets(str(exc))[:160]
+    except NameError:
+        return "request_failed"
 
 
 class GotifyNtfyPush:
@@ -828,24 +989,32 @@ class GotifyNtfyPush:
         body = f"保存目录：{task.get('savepath') or '-'}"
         try:
             if self.provider == "gotify":
-                requests.post(
+                _safe_req(
+                    "POST",
                     f"{self.server_url}/message",
                     headers={"X-Gotify-Key": self.access_token},
                     json={"title": title, "message": body, "priority": self.priority},
                     timeout=self.timeout,
                 )
             else:
-                headers = {"Title": title.encode("utf-8").decode("latin-1", "ignore") or "cloudautostrm", "Priority": str(self.priority)}
+                clean_title = str(title or "cloudautostrm").replace("\\r", " ").replace("\\n", " ").strip() or "cloudautostrm"
+                try:
+                    clean_title.encode("ascii")
+                    encoded_title = clean_title
+                except UnicodeEncodeError:
+                    encoded_title = "=?UTF-8?B?" + base64.b64encode(clean_title.encode("utf-8")).decode("ascii") + "?="
+                headers = {"Title": encoded_title, "Priority": str(self.priority)}
                 if self.access_token:
                     headers["Authorization"] = f"Bearer {self.access_token}"
-                requests.post(
+                _safe_req(
+                    "POST",
                     f"{self.server_url}/{self.topic_or_app}",
                     data=f"{title}\\n{body}".encode("utf-8"),
                     headers=headers,
                     timeout=self.timeout,
                 )
         except Exception as exc:
-            logger.warning("[%s] %s 推送失败: %s", self.plugin_name, self.provider, exc)
+            logger.warning("[%s] %s 推送失败: %s", self.plugin_name, self.provider, _safe_err(exc))
         return task
 ''',
     },
@@ -869,6 +1038,21 @@ import logging
 import requests
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_req(method: str, url: str, **kwargs):
+    try:
+        return safe_http_request(method, url, **kwargs)
+    except NameError:
+        kwargs.setdefault("allow_redirects", False)
+        return requests.request(method, url, **kwargs)
+
+
+def _safe_err(exc: Exception) -> str:
+    try:
+        return mask_secrets(str(exc))[:160]
+    except NameError:
+        return "request_failed"
 
 
 class HomeassistantAnnounce:
@@ -909,7 +1093,8 @@ class HomeassistantAnnounce:
             payload["entity_id"] = self.entity_id
         headers = {"Authorization": f"Bearer {self.long_lived_token}", "Content-Type": "application/json"}
         try:
-            resp = requests.post(
+            resp = _safe_req(
+                "POST",
                 f"{self.ha_url}/api/services/{self.service_path}",
                 json=payload,
                 headers=headers,
@@ -917,7 +1102,7 @@ class HomeassistantAnnounce:
             )
             logger.info("[%s] HA 播报完成 HTTP %s", self.plugin_name, resp.status_code)
         except Exception as exc:
-            logger.warning("[%s] HA 服务调用失败: %s", self.plugin_name, exc)
+            logger.warning("[%s] HA 服务调用失败: %s", self.plugin_name, _safe_err(exc))
         return task
 ''',
     },
@@ -941,6 +1126,21 @@ import logging
 import requests
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_req(method: str, url: str, **kwargs):
+    try:
+        return safe_http_request(method, url, **kwargs)
+    except NameError:
+        kwargs.setdefault("allow_redirects", False)
+        return requests.request(method, url, **kwargs)
+
+
+def _safe_err(exc: Exception) -> str:
+    try:
+        return mask_secrets(str(exc))[:160]
+    except NameError:
+        return "request_failed"
 
 
 class NotionMediaDatabase:
@@ -995,7 +1195,8 @@ class NotionMediaDatabase:
                 detail = f"TMDB:{tmdb_id or '-'} | {dest}"[:1800]
                 props[self.detail_property] = {"rich_text": [{"text": {"content": detail}}]}
             try:
-                resp = requests.post(
+                resp = _safe_req(
+                    "POST",
                     "https://api.notion.com/v1/pages",
                     headers=headers,
                     json={"parent": {"database_id": self.database_id}, "properties": props},
@@ -1004,7 +1205,7 @@ class NotionMediaDatabase:
                 if resp.ok:
                     written += 1
             except Exception as exc:
-                logger.warning("[%s] Notion 写入失败 title=%s err=%s", self.plugin_name, title, exc)
+                logger.warning("[%s] Notion 写入失败 title=%s err=%s", self.plugin_name, title, _safe_err(exc))
         logger.info("[%s] 已写入 Notion %d/%d 条", self.plugin_name, written, min(len(items), self.max_items_per_run))
         return task
 ''',
@@ -1029,6 +1230,24 @@ import logging
 import requests
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_req(method: str, url: str, **kwargs):
+    try:
+        return safe_http_request(method, url, **kwargs)
+    except NameError:
+        kwargs.setdefault("allow_redirects", False)
+        return requests.request(method, url, **kwargs)
+
+
+def _safe_err(exc: Exception, secret: str = "") -> str:
+    try:
+        msg = mask_secrets(str(exc))
+    except NameError:
+        msg = "request_failed"
+    if secret:
+        msg = msg.replace(secret, "***")
+    return msg[:120]
 
 
 class QinglongBatchRunner:
@@ -1070,7 +1289,8 @@ class QinglongBatchRunner:
         report = {"qinglong": None, "checkins": []}
         if self.ql_url and self.ql_client_id and self.ql_client_secret and self.ql_cron_ids:
             try:
-                tok_resp = requests.get(
+                tok_resp = _safe_req(
+                    "GET",
                     f"{self.ql_url}/open/auth/token",
                     params={"client_id": self.ql_client_id, "client_secret": self.ql_client_secret},
                     timeout=self.timeout,
@@ -1078,7 +1298,8 @@ class QinglongBatchRunner:
                 token = str(((tok_resp.json() or {}).get("data") or {}).get("token") or "").strip()
                 if token:
                     ids = [int(x) if x.isdigit() else x for x in self.ql_cron_ids]
-                    run_resp = requests.put(
+                    run_resp = _safe_req(
+                        "PUT",
                         f"{self.ql_url}/open/crons/run",
                         json=ids,
                         headers={"Authorization": f"Bearer {token}"},
@@ -1088,26 +1309,28 @@ class QinglongBatchRunner:
                 else:
                     report["qinglong"] = {"ok": False, "error": "获取青龙 token 失败"}
             except Exception as exc:
-                logger.warning("[%s] 青龙面板触发失败: %s", self.plugin_name, exc)
-                report["qinglong"] = {"ok": False, "error": str(exc)}
+                err_msg = _safe_err(exc, self.ql_client_secret)
+                logger.warning("[%s] 青龙面板触发失败: %s", self.plugin_name, err_msg)
+                report["qinglong"] = {"ok": False, "error": err_msg}
 
         for u in self.checkin_urls[:20]:
             try:
-                r = requests.post(u, headers={"User-Agent": "cloudautostrm-batch/1.0"}, timeout=self.timeout)
-                report["checkins"].append({"url": u[:80], "ok": 200 <= r.status_code < 300, "status_code": r.status_code})
+                r = _safe_req("POST", u, headers={"User-Agent": "cloudautostrm-batch/1.0"}, timeout=self.timeout)
+                report["checkins"].append({"url": u.split("?", 1)[0][:80], "ok": 200 <= r.status_code < 300, "status_code": r.status_code})
             except Exception as exc:
-                report["checkins"].append({"url": u[:80], "ok": False, "error": str(exc)[:120]})
+                report["checkins"].append({"url": u.split("?", 1)[0][:80], "ok": False, "error": _safe_err(exc)})
 
         logger.info("[%s] 定时联动执行完毕 ql=%s checkins=%d", self.plugin_name, report["qinglong"], len(report["checkins"]))
         if self.notify_webhook:
             try:
-                requests.post(
+                _safe_req(
+                    "POST",
                     self.notify_webhook,
                     json={"event": "qinglong_batch_runner", "plugin": self.plugin_name, "report": report},
                     timeout=10,
                 )
             except Exception as notify_exc:
-                logger.warning("[%s] 汇总推送失败: %s", self.plugin_name, notify_exc)
+                logger.warning("[%s] 汇总推送失败: %s", self.plugin_name, _safe_err(notify_exc))
         return report
 ''',
     },

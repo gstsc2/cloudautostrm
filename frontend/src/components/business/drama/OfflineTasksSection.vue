@@ -30,6 +30,10 @@ import { TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import Cloud115DirPickerDialog from '@/components/business/drive/Cloud115DirPickerDialog.vue'
 
+const emit = defineEmits<{
+  (e: 'updated', summary: { total: number; active: number }): void
+}>()
+
 const { toast } = useToast()
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
@@ -114,6 +118,11 @@ async function loadList() {
     const res = await fetchOfflineTasks()
     items.value = res.items || []
     accounts.value = res.accounts || []
+    const active = items.value.filter((it) => {
+      const st = String(it.offline_state?.status || 'pending').toLowerCase()
+      return st === 'pending' || st === 'downloading' || st === 'running' || st === 'submitted'
+    }).length
+    emit('updated', { total: items.value.length, active })
     if (!form.account_name && accounts.value.length > 0) {
       form.account_name = accounts.value[0].name
     }

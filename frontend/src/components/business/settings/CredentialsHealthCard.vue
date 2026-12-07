@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { AlertTriangle, KeyRound, Lock, RefreshCw, RotateCcw, ShieldCheck, Trash2 } from 'lucide-vue-next'
 import {
   cleanupUndecryptableCredentials,
@@ -11,6 +11,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { SettingCard } from '@/components/ui/setting-card'
 import { useToast } from '@/composables/useToast'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { formatTime } from '@/lib/monitorOrganize'
 
 const props = defineProps<{
@@ -18,17 +19,37 @@ const props = defineProps<{
 }>()
 
 const { toast } = useToast()
+const { confirm: confirmDialog } = useConfirmDialog()
 const loading = ref(false)
 const encryptingPlaintext = ref(false)
 const cleaningCorrupted = ref(false)
 const rotatingKey = ref<string | null>(null)
 const data = ref<CredentialsHealthResult | null>(null)
+const onlyIssue = ref(false)
+
+const visibleAccounts = computed(() => {
+  const list = data.value?.accounts || []
+  if (!onlyIssue.value) return list
+  return list.filter((a) => a.expires_hint !== '正常')
+})
+
+function formatAccountState(acc: { enabled?: boolean; runtime_status?: string }): string {
+  if (acc.enabled === false) return '已停用'
+  const st = String(acc.runtime_status || '').toLowerCase()
+  if (st === 'active') return '在线'
+  if (st === 'invalid' || st === 'expired') return '凭据失效'
+  if (st === 'disabled') return '已停用'
+  return st ? st : '未知'
+}
 
 async function handleCleanupUndecryptable() {
   const count = data.value?.encryption_audit?.corrupted_count ?? 0
-  const confirmed = window.confirm(
-    `确定安全重置数据库中 ${count} 个无法使用当前主密钥解密的历史异常密文字段吗？\n\n系统会先强制自动创建一份含 secrets.json 的完整备份，再仅重置坏密文字段（绝不影响正常加密凭据与网盘账号），彻底消除后端「凭据解密失败」报错日志。`,
-  )
+  const confirmed = await confirmDialog({
+    title: '确认安全重置异常密文',
+    description: `将安全重置数据库中 ${count} 个无法使用当前主密钥解密的历史异常密文字段。系统会先自动创建含 secrets.json 的完整备份，绝不影响正常凭据与网盘账号。`,
+    confirmText: '备份并重置',
+    variant: 'destructive',
+  })
   if (!confirmed) return
   cleaningCorrupted.value = true
   try {
@@ -44,9 +65,11 @@ async function handleCleanupUndecryptable() {
 
 async function handleEncryptPlaintext() {
   const count = data.value?.encryption_audit?.plaintext_count ?? 0
-  const confirmed = window.confirm(
-    `确定将数据库中 ${count} 个存量明文凭据字段升级为 Fernet 密文吗？\n\n系统会先强制自动创建一份含 secrets.json 的安全备份，再执行幂等加密，绝不影响现有账号正常使用。`,
-  )
+  const confirmed = await confirmDialog({
+    title: '确认加密存量明文凭据',
+    description: `将数据库中 ${count} 个存量明文凭据升级为高强度静态密文。系统会先自动创建含 secrets.json 的安全备份，绝不影响现有账号正常使用。`,
+    confirmText: '备份并加密',
+  })
   if (!confirmed) return
   encryptingPlaintext.value = true
   try {
@@ -72,10 +95,14 @@ async function loadHealth() {
 }
 
 async function handleRotate(key: string, label: string) {
-  const confirmed = window.confirm(
-    `确定轮换「${label}」（${key}）吗？\n\n系统会先强制创建包含 secrets.json 的完整安全备份，备份成功后再执行轮换。` +
-      (key === 'jwt_secret_key' ? '\n注意：轮换 jwt_secret_key 后所有在线会话将立即失效并需重新登录。' : ''),
-  )
+  const confirmed = await confirmDialog({
+    title: `确认轮换核心密钥「${label}」`,
+    description:
+      `系统会先自动创建含 secrets.json 的完整安全备份后再执行轮换。` +
+      (key === 'jwt_secret_key' ? ' 注意：轮换登录签名密钥后所有在线会话将立即失效并需重新登录。' : ''),
+    confirmText: '备份并轮换',
+    variant: 'destructive',
+  })
   if (!confirmed) return
   rotatingKey.value = key
   try {
@@ -94,8 +121,8 @@ onMounted(() => void loadHealth())
 
 <template>
   <SettingCard
-    title="凭据与密钥健康（T8）"
-    description="监控各网盘账号 Cookie/Token 年龄与失效告警，以及 secrets.json 四把核心密钥状态（轮换前强制生成含密钥备份）"
+    title="凭据与密钥健康"
+    description="监控各网盘账号凭据年龄与失效告警，以及 secrets.json 四把核心密钥状态（轮换前自动生成含密钥备份）"
     :icon="KeyRound"
   >
     <div class="space-y-5">
@@ -167,7 +194,7 @@ onMounted(() => void loadHealth())
             class="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400"
           >
             <ShieldCheck class="h-3.5 w-3.5" />
-            全站凭据均已 Fernet 加密
+            全站凭据均已静态加密保存
           </span>
         </div>
 
@@ -202,10 +229,19 @@ onMounted(() => void loadHealth())
 
       <!-- 网盘账号凭据列表 -->
       <div class="space-y-2">
-        <div class="text-xs font-semibold text-foreground">网盘账号凭据健康</div>
-        <div v-if="data?.accounts?.length" class="overflow-x-auto rounded-xl border border-border/70">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="text-xs font-semibold text-foreground">网盘账号凭据健康</div>
+          <label
+            v-if="(data?.accounts?.length ?? 0) > 6"
+            class="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground cursor-pointer"
+          >
+            <input v-model="onlyIssue" type="checkbox" class="rounded" />
+            仅看需关注 / 已停用
+          </label>
+        </div>
+        <div v-if="visibleAccounts.length" class="max-h-[360px] overflow-auto rounded-xl border border-border/70">
           <table class="w-full text-left text-xs">
-            <thead class="bg-muted/40 text-[11px] text-muted-foreground">
+            <thead class="sticky top-0 z-10 bg-muted text-[11px] text-muted-foreground">
               <tr>
                 <th class="px-3 py-2">账号</th>
                 <th class="px-3 py-2">凭据年龄</th>
@@ -215,10 +251,10 @@ onMounted(() => void loadHealth())
               </tr>
             </thead>
             <tbody class="divide-y divide-border/50">
-              <tr v-for="acc in data.accounts" :key="acc.id">
+              <tr v-for="acc in visibleAccounts" :key="acc.id">
                 <td class="px-3 py-2">
                   <div class="font-medium">{{ acc.name }}</div>
-                  <div class="text-[10px] text-muted-foreground">{{ acc.drive_type }} · {{ acc.runtime_status }}</div>
+                  <div class="text-[10px] text-muted-foreground">{{ acc.drive_type }} · {{ formatAccountState(acc) }}</div>
                 </td>
                 <td class="px-3 py-2 font-mono text-[11px]">
                   {{ acc.credential_age_days != null ? `${acc.credential_age_days} 天` : '-' }}

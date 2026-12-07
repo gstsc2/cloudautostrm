@@ -1,4 +1,4 @@
-const CACHE_NAME = 'cloudautostrm-shell-v2.51.0-r1';
+const CACHE_NAME = 'cloudautostrm-shell-v2.57.2';
 const PRECACHE_URLS = [
   '/',
   '/offline.html',
@@ -104,7 +104,7 @@ self.addEventListener('fetch', (event) => {
   );
 });
 
-// T9: Web Push 推送事件与点击聚焦跳转
+// Web Push 推送事件与点击聚焦跳转
 self.addEventListener('push', (event) => {
   let payload = {
     title: 'cloudautostrm 通知',
@@ -138,7 +138,16 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const targetUrl = (event.notification && event.notification.data && event.notification.data.url) || '/';
+  const rawTarget = (event.notification && event.notification.data && event.notification.data.url) || '/';
+  let targetUrl = '/';
+  try {
+    const parsed = new URL(String(rawTarget), self.location.origin);
+    if (parsed.origin === self.location.origin) {
+      targetUrl = `${parsed.pathname}${parsed.search}${parsed.hash}` || '/';
+    }
+  } catch {
+    targetUrl = '/';
+  }
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientsArr) => {
       for (const client of clientsArr) {

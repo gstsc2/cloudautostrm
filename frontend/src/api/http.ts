@@ -178,13 +178,16 @@ export function createHttpClient(): AxiosInstance {
           reqPath.includes('/setup/') ||
           data?.code === 'SETUP_TOKEN_INVALID'
         const isActionRequest = method !== 'get' && method !== 'head'
+        const isOptionalRead =
+          silentToast ||
+          Boolean(originalConfig?.headers && (originalConfig.headers as any)['X-Optional-Read'])
         if (!silentToast) {
           toast.error(data?.message || catEntry?.message || '权限不足', {
             description: hintText,
             diagnostic: diagText,
           })
         }
-        if (!isSetupFlow && !isActionRequest && router.currentRoute.value.path !== '/403') {
+        if (!isSetupFlow && !isActionRequest && !isOptionalRead && router.currentRoute.value.path !== '/403') {
           router.replace('/403')
         }
         return Promise.reject(error)

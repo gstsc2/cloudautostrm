@@ -37,7 +37,7 @@ import {
   type HomeWidgetId,
   type HomeWidgetSize,
 } from '@/composables/useHomeLayout'
-import { TASK_WRITE } from '@/constants/permissions'
+import { TASK_READ, TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import { resolveDoubanDramaPreset } from '@/utils/dramaTmdbMatcher'
 import type { ActiveWriteLease } from '@/types/dashboard'
@@ -48,6 +48,7 @@ const auth = useAuthStore()
 const { toast } = useToast()
 const launcher = useDramaTaskLauncher()
 const dash = useHomeDashboardData()
+const canReadTask = computed(() => auth.permissions.includes(TASK_READ))
 const canAckOplogs = computed(() => auth.permissions.includes(TASK_WRITE))
 const ackingOplogs = ref(false)
 const {
@@ -89,7 +90,7 @@ function itemTracked(item: DoubanListItem): boolean {
 }
 
 const searchInput = ref('')
-const { data: categoriesData } = useMediaDiscoverQuery()
+const { data: categoriesData } = useMediaDiscoverQuery(() => canReadTask.value)
 const categories = computed<DoubanCategory[]>(() => categoriesData.value?.categories || [])
 
 const hotCategory = ref('')
@@ -104,7 +105,13 @@ watch(
 )
 
 const currentHotCategory = computed(() => categories.value.find((c) => c.key === hotCategory.value) || null)
-const { data: hotData, isLoading: hotLoading, isError: hotError, refetch: refetchHot } = useDoubanListQuery(hotCategory, hotSub, hotStart, 14)
+const { data: hotData, isLoading: hotLoading, isError: hotError, refetch: refetchHot } = useDoubanListQuery(
+  hotCategory,
+  hotSub,
+  hotStart,
+  14,
+  () => canReadTask.value,
+)
 const hotItems = computed<DoubanListItem[]>(() => hotData.value?.items || [])
 const hotTmdbConfigured = computed(() => Boolean(hotData.value?.tmdb_configured))
 const resolvingHotId = ref('')
@@ -158,7 +165,7 @@ async function handleAddFromDouban(item: DoubanListItem) {
     }
     if (result.manualSearch) {
       if (!result.configured) {
-        toast.info('TMDB 未配置', { description: '已打开追剧任务抽屉，你仍可先保存任务，后续再补 TMDB 关联。' })
+        toast.info('TMDB 未配置', { description: '已打开追剧任务弹窗，你仍可先保存任务，后续再补 TMDB 关联。' })
       }
       launcher.openFromPreset(result.manualSearch)
       return
@@ -314,7 +321,7 @@ const healthAlerts = computed<HealthPill[]>(() => {
       tone: 'amber',
       label: 'STRM 播放前缀不匹配',
       detail: '点击进入 3 步安全迁移向导',
-      to: '/dl302',
+      to: '/drives/strm?sub=migrate',
     })
   }
 
@@ -461,7 +468,7 @@ const quickStartSteps = computed(() => {
       title: '一键验证 302 起播',
       desc: step5Done
         ? '已产生实时 302 播放记录，可随时复测链路'
-        : '用 302 链路探针实测直链与上游 Range 连通性',
+        : '一键检测 302 播放链路是否畅通',
       done: step5Done,
       to: '/settings?section=dl302',
       actionLabel: '去测 302 链路',
@@ -1203,7 +1210,7 @@ const allWidgetIds = computed(() => layout.order)
                     class="hero-kpi-pill"
                     @click="router.push('/tasks')"
                   >
-                    <span class="hero-kpi-label">活跃订阅</span>
+                    <span class="hero-kpi-label">追剧任务</span>
                     <span class="hero-kpi-val">
                       <b>{{ dash.activeTaskCount.value }}</b>
                       <span v-if="dash.todayUpdateCount.value > 0" class="rounded-full bg-[var(--apple-gold-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--apple-gold)]">
@@ -1349,7 +1356,7 @@ const allWidgetIds = computed(() => layout.order)
                 {{ hotError ? '豆瓣榜单拉取超时或受限' : '当前分类暂无推荐片单' }}
               </div>
               <p class="max-w-sm text-[11px] text-[hsl(var(--muted-foreground))]">
-                若服务器在海外或网络受限，可重试或直接前往「影视发现」切换 TMDB 探索。
+                若服务器在海外或网络受限，可重试或直接前往「影视发现」切换 TMDB 榜单。
               </p>
               <div class="mt-1 flex flex-wrap items-center justify-center gap-2">
                 <button
@@ -1364,7 +1371,7 @@ const allWidgetIds = computed(() => layout.order)
                   class="rounded-full bg-[hsl(var(--primary))] px-3.5 py-1.5 text-xs font-medium text-[hsl(var(--primary-foreground))] hover:opacity-90 cursor-pointer"
                   @click="router.push('/discover?tab=tmdb')"
                 >
-                  前往 TMDB 探索
+                  前往 TMDB 榜单
                 </button>
               </div>
             </div>

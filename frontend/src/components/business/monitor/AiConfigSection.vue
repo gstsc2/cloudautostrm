@@ -19,7 +19,9 @@ import { Input } from '@/components/ui/input'
 import { SettingCard } from '@/components/ui/setting-card'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import { useToast } from '@/composables/useToast'
+import { TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
+import { useAuthStore } from '@/stores/auth'
 import type { AIConfigItem, AIConfigTestResult } from '@/types/monitorOrganize'
 
 type ProviderPreset = {
@@ -111,6 +113,8 @@ const PRESETS: ProviderPreset[] = [
 ]
 
 const { toast } = useToast()
+const auth = useAuthStore()
+const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 
 const loading = ref(false)
 const saving = ref(false)
@@ -157,7 +161,7 @@ const statusBadge = computed(() => {
 
 const sourceText = computed(() => {
   const src = config.value?.source
-  if (src === 'db' || src === 'database') return '数据库（API Key 已 Fernet 加密存储）'
+  if (src === 'db' || src === 'database') return '数据库（API Key 已静态加密存储）'
   if (src === 'env') return '环境变量（保存后将由数据库配置接管）'
   return '默认值（尚未在 Web 保存）'
 })
@@ -387,7 +391,7 @@ onMounted(() => {
           <div class="mb-1.5 flex items-center justify-between gap-2">
             <label class="text-sm font-medium text-[hsl(var(--foreground))]">API Key</label>
             <button
-              v-if="config?.api_key_source === 'db' || config?.api_key_source === 'database'"
+              v-if="canWrite && (config?.api_key_source === 'db' || config?.api_key_source === 'database')"
               type="button"
               class="inline-flex items-center gap-1 text-xs text-[hsl(var(--destructive))] hover:underline disabled:opacity-50"
               :disabled="clearingKey"
@@ -405,7 +409,7 @@ onMounted(() => {
             :disabled="loading"
           />
           <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
-            保存时使用系统主密钥进行 Fernet 加密落库，页面仅展示脱敏掩码。
+            保存时使用系统主密钥进行高强度静态加密落库，页面仅展示脱敏掩码。
           </p>
         </div>
 
@@ -516,12 +520,12 @@ onMounted(() => {
 
       <template #footer>
         <div class="flex flex-wrap items-center gap-2">
-          <Button :disabled="saving || loading" @click="save">
+          <Button :disabled="!canWrite || saving || loading" @click="save">
             <Loader2 v-if="saving" class="mr-2 h-4 w-4 animate-spin" />
             <Save v-else class="mr-2 h-4 w-4" />
             保存 AI 配置
           </Button>
-          <Button variant="outline" :disabled="testing || loading" @click="runConnectionTest">
+          <Button variant="outline" :disabled="!canWrite || testing || loading" @click="runConnectionTest">
             <Loader2 v-if="testing" class="mr-2 h-4 w-4 animate-spin" />
             <PlugZap v-else class="mr-2 h-4 w-4" />
             测试连通性

@@ -1,10 +1,11 @@
 import { useQuery } from '@tanstack/vue-query'
 import { fetchTasks, fetchTaskSchedulerSetting, fetchMagicRegex } from '@/api/tasks'
 
-export function useTasksQuery() {
+export function useTasksQuery(enabled: () => boolean = () => true) {
   return useQuery({
     queryKey: ['tasks'],
     queryFn: () => fetchTasks(),
+    enabled,
   })
 }
 

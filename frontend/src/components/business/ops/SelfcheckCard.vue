@@ -106,7 +106,7 @@ onMounted(async () => {
 
 <template>
   <SettingCard
-    title="系统一键全量自检（T5）"
+    title="系统一键全量自检"
     description="只读执行四组体检（静态门禁 / 300+ GET 路由冒烟 / 账号与 STRM 与三方对账 / 数据库完整性与备份），180s 自动防挂死并产出 Markdown 报告"
     :icon="Stethoscope"
   >

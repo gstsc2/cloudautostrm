@@ -246,11 +246,30 @@ def _cleanup_visited_shards(account_id: int, drive_type: str, *, keep_names: set
         _logging.getLogger(__name__).debug("list scan state dir failed dir=%s err=%s", state_dir, exc)
 
 
+def _cleanup_flat_115_checkpoints(account_id: int) -> None:
+    """M-18: 清理 115 扁平流式扫描页级断点文件（flat_115_{account_id}_*.json），防止清状态后残留旧偏移量。"""
+    state_dir = resolve_drive_account_lsdir_scan_state_dir()
+    if not os.path.isdir(state_dir):
+        return
+    prefix = f"flat_115_{int(account_id)}_"
+    try:
+        for fname in os.listdir(state_dir):
+            if fname.startswith(prefix) and fname.endswith(".json"):
+                fpath = os.path.join(state_dir, fname)
+                try:
+                    os.remove(fpath)
+                except OSError as exc:
+                    logger.debug("remove flat_115 checkpoint failed path=%s err=%s", fpath, exc)
+    except OSError as exc:
+        logger.debug("list scan state dir for flat_115 cleanup failed dir=%s err=%s", state_dir, exc)
+
+
 def mark_lsdir_scan_completed(account_id: int, drive_type: str, *, base_path: str, signature: str | None) -> dict[str, Any]:
     existing = load_lsdir_scan_state(account_id, drive_type) or {}
     now = _now().isoformat()
     _cleanup_visited_shards(account_id, drive_type)
     _cleanup_queue_shards(account_id, drive_type)
+    _cleanup_flat_115_checkpoints(account_id)
     payload = {
         "account_id": int(account_id),
         "drive_type": str(drive_type or ""),
@@ -320,37 +339,79 @@ def mark_lsdir_scan_paused(
     return _write_lsdir_scan_state(account_id, drive_type, payload)
 
 
+def list_115_flat_checkpoints(account_id: int) -> list[dict[str, Any]]:
+    """B-09: 检测 115 流式扁平扫盘遗留的页级断点文件（flat_115_{account_id}_*.json）。"""
+    state_dir = resolve_drive_account_lsdir_scan_state_dir()
+    if not os.path.isdir(state_dir):
+        return []
+    prefix = f"flat_115_{int(account_id)}_"
+    found: list[dict[str, Any]] = []
+    try:
+        names = sorted(os.listdir(state_dir))
+    except OSError as exc:
+        logger.debug("list 115 flat checkpoints failed dir=%s err=%s", state_dir, exc)
+        return []
+    for name in names:
+        if not (name.startswith(prefix) and name.endswith(".json")):
+            continue
+        fpath = os.path.join(state_dir, name)
+        try:
+            with open(fpath, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and int(data.get("next_offset") or 0) > 0:
+                found.append(data)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            logger.debug("read 115 flat checkpoint failed path=%s err=%s", fpath, exc)
+    return found
+
+
 def get_lsdir_checkpoint_summary(account_id: int, drive_type: str) -> dict[str, Any] | None:
-    """轻量读取账号未完成断点摘要（不展开 visited/queue 分片，兼容 PB 级 queue_shards，适合页面轮询与续扫提示）。"""
+    """轻量读取账号未完成断点摘要（不展开 visited/queue 分片，兼容 PB 级 queue_shards 与 115 扁平断点）。"""
     state = load_lsdir_scan_state(account_id, drive_type)
-    if not state:
-        return None
-    status = str(state.get("status") or "").strip().lower()
-    if status == "completed":
-        return None
-    cp = state.get("checkpoint")
-    if not isinstance(cp, dict):
-        return None
-    pending = cp.get("pending_queue")
-    inline_count = len(pending) if isinstance(pending, list) else 0
-    queue_shards = cp.get("queue_shards")
-    has_queue_shards = isinstance(queue_shards, list) and len(queue_shards) > 0
-    queue_total = int(cp.get("queue_total") or 0)
-    pending_dirs = inline_count if inline_count > 0 else queue_total
-    if pending_dirs <= 0 and not has_queue_shards:
-        return None
-    return {
-        "account_id": int(account_id),
-        "drive_type": str(drive_type or ""),
-        "status": status or "paused",
-        "base_path": str(state.get("base_path") or ""),
-        "saved_at": str(cp.get("saved_at") or state.get("updated_at") or "") or None,
-        "scanned_dirs": int(cp.get("scanned_dirs") or 0),
-        "pending_dirs": max(pending_dirs, len(queue_shards) if has_queue_shards else 0),
-        "cached_items": int(cp.get("cached_items") or 0),
-        "failed_dirs": int(cp.get("failed_dirs") or 0),
-        "last_error": str(state.get("last_error") or "").strip() or None,
-    }
+    status = str((state or {}).get("status") or "").strip().lower() if isinstance(state, dict) else ""
+    if isinstance(state, dict) and status != "completed":
+        cp = state.get("checkpoint")
+        if isinstance(cp, dict):
+            pending = cp.get("pending_queue")
+            inline_count = len(pending) if isinstance(pending, list) else 0
+            queue_shards = cp.get("queue_shards")
+            has_queue_shards = isinstance(queue_shards, list) and len(queue_shards) > 0
+            queue_total = int(cp.get("queue_total") or 0)
+            pending_dirs = inline_count if inline_count > 0 else queue_total
+            if pending_dirs > 0 or has_queue_shards:
+                return {
+                    "account_id": int(account_id),
+                    "drive_type": str(drive_type or ""),
+                    "status": status or "paused",
+                    "base_path": str(state.get("base_path") or ""),
+                    "saved_at": str(cp.get("saved_at") or state.get("updated_at") or "") or None,
+                    "scanned_dirs": int(cp.get("scanned_dirs") or 0),
+                    "pending_dirs": max(pending_dirs, len(queue_shards) if has_queue_shards else 0),
+                    "cached_items": int(cp.get("cached_items") or 0),
+                    "failed_dirs": int(cp.get("failed_dirs") or 0),
+                    "last_error": str(state.get("last_error") or "").strip() or None,
+                }
+    if str(drive_type or "").strip().lower() == "115":
+        flat_cps = list_115_flat_checkpoints(int(account_id))
+        if flat_cps:
+            latest = max(flat_cps, key=lambda x: str(x.get("saved_at") or ""))
+            total_cnt = int(latest.get("total_count") or 0)
+            next_off = int(latest.get("next_offset") or 0)
+            return {
+                "account_id": int(account_id),
+                "drive_type": "115",
+                "status": status if status in ("paused", "failed", "running") else "paused",
+                "base_path": str(latest.get("base_path") or (state.get("base_path") if isinstance(state, dict) else "") or "/"),
+                "saved_at": str(latest.get("saved_at") or (state.get("updated_at") if isinstance(state, dict) else "") or "") or None,
+                "scanned_dirs": 0,
+                "pending_dirs": max(1, total_cnt - next_off) if total_cnt > next_off else 1,
+                "cached_items": int(latest.get("flat_files") or 0),
+                "failed_dirs": 0,
+                "last_error": str((state or {}).get("last_error") or "").strip() or None,
+                "flat_checkpoint": True,
+                "next_offset": next_off,
+            }
+    return None
 
 
 _CHECKPOINT_VISITED_SHARD_SIZE = 10000
@@ -590,6 +651,7 @@ def load_lsdir_scan_checkpoint(
 def clear_lsdir_scan_state(account_id: int, drive_type: str) -> bool:
     _cleanup_visited_shards(account_id, drive_type)
     _cleanup_queue_shards(account_id, drive_type)
+    _cleanup_flat_115_checkpoints(account_id)
     path = build_drive_account_lsdir_scan_state_path(account_id, drive_type)
     if not os.path.exists(path):
         return False

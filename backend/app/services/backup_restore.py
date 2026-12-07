@@ -70,6 +70,9 @@ _DECLARATIVE_DL302_KEYS: tuple[str, ...] = (
     "strm_include_cas_root_dir",
     "strm_embed_fid_anchor",
     "strm_mirror_sidecars",
+    "strm_sidecar_categories",
+    "strm_sidecar_max_files",
+    "strm_sidecar_overwrite_existing",
     "strm_auto_refresh_media",
     "strm_source_priority",
     "cas_root_dir",
@@ -109,6 +112,7 @@ _DECLARATIVE_ALLOWED_SYSTEM_CONFIG_KEYS: frozenset[str] = frozenset(
         "wecom_agent_config",
         "ai_agent_settings",
         "ai_provider",
+        "emby_webhook",
         "outbound_proxy",
     }
 )
@@ -435,8 +439,10 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
     sys_cfgs = {
         r.config_key: (r.config_json if include_secrets else _redact_system_config_value(r.config_key, r.config_json))
         for r in db.scalars(select(SystemConfig).order_by(SystemConfig.config_key.asc())).all()
+        if r.config_key in _DECLARATIVE_ALLOWED_SYSTEM_CONFIG_KEYS
     }
 
+    from app.core.net_safety import mask_url_credentials
     from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
 
     dl302_raw = load_dl302_config(get_or_create_dl302_setting(db))
@@ -447,6 +453,8 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
         val = dl302_raw.get(dk)
         if dk == "dl2_url_token" and not include_secrets:
             dl302_export[dk] = "***" if val else ""
+        elif dk == "proxy_url" and not include_secrets and isinstance(val, str) and val.strip():
+            dl302_export[dk] = mask_url_credentials(val)
         else:
             dl302_export[dk] = val
 
@@ -529,7 +537,67 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
     }
 
 
-def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: bool = True) -> dict[str, Any]:
+def _validate_declarative_redundant_config(
+    raw_rc: Any,
+    *,
+    source_root: str,
+    target_root: str,
+    local: bool,
+) -> str | None:
+    """M-24: 声明式导入监控整理任务时，强制校验 redundant_config.root 与 _wash_rules，防路径穿越/重叠。"""
+    if raw_rc is None or raw_rc == "":
+        return None
+    if isinstance(raw_rc, str):
+        text = raw_rc.strip()
+        if not text:
+            return None
+        try:
+            parsed = json.loads(text)
+        except Exception as exc:
+            raise ValueError("redundant_config 不是合法 JSON 对象") from exc
+    elif isinstance(raw_rc, dict):
+        parsed = dict(raw_rc)
+    else:
+        raise ValueError("redundant_config 必须为 JSON 字符串或对象")
+    if not isinstance(parsed, dict):
+        raise ValueError("redundant_config 必须为 JSON 对象")
+    if not parsed:
+        return None
+
+    from app.services.monitor_organize.applier import validate_redundant_root
+    from app.services.monitor_organize.wash_rules import normalize_wash_rules
+
+    cleaned: dict[str, Any] = {}
+    for k, v in parsed.items():
+        if k == "_wash_rules":
+            if v is not None:
+                if not isinstance(v, dict):
+                    raise ValueError("redundant_config._wash_rules 必须为 JSON 对象")
+                cleaned["_wash_rules"] = normalize_wash_rules(v)
+        elif k == "root":
+            root_val = str(v or "").strip()
+            if root_val:
+                validated = validate_redundant_root(
+                    root_val,
+                    source_root=source_root,
+                    target_root=target_root,
+                    local=local,
+                )
+                if local:
+                    validate_local_organize_path(validated, field_name="redundant_config.root")
+                cleaned["root"] = validated
+        else:
+            cleaned[k] = v
+    return json.dumps(cleaned, ensure_ascii=False) if cleaned else None
+
+
+def import_declarative_config(
+    db: Session,
+    config: dict[str, Any],
+    *,
+    dry_run: bool = True,
+    ignore_non_whitelisted_system_configs: bool = False,
+) -> dict[str, Any]:
     """F-050: 按名称幂等导入声明式配置；默认 dry_run=True 输出变更预览差异。"""
     if not isinstance(config, dict):
         raise ValueError("配置必须是 JSON 对象")
@@ -538,6 +606,7 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
         section: {"create": 0, "update": 0, "unchanged": 0}
         for section in _DECLARATIVE_CONFIG_SECTIONS
     }
+    skipped_system_config_keys: list[str] = []
 
     # 0. SystemConfig 键值对（白名单校验 + 递归保留已加密/明文旧密钥，禁止 "***"/"****" 覆写原密钥）
     if isinstance(config.get("system_configs"), dict):
@@ -547,6 +616,9 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
             if not key:
                 continue
             if key not in _DECLARATIVE_ALLOWED_SYSTEM_CONFIG_KEYS:
+                if ignore_non_whitelisted_system_configs:
+                    skipped_system_config_keys.append(key)
+                    continue
                 raise ValueError(f"安全限制：不允许通过声明式配置导入修改未知或受保护系统配置键：{key}")
             if v is None or is_masked_secret_placeholder(v):
                 continue
@@ -607,6 +679,8 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
             if dk == "dl2_url_token":
                 if val is None or is_masked_secret_placeholder(val):
                     continue
+            if dk == "proxy_url" and isinstance(val, str) and is_masked_secret_placeholder(val):
+                continue
             if dk in {"strm_prefix_url", "proxy_url"} and isinstance(val, str) and val.strip():
                 _validate_declarative_url_value(val, field_label=f"dl302_settings.{dk}")
             if dk == "strm_root_dir" and isinstance(val, str) and val.strip():
@@ -692,6 +766,11 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
         for s in (config.get("monitor_sources") or [])
         if isinstance(s, dict) and str(s.get("name") or "").strip()
     }
+    incoming_src_paths: dict[str, str] = {
+        str(s.get("name") or "").strip(): str(s.get("dir_path") or "").strip()
+        for s in (config.get("monitor_sources") or [])
+        if isinstance(s, dict) and str(s.get("name") or "").strip()
+    }
     src_rows = list(db.scalars(select(MonitorSource)).all())
     src_by_name = {s.name: s for s in src_rows}
     src_by_id = {int(s.id): s for s in src_rows}
@@ -713,8 +792,26 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
                     str(getattr(src_by_id.get(int(row.source_id)), "source_type", "") or "").strip().lower(),
                 )
             )
+            eff_src_path = (
+                str(src_obj.dir_path or "")
+                if src_obj is not None
+                else incoming_src_paths.get(
+                    src_name,
+                    str(getattr(src_by_id.get(int(row.source_id)), "dir_path", "") or ""),
+                )
+            )
             if eff_src_type == "local":
                 validate_local_organize_path(target_root, field_name="target_root")
+            validated_rc = (
+                _validate_declarative_redundant_config(
+                    item.get("redundant_config"),
+                    source_root=eff_src_path,
+                    target_root=target_root,
+                    local=(eff_src_type == "local"),
+                )
+                if "redundant_config" in item
+                else row.redundant_config
+            )
             post_json = item.get("post_actions_json")
             changed = (
                 row.target_root != target_root
@@ -723,7 +820,7 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
                 or row.dedupe_policy != str(item.get("dedupe_policy") or row.dedupe_policy or "off")
                 or bool(row.enabled) != bool(item.get("enabled", True))
                 or row.post_actions_json != post_json
-                or ("redundant_config" in item and row.redundant_config != item.get("redundant_config"))
+                or ("redundant_config" in item and row.redundant_config != validated_rc)
             )
             if changed:
                 diff["monitor_organize_tasks"]["update"] += 1
@@ -742,7 +839,7 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
                     row.move_sidecars = bool(item.get("move_sidecars", False))
                     row.post_actions_json = post_json
                     if "redundant_config" in item:
-                        row.redundant_config = item.get("redundant_config")
+                        row.redundant_config = validated_rc
                     row.enabled = bool(item.get("enabled", True))
                     if src_obj is not None:
                         row.source_id = int(src_obj.id)
@@ -755,8 +852,19 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
                 if src_obj is not None
                 else incoming_src_types.get(src_name, "")
             )
+            eff_src_path = (
+                str(src_obj.dir_path or "")
+                if src_obj is not None
+                else incoming_src_paths.get(src_name, "")
+            )
             if eff_src_type == "local":
                 validate_local_organize_path(new_target_root, field_name="target_root")
+            validated_new_rc = _validate_declarative_redundant_config(
+                item.get("redundant_config"),
+                source_root=eff_src_path,
+                target_root=new_target_root,
+                local=(eff_src_type == "local"),
+            )
             if src_obj is None and not dry_run:
                 continue
             diff["monitor_organize_tasks"]["create"] += 1
@@ -778,7 +886,7 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
                         dedupe_policy=str(item.get("dedupe_policy") or "off"),
                         move_sidecars=bool(item.get("move_sidecars", False)),
                         post_actions_json=item.get("post_actions_json"),
-                        redundant_config=item.get("redundant_config"),
+                        redundant_config=validated_new_rc,
                         enabled=bool(item.get("enabled", True)),
                     )
                 )
@@ -988,7 +1096,13 @@ def import_declarative_config(db: Session, config: dict[str, Any], *, dry_run: b
                 notify_playback_sync(clear_dl2_cache=True)
             except Exception as exc:
                 logger.debug("config_import post-hook playback sync skipped err=%s", exc)
-    return {"ok": True, "dry_run": bool(dry_run), "diff": diff, "applied": {} if dry_run else diff}
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "diff": diff,
+        "applied": {} if dry_run else diff,
+        "skipped_system_config_keys": skipped_system_config_keys,
+    }
 
 
 # ---------------------------------------------------------------- F-043 备份快照创建/列表/恢复
@@ -1009,6 +1123,7 @@ _BACKUP_SECRET_CONFIG_KEYS = {
     "api_key",
     "client_secret",
     "bot_token",
+    "proxy_url",
 }
 
 
@@ -1122,8 +1237,10 @@ def _scrub_sqlite_snapshot_secrets(conn: sqlite3.Connection) -> None:
     if "dl302_settings" in tables:
         cols = _table_cols("dl302_settings")
         if "config_kv" in cols:
+            from app.core.net_safety import mask_url_credentials
             from app.services.dl302_settings import (
                 DL302_DL2_URL_TOKEN_KEY,
+                DL302_PROXY_URL_KEY,
                 parse_dl302_config_kv,
                 serialize_dl302_config_kv,
             )
@@ -1133,16 +1250,31 @@ def _scrub_sqlite_snapshot_secrets(conn: sqlite3.Connection) -> None:
                 if not dl_kv:
                     continue
                 kv_map = parse_dl302_config_kv(str(dl_kv))
+                dirty_kv = False
                 if DL302_DL2_URL_TOKEN_KEY in kv_map:
                     kv_map.pop(DL302_DL2_URL_TOKEN_KEY, None)
+                    dirty_kv = True
+                if DL302_PROXY_URL_KEY in kv_map:
+                    raw_p = str(kv_map.get(DL302_PROXY_URL_KEY) or "")
+                    if "@" in raw_p:
+                        kv_map[DL302_PROXY_URL_KEY] = mask_url_credentials(raw_p)
+                        dirty_kv = True
+                if dirty_kv:
                     cur.execute(
                         "UPDATE dl302_settings SET config_kv = ? WHERE id = ?",
                         (serialize_dl302_config_kv(kv_map), dl_id),
                     )
     if "edge_gateway_nodes" in tables:
         cols = _table_cols("edge_gateway_nodes")
+        edge_sets: list[str] = []
         if "secret_encrypted" in cols:
-            cur.execute("UPDATE edge_gateway_nodes SET secret_encrypted = ''")
+            edge_sets.append("secret_encrypted = ''")
+        if "prev_secret_encrypted" in cols:
+            edge_sets.append("prev_secret_encrypted = NULL")
+        if "prev_secret_expires_at" in cols:
+            edge_sets.append("prev_secret_expires_at = NULL")
+        if edge_sets:
+            cur.execute("UPDATE edge_gateway_nodes SET " + ", ".join(edge_sets))
     conn.commit()
     try:
         conn.execute("VACUUM")
@@ -1361,7 +1493,16 @@ def restore_backup_snapshot(
     ]
 
     if dry_run:
-        preview = import_declarative_config(db, config_data or {}, dry_run=True) if config_data else {"diff": {}}
+        preview = (
+            import_declarative_config(
+                db,
+                config_data or {},
+                dry_run=True,
+                ignore_non_whitelisted_system_configs=True,
+            )
+            if config_data
+            else {"diff": {}, "skipped_system_config_keys": []}
+        )
         vfiles = list(expected_hashes.keys())
         return {
             "ok": True,
@@ -1377,6 +1518,7 @@ def restore_backup_snapshot(
             "files": vfiles,
             "verified_files": vfiles,
             "config_diff": preview.get("diff"),
+            "skipped_system_config_keys": preview.get("skipped_system_config_keys") or [],
             "warning": (
                 "整库快照恢复将覆盖当前 SQLite 数据库内全部业务数据，必须传入 confirm=true 执行"
                 if norm_mode == "full_database"
@@ -1453,7 +1595,16 @@ def restore_backup_snapshot(
         }
 
     pre_backup = create_backup_snapshot(db, tag="pre-restore", include_secrets=True)
-    import_res = import_declarative_config(db, config_data or {}, dry_run=False) if config_data else {"diff": {}}
+    import_res = (
+        import_declarative_config(
+            db,
+            config_data or {},
+            dry_run=False,
+            ignore_non_whitelisted_system_configs=True,
+        )
+        if config_data
+        else {"diff": {}, "skipped_system_config_keys": []}
+    )
     operation_logs.write_operation_log(
         db,
         module="backup",
@@ -1467,6 +1618,7 @@ def restore_backup_snapshot(
             "mode": "config_only",
             "pre_backup": pre_backup["filename"],
             "diff": import_res.get("diff"),
+            "skipped_system_config_keys": import_res.get("skipped_system_config_keys") or [],
         },
     )
     return {
@@ -1480,6 +1632,7 @@ def restore_backup_snapshot(
         "pre_restore_backup": pre_backup["filename"],
         "restored": ["config_export.json"],
         "config_diff": import_res.get("diff"),
+        "skipped_system_config_keys": import_res.get("skipped_system_config_keys") or [],
         "message": f"已恢复 {sections_count} 类声明式配置（{filename}）；未覆盖数据库任务/账号/日志，如需整库还原请使用 mode=full_database",
     }
 

@@ -168,6 +168,8 @@ class UCAdapter(BaseCloudDriveAdapter):
         self.refresh_token = str(self.config.get("refresh_token") or "").strip()
         self.device_id = self._normalize_device_id(self.config.get("device_id"))
         self.query_token = str(self.config.get("query_token") or "").strip()
+        self._session = requests.Session()
+        self._apply_proxy_to_session(self._session)
         self._save_task_contexts: dict[str, dict[str, Any]] = {}
         self.last_init_error: str | None = None
         
@@ -288,7 +290,14 @@ class UCAdapter(BaseCloudDriveAdapter):
         raise RuntimeError("TV 登录接口响应格式错误")
 
     @classmethod
-    def _tv_exchange_token(cls, *, device_id: str, value: str, is_refresh: bool) -> dict[str, Any]:
+    def _tv_exchange_token(
+        cls,
+        *,
+        device_id: str,
+        value: str,
+        is_refresh: bool,
+        session: Any = None,
+    ) -> dict[str, Any]:
         pathname = "/token"
         _, _, req_id = cls._tv_req_sign("POST", pathname, device_id)
         body = cls._tv_base_query(device_id=device_id)
@@ -297,7 +306,8 @@ class UCAdapter(BaseCloudDriveAdapter):
             body["refresh_token"] = value
         else:
             body["code"] = value
-        response = requests.post(
+        post_fn = session.post if session is not None else requests.post
+        response = post_fn(
             f"{cls.TV_CODE_API_BASE_URL}{pathname}",
             json=body,
             timeout=30,
@@ -689,6 +699,7 @@ class UCAdapter(BaseCloudDriveAdapter):
             response = self._request_with_retry(
                 method,
                 url,
+                session=getattr(self, "_session", None),
                 attempts=3,
                 retry_on=retry_codes,
                 backoff=(0.6, 1.4),
@@ -748,7 +759,12 @@ class UCAdapter(BaseCloudDriveAdapter):
                 if latest_cfg.get("__lock_timeout__"):
                     raise RuntimeError("UC TV 令牌刷新锁等待超时，请稍后重试")
             try:
-                token_data = self._tv_exchange_token(device_id=device_id, value=self.refresh_token, is_refresh=True)
+                token_data = self._tv_exchange_token(
+                    device_id=device_id,
+                    value=self.refresh_token,
+                    is_refresh=True,
+                    session=getattr(self, "_session", None),
+                )
             except Exception as exc:
                 self.last_init_error = f"UC TV 令牌已失效或换取失败，请重新扫码或粘贴网页 Cookie：{exc}"
                 raise RuntimeError(self.last_init_error) from exc

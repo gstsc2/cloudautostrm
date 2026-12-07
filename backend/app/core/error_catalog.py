@@ -388,6 +388,36 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
         "任务可能已过期或服务已重启，请重新发起全量前缀审计。",
         retryable=False,
     ),
+    "STRM_MIGRATE_DIR_INVALID": _entry(
+        "跨平台 STRM 迁移目录无效或不在允许范围内",
+        "请从允许挂载的根目录（/strm、/media、/downloads 或 MONITOR_LOCAL_ALLOWED_ROOTS）内选择有效目录。",
+        retryable=False,
+    ),
+    "STRM_MIGRATE_DIR_READONLY": _entry(
+        "目标迁移目录为只读挂载，无法写入",
+        "原地改写需要读写权限；若源目录为只读（:ro），可改用「从旧目录导入 NFO/海报/字幕」模式，或在 Compose 中改为读写挂载。",
+        retryable=False,
+    ),
+    "STRM_MIGRATE_DIR_OVERLAP": _entry(
+        "迁移源目录与目标目录不能相同或相互嵌套",
+        "请选择两个互不嵌套的独立目录作为导入源和目标目录。",
+        retryable=False,
+    ),
+    "STRM_MIGRATE_JOB_NOT_FOUND": _entry(
+        "未找到指定的跨平台迁移任务",
+        "任务可能已过期或服务已重启，请刷新页面查看最新状态。",
+        retryable=False,
+    ),
+    "STRM_MIGRATE_BACKUP_NOT_FOUND": _entry(
+        "未找到指定的迁移备份包",
+        "请确认备份文件未被手动删除后重试。",
+        retryable=False,
+    ),
+    "STRM_MIGRATE_ROLLBACK_FAILED": _entry(
+        "从备份还原旧 .strm 文件失败",
+        "请检查目标目录写入权限与备份包完整性后重试。",
+        retryable=False,
+    ),
     "STATIC_PROBE_CONFIG_INVALID": _entry(
         "静态大库父目录轻探针配置参数无效",
         "请检查探测间隔（30~10080 分钟）、单账号最大顶层目录数（1~200）及账号 ID 列表后重试。",
@@ -813,6 +843,7 @@ _V219_EXTRA_CATALOG: dict[str, dict[str, Any]] = {
     "DL2_DRIVE_UNSUPPORTED": _entry("自研 302 暂不支持该网盘驱动（当前支持 189 / 115 / 139 / 123 / aliyun）", "请继续使用现有 /dl/ 通道或切换支持的网盘。", retryable=False),
     "DL2_NO_ACCOUNT": _entry("旁路 302 无可用的已启用网盘账号", "请前往「设置 → 网盘账号」检查对应网盘账号是否已启用。", retryable=False),
     "DL2_UPSTREAM_FAILED": _entry("旁路 302 上游换链失败或超时", "请稍后重试或检查网盘账号登录态是否有效。", retryable=True),
+    "DL2_UPSTREAM_TIMEOUT": _entry("旁路 302 同路径并发解析等待超时", "上游换链耗时较长，请稍后重试。", retryable=True),
     "DL2_DISABLED": _entry("旁路 302 通道已关闭（DL2_ENABLED=0）", "如需启用请将环境变量 DL2_ENABLED 设为 true。", retryable=False),
     "DL2_INVALID_PATH": _entry("旁路 302 请求路径非法（禁止 .. 路径穿越）", "请传入合法的网盘相对文件路径。", retryable=False),
     "SYNC_BROWSE_REQUIRES_SHARE": _entry(
@@ -1159,6 +1190,76 @@ _V219_EXTRA_CATALOG: dict[str, dict[str, Any]] = {
         "边缘网关节点密钥不可用或解密失败",
         "为防止静默降级绕过鉴权，已按安全失败策略拒绝请求；请轮换该节点密钥或核对主加密密钥。",
         retryable=False,
+    ),
+    "EDGE_INVALID_ADMIN_URL": _entry(
+        "边缘网关节点管理台地址格式无效",
+        "admin_url 仅支持合法的 http:// 或 https:// 地址，且不得包含空白、控制字符或凭据信息。",
+        retryable=False,
+    ),
+    "EDGE_WEBHOOK_NOT_CONFIGURED": _entry(
+        "该边缘网关节点尚未配置失效 Webhook 地址",
+        "请先编辑节点填写有效的 invalidate_webhook_url 后再执行连通性测试。",
+        retryable=False,
+    ),
+    "EDGE_INVALID_ALLOWED_DRIVES": _entry(
+        "边缘网关节点允许解析的网盘白名单格式无效",
+        "allowed_drives 仅支持逗号分隔的受支持网盘键（如 115,189,quark,cas,auto），留空表示不限制。",
+        retryable=False,
+    ),
+    "EDGE_DRIVE_FORBIDDEN": _entry(
+        "该边缘网关节点未获授权访问此网盘类型",
+        "该网盘不在节点配置的 allowed_drives 白名单内，如需放行请编辑节点网盘白名单。",
+        retryable=False,
+    ),
+    "EDGE_RATE_LIMITED": _entry(
+        "边缘网关节点直链解析速率超过配额上限",
+        "当前节点每秒解析频率已触及 max_resolve_qps 令牌桶上限，请稍后重试或调高该节点 QPS 上限。",
+        retryable=True,
+    ),
+    "EDGE_PAYLOAD_TOO_LARGE": _entry(
+        "边缘网关请求体体积超过安全上限",
+        "边缘解析或心跳请求体超过了协议允许上限（resolve 64 KiB / heartbeat 16 KiB），请精简上报内容。",
+        retryable=False,
+    ),
+    "LIBRARY_DEDUP_JOB_NOT_FOUND": _entry(
+        "网盘重复去重任务不存在或已过期",
+        "任务状态仅在内存中保留最近记录，请重新扫描发起去重。",
+        retryable=False,
+    ),
+    "LIBRARY_DEDUP_JOB_BUSY": _entry(
+        "已有网盘重复去重任务正在运行",
+        "请等待当前任务完成或点击「安全暂停」后再发起新任务。",
+        retryable=True,
+    ),
+    "LIBRARY_DEDUP_SAFETY_BLOCKED": _entry(
+        "重复去重安全守卫已拦截本次操作",
+        "每组重复文件必须至少保留 1 份有效副本且不可删除受保护系统目录，请重新扫描确认。",
+        retryable=False,
+    ),
+    "BLURAY_TARGET_INVALID": _entry(
+        "目标蓝光原盘目录不合法",
+        "请填写合法的非根网盘路径（例如 /媒体库/蓝光原盘），且不得包含 .. 或嵌套于源目录内部。",
+        retryable=False,
+    ),
+    "BLURAY_MOVE_UNSUPPORTED": _entry(
+        "当前网盘暂不支持云端移动接口",
+        "蓝光原盘一键迁移当前支持 115 / 夸克 / UC / 阿里云盘 / 天翼云盘，其余网盘仅支持扫描预览。",
+        retryable=False,
+    ),
+    "BLURAY_SOURCE_PROTECTED": _entry(
+        "蓝光原盘源路径受安全策略保护",
+        "禁止直接迁移网盘根目录、系统回收站或电影大类根目录。",
+        retryable=False,
+    ),
+    "BLURAY_MIGRATE_JOB_NOT_FOUND": _entry(
+        "蓝光原盘归集任务不存在或已过期",
+        "任务状态仅在内存中保留最近记录，请重新扫描发起迁移。",
+        retryable=False,
+    ),
+    "BLURAY_MIGRATE_JOB_BUSY": _entry(
+        "已有蓝光原盘归集任务正在运行",
+        "请等待当前任务完成或点击「安全暂停」后再发起新任务。",
+        retryable=True,
     ),
 }
 

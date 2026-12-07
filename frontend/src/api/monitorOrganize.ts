@@ -130,15 +130,16 @@ export async function applyOrganizeTask(taskId: number) {
   return data
 }
 
-export async function fetchOrganizeTaskRuns(taskId: number, limit = 20) {
+export async function fetchOrganizeTaskRuns(taskId: number, limit = 20, signal?: AbortSignal) {
   const { data } = await http.get<OrganizeRunItem[]>(`/monitor-organize/tasks/${taskId}/runs`, {
     params: { limit },
+    signal,
   })
   return data
 }
 
-export async function fetchOrganizeRunDetail(taskId: number, runId: number) {
-  const { data } = await http.get<OrganizeRunDetail>(`/monitor-organize/tasks/${taskId}/runs/${runId}`)
+export async function fetchOrganizeRunDetail(taskId: number, runId: number, signal?: AbortSignal) {
+  const { data } = await http.get<OrganizeRunDetail>(`/monitor-organize/tasks/${taskId}/runs/${runId}`, { signal })
   return data
 }
 
@@ -147,8 +148,8 @@ export async function stopOrganizeTask(taskId: number) {
   return data
 }
 
-export async function fetchOrganizeRunBoard(taskId: number, runId: number) {
-  const { data } = await http.get<RunBoardResult>(`/monitor-organize/tasks/${taskId}/runs/${runId}/board`)
+export async function fetchOrganizeRunBoard(taskId: number, runId: number, signal?: AbortSignal) {
+  const { data } = await http.get<RunBoardResult>(`/monitor-organize/tasks/${taskId}/runs/${runId}/board`, { signal })
   return data
 }
 
@@ -215,8 +216,8 @@ export async function submitRenumberVarietyJob(payload: RenumberPayload) {
   return data
 }
 
-export async function fetchRenumberState() {
-  const { data } = await http.get<RenumberState>('/monitor-organize/renumber/state', SILENT)
+export async function fetchRenumberState(signal?: AbortSignal) {
+  const { data } = await http.get<RenumberState>('/monitor-organize/renumber/state', { ...SILENT, signal })
   return data
 }
 

@@ -3061,7 +3061,11 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                         }
                     )
                 else:
-                    task_infos.append({"fileId": fid, "fileName": "", "isFolder": 0})
+                    # m-13: _get_file_info 失败时禁止硬编码 isFolder=0 盲移文件夹，先探测是否为目录否则明确报错
+                    is_folder_probe = self._probe_is_folder(fid)
+                    if is_folder_probe is None:
+                        raise RuntimeError(f"无法确认天翼云盘条目类型（fid={fid}），拒绝按普通文件盲移")
+                    task_infos.append({"fileId": fid, "fileName": "", "isFolder": 1 if is_folder_probe else 0})
 
             try:
                 task_id = self._open_batch_create_task("MOVE", task_infos, target_folder_id=target_fid)
@@ -3096,6 +3100,24 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                 }
         except Exception as e:
             return {"code": 1, "message": str(e), "data": {}}
+
+    def _probe_is_folder(self, file_id: str) -> Optional[bool]:
+        """m-13: 当 getFileInfo 未命中时，通过轻量 listFiles(pageSize=1) 探测该 fid 是否为文件夹（返回 True/None）。"""
+        try:
+            url = f"{self.HOST_URL}/api/open/file/listFiles.action"
+            params = {
+                "folderId": str(file_id),
+                "pageNum": 1,
+                "pageSize": 1,
+                "mediaType": 0,
+                "noCache": str(time.time()),
+            }
+            j = self._request_json("GET", url, params=params, timeout=10)
+            if isinstance(j, dict) and not self._has_api_error(j) and isinstance(j.get("fileListAO"), dict):
+                return True
+        except Exception as exc:
+            logger.debug("[cloud189] _probe_is_folder skipped fid=%s err=%s", file_id, exc)
+        return None
 
     def _get_file_info(self, file_id: str) -> Optional[Dict[str, Any]]:
         try:

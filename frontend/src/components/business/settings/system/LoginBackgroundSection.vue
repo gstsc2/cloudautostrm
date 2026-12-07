@@ -14,6 +14,8 @@ import {
 import { Button } from '@/components/ui/button'
 import { SettingCard } from '@/components/ui/setting-card'
 import { useToast } from '@/composables/useToast'
+import { TASK_WRITE } from '@/constants/permissions'
+import { useAuthStore } from '@/stores/auth'
 import {
   fetchLoginBackgroundConfig,
   previewLoginBackground,
@@ -23,6 +25,8 @@ import {
 } from '@/api/systemSettings'
 
 const { toast } = useToast()
+const auth = useAuthStore()
+const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 
 const loading = ref(false)
 const saving = ref(false)
@@ -245,7 +249,7 @@ onMounted(() => {
             </button>
           </div>
           <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
-            切换榜单分类后请点击底部「保存设置」立即生效；海报通过站内 <code>/api/media/proxy-image</code> 代理并自动缓存 6 小时。
+            切换榜单分类后请点击底部「保存登录页外观」立即生效；海报通过站内 <code>/api/media/proxy-image</code> 代理并自动缓存 6 小时。
           </p>
         </div>
 
@@ -352,12 +356,12 @@ onMounted(() => {
 
       <template #footer>
         <div class="flex flex-wrap items-center gap-2">
-          <Button :disabled="saving || loading" @click="save">
+          <Button :disabled="!canWrite || saving || loading" @click="save">
             <Loader2 v-if="saving" class="mr-2 h-4 w-4 animate-spin" />
             <Save v-else class="mr-2 h-4 w-4" />
             保存登录页外观
           </Button>
-          <Button variant="outline" :disabled="saving || loading" @click="resetDefaults">
+          <Button variant="outline" :disabled="!canWrite || saving || loading" @click="resetDefaults">
             <RotateCcw class="mr-1.5 h-3.5 w-3.5" />
             恢复默认（豆瓣热门电影）
           </Button>

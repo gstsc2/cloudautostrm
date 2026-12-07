@@ -30,6 +30,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
 
     DRIVE_TYPE = "quark"
     DRIVE_NAME = "夸克网盘"
+    SIGN_IN_NOTE = "需手机 App Cookie 参数（kps/sign/vcode），网页扫码 Cookie 暂不支持签到"
     CONFIG_FORMAT = "raw"
     supports_move: bool = True
     # R2-149 / R2-151: 夸克删除进原生回收站，且支持面板内回收站列表与还原
@@ -179,6 +180,10 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         self._save_task_contexts: dict[str, dict[str, Any]] = {}
         self._tv_refresh_lock = threading.Lock()
         self.last_init_error: str | None = None
+        import requests as _requests
+
+        self._session = _requests.Session()
+        self._apply_proxy_to_session(self._session)
 
     @staticmethod
     def _parse_int_code(value: Any) -> int | None:
@@ -340,6 +345,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
         access_token: str = "",
+        session: Any = None,
     ) -> dict[str, Any]:
         import requests
 
@@ -358,7 +364,8 @@ class QuarkAdapter(BaseCloudDriveAdapter):
             "x-pan-token": token,
             "x-pan-client-id": cls.TV_CLIENT_ID,
         }
-        response = requests.request(
+        requester = session.request if session is not None else requests.request
+        response = requester(
             method.upper(),
             f"{cls.TV_API_BASE_URL}{pathname}",
             headers=headers,
@@ -389,7 +396,14 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         raise RuntimeError("TV 登录接口响应格式错误")
 
     @classmethod
-    def _tv_exchange_token(cls, *, device_id: str, value: str, is_refresh: bool) -> dict[str, Any]:
+    def _tv_exchange_token(
+        cls,
+        *,
+        device_id: str,
+        value: str,
+        is_refresh: bool,
+        session: Any = None,
+    ) -> dict[str, Any]:
         import requests
 
         pathname = "/token"
@@ -400,7 +414,8 @@ class QuarkAdapter(BaseCloudDriveAdapter):
             body["refresh_token"] = value
         else:
             body["code"] = value
-        response = requests.post(
+        post_fn = session.post if session is not None else requests.post
+        response = post_fn(
             f"{cls.TV_CODE_API_BASE_URL}{pathname}",
             json=body,
             timeout=30,
@@ -854,7 +869,12 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                     raise RuntimeError(self.last_init_error)
                 device_id = self.device_id or self._ensure_tv_device_id(self.config)
                 try:
-                    token_data = self._tv_exchange_token(device_id=device_id, value=self.refresh_token, is_refresh=True)
+                    token_data = self._tv_exchange_token(
+                        device_id=device_id,
+                        value=self.refresh_token,
+                        is_refresh=True,
+                        session=getattr(self, "_session", None),
+                    )
                 except Exception as exc:
                     self.last_init_error = "TV 令牌已失效，请重新扫码"
                     raise RuntimeError(self.last_init_error) from exc
@@ -960,6 +980,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                 response = self._request_with_retry(
                     method,
                     req_url,
+                    session=getattr(self, "_session", None),
                     attempts=max_retries + 1,
                     retry_on=(429, 500, 502, 503, 504),
                     backoff=tuple(self.RETRY_BACKOFF_SECONDS),
@@ -1726,6 +1747,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
     def _tv_file_api_with_refresh(self, *, method_param: str, fid: str) -> Dict[str, Any]:
         """调用夸克 TV OpenAPI `/file`（`method=download` 或 `method=streaming`），令牌过期自动续期重试一次。"""
         device_id, access_token = self._ensure_tv_access_token(force_refresh=False)
+        tv_sess = getattr(self, "_session", None)
         try:
             return self._tv_api_request(
                 "GET",
@@ -1733,6 +1755,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                 device_id=device_id,
                 access_token=access_token,
                 params={"method": method_param, "fid": fid},
+                session=tv_sess,
             )
         except Exception as first_exc:
             msg = str(first_exc).lower()
@@ -1769,6 +1792,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                 device_id=device_id,
                 access_token=access_token,
                 params={"method": method_param, "fid": fid},
+                session=tv_sess,
             )
 
     def tv_get_download_info(self, file_id: str) -> Dict[str, Any]:

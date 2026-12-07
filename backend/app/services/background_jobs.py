@@ -46,6 +46,7 @@ _DEFAULT_NAMESPACE_META: dict[str, tuple[str, str]] = {
     "tmdb_refresh": ("normal", "TMDB 缓存刷新"),
     "three_way_reconcile": ("low", "三方对账扫描"),
     "strm_prefix_audit": ("low", "STRM 前缀审计"),
+    "strm_platform_migrate": ("low", "跨平台 STRM 与元数据迁移"),
     "monitor_renumber": ("normal", "综艺重编号"),
     "lsdir_scan": ("low", "网盘目录缓存扫盘"),
     "lsdir_batch_refresh": ("low", "批量目录缓存刷新"),

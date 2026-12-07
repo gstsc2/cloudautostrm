@@ -173,27 +173,18 @@ loadData()
       </button>
     </div>
 
-    <!-- View tabs (segmented pill) -->
-    <div class="mb-4 flex overflow-x-auto overscroll-x-contain">
-      <div class="inline-flex gap-1 rounded-2xl border border-[hsl(var(--border)/.6)] bg-[hsl(var(--muted))]/40 p-1 backdrop-blur">
-        <button
-          v-for="v in views"
-          :key="v.key"
-          class="flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-sm font-medium transition-all"
-          :class="view === v.key
-            ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-sm'
-            : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-          @click="switchView(v.key)"
-        >
-          <component :is="v.icon" class="h-3.5 w-3.5" />
-          {{ v.label }}
-        </button>
-      </div>
-    </div>
-
-    <!-- Filter bar -->
+    <!-- Filter bar（视图筛选收敛至工具栏下拉框，消除三级嵌套 Tab） -->
     <div class="mb-4 flex flex-wrap items-center gap-2.5">
-      <div class="relative w-full sm:w-72">
+      <select
+        :value="view"
+        aria-label="按分类筛选审计日志"
+        class="h-9 rounded-full border border-[hsl(var(--border)/.6)] bg-[hsl(var(--card)/.6)] px-3 text-xs font-medium text-[hsl(var(--foreground))] outline-none"
+        @change="switchView(($event.target as HTMLSelectElement).value as any)"
+      >
+        <option v-for="v in views" :key="v.key" :value="v.key">{{ v.label }}</option>
+      </select>
+
+      <div class="relative w-full sm:w-64">
         <Search class="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
         <input
           v-model="query.q"

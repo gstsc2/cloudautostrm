@@ -49,9 +49,11 @@ import {
 } from '@/api/organizeHub'
 import { useToast } from '@/composables/useToast'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
+import { TASK_WRITE } from '@/constants/permissions'
 import { formatBytes } from '@/lib/capacity'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatTime } from '@/lib/monitorOrganize'
+import { useAuthStore } from '@/stores/auth'
 import type {
   ManualOrganizeJobSnapshot,
   OrganizeBatchItem,
@@ -63,6 +65,8 @@ import type {
 
 const route = useRoute()
 const router = useRouter()
+const auth = useAuthStore()
+const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const { toast } = useToast()
 const { confirm: confirmDialog, prompt: promptDialog } = useConfirmDialog()
 
@@ -256,6 +260,8 @@ const activeJob = ref<ManualOrganizeJobSnapshot | null>(null)
 const jobElapsedSec = ref(0)
 const jobErrorMessage = ref<string | null>(null)
 let jobPollTimer: ReturnType<typeof setInterval> | null = null
+let jobPollInFlight = false
+let jobPollAbort: AbortController | null = null
 let jobStartedAtMs = 0
 
 const jobRunning = computed(() => Boolean(activeJob.value && !activeJob.value.finished))
@@ -270,24 +276,41 @@ function stopJobPolling() {
     clearInterval(jobPollTimer)
     jobPollTimer = null
   }
+  if (jobPollAbort) {
+    jobPollAbort.abort()
+    jobPollAbort = null
+  }
+  jobPollInFlight = false
 }
 
 function startJobPolling(job: ManualOrganizeJobSnapshot) {
   stopJobPolling()
+  if (pageDisposed) return
   activeJob.value = job
   jobErrorMessage.value = job.error || null
   jobStartedAtMs = job.started_at ? Date.parse(job.started_at) || Date.now() : Date.now()
   jobElapsedSec.value = Math.max(0, Math.floor((Date.now() - jobStartedAtMs) / 1000))
   if (job.finished) return
 
+  const pollStartedMono = Date.now()
+  const MAX_POLL_DURATION_MS = 60 * 60 * 1000
   jobPollTimer = setInterval(async () => {
-    if (!activeJob.value) {
+    if (pageDisposed || !activeJob.value) {
       stopJobPolling()
       return
     }
+    if (Date.now() - pollStartedMono > MAX_POLL_DURATION_MS) {
+      stopJobPolling()
+      return
+    }
+    if (jobPollInFlight) return
+    jobPollInFlight = true
+    const controller = new AbortController()
+    jobPollAbort = controller
     jobElapsedSec.value = Math.max(0, Math.floor((Date.now() - jobStartedAtMs) / 1000))
     try {
-      const snap = await fetchManualOrganizeJob(activeJob.value.job_id)
+      const snap = await fetchManualOrganizeJob(activeJob.value.job_id, controller.signal)
+      if (pageDisposed || controller.signal.aborted) return
       activeJob.value = snap
       if (snap.finished) {
         stopJobPolling()
@@ -307,7 +330,14 @@ function startJobPolling(job: ManualOrganizeJobSnapshot) {
         }
       }
     } catch {
-      stopJobPolling()
+      if (!pageDisposed && !controller.signal.aborted) {
+        stopJobPolling()
+      }
+    } finally {
+      if (jobPollAbort === controller) {
+        jobPollAbort = null
+      }
+      jobPollInFlight = false
     }
   }, 1200)
 }
@@ -727,7 +757,7 @@ onUnmounted(() => {
   <div class="min-h-full">
     <PageHeader
       title="文件管理"
-      subtitle="统一管理 8 大网盘与授权本地媒体目录——支持文件夹一键整理/刮削、自定义模板与综艺重编、大目录自动后台进度与一键回滚"
+      subtitle="统一浏览多网盘与授权本地目录——支持可视化整理/刮削、综艺重编、大目录后台进度，误操作可在工具栏「整理历史 / 回滚」一键还原"
       :icon="FolderOpen"
     />
 
@@ -749,12 +779,6 @@ onUnmounted(() => {
           cancel-label="安全停止"
           @cancel="handleCancelActiveJob"
         />
-
-        <!-- 定位说明条 -->
-        <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3.5 py-2 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] shadow-2xs">
-          <span class="font-semibold text-[hsl(var(--foreground))]">工作台说明：</span>
-          支持对<strong>云盘与本地目录/文件</strong>直接点「整理」（可视化选目的目录、自选命名模板/综艺按发布时间重编，大目录自动后台执行）或点「刮削」（可搜 TMDB 强绑定一键刮整部剧/季文件夹）；误整理随时点右上角「整理历史 / 回滚」一键还原。
-        </div>
 
         <!-- 存储源切换 + 缓存新鲜度 + 操作 -->
         <div class="glass-card p-3.5 space-y-3">
@@ -839,7 +863,7 @@ onUnmounted(() => {
                 <History class="mr-1 h-3.5 w-3.5" />
                 整理历史 / 回滚
               </Button>
-              <Button variant="outline" size="sm" class="h-8 text-xs" :disabled="isDirWriteLocked" @click="handleMkdir">
+              <Button v-if="canWrite" variant="outline" size="sm" class="h-8 text-xs" :disabled="isDirWriteLocked" @click="handleMkdir">
                 <FolderPlus class="mr-1 h-3.5 w-3.5" />
                 新建文件夹
               </Button>
@@ -1052,7 +1076,7 @@ onUnmounted(() => {
                   </div>
                 </button>
               </div>
-              <div class="flex flex-wrap items-center gap-1.5 pl-6">
+              <div v-if="canWrite" class="flex flex-wrap items-center gap-1.5 pl-6">
                 <button
                   type="button"
                   class="inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-[hsl(var(--border))] px-2.5 py-1 text-xs font-medium hover:bg-[hsl(var(--accent))] active:scale-95 disabled:opacity-45"
@@ -1157,7 +1181,7 @@ onUnmounted(() => {
                   {{ entry.updated_at ? formatTime(entry.updated_at) : '-' }}
                 </td>
                 <td class="whitespace-nowrap px-3 py-2.5 text-right">
-                  <div class="inline-flex items-center gap-1">
+                  <div v-if="canWrite" class="inline-flex items-center gap-1">
                     <button
                       type="button"
                       class="rounded-lg border border-[hsl(var(--border))] px-2 py-1 text-[11px] hover:bg-[hsl(var(--accent))] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
@@ -1215,7 +1239,7 @@ onUnmounted(() => {
 
         <!-- 底部多选悬浮操作栏（文件 + 文件夹均可批量整理 / 刮削 / 三档删除） -->
         <div
-          v-if="selectedPaths.length > 0"
+          v-if="canWrite && selectedPaths.length > 0"
           class="fixed bottom-[calc(78px+env(safe-area-inset-bottom,0px))] left-1/2 z-40 flex w-[calc(100%-1.5rem)] max-w-xl -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-2xl border border-[hsl(var(--primary)/0.45)] bg-[hsl(var(--card)/0.95)] px-3.5 py-2 shadow-xl backdrop-blur-md md:bottom-6 md:w-auto md:max-w-none md:rounded-full md:px-4"
         >
           <span class="text-xs font-semibold">已选 {{ selectedPaths.length }} 项</span>

@@ -15,6 +15,7 @@ import {
   type PlaybackStats,
 } from '@/api/extensionsHub'
 import { Button } from '@/components/ui/button'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
 import { TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
@@ -24,6 +25,7 @@ import { useAuthStore } from '@/stores/auth'
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const { toast } = useToast()
+const { confirm: confirmDialog } = useConfirmDialog()
 
 const loading = ref(false)
 const playbackWindowHours = ref<number>(24)
@@ -86,7 +88,13 @@ async function handleIngestPlaybackLogs() {
 }
 
 async function handlePurgePlaybackRecords() {
-  if (!window.confirm('确定清理 30 天前的历史 302 播放遥测记录吗？')) return
+  const ok = await confirmDialog({
+    title: '确认清理 30 天前的播放遥测记录？',
+    description: '将删除超过 30 天的历史 302 播放遥测记录，不影响近 30 天统计。',
+    confirmText: '确认清理',
+    variant: 'destructive',
+  })
+  if (!ok) return
   try {
     const res = await purgePlaybackRecords(30)
     toast.success(`已清理 ${res.deleted} 条历史播放记录`)

@@ -4,9 +4,15 @@ import type { TaskItem } from '@/types/tasks'
 import type { ResolvedTaskAccount } from '@/utils/taskAccount'
 import { getDriveTypeLabel } from '@/utils/driveType'
 import { parseServerDate } from '@/lib/datetime'
+import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
+import { useAuthStore } from '@/stores/auth'
 import {
   Play, Pencil, Copy, Trash2, Power, FolderClosed, ShieldAlert, RefreshCw,
 } from 'lucide-vue-next'
+
+const auth = useAuthStore()
+const canWriteTask = computed(() => auth.permissions.includes(TASK_WRITE))
+const canRunTask = computed(() => auth.permissions.includes(TASK_RUN))
 
 const props = defineProps<{
   task: TaskItem
@@ -130,7 +136,7 @@ const accountLabel = computed(() => {
 })
 
 const preferredAccounts = computed<string[]>(() => {
-  const raw = (props.task.extra as any)?.preferred_accounts
+  const raw = props.task.extra?.preferred_accounts
   if (!Array.isArray(raw)) return []
   return raw.map((x) => String(x || '').trim()).filter(Boolean)
 })
@@ -165,15 +171,16 @@ const backupCount = computed(() => Math.max(0, (props.task.shareurls || []).filt
       />
       <button
         type="button"
-        class="min-w-0 truncate text-left text-sm font-medium text-[hsl(var(--foreground))] hover:text-[hsl(var(--primary))] cursor-pointer"
+        class="min-w-0 truncate text-left text-sm font-medium text-[hsl(var(--foreground))]"
+        :class="canWriteTask ? 'hover:text-[hsl(var(--primary))] cursor-pointer' : 'cursor-default'"
         :title="task.taskname"
-        @click="emit('edit', task)"
+        @click="canWriteTask && emit('edit', task)"
       >
         {{ task.taskname }}
       </button>
       <div class="flex shrink-0 items-center gap-1">
         <button
-          v-if="task.shareurl_ban"
+          v-if="task.shareurl_ban && canWriteTask"
           type="button"
           class="inline-flex items-center gap-0.5 rounded-full bg-red-500/15 px-1.5 py-0.5 text-[10px] font-medium text-red-500 hover:bg-red-500/25 cursor-pointer"
           :title="`失效：${task.shareurl_ban}（点击一键重搜换链）`"
@@ -279,6 +286,7 @@ const backupCount = computed(() => Math.max(0, (props.task.shareurls || []).filt
     <!-- 5. 快捷操作 -->
     <div class="flex shrink-0 items-center justify-end gap-1">
       <button
+        v-if="canRunTask"
         type="button"
         class="icon-action h-7 w-7 text-[hsl(var(--primary))] hover:bg-[hsl(var(--primary)/0.12)]"
         title="运行一次"
@@ -287,6 +295,7 @@ const backupCount = computed(() => Math.max(0, (props.task.shareurls || []).filt
         <Play class="h-3.5 w-3.5" />
       </button>
       <button
+        v-if="canWriteTask"
         type="button"
         class="icon-action h-7 w-7"
         title="编辑任务"
@@ -295,6 +304,7 @@ const backupCount = computed(() => Math.max(0, (props.task.shareurls || []).filt
         <Pencil class="h-3.5 w-3.5" />
       </button>
       <button
+        v-if="canWriteTask"
         type="button"
         class="icon-action h-7 w-7"
         :class="task.enabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-[hsl(var(--muted-foreground))]'"
@@ -304,6 +314,7 @@ const backupCount = computed(() => Math.max(0, (props.task.shareurls || []).filt
         <Power class="h-3.5 w-3.5" />
       </button>
       <button
+        v-if="canWriteTask"
         type="button"
         class="icon-action h-7 w-7"
         title="克隆任务"
@@ -312,6 +323,7 @@ const backupCount = computed(() => Math.max(0, (props.task.shareurls || []).filt
         <Copy class="h-3.5 w-3.5" />
       </button>
       <button
+        v-if="canWriteTask"
         type="button"
         class="icon-action h-7 w-7 text-red-500 hover:bg-red-500/10"
         title="删除任务"

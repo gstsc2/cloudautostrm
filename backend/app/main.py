@@ -146,6 +146,13 @@ def create_app(app_role: str | None = None) -> FastAPI:
                 await shutdown_stream_proxy_client()
             except Exception as e:
                 logger.debug("播放面流式代理异步客户端关闭异常: %s", e)
+            # m-05: 播放面进程 (:8001) 停机同步收口后台作业引擎（Webhook/边缘告警线程），防止非优雅残留
+            try:
+                from app.services.background_jobs import background_job_manager
+
+                background_job_manager.shutdown(wait_seconds=3.0)
+            except Exception as e:
+                logger.debug("播放面后台作业管理器关闭异常: %s", e)
             return
 
         _run_db_migrations_if_needed()

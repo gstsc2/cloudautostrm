@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, reactive, computed, watch, onMounted } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { fetchDL302Config } from '@/api/dl302'
 import { Button } from '@/components/ui/button'
@@ -42,6 +42,11 @@ import {
   ChevronDown,
   Zap,
   Activity,
+  LayoutGrid,
+  Table2,
+  Upload,
+  SlidersHorizontal,
+  Globe,
 } from 'lucide-vue-next'
 import { useDriveAccountsQuery, useDriveTypesQuery, useDriveAccountProbeSchedulerQuery, useDriveAccountLsdirCacheStatusQuery } from '@/hooks/queries/extensions'
 import {
@@ -53,10 +58,14 @@ import {
   usePatchDriveAccountProbeSchedulerMutation,
 } from '@/hooks/mutations/extensions'
 import {
+  batchDriveAccountAction,
+  batchRefreshDriveLsdirCache,
   deleteDriveAccount,
+  fetchBulkDriveProbeStatus,
   fetchDriveAccountReferences,
   getDriveAccountSignInJob,
   probeDriveAccount,
+  refreshDriveAccountProfilesAsync,
   setDriveAccountStatus,
   signInDriveAccount,
   startDriveAccountOpenToken,
@@ -66,8 +75,8 @@ import { fetchOperationLogs, type OperationLogItem } from '@/api/opsCenter'
 import { useQueryClient } from '@tanstack/vue-query'
 import { useToast } from '@/composables/useToast'
 import { useAuthStore } from '@/stores/auth'
-import { DRIVE_ACCOUNT_WRITE } from '@/constants/permissions'
-import { parseAuthChallenge, extractErrorMessage, supportsFullQrcodeAuth, supportsQrcodeAuth, supportsSmsLoginAuth, supportsTvQrcodeAuth } from '@/lib/driveAuth'
+import { DRIVE_ACCOUNT_WRITE, TASK_READ } from '@/constants/permissions'
+import { parseAuthChallenge, extractErrorMessage, supportsDriveSignIn, supportsFullQrcodeAuth, supportsQrcodeAuth, supportsSmsLoginAuth, supportsTvQrcodeAuth } from '@/lib/driveAuth'
 import { formatBytes, formatPercent, formatDateTime } from '@/lib/capacity'
 import { isLsdirRefreshActive, lsdirRefreshBadge } from '@/lib/lsdirCache'
 import { validateCrontab5, validateTimezone } from '@/lib/cron'
@@ -76,12 +85,19 @@ import DriveAccountSheet from './DriveAccountSheet.vue'
 import DriveAccountAuthDialog from './DriveAccountAuthDialog.vue'
 import Cloud115LifeDialog from './Cloud115LifeDialog.vue'
 import DriveFileTrashDialog from './DriveFileTrashDialog.vue'
-import type { DriveAccountItem, DriveAccountAuthChallenge, DriveAccountLsdirCacheStatus } from '@/types/extensions'
+import DriveBulkImportModal from './DriveBulkImportModal.vue'
+import DriveBatchRoutingModal from './DriveBatchRoutingModal.vue'
+import type { BulkDriveProbeStatus, DriveAccountItem, DriveAccountAuthChallenge, DriveAccountLsdirCacheStatus } from '@/types/extensions'
 
 const router = useRouter()
 const { toast } = useToast()
 const strmGlobalEnabled = ref<boolean | null>(null)
+const queryClient = useQueryClient()
+const auth = useAuthStore()
+const canWrite = computed(() => auth.permissions.includes(DRIVE_ACCOUNT_WRITE))
+const canReadTask = computed(() => auth.permissions.includes(TASK_READ))
 onMounted(() => {
+  if (!canReadTask.value) return
   fetchDL302Config()
     .then((cfg) => {
       strmGlobalEnabled.value = Boolean(cfg?.strm_enabled)
@@ -98,9 +114,6 @@ function openFileTrashDialog(account: DriveAccountItem) {
   fileTrashDialog.account = account
   fileTrashDialog.open = true
 }
-const queryClient = useQueryClient()
-const auth = useAuthStore()
-const canWrite = computed(() => auth.permissions.includes(DRIVE_ACCOUNT_WRITE))
 
 const { data: accounts, isLoading, isFetching, refetch: refetchAccounts } = useDriveAccountsQuery()
 const { data: driveTypes } = useDriveTypesQuery()
@@ -179,7 +192,7 @@ const diagDialog = reactive({
 
 async function loadDiagLogs() {
   const account = diagDialog.account
-  if (!account) return
+  if (!account || !canReadTask.value) return
   diagDialog.loading = true
   try {
     const params: Parameters<typeof fetchOperationLogs>[0] = {
@@ -225,6 +238,7 @@ function changeDiagFilter(next: AccountLogFilter) {
 }
 
 function jumpToAllDriveLogs(account?: DriveAccountItem | null) {
+  if (!canReadTask.value) return
   diagDialog.open = false
   const query: Record<string, string> = { tab: 'logs', module: 'drive_account' }
   if (account) {
@@ -240,6 +254,7 @@ const schedulerForm = reactive({
   crontab: '0 4 * * *',
   timezone: 'Asia/Shanghai',
   enabled_only: true,
+  sign_in_enabled: false,
 })
 const schedulerSaving = ref(false)
 
@@ -252,23 +267,179 @@ watch(
     schedulerForm.crontab = String(val.crontab || '0 4 * * *')
     schedulerForm.timezone = String(val.timezone || 'Asia/Shanghai')
     schedulerForm.enabled_only = Boolean(val.enabled_only)
+    schedulerForm.sign_in_enabled = Boolean(val.sign_in_enabled)
   },
   { immediate: true },
 )
 
-// --- Filters ---
+// --- Filters & v2.54.0 Multi-Account Scale View/Batch Ops ---
 const filters = reactive({
   keyword: '',
   drive_type: '',
   status: 'all' as 'all' | 'enabled' | 'disabled',
+  health: 'all' as 'all' | 'active' | 'error' | 'cooldown' | 'unprobed',
+  group: '',
   warnings_only: false,
+})
+
+const viewMode = ref<'cards' | 'table'>('cards')
+const userChoseView = ref(false)
+const selectedIds = ref<number[]>([])
+const bulkImportOpen = ref(false)
+const batchRoutingOpen = ref(false)
+const batchBusy = ref(false)
+const bulkProbe = ref<BulkDriveProbeStatus | null>(null)
+let bulkProbeTimer: ReturnType<typeof setInterval> | null = null
+let bulkProbePolling = false
+let bulkProbeAbort: AbortController | null = null
+let bulkProbeAttempts = 0
+
+function stopBulkProbePolling() {
+  if (bulkProbeTimer) {
+    clearInterval(bulkProbeTimer)
+    bulkProbeTimer = null
+  }
+  if (bulkProbeAbort) {
+    bulkProbeAbort.abort()
+    bulkProbeAbort = null
+  }
+  bulkProbeAttempts = 0
+}
+
+async function pollBulkProbeOnce() {
+  if (sectionDisposed || bulkProbePolling) return
+  if (bulkProbeAttempts >= 300) {
+    stopBulkProbePolling()
+    return
+  }
+  bulkProbeAttempts += 1
+  bulkProbePolling = true
+  const controller = new AbortController()
+  bulkProbeAbort = controller
+  try {
+    const st = await fetchBulkDriveProbeStatus(controller.signal)
+    if (sectionDisposed) return
+    const wasRunning = Boolean(bulkProbe.value?.running)
+    bulkProbe.value = st
+    if (!st.running) {
+      stopBulkProbePolling()
+      if (wasRunning) {
+        invalidateAccounts()
+        if (st.message) toast.success(st.message)
+      }
+    }
+  } catch (e: any) {
+    if (sectionDisposed || controller.signal.aborted || e?.code === 'ERR_CANCELED') return
+    stopBulkProbePolling()
+  } finally {
+    if (bulkProbeAbort === controller) bulkProbeAbort = null
+    bulkProbePolling = false
+  }
+}
+
+function startBulkProbePolling() {
+  stopBulkProbePolling()
+  if (sectionDisposed) return
+  bulkProbeTimer = setInterval(() => {
+    void pollBulkProbeOnce()
+  }, 2000)
+}
+
+let sectionDisposed = false
+const signInPollControllers = new Set<AbortController>()
+
+onMounted(() => {
+  sectionDisposed = false
+  void fetchBulkDriveProbeStatus()
+    .then((st) => {
+      if (sectionDisposed) return
+      if (st?.running) {
+        bulkProbe.value = st
+        startBulkProbePolling()
+      }
+    })
+    .catch(() => undefined)
+})
+
+onBeforeUnmount(() => {
+  sectionDisposed = true
+  stopBulkProbePolling()
+  for (const ctrl of signInPollControllers) {
+    ctrl.abort()
+  }
+  signInPollControllers.clear()
 })
 
 const driveTypesList = computed(() => driveTypes.value || [])
 const accountList = computed(() => accounts.value || [])
 
+// 超过 12 个账号时自动切至紧凑表格视图（仍允许用户随时手动切回卡片）
+watch(
+  () => accountList.value.length,
+  (len) => {
+    if (!userChoseView.value && len >= 12) {
+      viewMode.value = 'table'
+    }
+  },
+  { immediate: true },
+)
+
+const availableGroups = computed(() => {
+  const set = new Set<string>()
+  for (const item of accountList.value) {
+    const g = String(item.account_group || item.config?.account_group || '').trim()
+    if (g) set.add(g)
+  }
+  return Array.from(set).sort()
+})
+
+function setViewMode(mode: 'cards' | 'table') {
+  userChoseView.value = true
+  viewMode.value = mode
+}
+
+function toggleSelectAccount(id: number) {
+  if (selectedIds.value.includes(id)) {
+    selectedIds.value = selectedIds.value.filter((x) => x !== id)
+  } else {
+    selectedIds.value = [...selectedIds.value, id]
+  }
+}
+
+function toggleSelectAllFiltered() {
+  const fids = filteredAccounts.value.map((a) => a.id)
+  if (!fids.length) return
+  const allSelected = fids.every((id) => selectedIds.value.includes(id))
+  if (allSelected) {
+    selectedIds.value = selectedIds.value.filter((id) => !fids.includes(id))
+  } else {
+    selectedIds.value = Array.from(new Set([...selectedIds.value, ...fids]))
+  }
+}
+
+function isAccountCooling(account: DriveAccountItem): boolean {
+  if (account.dl2_in_cooldown || account.dl2_quota_exhausted) return true
+  return Boolean(formatCooldownLabel(account.cooldown_until))
+}
+
 function getDriveTypeName(code: string) {
   return driveTypesList.value.find((item) => item.code === code)?.drive_name || code
+}
+
+function getDriveTypeMeta(code: string) {
+  return driveTypesList.value.find((item) => item.code === code)
+}
+
+function canSignInAccount(account: DriveAccountItem): boolean {
+  if (typeof account.supports_sign_in === 'boolean') return account.supports_sign_in
+  const meta = getDriveTypeMeta(account.drive_type)
+  if (typeof meta?.supports_sign_in === 'boolean') return meta.supports_sign_in
+  return supportsDriveSignIn(account.drive_type)
+}
+
+function signInButtonTitle(account: DriveAccountItem): string {
+  const note = String(getDriveTypeMeta(account.drive_type)?.sign_in_note || '').trim()
+  return note ? `立即执行每日签到（${note}）` : '立即执行该网盘每日签到'
 }
 
 function isWarning(account: DriveAccountItem) {
@@ -280,7 +451,7 @@ const filteredAccounts = computed(() =>
     const kw = filters.keyword.trim().toLowerCase()
     const matchesKeyword =
       !kw ||
-      [item.name, item.profile?.nickname, item.profile?.username].some((v) =>
+      [item.name, item.profile?.nickname, item.profile?.username, item.account_group].some((v) =>
         String(v || '').toLowerCase().includes(kw),
       )
     const matchesDrive = !filters.drive_type || item.drive_type === filters.drive_type
@@ -288,10 +459,24 @@ const filteredAccounts = computed(() =>
       filters.status === 'all' ||
       (filters.status === 'enabled' && item.enabled) ||
       (filters.status === 'disabled' && !item.enabled)
+    const rt = String(item.runtime_status || '').trim().toLowerCase()
+    const matchesHealth =
+      filters.health === 'all' ||
+      (filters.health === 'active' && item.enabled && rt === 'active' && !isAccountCooling(item)) ||
+      (filters.health === 'error' && (rt === 'error' || rt === 'inactive')) ||
+      (filters.health === 'cooldown' && isAccountCooling(item)) ||
+      (filters.health === 'unprobed' && !rt)
+    const grp = String(item.account_group || item.config?.account_group || '').trim()
+    const matchesGroup = !filters.group || grp === filters.group
     const matchesWarning = !filters.warnings_only || isWarning(item)
-    return matchesKeyword && matchesDrive && matchesStatus && matchesWarning
+    return matchesKeyword && matchesDrive && matchesStatus && matchesHealth && matchesGroup && matchesWarning
   }),
 )
+
+const allFilteredSelected = computed(() => {
+  if (!filteredAccounts.value.length) return false
+  return filteredAccounts.value.every((a) => selectedIds.value.includes(a.id))
+})
 
 const summary = computed(() => ({
   account_count: accountList.value.length,
@@ -622,14 +807,16 @@ async function confirmDelete() {
     return
   }
   deleting.value = true
+  const deletedId = deletingAccount.value.id
   try {
-    const res = await deleteDriveAccount(deletingAccount.value.id, deleteRefsTotal.value > 0 && deleteForceConfirm.value)
+    const res = await deleteDriveAccount(deletedId, deleteRefsTotal.value > 0 && deleteForceConfirm.value)
     const disabledMap = res?.disabled || {}
     const disabledText = Object.entries(disabledMap)
       .filter(([, n]) => n > 0)
       .map(([k, n]) => `${n} 个${k}`)
       .join('、')
     toast.success(disabledText ? `账号已删除，并已自动停用 ${disabledText}` : '账号已删除')
+    selectedIds.value = selectedIds.value.filter((id) => id !== deletedId)
     deleteDialogOpen.value = false
     deletingAccount.value = null
     invalidateAccounts()
@@ -748,7 +935,12 @@ async function handleProbe(account: DriveAccountItem) {
 }
 
 // --- Toggle status (with auth challenge handling) ---
+const togglingIds = ref<Set<number>>(new Set())
 async function handleToggleStatus(account: DriveAccountItem) {
+  if (togglingIds.value.has(account.id)) return
+  const nextAdd = new Set(togglingIds.value)
+  nextAdd.add(account.id)
+  togglingIds.value = nextAdd
   const newEnabled = !account.enabled
   try {
     await setDriveAccountStatus(account.id, newEnabled, { silentToast: true })
@@ -763,6 +955,10 @@ async function handleToggleStatus(account: DriveAccountItem) {
       return
     }
     toast.error(extractErrorMessage(e))
+  } finally {
+    const nextDel = new Set(togglingIds.value)
+    nextDel.delete(account.id)
+    togglingIds.value = nextDel
   }
 }
 
@@ -776,16 +972,36 @@ async function handleSetDefault(account: DriveAccountItem) {
   }
 }
 
-// --- Sign in (async job polling) ---
+// --- Sign in (async job polling with disposed + AbortController + timeout cap) ---
 async function handleSignIn(account: DriveAccountItem) {
   signingIds.value = new Set(signingIds.value).add(account.id)
+  const controller = new AbortController()
+  signInPollControllers.add(controller)
   try {
     const result = await signInDriveAccount(account.id, { silentToast: true })
+    if (sectionDisposed || controller.signal.aborted) return
     if (result?.async && result?.job_id) {
       toast.info('签到任务已提交，后台执行中')
-      for (;;) {
-        await new Promise((resolve) => window.setTimeout(resolve, 1500))
-        const job = await getDriveAccountSignInJob(String(result.job_id))
+      const MAX_POLL_ATTEMPTS = 60
+      for (let attempt = 0; attempt < MAX_POLL_ATTEMPTS; attempt += 1) {
+        await new Promise<void>((resolve) => {
+          if (sectionDisposed || controller.signal.aborted) {
+            resolve()
+            return
+          }
+          const timer = window.setTimeout(() => {
+            controller.signal.removeEventListener('abort', onAbort)
+            resolve()
+          }, 1500)
+          const onAbort = () => {
+            window.clearTimeout(timer)
+            resolve()
+          }
+          controller.signal.addEventListener('abort', onAbort, { once: true })
+        })
+        if (sectionDisposed || controller.signal.aborted) return
+        const job = await getDriveAccountSignInJob(String(result.job_id), controller.signal)
+        if (sectionDisposed || controller.signal.aborted) return
         const status = String(job?.status ?? '')
         if (status === 'pending' || status === 'running') continue
         if (status === 'succeeded') {
@@ -796,25 +1012,75 @@ async function handleSignIn(account: DriveAccountItem) {
         }
         throw new Error(String(job?.message ?? job?.error?.message ?? '签到失败'))
       }
+      toast.info('签到任务仍在后台执行，请稍后刷新查看最新状态')
+      return
     }
     toast.success(result?.message ? String(result.message) : '签到成功')
     invalidateAccounts()
-  } catch (e) {
+  } catch (e: any) {
+    if (sectionDisposed || controller.signal.aborted || e?.code === 'ERR_CANCELED' || e?.name === 'CanceledError') {
+      return
+    }
     toast.error(extractErrorMessage(e, '签到失败'))
   } finally {
+    signInPollControllers.delete(controller)
     const next = new Set(signingIds.value)
     next.delete(account.id)
     signingIds.value = next
   }
 }
 
-// --- Refresh all profiles ---
+// --- Refresh all profiles (v2.54.0: 异步探测防 40+ 账号 504 超时) ---
 async function handleRefreshProfiles() {
+  if (bulkProbe.value?.running) {
+    toast.info('后台批量探测正在运行中，请稍候')
+    return
+  }
   try {
-    await refreshProfilesMutation.mutateAsync()
-    toast.success('全部账号容量快照已刷新')
+    const res = await refreshDriveAccountProfilesAsync()
+    bulkProbe.value = res
+    if (res.running) {
+      toast.info(`已启动后台异步探测（共 ${res.total} 个账号），完成后自动刷新列表`)
+      startBulkProbePolling()
+    } else {
+      invalidateAccounts()
+      toast.success(res.message || '账号状态探测完成')
+    }
   } catch (e) {
-    toast.error(extractErrorMessage(e, '刷新失败'))
+    toast.error(extractErrorMessage(e, '启动批量探测失败'))
+  }
+}
+
+async function handleBatchAction(action: 'enable' | 'disable' | 'probe' | 'refresh_cache') {
+  const ids = [...selectedIds.value]
+  if (!ids.length || !canWrite.value) return
+  batchBusy.value = true
+  try {
+    if (action === 'refresh_cache') {
+      const res = await batchRefreshDriveLsdirCache(ids, false)
+      toast.success(res.message || `已提交 ${ids.length} 个账号目录缓存刷新队列`)
+      invalidateCacheStatus()
+      return
+    }
+    const res = await batchDriveAccountAction({ account_ids: ids, action })
+    if (action === 'probe') {
+      bulkProbe.value = res as unknown as BulkDriveProbeStatus
+      if (res.running) {
+        toast.info(`已提交 ${ids.length} 个账号后台异步探测`)
+        startBulkProbePolling()
+      } else {
+        invalidateAccounts()
+        toast.success(res.message || '选中账号探测完成')
+      }
+      return
+    }
+    toast.success(`已批量${action === 'enable' ? '启用' : '停用'} ${res.updated_count || 0} 个账号`)
+    selectedIds.value = []
+    invalidateAccounts()
+  } catch (e) {
+    toast.error(extractErrorMessage(e, '批量操作失败'))
+  } finally {
+    batchBusy.value = false
   }
 }
 
@@ -910,6 +1176,7 @@ async function saveScheduler() {
       crontab: cronCheck.normalized || schedulerForm.crontab,
       timezone: tzCheck.normalized || schedulerForm.timezone,
       enabled_only: schedulerForm.enabled_only,
+      sign_in_enabled: schedulerForm.sign_in_enabled,
     })
     toast.success('调度配置已保存')
   } catch (e) {
@@ -929,7 +1196,7 @@ async function saveScheduler() {
         <p class="mt-0.5 text-sm text-[hsl(var(--muted-foreground))]">管理已绑定的网盘账号、探测状态与自动调度</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <Button variant="outline" size="sm" @click="jumpToAllDriveLogs(null)">
+        <Button v-if="canReadTask" variant="outline" size="sm" @click="jumpToAllDriveLogs(null)">
           <ScrollText class="mr-1 h-4 w-4" />
           账号日志
         </Button>
@@ -937,15 +1204,42 @@ async function saveScheduler() {
           <RefreshCw class="mr-1 h-4 w-4" :class="{ 'animate-spin': isFetching }" />
           刷新列表
         </Button>
-        <Button variant="outline" size="sm" :disabled="refreshProfilesMutation.isPending.value" @click="handleRefreshProfiles">
-          <RotateCw class="mr-1 h-4 w-4" :class="{ 'animate-spin': refreshProfilesMutation.isPending.value }" />
-          刷新全部容量
+        <Button v-if="canWrite" variant="outline" size="sm" :disabled="Boolean(bulkProbe?.running) || refreshProfilesMutation.isPending.value" @click="handleRefreshProfiles">
+          <RotateCw class="mr-1 h-4 w-4" :class="{ 'animate-spin': Boolean(bulkProbe?.running) || refreshProfilesMutation.isPending.value }" />
+          {{ bulkProbe?.running ? `探测中 ${bulkProbe.done}/${bulkProbe.total}` : '异步探测全部' }}
+        </Button>
+        <Button v-if="canWrite" variant="outline" size="sm" @click="bulkImportOpen = true">
+          <Upload class="mr-1 h-4 w-4" />
+          批量导入
         </Button>
         <Button v-if="canWrite" size="sm" @click="openCreateSheet">
           <Plus class="mr-1 h-4 w-4" />
           添加账号
         </Button>
       </div>
+    </div>
+
+    <!-- v2.54.0: 后台异步批量探测进度条 -->
+    <div
+      v-if="bulkProbe && (bulkProbe.running || (bulkProbe.total > 0 && bulkProbe.done > 0 && bulkProbe.finished_at))"
+      class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border px-4 py-2.5 text-xs"
+      :class="bulkProbe.running ? 'border-sky-500/35 bg-sky-500/10 text-sky-800 dark:text-sky-200' : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'"
+    >
+      <div class="flex flex-wrap items-center gap-2 min-w-0">
+        <RotateCw v-if="bulkProbe.running" class="h-3.5 w-3.5 shrink-0 animate-spin" />
+        <span class="font-medium">{{ bulkProbe.message || `探测进度 ${bulkProbe.done}/${bulkProbe.total}` }}</span>
+        <span class="rounded-full bg-[hsl(var(--background)/0.65)] px-2 py-0.5 text-[11px] tabular-nums">
+          已完成 {{ bulkProbe.done }}/{{ bulkProbe.total }} · 异常 {{ bulkProbe.failed }}
+        </span>
+      </div>
+      <button
+        v-if="!bulkProbe.running"
+        type="button"
+        class="text-[11px] opacity-75 hover:opacity-100 cursor-pointer"
+        @click="bulkProbe = null"
+      >
+        关闭
+      </button>
     </div>
 
     <!-- v2.41.5: 跨页联动提醒（配好网盘目录但全局 STRM 必选总开关尚未开启） -->
@@ -999,15 +1293,33 @@ async function saveScheduler() {
       </div>
     </div>
 
-    <!-- Filters -->
-    <div class="mb-4 flex flex-wrap items-center gap-3">
-      <Input v-model="filters.keyword" placeholder="搜索账号名 / 昵称" class="w-full sm:w-56" />
+    <!-- Filters & View Switcher -->
+    <div class="mb-4 flex flex-wrap items-center gap-2.5">
+      <Input v-model="filters.keyword" placeholder="搜索账号名 / 昵称 / 分组" class="w-full sm:w-52" />
       <select
         v-model="filters.drive_type"
         class="h-9 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 text-sm text-[hsl(var(--foreground))] focus:outline-none focus:ring-1 focus:ring-[hsl(var(--ring))]"
       >
         <option value="">全部类型</option>
         <option v-for="item in driveTypesList" :key="item.code" :value="item.code">{{ item.drive_name }}</option>
+      </select>
+      <select
+        v-model="filters.health"
+        class="h-9 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 text-sm text-[hsl(var(--foreground))] focus:outline-none focus:ring-1 focus:ring-[hsl(var(--ring))]"
+      >
+        <option value="all">全部健康态</option>
+        <option value="active">在线正常</option>
+        <option value="error">异常 / 离线</option>
+        <option value="cooldown">冷却 / 达日限额</option>
+        <option value="unprobed">未探测</option>
+      </select>
+      <select
+        v-if="availableGroups.length"
+        v-model="filters.group"
+        class="h-9 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 text-sm text-[hsl(var(--foreground))] focus:outline-none focus:ring-1 focus:ring-[hsl(var(--ring))]"
+      >
+        <option value="">全部分组 ({{ availableGroups.length }})</option>
+        <option v-for="grp in availableGroups" :key="grp" :value="grp">{{ grp }}</option>
       </select>
       <div class="flex gap-1 rounded-md border border-[hsl(var(--border))] p-0.5">
         <button
@@ -1017,7 +1329,7 @@ async function saveScheduler() {
             { label: '禁用', value: 'disabled' },
           ]"
           :key="opt.value"
-          class="rounded px-3 py-1 text-sm transition-colors"
+          class="rounded px-2.5 py-1 text-xs sm:text-sm transition-colors cursor-pointer"
           :class="filters.status === opt.value
             ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))]'
             : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
@@ -1026,7 +1338,7 @@ async function saveScheduler() {
           {{ opt.label }}
         </button>
       </div>
-      <label class="flex cursor-pointer items-center gap-2 text-sm text-[hsl(var(--foreground))]">
+      <label class="flex cursor-pointer items-center gap-2 text-xs sm:text-sm text-[hsl(var(--foreground))]">
         <button
           class="relative h-5 w-9 rounded-full transition-colors"
           :class="filters.warnings_only ? 'bg-[hsl(var(--primary))]' : 'bg-[hsl(var(--muted))]'"
@@ -1036,6 +1348,63 @@ async function saveScheduler() {
         </button>
         仅看预警
       </label>
+      <div class="ml-auto flex items-center gap-1 rounded-md border border-[hsl(var(--border))] p-0.5">
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs transition-colors cursor-pointer"
+          :class="viewMode === 'cards' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))]' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+          @click="setViewMode('cards')"
+        >
+          <LayoutGrid class="h-3.5 w-3.5" />
+          卡片
+        </button>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs transition-colors cursor-pointer"
+          :class="viewMode === 'table' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))]' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+          @click="setViewMode('table')"
+        >
+          <Table2 class="h-3.5 w-3.5" />
+          紧凑表格
+        </button>
+      </div>
+    </div>
+
+    <!-- v2.54.0: 多选批量操作条 -->
+    <div
+      v-if="canWrite && (selectedIds.length > 0 || viewMode === 'table')"
+      class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[hsl(var(--primary)/0.3)] bg-[hsl(var(--primary)/0.06)] px-3.5 py-2 text-xs"
+    >
+      <div class="flex flex-wrap items-center gap-2">
+        <label class="inline-flex items-center gap-2 font-medium text-[hsl(var(--foreground))] cursor-pointer">
+          <input
+            type="checkbox"
+            :checked="allFilteredSelected"
+            class="h-4 w-4 rounded accent-[hsl(var(--primary))]"
+            @change="toggleSelectAllFiltered"
+          />
+          全选当前筛选 ({{ filteredAccounts.length }})
+        </label>
+        <span class="text-[hsl(var(--muted-foreground))]">已选 <b class="text-[hsl(var(--foreground))]">{{ selectedIds.length }}</b> 个</span>
+        <button
+          v-if="selectedIds.length"
+          type="button"
+          class="text-[11px] text-[hsl(var(--muted-foreground))] underline hover:text-[hsl(var(--foreground))] cursor-pointer"
+          @click="selectedIds = []"
+        >
+          清空勾选
+        </button>
+      </div>
+      <div v-if="selectedIds.length" class="flex flex-wrap items-center gap-1.5">
+        <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="batchBusy" @click="handleBatchAction('enable')">批量启用</Button>
+        <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="batchBusy" @click="handleBatchAction('disable')">批量停用</Button>
+        <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="batchBusy || Boolean(bulkProbe?.running)" @click="handleBatchAction('probe')">异步探测</Button>
+        <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="batchBusy" @click="handleBatchAction('refresh_cache')">刷目录缓存</Button>
+        <Button size="sm" class="h-7 px-2.5 text-xs" :disabled="batchBusy" @click="batchRoutingOpen = true">
+          <SlidersHorizontal class="mr-1 h-3 w-3" />
+          调权 / 限额 / 代理
+        </Button>
+      </div>
     </div>
 
     <!-- Probe scheduler -->
@@ -1046,7 +1415,10 @@ async function saveScheduler() {
           <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">自动探测 / 签到调度</h3>
         </div>
         <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-          按 Crontab 定时校验网盘 Cookie/令牌有效性、刷新可用容量快照，并对支持每日签到的网盘自动执行签到；勾选「仅启用账号」可跳过已停用账号。
+          按 Crontab 定时校验网盘 Cookie/令牌有效性并刷新容量快照；「同时自动签到」默认关闭，按需开启后才会自动签到。
+        </p>
+        <p class="mt-1 text-[11px] text-[hsl(var(--muted-foreground)/0.85)]">
+          支持签到：天翼 189、移动 139、百度、夸克（需手机 App kps/sign/vcode 参数）；不支持签到：115、UC、阿里、123、光鸭、迅雷（自动跳过）。
         </p>
       </div>
       <div v-if="schedulerLoading" class="flex flex-wrap gap-3">
@@ -1056,6 +1428,9 @@ async function saveScheduler() {
       <div v-else class="flex flex-wrap items-center gap-4">
         <label class="flex cursor-pointer items-center gap-2 text-sm text-[hsl(var(--foreground))]">
           <button
+            type="button"
+            role="switch"
+            :aria-checked="schedulerForm.enabled"
             class="relative h-5 w-9 rounded-full transition-colors"
             :class="schedulerForm.enabled ? 'bg-[hsl(var(--primary))]' : 'bg-[hsl(var(--muted))]'"
             @click="schedulerForm.enabled = !schedulerForm.enabled"
@@ -1085,6 +1460,9 @@ async function saveScheduler() {
         </div>
         <label class="flex cursor-pointer items-center gap-2 text-sm text-[hsl(var(--foreground))]">
           <button
+            type="button"
+            role="switch"
+            :aria-checked="schedulerForm.enabled_only"
             class="relative h-5 w-9 rounded-full transition-colors"
             :class="schedulerForm.enabled_only ? 'bg-[hsl(var(--primary))]' : 'bg-[hsl(var(--muted))]'"
             @click="schedulerForm.enabled_only = !schedulerForm.enabled_only"
@@ -1092,6 +1470,25 @@ async function saveScheduler() {
             <span class="absolute top-0.5 h-4 w-4 rounded-full bg-white transition-transform" :class="schedulerForm.enabled_only ? 'left-[18px]' : 'left-0.5'" />
           </button>
           仅启用账号
+        </label>
+        <label
+          class="flex cursor-pointer items-center gap-2 text-sm text-[hsl(var(--foreground))]"
+          title="默认关闭；开启后会在定时探测在线账号时顺带对支持签到的网盘（天翼/移动/百度/夸克 App 参数）执行每日签到"
+        >
+          <button
+            type="button"
+            role="switch"
+            :aria-checked="schedulerForm.sign_in_enabled"
+            class="relative h-5 w-9 rounded-full transition-colors"
+            :class="schedulerForm.sign_in_enabled ? 'bg-[hsl(var(--primary))]' : 'bg-[hsl(var(--muted))]'"
+            @click="schedulerForm.sign_in_enabled = !schedulerForm.sign_in_enabled"
+          >
+            <span class="absolute top-0.5 h-4 w-4 rounded-full bg-white transition-transform" :class="schedulerForm.sign_in_enabled ? 'left-[18px]' : 'left-0.5'" />
+          </button>
+          <span>同时自动签到</span>
+          <span class="rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.55)] px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
+            默认关闭
+          </span>
         </label>
         <Button size="sm" :disabled="!canWrite || schedulerSaving" @click="saveScheduler">
           <Save class="mr-1 h-4 w-4" />
@@ -1122,16 +1519,210 @@ async function saveScheduler() {
       </Button>
     </div>
 
+    <!-- v2.54.0: 紧凑表格视图（数十个 115 / 123 账号高频运维首选） -->
+    <div v-else-if="viewMode === 'table'" class="overflow-x-auto rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card)/0.75)]">
+      <table class="w-full text-left text-xs">
+        <thead class="border-b border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.35)] text-[11px] text-[hsl(var(--muted-foreground))]">
+          <tr>
+            <th v-if="canWrite" class="w-9 px-3 py-2.5">
+              <input
+                type="checkbox"
+                :checked="allFilteredSelected"
+                class="h-3.5 w-3.5 rounded accent-[hsl(var(--primary))]"
+                @change="toggleSelectAllFiltered"
+              />
+            </th>
+            <th class="px-3 py-2.5">账号 / 网盘 / 分组</th>
+            <th class="px-3 py-2.5">运行态 / 冷却</th>
+            <th class="px-3 py-2.5">302 权重 / 限额 / 代理</th>
+            <th class="px-3 py-2.5">容量 / 缓存</th>
+            <th class="px-3 py-2.5 text-right">快捷操作</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-[hsl(var(--border)/0.45)]">
+          <tr
+            v-for="account in filteredAccounts"
+            :key="account.id"
+            class="transition-colors hover:bg-[hsl(var(--muted)/0.25)]"
+            :class="{ 'opacity-60': !account.enabled }"
+          >
+            <td v-if="canWrite" class="px-3 py-2.5 align-middle">
+              <input
+                type="checkbox"
+                :checked="selectedIds.includes(account.id)"
+                class="h-3.5 w-3.5 rounded accent-[hsl(var(--primary))]"
+                @change="toggleSelectAccount(account.id)"
+              />
+            </td>
+            <td class="px-3 py-2.5 align-middle">
+              <div class="flex items-center gap-2 min-w-[180px]">
+                <DriveIcon :code="account.drive_type" :name="getDriveTypeName(account.drive_type)" size="sm" />
+                <div class="min-w-0">
+                  <div class="flex flex-wrap items-center gap-1">
+                    <span class="truncate max-w-[160px] font-semibold text-[hsl(var(--foreground))]">{{ account.name }}</span>
+                    <span v-if="account.is_default" class="rounded-full bg-amber-400/15 px-1.5 py-0.5 text-[10px] text-amber-600 dark:text-amber-400">默认</span>
+                    <span
+                      v-if="account.account_group"
+                      class="rounded-full border border-[hsl(var(--primary)/0.3)] bg-[hsl(var(--primary)/0.08)] px-1.5 py-0.5 text-[10px] text-[hsl(var(--primary))]"
+                    >
+                      {{ account.account_group }}
+                    </span>
+                  </div>
+                  <div class="truncate max-w-[200px] text-[11px] text-[hsl(var(--muted-foreground))]">
+                    {{ getDriveTypeName(account.drive_type) }} · {{ account.profile?.nickname || account.profile?.username || '-' }}
+                  </div>
+                </div>
+              </div>
+            </td>
+            <td class="px-3 py-2.5 align-middle whitespace-nowrap">
+              <div class="flex items-center gap-1.5">
+                <span class="h-2 w-2 rounded-full" :class="getStatusMeta(account).dot" />
+                <span class="font-medium" :class="getStatusMeta(account).text">{{ getStatusMeta(account).label }}</span>
+              </div>
+              <div v-if="account.dl2_in_cooldown || account.dl2_quota_exhausted" class="mt-0.5 text-[10.5px] text-amber-600 dark:text-amber-400">
+                {{ account.dl2_quota_exhausted ? '今日配额已满' : `302 冷却 ${account.dl2_cooldown_remaining_s || 0}s` }}
+              </div>
+              <div v-else-if="account.last_error" class="mt-0.5 max-w-[180px] truncate text-[10.5px] text-rose-500" :title="account.last_error">
+                {{ account.last_error }}
+              </div>
+            </td>
+            <td class="px-3 py-2.5 align-middle whitespace-nowrap">
+              <div class="flex flex-wrap items-center gap-1 text-[11px] tabular-nums">
+                <span class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5">P{{ account.priority ?? 100 }}</span>
+                <span
+                  class="rounded px-1.5 py-0.5"
+                  :class="(account.dl2_weight ?? 100) === 0 ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300' : 'bg-sky-500/10 text-sky-700 dark:text-sky-300'"
+                >
+                  {{ (account.dl2_weight ?? 100) === 0 ? '仅备胎' : `W${account.dl2_weight ?? 100}` }}
+                </span>
+                <span v-if="(account.dl2_max_qps || 0) > 0" class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5">
+                  ≤{{ account.dl2_max_qps }} QPS
+                </span>
+                <span
+                  v-if="(account.dl2_daily_redirect_limit || 0) > 0 || (account.dl2_daily_redirects || 0) > 0"
+                  class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5"
+                  title="今日 302 分发次数 / 每日上限"
+                >
+                  今日 {{ account.dl2_daily_redirects || 0 }}<template v-if="(account.dl2_daily_redirect_limit || 0) > 0">/{{ account.dl2_daily_redirect_limit }}</template>
+                </span>
+              </div>
+              <div v-if="account.has_proxy" class="mt-0.5 inline-flex items-center gap-1 font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+                <Globe class="h-3 w-3" />
+                {{ account.proxy_url_masked || '独立代理' }}
+              </div>
+            </td>
+            <td class="px-3 py-2.5 align-middle whitespace-nowrap tabular-nums">
+              <div v-if="account.total_space && account.total_space > 0" class="text-[11px]">
+                {{ formatBytes(account.used_space || 0) }} / {{ formatBytes(account.total_space) }}
+                <span class="ml-1 text-[10px]" :class="isWarning(account) ? 'text-rose-500 font-semibold' : 'text-[hsl(var(--muted-foreground))]'">
+                  ({{ formatPercent(account.usage_ratio || 0) }})
+                </span>
+              </div>
+              <div v-else class="text-[11px] text-[hsl(var(--muted-foreground))]">容量未上报</div>
+              <div class="mt-0.5 text-[10.5px] text-[hsl(var(--muted-foreground))]">
+                缓存 {{ Number(account.lsdir_cache_file_total || 0).toLocaleString() }} 文件
+              </div>
+            </td>
+            <td class="px-3 py-2.5 align-middle text-right whitespace-nowrap">
+              <div class="inline-flex items-center gap-1">
+                <Button
+                  v-if="canWrite"
+                  size="sm"
+                  variant="ghost"
+                  class="h-7 px-2 text-xs"
+                  title="立即探测状态与容量"
+                  :disabled="probingIds.has(account.id)"
+                  @click="handleProbe(account)"
+                >
+                  <Radar class="h-3.5 w-3.5" :class="{ 'animate-spin': probingIds.has(account.id) }" />
+                </Button>
+                <Button
+                  v-if="canWrite && account.has_302_path"
+                  size="sm"
+                  variant="ghost"
+                  class="h-7 px-2 text-xs"
+                  title="刷新目录缓存"
+                  :disabled="cacheRefreshingIds.has(account.id)"
+                  @click="openCacheDialog(account)"
+                >
+                  <Database class="h-3.5 w-3.5" />
+                </Button>
+                <Button
+                  v-if="canWrite"
+                  size="sm"
+                  variant="ghost"
+                  class="h-7 px-2 text-xs"
+                  title="编辑账号"
+                  @click="openEditSheet(account)"
+                >
+                  <Pencil class="h-3.5 w-3.5" />
+                </Button>
+                <Button
+                  v-if="canWrite"
+                  size="sm"
+                  variant="ghost"
+                  class="h-7 px-2 text-xs"
+                  :title="account.enabled ? '停用账号' : '启用账号'"
+                  :disabled="togglingIds.has(account.id)"
+                  @click="handleToggleStatus(account)"
+                >
+                  <Power class="h-3.5 w-3.5" :class="account.enabled ? 'text-emerald-500' : 'text-[hsl(var(--muted-foreground))]'" />
+                </Button>
+                <Button
+                  v-if="canWrite"
+                  size="sm"
+                  variant="ghost"
+                  class="h-7 px-2 text-xs text-rose-500 hover:text-rose-600"
+                  title="删除账号"
+                  @click="openDeleteDialog(account)"
+                >
+                  <Trash2 class="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
     <!-- Account grid -->
     <div v-else class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
       <Card v-for="account in filteredAccounts" :key="account.id" class="overflow-hidden">
         <CardContent class="p-4">
-          <!-- Top row (F-065 Brand DriveIcon + F-066 Priority Badge) -->
+          <!-- Top row (F-065 Brand DriveIcon + F-066 Priority Badge + v2.54.0 Multi-Select) -->
           <div class="flex items-start gap-3">
+            <input
+              v-if="canWrite"
+              type="checkbox"
+              :checked="selectedIds.includes(account.id)"
+              class="mt-1 h-4 w-4 shrink-0 rounded accent-[hsl(var(--primary))] cursor-pointer"
+              title="勾选用于批量操作"
+              @change="toggleSelectAccount(account.id)"
+            />
             <DriveIcon :code="account.drive_type" :name="getDriveTypeName(account.drive_type)" size="lg" />
             <div class="min-w-0 flex-1">
-              <div class="flex items-center gap-1.5">
+              <div class="flex flex-wrap items-center gap-1.5">
                 <span class="truncate text-sm font-semibold text-[hsl(var(--foreground))]">{{ account.name }}</span>
+                <span
+                  v-if="account.account_group"
+                  class="inline-flex shrink-0 items-center rounded-full border border-[hsl(var(--primary)/0.3)] bg-[hsl(var(--primary)/0.08)] px-1.5 py-0.5 text-[10px] font-medium text-[hsl(var(--primary))]"
+                >
+                  {{ account.account_group }}
+                </span>
+                <span
+                  v-if="account.has_proxy"
+                  class="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                  :title="`独立出口代理：${account.proxy_url_masked || '已配置'}`"
+                >
+                  <Globe class="h-2.5 w-2.5" />
+                  代理
+                </span>
+                <span
+                  v-if="account.dl2_in_cooldown || account.dl2_quota_exhausted"
+                  class="inline-flex shrink-0 items-center rounded-full border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                >
+                  {{ account.dl2_quota_exhausted ? '日配额满' : `冷却 ${account.dl2_cooldown_remaining_s || 0}s` }}
+                </span>
                 <span
                   v-if="account.is_default"
                   class="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-amber-400/40 bg-amber-400/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400"
@@ -1312,6 +1903,7 @@ async function saveScheduler() {
           >
             <span class="truncate" :title="account.last_error">{{ account.last_error }}</span>
             <button
+              v-if="canReadTask"
               type="button"
               class="shrink-0 font-medium underline underline-offset-2 hover:opacity-80 cursor-pointer"
               @click="openDiagLogs(account)"
@@ -1323,7 +1915,7 @@ async function saveScheduler() {
           <!-- Actions（UX-03：精简高频按钮，低频维护项收纳至「更多」展开条，避免 115 卡片按钮过载） -->
           <div class="mt-3 space-y-1.5 border-t border-[hsl(var(--border))] pt-3">
             <div class="flex flex-wrap items-center gap-1">
-              <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" :disabled="probingIds.has(account.id)" @click="handleProbe(account)">
+              <Button v-if="canWrite" variant="ghost" size="sm" class="h-7 px-2 text-xs" :disabled="probingIds.has(account.id)" @click="handleProbe(account)">
                 <Radar class="mr-1 h-3 w-3" :class="{ 'animate-spin': probingIds.has(account.id) }" />
                 {{ probingIds.has(account.id) ? '探测中' : '探测' }}
               </Button>
@@ -1380,7 +1972,7 @@ async function saveScheduler() {
                 variant="ghost"
                 size="sm"
                 class="h-7 px-2 text-xs text-[hsl(var(--muted-foreground))]"
-                :title="expandedMoreCardIds.has(account.id) ? '收起更多操作' : '展开签到、日志、启停等更多操作'"
+                :title="expandedMoreCardIds.has(account.id) ? '收起更多操作' : (canSignInAccount(account) ? '展开签到、日志、启停等更多操作' : '展开日志、启停等更多操作')"
                 @click="toggleCardMoreActions(account.id)"
               >
                 {{ expandedMoreCardIds.has(account.id) ? '收起' : '更多' }}
@@ -1397,15 +1989,24 @@ async function saveScheduler() {
               v-if="expandedMoreCardIds.has(account.id)"
               class="flex flex-wrap items-center gap-1 rounded-lg bg-[hsl(var(--muted)/0.35)] px-1.5 py-1"
             >
-              <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" :disabled="signingIds.has(account.id)" @click="handleSignIn(account)">
+              <Button
+                v-if="canWrite && canSignInAccount(account)"
+                variant="ghost"
+                size="sm"
+                class="h-7 px-2 text-xs"
+                :title="signInButtonTitle(account)"
+                :disabled="signingIds.has(account.id)"
+                @click="handleSignIn(account)"
+              >
                 <CalendarCheck class="mr-1 h-3 w-3" />
                 {{ signingIds.has(account.id) ? '签到中' : '签到' }}
               </Button>
               <Button
+                v-if="canReadTask"
                 variant="ghost"
                 size="sm"
                 class="h-7 px-2 text-xs"
-                title="查看该网盘账号最近的签到、探测、缓存与变更日志"
+                :title="canSignInAccount(account) ? '查看该网盘账号最近的签到、探测、缓存与变更日志' : '查看该网盘账号最近的探测、缓存与变更日志'"
                 @click="openDiagLogs(account)"
               >
                 <ScrollText class="mr-1 h-3 w-3" />
@@ -1713,6 +2314,19 @@ async function saveScheduler() {
       @update:open="(v: boolean) => { lifeDialog.open = v; if (!v) lifeDialog.account = null }"
       @synced="invalidateAccounts"
       @open-edit="() => { const acc = lifeDialog.account; lifeDialog.open = false; if (acc) openEditSheet(acc) }"
+    />
+
+    <!-- v2.54.0: 批量导入 & 批量调权/限额/独立代理居中毛玻璃弹窗 -->
+    <DriveBulkImportModal
+      :open="bulkImportOpen"
+      @close="bulkImportOpen = false"
+      @imported="invalidateAccounts(); void pollBulkProbeOnce(); startBulkProbePolling()"
+    />
+    <DriveBatchRoutingModal
+      :open="batchRoutingOpen"
+      :account-ids="selectedIds"
+      @close="batchRoutingOpen = false"
+      @updated="selectedIds = []; invalidateAccounts()"
     />
 
     <!-- Cache refresh dialog -->

@@ -1027,6 +1027,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/dl2/edge/heartbeat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl2 Edge Heartbeat
+         * @description edge-v1.1 / M-04: 先鉴权头与 16 KiB 体积限制再流式读体。
+         */
+        post: operations["post_dl2_edge_heartbeat_api_dl2_edge_heartbeat_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl2/edge/invalidate-all": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl2 Edge Invalidate All
+         * @description edge-v1.1 / M-05: 切 scoped 短会话依赖释放连接池，纯标量 actor 跨线程安全写审计。
+         */
+        post: operations["post_dl2_edge_invalidate_all_api_dl2_edge_invalidate_all_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/dl2/edge/nodes": {
         parameters: {
             query?: never;
@@ -1081,6 +1121,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/dl2/edge/nodes/{node_id}/test-webhook": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl2 Edge Test Webhook
+         * @description edge-v1.1 / M-05: 切 scoped 短会话依赖释放连接池，纯标量 actor 跨线程安全写审计。
+         */
+        post: operations["post_dl2_edge_test_webhook_api_dl2_edge_nodes__node_id__test_webhook_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl2/edge/nodes/batch-toggle": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl2 Edge Batch Toggle
+         * @description edge-v1.1: 批量启用或停用选中的边缘网关节点。
+         */
+        post: operations["post_dl2_edge_batch_toggle_api_dl2_edge_nodes_batch_toggle_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/dl2/edge/pair": {
         parameters: {
             query?: never;
@@ -1107,7 +1187,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Post Dl2 Edge Register */
+        /**
+         * Post Dl2 Edge Register
+         * @description M-03: 去除 Depends(get_db) 预占连接池，在服务层先限流并只读校验配对码，再执行 DNS 与短会话落库。
+         */
         post: operations["post_dl2_edge_register_api_dl2_edge_register_post"];
         delete?: never;
         options?: never;
@@ -1707,9 +1790,49 @@ export interface paths {
         put?: never;
         /**
          * Post Dl302 Strm Backfill Nfo
-         * @description R2-90: 扫描本地 STRM 库并补齐缺失的 movie.nfo / tvshow.nfo / poster.jpg / fanart.jpg。
+         * @description R2-90 / v2.52.0: 扫描本地 STRM 库并补齐缺失的 movie.nfo / tvshow.nfo / poster.jpg / fanart.jpg（支持异步后台进度与限速并发）。
          */
         post: operations["post_dl302_strm_backfill_nfo_api_dl302_strm_backfill_nfo_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/delete-sync/quick-enable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl302 Strm Delete Sync Quick Enable
+         * @description v2.55.0: 一键开启/配置「删源即时联动」（115 实时守护 + 删除同步清理 STRM/空作品目录 + Emby 局部刷新）。
+         */
+        post: operations["post_dl302_strm_delete_sync_quick_enable_api_dl302_strm_delete_sync_quick_enable_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/delete-sync/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Dl302 Strm Delete Sync Status
+         * @description v2.55.0: 查询全栈「删源即时联动」就绪态（站内 0 秒直推 + 115 实时守护 + Emby/Jellyfin 局部刷新）。
+         */
+        get: operations["get_dl302_strm_delete_sync_status_api_dl302_strm_delete_sync_status_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1773,6 +1896,126 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/dl302/strm/migrate/browse-dirs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Dl302 Strm Migrate Browse Dirs
+         * @description 只读浏览允许根（/strm、/media、/downloads）内的目录，供跨平台迁移选择源/目标路径（无长 DB 会话）。
+         */
+        get: operations["get_dl302_strm_migrate_browse_dirs_api_dl302_strm_migrate_browse_dirs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/migrate/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl302 Strm Migrate Job
+         * @description 提交后台异步跨平台 STRM 原地改写（保 NFO/海报）或只读本地元数据导入任务。
+         */
+        post: operations["post_dl302_strm_migrate_job_api_dl302_strm_migrate_jobs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/migrate/jobs/{job_id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl302 Strm Migrate Pause
+         * @description 安全暂停运行中的跨平台 STRM/元数据迁移任务。
+         */
+        post: operations["post_dl302_strm_migrate_pause_api_dl302_strm_migrate_jobs__job_id__pause_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/migrate/jobs/active": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Dl302 Strm Migrate Active Job
+         * @description 查询当前活动或最近一次跨平台迁移作业进度及可回滚 ZIP 备份列表。
+         */
+        get: operations["get_dl302_strm_migrate_active_job_api_dl302_strm_migrate_jobs_active_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/migrate/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl302 Strm Migrate Preview
+         * @description 跨平台 STRM 原地改写或本地 NFO/海报导入预演（Dry-Run，零写盘、零删文件，短会话读缓存后立即释放）。
+         */
+        post: operations["post_dl302_strm_migrate_preview_api_dl302_strm_migrate_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/migrate/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl302 Strm Migrate Rollback
+         * @description 从跨平台原地改写自动生成的 ZIP 备份原子还原旧 `.strm` 文件。
+         */
+        post: operations["post_dl302_strm_migrate_rollback_api_dl302_strm_migrate_rollback_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/dl302/strm/mirror-sidecars": {
         parameters: {
             query?: never;
@@ -1784,7 +2027,7 @@ export interface paths {
         put?: never;
         /**
          * Post Dl302 Strm Mirror Sidecars
-         * @description v2.50.0 (B-08): 触发 STRM 伴随元数据镜像（dry_run 短会话立即返回；实拉默认后台单飞异步防 50s 超时）。
+         * @description v2.52.1: 触发 STRM 伴随元数据镜像（支持类型筛选与本地非空文件保护；实拉默认后台直连限速异步）。
          */
         post: operations["post_dl302_strm_mirror_sidecars_api_dl302_strm_mirror_sidecars_post"];
         delete?: never;
@@ -1802,11 +2045,31 @@ export interface paths {
         };
         /**
          * Get Dl302 Strm Mirror Sidecars Status
-         * @description v2.50.0 (B-08/UX-01): 查询伴随元数据镜像后台实时进度与最近执行结果。
+         * @description v2.52.1: 查询伴随元数据镜像后台实时进度（含百分比/ETA/当前文件）与最近执行结果。
          */
         get: operations["get_dl302_strm_mirror_sidecars_status_api_dl302_strm_mirror_sidecars_status_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/mirror-sidecars/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl302 Strm Mirror Sidecars Stop
+         * @description v2.52.1: 协作式安全停止后台正在执行的伴随元数据镜像任务。
+         */
+        post: operations["post_dl302_strm_mirror_sidecars_stop_api_dl302_strm_mirror_sidecars_stop_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1902,7 +2165,7 @@ export interface paths {
         };
         /**
          * Get Dl302 Strm Preview
-         * @description P0-2: 只读预览 STRM 目录树（磁盘实有逐层 O(当前层) / 缓存预期 Dry-Run 双视图），DB 阶段按需短会话即释放。
+         * @description P0-2 / v2.56.1: 只读预览 STRM 目录树或仅返回各网盘目录缓存状态（accounts_only=true 毫秒返回不触发全库差异扫描）。
          */
         get: operations["get_dl302_strm_preview_api_dl302_strm_preview_get"];
         put?: never;
@@ -2640,6 +2903,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/drive-accounts/batch-action": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Batch Drive Account Action
+         * @description v2.54.0: 数十个网盘账号批量操作（enable/disable/probe/update_routing/delete）。
+         */
+        post: operations["post_batch_drive_account_action_api_drive_accounts_batch_action_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/drive-accounts/batch-import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Batch Import Drive Accounts
+         * @description v2.54.0: 批量导入多个网盘账号（适合快速接入数十个 115 / 123 账号）。
+         */
+        post: operations["post_batch_import_drive_accounts_api_drive_accounts_batch_import_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/drive-accounts/lsdir-cache/refresh": {
         parameters: {
             query?: never;
@@ -2729,6 +3032,46 @@ export interface paths {
         put?: never;
         /** Post Refresh Profiles */
         post: operations["post_refresh_profiles_api_drive_accounts_refresh_profiles_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/drive-accounts/refresh-profiles/async": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Refresh Profiles Async
+         * @description v2.54.0: 异步批量探测全部或指定网盘账号健康状态与容量，彻底避免数十个账号 504 超时。
+         */
+        post: operations["post_refresh_profiles_async_api_drive_accounts_refresh_profiles_async_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/drive-accounts/refresh-profiles/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Refresh Profiles Async Status
+         * @description 查询后台批量探测进度。
+         */
+        get: operations["get_refresh_profiles_async_status_api_drive_accounts_refresh_profiles_status_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3231,6 +3574,166 @@ export interface paths {
         put?: never;
         /** Post Library Migrate Cancel */
         post: operations["post_library_migrate_cancel_api_library_admin_migrate__job_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library-governance/bluray/execute": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Bluray Execute
+         * @description 提交后台蓝光原盘一键归集任务（原子移动 + 缓存迁移 + STRM 同步 + Emby 局部刷新）。
+         */
+        post: operations["post_bluray_execute_api_library_governance_bluray_execute_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library-governance/bluray/jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Bluray Job
+         * @description 查询蓝光原盘归集后台任务进度（传 latest 获取最近任务）。
+         */
+        get: operations["get_bluray_job_api_library_governance_bluray_jobs__job_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library-governance/bluray/jobs/{job_id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Bluray Job Pause
+         * @description 安全暂停正在运行的蓝光原盘归集任务。
+         */
+        post: operations["post_bluray_job_pause_api_library_governance_bluray_jobs__job_id__pause_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library-governance/bluray/scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Bluray Scan
+         * @description 只读零云盘 API 扫描混在普通电影目录中的蓝光原盘（BDMV 文件夹 + .iso 镜像）。
+         */
+        post: operations["post_bluray_scan_api_library_governance_bluray_scan_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library-governance/dedup/execute": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dedup Execute
+         * @description 提交后台网盘重复去重任务（软删移入回收站 + 0 秒清理 .strm/空目录 + 局部刷新媒体库）。
+         */
+        post: operations["post_dedup_execute_api_library_governance_dedup_execute_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library-governance/dedup/jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Dedup Job
+         * @description 查询网盘重复去重后台任务进度（传 latest 获取最近任务）。
+         */
+        get: operations["get_dedup_job_api_library_governance_dedup_jobs__job_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library-governance/dedup/jobs/{job_id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dedup Job Pause
+         * @description 安全暂停正在运行的网盘重复去重任务。
+         */
+        post: operations["post_dedup_job_pause_api_library_governance_dedup_jobs__job_id__pause_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/library-governance/dedup/scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dedup Scan
+         * @description 只读零云盘 API 扫描网盘重复媒体文件组（默认精确哈希+同体积零误杀）。
+         */
+        post: operations["post_dedup_scan_api_library_governance_dedup_scan_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -7554,7 +8057,7 @@ export interface paths {
         };
         /**
          * Get System Overview
-         * @description F-068: 聚合系统总览接口（15s 内存缓存，零重网络探活，目标耗时 <300ms）。
+         * @description F-068 / P1-R5: 聚合系统总览接口（短会话查库并退出后执行 STRM 轻量审计，15s 内存缓存）。
          */
         get: operations["get_system_overview_api_system_overview_get"];
         put?: never;
@@ -9332,6 +9835,84 @@ export interface components {
             /** Updated */
             updated: number;
         };
+        /** BlurayExecuteIn */
+        BlurayExecuteIn: {
+            /**
+             * Conflict Policy
+             * @default skip
+             * @constant
+             */
+            conflict_policy: "skip";
+            /** Items */
+            items: components["schemas"]["BlurayExecuteItemIn"][];
+            /**
+             * Sync Strm
+             * @default true
+             */
+            sync_strm: boolean;
+            /** Target Dir */
+            target_dir: string;
+        };
+        /** BlurayExecuteItemIn */
+        BlurayExecuteItemIn: {
+            /** Account Id */
+            account_id: number;
+            /** Dest Parent Dir */
+            dest_parent_dir?: string | null;
+            /**
+             * Move Unit
+             * @default dir
+             * @enum {string}
+             */
+            move_unit: "dir" | "file";
+            /**
+             * Size Bytes
+             * @default 0
+             */
+            size_bytes: number;
+            /**
+             * Source Fid
+             * @default
+             */
+            source_fid: string;
+            /** Source Path */
+            source_path: string;
+        };
+        /** BlurayScanIn */
+        BlurayScanIn: {
+            /** Account Id */
+            account_id?: number | null;
+            /**
+             * Include Bdmv
+             * @default true
+             */
+            include_bdmv: boolean;
+            /**
+             * Include Iso
+             * @default true
+             */
+            include_iso: boolean;
+            /**
+             * Limit
+             * @default 300
+             */
+            limit: number;
+            /**
+             * Min Iso Size Mb
+             * @default 1024
+             */
+            min_iso_size_mb: number;
+            /**
+             * Source Root
+             * @default /
+             */
+            source_root: string | null;
+            /**
+             * Target Dir
+             * @default /媒体库/蓝光原盘
+             */
+            target_dir: string;
+        };
         /** BoardPrecheckOut */
         BoardPrecheckOut: {
             /**
@@ -9751,6 +10332,57 @@ export interface components {
             name: string;
             /** Tv Template */
             tv_template: string;
+        };
+        /** DedupExecuteGroupIn */
+        DedupExecuteGroupIn: {
+            /** Account Id */
+            account_id: number;
+            /** Delete Ids */
+            delete_ids: number[];
+            /** Keep Id */
+            keep_id: number;
+        };
+        /** DedupExecuteIn */
+        DedupExecuteIn: {
+            /** Groups */
+            groups: components["schemas"]["DedupExecuteGroupIn"][];
+            /**
+             * Sync Strm
+             * @default true
+             */
+            sync_strm: boolean;
+        };
+        /** DedupScanIn */
+        DedupScanIn: {
+            /** Account Id */
+            account_id?: number | null;
+            /**
+             * Keep Strategy
+             * @default canonical_path
+             * @enum {string}
+             */
+            keep_strategy: "canonical_path" | "oldest" | "newest";
+            /**
+             * Limit Groups
+             * @default 200
+             */
+            limit_groups: number;
+            /**
+             * Min Size Mb
+             * @default 50
+             */
+            min_size_mb: number;
+            /**
+             * Mode
+             * @default exact_hash
+             * @enum {string}
+             */
+            mode: "exact_hash" | "same_work_same_size" | "both";
+            /**
+             * Root Path
+             * @default /
+             */
+            root_path: string | null;
         };
         /** DiagnosticModeIn */
         DiagnosticModeIn: {
@@ -10196,7 +10828,7 @@ export interface components {
              * @default priority
              * @enum {string}
              */
-            dl2_route_strategy: "priority" | "weighted_rr" | "smart";
+            dl2_route_strategy: "priority" | "weighted_rr" | "smart" | "sticky_ip";
             /** Dl2 Strm Drives */
             dl2_strm_drives?: string[];
             /**
@@ -10295,11 +10927,25 @@ export interface components {
             strm_mode: "auto" | "independent";
             /** Strm Prefix Url */
             strm_prefix_url?: string | null;
+            /** Strm Rebuild Job Id */
+            strm_rebuild_job_id?: string | null;
             /**
              * Strm Root Dir
              * @default /strm
              */
             strm_root_dir: string;
+            /** Strm Sidecar Categories */
+            strm_sidecar_categories?: ("subtitle" | "nfo" | "artwork")[];
+            /**
+             * Strm Sidecar Max Files
+             * @default 200
+             */
+            strm_sidecar_max_files: number;
+            /**
+             * Strm Sidecar Overwrite Existing
+             * @default false
+             */
+            strm_sidecar_overwrite_existing: boolean;
             /**
              * Strm Source Priority
              * @default video_first
@@ -10321,7 +10967,7 @@ export interface components {
             /** Dl2 Prefer Cached Account */
             dl2_prefer_cached_account?: boolean | null;
             /** Dl2 Route Strategy */
-            dl2_route_strategy?: ("priority" | "weighted_rr" | "smart") | null;
+            dl2_route_strategy?: ("priority" | "weighted_rr" | "smart" | "sticky_ip") | null;
             /** Dl2 Strm Drives */
             dl2_strm_drives?: string[] | null;
             /** Dl2 Url Token */
@@ -10366,6 +11012,12 @@ export interface components {
             strm_prefix_url?: string | null;
             /** Strm Root Dir */
             strm_root_dir?: string | null;
+            /** Strm Sidecar Categories */
+            strm_sidecar_categories?: ("subtitle" | "nfo" | "artwork")[] | null;
+            /** Strm Sidecar Max Files */
+            strm_sidecar_max_files?: number | null;
+            /** Strm Sidecar Overwrite Existing */
+            strm_sidecar_overwrite_existing?: boolean | null;
             /** Strm Source Priority */
             strm_source_priority?: ("video_first" | "cas_first") | null;
         };
@@ -10448,6 +11100,8 @@ export interface components {
         DL302SidecarMirrorRunIn: {
             /** Account Id */
             account_id?: number | null;
+            /** Categories */
+            categories?: string[] | null;
             /**
              * Dry Run
              * @default false
@@ -10458,6 +11112,11 @@ export interface components {
              * @default 200
              */
             max_files: number;
+            /**
+             * Overwrite Existing
+             * @default false
+             */
+            overwrite_existing: boolean;
             /**
              * Sync
              * @default false
@@ -10509,6 +11168,31 @@ export interface components {
             scan_base_paths?: string[];
             /** Warning */
             warning?: string | null;
+        };
+        /** DL302StrmDeleteSyncQuickEnableIn */
+        DL302StrmDeleteSyncQuickEnableIn: {
+            /** Account Ids */
+            account_ids?: number[] | null;
+            /**
+             * Enable 115 Delete Sync
+             * @default true
+             */
+            enable_115_delete_sync: boolean;
+            /**
+             * Enable 115 Realtime
+             * @default true
+             */
+            enable_115_realtime: boolean;
+            /**
+             * Enable Auto Refresh Media
+             * @default true
+             */
+            enable_auto_refresh_media: boolean;
+            /**
+             * Interval Seconds
+             * @default 30
+             */
+            interval_seconds: number;
         };
         /** DL302StrmGenerateIn */
         DL302StrmGenerateIn: {
@@ -10614,6 +11298,108 @@ export interface components {
              * @default false
              */
             probe_http: boolean;
+        };
+        /** DL302StrmPlatformMigrateJobIn */
+        DL302StrmPlatformMigrateJobIn: {
+            /** Account Ids */
+            account_ids?: number[] | null;
+            /**
+             * Auto Queue Missing Nfo
+             * @default true
+             */
+            auto_queue_missing_nfo: boolean;
+            /**
+             * Backup
+             * @default true
+             */
+            backup: boolean;
+            /**
+             * Mode
+             * @default rewrite_strm
+             * @enum {string}
+             */
+            mode: "rewrite_strm" | "import_metadata";
+            /**
+             * Only Matched Strm Dirs
+             * @default true
+             */
+            only_matched_strm_dirs: boolean;
+            /**
+             * Overwrite Existing
+             * @default false
+             */
+            overwrite_existing: boolean;
+            /** Prepend Prefix */
+            prepend_prefix?: string | null;
+            /**
+             * Prune Orphan Strm
+             * @default false
+             */
+            prune_orphan_strm: boolean;
+            /** Source Dir */
+            source_dir?: string | null;
+            /** Strip Prefix */
+            strip_prefix?: string | null;
+            /** Target Dir */
+            target_dir?: string | null;
+            /**
+             * Transfer Mode
+             * @default auto
+             * @enum {string}
+             */
+            transfer_mode: "auto" | "copy";
+        };
+        /** DL302StrmPlatformMigratePreviewIn */
+        DL302StrmPlatformMigratePreviewIn: {
+            /** Account Ids */
+            account_ids?: number[] | null;
+            /**
+             * Auto Queue Missing Nfo
+             * @default true
+             */
+            auto_queue_missing_nfo: boolean;
+            /**
+             * Mode
+             * @default rewrite_strm
+             * @enum {string}
+             */
+            mode: "rewrite_strm" | "import_metadata";
+            /**
+             * Only Matched Strm Dirs
+             * @default true
+             */
+            only_matched_strm_dirs: boolean;
+            /**
+             * Overwrite Existing
+             * @default false
+             */
+            overwrite_existing: boolean;
+            /** Prepend Prefix */
+            prepend_prefix?: string | null;
+            /**
+             * Prune Orphan Strm
+             * @default false
+             */
+            prune_orphan_strm: boolean;
+            /** Source Dir */
+            source_dir?: string | null;
+            /** Strip Prefix */
+            strip_prefix?: string | null;
+            /** Target Dir */
+            target_dir?: string | null;
+            /**
+             * Transfer Mode
+             * @default auto
+             * @enum {string}
+             */
+            transfer_mode: "auto" | "copy";
+        };
+        /** DL302StrmPlatformMigrateRollbackIn */
+        DL302StrmPlatformMigrateRollbackIn: {
+            /** Backup Filename */
+            backup_filename: string;
+            /** Target Dir */
+            target_dir?: string | null;
         };
         /** DL302StrmRewritePrefixIn */
         DL302StrmRewritePrefixIn: {
@@ -11097,6 +11883,78 @@ export interface components {
              */
             trigger_strm: boolean;
         };
+        /** DriveAccountBatchActionIn */
+        DriveAccountBatchActionIn: {
+            /** Account Group */
+            account_group?: string | null;
+            /** Account Ids */
+            account_ids: number[];
+            /** Action */
+            action: string;
+            /**
+             * Clear Proxy
+             * @default false
+             */
+            clear_proxy: boolean;
+            /** Dl2 Daily Redirect Limit */
+            dl2_daily_redirect_limit?: number | null;
+            /** Dl2 Max Qps */
+            dl2_max_qps?: number | null;
+            /** Dl2 Weight */
+            dl2_weight?: number | null;
+            /**
+             * Force Delete
+             * @default false
+             */
+            force_delete: boolean;
+            /** Priority */
+            priority?: number | null;
+            /** Proxy Url */
+            proxy_url?: string | null;
+        };
+        /** DriveAccountBatchImportIn */
+        DriveAccountBatchImportIn: {
+            /** Items */
+            items: components["schemas"]["DriveAccountBatchImportItemIn"][];
+            /**
+             * Probe After Import
+             * @default false
+             */
+            probe_after_import: boolean;
+            /**
+             * Skip Existing
+             * @default true
+             */
+            skip_existing: boolean;
+        };
+        /** DriveAccountBatchImportItemIn */
+        DriveAccountBatchImportItemIn: {
+            /**
+             * Capacity Warning Threshold
+             * @default 85
+             */
+            capacity_warning_threshold: number;
+            /** Config */
+            config?: {
+                [key: string]: unknown;
+            };
+            /** Cookie */
+            cookie?: string | null;
+            /** Drive Type */
+            drive_type: string;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /** Name */
+            name: string;
+            /**
+             * Priority
+             * @default 100
+             */
+            priority: number;
+        };
         /** DriveAccountCaptchaSubmitIn */
         DriveAccountCaptchaSubmitIn: {
             /** Code */
@@ -11265,6 +12123,11 @@ export interface components {
         };
         /** DriveAccountOut */
         DriveAccountOut: {
+            /**
+             * Account Group
+             * @default
+             */
+            account_group: string;
             /** Capacity Warning Threshold */
             capacity_warning_threshold: number;
             /**
@@ -11279,6 +12142,41 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /**
+             * Dl2 Cooldown Remaining S
+             * @default 0
+             */
+            dl2_cooldown_remaining_s: number;
+            /**
+             * Dl2 Daily Redirect Limit
+             * @default 0
+             */
+            dl2_daily_redirect_limit: number;
+            /**
+             * Dl2 Daily Redirects
+             * @default 0
+             */
+            dl2_daily_redirects: number;
+            /**
+             * Dl2 In Cooldown
+             * @default false
+             */
+            dl2_in_cooldown: boolean;
+            /**
+             * Dl2 Max Qps
+             * @default 0
+             */
+            dl2_max_qps: number;
+            /**
+             * Dl2 Quota Exhausted
+             * @default false
+             */
+            dl2_quota_exhausted: boolean;
+            /**
+             * Dl2 Weight
+             * @default 100
+             */
+            dl2_weight: number;
             /** Drive Type */
             drive_type: string;
             /** Enabled */
@@ -11288,6 +12186,11 @@ export interface components {
              * @default false
              */
             has_302_path: boolean;
+            /**
+             * Has Proxy
+             * @default false
+             */
+            has_proxy: boolean;
             /** Id */
             id: number;
             /** Is Default */
@@ -11338,6 +12241,11 @@ export interface components {
             };
             /** Profile Updated At */
             profile_updated_at?: string | null;
+            /**
+             * Proxy Url Masked
+             * @default
+             */
+            proxy_url_masked: string;
             /** Refs Updated */
             refs_updated?: {
                 [key: string]: number;
@@ -11346,6 +12254,11 @@ export interface components {
             runtime_status?: string | null;
             /** Strm Scan Base Path */
             strm_scan_base_path?: string | null;
+            /**
+             * Supports Sign In
+             * @default false
+             */
+            supports_sign_in: boolean;
             /** Token Pending */
             token_pending?: boolean | null;
             /** Total Space */
@@ -11378,6 +12291,11 @@ export interface components {
              */
             enabled_only: boolean;
             /**
+             * Sign In Enabled
+             * @default false
+             */
+            sign_in_enabled: boolean;
+            /**
              * Timezone
              * @default Asia/Shanghai
              */
@@ -11391,6 +12309,8 @@ export interface components {
             enabled?: boolean | null;
             /** Enabled Only */
             enabled_only?: boolean | null;
+            /** Sign In Enabled */
+            sign_in_enabled?: boolean | null;
             /** Timezone */
             timezone?: string | null;
         };
@@ -11612,25 +12532,182 @@ export interface components {
             };
             /** Drive Name */
             drive_name: string;
+            /**
+             * Sign In Note
+             * @default
+             */
+            sign_in_note: string;
+            /**
+             * Supports Sign In
+             * @default false
+             */
+            supports_sign_in: boolean;
+        };
+        /** EdgeBatchToggleIn */
+        EdgeBatchToggleIn: {
+            /** Enabled */
+            enabled: boolean;
+            /** Node Ids */
+            node_ids: string[];
+        };
+        /** EdgeBatchToggleOut */
+        EdgeBatchToggleOut: {
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Updated */
+            updated: number;
+        };
+        /** EdgeHeartbeatOut */
+        EdgeHeartbeatOut: {
+            /**
+             * Heartbeat Interval Sec
+             * @default 45
+             */
+            heartbeat_interval_sec: number;
+            /**
+             * Key Rotation Grace Active
+             * @default false
+             */
+            key_rotation_grace_active: boolean;
+            /**
+             * Node Enabled
+             * @default true
+             */
+            node_enabled: boolean;
+            /** Node Id */
+            node_id: string;
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /**
+             * Protocol
+             * @default edge-v1.1
+             */
+            protocol: string;
+            /** Scope */
+            scope: string;
+            /** Server Ts */
+            server_ts: number;
+        };
+        /** EdgeInvalidateAllIn */
+        EdgeInvalidateAllIn: {
+            /**
+             * Clear All
+             * @default true
+             */
+            clear_all: boolean;
+            /**
+             * Drive
+             * @default
+             */
+            drive: string;
+            /** Group Name */
+            group_name?: string | null;
+            /** Node Ids */
+            node_ids?: string[];
+        };
+        /** EdgeInvalidateAllOut */
+        EdgeInvalidateAllOut: {
+            /** Failed */
+            failed: number;
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Results */
+            results?: components["schemas"]["EdgeInvalidateNodeResult"][];
+            /** Sent */
+            sent: number;
+            /**
+             * Skipped
+             * @default 0
+             */
+            skipped: number;
+        };
+        /** EdgeInvalidateNodeResult */
+        EdgeInvalidateNodeResult: {
+            /** Error */
+            error?: string | null;
+            /**
+             * Evicted
+             * @default 0
+             */
+            evicted: number;
+            /** Http Status */
+            http_status?: number | null;
+            /**
+             * Latency Ms
+             * @default 0
+             */
+            latency_ms: number;
+            /** Name */
+            name: string;
+            /** Node Id */
+            node_id: string;
+            /** Ok */
+            ok: boolean;
         };
         /** EdgeNodeCreatedOut */
         EdgeNodeCreatedOut: {
+            /** Admin Url */
+            admin_url?: string | null;
             /** Allowed Cidrs */
             allowed_cidrs?: string | null;
+            /** Allowed Drives */
+            allowed_drives?: string | null;
+            /**
+             * Consecutive Webhook Failures
+             * @default 0
+             */
+            consecutive_webhook_failures: number;
             /** Created At */
             created_at: string;
             /** Enabled */
             enabled: boolean;
+            /** Group Name */
+            group_name?: string | null;
             /** Has Secret */
             has_secret: boolean;
+            /** Heartbeat Meta */
+            heartbeat_meta?: {
+                [key: string]: unknown;
+            } | null;
             /** Id */
             id: number;
             /** Invalidate Webhook Url */
             invalidate_webhook_url?: string | null;
+            /**
+             * Key Rotation Grace Active
+             * @default false
+             */
+            key_rotation_grace_active: boolean;
+            /** Last Heartbeat At */
+            last_heartbeat_at?: string | null;
             /** Last Ip */
             last_ip?: string | null;
             /** Last Seen At */
             last_seen_at?: string | null;
+            /** Last Webhook At */
+            last_webhook_at?: string | null;
+            /** Last Webhook Error */
+            last_webhook_error?: string | null;
+            /** Last Webhook Latency Ms */
+            last_webhook_latency_ms?: number | null;
+            /** Last Webhook Status */
+            last_webhook_status?: string | null;
+            /**
+             * Max Resolve Qps
+             * @default 0
+             */
+            max_resolve_qps: number;
             /** Name */
             name: string;
             /** Node Id */
@@ -11642,6 +12719,13 @@ export interface components {
              * @default true
              */
             ok: boolean;
+            /**
+             * Online Status
+             * @default never_connected
+             */
+            online_status: string;
+            /** Prev Secret Expires At */
+            prev_secret_expires_at?: string | null;
             /** Scope */
             scope: string;
             /** Secret Status */
@@ -11651,15 +12735,26 @@ export interface components {
         };
         /** EdgeNodeCreateIn */
         EdgeNodeCreateIn: {
+            /** Admin Url */
+            admin_url?: string | null;
             /** Allowed Cidrs */
             allowed_cidrs?: string | null;
+            /** Allowed Drives */
+            allowed_drives?: string | null;
             /**
              * Enabled
              * @default true
              */
             enabled: boolean;
+            /** Group Name */
+            group_name?: string | null;
             /** Invalidate Webhook Url */
             invalidate_webhook_url?: string | null;
+            /**
+             * Max Resolve Qps
+             * @default 0
+             */
+            max_resolve_qps: number;
             /** Name */
             name: string;
             /**
@@ -11687,26 +12782,68 @@ export interface components {
         };
         /** EdgeNodeOut */
         EdgeNodeOut: {
+            /** Admin Url */
+            admin_url?: string | null;
             /** Allowed Cidrs */
             allowed_cidrs?: string | null;
+            /** Allowed Drives */
+            allowed_drives?: string | null;
+            /**
+             * Consecutive Webhook Failures
+             * @default 0
+             */
+            consecutive_webhook_failures: number;
             /** Created At */
             created_at: string;
             /** Enabled */
             enabled: boolean;
+            /** Group Name */
+            group_name?: string | null;
             /** Has Secret */
             has_secret: boolean;
+            /** Heartbeat Meta */
+            heartbeat_meta?: {
+                [key: string]: unknown;
+            } | null;
             /** Id */
             id: number;
             /** Invalidate Webhook Url */
             invalidate_webhook_url?: string | null;
+            /**
+             * Key Rotation Grace Active
+             * @default false
+             */
+            key_rotation_grace_active: boolean;
+            /** Last Heartbeat At */
+            last_heartbeat_at?: string | null;
             /** Last Ip */
             last_ip?: string | null;
             /** Last Seen At */
             last_seen_at?: string | null;
+            /** Last Webhook At */
+            last_webhook_at?: string | null;
+            /** Last Webhook Error */
+            last_webhook_error?: string | null;
+            /** Last Webhook Latency Ms */
+            last_webhook_latency_ms?: number | null;
+            /** Last Webhook Status */
+            last_webhook_status?: string | null;
+            /**
+             * Max Resolve Qps
+             * @default 0
+             */
+            max_resolve_qps: number;
             /** Name */
             name: string;
             /** Node Id */
             node_id: string;
+            /**
+             * Online Status
+             * @default never_connected
+             */
+            online_status: string;
+            /** Prev Secret Expires At */
+            prev_secret_expires_at?: string | null;
             /** Scope */
             scope: string;
             /** Secret Status */
@@ -11716,12 +12853,20 @@ export interface components {
         };
         /** EdgeNodeUpdateIn */
         EdgeNodeUpdateIn: {
+            /** Admin Url */
+            admin_url?: string | null;
             /** Allowed Cidrs */
             allowed_cidrs?: string | null;
+            /** Allowed Drives */
+            allowed_drives?: string | null;
             /** Enabled */
             enabled?: boolean | null;
+            /** Group Name */
+            group_name?: string | null;
             /** Invalidate Webhook Url */
             invalidate_webhook_url?: string | null;
+            /** Max Resolve Qps */
+            max_resolve_qps?: number | null;
             /** Name */
             name?: string | null;
             /** Scope */
@@ -11767,8 +12912,12 @@ export interface components {
         };
         /** EdgeRegisterIn */
         EdgeRegisterIn: {
+            /** Admin Url */
+            admin_url?: string | null;
             /** Allowed Cidrs */
             allowed_cidrs?: string | null;
+            /** Group Name */
+            group_name?: string | null;
             /** Invalidate Webhook Url */
             invalidate_webhook_url?: string | null;
             /** Node Name */
@@ -11804,8 +12953,21 @@ export interface components {
             /** Scope */
             scope: string;
         };
+        /** EdgeRotateSecretIn */
+        EdgeRotateSecretIn: {
+            /**
+             * Grace Seconds
+             * @default 0
+             */
+            grace_seconds: number;
+        };
         /** EdgeRotateSecretOut */
         EdgeRotateSecretOut: {
+            /**
+             * Grace Seconds
+             * @default 0
+             */
+            grace_seconds: number;
             /** Node Id */
             node_id: string;
             /** Node Secret */
@@ -11815,8 +12977,35 @@ export interface components {
              * @default true
              */
             ok: boolean;
+            /** Prev Secret Expires At */
+            prev_secret_expires_at?: string | null;
             /** Rotated At */
             rotated_at: string;
+        };
+        /** EdgeWebhookTestOut */
+        EdgeWebhookTestOut: {
+            /** Error */
+            error?: string | null;
+            /**
+             * Evicted
+             * @default 0
+             */
+            evicted: number;
+            /** Http Status */
+            http_status?: number | null;
+            /** Latency Ms */
+            latency_ms: number;
+            /** Node Id */
+            node_id: string;
+            /** Ok */
+            ok: boolean;
+            /**
+             * Pong
+             * @default false
+             */
+            pong: boolean;
+            /** Webhook Url */
+            webhook_url: string;
         };
         /** EmbyDriftReconcileIn */
         EmbyDriftReconcileIn: {
@@ -16397,6 +17586,16 @@ export interface components {
         };
         /** StrmBackfillNfoIn */
         StrmBackfillNfoIn: {
+            /**
+             * Async Mode
+             * @default false
+             */
+            async_mode: boolean;
+            /**
+             * Concurrency
+             * @default 3
+             */
+            concurrency: number;
             /** Dir Prefix */
             dir_prefix?: string | null;
             /**
@@ -16414,6 +17613,11 @@ export interface components {
              * @default missing_only
              */
             mode: string;
+            /**
+             * Tmdb Qps
+             * @default 5
+             */
+            tmdb_qps: number;
         };
         /** StrmScrapeCleanOrphansIn */
         StrmScrapeCleanOrphansIn: {
@@ -16523,6 +17727,13 @@ export interface components {
              */
             current: string;
             /**
+             * Elapsed Sec
+             * @default 0
+             */
+            elapsed_sec: number;
+            /** Eta Seconds */
+            eta_seconds?: number | null;
+            /**
              * Failed
              * @default 0
              */
@@ -16535,10 +17746,35 @@ export interface components {
              */
             message: string;
             /**
+             * Pause Requested
+             * @default false
+             */
+            pause_requested: boolean;
+            /**
+             * Paused
+             * @default false
+             */
+            paused: boolean;
+            /**
+             * Percent
+             * @default 0
+             */
+            percent: number;
+            /**
              * Processed
              * @default 0
              */
             processed: number;
+            /**
+             * Rate Limited Events
+             * @default 0
+             */
+            rate_limited_events: number;
+            /**
+             * Rate Per Sec
+             * @default 0
+             */
+            rate_per_sec: number;
             /**
              * Running
              * @default false
@@ -16554,13 +17790,53 @@ export interface components {
              * @default 0
              */
             skipped: number;
+            /**
+             * Stage
+             * @default idle
+             */
+            stage: string;
             /** Started At */
             started_at?: string | null;
+            /**
+             * Stopped
+             * @default false
+             */
+            stopped: boolean;
+            /**
+             * Tmdb Api Calls
+             * @default 0
+             */
+            tmdb_api_calls: number;
+            /**
+             * Tmdb Cache Hits
+             * @default 0
+             */
+            tmdb_cache_hits: number;
+            /**
+             * Tmdb Qps
+             * @default 5
+             */
+            tmdb_qps: number;
             /**
              * Total
              * @default 0
              */
             total: number;
+            /**
+             * Workers
+             * @default 1
+             */
+            workers: number;
+            /**
+             * Works Done
+             * @default 0
+             */
+            works_done: number;
+            /**
+             * Works Total
+             * @default 0
+             */
+            works_total: number;
         };
         /** StrmScrapeRematchIn */
         StrmScrapeRematchIn: {
@@ -16597,6 +17873,21 @@ export interface components {
         };
         /** StrmScrapeRunIn */
         StrmScrapeRunIn: {
+            /**
+             * Async Mode
+             * @default false
+             */
+            async_mode: boolean;
+            /**
+             * Auto Refresh Index
+             * @default false
+             */
+            auto_refresh_index: boolean;
+            /**
+             * Concurrency
+             * @default 3
+             */
+            concurrency: number;
             /** Dir Prefix */
             dir_prefix?: string | null;
             /**
@@ -16617,6 +17908,11 @@ export interface components {
              * @enum {string}
              */
             mode: "missing_only" | "overwrite";
+            /**
+             * Tmdb Qps
+             * @default 5
+             */
+            tmdb_qps: number;
         };
         /** StrmScrapeSummaryOut */
         StrmScrapeSummaryOut: {
@@ -20332,6 +21628,59 @@ export interface operations {
             };
         };
     };
+    post_dl2_edge_heartbeat_api_dl2_edge_heartbeat_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeHeartbeatOut"];
+                };
+            };
+        };
+    };
+    post_dl2_edge_invalidate_all_api_dl2_edge_invalidate_all_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["EdgeInvalidateAllIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeInvalidateAllOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_dl2_edge_nodes_api_dl2_edge_nodes_get: {
         parameters: {
             query?: never;
@@ -20491,7 +21840,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["EdgeRotateSecretIn"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -20500,6 +21853,70 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["EdgeRotateSecretOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dl2_edge_test_webhook_api_dl2_edge_nodes__node_id__test_webhook_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                node_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeWebhookTestOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dl2_edge_batch_toggle_api_dl2_edge_nodes_batch_toggle_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EdgeBatchToggleIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeBatchToggleOut"];
                 };
             };
             /** @description Validation Error */
@@ -21666,6 +23083,63 @@ export interface operations {
             };
         };
     };
+    post_dl302_strm_delete_sync_quick_enable_api_dl302_strm_delete_sync_quick_enable_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DL302StrmDeleteSyncQuickEnableIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_dl302_strm_delete_sync_status_api_dl302_strm_delete_sync_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
     get_dl302_strm_file_preview_api_dl302_strm_file_preview_get: {
         parameters: {
             query: {
@@ -21763,6 +23237,187 @@ export interface operations {
             };
         };
     };
+    get_dl302_strm_migrate_browse_dirs_api_dl302_strm_migrate_browse_dirs_get: {
+        parameters: {
+            query?: {
+                path?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dl302_strm_migrate_job_api_dl302_strm_migrate_jobs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DL302StrmPlatformMigrateJobIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dl302_strm_migrate_pause_api_dl302_strm_migrate_jobs__job_id__pause_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_dl302_strm_migrate_active_job_api_dl302_strm_migrate_jobs_active_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    post_dl302_strm_migrate_preview_api_dl302_strm_migrate_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DL302StrmPlatformMigratePreviewIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dl302_strm_migrate_rollback_api_dl302_strm_migrate_rollback_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DL302StrmPlatformMigrateRollbackIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     post_dl302_strm_mirror_sidecars_api_dl302_strm_mirror_sidecars_post: {
         parameters: {
             query?: never;
@@ -21799,6 +23454,28 @@ export interface operations {
         };
     };
     get_dl302_strm_mirror_sidecars_status_api_dl302_strm_mirror_sidecars_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    post_dl302_strm_mirror_sidecars_stop_api_dl302_strm_mirror_sidecars_stop_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -21936,6 +23613,7 @@ export interface operations {
     get_dl302_strm_preview_api_dl302_strm_preview_get: {
         parameters: {
             query?: {
+                accounts_only?: boolean;
                 dir_path?: string;
                 limit?: number;
                 q?: string;
@@ -23289,6 +24967,72 @@ export interface operations {
             };
         };
     };
+    post_batch_drive_account_action_api_drive_accounts_batch_action_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DriveAccountBatchActionIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_batch_import_drive_accounts_api_drive_accounts_batch_import_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DriveAccountBatchImportIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     post_batch_lsdir_cache_refresh_api_drive_accounts_lsdir_cache_refresh_post: {
         parameters: {
             query?: never;
@@ -23444,6 +25188,61 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DriveAccountOut"][];
+                };
+            };
+        };
+    };
+    post_refresh_profiles_async_api_drive_accounts_refresh_profiles_async_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_refresh_profiles_async_status_api_drive_accounts_refresh_profiles_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
         };
@@ -24429,6 +26228,262 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_bluray_execute_api_library_governance_bluray_execute_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BlurayExecuteIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_bluray_job_api_library_governance_bluray_jobs__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_bluray_job_pause_api_library_governance_bluray_jobs__job_id__pause_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_bluray_scan_api_library_governance_bluray_scan_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["BlurayScanIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dedup_execute_api_library_governance_dedup_execute_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DedupExecuteIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_dedup_job_api_library_governance_dedup_jobs__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dedup_job_pause_api_library_governance_dedup_jobs__job_id__pause_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dedup_scan_api_library_governance_dedup_scan_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DedupScanIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */

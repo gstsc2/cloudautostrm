@@ -13,7 +13,10 @@ def get_or_create_drive_account_probe_scheduler_setting(db: Session) -> DriveAcc
     item = db.get(DriveAccountProbeSchedulerSetting, DEFAULT_DRIVE_ACCOUNT_PROBE_SCHEDULER_SETTING_ID)
     if item is not None:
         return item
-    item = DriveAccountProbeSchedulerSetting(id=DEFAULT_DRIVE_ACCOUNT_PROBE_SCHEDULER_SETTING_ID)
+    item = DriveAccountProbeSchedulerSetting(
+        id=DEFAULT_DRIVE_ACCOUNT_PROBE_SCHEDULER_SETTING_ID,
+        sign_in_enabled=False,
+    )
     db.add(item)
     db.flush()
     return item
@@ -26,6 +29,7 @@ def update_drive_account_probe_scheduler_setting(
     crontab: str | None = None,
     timezone: str | None = None,
     enabled_only: bool | None = None,
+    sign_in_enabled: bool | None = None,
 ) -> DriveAccountProbeSchedulerSetting:
     item = get_or_create_drive_account_probe_scheduler_setting(db)
     next_crontab = crontab if crontab is not None else getattr(item, "crontab", None)
@@ -37,5 +41,7 @@ def update_drive_account_probe_scheduler_setting(
     item.timezone = normalized_timezone
     if enabled_only is not None:
         item.enabled_only = enabled_only
+    if sign_in_enabled is not None:
+        item.sign_in_enabled = bool(sign_in_enabled)
     db.flush()
     return item

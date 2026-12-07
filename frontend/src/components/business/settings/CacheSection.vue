@@ -1,68 +1,51 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { Database, HardDriveDownload } from 'lucide-vue-next'
+import { ChevronDown, HardDriveDownload } from 'lucide-vue-next'
 import ProxyImageCachePanel from '@/components/business/settings/cache/ProxyImageCachePanel.vue'
 import ShareLinkCachePanel from '@/components/business/settings/cache/ShareLinkCachePanel.vue'
 import TmdbCachePanel from '@/components/business/settings/cache/TmdbCachePanel.vue'
 import DbMaintenancePanel from '@/components/business/settings/cache/DbMaintenancePanel.vue'
 
-type CacheTabKey = 'caches' | 'db_maintenance'
-
-const activeKey = ref<CacheTabKey>('caches')
+const dbMaintExpanded = ref(false)
 </script>
 
 <template>
   <div class="space-y-5">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h2 class="text-lg font-semibold text-[hsl(var(--foreground))]">💾 缓存与数据库维护</h2>
-        <p class="mt-0.5 text-sm text-[hsl(var(--muted-foreground))]">一屏管理代理图片、分享链接与 TMDB 缓存，或执行 SQLite 数据库维护。</p>
-      </div>
+    <div>
+      <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">缓存与数据库维护</h2>
+      <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+        统一管理代理图片、分享链接与 TMDB 缓存，并在下方按需展开数据库维护工具。
+      </p>
     </div>
 
-    <!-- Compact 2-tab switcher (4 -> 2) -->
-    <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
-      <button
-        type="button"
-        class="inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 font-medium transition cursor-pointer"
-        :class="
-          activeKey === 'caches'
-            ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
-            : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
-        "
-        @click="activeKey = 'caches'"
-      >
-        <Database class="h-3.5 w-3.5" />
-        缓存总览与清理
-      </button>
-      <button
-        type="button"
-        class="inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 font-medium transition cursor-pointer"
-        :class="
-          activeKey === 'db_maintenance'
-            ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
-            : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
-        "
-        @click="activeKey = 'db_maintenance'"
-      >
-        <HardDriveDownload class="h-3.5 w-3.5" />
-        数据库维护
-      </button>
+    <div class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+      <ProxyImageCachePanel />
+    </div>
+    <div class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+      <ShareLinkCachePanel />
+    </div>
+    <div class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+      <TmdbCachePanel />
     </div>
 
-    <div v-if="activeKey === 'caches'" class="space-y-5">
-      <div class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
-        <ProxyImageCachePanel />
+    <!-- 数据库维护（低频工具默认折叠，消除三层 Tab 嵌套） -->
+    <div class="overflow-hidden rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-sm">
+      <div
+        class="flex items-center justify-between gap-3 px-5 py-3.5 cursor-pointer select-none transition hover:bg-[hsl(var(--muted)/0.25)]"
+        @click="dbMaintExpanded = !dbMaintExpanded"
+      >
+        <div class="flex items-center gap-2.5">
+          <HardDriveDownload class="h-4 w-4 text-[hsl(var(--primary))]" />
+          <div>
+            <div class="text-sm font-semibold text-[hsl(var(--foreground))]">数据库维护与空间清理</div>
+            <p class="text-xs text-[hsl(var(--muted-foreground))]">查看各数据表占用行数、按保留期清理历史日志并压缩 SQLite 空间</p>
+          </div>
+        </div>
+        <ChevronDown class="h-4 w-4 text-[hsl(var(--muted-foreground))] transition-transform duration-200" :class="dbMaintExpanded ? 'rotate-180' : ''" />
       </div>
-      <div class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
-        <ShareLinkCachePanel />
+      <div v-if="dbMaintExpanded" class="border-t border-[hsl(var(--border)/0.65)] p-5">
+        <DbMaintenancePanel />
       </div>
-      <div class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
-        <TmdbCachePanel />
-      </div>
-    </div>
-    <div v-else class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
-      <DbMaintenancePanel />
     </div>
   </div>
 </template>

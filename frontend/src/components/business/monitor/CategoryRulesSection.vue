@@ -146,8 +146,8 @@ onMounted(() => {
     <template v-else>
       <section
         v-for="group in [
-          { key: 'movie' as const, title: '电影分类规则（movie）', namePlaceholder: '动画电影', targetPlaceholder: '电影/动画电影', genrePlaceholder: '16,99', langPlaceholder: 'zh,cn', countryPlaceholder: 'CN,HK,TW' },
-          { key: 'tv' as const, title: '剧集分类规则（tv）', namePlaceholder: '韩剧', targetPlaceholder: '电视剧/韩剧', genrePlaceholder: '16,10762', langPlaceholder: 'ko', countryPlaceholder: 'KR' },
+          { key: 'movie' as const, title: '电影分类规则', namePlaceholder: '动画电影', targetPlaceholder: '电影/动画电影', genrePlaceholder: '16,99', langPlaceholder: 'zh,cn', countryPlaceholder: 'CN,HK,TW' },
+          { key: 'tv' as const, title: '剧集分类规则', namePlaceholder: '韩剧', targetPlaceholder: '电视剧/韩剧', genrePlaceholder: '16,10762', langPlaceholder: 'ko', countryPlaceholder: 'KR' },
         ]"
         :key="group.key"
         class="overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]"
@@ -170,9 +170,9 @@ onMounted(() => {
                 <th class="w-12 px-3 py-2 font-medium">#</th>
                 <th class="px-3 py-2 font-medium">名称</th>
                 <th class="px-3 py-2 font-medium">目标路径</th>
-                <th class="px-3 py-2 font-medium">genre_ids</th>
-                <th class="px-3 py-2 font-medium">original_language</th>
-                <th class="px-3 py-2 font-medium">origin_country</th>
+                <th class="px-3 py-2 font-medium">题材类型 ID</th>
+                <th class="px-3 py-2 font-medium">原始语种</th>
+                <th class="px-3 py-2 font-medium">制作国家/地区</th>
                 <th class="w-56 px-3 py-2 text-right font-medium">操作</th>
               </tr>
             </thead>

@@ -33,7 +33,8 @@ import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import { useToast } from '@/composables/useToast'
-import { NOTIFY_WRITE, TASK_WRITE } from '@/constants/permissions'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
+import { NOTIFY_READ, NOTIFY_WRITE, TASK_READ, TASK_WRITE } from '@/constants/permissions'
 import { formatTime } from '@/lib/monitorOrganize'
 import { useAuthStore } from '@/stores/auth'
 
@@ -45,9 +46,12 @@ const props = withDefaults(defineProps<{ embedded?: boolean }>(), { embedded: fa
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
-const canWriteBot = computed(() => auth.permissions.includes(NOTIFY_WRITE) || auth.permissions.includes(TASK_WRITE))
+const canReadNotify = computed(() => auth.permissions.includes(NOTIFY_READ))
+const canReadTask = computed(() => auth.permissions.includes(TASK_READ))
+const canWriteBot = computed(() => auth.permissions.includes(NOTIFY_WRITE))
 const canWriteTask = computed(() => auth.permissions.includes(TASK_WRITE))
 const { toast } = useToast()
+const { confirm: confirmDialog } = useConfirmDialog()
 
 const activeProxySummary = computed(
   () => botStatus.value?.proxy_summary || monitorStatus.value?.proxy_summary || '直连（沿用容器/宿主机网络，兼容透明代理）',
@@ -57,8 +61,10 @@ const isUsingGlobalProxy = computed(() => activeProxySource.value === 'outbound_
 
 function resolveInitialTab(qTab: unknown): TabKey {
   const s = String(qTab || '')
-  if (s === 'monitor') return 'monitor'
-  if (s === 'captures' || s === 'logs') return 'captures'
+  if (s === 'monitor' && canReadTask.value) return 'monitor'
+  if ((s === 'captures' || s === 'logs') && canReadTask.value) return 'captures'
+  if (canReadNotify.value) return 'bot'
+  if (canReadTask.value) return 'monitor'
   return 'bot'
 }
 
@@ -66,6 +72,7 @@ const activeTab = ref<TabKey>(resolveInitialTab(route.query.tab))
 const capturesSubTab = ref<CapturesSubTab>(String(route.query.tab || '') === 'logs' ? 'logs' : 'captures')
 
 function openLogsSub() {
+  if (!canReadTask.value) return
   activeTab.value = 'captures'
   capturesSubTab.value = 'logs'
 }
@@ -88,30 +95,38 @@ const tgLogs = ref<TelegramLogItem[]>([])
 const botTestResult = ref<TelegramBotTestResult | null>(null)
 
 const failedLogCount = computed(() => tgLogs.value.filter((l) => l.status === 'failed').length)
-const telegramRailItems = computed<SettingsSubRailItem[]>(() => [
-  {
-    key: 'bot',
-    label: 'Telegram 机器人',
-    description: 'Bot 私聊搜片与群组链接捕获',
-    icon: Bot,
-    dot: botStatus.value?.enabled ? (botStatus.value?.last_error ? 'error' : botStatus.value?.healthy ? 'ok' : 'warn') : 'idle',
-  },
-  {
-    key: 'monitor',
-    label: '账号群组监控（MTProto）',
-    description: '个人号实时监听公开/私密频道',
-    icon: Users,
-    dot: monitorStatus.value?.connected ? 'ok' : monitorStatus.value?.logged_in ? 'warn' : 'idle',
-  },
-  {
-    key: 'captures',
-    label: '捕获与诊断日志',
-    description: '链接提取测试、捕获流水与日志',
-    icon: History,
-    badge: failedLogCount.value > 0 ? String(failedLogCount.value) : undefined,
-    dot: failedLogCount.value > 0 ? 'error' : undefined,
-  },
-])
+const telegramRailItems = computed<SettingsSubRailItem[]>(() => {
+  const items: SettingsSubRailItem[] = []
+  if (canReadNotify.value) {
+    items.push({
+      key: 'bot',
+      label: 'Telegram 机器人',
+      description: 'Bot 私聊搜片与群组链接捕获',
+      icon: Bot,
+      dot: botStatus.value?.enabled ? (botStatus.value?.last_error ? 'error' : botStatus.value?.healthy ? 'ok' : 'warn') : 'idle',
+    })
+  }
+  if (canReadTask.value) {
+    items.push(
+      {
+        key: 'monitor',
+        label: '账号群组监控（MTProto）',
+        description: '个人号实时监听公开/私密频道',
+        icon: Users,
+        dot: monitorStatus.value?.connected ? 'ok' : monitorStatus.value?.logged_in ? 'warn' : 'idle',
+      },
+      {
+        key: 'captures',
+        label: '捕获与诊断日志',
+        description: '链接提取测试、捕获流水与日志',
+        icon: History,
+        badge: failedLogCount.value > 0 ? String(failedLogCount.value) : undefined,
+        dot: failedLogCount.value > 0 ? 'error' : undefined,
+      },
+    )
+  }
+  return items
+})
 
 function formatLogAction(action: string): string {
   const map: Record<string, string> = {
@@ -179,45 +194,49 @@ async function loadAll() {
   loading.value = true
   try {
     const [bCfg, bSt, mCfg, mSt, caps, logs] = await Promise.all([
-      fetchTelegramBotConfig(),
-      fetchTelegramBotStatus(),
-      fetchTelegramUserMonitorConfig(),
-      fetchTelegramUserMonitorStatus(),
-      fetchTelegramCaptures(100),
-      fetchTelegramLogs(80).catch(() => [] as TelegramLogItem[]),
+      canReadNotify.value ? fetchTelegramBotConfig() : Promise.resolve(null),
+      canReadNotify.value ? fetchTelegramBotStatus() : Promise.resolve(null),
+      canReadTask.value ? fetchTelegramUserMonitorConfig() : Promise.resolve(null),
+      canReadTask.value ? fetchTelegramUserMonitorStatus() : Promise.resolve(null),
+      canReadTask.value ? fetchTelegramCaptures(100) : Promise.resolve([] as TelegramCaptureItem[]),
+      canReadTask.value ? fetchTelegramLogs(80).catch(() => [] as TelegramLogItem[]) : Promise.resolve([] as TelegramLogItem[]),
     ])
     botStatus.value = bSt
     monitorStatus.value = mSt
     captures.value = caps
     tgLogs.value = logs
 
-    botForm.enabled = bCfg.enabled
-    botForm.token = bCfg.token || ''
-    botForm.user_id = bCfg.user_id || ''
-    botForm.api_host = bCfg.api_host || 'https://api.telegram.org'
-    botForm.auto_save_enabled = bCfg.auto_save_enabled
-    botForm.allowedChatsText = (bCfg.allowed_chat_ids || []).join(', ')
-    botForm.includeKwText = (bCfg.include_keywords || []).join(', ')
-    botForm.excludeKwText = (bCfg.exclude_keywords || []).join(', ')
-    botForm.offline_account_name = bCfg.offline_account_name || ''
-    botForm.offline_savepath = bCfg.offline_savepath || '/离线下载'
-    botForm.share_savepath = bCfg.share_savepath || '/转存目录'
-    botForm.auto_execute_share = bCfg.auto_execute_share
-    botForm.reply_in_chat = bCfg.reply_in_chat
+    if (bCfg) {
+      botForm.enabled = bCfg.enabled
+      botForm.token = bCfg.token || ''
+      botForm.user_id = bCfg.user_id || ''
+      botForm.api_host = bCfg.api_host || 'https://api.telegram.org'
+      botForm.auto_save_enabled = bCfg.auto_save_enabled
+      botForm.allowedChatsText = (bCfg.allowed_chat_ids || []).join(', ')
+      botForm.includeKwText = (bCfg.include_keywords || []).join(', ')
+      botForm.excludeKwText = (bCfg.exclude_keywords || []).join(', ')
+      botForm.offline_account_name = bCfg.offline_account_name || ''
+      botForm.offline_savepath = bCfg.offline_savepath || '/离线下载'
+      botForm.share_savepath = bCfg.share_savepath || '/转存目录'
+      botForm.auto_execute_share = bCfg.auto_execute_share
+      botForm.reply_in_chat = bCfg.reply_in_chat
+    }
 
-    monForm.enabled = mCfg.enabled
-    monForm.logged_in = mCfg.logged_in
-    monForm.telethon_available = mCfg.telethon_available
-    monForm.api_id = mCfg.api_id || ''
-    monForm.api_hash = mCfg.api_hash || ''
-    monForm.phone = mCfg.phone || ''
-    monForm.monitored_chats = mCfg.monitored_chats || []
-    monForm.includeKwText = (mCfg.include_keywords || []).join(', ')
-    monForm.excludeKwText = (mCfg.exclude_keywords || []).join(', ')
-    monForm.offline_account_name = mCfg.offline_account_name || ''
-    monForm.offline_savepath = mCfg.offline_savepath || '/离线下载'
-    monForm.share_savepath = mCfg.share_savepath || '/转存目录'
-    monForm.auto_execute_share = mCfg.auto_execute_share
+    if (mCfg) {
+      monForm.enabled = mCfg.enabled
+      monForm.logged_in = mCfg.logged_in
+      monForm.telethon_available = mCfg.telethon_available
+      monForm.api_id = mCfg.api_id || ''
+      monForm.api_hash = mCfg.api_hash || ''
+      monForm.phone = mCfg.phone || ''
+      monForm.monitored_chats = mCfg.monitored_chats || []
+      monForm.includeKwText = (mCfg.include_keywords || []).join(', ')
+      monForm.excludeKwText = (mCfg.exclude_keywords || []).join(', ')
+      monForm.offline_account_name = mCfg.offline_account_name || ''
+      monForm.offline_savepath = mCfg.offline_savepath || '/离线下载'
+      monForm.share_savepath = mCfg.share_savepath || '/转存目录'
+      monForm.auto_execute_share = mCfg.auto_execute_share
+    }
   } catch {
     toast.error('加载 Telegram 配置失败')
   } finally {
@@ -325,7 +344,13 @@ async function handleVerifyCode() {
 }
 
 async function handleLogoutUser() {
-  if (!window.confirm('确定退出 Telegram 个人账号监控并清除加密会话吗？')) return
+  const ok = await confirmDialog({
+    title: '确认退出 Telegram 个人账号监控',
+    description: '将退出当前登录状态并清除加密保存的会话，之后需重新短信验证登录。',
+    confirmText: '确认退出',
+    variant: 'destructive',
+  })
+  if (!ok) return
   try {
     const res = await logoutTelegramUserMonitor()
     toast.success(res.message)
@@ -452,6 +477,7 @@ onMounted(() => void loadAll())
     <div v-else class="flex flex-wrap items-center justify-between gap-2">
       <div class="mp-tabs flex-wrap">
         <button
+          v-if="canReadNotify"
           type="button"
           class="mp-tab shrink-0 text-xs"
           :class="{ 'mp-tab--active': activeTab === 'bot' }"
@@ -461,6 +487,7 @@ onMounted(() => void loadAll())
           <span>Telegram 机器人</span>
         </button>
         <button
+          v-if="canReadTask"
           type="button"
           class="mp-tab shrink-0 text-xs"
           :class="{ 'mp-tab--active': activeTab === 'monitor' }"
@@ -470,6 +497,7 @@ onMounted(() => void loadAll())
           <span>账号群组监控（MTProto）</span>
         </button>
         <button
+          v-if="canReadTask"
           type="button"
           class="mp-tab shrink-0 text-xs"
           :class="{ 'mp-tab--active': activeTab === 'captures' }"
@@ -516,15 +544,15 @@ onMounted(() => void loadAll())
       <div class="flex items-center gap-2">
         <Globe class="h-4 w-4 shrink-0" />
         <span>
-          <strong>Telegram 统一网络出口：</strong>{{ activeProxySummary }}（在「设置 → 出站代理」开启「启用出站代理」后，机器人、个人号监控与 TG 通知均自动复用；如已配置宿主机/旁路由透明代理，保持直连即可）
+          <strong>Telegram 统一网络出口：</strong>{{ activeProxySummary }}（在「系统设置 → 网络与外观」开启「启用出站代理」后，机器人、个人号监控与通知均自动复用；如已配宿主机透明代理，保持直连即可）
         </span>
       </div>
       <button
         type="button"
         class="shrink-0 font-medium underline underline-offset-2 hover:opacity-80 cursor-pointer"
-        @click="router.push('/settings?section=outbound_proxy')"
+        @click="router.push('/settings?section=system&sub=network')"
       >
-        去「设置 → 出站代理」配置
+        去「系统设置 → 网络与外观」配置
       </button>
     </div>
 
@@ -692,7 +720,7 @@ onMounted(() => void loadAll())
         <label class="inline-flex items-center gap-2"><ToggleSwitch v-model="botForm.auto_execute_share" :disabled="!canWriteBot" />捕获网盘链接后立即执行转存</label>
         <label class="inline-flex items-center gap-2"><ToggleSwitch v-model="botForm.reply_in_chat" :disabled="!canWriteBot" />在群组/私聊回复执行结果</label>
         <div class="ml-auto flex gap-2">
-          <Button size="sm" variant="outline" :disabled="testingBot" @click="handleTestBot">
+          <Button size="sm" variant="outline" :disabled="!canWriteBot || testingBot" @click="handleTestBot">
             <Send class="mr-1 h-3.5 w-3.5" />发送测试消息
           </Button>
           <Button size="sm" :disabled="!canWriteBot || savingBot" @click="handleSaveBot">保存 Bot 配置</Button>
@@ -716,10 +744,10 @@ onMounted(() => void loadAll())
           <div>
             <div class="flex items-center gap-2 text-sm font-semibold">
               <Shield class="h-4 w-4 text-emerald-500" />
-              Telegram 个人账号登录（API 密钥与会话经 Fernet 加密落库）
+              Telegram 个人账号登录（API 密钥与会话静态加密保存）
             </div>
             <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-              与机器人不同，个人账号（MTProto）无需拉机器人进群即可直接监听你加入的任意公开/私密频道与资源群；前往 my.telegram.org 登录即可获取 api_id 与 api_hash。
+              与机器人不同，个人账号无需拉机器人进群即可直接监听你加入的任意公开/私密频道与资源群；前往 my.telegram.org 登录即可获取 api_id 与 api_hash。
             </p>
           </div>
           <div class="flex items-center gap-2">
@@ -733,7 +761,7 @@ onMounted(() => void loadAll())
         </div>
 
         <p v-if="!monForm.telethon_available" class="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-amber-600 dark:text-amber-400">
-          当前环境尚未安装 telethon 依赖；部署 v2.36.0 Docker 镜像后将自动内置。
+          当前环境尚未安装 telethon 依赖；使用官方 Docker 镜像已自动内置。
         </p>
 
         <div class="grid gap-3 md:grid-cols-3">
@@ -755,7 +783,7 @@ onMounted(() => void loadAll())
               placeholder="输入两步验证（2FA）密码"
               class="max-w-[200px] text-xs"
             />
-            <Button size="sm" variant="default" :disabled="authStep.verifying" @click="handleVerifyCode">
+            <Button size="sm" variant="default" :disabled="!canWriteTask || authStep.verifying" @click="handleVerifyCode">
               {{ authStep.verifying ? '校验中...' : '2. 验证并登录' }}
             </Button>
           </template>
@@ -763,7 +791,7 @@ onMounted(() => void loadAll())
       </div>
 
       <!-- 群组选择与监控规则 -->
-      <div id="tg-user-monitor" class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-4">
+      <div id="tg-user-monitor-rules" class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div class="text-sm font-semibold">监听群组/频道与自动转存规则</div>
@@ -819,7 +847,7 @@ onMounted(() => void loadAll())
 
         <div class="flex flex-wrap items-center gap-2 pt-1">
           <Button size="sm" :disabled="!canWriteTask || savingMon" @click="handleSaveMonitor">保存监控配置并生效</Button>
-          <Button size="sm" variant="outline" :disabled="!monForm.logged_in || scanningRecent" @click="handleScanRecent(true)">
+          <Button size="sm" variant="outline" :disabled="!canWriteTask || !monForm.logged_in || scanningRecent" @click="handleScanRecent(true)">
             预演扫描最近 20 条
           </Button>
           <Button size="sm" variant="secondary" :disabled="!canWriteTask || !monForm.logged_in || scanningRecent" @click="handleScanRecent(false)">
@@ -829,36 +857,12 @@ onMounted(() => void loadAll())
       </div>
     </div>
 
-    <!-- Tab 3: Captures & Diagnostic Logs (merged 4 -> 3 tabs) -->
+    <!-- Tab 3: Captures & Diagnostic Logs（单页平铺消除第四层嵌套 Tab） -->
     <div v-else class="space-y-4 text-xs">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
-          <button
-            type="button"
-            class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
-            :class="capturesSubTab === 'captures' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-            @click="capturesSubTab = 'captures'"
-          >
-            <History class="h-3.5 w-3.5" />
-            捕获记录与测试
-          </button>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
-            :class="capturesSubTab === 'logs' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-            @click="capturesSubTab = 'logs'"
-          >
-            <FileText class="h-3.5 w-3.5" />
-            运行与诊断日志
-            <span
-              v-if="failedLogCount > 0"
-              class="rounded-full bg-rose-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-rose-600 dark:text-rose-400"
-            >
-              {{ failedLogCount }}
-            </span>
-          </button>
+        <div class="text-xs text-[hsl(var(--muted-foreground))]">
+          支持直接粘贴频道帖子测试链接提取与转存规则，下方实时查看资源捕获记录与诊断日志。
         </div>
-
         <button
           type="button"
           class="text-xs font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
@@ -868,7 +872,6 @@ onMounted(() => void loadAll())
         </button>
       </div>
 
-      <template v-if="capturesSubTab === 'captures'">
       <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-3">
         <div class="flex items-center gap-2 text-sm font-semibold">
           <MessageSquareCode class="h-4 w-4 text-primary" />
@@ -881,7 +884,7 @@ onMounted(() => void loadAll())
           class="w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 py-2 text-xs"
         />
         <div class="flex gap-2">
-          <Button size="sm" variant="outline" @click="handleTestExtract(true)">仅测试提取（预演）</Button>
+          <Button size="sm" variant="outline" :disabled="!canWriteTask" @click="handleTestExtract(true)">仅测试提取（预演）</Button>
           <Button size="sm" :disabled="!canWriteTask" @click="handleTestExtract(false)">立即提交转存/离线</Button>
         </div>
         <div v-if="testResult" class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/30 p-2.5 space-y-1">
@@ -916,7 +919,9 @@ onMounted(() => void loadAll())
                 <div class="text-[10px] font-mono text-[hsl(var(--muted-foreground))] truncate max-w-[320px]">{{ c.url }}</div>
               </td>
               <td class="px-3 py-2">
-                <span class="font-medium" :class="c.status === 'failed' ? 'text-destructive' : 'text-emerald-600 dark:text-emerald-400'">{{ c.status }}</span>
+                <span class="font-medium" :class="c.status === 'failed' ? 'text-destructive' : 'text-emerald-600 dark:text-emerald-400'">
+                  {{ c.status === 'failed' ? '失败' : c.status === 'success' || c.status === 'ok' ? '成功' : c.status === 'skipped' ? '已跳过' : c.status }}
+                </span>
                 <div class="text-[10px] text-[hsl(var(--muted-foreground))]">{{ c.message }}</div>
               </td>
               <td class="px-3 py-2 text-right">
@@ -926,10 +931,9 @@ onMounted(() => void loadAll())
           </tbody>
         </table>
       </div>
-      </template>
 
       <!-- Runtime & Diagnostic Logs -->
-      <div v-else class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden">
+      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden">
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] px-4 py-3">
           <div class="flex items-center gap-2 font-semibold text-sm">
             <FileText class="h-4 w-4 text-primary" />

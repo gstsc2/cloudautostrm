@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as futures_wait
 from datetime import datetime, timezone
 import json
 import logging
 import os
 from pathlib import Path
 import threading
+import time
 from types import SimpleNamespace
 from typing import Any, Sequence
 
-from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import case, func, or_, select
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.models.strm_scrape import StrmScrapeItem
 from app.services.media_post import nfo as nfo_service
@@ -27,15 +29,32 @@ _STATE_LOCK = threading.Lock()
 _STOP_EVENT = threading.Event()
 _PROGRESS: dict[str, Any] = {
     "running": False,
+    "paused": False,
+    "pause_requested": False,
+    "stopped": False,
+    "stage": "idle",
     "total": 0,
     "processed": 0,
     "scraped": 0,
     "skipped": 0,
     "failed": 0,
+    "works_total": 0,
+    "works_done": 0,
+    "percent": 0,
+    "rate_per_sec": 0.0,
+    "eta_seconds": None,
+    "elapsed_sec": 0.0,
+    "tmdb_cache_hits": 0,
+    "tmdb_api_calls": 0,
+    "rate_limited_events": 0,
+    "workers": 1,
+    "tmdb_qps": 5.0,
     "current": "",
     "started_at": None,
     "finished_at": None,
     "message": "",
+    "_started_mono": 0.0,
+    "_finished_mono": 0.0,
 }
 
 _ORPHAN_META_NAMES = {"movie.nfo", "tvshow.nfo", "poster.jpg", "fanart.jpg"}
@@ -43,6 +62,14 @@ _ORPHAN_META_NAMES = {"movie.nfo", "tvshow.nfo", "poster.jpg", "fanart.jpg"}
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _now_iso_z() -> str:
+    return _now().isoformat().replace("+00:00", "Z")
+
+
+def _escape_like(prefix: str) -> str:
+    return str(prefix or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def resolve_strm_root(db: Session, strm_root: str | None = None) -> Path:
@@ -58,7 +85,15 @@ def resolve_strm_root(db: Session, strm_root: str | None = None) -> Path:
 
 def get_progress() -> dict[str, Any]:
     with _STATE_LOCK:
-        return dict(_PROGRESS)
+        out = {k: v for k, v in _PROGRESS.items() if not k.startswith("_")}
+        started_mono = float(_PROGRESS.get("_started_mono") or 0.0)
+        finished_mono = float(_PROGRESS.get("_finished_mono") or 0.0)
+        if started_mono > 0:
+            end_mono = finished_mono if (finished_mono > 0 and not _PROGRESS.get("running")) else time.monotonic()
+            out["elapsed_sec"] = round(max(0.0, end_mono - started_mono), 1)
+        else:
+            out["elapsed_sec"] = 0.0
+        return out
 
 
 def request_stop() -> bool:
@@ -66,24 +101,123 @@ def request_stop() -> bool:
         if not _PROGRESS["running"]:
             return False
         _STOP_EVENT.set()
+        _PROGRESS["pause_requested"] = True
+        _PROGRESS["message"] = "正在安全暂停（当前作品写完即停，已完成进度完整保留，下次可直接续刮）..."
         return True
+
+
+def begin_backfill_progress() -> bool:
+    """为组合式索引+补全流程预占运行态，确保索引阶段前端也能实时看到进度并支持暂停。"""
+    now_iso = _now_iso_z()
+    now_mono = time.monotonic()
+    with _STATE_LOCK:
+        if _PROGRESS["running"]:
+            return False
+        _STOP_EVENT.clear()
+        _PROGRESS.update(
+            {
+                "running": True,
+                "paused": False,
+                "pause_requested": False,
+                "stopped": False,
+                "stage": "indexing",
+                "total": 0,
+                "processed": 0,
+                "scraped": 0,
+                "skipped": 0,
+                "failed": 0,
+                "works_total": 0,
+                "works_done": 0,
+                "percent": 1,
+                "rate_per_sec": 0.0,
+                "eta_seconds": None,
+                "elapsed_sec": 0.0,
+                "tmdb_cache_hits": 0,
+                "tmdb_api_calls": 0,
+                "rate_limited_events": 0,
+                "current": "",
+                "started_at": now_iso,
+                "finished_at": None,
+                "message": "正在扫描本地 .strm 文件建立索引...",
+                "_started_mono": now_mono,
+                "_finished_mono": 0.0,
+            }
+        )
+        return True
+
+
+def finish_backfill_paused(message: str = "已安全暂停（索引阶段已停止，下次可继续）") -> None:
+    with _STATE_LOCK:
+        _PROGRESS["running"] = False
+        _PROGRESS["paused"] = True
+        _PROGRESS["pause_requested"] = False
+        _PROGRESS["stopped"] = True
+        _PROGRESS["stage"] = "paused"
+        _PROGRESS["current"] = ""
+        _PROGRESS["finished_at"] = _now_iso_z()
+        _PROGRESS["_finished_mono"] = time.monotonic()
+        _PROGRESS["message"] = message
+
+
+def abort_backfill_progress(message: str = "") -> None:
+    with _STATE_LOCK:
+        if _PROGRESS["running"]:
+            _PROGRESS["running"] = False
+            _PROGRESS["pause_requested"] = False
+            _PROGRESS["stage"] = "done" if message else "idle"
+            _PROGRESS["current"] = ""
+            _PROGRESS["finished_at"] = _now_iso_z()
+            _PROGRESS["_finished_mono"] = time.monotonic()
+            if message:
+                _PROGRESS["message"] = message
+
+
+def _is_flat_multi_movie_dir(parent_dir: Path) -> bool:
+    """P1-R11 (M-24): 快速检测磁盘目录内是否存在 >=2 个 .strm 文件（扁平多电影目录），遇到第 2 个立即短路。"""
+    try:
+        strm_cnt = 0
+        with os.scandir(parent_dir) as it:
+            for ent in it:
+                if ent.name.lower().endswith(".strm"):
+                    strm_cnt += 1
+                    if strm_cnt >= 2:
+                        return True
+    except OSError as exc:
+        logger.debug("scraper scandir flat check skipped dir=%s err=%s", parent_dir, exc)
+        return False
+    return False
 
 
 def _check_nfo_and_poster(root: Path, rel_path: str, media_type: str | None) -> tuple[bool, bool]:
     full = root / rel_path
     stem = full.stem
     parent = full.parent
-    has_poster = (parent / "poster.jpg").exists() or (parent.parent / "poster.jpg").exists()
+    shared_poster = (
+        (parent / f"{stem}-poster.jpg").exists()
+        or (parent / "poster.jpg").exists()
+        or (parent.parent / "poster.jpg").exists()
+    )
     if media_type == "movie":
-        has_nfo = (parent / "movie.nfo").exists() or (parent / f"{stem}.nfo").exists()
+        if _is_flat_multi_movie_dir(parent):
+            has_nfo = (parent / f"{stem}.nfo").exists()
+            has_poster = (parent / f"{stem}-poster.jpg").exists()
+        else:
+            has_nfo = (parent / "movie.nfo").exists() or (parent / f"{stem}.nfo").exists()
+            has_poster = shared_poster
     elif media_type == "tv":
         has_nfo = (parent / f"{stem}.nfo").exists()
+        has_poster = shared_poster
     else:
-        has_nfo = (
-            (parent / f"{stem}.nfo").exists()
-            or (parent / "movie.nfo").exists()
-            or (parent / "tvshow.nfo").exists()
-        )
+        if _is_flat_multi_movie_dir(parent):
+            has_nfo = (parent / f"{stem}.nfo").exists() or (parent / "tvshow.nfo").exists()
+            has_poster = (parent / f"{stem}-poster.jpg").exists()
+        else:
+            has_nfo = (
+                (parent / f"{stem}.nfo").exists()
+                or (parent / "movie.nfo").exists()
+                or (parent / "tvshow.nfo").exists()
+            )
+            has_poster = shared_poster
     return has_nfo, has_poster
 
 
@@ -173,34 +307,89 @@ def _resolve_strm_source_fid(
     return None
 
 
-def refresh_index(db: Session, *, strm_root: str | None = None) -> dict[str, Any]:
+def _is_excluded_rel_segment(seg: str) -> bool:
+    """M-24: 统一排除系统/备份目录段（点目录、.trash、_artifacts-backup*），避免索引与孤儿清理误伤备份。"""
+    s = str(seg or "").strip()
+    if not s:
+        return False
+    return s.startswith(".") or s == ".trash" or s.startswith("_artifacts-backup")
+
+
+def _is_excluded_rel_path(rel_path: str) -> bool:
+    clean = str(rel_path or "").strip().replace("\\", "/").strip("/")
+    if not clean:
+        return False
+    return any(_is_excluded_rel_segment(seg) for seg in clean.split("/") if seg)
+
+
+def refresh_index(
+    db: Session,
+    *,
+    strm_root: str | None = None,
+    report_progress: bool = False,
+) -> dict[str, Any]:
     """扫描 StrmRootDir 下的所有 .strm 文件并同步到 strm_scrape_items 索引表。
 
     v2.42.0: 关联 `source_fid`；当同一云盘文件被改名/移动重建 `.strm` 时，按 `source_fid` 原地迁移行，
     完整保留用户已锁定的 `locked` / `tmdb_id` / 季集等刮削元数据。
+    v2.52.0: 已存在且已有 `source_fid` 的条目免重读 .strm 文件内容，提速 5–10×；可选向全局进度条上报索引阶段进度。
     """
     root = resolve_strm_root(db, strm_root)
     if not root.is_dir():
         return {"ok": True, "root": str(root), "total": 0, "added": 0, "updated": 0, "removed": 0, "message": f"STRM 目录不存在：{root}"}
 
+    if report_progress:
+        with _STATE_LOCK:
+            _PROGRESS["stage"] = "indexing"
+            _PROGRESS["message"] = "正在扫描本地 .strm 文件建立索引..."
+
+    existing_map = {
+        row.rel_path: row
+        for row in db.scalars(select(StrmScrapeItem)).all()
+    }
     by_full, by_stem = _load_lsdir_fid_index(db)
 
-    # 第一遍：收集磁盘上所有 .strm 相对路径与其 source_fid
+    # 第一遍：收集磁盘上所有 .strm 相对路径与其 source_fid（存量已有 fid 免重复读文件）
     discovered: list[tuple[str, str, str, str | None]] = []
     found_paths: set[str] = set()
     for current, dirnames, filenames in os.walk(root):
-        dirnames.sort()
+        dirnames[:] = sorted(d for d in dirnames if d and not _is_excluded_rel_segment(d))
+        if report_progress and _STOP_EVENT.is_set():
+            break
         for name in sorted(filenames):
             if not name.lower().endswith(".strm"):
                 continue
             full = Path(current) / name
             rel = full.relative_to(root).as_posix()
+            if _is_excluded_rel_path(rel):
+                continue
             dir_rel = Path(rel).parent.as_posix()
             if dir_rel == ".":
                 dir_rel = ""
             found_paths.add(rel)
-            src_fid = _resolve_strm_source_fid(full, rel, by_full, by_stem)
+            existing_row = existing_map.get(rel)
+            if existing_row is not None and getattr(existing_row, "source_fid", None):
+                src_fid = str(existing_row.source_fid)
+            else:
+                src_fid = _resolve_strm_source_fid(full, rel, by_full, by_stem)
             discovered.append((rel, name, dir_rel, src_fid))
+            if report_progress and len(discovered) % 2000 == 0:
+                with _STATE_LOCK:
+                    _PROGRESS["stage"] = "indexing"
+                    _PROGRESS["current"] = rel
+                    _PROGRESS["message"] = f"正在扫描本地 .strm 索引（已发现 {len(discovered)} 个）..."
+
+    if report_progress and _STOP_EVENT.is_set():
+        return {
+            "ok": True,
+            "stopped": True,
+            "root": str(root),
+            "total": len(found_paths),
+            "added": 0,
+            "updated": 0,
+            "removed": 0,
+            "message": "索引扫描已安全暂停",
+        }
 
     # v2.42.1 (Minor-3): 按 (账号前缀, source_fid) 隔离待迁移旧行，避免多账号同 fid 跨账号误迁移
     known_account_names: set[str] = set()
@@ -220,10 +409,6 @@ def refresh_index(db: Session, *, strm_root: str | None = None) -> dict[str, Any
         acc_prefix = first_seg if first_seg in known_account_names else ""
         return (acc_prefix, str(fid_val))
 
-    existing_map = {
-        row.rel_path: row
-        for row in db.scalars(select(StrmScrapeItem)).all()
-    }
     # 找出即将被删掉但带有 source_fid 的旧行，供改名/移动原地迁移保留锁定状态
     missing_by_fid: dict[tuple[str, str], StrmScrapeItem] = {}
     for old_rel, old_row in existing_map.items():
@@ -326,21 +511,29 @@ def list_items(
     page: int = 1,
     page_size: int = 50,
 ) -> dict[str, Any]:
-    stmt = select(StrmScrapeItem)
+    from app.services.drive_account_lsdir_cache import _escape_like
+
+    stmt = select(StrmScrapeItem).where(
+        ~StrmScrapeItem.dir_rel.like(".%", escape="\\"),
+        ~StrmScrapeItem.dir_rel.like("_artifacts-backup%", escape="\\"),
+        ~StrmScrapeItem.dir_rel.like("%/.%", escape="\\"),
+        ~StrmScrapeItem.dir_rel.like("%/_artifacts-backup%", escape="\\"),
+    )
     if status and status in ("pending", "scraped", "failed", "doubt"):
         stmt = stmt.where(StrmScrapeItem.status == status)
     if media_type and media_type in ("movie", "tv"):
         stmt = stmt.where(StrmScrapeItem.media_type == media_type)
     if dir_prefix and dir_prefix.strip():
         pref = dir_prefix.strip().strip("/")
-        stmt = stmt.where(or_(StrmScrapeItem.dir_rel == pref, StrmScrapeItem.dir_rel.like(f"{pref}/%")))
+        esc_pref = _escape_like(pref)
+        stmt = stmt.where(or_(StrmScrapeItem.dir_rel == pref, StrmScrapeItem.dir_rel.like(f"{esc_pref}/%", escape="\\")))
     if q and q.strip():
-        like = f"%{q.strip()}%"
+        like = f"%{_escape_like(q.strip())}%"
         stmt = stmt.where(
             or_(
-                StrmScrapeItem.title.ilike(like),
-                StrmScrapeItem.file_name.ilike(like),
-                StrmScrapeItem.rel_path.ilike(like),
+                StrmScrapeItem.title.ilike(like, escape="\\"),
+                StrmScrapeItem.file_name.ilike(like, escape="\\"),
+                StrmScrapeItem.rel_path.ilike(like, escape="\\"),
             )
         )
     if only_missing_nfo:
@@ -357,32 +550,50 @@ def list_items(
         ).all()
     )
 
-    # 汇总统计
-    all_rows = db.execute(select(StrmScrapeItem.status, StrmScrapeItem.has_nfo, StrmScrapeItem.locked)).all()
+    # v2.55.0: SQL 侧单次聚合统计，彻底消除大库拉全表行进 Python 导致 MySQL 超时断连 (2013)
+    agg = db.execute(
+        select(
+            func.count(StrmScrapeItem.id),
+            func.coalesce(func.sum(case((StrmScrapeItem.status == "scraped", 1), else_=0)), 0),
+            func.coalesce(func.sum(case((StrmScrapeItem.status == "pending", 1), else_=0)), 0),
+            func.coalesce(func.sum(case((StrmScrapeItem.status == "failed", 1), else_=0)), 0),
+            func.coalesce(func.sum(case((StrmScrapeItem.status == "doubt", 1), else_=0)), 0),
+            func.coalesce(func.sum(case((StrmScrapeItem.has_nfo.is_(False), 1), else_=0)), 0),
+            func.coalesce(func.sum(case((StrmScrapeItem.locked.is_(True), 1), else_=0)), 0),
+        )
+    ).one()
     summary = {
-        "total": len(all_rows),
-        "scraped": sum(1 for s, _, _ in all_rows if s == "scraped"),
-        "pending": sum(1 for s, _, _ in all_rows if s == "pending"),
-        "failed": sum(1 for s, _, _ in all_rows if s == "failed"),
-        "doubt": sum(1 for s, _, _ in all_rows if s == "doubt"),
-        "missing_nfo": sum(1 for _, has_nfo, _ in all_rows if not has_nfo),
-        "locked": sum(1 for _, _, locked in all_rows if locked),
+        "total": int(agg[0] or 0),
+        "scraped": int(agg[1] or 0),
+        "pending": int(agg[2] or 0),
+        "failed": int(agg[3] or 0),
+        "doubt": int(agg[4] or 0),
+        "missing_nfo": int(agg[5] or 0),
+        "locked": int(agg[6] or 0),
     }
     return {"total": total, "page": p, "page_size": ps, "summary": summary, "items": rows}
 
 
 def list_dirs(db: Session) -> list[dict[str, Any]]:
-    rows = db.execute(select(StrmScrapeItem.dir_rel, StrmScrapeItem.has_nfo, StrmScrapeItem.status)).all()
+    # v2.55.0: 先在 SQL 按 dir_rel 分组聚合，避免十万级单集行全量回传 Python
+    rows = db.execute(
+        select(
+            StrmScrapeItem.dir_rel,
+            func.count(StrmScrapeItem.id),
+            func.coalesce(func.sum(case((StrmScrapeItem.has_nfo.is_(False), 1), else_=0)), 0),
+            func.coalesce(func.sum(case((StrmScrapeItem.status == "failed", 1), else_=0)), 0),
+        ).group_by(StrmScrapeItem.dir_rel)
+    ).all()
     buckets: dict[str, dict[str, Any]] = {}
-    for dir_rel, has_nfo, status in rows:
+    for dir_rel, cnt_total, cnt_missing, cnt_failed in rows:
+        if _is_excluded_rel_path(str(dir_rel or "")):
+            continue
         top = (str(dir_rel or "").strip("/").split("/")[0]) if dir_rel else ""
         key = top or "(根目录)"
         entry = buckets.setdefault(key, {"dir": top, "label": key, "total": 0, "missing_nfo": 0, "failed": 0})
-        entry["total"] += 1
-        if not has_nfo:
-            entry["missing_nfo"] += 1
-        if status == "failed":
-            entry["failed"] += 1
+        entry["total"] += int(cnt_total or 0)
+        entry["missing_nfo"] += int(cnt_missing or 0)
+        entry["failed"] += int(cnt_failed or 0)
     return sorted(buckets.values(), key=lambda x: x["dir"])
 
 
@@ -487,12 +698,18 @@ def _scrape_single(
 
     try:
         if media_type == "movie":
-            nfo_path = parent_dir / "movie.nfo"
+            is_flat_multi = _is_flat_multi_movie_dir(parent_dir)
+            nfo_path = (parent_dir / f"{stem}.nfo") if is_flat_multi else (parent_dir / "movie.nfo")
             if overwrite or not nfo_path.exists():
                 nfo_path.parent.mkdir(parents=True, exist_ok=True)
                 nfo_path.write_bytes(nfo_service.render_movie_nfo(proxy_item, details))
             if download_images:
-                nfo_service.download_artwork_for_dir(parent_dir, details, overwrite=overwrite)
+                nfo_service.download_artwork_for_dir(
+                    parent_dir,
+                    details,
+                    overwrite=overwrite,
+                    stem_prefix=stem if is_flat_multi else None,
+                )
         else:
             # tvshow.nfo 放在剧集根（如果当前目录叫 Season XX 则放上一级）
             show_dir = parent_dir.parent if parent_dir.name.lower().startswith("season") and parent_dir.parent != root_resolved else parent_dir
@@ -601,6 +818,96 @@ def rematch_item(
     return item, outcome
 
 
+def _apply_outcomes_to_db(db: Session, rows_by_id: dict[int, StrmScrapeItem], outcomes: Sequence[Any]) -> None:
+    """单写者批量将工作组产出回写至 StrmScrapeItem 并以短事务+写锁重试提交。"""
+    from app.db.session import with_db_retry
+
+    mutated = [o for o in outcomes if getattr(o, "mutate_db", True)]
+    if not mutated:
+        return
+
+    def _write_once() -> None:
+        for out in mutated:
+            row = rows_by_id.get(int(out.item_id))
+            if row is None:
+                row = db.get(StrmScrapeItem, int(out.item_id))
+                if row is None:
+                    continue
+                rows_by_id[int(out.item_id)] = row
+            if out.media_type is not None:
+                row.media_type = out.media_type
+            if out.tmdb_id is not None:
+                row.tmdb_id = int(out.tmdb_id)
+            if out.title is not None and not row.locked:
+                row.title = str(out.title)[:500]
+            if out.year is not None and not row.locked:
+                row.year = int(out.year)
+            if out.season is not None and not row.locked:
+                row.season = int(out.season)
+            if out.episode is not None and not row.locked:
+                row.episode = int(out.episode)
+            if out.poster_path is not None:
+                row.poster_path = str(out.poster_path)[:500]
+            if out.has_nfo is not None:
+                row.has_nfo = bool(out.has_nfo)
+            if out.has_poster is not None:
+                row.has_poster = bool(out.has_poster)
+            if out.status is not None:
+                row.status = str(out.status)
+            if out.clear_error:
+                row.error = None
+            elif out.error is not None:
+                row.error = str(out.error)
+            if out.metadata_json is not None:
+                row.metadata_json = out.metadata_json
+            if out.scraped_at is not None:
+                row.scraped_at = out.scraped_at
+        db.commit()
+
+    try:
+        with_db_retry(db, _write_once, attempts=5, base_delay=0.15, module="strm_scrape", action="batch_commit")
+    except Exception as commit_exc:
+        logger.warning("strm_scrape 批次提交失败，已回滚继续 count=%s err=%s", len(mutated), commit_exc)
+        db.rollback()
+
+
+def _snapshot_item(row: StrmScrapeItem) -> Any:
+    from app.services.strm_scrape.batch_engine import ScrapeItemSnap
+
+    return ScrapeItemSnap(
+        id=int(row.id),
+        rel_path=str(row.rel_path or ""),
+        file_name=str(row.file_name or ""),
+        dir_rel=str(row.dir_rel or ""),
+        media_type=row.media_type,
+        title=row.title,
+        year=row.year,
+        season=row.season,
+        episode=row.episode,
+        tmdb_id=row.tmdb_id,
+        poster_path=row.poster_path,
+        status=str(row.status or "pending"),
+        locked=bool(row.locked),
+        has_nfo=bool(row.has_nfo),
+        has_poster=bool(row.has_poster),
+    )
+
+
+def _compute_scrape_eta(
+    *,
+    started_mono: float,
+    done_since_start: int,
+    remaining_items: int,
+) -> tuple[float, int | None]:
+    elapsed = max(0.05, time.monotonic() - started_mono)
+    rate = round(done_since_start / elapsed, 2) if done_since_start > 0 else 0.0
+    if done_since_start >= 3 and remaining_items > 0 and rate > 0.05:
+        return rate, max(1, int(round(remaining_items / rate)))
+    if remaining_items <= 0:
+        return rate, 0
+    return rate, None
+
+
 def scrape_items(
     db: Session,
     *,
@@ -610,50 +917,227 @@ def scrape_items(
     download_images: bool = True,
     download_episode_thumbs: bool = False,
     strm_root: str | None = None,
+    concurrency: int = 3,
+    tmdb_qps: float = 5.0,
+    _lock_preacquired: bool = False,
 ) -> dict[str, Any]:
-    """同步批量刮削（支持限定目录 / 指定 ID / 仅补缺失或全量覆盖 / 协同停止）。"""
-    root = resolve_strm_root(db, strm_root)
-    stmt = select(StrmScrapeItem)
-    if item_ids:
-        stmt = stmt.where(StrmScrapeItem.id.in_([int(i) for i in item_ids]))
-    if dir_prefix and dir_prefix.strip():
-        pref = dir_prefix.strip().strip("/")
-        stmt = stmt.where(or_(StrmScrapeItem.dir_rel == pref, StrmScrapeItem.dir_rel.like(f"{pref}/%")))
-    rows = list(db.scalars(stmt.order_by(StrmScrapeItem.id.asc())).all())
-
-    with _STATE_LOCK:
-        if _PROGRESS["running"]:
-            return {
-                "ok": False,
-                "already_running": True,
-                "stopped": False,
-                "total": int(_PROGRESS.get("total") or 0),
-                "scraped": int(_PROGRESS.get("scraped") or 0),
-                "skipped": int(_PROGRESS.get("skipped") or 0),
-                "failed": int(_PROGRESS.get("failed") or 0),
-                "message": "已有刮削任务正在运行中，请稍候或先停止当前任务",
-            }
-        _STOP_EVENT.clear()
-        _PROGRESS.update(
-            {
-                "running": True,
-                "total": len(rows),
-                "processed": 0,
-                "scraped": 0,
-                "skipped": 0,
-                "failed": 0,
-                "current": "",
-                "started_at": _now().isoformat(),
-                "finished_at": None,
-                "message": "正在刮削",
-            }
-        )
-
+    """批量刮削 STRM 库 NFO 与封面（v2.52.0：按作品目录聚合 + 有界并发 + 平滑限速/429退避 + 安全暂停续刮）。"""
     from app.services import task_heartbeat
+    from app.services.monitor_organize.identify_words import get_global_identify_words
+    from app.services.strm_scrape.batch_engine import (
+        AdaptiveTmdbPacer,
+        derive_show_dir_rel,
+        group_scrape_items_by_work,
+        process_work_group,
+    )
 
-    scraped = skipped = failed = 0
+    root = resolve_strm_root(db, strm_root)
+    started_mono = time.monotonic()
+    running_acquired = False
+    total_count = 0
+    work_groups: list[Any] = []
+    scraped = 0
+    skipped = 0
+    failed = 0
+    works_done = 0
+    processed = 0
+    done_since_start = 0
+    tmdb_cache_hits = 0
+    tmdb_api_calls = 0
     stopped = False
+    eff_workers = 1
+    pacer: Any = None
+    failed_exc_msg = ""
+
+    # M-24: 将整个运行态生命周期包入外层 try...finally，避免 _lock_preacquired=True 或初始化阶段抛错永久锁死 _PROGRESS["running"]
     try:
+        stmt = select(StrmScrapeItem)
+        if item_ids:
+            stmt = stmt.where(StrmScrapeItem.id.in_([int(i) for i in item_ids]))
+        if dir_prefix and dir_prefix.strip():
+            pref = dir_prefix.strip().strip("/")
+            esc = _escape_like(pref)
+            stmt = stmt.where(
+                or_(StrmScrapeItem.dir_rel == pref, StrmScrapeItem.dir_rel.like(f"{esc}/%", escape="\\"))
+            )
+        rows = list(db.scalars(stmt.order_by(StrmScrapeItem.id.asc())).all())
+        rows_by_id: dict[int, StrmScrapeItem] = {int(r.id): r for r in rows}
+
+        # 在 missing_only 模式下，直接按内存快速过滤已有 NFO 且已刮削项（续刮秒跳过已完成项，零 DB 写事务）
+        # P1-R11 (M-24): 按同目录全部非剧集项总数判定扁平多片目录，避免增量 missing_only 仅剩 1 部未刮时误退化写 movie.nfo
+        already_skipped = 0
+        pending_snaps = []
+        sibling_tmdb_by_dir: dict[str, tuple[str, int]] = {}
+        all_movie_dir_totals: dict[str, int] = {}
+        for row in rows:
+            if row.tmdb_id and row.media_type in ("movie", "tv") and row.dir_rel:
+                sdir = derive_show_dir_rel(row.dir_rel)
+                if sdir:
+                    sibling_tmdb_by_dir.setdefault(sdir, (str(row.media_type), int(row.tmdb_id)))
+            is_tv_row = (
+                row.media_type == "tv"
+                or row.episode is not None
+                or (row.season is not None and int(row.season) > 0)
+            )
+            if not is_tv_row:
+                dkey_all = str(row.dir_rel or "").strip().replace("\\", "/").strip("/")
+                all_movie_dir_totals[dkey_all] = all_movie_dir_totals.get(dkey_all, 0) + 1
+            if mode == "missing_only" and row.has_nfo and row.status == "scraped":
+                already_skipped += 1
+                continue
+            pending_snaps.append(_snapshot_item(row))
+
+        work_groups = group_scrape_items_by_work(pending_snaps, dir_movie_totals=all_movie_dir_totals)
+        total_count = len(rows)
+        skipped = already_skipped
+        processed = already_skipped
+
+        # 检测 DB 引擎是否支持多线程独立 Session（SQLite :memory: 必须单线程复用调用方 Session）
+        bind = db.get_bind()
+        bind_url = str(getattr(bind, "url", "") or "")
+        is_memory_db = ":memory:" in bind_url
+        eff_workers = 1 if (is_memory_db or len(work_groups) <= 1) else max(1, min(6, int(concurrency or 3)))
+        eff_qps = max(0.5, min(12.0, float(tmdb_qps or 5.0)))
+
+        with _STATE_LOCK:
+            if not _lock_preacquired and _PROGRESS["running"]:
+                return {
+                    "ok": False,
+                    "already_running": True,
+                    "stopped": False,
+                    "total": int(_PROGRESS.get("total") or 0),
+                    "scraped": int(_PROGRESS.get("scraped") or 0),
+                    "skipped": int(_PROGRESS.get("skipped") or 0),
+                    "failed": int(_PROGRESS.get("failed") or 0),
+                    "message": "已有刮削任务正在运行中，请稍候或先安全暂停当前任务",
+                }
+            if not _lock_preacquired:
+                _STOP_EVENT.clear()
+            init_pct = 100 if total_count == 0 else min(99, int(round(100 * (already_skipped / total_count))))
+            _PROGRESS.update(
+                {
+                    "running": True,
+                    "paused": False,
+                    "pause_requested": False,
+                    "stopped": False,
+                    "stage": "scraping",
+                    "total": total_count,
+                    "processed": already_skipped,
+                    "scraped": 0,
+                    "skipped": already_skipped,
+                    "failed": 0,
+                    "works_total": len(work_groups),
+                    "works_done": 0,
+                    "percent": init_pct,
+                    "rate_per_sec": 0.0,
+                    "eta_seconds": 0 if not work_groups else None,
+                    "elapsed_sec": 0.0,
+                    "tmdb_cache_hits": 0,
+                    "tmdb_api_calls": 0,
+                    "rate_limited_events": 0,
+                    "workers": eff_workers,
+                    "tmdb_qps": eff_qps,
+                    "current": "",
+                    "started_at": _PROGRESS.get("started_at") if _lock_preacquired and _PROGRESS.get("started_at") else _now_iso_z(),
+                    "finished_at": None,
+                    "message": (
+                        f"准备补全 {len(pending_snaps)} 个文件（合并为 {len(work_groups)} 部作品，已秒跳过 {already_skipped} 个已有 NFO）"
+                        if work_groups
+                        else f"全部 {total_count} 个 STRM 均已有 NFO，无需补全"
+                    ),
+                    "_started_mono": _PROGRESS.get("_started_mono") if _lock_preacquired and _PROGRESS.get("_started_mono") else started_mono,
+                    "_finished_mono": 0.0,
+                }
+            )
+            running_acquired = True
+
+        try:
+            global_words = get_global_identify_words(db)
+        except Exception as exc:
+            logger.debug("preload global_identify_words skipped: %s", exc)
+            global_words = []
+
+        # 释放外层读事务，避免多线程工作期间持 SQLite 共享读锁
+        try:
+            db.commit()
+        except Exception as cm_exc:
+            logger.debug("scrape_items pre-run commit rollback: %s", cm_exc)
+            db.rollback()
+
+        def _on_cooldown(cooldown_s: float, eff_rate: float, rl_count: int) -> None:
+            with _STATE_LOCK:
+                _PROGRESS["stage"] = "cooling_down"
+                _PROGRESS["rate_limited_events"] = rl_count
+                _PROGRESS["tmdb_qps"] = eff_rate
+                _PROGRESS["message"] = f"TMDB 触发 429 限流，已自适应降速至 {eff_rate} req/s 并冷却 {int(round(cooldown_s))} 秒后自动继续..."
+
+        pacer = AdaptiveTmdbPacer(qps=eff_qps, min_qps=1.0, on_cooldown=_on_cooldown)
+        shared_lock = threading.Lock()
+        detail_mem_cache: dict[tuple[str, int], tuple[bool, dict[str, Any] | None]] = {}
+        artwork_done_dirs: set[str] = set()
+        tvshow_written_dirs: set[str] = set()
+        worker_session_factory = sessionmaker(bind=bind, autocommit=False, autoflush=False, expire_on_commit=False)
+
+        work_started_mono = time.monotonic()
+
+        def _absorb_group_result(group_key_label: str, g_res: dict[str, Any], hb: Any) -> None:
+            nonlocal scraped, skipped, failed, works_done, processed, done_since_start
+            nonlocal tmdb_cache_hits, tmdb_api_calls, stopped
+            outcomes = g_res.get("outcomes") or []
+            _apply_outcomes_to_db(db, rows_by_id, outcomes)
+            tmdb_cache_hits += int(g_res.get("cache_hits") or 0)
+            tmdb_api_calls += int(g_res.get("api_calls") or 0)
+            if g_res.get("stopped"):
+                stopped = True
+            last_rel = group_key_label
+            for out in outcomes:
+                last_rel = out.rel_path or last_rel
+                processed += 1
+                done_since_start += 1
+                if out.outcome == "scraped":
+                    scraped += 1
+                elif out.outcome == "skipped":
+                    skipped += 1
+                else:
+                    failed += 1
+            if not g_res.get("stopped"):
+                works_done += 1
+
+            remaining = max(0, total_count - processed)
+            rate, eta_sec = _compute_scrape_eta(
+                started_mono=work_started_mono,
+                done_since_start=done_since_start,
+                remaining_items=remaining,
+            )
+            pct = 100 if total_count <= 0 else min(99 if remaining > 0 else 100, int(round(100 * (processed / total_count))))
+            msg = (
+                f"正在补全 NFO：{processed}/{total_count}（作品 {works_done}/{len(work_groups)} · "
+                f"成功 {scraped} / 跳过 {skipped} / 失败 {failed}）"
+            )
+            with _STATE_LOCK:
+                if not _PROGRESS.get("pause_requested"):
+                    _PROGRESS["stage"] = "scraping"
+                    _PROGRESS["message"] = msg
+                _PROGRESS["processed"] = processed
+                _PROGRESS["scraped"] = scraped
+                _PROGRESS["skipped"] = skipped
+                _PROGRESS["failed"] = failed
+                _PROGRESS["works_done"] = works_done
+                _PROGRESS["percent"] = pct
+                _PROGRESS["rate_per_sec"] = rate
+                _PROGRESS["eta_seconds"] = eta_sec
+                _PROGRESS["tmdb_cache_hits"] = tmdb_cache_hits
+                _PROGRESS["tmdb_api_calls"] = tmdb_api_calls
+                _PROGRESS["rate_limited_events"] = pacer.rate_limited_events
+                _PROGRESS["tmdb_qps"] = pacer.effective_qps
+                _PROGRESS["current"] = last_rel
+            hb.beat(
+                stage="scraping",
+                progress=msg,
+                done=processed,
+                total=total_count,
+            )
+
         with task_heartbeat.start_task(
             "strm_scrape:batch",
             kind="strm_scrape",
@@ -661,70 +1145,154 @@ def scrape_items(
             action=f"scrape:{mode}",
             name=f"STRM 批量刮削（{dir_prefix or '全部'}）",
             stage="scraping",
-            progress=f"准备刮削 {len(rows)} 项",
-            timeout_seconds=900.0,
+            progress=f"准备刮削 {len(pending_snaps)} 项（{len(work_groups)} 部作品）",
+            timeout_seconds=1800.0,
         ) as hb:
-            for idx, row in enumerate(rows, start=1):
-                if _STOP_EVENT.is_set():
-                    stopped = True
-                    break
-                with _STATE_LOCK:
-                    _PROGRESS["current"] = row.rel_path
-                hb.beat(
-                    stage="scraping",
-                    progress=f"正在刮削 {idx}/{len(rows)}：{row.file_name or row.rel_path}",
-                    done=idx - 1,
-                    total=len(rows),
-                )
-                res = _scrape_single(
-                    db,
-                    row,
-                    root,
-                    mode=mode,
-                    download_images=download_images,
-                    download_episode_thumbs=download_episode_thumbs,
-                )
-                if res == "scraped":
-                    scraped += 1
-                elif res == "skipped":
-                    skipped += 1
-                else:
-                    failed += 1
-                with _STATE_LOCK:
-                    _PROGRESS["processed"] += 1
-                    _PROGRESS["scraped"] = scraped
-                    _PROGRESS["skipped"] = skipped
-                    _PROGRESS["failed"] = failed
-                # v2.41.4: 逐条短事务提交，避免刮削循环中持续持有 SQLite 写锁做 TMDB/海报 HTTP 引发全站 DB_BUSY
-                try:
-                    db.commit()
-                except Exception as commit_exc:
-                    logger.warning("strm_scrape 单条提交失败，已回滚继续 rel=%s err=%s", row.rel_path, commit_exc)
-                    db.rollback()
+            if eff_workers <= 1:
+                for grp in work_groups:
+                    if _STOP_EVENT.is_set():
+                        stopped = True
+                        break
+                    with _STATE_LOCK:
+                        _PROGRESS["current"] = grp.items[0].rel_path if grp.items else grp.show_dir_rel
+                    g_res = process_work_group(
+                        grp,
+                        root=root,
+                        mode=mode,
+                        download_images=download_images,
+                        download_episode_thumbs=download_episode_thumbs,
+                        pacer=pacer,
+                        shared_lock=shared_lock,
+                        detail_mem_cache=detail_mem_cache,
+                        artwork_done_dirs=artwork_done_dirs,
+                        tvshow_written_dirs=tvshow_written_dirs,
+                        sibling_tmdb_by_dir=sibling_tmdb_by_dir,
+                        global_words=global_words,
+                        stop_event=_STOP_EVENT,
+                        session_factory=worker_session_factory,
+                        caller_db=db,
+                        get_detail_fn=get_tmdb_detail_cached,
+                        check_nfo_poster_fn=_check_nfo_and_poster,
+                    )
+                    _absorb_group_result(grp.show_dir_rel, g_res, hb)
+                    if stopped or _STOP_EVENT.is_set():
+                        stopped = True
+                        break
+            else:
+                # 滑动窗口提交（最多 eff_workers * 2 个在途作品组），确保点击「安全暂停」1-2 秒内响应
+                max_inflight = eff_workers * 2
+                group_iter = iter(work_groups)
+                inflight: dict[Future[dict[str, Any]], str] = {}
+                with ThreadPoolExecutor(max_workers=eff_workers, thread_name_prefix="strm_nfo") as pool:
+                    def _refill() -> None:
+                        while len(inflight) < max_inflight and not _STOP_EVENT.is_set():
+                            grp = next(group_iter, None)
+                            if grp is None:
+                                break
+                            fut = pool.submit(
+                                process_work_group,
+                                grp,
+                                root=root,
+                                mode=mode,
+                                download_images=download_images,
+                                download_episode_thumbs=download_episode_thumbs,
+                                pacer=pacer,
+                                shared_lock=shared_lock,
+                                detail_mem_cache=detail_mem_cache,
+                                artwork_done_dirs=artwork_done_dirs,
+                                tvshow_written_dirs=tvshow_written_dirs,
+                                sibling_tmdb_by_dir=sibling_tmdb_by_dir,
+                                global_words=global_words,
+                                stop_event=_STOP_EVENT,
+                                session_factory=worker_session_factory,
+                                caller_db=None,
+                                get_detail_fn=get_tmdb_detail_cached,
+                                check_nfo_poster_fn=_check_nfo_and_poster,
+                            )
+                            inflight[fut] = grp.show_dir_rel or (grp.items[0].rel_path if grp.items else grp.key)
+
+                    _refill()
+                    while inflight:
+                        done_set, _ = futures_wait(list(inflight.keys()), return_when=FIRST_COMPLETED)
+                        for fut in done_set:
+                            label = inflight.pop(fut)
+                            try:
+                                g_res = fut.result()
+                            except Exception as exc:
+                                logger.warning("strm_scrape work group worker exception label=%s err=%s", label, exc)
+                                g_res = {"outcomes": [], "cache_hits": 0, "api_calls": 0, "stopped": False}
+                            _absorb_group_result(label, g_res, hb)
+                        if _STOP_EVENT.is_set():
+                            stopped = True
+                        else:
+                            _refill()
+
+            if _STOP_EVENT.is_set():
+                stopped = True
             hb.beat(
-                stage="done",
-                progress=f"刮削完成（成功 {scraped} / 跳过 {skipped} / 失败 {failed}）",
-                done=len(rows),
-                total=len(rows),
+                stage="paused" if stopped else "done",
+                progress=(
+                    f"已安全暂停（已处理 {processed}/{total_count} · 成功 {scraped} / 跳过 {skipped} / 失败 {failed}）"
+                    if stopped
+                    else f"刮削完成（成功 {scraped} / 跳过 {skipped} / 失败 {failed}）"
+                ),
+                done=processed,
+                total=total_count,
             )
+    except Exception as exc:
+        failed_exc_msg = f"刮削异常中断：{exc}"
+        raise
     finally:
-        with _STATE_LOCK:
-            _PROGRESS["running"] = False
-            _PROGRESS["current"] = ""
-            _PROGRESS["finished_at"] = _now().isoformat()
-            _PROGRESS["message"] = (
-                f"已停止（已刮削 {scraped} / 跳过 {skipped} / 失败 {failed}）"
-                if stopped
-                else f"刮削完成（成功 {scraped} / 跳过 {skipped} / 失败 {failed}）"
+        if running_acquired or _lock_preacquired:
+            nfo_service.close_all_image_sessions()
+            final_pct = (
+                (100 if total_count <= 0 else min(99, int(round(100 * (processed / total_count)))))
+                if (stopped or failed_exc_msg)
+                else 100
             )
+            if failed_exc_msg:
+                final_msg = failed_exc_msg
+            elif stopped:
+                final_msg = (
+                    f"已安全暂停（已完成 {processed}/{total_count}：成功 {scraped} / 跳过 {skipped} / 失败 {failed}，下次点击继续可直接续刮）"
+                )
+            else:
+                final_msg = (
+                    f"刮削完成（共 {total_count} 项 / {len(work_groups)} 部作品：成功 {scraped} / 跳过 {skipped} / 失败 {failed}）"
+                )
+            with _STATE_LOCK:
+                _PROGRESS["running"] = False
+                _PROGRESS["paused"] = bool(stopped)
+                _PROGRESS["pause_requested"] = False
+                _PROGRESS["stopped"] = bool(stopped)
+                _PROGRESS["stage"] = "failed" if failed_exc_msg else ("paused" if stopped else "done")
+                _PROGRESS["processed"] = processed
+                _PROGRESS["scraped"] = scraped
+                _PROGRESS["skipped"] = skipped
+                _PROGRESS["failed"] = failed
+                _PROGRESS["works_done"] = works_done
+                _PROGRESS["percent"] = final_pct
+                _PROGRESS["eta_seconds"] = None if (stopped or failed_exc_msg) else 0
+                _PROGRESS["current"] = ""
+                _PROGRESS["finished_at"] = _now_iso_z()
+                _PROGRESS["_finished_mono"] = time.monotonic()
+                _PROGRESS["message"] = final_msg
 
     res_out = {
         "ok": failed == 0,
         "stopped": stopped,
-        "total": len(rows),
+        "paused": stopped,
+        "total": total_count,
+        "processed": processed,
+        "works_total": len(work_groups),
+        "works_done": works_done,
         "scraped": scraped,
         "skipped": skipped,
         "failed": failed,
+        "tmdb_cache_hits": tmdb_cache_hits,
+        "tmdb_api_calls": tmdb_api_calls,
+        "rate_limited_events": pacer.rate_limited_events if pacer is not None else 0,
+        "workers": eff_workers,
         "message": get_progress()["message"],
     }
     try:
@@ -741,8 +1309,140 @@ def scrape_items(
             detail=res_out,
         )
     except Exception as _exc:
-        logger.warning("handled exception at services/strm_scrape/scraper.py:743: %s", _exc)
+        logger.warning("handled exception at services/strm_scrape/scraper.py:operation_log: %s", _exc)
     return res_out
+
+
+def submit_scrape_job(
+    *,
+    item_ids: Sequence[int] | None = None,
+    dir_prefix: str | None = None,
+    mode: str = "missing_only",
+    download_images: bool = True,
+    download_episode_thumbs: bool = False,
+    auto_refresh_index: bool = False,
+    concurrency: int = 3,
+    tmdb_qps: float = 5.0,
+) -> dict[str, Any]:
+    """提交后台异步 STRM NFO 补全作业（归口 BackgroundJobManager("nfo_backfill")，彻底消除大库 HTTP 超时并支持实时进度与暂停续刮）。"""
+    from app.db.session import SessionLocal
+    from app.services.background_jobs import JobContext, background_job_manager
+
+    eff_workers = max(1, min(6, int(concurrency or 3)))
+    eff_qps = max(0.5, min(12.0, float(tmdb_qps or 5.0)))
+    now_iso = _now_iso_z()
+    now_mono = time.monotonic()
+
+    with _STATE_LOCK:
+        if _PROGRESS["running"]:
+            snap = {k: v for k, v in _PROGRESS.items() if not k.startswith("_")}
+            return {
+                "ok": True,
+                "async": True,
+                "reused": True,
+                "message": "已有 NFO 补全任务正在后台运行，已自动接入实时进度",
+                "progress": snap,
+            }
+        _STOP_EVENT.clear()
+        _PROGRESS.update(
+            {
+                "running": True,
+                "paused": False,
+                "pause_requested": False,
+                "stopped": False,
+                "stage": "indexing" if auto_refresh_index else "scraping",
+                "total": 0,
+                "processed": 0,
+                "scraped": 0,
+                "skipped": 0,
+                "failed": 0,
+                "works_total": 0,
+                "works_done": 0,
+                "percent": 1,
+                "rate_per_sec": 0.0,
+                "eta_seconds": None,
+                "elapsed_sec": 0.0,
+                "tmdb_cache_hits": 0,
+                "tmdb_api_calls": 0,
+                "rate_limited_events": 0,
+                "workers": eff_workers,
+                "tmdb_qps": eff_qps,
+                "current": "",
+                "started_at": now_iso,
+                "finished_at": None,
+                "message": "正在扫描本地 .strm 索引..." if auto_refresh_index else "正在启动后台 NFO 补全任务...",
+                "_started_mono": now_mono,
+                "_finished_mono": 0.0,
+            }
+        )
+
+    def _runner(_ctx: JobContext) -> None:
+        ran_scrape = False
+        try:
+            with SessionLocal() as bg_db:
+                if auto_refresh_index:
+                    idx_res = refresh_index(bg_db, report_progress=True)
+                    bg_db.commit()
+                    if idx_res.get("stopped") or _STOP_EVENT.is_set():
+                        with _STATE_LOCK:
+                            _PROGRESS["running"] = False
+                            _PROGRESS["paused"] = True
+                            _PROGRESS["pause_requested"] = False
+                            _PROGRESS["stopped"] = True
+                            _PROGRESS["stage"] = "paused"
+                            _PROGRESS["finished_at"] = _now_iso_z()
+                            _PROGRESS["_finished_mono"] = time.monotonic()
+                            _PROGRESS["message"] = "已安全暂停（索引阶段已停止，下次可继续）"
+                        return
+                ran_scrape = True
+                scrape_items(
+                    bg_db,
+                    item_ids=item_ids,
+                    dir_prefix=dir_prefix,
+                    mode=mode,
+                    download_images=download_images,
+                    download_episode_thumbs=download_episode_thumbs,
+                    concurrency=eff_workers,
+                    tmdb_qps=eff_qps,
+                    _lock_preacquired=True,
+                )
+                bg_db.commit()
+        except Exception as exc:
+            logger.exception("async strm_scrape job failed")
+            with _STATE_LOCK:
+                if _PROGRESS["running"]:
+                    _PROGRESS["running"] = False
+                    _PROGRESS["pause_requested"] = False
+                    _PROGRESS["stage"] = "failed"
+                    _PROGRESS["finished_at"] = _now_iso_z()
+                    _PROGRESS["_finished_mono"] = time.monotonic()
+                    _PROGRESS["message"] = f"NFO 补全运行异常：{exc}"
+            raise
+
+    try:
+        job_info = background_job_manager.submit(
+            "nfo_backfill",
+            _runner,
+            name=f"STRM NFO 补全（{dir_prefix or '全部'}）",
+            max_concurrency=1,
+            stoppable=True,
+        )
+    except Exception:
+        with _STATE_LOCK:
+            _PROGRESS["running"] = False
+            _PROGRESS["stage"] = "idle"
+            _PROGRESS["finished_at"] = _now_iso_z()
+            _PROGRESS["_finished_mono"] = time.monotonic()
+        raise
+
+    return {
+        "ok": True,
+        "async": True,
+        "reused": False,
+        "job_id": job_info.get("job_id") if isinstance(job_info, dict) else None,
+        "message": "已启动后台 NFO 补全任务，可在当前页面查看实时进度并随时安全暂停",
+        "progress": get_progress(),
+    }
 
 
 def scan_orphans(db: Session, *, strm_root: str | None = None) -> list[dict[str, Any]]:
@@ -754,7 +1454,8 @@ def scan_orphans(db: Session, *, strm_root: str | None = None) -> list[dict[str,
     # 统计每个目录下（含子目录）是否存在任意 .strm，以及本目录内每个 .strm 的 stem
     dirs_with_strm_in_subtree: set[Path] = set()
     stems_by_dir: dict[Path, set[str]] = {}
-    for current, _, filenames in os.walk(root):
+    for current, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d and not _is_excluded_rel_segment(d))
         cur_path = Path(current)
         for name in filenames:
             if name.lower().endswith(".strm"):
@@ -767,13 +1468,17 @@ def scan_orphans(db: Session, *, strm_root: str | None = None) -> list[dict[str,
                     p = p.parent
 
     orphans: list[dict[str, Any]] = []
-    for current, _, filenames in os.walk(root):
+    for current, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d and not _is_excluded_rel_segment(d))
         cur_path = Path(current)
         dir_stems = stems_by_dir.get(cur_path, set())
         has_any_strm = cur_path in dirs_with_strm_in_subtree
         for name in sorted(filenames):
             low = name.lower()
             full = cur_path / name
+            rel_posix = full.relative_to(root).as_posix()
+            if _is_excluded_rel_path(rel_posix):
+                continue
             is_orphan = False
             reason = ""
             if low in _ORPHAN_META_NAMES:
@@ -796,7 +1501,7 @@ def scan_orphans(db: Session, *, strm_root: str | None = None) -> list[dict[str,
                     size = 0
                 orphans.append(
                     {
-                        "rel_path": full.relative_to(root).as_posix(),
+                        "rel_path": rel_posix,
                         "size": size,
                         "reason": reason,
                     }
@@ -815,14 +1520,14 @@ def clean_orphans(
     rel_paths: Sequence[str] | None = None,
     strm_root: str | None = None,
 ) -> dict[str, Any]:
-    """安全删除孤立元数据文件（严格限制在 StrmRootDir 内部、禁止符号链接、仅允许元数据后缀）。"""
+    """安全删除孤立元数据文件（严格限制在 StrmRootDir 内部、禁止符号链接、仅允许元数据后缀、禁止删除备份/隐藏目录）。"""
     root = resolve_strm_root(db, strm_root).resolve()
     candidates = list(rel_paths) if rel_paths else [row["rel_path"] for row in scan_orphans(db, strm_root=str(root))]
     deleted = 0
     failed: list[str] = []
     for rel in candidates:
         cleaned = str(rel or "").strip().replace("\\", "/").lstrip("/")
-        if not cleaned or ".." in cleaned.split("/"):
+        if not cleaned or ".." in cleaned.split("/") or _is_excluded_rel_path(cleaned):
             failed.append(cleaned)
             continue
         raw_target = root / cleaned

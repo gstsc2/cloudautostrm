@@ -51,26 +51,99 @@ def apply_local_playback_invalidation(
     account_id: int | None = None,
     drive_type: str | None = None,
     account_name: str | None = None,
+    old_account_name: str | None = None,
+    evict_account_links: bool = False,
+    account_deleted: bool = False,
+    invalidate_accounts: bool = False,
+    accounts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """在当前进程内执行播放缓存/路由策略/适配器缓存与可选反代热同步。"""
+    """在当前进程内执行播放缓存/路由策略/适配器缓存与可选反代热同步（M-11: 必清负缓存、支持改名双清、删号清路由、批量合并失效）。"""
     from app.extensions.adapters.adapter_factory import AdapterFactory
     from app.services import dl2_redirect, dl2_reverse_proxy
+    from app.services.dl2_redirect_parts.pool_cache import (
+        dl2_account_snapshot,
+        dl2_path_meta_cache,
+        evict_account_adapter_everywhere,
+    )
+    from app.services.dl2_redirect_parts.router import dl2_account_router
 
-    dl2_redirect.invalidate_dl2_routing_policy_cache()
-    if account_id is not None:
-        dl2_redirect.dl2_adapter_cache.pop(int(account_id))
-    elif drive_type or account_name or clear_dl2_cache:
-        dl2_redirect.dl2_adapter_cache.clear()
-    if clear_dl2_cache:
-        dl2_redirect.dl2_link_cache.clear()
-        dl2_redirect.dl2_negative_cache.clear()
-    elif account_id is not None or drive_type or account_name:
-        dl2_redirect.dl2_negative_cache.clear()
-    if drive_type or account_name or account_id is not None or clear_dl2_cache:
-        AdapterFactory.clear_cache(
-            drive_type=str(drive_type or "").strip() or None,
-            account_name=str(account_name or "").strip() or None,
+    def _evict_single_account(
+        aid: int,
+        dt: str | None,
+        aname: str | None,
+        old_aname: str | None,
+        *,
+        evict_links: bool,
+        deleted: bool,
+    ) -> None:
+        clean_dt = str(dt or "").strip() or None
+        clean_aname = str(aname or "").strip() or None
+        clean_old = str(old_aname or "").strip() or None
+        evict_account_adapter_everywhere(
+            aid,
+            drive_type=clean_dt,
+            account_name=clean_aname,
         )
+        if clean_old and clean_old != clean_aname:
+            AdapterFactory.clear_cache(drive_type=clean_dt, account_name=clean_old)
+        dl2_path_meta_cache.evict_account(aid)
+        # M-11: 无论是否清直链，均必须同步清理负缓存（防同网盘过期 404/无账号 负缓存残留）
+        dl2_redirect.dl2_negative_cache.clear()
+        if evict_links:
+            dl2_redirect.dl2_link_cache.evict_account(aid)
+        if deleted:
+            dl2_account_router.remove_account(aid)
+
+    batch_items = [x for x in (accounts or []) if isinstance(x, dict)]
+    if reload_reverse_proxy or (clear_dl2_cache and account_id is None and not batch_items):
+        dl2_redirect.invalidate_dl2_routing_policy_cache()
+
+    if batch_items:
+        for item in batch_items:
+            raw_id = item.get("account_id")
+            if raw_id is None:
+                continue
+            _evict_single_account(
+                int(raw_id),
+                item.get("drive_type"),
+                item.get("account_name"),
+                item.get("old_account_name"),
+                evict_links=bool(clear_dl2_cache or evict_account_links or item.get("evict_account_links")),
+                deleted=bool(account_deleted or item.get("account_deleted")),
+            )
+        # 账号集合变化时清空对应驱动或全量账号快照与负缓存
+        if invalidate_accounts:
+            dl2_account_snapshot.invalidate()
+            dl2_redirect.dl2_negative_cache.clear()
+    elif account_id is not None:
+        _evict_single_account(
+            int(account_id),
+            drive_type,
+            account_name,
+            old_account_name,
+            evict_links=bool(clear_dl2_cache or evict_account_links),
+            deleted=bool(account_deleted),
+        )
+    else:
+        dl2_redirect.invalidate_dl2_routing_policy_cache()
+        need_acc_refresh = bool(drive_type or account_name or clear_dl2_cache or invalidate_accounts)
+        if need_acc_refresh:
+            dl2_redirect.dl2_adapter_cache.clear()
+            dl2_account_snapshot.invalidate(drive_type=str(drive_type or "").strip() or None)
+            dl2_path_meta_cache.clear()
+            dl2_redirect.dl2_negative_cache.clear()
+        if clear_dl2_cache:
+            dl2_redirect.dl2_link_cache.clear()
+        if need_acc_refresh:
+            AdapterFactory.clear_cache(
+                drive_type=str(drive_type or "").strip() or None,
+                account_name=str(account_name or "").strip() or None,
+            )
+            if old_account_name and old_account_name != account_name:
+                AdapterFactory.clear_cache(
+                    drive_type=str(drive_type or "").strip() or None,
+                    account_name=str(old_account_name or "").strip() or None,
+                )
     rp_reloaded = False
     if reload_reverse_proxy and dl2_reverse_proxy.is_reverse_proxy_enabled():
         try:
@@ -88,14 +161,18 @@ def notify_playback_sync(
     account_id: int | None = None,
     drive_type: str | None = None,
     account_name: str | None = None,
+    old_account_name: str | None = None,
+    account_deleted: bool = False,
+    invalidate_accounts: bool = False,
+    accounts: list[dict[str, Any]] | None = None,
 ) -> bool:
-    """控制面写配置/改账号后通知播放面热失效（单进程模式直接本地执行，双进程模式走回环推送）。"""
+    """控制面写配置/改账号后通知播放面热失效（单进程模式直接本地执行，双进程模式走单次合并回环推送）。"""
     if clear_dl2_cache or reload_reverse_proxy:
         try:
             from app.services.edge_gateway import schedule_edge_invalidation
 
             schedule_edge_invalidation(
-                event=("account_changed" if (account_id or drive_type) else "policy_changed"),
+                event=("account_changed" if (account_id or drive_type or accounts) else "policy_changed"),
                 drive_type=drive_type or "",
                 account_id=int(account_id or 0),
                 paths=[],
@@ -111,6 +188,10 @@ def notify_playback_sync(
             account_id=account_id,
             drive_type=drive_type,
             account_name=account_name,
+            old_account_name=old_account_name,
+            account_deleted=account_deleted,
+            invalidate_accounts=invalidate_accounts,
+            accounts=accounts,
         )
         return True
 
@@ -120,12 +201,16 @@ def notify_playback_sync(
     dl2_redirect.invalidate_dl2_routing_policy_cache()
 
     url = f"{get_playback_internal_url()}/api/dl2/internal/sync"
-    payload = {
+    payload: dict[str, Any] = {
         "reload_reverse_proxy": bool(reload_reverse_proxy),
         "clear_dl2_cache": bool(clear_dl2_cache),
         "account_id": int(account_id) if account_id is not None else None,
         "drive_type": str(drive_type or "").strip() or None,
         "account_name": str(account_name or "").strip() or None,
+        "old_account_name": str(old_account_name or "").strip() or None,
+        "account_deleted": bool(account_deleted),
+        "invalidate_accounts": bool(invalidate_accounts),
+        "accounts": list(accounts) if accounts else None,
     }
     try:
         resp = requests.post(url, json=payload, timeout=(0.6, 1.5))
@@ -183,6 +268,60 @@ def fetch_playback_stats_snapshot(*, timeout: float = 1.5) -> dict[str, Any]:
         return {"source": "unreachable", "error": str(exc)[:140]}
 
 
+_REMOTE_OVERLAY_LOCK = threading.Lock()
+_REMOTE_OVERLAY_CACHE: tuple[float, dict[int, dict[str, Any]]] = (0.0, {})
+_REMOTE_OVERLAY_TTL_SEC = 3.0
+
+
+def _empty_runtime_overlay() -> dict[str, Any]:
+    return {
+        "in_cooldown": False,
+        "cooldown_remaining_s": 0,
+        "quota_exhausted": False,
+        "daily_redirects": 0,
+        "error_count": 0,
+        "selected_count": 0,
+    }
+
+
+def get_playback_account_runtime_overlay(account_id: int) -> dict[str, Any]:
+    """M-11: 读取单账号真实 302 路由冷却与日配额计数（双进程控制面 :8000 自动读 :8001 3s 缓存快照，消除伪 0）。"""
+    aid = int(account_id or 0)
+    if not is_control_with_split_playback():
+        from app.services.dl2_redirect_parts.router import dl2_account_router
+
+        return dl2_account_router.get_account_runtime_overlay(aid)
+
+    global _REMOTE_OVERLAY_CACHE
+    now = time.monotonic()
+    with _REMOTE_OVERLAY_LOCK:
+        exp, cached_map = _REMOTE_OVERLAY_CACHE
+        if now < exp:
+            return dict(cached_map.get(aid) or _empty_runtime_overlay())
+
+    snap = fetch_playback_stats_snapshot(timeout=1.0)
+    next_map: dict[int, dict[str, Any]] = {}
+    router_snap = snap.get("router") if isinstance(snap, dict) else None
+    if isinstance(router_snap, dict):
+        for item in router_snap.get("accounts") or []:
+            if not isinstance(item, dict):
+                continue
+            item_aid = int(item.get("account_id") or 0)
+            if item_aid <= 0:
+                continue
+            next_map[item_aid] = {
+                "in_cooldown": bool(item.get("in_cooldown", False)),
+                "cooldown_remaining_s": int(item.get("cooldown_remaining_s") or 0),
+                "quota_exhausted": bool(item.get("quota_exhausted", False)),
+                "daily_redirects": int(item.get("daily_redirects") or 0),
+                "error_count": int(item.get("error_count") or 0),
+                "selected_count": int(item.get("selected_count") or 0),
+            }
+    with _REMOTE_OVERLAY_LOCK:
+        _REMOTE_OVERLAY_CACHE = (now + _REMOTE_OVERLAY_TTL_SEC, next_map)
+    return dict(next_map.get(aid) or _empty_runtime_overlay())
+
+
 class PlaybackStateWatcher:
     """播放面（:8001）5 秒轻量 DB 时间戳监听：即使控制面回环推送丢失，也保证 5 秒内自动收敛。"""
 
@@ -193,11 +332,13 @@ class PlaybackStateWatcher:
         self._initialized: bool = False
         self._last_dl302_ts: str = ""
         self._last_accounts_sig: str = ""
+        # v2.54.0: 按账号细粒度指纹 {account_id: (name, drive_type, enabled, priority, cred_sig)}
+        self._last_account_map: dict[int, tuple[str, str, int, int, str]] = {}
         self._last_poll_at: float = 0.0
         self._sync_count: int = 0
 
-    def _read_db_stamps(self) -> tuple[str, str]:
-        """v2.50.0 (M-18): 轻量内容 SHA1 指纹替代纯 1 秒精度 MAX(updated_at)，彻底消除同秒双写碰撞。"""
+    def _read_db_stamps(self) -> tuple[str, dict[int, tuple[str, str, int, int, str]]]:
+        """v2.54.0: 分账号内容指纹（排除探活 updated_at 抖动），单号刷新令牌仅精准失效该号，彻底消灭 50 号全库雪崩。"""
         from app.db.session import SessionLocal
         from app.models.dl302_setting import DL302Setting
         from app.models.drive_account import DriveAccount
@@ -223,47 +364,101 @@ class PlaybackStateWatcher:
                     DriveAccount.drive_type,
                     DriveAccount.enabled,
                     DriveAccount.priority,
-                    DriveAccount.runtime_status,
-                    DriveAccount.updated_at,
-                    DriveAccount.cookie,
-                    DriveAccount.config_json,
+                    DriveAccount._cookie_stored,
+                    DriveAccount._config_json_stored,
                 ).order_by(DriveAccount.id.asc())
             ).all()
-            acc_hash = hashlib.sha1()
+            acc_map: dict[int, tuple[Any, ...]] = {}
             for row in acc_rows:
-                acc_hash.update(
-                    f"{row[0]}|{row[1] or ''}|{row[2] or ''}|{int(bool(row[3]))}|{row[4] or 0}|{row[5] or ''}|{row[6] or ''}|{len(str(row[7] or ''))}:{hashlib.sha1(str(row[7] or '').encode('utf-8', errors='ignore')).hexdigest()[:8]}|{len(str(row[8] or ''))}:{hashlib.sha1(str(row[8] or '').encode('utf-8', errors='ignore')).hexdigest()[:8]}\n".encode(
-                        "utf-8", errors="ignore"
-                    )
-                )
-            acc_sig = f"{len(acc_rows)}:{acc_hash.hexdigest()[:16]}"
-            return dl_sig, acc_sig
+                aid = int(row[0])
+                name_s = str(row[1] or "")
+                dt_s = str(row[2] or "")
+                en_i = int(bool(row[3]))
+                prio_i = int(row[4] or 0)
+                c_raw = str(row[5] or "")
+                cfg_raw = str(row[6] or "")
+                cred_sig = hashlib.sha1(f"{len(c_raw)}:{c_raw}|{len(cfg_raw)}:{cfg_raw}".encode("utf-8", errors="ignore")).hexdigest()[:12]
+                # M-11: 单独计算不含高频轮换 OAuth 令牌的 Cookie/代理稳定指纹，既保证 2h 令牌续期不引发直链雪崩，又在换 Cookie/改代理时及时逐出热直链
+                stable_parts: list[str] = []
+                try:
+                    from app.core.crypto import decrypt_secret
+                    import json as _json
+
+                    plain_cfg = decrypt_secret(cfg_raw) if cfg_raw else ""
+                    parsed_cfg = _json.loads(plain_cfg) if plain_cfg and plain_cfg.lstrip().startswith("{") else {}
+                    if isinstance(parsed_cfg, dict):
+                        for sk in sorted(parsed_cfg.keys()):
+                            if sk in {"open_access_token", "open_refresh_token", "open_token_expires_at", "access_token", "refresh_token", "expires_at"}:
+                                continue
+                            stable_parts.append(f"{sk}={parsed_cfg.get(sk)}")
+                except Exception as sig_exc:
+                    logger.debug("playback watcher parse stable config sig skipped aid=%s err=%s", aid, sig_exc)
+                    stable_parts.append(f"raw:{len(cfg_raw)}")
+                stable_sig = hashlib.sha1("|".join(stable_parts).encode("utf-8", errors="ignore")).hexdigest()[:12]
+                acc_map[aid] = (name_s, dt_s, en_i, prio_i, cred_sig, stable_sig)
+            return dl_sig, acc_map
 
     def poll_once(self) -> dict[str, bool]:
-        """v2.50.0 (M-18): 显式 _initialized 防空表 0->1 漏判，dl302 或账号变更均清理 /dl2/ 直链缓存。"""
-        dl_ts, acc_sig = self._read_db_stamps()
+        """v2.54.0: 按账号精准差分失效；仅全局 DL302 配置变更时才清全库直链缓存。"""
+        dl_ts, acc_map = self._read_db_stamps()
         self._last_poll_at = time.time()
+        acc_sig = f"{len(acc_map)}:{hashlib.sha1(repr(sorted(acc_map.items())).encode('utf-8', errors='ignore')).hexdigest()[:16]}"
         if not self._initialized:
             self._last_dl302_ts = dl_ts
             self._last_accounts_sig = acc_sig
+            self._last_account_map = dict(acc_map)
             self._initialized = True
             return {"dl_changed": False, "acc_changed": False}
 
         dl_changed = dl_ts != self._last_dl302_ts
-        acc_changed = acc_sig != self._last_accounts_sig
-        if dl_changed or acc_changed:
-            logger.info(
-                "playback watcher detected DB change dl302=%s accounts=%s, refreshing caches",
-                dl_changed,
-                acc_changed,
+        changed_ids: list[tuple[int, str, str, str | None, bool, bool]] = []
+        all_ids = set(self._last_account_map.keys()) | set(acc_map.keys())
+        for aid in sorted(all_ids):
+            prev = self._last_account_map.get(aid)
+            curr = acc_map.get(aid)
+            if prev == curr:
+                continue
+            ref = curr or prev
+            assert ref is not None
+            is_deleted = curr is None
+            old_name = prev[0] if (prev is not None and curr is not None and prev[0] != curr[0]) else None
+            # M-11: 删除、禁用或稳定配置（Cookie/代理/路由设置）变更时淘汰该号热直链；例行 2h 令牌刷新（仅索引 4 变）不触发直链雪崩
+            evict_links = (
+                is_deleted
+                or (prev is not None and curr is not None and curr[2] == 0 and prev[2] == 1)
+                or (prev is not None and curr is not None and len(prev) >= 6 and len(curr) >= 6 and curr[5] != prev[5])
             )
+            changed_ids.append((aid, ref[1], ref[0], old_name, evict_links, is_deleted))
+
+        acc_changed = bool(changed_ids)
+        if dl_changed:
+            logger.info("playback watcher detected global dl302 config change, refreshing caches")
             apply_local_playback_invalidation(
-                reload_reverse_proxy=dl_changed,
-                clear_dl2_cache=bool(acc_changed or dl_changed),
+                reload_reverse_proxy=True,
+                clear_dl2_cache=True,
             )
+            self._sync_count += 1
+        elif acc_changed:
+            logger.info(
+                "playback watcher detected per-account change count=%d ids=%s",
+                len(changed_ids),
+                [x[0] for x in changed_ids[:10]],
+            )
+            for aid, dt_s, name_s, old_name_s, evict_links, is_deleted in changed_ids:
+                apply_local_playback_invalidation(
+                    reload_reverse_proxy=False,
+                    clear_dl2_cache=False,
+                    account_id=aid,
+                    drive_type=dt_s,
+                    account_name=name_s,
+                    old_account_name=old_name_s,
+                    evict_account_links=evict_links,
+                    account_deleted=is_deleted,
+                )
             self._sync_count += 1
         self._last_dl302_ts = dl_ts
         self._last_accounts_sig = acc_sig
+        self._last_account_map = dict(acc_map)
         return {"dl_changed": dl_changed, "acc_changed": acc_changed}
 
     def status(self) -> dict[str, Any]:

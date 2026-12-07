@@ -12,15 +12,18 @@ import {
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useToast } from '@/composables/useToast'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { TASK_WRITE } from '@/constants/permissions'
 import { formatBytes } from '@/lib/capacity'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatTime } from '@/lib/monitorOrganize'
+import { hasPermission } from '@/lib/permission'
 import { useAuthStore } from '@/stores/auth'
 
 const auth = useAuthStore()
-const canWrite = computed(() => auth.permissions.length === 0 || auth.permissions.includes(TASK_WRITE))
+const canWrite = computed(() => hasPermission(TASK_WRITE, auth.permissions))
 const { toast } = useToast()
+const { confirm: confirmDialog } = useConfirmDialog()
 
 const loading = ref(false)
 const stats = ref<RedundantStatsResult | null>(null)
@@ -59,6 +62,15 @@ async function handleRestore(item: RedundantItem) {
 }
 
 async function handlePurge(dryRun: boolean) {
+  if (!dryRun) {
+    const ok = await confirmDialog({
+      title: '确认彻底清理冗余区文件',
+      description: `将永久清理冗余区中超过 ${Number(keepDays.value) || 0} 天的旧版本媒体文件，操作不可撤销。建议先点击「预览可清理」核对清单。`,
+      confirmText: '确认彻底清理',
+      variant: 'destructive',
+    })
+    if (!ok) return
+  }
   purging.value = true
   try {
     const res = await purgeRedundantItems({ keep_days: Number(keepDays.value) || 0, dry_run: dryRun })

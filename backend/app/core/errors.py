@@ -10,6 +10,9 @@ class ApiError(Exception):
     http_status: int = 400
     detail: str | None = None
 
+    def __str__(self) -> str:
+        return self.message or self.code
+
 
 class AccountWriteBusyError(RuntimeError):
     """同账号同/重叠目录写协调锁等待超时。"""

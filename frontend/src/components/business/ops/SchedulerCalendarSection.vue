@@ -38,7 +38,7 @@ onMounted(() => void loadCalendar())
     <!-- 顶部控制栏 -->
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="text-xs text-[hsl(var(--muted-foreground))]">
-        查看未来 {{ hours }} 小时全部定时任务（APScheduler / 工作流 / 追剧与探活）的触发密度、同分钟冲突告警与历史耗时
+        查看未来 {{ hours }} 小时全部定时任务（系统定时任务 / 追剧与探活）的触发密度、同分钟冲突告警与历史耗时
       </div>
       <div class="flex items-center gap-2">
         <select

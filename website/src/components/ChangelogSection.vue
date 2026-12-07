@@ -6,6 +6,34 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.57.2',
+    tag: '上线前深度审计 P0/P1/P2 全闭环 · MySQL 双库免疫 · 30–50 并发 302 收敛 · 全站 RBAC/防丢收口',
+    title: 'v2.57.0 全站上线前深度审计 P0 + P1 + P2 全量整改闭环：安全边界/SSRF/代理隔离、MySQL 双库免疫、30–50 并发 302 与双进程收敛、Edge Protocol v1.1 防 DoS、PB 级 STRM 原子写盘与全量前缀审计及前端全站 RBAC/防丢/轮询/无障碍收口（OpenAPI 498 路由 · 吞错 0/0）',
+    highlights: [
+      'P0 安全边界与代理纵深加固：/api/dl2/edge/resolve、:8097 反代与流式反代全面收紧鉴权、HMAC 与逐跳 SSRF 校验；新增 validate_account_proxy_url() 全链路拦截回环/云元数据并补齐 socks* 脱敏；本地路径边界与备份回滚 Fail-Closed',
+      'P1 MySQL 免疫、30–50 并发 302 与 PB 级 STRM 原子写盘：lsdir_cache 升级 NFKD+casefold 路径键；热命中 0-DB 策略缓存、SingleFlight 超时 504 收敛、Edge v1.1 防 DoS 与 DB 解耦；STRM 改用短随机临时名 .strmtmp.<hex12> 彻底免疫 Linux 255B 报错',
+      'P2 全站 RBAC、30–50 账号防丢与轮询卫生：权限空态 Fail-Closed 与 15+ 按钮权限对齐；DriveAccountSheet/302/TMDB/整理表单防覆盖丢草稿；全站轮询补齐 AbortController/inFlight 互斥与 Escape 无障碍关闭',
+    ],
+  },
+  {
+    version: 'v2.57.1',
+    tag: 'STRM 主卡合并伴随字幕/NFO/海报 · 115 外部删源说明 · 全局调度总闸全覆盖',
+    title: 'STRM 同步主卡合并伴随字幕/NFO/海报补全（唯一开关持久化 + 全量补漏/增量仅补变动目录）+ 115 外部实时删源说明 + 全局调度总闸全覆盖（OpenAPI 498 路由 · 吞错 0/0）',
+    highlights: [
+      '撤掉下方独立伴随磁贴，主卡常驻一行简洁开关并持久化唯一偏好至 backup_restore；全量同步自动全库伴随补漏，增量/入库仅补变动目录；工具箱精简为 3 格均衡布局',
+      'task_scheduler 统一接入 _skip_if_scheduler_paused() 覆盖全部后台定时任务（不影响 302 播放与手动执行），并移除空转配额数字框',
+    ],
+  },
+  {
+    version: 'v2.57.0',
+    tag: '全站深度体检 3 批次收口 · 去套娃导航 · 30–50 账号防护 · 20 处原生弹窗清零',
+    title: '全站深度体检与 3 批次打磨收口：TG 探活/分享预览/调度日历 3 项线上缺陷根治 + 播放日志白屏与 4 处断链修复 + 去套娃导航/30–50 账号自适应 + 全站 20 处原生 confirm/prompt 清零（OpenAPI 498 路由 · 吞错 0/0）',
+    highlights: [
+      '修复 TG 个人号探活 UnboundLocalError、分享预览跨会话泄漏、调度日历 50 处同分钟冲突与前缀审计 8 秒封顶；修复播放日志白屏与 4 处页面断链',
+      'OperationLogsPage 等去除嵌套二级 Tab、TasksPage 115 离线与订阅求片置顶、全局 <select> 垂直居中修复、30–50 账号下拉/限高自适应及全站文案大白话脱敏',
+    ],
+  },
+  {
     version: 'v2.51.0',
     tag: '可视化自定义洗版（upgrade） · 一键 302 链路探针 · 外部边缘网关协议 v1 · 115/百度极速扫盘进度修复',
     title: '开源体验深度打磨 5 批次 + 外部边缘播放网关协议 External Edge Protocol v1 + 115/百度极速扫盘进度与 STRM 动线重排 + 可视化自定义洗版规则与智能洗版（upgrade）（新增 1 迁移 · OpenAPI 473 路由 · 吞错 0/0）',
@@ -754,7 +782,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.51.0）
+                更新记录（最新 v2.57.2）
               </h2>
             </div>
             <button

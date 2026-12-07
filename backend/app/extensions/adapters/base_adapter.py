@@ -61,6 +61,8 @@ class BaseCloudDriveAdapter(ABC):
     DRIVE_TYPE = "base"
     DRIVE_NAME = "基础网盘"
     CONFIG_FORMAT = "raw"
+    # 网盘签到附加说明（仅实现 sign_in 的子类按需填写，如夸克需手机 App 参数）
+    SIGN_IN_NOTE: str = ""
     # F-067: 离线下载能力标记（子类按支持度覆盖）
     supports_offline: bool = False
     offline_supported_schemes: tuple[str, ...] = ("magnet",)
@@ -150,6 +152,20 @@ class BaseCloudDriveAdapter(ABC):
         self._last_request_at = now
         self._global_last_request_box[0] = now
 
+    def _apply_proxy_to_session(self, sess_obj: Any, *, pool_connections: int = 16, pool_maxsize: int = 32) -> None:
+        """M-09: 统一为适配器持久 Session 装配连接池与单账号独立代理（如已配置）。"""
+        if sess_obj is None or not hasattr(sess_obj, "mount"):
+            return
+        from app.core.net_safety import normalize_account_proxy_url
+        from app.extensions.runtime.drive_op import configure_session_pool
+
+        configure_session_pool(sess_obj, pool_connections=pool_connections, pool_maxsize=pool_maxsize)
+        raw_proxy = str((self.config or {}).get("proxy_url") or "").strip()
+        norm_proxy = normalize_account_proxy_url(raw_proxy) if raw_proxy else ""
+        if norm_proxy:
+            sess_obj.trust_env = False
+            sess_obj.proxies = {"http": norm_proxy, "https": norm_proxy}
+
     def _request_with_retry(
         self,
         method: str,
@@ -173,7 +189,8 @@ class BaseCloudDriveAdapter(ABC):
         max_attempts = max(1, int(attempts))
         retry_codes = set(int(c) for c in retry_on)
         url_tail = str(url or "").split("?", 1)[0][-80:]
-        caller = session.request if session is not None else requests.request
+        eff_session = session if session is not None else getattr(self, "_session", None)
+        caller = eff_session.request if eff_session is not None else requests.request
 
         def _compute_delay(attempt_num: int) -> float:
             if jitter is not None:
@@ -269,12 +286,19 @@ class BaseCloudDriveAdapter(ABC):
         raise RuntimeError(f"HTTP 请求重试耗尽 url_tail={url_tail}")
 
     @classmethod
+    def supports_sign_in_capability(cls) -> bool:
+        """动态检测子类是否覆写了 sign_in，作为前后端/调度层签到能力的唯一真实来源。"""
+        return cls.sign_in is not BaseCloudDriveAdapter.sign_in
+
+    @classmethod
     def get_config_meta(cls) -> dict[str, Any]:
         return {
             "drive_name": getattr(cls, "DRIVE_NAME", getattr(cls, "DRIVE_TYPE", "base")),
             "config_format": getattr(cls, "CONFIG_FORMAT", "raw"),
             "default_config": dict(getattr(cls, "default_config", {}) or {}),
             "config_fields": list(getattr(cls, "config_fields", []) or []),
+            "supports_sign_in": cls.supports_sign_in_capability(),
+            "sign_in_note": str(getattr(cls, "SIGN_IN_NOTE", "") or ""),
         }
 
     @classmethod
@@ -296,6 +320,14 @@ class BaseCloudDriveAdapter(ABC):
         "familyId",
         "scan_rps",
         "scan_concurrency",
+        "proxy_url",
+        "dl2_weight",
+        "dl2_max_qps",
+        "dl2_daily_redirect_limit",
+        "account_group",
+        "recycle_password",
+        "default_transfer_dir",
+        "default_library_root",
     }
 
     @classmethod
@@ -418,6 +450,8 @@ class BaseCloudDriveAdapter(ABC):
         if getattr(cls, "CONFIG_FORMAT", "raw") == "kv":
             parts: list[str] = []
             for key, value in payload.items():
+                if key in cls._NON_CREDENTIAL_CONFIG_KEYS:
+                    continue
                 if not cls.keep_value(value):
                     continue
                 parts.append(f"{key}={str(value).strip() if not isinstance(value, bool) else str(value)}")

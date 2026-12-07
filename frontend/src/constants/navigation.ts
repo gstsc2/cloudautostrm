@@ -16,7 +16,14 @@ import {
   SlidersHorizontal,
   Users,
 } from 'lucide-vue-next'
-import { DRIVE_ACCOUNT_READ, SYNC_READ, TASK_READ, USER_READ } from '@/constants/permissions'
+import {
+  DRIVE_ACCOUNT_READ,
+  NOTIFY_READ,
+  PLUGIN_READ,
+  SYNC_READ,
+  TASK_READ,
+  USER_READ,
+} from '@/constants/permissions'
 import { hasPermission } from '@/lib/permission'
 
 export interface AppNavItem {
@@ -25,7 +32,7 @@ export interface AppNavItem {
   label: string
   mobileLabel: string
   icon: Component
-  permission: string | null
+  permission: string | string[] | null
   tour?: string
   children?: AppNavItem[]
 }
@@ -79,7 +86,7 @@ export const APP_NAV_ITEMS: AppNavItem[] = [
     permission: null,
     children: [
       { id: 'drives', path: '/drives', label: '网盘账号', mobileLabel: '网盘账号', icon: HardDrive, permission: DRIVE_ACCOUNT_READ, tour: 'nav-drives' },
-      { id: 'drives-strm', path: '/drives/strm', label: 'STRM 同步', mobileLabel: 'STRM同步', icon: FileCode2, permission: null, tour: 'nav-drives-strm' },
+      { id: 'drives-strm', path: '/drives/strm', label: 'STRM 同步', mobileLabel: 'STRM同步', icon: FileCode2, permission: TASK_READ, tour: 'nav-drives-strm' },
       { id: 'sync', path: '/sync', label: '跨盘/本地同步', mobileLabel: '跨盘同步', icon: RefreshCw, permission: SYNC_READ, tour: 'nav-sync' },
     ],
   },
@@ -90,7 +97,7 @@ export const APP_NAV_ITEMS: AppNavItem[] = [
     icon: SlidersHorizontal,
     permission: null,
     children: [
-      { id: 'settings', path: '/settings', label: '系统设置', mobileLabel: '设置', icon: Settings, permission: null, tour: 'nav-settings' },
+      { id: 'settings', path: '/settings', label: '系统设置', mobileLabel: '设置', icon: Settings, permission: [TASK_READ, NOTIFY_READ, PLUGIN_READ], tour: 'nav-settings' },
       { id: 'ops-logs', path: '/logs', label: '运维与日志', mobileLabel: '运维日志', icon: ScrollText, permission: TASK_READ, tour: 'nav-logs' },
       { id: 'users', path: '/users', label: '用户与权限', mobileLabel: '用户', icon: Users, permission: USER_READ, tour: 'nav-users' },
     ],

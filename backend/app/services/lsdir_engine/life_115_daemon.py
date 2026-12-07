@@ -34,6 +34,15 @@ def parse_realtime_interval_seconds(raw: Any, default: int = DEFAULT_REALTIME_IN
     return max(MIN_REALTIME_INTERVAL_SECONDS, min(val, MAX_REALTIME_INTERVAL_SECONDS))
 
 
+def _has_real_115_web_cookie(cfg: dict[str, Any] | None, raw_cookie: str | None = None) -> bool:
+    """M-22: 统一检测真实 115 Web Cookie（含 UID/CID/SEID/KID），拒绝将纯 OpenAPI open_access_token 误判为网页 Cookie。"""
+    from app.extensions.adapters.cloud115_adapter import Cloud115Adapter
+
+    cfg_cookie = str((cfg or {}).get("cookie") or "").strip() if isinstance(cfg, dict) else ""
+    fb_cookie = str(raw_cookie or "").strip()
+    return bool(Cloud115Adapter._extract_real_web_cookie(cfg_cookie, fallback_cookie=fb_cookie))
+
+
 def _parse_bool_flag(raw: Any, default: bool = False) -> bool:
     if raw is None or str(raw).strip() == "":
         return default
@@ -106,14 +115,19 @@ class Cloud115LifeRealtimeDaemon:
                 cfg = AdapterRegistry.parse_config_json(acc.drive_type, acc.config_json, acc.cookie)
                 if not _parse_bool_flag(cfg.get("life_realtime_enabled"), default=False):
                     continue
-                if not str(cfg.get("cookie") or acc.cookie or "").strip():
+                if not _has_real_115_web_cookie(cfg, acc.cookie):
                     continue
+                raw_ck = str(cfg.get("cookie") or acc.cookie or "").strip()
+                import hashlib as _hashlib
+
+                ck_hash = _hashlib.sha256(raw_ck.encode("utf-8", errors="ignore")).hexdigest()[:12]
                 iv_sec = parse_realtime_interval_seconds(cfg.get("life_realtime_interval_seconds"))
                 del_sync = _parse_bool_flag(cfg.get("life_delete_sync_strm"), default=False)
                 items.append(
                     {
                         "account_id": int(acc.id),
                         "account_name": str(acc.name or ""),
+                        "cookie_hash": ck_hash,
                         "interval_seconds": iv_sec,
                         "delete_sync_strm": del_sync,
                     }
@@ -149,14 +163,17 @@ class Cloud115LifeRealtimeDaemon:
             acc_id = int(acc["account_id"])
             acc_name = str(acc["account_name"])
             iv_sec = float(acc["interval_seconds"])
+            loop_now = float(now_mono if now_mono is not None else time.monotonic())
             last_at = self._last_run_at.get(acc_id, 0.0)
-            elapsed = cur_mono - last_at
+            elapsed = loop_now - last_at
             if last_at > 0.0 and elapsed < iv_sec:
-                min_wait = min(min_wait, max(1.0, iv_sec - elapsed))
+                min_wait = min(min_wait, max(2.0, iv_sec - elapsed))
                 continue
 
-            health_key = f"115:{acc_name or acc_id}"
-            cd = account_health_gatekeeper.get_cooldown_remaining(health_key)
+            # v2.54.0: 对齐 base_adapter 冷却键（兼容 115:<name> 与 115:<cookie_hash>）
+            cd = account_health_gatekeeper.get_cooldown_remaining(f"115:{acc_name or acc_id}")
+            if cd <= 0 and acc.get("cookie_hash"):
+                cd = account_health_gatekeeper.get_cooldown_remaining(f"115:{acc['cookie_hash']}")
             if cd > 0:
                 min_wait = min(min_wait, max(5.0, min(cd, iv_sec)))
                 continue
@@ -165,7 +182,7 @@ class Cloud115LifeRealtimeDaemon:
                 min_wait = min(min_wait, 5.0)
                 continue
 
-            self._last_run_at[acc_id] = cur_mono
+            self._last_run_at[acc_id] = loop_now
             try:
                 res = run_115_life_delta_short_session(acc_id, trigger_strm=True)
                 ran += 1
@@ -175,7 +192,7 @@ class Cloud115LifeRealtimeDaemon:
                 logger.warning("115 realtime life poll failed account_id=%s err=%s", acc_id, exc)
             min_wait = min(min_wait, iv_sec)
 
-        return {"ran": ran, "watched": len(accounts), "next_wait": max(1.0, min(min_wait, _IDLE_SLEEP_SECONDS))}
+        return {"ran": ran, "watched": len(accounts), "next_wait": max(2.0, min(min_wait, _IDLE_SLEEP_SECONDS))}
 
     def _run_loop(self) -> None:
         # 启动后稍等 8 秒让主服务初始化完毕

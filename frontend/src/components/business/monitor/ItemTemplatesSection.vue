@@ -63,7 +63,7 @@ const SECTION_LABELS: Record<string, string> = {
   drama_task: '追剧任务',
   monitor_source: '监控源',
   organize_task: '整理任务',
-  workflow: '工作流',
+  workflow: '自动化编排',
 }
 
 async function loadTemplates() {
@@ -141,11 +141,11 @@ onMounted(() => {
           什么是「任务模板」？—— 配置蓝图与批量复制器（本身不会自动运行）
         </div>
         <p class="text-[hsl(var(--muted-foreground))] leading-relaxed">
-          与自动串联干活的<strong>「工作流」</strong>不同，「任务模板」只是一份可复用的配置蓝图，用来一键批量新建 1~20 份同类配置（默认停用并自动错峰防撞车）：
+          「任务模板」是一份可复用的配置蓝图（本身不会定时执行），用来一键批量新建 1~20 份同类配置（默认停用并自动错峰防撞车）：
         </p>
         <div class="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[hsl(var(--muted-foreground))]">
           <span><strong class="text-[hsl(var(--foreground))]">① 套用官方套装</strong>：对内置「电影 / 剧集 / 综艺 / 离线磁力 / 本地目录」点「新建 N 份（一般填 1）」，再去对应页面补填链接并启用</span>
-          <span><strong class="text-[hsl(var(--foreground))]">② 沉淀自己的配置</strong>：在「追剧任务」「监控源」「整理任务」「工作流」点「另存为模板」即可收藏复用</span>
+          <span><strong class="text-[hsl(var(--foreground))]">② 沉淀自己的配置</strong>：在「追剧任务」「监控源」「整理任务」点「另存为模板」即可收藏复用</span>
         </div>
       </div>
       <Button variant="outline" size="sm" class="shrink-0" :disabled="loading" @click="loadTemplates">
@@ -161,7 +161,7 @@ onMounted(() => {
       <div v-else-if="!templates.length" class="px-4 py-14 text-center">
         <BookmarkPlus class="mx-auto h-8 w-8 text-[hsl(var(--muted-foreground))]" />
         <p class="mt-3 text-sm text-[hsl(var(--muted-foreground))]">
-          还没有任务套装模板。可在监控源、整理任务、追剧任务或工作流中点击「另存为模板」。
+          还没有任务套装模板。可在监控源、整理任务或追剧任务中点击「另存为模板」。
         </p>
       </div>
       <div v-else class="overflow-x-auto">
@@ -281,7 +281,7 @@ onMounted(() => {
           <div class="flex items-center justify-between rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 px-3 py-2 text-xs">
             <div>
               <div class="font-medium">实例化后立即启用</div>
-              <div class="text-[11px] text-[hsl(var(--muted-foreground))]">默认停用便于先核对；开启后工作流 Cron 会自动错峰避开整点</div>
+              <div class="text-[11px] text-[hsl(var(--muted-foreground))]">默认停用便于先核对；开启后定时调度 Cron 会自动错峰避开整点</div>
             </div>
             <ToggleSwitch v-model="instantiateModal.enable" />
           </div>

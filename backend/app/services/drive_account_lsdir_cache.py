@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import logging
 import posixpath
 from typing import Any
+import unicodedata
 
 from sqlalchemy import case, delete, func, or_, select
 from sqlalchemy.orm import Session
@@ -96,6 +97,45 @@ def _pick_content_hash(payload: dict[str, Any]) -> str | None:
 
 def _escape_like(text: str) -> str:
     return str(text or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _ci_path_key(path: str | None) -> str:
+    """B-10 / P1-R7: MySQL utf8mb4_0900_ai_ci 唯一索引归一化键（NFKD 去重音与 Cf 零宽字符 + 兼容全角/ß casefold + 忽略尾部空格）。"""
+    decomposed = unicodedata.normalize("NFKD", str(path or "").rstrip(" "))
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) not in ("Mn", "Cf"))
+    return stripped.casefold().rstrip(" ")
+
+
+def _extract_rel_suffix_ci(full_path: str, prefix_norm: str, *, ci_unique: bool) -> str | None:
+    """P1-R7 (B-10): 按路径段数切分并比对 _ci_path_key，避免 Straße/Strasse 与 NFD/NFC 变长按字符切片失配。"""
+    fp = str(full_path or "")
+    pref_with_slash = f"{prefix_norm}/"
+    if fp.startswith(pref_with_slash):
+        return fp[len(pref_with_slash) :]
+    if not ci_unique:
+        return None
+    prefix_segs = [s for s in prefix_norm.split("/") if s]
+    full_segs = [s for s in fp.split("/") if s]
+    n_pref = len(prefix_segs)
+    if n_pref == 0 or len(full_segs) <= n_pref:
+        return None
+    cand_prefix = "/" + "/".join(full_segs[:n_pref])
+    if _ci_path_key(cand_prefix) == _ci_path_key(prefix_norm):
+        return "/".join(full_segs[n_pref:])
+    return None
+
+
+def _is_ci_unique_dialect(db: Session) -> bool:
+    """判断当前会话数据库方言是否使用大小写不敏感的唯一索引（MySQL / MariaDB）。"""
+    bind = getattr(db, "bind", None)
+    if bind is None:
+        try:
+            bind = db.connection().engine
+        except Exception as exc:
+            logger.debug("lsdir_cache dialect inspect fallback: %s", exc)
+            return False
+    dialect_name = str(getattr(getattr(bind, "dialect", None), "name", "") or "").lower()
+    return dialect_name.startswith(("mysql", "mariadb"))
 
 
 def _bool_is_dir(payload: dict[str, Any]) -> bool:
@@ -335,7 +375,6 @@ def _migrate_renamed_directory_descendants(
     if old_norm == "/" or new_norm == "/" or old_norm == new_norm:
         return 0
     like_prefix = f"{_escape_like(old_norm)}/%"
-    old_prefix_with_slash = f"{old_norm}/"
     migrated = 0
     last_id = 0
     while True:
@@ -356,38 +395,110 @@ def _migrate_renamed_directory_descendants(
         if not batch:
             break
         last_id = int(batch[-1].id)
-        candidate_new_paths = [
-            f"{new_norm}/{str(r.full_path)[len(old_prefix_with_slash):]}"
-            for r in batch
-            if str(r.full_path or "").startswith(old_prefix_with_slash)
-        ]
+        batch_ids = [int(r.id) for r in batch if r.id is not None]
+        ci_unique = _is_ci_unique_dialect(db)
+
+        def _extract_rel_suffix(full_p: str) -> str | None:
+            return _extract_rel_suffix_ci(full_p, old_norm, ci_unique=ci_unique)
+
+        candidate_new_paths: list[str] = []
+        for r in batch:
+            rel_suf = _extract_rel_suffix(str(r.full_path or ""))
+            if rel_suf is not None:
+                candidate_new_paths.append(f"{new_norm}/{rel_suf}")
         existing_targets: set[str] = set()
         for start_idx in range(0, len(candidate_new_paths), 300):
             chunk = candidate_new_paths[start_idx : start_idx + 300]
-            existing_targets.update(
-                str(p)
-                for p in db.execute(
-                    select(DriveAccountLsdirCache.full_path).where(
-                        DriveAccountLsdirCache.account_id == int(account_id),
-                        DriveAccountLsdirCache.full_path.in_(chunk),
-                    )
-                )
-                .scalars()
-                .all()
+            conflict_stmt = select(DriveAccountLsdirCache.full_path).where(
+                DriveAccountLsdirCache.account_id == int(account_id),
+                DriveAccountLsdirCache.full_path.in_(chunk),
             )
+            if batch_ids:
+                # B-10: 排除本批待迁移行自身，防止 MySQL utf8mb4_0900_ai_ci 仅改大小写时命中自身并自删全部后代
+                conflict_stmt = conflict_stmt.where(~DriveAccountLsdirCache.id.in_(batch_ids))
+            for p in db.execute(conflict_stmt).scalars().all():
+                p_str = str(p)
+                existing_targets.add(_ci_path_key(p_str) if ci_unique else p_str)
         for row in batch:
-            cur = str(row.full_path or "")
-            if not cur.startswith(old_prefix_with_slash):
+            rel_suf = _extract_rel_suffix(str(row.full_path or ""))
+            if rel_suf is None:
                 continue
-            target_path = f"{new_norm}/{cur[len(old_prefix_with_slash):]}"
-            if target_path in existing_targets:
+            target_path = f"{new_norm}/{rel_suf}"
+            target_key = _ci_path_key(target_path) if ci_unique else target_path
+            if target_key in existing_targets:
                 db.delete(row)
             else:
                 row.full_path = target_path
-                existing_targets.add(target_path)
+                existing_targets.add(target_key)
                 migrated += 1
         db.flush()
     return migrated
+
+
+def relocate_lsdir_cache_entry(
+    db: Session,
+    *,
+    account_id: int,
+    old_full_path: str,
+    new_full_path: str,
+    new_parent_fid: str | None = None,
+    is_dir: bool = False,
+) -> int:
+    """v2.56.0: 云端移动文件/目录成功后同步迁移本地 lsdir_cache（含后代子树与 MySQL CI 冲突安全处理）。"""
+    old_norm = _normalize_parent_path(old_full_path)
+    new_norm = _normalize_parent_path(new_full_path)
+    if old_norm == "/" or new_norm == "/" or old_norm == new_norm:
+        return 0
+    moved = 0
+    row = db.execute(
+        select(DriveAccountLsdirCache).where(
+            DriveAccountLsdirCache.account_id == int(account_id),
+            DriveAccountLsdirCache.full_path == old_norm,
+        )
+    ).scalar_one_or_none()
+    if row is not None:
+        # 清理可能冲突的目标既有旧行
+        conflict = db.execute(
+            select(DriveAccountLsdirCache).where(
+                DriveAccountLsdirCache.account_id == int(account_id),
+                DriveAccountLsdirCache.full_path == new_norm,
+                DriveAccountLsdirCache.id != row.id,
+            )
+        ).scalar_one_or_none()
+        if conflict is not None:
+            db.delete(conflict)
+            db.flush()
+        row.full_path = new_norm
+        row.name = posixpath.basename(new_norm)
+        if new_parent_fid is not None and str(new_parent_fid).strip():
+            row.parent_fid = str(new_parent_fid).strip()
+        row.scanned_at = _utcnow()
+        moved += 1
+        db.flush()
+    if is_dir:
+        # m-13 / P1-R7: 迁入非同源目标目录前先清空目标路径下残余旧后代，并在 CI 方言下做大小写/重音不敏感祖先校验
+        ci_unique = _is_ci_unique_dialect(db)
+        is_case_only_same_dir = ci_unique and (_ci_path_key(old_norm) == _ci_path_key(new_norm))
+        new_is_ancestor_of_old = (
+            is_same_or_child_path(parent_path=_ci_path_key(new_norm), child_path=_ci_path_key(old_norm))
+            if ci_unique
+            else is_same_or_child_path(parent_path=new_norm, child_path=old_norm)
+        )
+        if not is_case_only_same_dir and not new_is_ancestor_of_old:
+            db.execute(
+                delete(DriveAccountLsdirCache).where(
+                    DriveAccountLsdirCache.account_id == int(account_id),
+                    DriveAccountLsdirCache.full_path.like(f"{_escape_like(new_norm)}/%", escape="\\"),
+                )
+            )
+            db.flush()
+        moved += _migrate_renamed_directory_descendants(
+            db,
+            account_id=int(account_id),
+            old_full_path=old_norm,
+            new_full_path=new_norm,
+        )
+    return moved
 
 
 def _list_drive_account_lsdir_direct_children_by_path(
@@ -553,18 +664,23 @@ def _reclaim_stale_children_in_lsdir_cache(
     stale_subtree_roots: set[str] = set()
     parent_prefix = "/" if normalized_parent == "/" else f"{normalized_parent}/"
 
-    # Phase 1: 索引直系子项差集（双库通用 O(K)）
+    # Phase 1: 索引直系子项差集（双库通用 O(K)；MySQL 下按大小写/尾空格不敏感键比对防误删同音异写）
+    ci_unique = _is_ci_unique_dialect(db)
+    active_direct_lookup = {_ci_path_key(p) for p in active_direct_paths} if ci_unique else active_direct_paths
+    active_dir_lookup = {_ci_path_key(p) for p in active_dir_paths} if ci_unique else active_dir_paths
+
     for row_id, raw_path, was_dir in pre_parent_rows:
         rp = _normalize_parent_path(raw_path)
         if rp == normalized_parent:
             continue
         if normalized_parent != "/" and not rp.startswith(parent_prefix):
             continue
-        if rp not in active_direct_paths:
+        rp_key = _ci_path_key(rp) if ci_unique else rp
+        if rp_key not in active_direct_lookup:
             stale_ids.append(int(row_id))
             if bool(was_dir):
                 stale_subtree_roots.add(rp)
-        elif bool(was_dir) and rp not in active_dir_paths:
+        elif bool(was_dir) and rp_key not in active_dir_lookup:
             stale_subtree_roots.add(rp)
 
     bind = db.bind
@@ -671,14 +787,18 @@ def _reclaim_stale_children_in_lsdir_cache(
                     first_seg = rel.split("/", 1)[0]
                     first_child_path = f"/{first_seg}" if first_seg else "/"
                 else:
-                    if not row_path.startswith(parent_prefix):
+                    rel = _extract_rel_suffix_ci(row_path, normalized_parent, ci_unique=ci_unique)
+                    if rel is None:
                         continue
-                    rel = row_path[len(parent_prefix):]
                     first_seg = rel.split("/", 1)[0]
                     first_child_path = f"{normalized_parent}/{first_seg}" if first_seg else normalized_parent
-                if first_child_path not in active_direct_paths:
+                first_child_key = _ci_path_key(first_child_path) if ci_unique else first_child_path
+                if first_child_key not in active_direct_lookup:
                     stale_ids.append(int(row_id))
-                elif row_path != first_child_path and first_child_path not in active_dir_paths:
+                elif (
+                    (_ci_path_key(row_path) != first_child_key if ci_unique else row_path != first_child_path)
+                    and first_child_key not in active_dir_lookup
+                ):
                     stale_ids.append(int(row_id))
 
     _delete_stale_lsdir_subtrees(
@@ -703,9 +823,11 @@ def upsert_drive_account_lsdir_items(
     prune_missing: bool = True,
 ) -> list[dict[str, Any]]:
     now = scanned_at or _utcnow()
+    ci_unique = _is_ci_unique_dialect(db)
     deduped_items: dict[str, dict[str, Any]] = {}
     for item in normalize_lsdir_items(parent_path, items):
-        deduped_items[str(item["full_path"])] = item
+        dedup_key = _ci_path_key(item["full_path"]) if ci_unique else str(item["full_path"])
+        deduped_items[dedup_key] = item
     normalized_items = list(deduped_items.values())
     current_paths = [item["full_path"] for item in normalized_items]
     current_fids = [str(item["fid"]) for item in normalized_items if str(item.get("fid") or "").strip()]
@@ -738,29 +860,62 @@ def upsert_drive_account_lsdir_items(
         fids=current_fids,
     )
     existing_map = {str(row.full_path): row for row in existing_candidates}
+    existing_by_ci_path = (
+        {_ci_path_key(row.full_path): row for row in existing_candidates} if ci_unique else {}
+    )
     existing_by_fid = {str(row.fid): row for row in existing_candidates if str(getattr(row, "fid", "") or "").strip()}
     renamed_directory_pairs: dict[str, str] = {}
 
     for item in normalized_items:
-        row = existing_map.get(item["full_path"])
+        item_path = str(item["full_path"])
+        item_ci_key = _ci_path_key(item_path) if ci_unique else item_path
+        row = existing_map.get(item_path)
+        if row is None and ci_unique:
+            # v2.55.0 / B-10: MySQL utf8mb4_0900_ai_ci 唯一索引大小写/重音/尾空格不敏感，复用已有碰撞行并在目录改名时同步迁移后代
+            row = existing_by_ci_path.get(item_ci_key)
+            if row is not None:
+                old_case_path = str(row.full_path or "")
+                if old_case_path and old_case_path != item_path:
+                    if (
+                        bool(getattr(row, "is_dir", False))
+                        and bool(item.get("is_dir"))
+                        and str(getattr(row, "fid", "") or "").strip() == str(item.get("fid") or "").strip()
+                    ):
+                        renamed_directory_pairs[old_case_path] = item_path
+                    existing_map.pop(old_case_path, None)
+                    existing_map[item_path] = row
+        if row is not None:
+            # 若已有路径行被新 fid 覆盖，解绑其旧 fid 映射防后续同批移动条目误复用此行
+            old_row_fid = str(getattr(row, "fid", "") or "").strip()
+            new_item_fid = str(item["fid"]).strip()
+            if old_row_fid and old_row_fid != new_item_fid and existing_by_fid.get(old_row_fid) is row:
+                existing_by_fid.pop(old_row_fid, None)
         if row is None:
             row = existing_by_fid.get(str(item["fid"]))
             if row is not None:
                 old_full_path = str(row.full_path or "")
-                if old_full_path and old_full_path != str(item["full_path"]) and bool(getattr(row, "is_dir", False)):
-                    renamed_directory_pairs[old_full_path] = str(item["full_path"])
+                if old_full_path and old_full_path != item_path and bool(getattr(row, "is_dir", False)):
+                    renamed_directory_pairs[old_full_path] = item_path
                 if old_full_path:
                     existing_map.pop(old_full_path, None)
-                existing_map[str(item["full_path"])] = row
+                    if ci_unique:
+                        old_ci_key = _ci_path_key(old_full_path)
+                        if existing_by_ci_path.get(old_ci_key) is row:
+                            existing_by_ci_path.pop(old_ci_key, None)
+                existing_map[item_path] = row
+                if ci_unique:
+                    existing_by_ci_path[item_ci_key] = row
         if row is None:
             row = DriveAccountLsdirCache(
                 account_id=int(account_id),
-                full_path=item["full_path"],
+                full_path=item_path,
                 fid=item["fid"],
                 name=item["name"],
             )
             db.add(row)
-            existing_map[str(item["full_path"])] = row
+            existing_map[item_path] = row
+            if ci_unique:
+                existing_by_ci_path[item_ci_key] = row
         row.account_id = int(account_id)
         row.drive_type = str(drive_type or "").strip() or None
         if parent_fid_str or prune_missing or not getattr(row, "parent_fid", None):
@@ -891,3 +1046,31 @@ def get_drive_account_lsdir_cache_subtree_stats(db: Session, *, account_id: int,
         "file_total": int(file_total or 0),
         "dir_total": int(dir_total or 0),
     }
+
+
+def get_all_drive_accounts_lsdir_cache_stats_batch(
+    db: Session,
+    account_ids: list[int],
+) -> dict[int, dict[str, Any]]:
+    """v2.54.0: 单条 GROUP BY SQL 汇总全部账号缓存文件数与最新扫描时间，消除 50 账号页 40-80 次 N+1 查询。"""
+    clean_ids = [int(i) for i in dict.fromkeys(account_ids) if int(i) > 0]
+    if not clean_ids:
+        return {}
+    out: dict[int, dict[str, Any]] = {}
+    for start in range(0, len(clean_ids), 200):
+        chunk = clean_ids[start : start + 200]
+        rows = db.execute(
+            select(
+                DriveAccountLsdirCache.account_id,
+                func.max(DriveAccountLsdirCache.scanned_at),
+                func.coalesce(func.sum(case((DriveAccountLsdirCache.is_dir.is_(False), 1), else_=0)), 0),
+            )
+            .where(DriveAccountLsdirCache.account_id.in_(chunk))
+            .group_by(DriveAccountLsdirCache.account_id)
+        ).all()
+        for aid, scanned_at, file_total in rows:
+            out[int(aid)] = {
+                "scanned_at": scanned_at,
+                "file_total": int(file_total or 0),
+            }
+    return out

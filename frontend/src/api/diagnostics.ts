@@ -108,6 +108,22 @@ export interface CacheFreshnessStats {
   sidecar_mirror?: Record<string, unknown>
 }
 
+export interface EdgeGatewayTelemetry {
+  webhooks_sent: number
+  webhooks_failed: number
+  last_webhook_at: string | null
+  last_webhook_error: string | null
+  resolves_total: number
+  resolves_failed: number
+  auth_failures: number
+  rate_limited_total?: number
+  last_resolve_at: string | null
+  heartbeats_total?: number
+  last_heartbeat_at?: string | null
+  active_pair_codes: number
+  nonce_cache_size: number
+}
+
 export interface DiagnosticStatus {
   enabled: boolean
   current_level: string
@@ -126,6 +142,7 @@ export interface DiagnosticStatus {
   post_ingest?: PostIngestStats
   background_jobs?: BackgroundJobsStats
   outbound_probes?: OutboundProbesStats
+  edge_gateway?: EdgeGatewayTelemetry
   dl2_playback?: {
     source: 'playback_process' | 'local' | 'unreachable' | string
     enabled?: boolean
@@ -158,7 +175,9 @@ export interface DiagnosticStatus {
 }
 
 export async function fetchDiagnosticStatus(): Promise<DiagnosticStatus> {
-  const { data } = await http.get<DiagnosticStatus>('/diagnostics/status')
+  const { data } = await http.get<DiagnosticStatus>('/diagnostics/status', {
+    params: { _t: Date.now() },
+  })
   return data
 }
 

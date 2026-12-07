@@ -358,7 +358,7 @@ const cronExamples = [
       <div>
         <h1 class="text-xl font-bold text-[hsl(var(--foreground))]">用户手册与功能说明</h1>
         <p class="text-xs text-[hsl(var(--muted-foreground))]">
-          覆盖 3 分钟开播指南、纯 Python 自研 302/CAS/WebDAV、签名锚点与伴随字幕镜像、115 生活事件与统一变更协调中枢、自适应监控整理、AI 智能体助手（30 项工具）与排障速查（同步至 v2.50.0），点击标题旁 🔗 可复制直达链接
+          覆盖 3 分钟开播指南、纯 Python 自研 302/CAS/WebDAV、签名锚点与伴随字幕镜像、115 生活事件与统一变更协调中枢、自适应监控整理、AI 智能体助手与排障速查（同步至 v2.57.0），点击标题旁 🔗 可复制直达链接
         </p>
       </div>
     </div>
@@ -432,7 +432,7 @@ const cronExamples = [
             <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] p-3.5 space-y-1.5">
               <div class="font-semibold text-[hsl(var(--foreground))]">③ 开启并生成 STRM</div>
               <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-                前往 <router-link to="/dl302" class="font-medium text-[hsl(var(--primary))] hover:underline">播放与 302</router-link>，确认 STRM 前缀与输出目录（默认 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code>），点击一次「同步 STRM」即可在本地生成零体积 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 索引。
+                前往 <router-link to="/drives/strm" class="font-medium text-[hsl(var(--primary))] hover:underline">STRM 同步</router-link>，确认 STRM 前缀与输出目录（默认 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code>），点击一次「全量同步」即可在本地生成零体积 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 索引。
               </p>
             </div>
             <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] p-3.5 space-y-1.5">
@@ -678,14 +678,14 @@ const cronExamples = [
           <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
             <p>
               TMDB（The Movie Database）用于<strong>影视元数据刮削、海报获取和智能重命名</strong>。
-              在「设置 → TMDB 设置」中配置。各参数说明：
+              基础连接参数在「系统设置 → TMDB、搜源与 AI → TMDB 设置」中配置，重命名模板则在「系统设置 → 识别与命名 → 输出命名风格」统一维护。各参数说明：
             </p>
             <ul class="list-disc space-y-1 pl-5 text-[hsl(var(--muted-foreground))]">
               <li><strong class="text-[hsl(var(--foreground))]">API Key</strong>：TMDB 开放平台的密钥，免费注册即可获取。未设置时 TMDB 相关功能（海报、智能重命名、影视发现）不可用。</li>
               <li><strong class="text-[hsl(var(--foreground))]">语言</strong>：刮削元数据（标题、简介）使用的语言，默认 zh-CN（中文）。</li>
               <li><strong class="text-[hsl(var(--foreground))]">海报语言</strong>：优先获取的海报语言，默认 zh-CN。无对应语言海报时自动回退英文。</li>
               <li><strong class="text-[hsl(var(--foreground))]">启用 Guessit 兜底重命名</strong>：当任务关联了 TMDB 但没有配置正则时，用 Guessit 解析文件名并按模板重命名（见下方说明）。关闭后未配正则的文件按原名转存。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">剧集 / 电影重命名模板</strong>：Guessit 兜底重命名使用的文件名模板，支持<a href="#tmdb-variables" class="text-[hsl(var(--primary))] hover:underline">模板变量</a>。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">剧集 / 电影重命名模板</strong>：位于「系统设置 → 识别与命名 → 输出命名风格」，用于 Guessit 兜底重命名，支持<a href="#tmdb-variables" class="text-[hsl(var(--primary))] hover:underline">模板变量</a>。</li>
             </ul>
           </div>
         </section>
@@ -699,7 +699,7 @@ const cronExamples = [
             </button>
           </h2>
           <p class="mb-3 text-sm text-[hsl(var(--muted-foreground))]">
-            在「设置 → TMDB 设置」的<strong>剧集 / 电影重命名模板</strong>中可直接写这些占位符。
+            在「系统设置 → 识别与命名 → 输出命名风格」的<strong>剧集 / 电影重命名模板</strong>中可直接写这些占位符。
             标题、季号、集号、年份来自 TMDB 元数据；分辨率、编码等标签由 Guessit 从原文件名识别，识别不到时替换为空。
           </p>
           <div class="overflow-x-auto rounded-lg border border-[hsl(var(--border))]">
@@ -760,7 +760,7 @@ const cronExamples = [
             </ul>
             <p class="text-[hsl(var(--muted-foreground))]">
               触发后：Guessit 从原文件名解析季号/集号，<strong>标题优先使用 TMDB 元数据</strong>（保证与媒体库一致），
-              再套用「设置 → TMDB 设置」中的模板生成新文件名。若 TMDB 无法提供季信息且文件名也识别不出季号，
+              再套用「系统设置 → 识别与命名 → 输出命名风格」中的模板生成新文件名。若 TMDB 无法提供季信息且文件名也识别不出季号，
               会尝试用 TMDB 的季列表映射；仍无法确定时该剧集文件保持原名。
             </p>
             <div class="rounded-lg bg-[hsl(var(--muted))]/40 p-3 text-[hsl(var(--muted-foreground))]">
@@ -1003,7 +1003,7 @@ const cronExamples = [
           <div class="space-y-4 text-sm leading-relaxed text-[hsl(var(--foreground))]">
             <div class="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
               <strong class="text-amber-700 dark:text-amber-300">💡 先懂原理（为什么裸 Lucky 反代 Emby 外网播不了内网 .strm？）：</strong>
-              点播放时，原生 Emby 会直接把 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 里写的地址（例如 <code class="rounded bg-[hsl(var(--muted))] px-1">http://192.168.9.117:5116/dl2/...</code>）原样通过 <code class="rounded bg-[hsl(var(--muted))] px-1">PlaybackInfo</code> 发给手机让其直连；手机在 4G/5G 外网根本连不上局域网 IP，因此一直转圈或报错。下面提供 <strong>3 套完整方案</strong>，按你的习惯任选其一即可：
+              点播放时，原生 Emby 会直接把 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 里写的地址（例如 <code class="rounded bg-[hsl(var(--muted))] px-1">http://192.168.1.100:5116/dl2/...</code>）原样通过 <code class="rounded bg-[hsl(var(--muted))] px-1">PlaybackInfo</code> 发给手机让其直连；手机在 4G/5G 外网根本连不上局域网 IP，因此一直转圈或报错。下面提供 <strong>3 套完整方案</strong>，按你的习惯任选其一即可：
             </div>
 
             <!-- 三大方案对比表 -->
@@ -1085,14 +1085,14 @@ ports:
                   <strong class="text-[hsl(var(--foreground))]">在管理台添加 Emby 反代目标</strong>：进入 <strong>系统设置 → 播放与 302 → 播放器反代</strong>，点击「添加反代目标」：
                   <ul class="mt-1 list-disc space-y-0.5 pl-4">
                     <li>名称：<code class="rounded bg-[hsl(var(--muted))] px-1">Emby 302 反代</code>，系统类型选 <code class="rounded bg-[hsl(var(--muted))] px-1">Emby</code>（Jellyfin 选 Jellyfin）；</li>
-                    <li>目标地址：填原生 Emby 的内网地址（例如 <code class="rounded bg-[hsl(var(--muted))] px-1">http://192.168.9.117:8096</code>）；</li>
+                    <li>目标地址：填原生 Emby 的内网地址（例如 <code class="rounded bg-[hsl(var(--muted))] px-1">http://192.168.1.100:8096</code>）；</li>
                     <li>监听端口：填 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code>（与 compose 映射端口一致），勾选 <strong>「启用」</strong> 与 <strong>「外网改写 PlaybackInfo」</strong>；</li>
                     <li><strong>STRM 容器路径映射</strong>：核对 Emby 容器挂载 STRM 的路径与本容器（默认 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code>）是否一致——相同可留空；不同则填一行映射（例如 Emby 挂在 <code class="rounded bg-[hsl(var(--muted))] px-1">/media/strm</code> 就填 <code class="rounded bg-[hsl(var(--muted))] px-1">/media/strm =&gt; /strm</code>）；</li>
                     <li>点击 <strong>「保存反代设置」</strong>，确认页面顶部状态栏变为绿色 <strong>「监听运行中」</strong> 且显示 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097 → http://...:8096 · PlaybackInfo</code>。</li>
                   </ul>
                 </li>
                 <li>
-                  <strong class="text-[hsl(var(--foreground))]">修改 Lucky 里 Emby 规则的后端端口</strong>：把 <code class="rounded bg-[hsl(var(--muted))] px-1">https://ys.你的域名:端口</code> 的转发后端从原生 Emby 的 <code class="rounded bg-[hsl(var(--muted))] px-1">http://192.168.9.117:8096</code> 改成 <code class="rounded bg-[hsl(var(--muted))] px-1">http://192.168.9.117:8097</code>（保持 Lucky 默认的「透传客户端 IP / X-Forwarded-For」开启，并建议关闭大文件响应缓冲）。
+                  <strong class="text-[hsl(var(--foreground))]">修改 Lucky 里 Emby 规则的后端端口</strong>：把 <code class="rounded bg-[hsl(var(--muted))] px-1">https://ys.你的域名:端口</code> 的转发后端从原生 Emby 的 <code class="rounded bg-[hsl(var(--muted))] px-1">http://192.168.1.100:8096</code> 改成 <code class="rounded bg-[hsl(var(--muted))] px-1">http://192.168.1.100:8097</code>（保持 Lucky 默认的「透传客户端 IP / X-Forwarded-For」开启，并建议关闭大文件响应缓冲）。
                 </li>
                 <li>
                   <strong class="text-[hsl(var(--foreground))]">双端验收</strong>：
@@ -1156,8 +1156,8 @@ ports:
             <ul class="list-disc space-y-1 pl-5 text-[hsl(var(--muted-foreground))]">
               <li><strong class="text-[hsl(var(--foreground))]">5 盘真 302 直连（redirect 模式）</strong>：天翼云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/189/</code>，&gt;950 MiB 短路直调 <code class="rounded bg-[hsl(var(--muted))] px-1">getFileInfo</code>）、115 网盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/115/</code>，按播放器 UA 分桶缓存防 403）、中国移动云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/139/</code>）、123 云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/123/</code>）、阿里云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/aliyun/</code>）。<code class="rounded bg-[hsl(var(--muted))] px-1">HEAD</code> 请求由服务端直接返回 <code class="rounded bg-[hsl(var(--muted))] px-1">200 OK + Content-Length</code>，避免跟随 307 触发 S3 403。</li>
               <li><strong class="text-[hsl(var(--foreground))]">3 盘流式反代（proxy 模式）</strong>：夸克（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/quark/</code>）、UC（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/uc/</code>）、光鸭（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/guangya/</code>）通过长连接池 + 有界内存<strong>片头 2 MiB / 片尾 1 MiB 快缓</strong>（默认 128 MiB）流式透传，二次探测/起播可低至数毫秒且绝不向播放器泄露 Cookie。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">夸克全场景转码 302（v2.39.10）</strong>：在「播放与 302 → 302 设置」可将夸克播放模式设为<strong>「全场景转码 302（推荐）」</strong>，内网默认 <code class="rounded bg-[hsl(var(--muted))] px-1">4k</code>、外网默认 <code class="rounded bg-[hsl(var(--muted))] px-1">super</code>，TV 4K MP4 直链始终走真 307 绝不拉回下载反代，有效规避夸克下载流量额度限速；同时可按需选择无转码文件（如 <code class="rounded bg-[hsl(var(--muted))] px-1">.iso</code>）的策略：<strong>温和降级原画</strong>或<strong>严格仅转码</strong>。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">播放直链 Token 鉴权（按需开启）</strong>：在「播放与 302 → 302 设置」可一键生成播放 Token（开启后须重建一次 STRM 使链接携带 <code class="rounded bg-[hsl(var(--muted))] px-1">?token=...</code>）。公网直接暴露 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code> 时强烈建议开启以防盗链消耗流量；纯内网或经 WireGuard/Tailscale VPN 外网访问时留空即可。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">夸克全场景转码 302</strong>：在「系统设置 → 播放与 302 → 夸克转码策略」可将夸克播放模式设为<strong>「全场景转码 302（推荐）」</strong>，内网默认 <code class="rounded bg-[hsl(var(--muted))] px-1">4k</code>、外网默认 <code class="rounded bg-[hsl(var(--muted))] px-1">super</code>，TV 4K MP4 直链始终走真 307 绝不拉回下载反代，有效规避夸克下载流量额度限速；同时可按需选择无转码文件（如 <code class="rounded bg-[hsl(var(--muted))] px-1">.iso</code>）的策略：<strong>温和降级原画</strong>或<strong>严格仅转码</strong>。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">播放直链 Token 鉴权（按需开启）</strong>：在「系统设置 → 播放与 302 → 302 路由与加速」可一键生成播放 Token（开启后须重建一次 STRM 使链接携带 <code class="rounded bg-[hsl(var(--muted))] px-1">?token=...</code>）。公网直接暴露 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code> 时强烈建议开启以防盗链消耗流量；纯内网或经 WireGuard/Tailscale VPN 外网访问时留空即可。</li>
               <li><strong class="text-[hsl(var(--foreground))]">死链巡检 vs 三方对账</strong>：「STRM 运维 → 死链巡检」仅校验本地 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 空文件/坏链并一键自愈（快，适合日常）；「三方对账」跨网盘、本地 STRM 与 Emby 核对漏缺差集（全，只报告不自动删，适合深度排查）。</li>
               <li><strong class="text-[hsl(var(--foreground))]">自动下一集预热 &amp; 外部解析 API</strong>：播放当前集时自动异步预热下一集直链；同时开放 <code class="rounded bg-[hsl(var(--muted))] px-1">POST /api/dl2/resolve</code> 供第三方反代按需获取直链与精确 <code class="rounded bg-[hsl(var(--muted))] px-1">expires_in / expires_at</code>（默认隐藏账号名与内部账号 ID）。</li>
             </ul>
@@ -1206,8 +1206,8 @@ ports:
                   <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">.strm 文件内播放地址的前缀（如 <code class="rounded bg-[hsl(var(--muted))] px-1">http://192.168.1.10:5115</code> 或宿主机映射端口 <code class="rounded bg-[hsl(var(--muted))] px-1">:5116</code>），应为媒体库与播放器可访问到本服务的地址。</td>
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
-                  <td class="px-3 py-2 font-medium">签名文件 ID 锚点（v2.50.0）</td>
-                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">仅「独立」模式可用。开启后在 .strm 直链尾部写入 HMAC-SHA256 签名防篡改参数 <code class="rounded bg-[hsl(var(--muted))] px-1">?fid=&amp;pc=&amp;aid=&amp;sz=&amp;sig=</code>，播放器起播时校验签名后直接 0 查表取链（PB 级秒播）；锚点失效或未通过签名校验时自动安全回退路径查找。</td>
+                  <td class="px-3 py-2 font-medium">播放直链极速秒开（内嵌防伪文件 ID）</td>
+                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">仅「独立」模式可用（<strong>默认关闭，独立模式强烈建议开启</strong>）。开启后在 .strm 直链尾部写入 HMAC-SHA256 防篡改文件编号 <code class="rounded bg-[hsl(var(--muted))] px-1">?fid=&amp;pc=&amp;aid=&amp;sz=&amp;sig=</code>，115 网盘可省掉 50% 起播 API 降风控，万级/PB 级大库验签后 0 查表秒播；网盘移动文件导致编号失效时自动安全回退路径查找不报 404（百度网盘自动跳过）。</td>
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
                   <td class="px-3 py-2 font-medium">伴随字幕/NFO 镜像 &amp; 局部刷库</td>
@@ -1234,7 +1234,7 @@ ports:
             <p>「播放器反代」用于在<strong>不改动内网 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 地址</strong>的前提下，给 Emby / Jellyfin / 飞牛影视套一层纯 Python 透明 302 反代（默认关闭 <code class="rounded bg-[hsl(var(--muted))] px-1">REVERSE_PROXY_302_ENABLED=0</code> 零开销，开启后按配置自动监听端口）。完整外网对接步骤见上方 <a href="#external-playback" class="text-[hsl(var(--primary))] hover:underline">🌍 外网播放三大方案保姆级教程</a>。每个反代目标包含：</p>
             <ul class="list-disc space-y-1.5 pl-5 text-[hsl(var(--muted-foreground))]">
               <li><strong class="text-[hsl(var(--foreground))]">系统类型</strong>：<code class="rounded bg-[hsl(var(--muted))] px-1">Emby / Jellyfin</code>＝外网自动改写 <code class="rounded bg-[hsl(var(--muted))] px-1">PlaybackInfo</code> + 流接口 307 劫持直连网盘 CDN；<code class="rounded bg-[hsl(var(--muted))] px-1">飞牛影视</code>＝响应改写模式；<code class="rounded bg-[hsl(var(--muted))] px-1">通用透传</code>＝纯代理不干预。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">目标地址</strong>：被代理的原生媒体服务内网地址（如 <code class="rounded bg-[hsl(var(--muted))] px-1">http://192.168.9.117:8096</code>）。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">目标地址</strong>：被代理的原生媒体服务内网地址（如 <code class="rounded bg-[hsl(var(--muted))] px-1">http://192.168.1.100:8096</code>）。</li>
               <li><strong class="text-[hsl(var(--foreground))]">监听端口</strong>：本容器开放的新反代端口（如 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code>，需在 compose 中映射 <code class="rounded bg-[hsl(var(--muted))] px-1">8097:8097</code>，禁止占用保留端口 5115 / 8000）。Lucky 或播放器连接这个端口。</li>
               <li><strong class="text-[hsl(var(--foreground))]">外网改写 PlaybackInfo（v2.45.1 · 默认开）</strong>：针对外网客户端请求 <code class="rounded bg-[hsl(var(--muted))] px-1">/Items/{id}/PlaybackInfo</code>，自动把命中本服务 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 的片源改为 <code class="rounded bg-[hsl(var(--muted))] px-1">SupportsDirectPlay=false</code> + <code class="rounded bg-[hsl(var(--muted))] px-1">SupportsDirectStream=true</code> 并脱敏内网地址，迫使客户端走 <code class="rounded bg-[hsl(var(--muted))] px-1">/Videos/{id}/stream</code> 进而由反代 307 跳转到网盘 CDN。</li>
               <li><strong class="text-[hsl(var(--foreground))]">STRM 容器路径映射（v2.45.1 · 可选）</strong>：当 Emby 容器挂载 STRM 的目录名与本容器（默认 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code>）不一致时，每行填一条 <code class="rounded bg-[hsl(var(--muted))] px-1">Emby路径 =&gt; 本容器路径</code>（例如 <code class="rounded bg-[hsl(var(--muted))] px-1">/media/strm =&gt; /strm</code>），最长前缀优先匹配；若未填也会自动按根文件夹名尝试回退匹配。</li>
@@ -1598,7 +1598,7 @@ ports:
             <p class="text-[hsl(var(--muted-foreground))]">
               拿不准写法时，可以用在线工具验证：
               <a
-                href="http://tool.lu/crontab"
+                href="https://tool.lu/crontab"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="inline-flex items-center gap-1 text-[hsl(var(--primary))] hover:underline"

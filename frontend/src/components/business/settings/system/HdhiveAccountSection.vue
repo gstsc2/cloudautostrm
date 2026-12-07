@@ -12,6 +12,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SettingCard } from '@/components/ui/setting-card'
 import { useToast } from '@/composables/useToast'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatTime } from '@/lib/monitorOrganize'
@@ -20,6 +21,7 @@ import { useAuthStore } from '@/stores/auth'
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const { toast } = useToast()
+const { confirm: confirmDialog } = useConfirmDialog()
 
 const loading = ref(false)
 const hdhiveAccounts = ref<HDHiveAccount[]>([])
@@ -76,9 +78,16 @@ async function handleCheckinHDHive(id: number) {
   }
 }
 
-async function handleDeleteHDHive(id: number) {
+async function handleDeleteHDHive(acc: { id: number; name: string }) {
+  const ok = await confirmDialog({
+    title: `确认删除 HDHive 账号「${acc.name}」`,
+    description: '删除后该账号的自动签到与资源解锁配置将被清除，且不可撤销。',
+    confirmText: '确认删除',
+    variant: 'destructive',
+  })
+  if (!ok) return
   try {
-    await deleteHDHiveAccount(id)
+    await deleteHDHiveAccount(acc.id)
     toast.success('已删除账号')
     await loadAccounts()
   } catch (e) {
@@ -92,7 +101,7 @@ onMounted(loadAccounts)
 <template>
   <SettingCard
     title="HDHive / RE0 多账号与自动签到"
-    description="集中管理 HDHive / re0.me 多账号凭据、自动积分签到与资源解锁积分上限（已从订阅中心收口至此）"
+    description="集中管理 HDHive / re0.me 多账号凭据、自动积分签到与资源解锁积分上限"
     :icon="KeyRound"
   >
     <template #header-extra>
@@ -112,9 +121,12 @@ onMounted(loadAccounts)
         <Input v-model="newHDHive.access_token" type="password" class="w-48" placeholder="Cookie 或 OpenAPI Key" />
         <Input v-model="newHDHive.client_id" class="w-44" placeholder="Next-Action ID（Cookie 签到选填）" />
         <Input v-model.number="newHDHive.auto_unlock_max_points" type="number" class="w-24" placeholder="解锁上限" />
-        <label class="flex cursor-pointer items-center gap-1 text-xs text-[hsl(var(--muted-foreground))]">
+        <label
+          class="flex cursor-pointer items-center gap-1 text-xs text-[hsl(var(--muted-foreground))]"
+          title="启用站点的随机高倍率签到玩法（可能获得更高积分或扣分，请按需开启）"
+        >
           <input v-model="newHDHive.checkin_is_gambler" type="checkbox" class="rounded" />
-          赌狗签到
+          随机高倍率签到（有风险）
         </label>
         <Button size="sm" @click="handleCreateHDHive">
           <Plus class="mr-1 h-3.5 w-3.5" />
@@ -147,7 +159,7 @@ onMounted(loadAccounts)
                   variant="ghost"
                   size="sm"
                   class="text-[hsl(var(--destructive))]"
-                  @click="handleDeleteHDHive(acc.id)"
+                  @click="handleDeleteHDHive(acc)"
                 >
                   <Trash2 class="h-3.5 w-3.5" />
                 </Button>

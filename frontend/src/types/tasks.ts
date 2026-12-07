@@ -1,5 +1,22 @@
 export type TaskExtraConfig = Record<string, any> & {
   auto_update_115_shareurl?: boolean | null
+  preferred_accounts?: string[] | null
+  ai_fallback_enabled?: boolean | null
+  auto_unzip?: boolean | null
+  auto_unzip_clean?: boolean | null
+  auto_unzip_clean_dir?: boolean | null
+  auto_search?: {
+    enabled?: boolean
+    [key: string]: any
+  } | null
+  dedup_library_episodes?: boolean | null
+  variety_episode_mode?: string | null
+  variety_extra_policy?: string | null
+  only_after_episode?: number | null
+  auto_delete_on_complete?: boolean | null
+  update_subdir_resave_mode?: string | null
+  runweek?: number[] | null
+  runweek_mode?: string | null
 }
 
 export type TaskShareUrlItem = {

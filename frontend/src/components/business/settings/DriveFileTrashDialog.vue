@@ -28,11 +28,13 @@ import {
   type DriveTrashEntry,
   type DriveTrashResult,
 } from '@/api/opsCenter'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
 import { parseServerDate } from '@/lib/datetime'
 
 const router = useRouter()
 const { toast } = useToast()
+const { confirm: confirmDialog } = useConfirmDialog()
 
 function openInLibraryRepair(targetPath: string) {
   if (!props.accountId) return
@@ -291,9 +293,12 @@ async function handleRestore(recordId: string) {
 
 async function handleCleanNativeItem(item: DriveTrashEntry) {
   if (!props.accountId || !item.record_id) return
-  const ok = window.confirm(
-    `确定彻底删除官方原生回收站条目「${item.name}」吗？\n\n注意：清空后永久不可恢复，且不影响 /_回收 软删隔离区。`,
-  )
+  const ok = await confirmDialog({
+    title: `确认彻底删除「${item.name}」？`,
+    description: '将从网盘官方原生回收站永久清除该条目，操作不可恢复（不影响 /_回收 软删隔离区）。',
+    confirmText: '彻底删除',
+    variant: 'destructive',
+  })
   if (!ok) return
   cleaningNativeIds.value.add(item.record_id)
   try {
@@ -312,9 +317,12 @@ async function handleCleanNativeItem(item: DriveTrashEntry) {
 
 async function handleCleanAllNative() {
   if (!props.accountId || cleaningAllNative.value) return
-  const ok = window.confirm(
-    `确定彻底清空「${props.accountName}」的官方原生回收站全部条目吗？\n\n警告：清空后永久不可恢复！如需还原请先前往网盘官方客户端操作。`,
-  )
+  const ok = await confirmDialog({
+    title: `确认清空「${props.accountName}」官方回收站？`,
+    description: '清空后该账号网盘官方回收站内的全部条目将永久删除且不可恢复；如需找回请先前往网盘客户端还原。',
+    confirmText: '确认清空',
+    variant: 'destructive',
+  })
   if (!ok) return
   cleaningAllNative.value = true
   try {

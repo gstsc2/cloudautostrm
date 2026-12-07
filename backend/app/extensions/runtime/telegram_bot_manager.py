@@ -13,6 +13,7 @@ from app.services.telegram_bot.config import (
     TelegramBotConfig,
     humanize_telegram_error,
     is_telegram_api_business_error,
+    is_telegram_local_db_error,
     load_telegram_bot_config,
     sanitize_telegram_error,
 )
@@ -34,6 +35,22 @@ def _commit_with_retry(db, *, attempts: int = 3, base_delay: float = 0.2) -> Non
                 time.sleep(base_delay * attempt)
                 continue
             raise
+
+
+def _run_db_op_with_retry(op_fn, *, attempts: int = 5, base_delay: float = 0.35):
+    """在独立短会话内执行数据库读写与提交，覆盖 `flush()` 与 `commit()` 阶段的 SQLite 写锁重试。"""
+    for attempt in range(1, attempts + 1):
+        with SessionLocal() as db:
+            try:
+                result = op_fn(db)
+                db.commit()
+                return result
+            except OperationalError as exc:
+                db.rollback()
+                if attempt < attempts and is_lock_error(exc):
+                    time.sleep(base_delay * attempt)
+                    continue
+                raise
 
 
 class TelegramBotManager:
@@ -76,9 +93,12 @@ class TelegramBotManager:
         error_message: str | None = None,
         detail: dict | None = None,
     ) -> None:
+        safe_summary = sanitize_telegram_error(summary)[:240]
+        safe_err = sanitize_telegram_error(error_message)[:500] if error_message else None
         try:
-            with SessionLocal() as db:
-                operation_logs.write_operation_log(
+            # M-25: 经由 _run_db_op_with_retry 在每次锁重试时于新会话重建 OperationLog，避免 rollback 后空提交静默丢日志
+            _run_db_op_with_retry(
+                lambda db: operation_logs.write_operation_log(
                     db,
                     module="telegram",
                     action=action,
@@ -87,11 +107,13 @@ class TelegramBotManager:
                     target_type="telegram_bot",
                     target_id="default",
                     target_name="Telegram 机器人",
-                    summary=sanitize_telegram_error(summary)[:240],
-                    error_message=sanitize_telegram_error(error_message)[:500] if error_message else None,
+                    summary=safe_summary,
+                    error_message=safe_err,
                     detail=detail,
-                )
-                _commit_with_retry(db)
+                ),
+                attempts=4,
+                base_delay=0.25,
+            )
         except Exception as log_exc:
             logger.debug("write telegram bot operation log failed: %s", log_exc)
 
@@ -161,13 +183,19 @@ class TelegramBotManager:
                 self._wakeup.wait(timeout=5.0)
                 continue
             try:
-                with SessionLocal() as db:
-                    last_update_id = get_last_update_id(db)
-                    _commit_with_retry(db)
+                last_update_id = _run_db_op_with_retry(get_last_update_id, attempts=5, base_delay=0.35)
                 updates = client.get_updates(offset=last_update_id + 1, timeout=20)
-                with SessionLocal() as db:
-                    mark_polled(db)
-                    _commit_with_retry(db)
+                try:
+                    _run_db_op_with_retry(mark_polled, attempts=5, base_delay=0.35)
+                except OperationalError as poll_db_exc:
+                    if is_lock_error(poll_db_exc):
+                        # 心跳时间戳写入遇到大扫盘写锁时降级跳过，不中断已拉取消息的处理，也不误报代理异常
+                        logger.info(
+                            "telegram mark_polled skipped due to transient sqlite lock (polling healthy): %s",
+                            sanitize_telegram_error(str(poll_db_exc))[:160],
+                        )
+                    else:
+                        raise
                 if self._had_poll_error:
                     self._had_poll_error = False
                     self._last_logged_err = ""
@@ -186,9 +214,14 @@ class TelegramBotManager:
                     except Exception as exc:
                         safe_err = sanitize_telegram_error(str(exc))
                         logger.warning("telegram update handling failed update_id=%s err=%s", update_id or None, safe_err)
-                        with SessionLocal() as db:
-                            mark_poll_error(db, f"update_id={update_id or 0}: {safe_err}")
-                            _commit_with_retry(db)
+                        try:
+                            _run_db_op_with_retry(
+                                lambda db, _uid=update_id, _err=safe_err: mark_poll_error(db, f"update_id={_uid or 0}: {_err}"),
+                                attempts=4,
+                                base_delay=0.3,
+                            )
+                        except Exception as persist_upd_exc:
+                            logger.warning("telegram update error persist failed: %s", persist_upd_exc)
                         self._record_bot_log(
                             action="bot_update",
                             status="failed",
@@ -197,25 +230,34 @@ class TelegramBotManager:
                         )
                     finally:
                         if update_id > 0:
-                            with SessionLocal() as db:
-                                save_last_update_id(db, update_id)
-                                _commit_with_retry(db)
+                            _run_db_op_with_retry(
+                                lambda db, _uid=update_id: save_last_update_id(db, _uid),
+                                attempts=5,
+                                base_delay=0.35,
+                            )
                 backoff = 2.0
             except Exception as exc:
                 safe_err = sanitize_telegram_error(str(exc))
                 logger.warning("telegram polling loop failed: %s", safe_err)
-                with SessionLocal() as db:
-                    mark_poll_error(db, safe_err)
-                    try:
-                        _commit_with_retry(db)
-                    except Exception as persist_exc:
-                        logger.warning("telegram poll error state persist failed: %s", persist_exc)
+                try:
+                    _run_db_op_with_retry(
+                        lambda db, _err=safe_err: mark_poll_error(db, _err),
+                        attempts=4,
+                        base_delay=0.3,
+                    )
+                except Exception as persist_exc:
+                    logger.warning("telegram poll error state persist failed: %s", persist_exc)
                 self._had_poll_error = True
                 now_mono = time.monotonic()
                 if safe_err != self._last_logged_err or (now_mono - self._last_logged_err_at) >= 300.0:
                     self._last_logged_err = safe_err
                     self._last_logged_err_at = now_mono
-                    ctx_tag = "已连通 Telegram API" if is_telegram_api_business_error(safe_err) else f"出口：{config.proxy_summary}"
+                    if is_telegram_local_db_error(safe_err) or (isinstance(exc, OperationalError) and is_lock_error(exc)):
+                        ctx_tag = "本地数据库繁忙 · 与代理无关"
+                    elif is_telegram_api_business_error(safe_err):
+                        ctx_tag = "已连通 Telegram API"
+                    else:
+                        ctx_tag = f"出口：{config.proxy_summary}"
                     self._record_bot_log(
                         action="bot_poll",
                         status="failed",

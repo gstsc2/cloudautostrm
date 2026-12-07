@@ -134,6 +134,7 @@ class PostIngestRequest:
     changed_dirs: list[str] = field(default_factory=list)
     removed_dirs: list[str] = field(default_factory=list)
     sidecar_dirty_dirs: list[str] = field(default_factory=list)
+    sidecar_full_library: bool = False
     force_prewarm_in_testing: bool = False
 
 
@@ -157,6 +158,7 @@ class _PendingBatch:
     want_media_refresh: bool = False
     want_cas: bool = False
     want_prewarm: bool = False
+    sidecar_full_library: bool = False
     force_prewarm_in_testing: bool = False
     enqueued_at: str = field(default_factory=_utc_now_iso)
     timer: threading.Timer | None = field(default=None, repr=False)
@@ -204,6 +206,7 @@ class PostIngestPipeline:
             want_media_refresh=bool(req.want_media_refresh),
             want_cas=bool(req.want_cas),
             want_prewarm=bool(req.want_prewarm),
+            sidecar_full_library=bool(req.sidecar_full_library),
             force_prewarm_in_testing=bool(req.force_prewarm_in_testing),
         )
         _extend_unique(batch.changed_paths, req.changed_paths, normalizer=_norm_posix_path)
@@ -244,6 +247,7 @@ class PostIngestPipeline:
             or norm_sdirs
             or req.want_strm
             or req.want_nfo
+            or (req.want_sidecar and req.sidecar_full_library)
             or norm_urls
             or norm_cas_files
         )
@@ -281,6 +285,7 @@ class PostIngestPipeline:
                 existing.want_media_refresh = existing.want_media_refresh or bool(req.want_media_refresh)
                 existing.want_cas = existing.want_cas or bool(req.want_cas)
                 existing.want_prewarm = existing.want_prewarm or bool(req.want_prewarm)
+                existing.sidecar_full_library = existing.sidecar_full_library or bool(req.sidecar_full_library)
                 existing.force_prewarm_in_testing = existing.force_prewarm_in_testing or bool(req.force_prewarm_in_testing)
                 existing.coalesced_events += 1
                 self._stats["merged_events"] += 1
@@ -535,7 +540,7 @@ class PostIngestPipeline:
                 if ctx is not None:
                     ctx.update(stage="sidecar", message=f"Stage 2/6 Sidecar ({key_str})")
                 mirror_targets = changed_dirs_set | sidecar_dirty_set
-                if batch.want_sidecar and mirror_targets:
+                if batch.want_sidecar and (mirror_targets or batch.sidecar_full_library):
                     from app.services import dl302_strm
                     from app.services.dl302_strm_parts import sidecar_mirror
 
@@ -543,15 +548,21 @@ class PostIngestPipeline:
                         cfg = dl302_strm.load_effective_strm_config(wdb)
                         eff_root_dir = str(batch.root_dir or cfg.get("strm_root_dir") or eff_root_dir).strip() or "/strm"
                         mirror_enabled = bool(cfg.get("strm_mirror_sidecars"))
+                        sc_categories = cfg.get("strm_sidecar_categories") or ["subtitle", "nfo", "artwork"]
+                        sc_max_files = max(10, min(2000, int(cfg.get("strm_sidecar_max_files") or 200)))
+                        sc_overwrite = bool(cfg.get("strm_sidecar_overwrite_existing"))
 
                     if mirror_enabled:
                         sc_res = sidecar_mirror.run_sidecar_mirror_once(
                             root_dir=eff_root_dir,
-                            dirty_dirs=mirror_targets,
+                            dirty_dirs=None if batch.sidecar_full_library else mirror_targets,
                             account_id=batch.account_id if batch.account_id > 0 else None,
+                            max_files=sc_max_files,
                             trigger=f"post_ingest:{primary_trigger}",
                             dry_run=False,
                             db=db,
+                            categories=sc_categories,
+                            overwrite_existing=sc_overwrite,
                         )
                         if isinstance(sc_res, dict):
                             for md in sc_res.get("mirrored_dirs") or ():

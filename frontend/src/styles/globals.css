@@ -1,7 +1,7 @@
 @import "tailwindcss";
 
 /* ===== Register semantic color tokens for Tailwind v4 =====
-   cloudautostrm v2.7.0 Visual System (B × C Hybrid):
+   cloudautostrm Visual System (B × C Hybrid):
    - Light (Default): Swiss Editorial Warm Stone (#F6F5F2 canvas, crisp white paper cards, deep charcoal ink)
    - Dark: Cinema Noir Obsidian (#0A0A0B darkroom canvas, smoked glass, champagne gold #E5B869 accent)
    All semantic Tailwind classes and component primitives inherit theme updates automatically. */
@@ -247,6 +247,29 @@
   select {
     -webkit-tap-highlight-color: transparent;
     touch-action: manipulation;
+  }
+
+  /* Normalize native <select> across Windows Chromium + Tailwind v4 (fixes top-hugged text & picker icon) */
+  select:not([multiple]):not([size]) {
+    appearance: none;
+    -webkit-appearance: none;
+    -moz-appearance: none;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 0.55rem center;
+    background-size: 0.85rem 0.85rem;
+    line-height: 1.25;
+    vertical-align: middle;
+    align-items: center;
+    align-content: center;
+  }
+
+  select:not([multiple]):not([size])::picker-icon {
+    display: none;
+  }
+
+  html.dark select:not([multiple]):not([size]) {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   }
 
   /* Prevent iOS Safari automatic page zoom when focusing any input < 16px on mobile */
@@ -1547,6 +1570,11 @@ html.dark .modal-btn {
   border-color: rgba(255, 255, 255, 0.14);
 }
 
+/* Ensure single-line native <select> always leaves clean room for the custom right chevron */
+select:not([multiple]):not([size]):not(.pr-8):not(.pr-9):not(.pr-10) {
+  padding-inline-end: 1.9rem;
+}
+
 /* 弹窗内部表单控件自动对齐「手动整理」纯白冷灰高对比质感，彻底消除暖灰输入盒割裂感 */
 .modal-surface
   input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]),
@@ -1639,4 +1667,11 @@ html.dark .modal-surface .section-heading {
 .fade-leave-to .modal-surface {
   opacity: 0;
   transform: translateY(10px) scale(0.97);
+}
+
+/* Dark mode native <select> option contrast on Chromium/Windows */
+html.dark select option,
+html.dark select optgroup {
+  background-color: #0f1219;
+  color: hsl(var(--foreground));
 }

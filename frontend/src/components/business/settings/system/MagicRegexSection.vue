@@ -5,12 +5,18 @@ import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import { Plus, Pencil, Trash2, TestTube2, Loader2, RefreshCw, BookOpen } from 'lucide-vue-next'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
+import { TASK_WRITE } from '@/constants/permissions'
+import { useAuthStore } from '@/stores/auth'
 import { useMagicRegexRulesQuery } from '@/hooks/queries/settings'
 import { useUpsertMagicRegexRuleMutation, useDeleteMagicRegexRuleMutation } from '@/hooks/mutations/settings'
 import type { MagicRegexRuleSetting } from '@/types/magicRegex'
 
 const { toast } = useToast()
+const auth = useAuthStore()
+const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
+const { confirm: confirmDialog } = useConfirmDialog()
 
 const { data: regexData, isLoading, isFetching, refetch } = useMagicRegexRulesQuery()
 const upsertMutation = useUpsertMagicRegexRuleMutation()
@@ -72,11 +78,19 @@ function submitRule() {
     },
   )
 }
-function removeRule(rule: MagicRegexRuleSetting) {
-  if (!confirm(rule.built_in ? `确认恢复 ${rule.key} 为默认？` : `确认删除 ${rule.key}？`)) return
+async function removeRule(rule: MagicRegexRuleSetting) {
+  const ok = await confirmDialog({
+    title: rule.built_in ? `恢复内置规则「${rule.key}」为默认？` : `确认删除自定义规则「${rule.key}」？`,
+    description: rule.built_in
+      ? '将撤销你对该内置规则的修改并还原系统默认正则。'
+      : '删除后引用此规则的追剧或整理模板将不再匹配该正则。',
+    confirmText: rule.built_in ? '恢复默认' : '确认删除',
+    variant: 'destructive',
+  })
+  if (!ok) return
   deleteMutation.mutate(rule.key, {
-    onSuccess: () => toast.success('已删除'),
-    onError: (err: any) => toast.error(err?.response?.data?.message || '删除失败'),
+    onSuccess: () => toast.success(rule.built_in ? '已恢复默认规则' : '已删除规则'),
+    onError: (err: any) => toast.error(err?.response?.data?.message || '操作失败'),
   })
 }
 function testRegex() {
@@ -113,7 +127,7 @@ function testRegex() {
         <Button variant="outline" size="sm" title="刷新重命名规则" :disabled="refreshing || isFetching" @click="handleRefresh">
           <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': refreshing || isFetching }" />
         </Button>
-        <Button size="sm" @click="openCreateRule"><Plus class="mr-1 h-4 w-4" /> 新增规则</Button>
+        <Button v-if="canWrite" size="sm" @click="openCreateRule"><Plus class="mr-1 h-4 w-4" /> 新增规则</Button>
       </div>
     </div>
 
@@ -148,7 +162,7 @@ function testRegex() {
                 <td class="max-w-[200px] truncate px-3 py-2 font-mono text-xs" :title="rule.pattern">{{ rule.pattern }}</td>
                 <td class="max-w-[200px] truncate px-3 py-2 font-mono text-xs" :title="rule.replace">{{ rule.replace }}</td>
                 <td class="px-3 py-2 text-right">
-                  <div class="flex justify-end gap-1">
+                  <div v-if="canWrite" class="flex justify-end gap-1">
                     <Button variant="ghost" size="sm" class="h-7 w-7 p-0" @click="openEditRule(rule)"><Pencil class="h-3.5 w-3.5" /></Button>
                     <Button variant="ghost" size="sm" class="h-7 w-7 p-0" :disabled="!rule.overridden" @click="removeRule(rule)"><RefreshCw class="h-3.5 w-3.5" /></Button>
                   </div>
@@ -184,7 +198,7 @@ function testRegex() {
                 <td class="max-w-[200px] truncate px-3 py-2 font-mono text-xs" :title="rule.pattern">{{ rule.pattern }}</td>
                 <td class="max-w-[200px] truncate px-3 py-2 font-mono text-xs" :title="rule.replace">{{ rule.replace }}</td>
                 <td class="px-3 py-2 text-right">
-                  <div class="flex justify-end gap-1">
+                  <div v-if="canWrite" class="flex justify-end gap-1">
                     <Button variant="ghost" size="sm" class="h-7 w-7 p-0" @click="openEditRule(rule)"><Pencil class="h-3.5 w-3.5" /></Button>
                     <Button variant="ghost" size="sm" class="h-7 w-7 p-0 text-red-500 hover:text-red-600" @click="removeRule(rule)"><Trash2 class="h-3.5 w-3.5" /></Button>
                   </div>
@@ -240,7 +254,7 @@ function testRegex() {
           </div>
           <div class="mt-5 flex justify-end gap-2">
             <Button variant="outline" class="rounded-full" @click="ruleDialog.visible = false">取消</Button>
-            <Button class="rounded-full" :disabled="upsertMutation.isPending.value" @click="submitRule">
+            <Button class="rounded-full" :disabled="!canWrite || upsertMutation.isPending.value" @click="submitRule">
               <Loader2 v-if="upsertMutation.isPending.value" class="mr-2 h-4 w-4 animate-spin" />
               保存
             </Button>

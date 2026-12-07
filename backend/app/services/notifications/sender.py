@@ -113,6 +113,8 @@ DEFAULT_NOTIFY_TEMPLATES: dict[str, Any] = {
         "strm_broken": {"enabled": True, "label": "STRM 死链巡检告警", "title": "🔗 STRM 巡检发现坏链", "body": "巡检 {checked} 个文件，发现 {broken} 个异常链接"},
         "account_offline": {"enabled": True, "label": "网盘账号失效", "title": "🔑 网盘凭据异常", "body": "账号 {account_name} 探测失败，请及时重新扫码"},
         "backup_failed": {"enabled": True, "label": "自动备份失败", "title": "⚠️ 自动备份失败", "body": "{reason}"},
+        "edge_node_offline": {"enabled": True, "label": "边缘网关节点离线/恢复", "title": "{task_name}", "body": "{reason}"},
+        "edge_webhook_failed": {"enabled": True, "label": "边缘网关 Webhook 连续失败", "title": "{task_name}", "body": "{reason}"},
     },
 }
 

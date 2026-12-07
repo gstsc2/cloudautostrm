@@ -66,7 +66,7 @@ _DRIVE_SCAN_PROFILES: dict[str, DriveScanProfile] = {
     "115": DriveScanProfile(
         drive_type="115",
         display_name="115 网盘",
-        default_rps=1.2,
+        default_rps=1.0,
         min_rps=0.15,
         max_rps=2.5,
         default_concurrency=1,
@@ -77,7 +77,7 @@ _DRIVE_SCAN_PROFILES: dict[str, DriveScanProfile] = {
         rate_limit_cooldown_sec=35.0,
         risk_cooldown_sec=240.0,
         supports_mtime_prune=True,
-        strategy_note="单并发平滑令牌桶（去三重叠睡 + limit=1150 + 去 record_open_time + 115 ** 风控护栏）",
+        strategy_note="单并发均衡带抖动令牌桶（0.8~1.2 req/s + 流式扁平极速建库 + limit=1150 + 115 ** 风控护栏）",
         dir_id_mode="id",
         root_fid="0",
         browse_risk_level="strict",

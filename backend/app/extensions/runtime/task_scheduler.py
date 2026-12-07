@@ -29,6 +29,7 @@ from app.services.drama_linked_pipeline import DramaLinkedBatchItem, run_drama_l
 from app.services.sync_execution_cleanup import purge_old_sync_executions
 from app.services.sync_execution_recovery import abort_stale_running_sync_executions
 from app.services.sync_task_triggers import should_trigger_linked_sync_for_drama_execution
+from app.extensions.adapters.adapter_factory import AdapterFactory
 from app.extensions.runtime.monitor_organize_scheduler import apply_monitor_organize_jobs
 from app.extensions.runtime.account_manager import DatabaseAccountManager
 from app.extensions.runtime.task_executor import TaskExecutor
@@ -108,7 +109,7 @@ class TaskSchedulerManager:
             )
             self.scheduler.add_job(
                 run_subscriptions_auto_sync,
-                trigger=CronTrigger(minute="4-59/15", timezone="Asia/Shanghai"),
+                trigger=CronTrigger(minute="6-59/15", timezone="Asia/Shanghai"),
                 id="subscriptions_auto_sync",
                 replace_existing=True,
                 max_instances=1,
@@ -211,6 +212,17 @@ class TaskSchedulerManager:
                 coalesce=True,
                 misfire_grace_time=120,
                 jitter=15,
+            )
+            # v2.52.0 / edge-v1.1: 每 2 分钟错峰巡检启用心跳的边缘网关节点（偶数分 2-59/2 跳过 :00，避免与 04:17/08:17/08:07 奇数分任务三碰）
+            self.scheduler.add_job(
+                run_edge_nodes_health_check,
+                trigger=CronTrigger(minute="2-59/2", timezone="Asia/Shanghai"),
+                id="edge_nodes_health_check",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=60,
+                jitter=10,
             )
             # v2.41.4: 每日订阅与入库汇总日报（按 notification_templates 配置热加载，默认每晚 21:30）
             try:
@@ -551,7 +563,23 @@ class TaskSchedulerManager:
         )
 
 
+def _skip_if_scheduler_paused(job_label: str) -> bool:
+    """v2.57.1: 统一检查全局调度暂停开关（仅拦截后台自动定时任务，不影响 302 播放与手动点击执行）。"""
+    try:
+        from app.services.quota_scheduler import is_scheduler_paused
+
+        with SessionLocal() as _db:
+            if is_scheduler_paused(_db):
+                logger.info("全局调度已暂停，跳过定时任务：%s", job_label)
+                return True
+    except Exception as exc:
+        logger.debug("check scheduler pause for %s failed: %s", job_label, exc)
+    return False
+
+
 def run_drama_tasks() -> None:
+    if _skip_if_scheduler_paused("追剧任务定时批处理"):
+        return
     from app.services import task_heartbeat
 
     with task_heartbeat.start_task(
@@ -806,6 +834,8 @@ def run_sync_execution_recovery() -> None:
 
 
 def run_tmdb_cache_refresh() -> None:
+    if _skip_if_scheduler_paused("TMDB 缓存定时刷新"):
+        return
     from app.services import task_heartbeat
 
     with task_heartbeat.start_task(
@@ -854,6 +884,8 @@ def run_tmdb_cache_refresh() -> None:
 
 
 def run_drive_account_probe() -> None:
+    if _skip_if_scheduler_paused("网盘账号定时探活"):
+        return
     from app.services import task_heartbeat
 
     with task_heartbeat.start_task(
@@ -880,12 +912,14 @@ def _run_drive_account_probe_body(hb_probe: Any = None) -> None:
         db.commit()
         db.refresh(setting)
         enabled_only = bool(getattr(setting, "enabled_only", True))
+        sign_in_enabled = bool(getattr(setting, "sign_in_enabled", False))
         accounts = (
             db.execute(select(DriveAccount).order_by(DriveAccount.is_default.desc(), DriveAccount.id.asc()))
             .scalars()
             .all()
         )
         account_ids = []
+        account_drive_types: dict[int, str] = {}
         skipped = 0
         for account in accounts:
             if enabled_only and not bool(getattr(account, "enabled", False)):
@@ -894,8 +928,14 @@ def _run_drive_account_probe_body(hb_probe: Any = None) -> None:
             account_id = int(getattr(account, "id", 0) or 0)
             if account_id > 0:
                 account_ids.append(account_id)
+                account_drive_types[account_id] = str(getattr(account, "drive_type", "") or "").strip().lower()
 
-    logger.info("开始执行驱动账号自动探测 enabled_only=%s accounts=%s", enabled_only, len(account_ids) + skipped)
+    logger.info(
+        "开始执行驱动账号自动探测 enabled_only=%s sign_in_enabled=%s accounts=%s",
+        enabled_only,
+        sign_in_enabled,
+        len(account_ids) + skipped,
+    )
     ok = 0
     failed = 0
 
@@ -991,12 +1031,17 @@ def _run_drive_account_probe_body(hb_probe: Any = None) -> None:
 
         if probed_status != "active":
             continue
+        if not sign_in_enabled:
+            continue
+        drive_type = account_drive_types.get(account_id, "")
+        if not AdapterFactory.supports_sign_in(drive_type):
+            continue
 
         max_signin_attempts = 3
         for attempt in range(1, max_signin_attempts + 1):
             with SessionLocal() as sdb:
                 try:
-                    sign_in_drive_account(sdb, account_id)
+                    sign_in_drive_account(sdb, account_id, trigger="scheduler")
                     sdb.commit()
                     break
                 except ApiError as exc:
@@ -1045,6 +1090,8 @@ def run_playback_log_ingest() -> None:
 
 def run_subscriptions_auto_sync() -> None:
     """定时检查到期的豆瓣 / 关键词 / RSS / TMDB 订阅及任务级自动搜源。"""
+    if _skip_if_scheduler_paused("订阅源定时同步"):
+        return
     from app.services import task_heartbeat
 
     with task_heartbeat.start_task(
@@ -1114,6 +1161,8 @@ def run_subscriptions_auto_sync() -> None:
 
 def run_hdhive_daily_checkin() -> None:
     """每日定时为开启自动签到的 HDHive 账号执行签到。"""
+    if _skip_if_scheduler_paused("HDHive 每日签到"):
+        return
     with SessionLocal() as db:
         try:
             from app.services.hdhive import run_due_hdhive_checkins
@@ -1136,6 +1185,8 @@ def run_hdhive_daily_checkin() -> None:
 
 def run_daily_strm_reconcile() -> None:
     """R2-52: 每日 04:17 轻量孤儿 .strm 对账，孤儿移入 .trash/ 不硬删。"""
+    if _skip_if_scheduler_paused("每日 STRM 孤儿对账"):
+        return
     from app.services import task_heartbeat
 
     with task_heartbeat.start_task(
@@ -1218,6 +1269,8 @@ def run_daily_backup() -> None:
 
 def run_offline_download_poll() -> None:
     """v2.9.0 / F-067: 定时轮询 115 等磁力离线下载进度，完成自动唤醒对应离线监控整理。"""
+    if _skip_if_scheduler_paused("磁力离线下载进度轮询"):
+        return
     from app.services import task_heartbeat
 
     with task_heartbeat.start_task(
@@ -1249,6 +1302,8 @@ def run_offline_download_poll() -> None:
 
 def run_library_health_weekly() -> None:
     """v2.15.2 / F-072: 每周一 08:07 执行只读媒体库健康五类扫描并发送周报通知。"""
+    if _skip_if_scheduler_paused("媒体库健康周报扫描"):
+        return
     from app.services import task_heartbeat
 
     with task_heartbeat.start_task(
@@ -1297,8 +1352,22 @@ def run_flush_quiet_notifications() -> None:
             logger.warning("刷新静默聚合通知失败: %s", exc)
 
 
+def run_edge_nodes_health_check() -> None:
+    """v2.52.0 / edge-v1.1: 巡检边缘网关节点心跳，超时 180s 触发异步去重离线告警。"""
+    try:
+        from app.services.edge_gateway import check_edge_nodes_offline_alerts
+
+        res = check_edge_nodes_offline_alerts()
+        if int(res.get("checked_alerted") or 0) > 0:
+            logger.info("边缘网关离线巡检触发告警 count=%s", res["checked_alerted"])
+    except Exception as exc:
+        logger.warning("边缘网关离线巡检失败: %s", exc)
+
+
 def run_magnet_subscriptions_poll() -> None:
     """v2.36.0: 定时轮询已启用的磁力搜索订阅并自动提交 115 离线下载。"""
+    if _skip_if_scheduler_paused("115 磁力订阅源轮询"):
+        return
     with SessionLocal() as db:
         try:
             from app.services.magnet_subscriptions import poll_magnet_subscriptions
@@ -1313,6 +1382,8 @@ def run_magnet_subscriptions_poll() -> None:
 
 def run_daily_site_checkins() -> None:
     """每日定时站点签到（聚影 jying.top + HDHive/re0.me）。"""
+    if _skip_if_scheduler_paused("资源站点每日自动签到"):
+        return
     with SessionLocal() as db:
         try:
             from app.services.resource_search import run_due_site_checkins
@@ -1326,6 +1397,8 @@ def run_daily_site_checkins() -> None:
 
 def run_daily_subscription_digest() -> None:
     """v2.41.4: 每日定时发送订阅与入库汇总日报（默认 21:30 Asia/Shanghai）。"""
+    if _skip_if_scheduler_paused("每日订阅与入库汇总日报"):
+        return
     with SessionLocal() as db:
         try:
             from app.services.notifications.daily_digest import send_daily_subscription_digest
@@ -1340,6 +1413,8 @@ def run_daily_subscription_digest() -> None:
 
 def run_cas_auto_reconcile_job() -> None:
     """v2.45.0: 夜间低峰定时增量补漏 CAS 清单任务。"""
+    if _skip_if_scheduler_paused("CAS 自动补漏任务"):
+        return
     try:
         from app.services.cas_automation import run_cas_auto_reconcile
 
@@ -1351,15 +1426,8 @@ def run_cas_auto_reconcile_job() -> None:
 
 def run_scheduled_plugin_job(plugin_key: str) -> None:
     """v2.46.0: APScheduler 定时触发单个 schedule 自定义插件（受全局暂停开关、心跳与沙箱保护）。"""
-    try:
-        from app.services.quota_scheduler import is_scheduler_paused
-
-        with SessionLocal() as _db:
-            if is_scheduler_paused(_db):
-                logger.info("全局调度已暂停，跳过独立定时插件 key=%s", plugin_key)
-                return
-    except Exception as exc:
-        logger.debug("check scheduler pause for scheduled plugin key=%s failed: %s", plugin_key, exc)
+    if _skip_if_scheduler_paused(f"定时插件:{plugin_key}"):
+        return
 
     from app.services import task_heartbeat
     from app.services.plugin_triggers import run_scheduled_plugin_now

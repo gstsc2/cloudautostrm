@@ -460,6 +460,7 @@ _ENCRYPTED_STORAGE_SPECS: tuple[
     ("sync_plugin_configs", "同步插件配置", "id", ("config_json",), None, frozenset({"config_json"}), frozenset()),
     ("system_configs", "系统配置", "id", ("config_json",), "config_key", frozenset({"config_json"}), frozenset()),
     ("drive_account_token_locks", "网盘令牌刷新锁", "account_id", ("refresh_token",), "owner", frozenset(), frozenset()),
+    ("edge_gateway_nodes", "边缘网关节点", "id", ("secret_encrypted", "prev_secret_encrypted"), "name", frozenset(), frozenset({"secret_encrypted"})),
 )
 
 

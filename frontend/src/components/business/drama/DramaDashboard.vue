@@ -300,15 +300,34 @@ const remainingSpaceText = computed(() => {
 const storageSegments = computed(() => {
   const totalCap = Number(storageSummary.value?.total_space || 0)
   if (totalCap <= 0) return []
-  return storageAccounts.value
+  const usedList = storageAccounts.value
     .filter((a) => a.used > 0)
-    .map((a) => ({
-      id: a.id,
-      name: a.name,
-      usedText: formatBytes(a.used),
-      widthPct: Math.max(1.2, Math.round((a.used / totalCap) * 1000) / 10),
-      color: a.color,
-    }))
+    .sort((a, b) => b.used - a.used)
+  const MAX_SEG = 6
+  const head = usedList.slice(0, MAX_SEG)
+  const rest = usedList.slice(MAX_SEG)
+  const segs = head.map((a) => ({
+    id: String(a.id),
+    name: a.name,
+    usedText: formatBytes(a.used),
+    widthPct: Math.max(1.2, Math.round((a.used / totalCap) * 1000) / 10),
+    color: a.color,
+  }))
+  if (rest.length > 0) {
+    const restUsed = rest.reduce((sum, x) => sum + x.used, 0)
+    segs.push({
+      id: 'others',
+      name: `其他 ${rest.length} 个账号`,
+      usedText: formatBytes(restUsed),
+      widthPct: Math.max(1.2, Math.round((restUsed / totalCap) * 1000) / 10),
+      color: '#94a3b8',
+    })
+  }
+  const sumPct = segs.reduce((s, x) => s + x.widthPct, 0)
+  if (sumPct > 100) {
+    return segs.map((x) => ({ ...x, widthPct: Math.round((x.widthPct / sumPct) * 1000) / 10 }))
+  }
+  return segs
 })
 
 const visibleStorageAccounts = computed(() => {
@@ -421,7 +440,15 @@ async function handleRefreshStorage() {
         >
           <span
             class="absolute top-1/2 left-[6.5px] h-2 w-2 -translate-y-1/2 rounded-full border border-[hsl(var(--card))]"
-            :class="rec.status === 'success' ? 'bg-emerald-500' : rec.status === 'needs_confirm' ? 'bg-rose-500' : 'bg-amber-500'"
+            :class="
+              rec.status === 'success'
+                ? 'bg-emerald-500'
+                : rec.status === 'skipped'
+                  ? 'bg-slate-400'
+                  : rec.status === 'needs_confirm'
+                    ? 'bg-rose-500'
+                    : 'bg-amber-500'
+            "
           />
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-1.5">
@@ -446,12 +473,22 @@ async function handleRefreshStorage() {
               :class="
                 rec.status === 'success'
                   ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
-                  : rec.status === 'needs_confirm'
-                    ? 'bg-rose-500/12 text-rose-600 dark:text-rose-400'
-                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                  : rec.status === 'skipped'
+                    ? 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
+                    : rec.status === 'needs_confirm'
+                      ? 'bg-rose-500/12 text-rose-600 dark:text-rose-400'
+                      : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
               "
             >
-              {{ rec.status === 'success' ? '已入库' : rec.status === 'needs_confirm' ? '待确认' : '失败' }}
+              {{
+                rec.status === 'success'
+                  ? '已入库'
+                  : rec.status === 'skipped'
+                    ? '已跳过'
+                    : rec.status === 'needs_confirm'
+                      ? '待确认'
+                      : '失败'
+              }}
             </span>
             <span class="text-[11px] tabular-nums text-[hsl(var(--muted-foreground)/0.75)]">{{ relativeTimeText(rec.created_at) }}</span>
           </div>
@@ -526,7 +563,7 @@ async function handleRefreshStorage() {
         <button type="button" class="inline-flex items-center gap-0.5 text-[12px] font-medium text-[var(--apple-gold)] hover:opacity-80 cursor-pointer" @click="router.push('/organize/records')">
           查看全部整理 <ArrowRight class="h-3 w-3" />
         </button>
-        <button type="button" class="inline-flex items-center gap-0.5 text-[12px] font-medium text-[var(--apple-gold)] hover:opacity-80 cursor-pointer" @click="router.push('/settings?section=monitor_tasks')">
+        <button type="button" class="inline-flex items-center gap-0.5 text-[12px] font-medium text-[var(--apple-gold)] hover:opacity-80 cursor-pointer" @click="router.push('/organize/directories')">
           目录监控 <ArrowRight class="h-3 w-3" />
         </button>
       </div>
@@ -619,11 +656,11 @@ async function handleRefreshStorage() {
         </div>
       </div>
 
-      <!-- Per-Drive Detail Grid (M: 2x2 compact / L: 1-col full / S: hidden) -->
+      <!-- Per-Drive Detail Grid (M: 2x2 compact / L: 1-col scrollable / S: hidden) -->
       <div
         v-if="visibleStorageAccounts.length"
         class="my-2.5 grid gap-2"
-        :class="size === 'L' ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2'"
+        :class="size === 'L' ? 'max-h-72 grid-cols-1 overflow-y-auto pr-1' : 'grid-cols-1 sm:grid-cols-2'"
       >
         <div
           v-for="acc in visibleStorageAccounts"
@@ -635,7 +672,10 @@ async function handleRefreshStorage() {
               <DriveIcon :code="acc.driveType" :name="acc.name" size="xs" />
               <span class="truncate">{{ acc.name }}</span>
             </span>
-            <span class="shrink-0 rounded-[5px] border border-[var(--apple-hairline)] bg-[var(--apple-surface)] px-1.5 py-0.2 text-[9.5px] font-semibold text-[hsl(var(--muted-foreground))]">
+            <span
+              v-if="acc.shortType && acc.shortType !== acc.name"
+              class="shrink-0 rounded-[5px] border border-[var(--apple-hairline)] bg-[var(--apple-surface)] px-1.5 py-0.2 text-[9.5px] font-semibold text-[hsl(var(--muted-foreground))]"
+            >
               {{ acc.shortType }}
             </span>
           </div>
@@ -652,6 +692,15 @@ async function handleRefreshStorage() {
             </strong>
           </div>
         </div>
+      </div>
+      <div
+        v-if="size === 'M' && storageAccounts.length > 4"
+        class="mb-1 text-right text-[11px] text-[hsl(var(--muted-foreground))]"
+      >
+        另有 {{ storageAccounts.length - 4 }} 个网盘账号，
+        <button type="button" class="font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer" @click="router.push('/drives')">
+          查看全部 →
+        </button>
       </div>
       <div v-else-if="dash.capacityLoading.value" class="my-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
         <div v-for="i in 2" :key="i" class="h-[62px] animate-pulse rounded-[13px] bg-[hsl(var(--muted)/0.65)]" />

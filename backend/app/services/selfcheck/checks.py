@@ -475,25 +475,43 @@ def check_data_accounts(db: Session) -> dict[str, Any]:
     )
 
 
-def check_data_strm(db: Session) -> dict[str, Any]:
+def check_data_strm(db: Session | None) -> dict[str, Any]:
     t0 = time.monotonic()
-    from app.services.dl302_strm import audit_strm_prefixes, get_dl302_strm_summary
+    from app.db.session import SessionLocal
+    from app.services.dl302_strm import get_dl302_strm_summary, load_effective_strm_config
+    from app.services.dl302_strm_parts.audit import audit_strm_prefixes_cached
 
-    summary = get_dl302_strm_summary(db)
-    prefix_audit = audit_strm_prefixes(db)
+    # P1-R5 (M-16): 先读纯值配置/摘要并释放 DB 连接，磁盘前缀审计期间 0 占用连接池
+    if db is not None:
+        summary = get_dl302_strm_summary(db)
+        strm_cfg = load_effective_strm_config(db)
+        try:
+            db.close()
+        except Exception as close_exc:
+            logger.debug("check_data_strm release db session skipped: %s", close_exc)
+    else:
+        with SessionLocal() as short_db:
+            summary = get_dl302_strm_summary(short_db)
+            strm_cfg = load_effective_strm_config(short_db)
+    # M-16: 走带 Single-Flight 缓存与 5000 文件/5s 预算的前缀审计，并显式透传 truncated 状态防抽样伪绿
+    prefix_audit = audit_strm_prefixes_cached(config=strm_cfg, max_files=5000, max_seconds=5.0)
     dur = int((time.monotonic() - t0) * 1000)
     total = int(prefix_audit.get("total_files") or summary.get("generated_file_count") or 0)
     invalid = int(prefix_audit.get("invalid_files") or 0)
     mismatch = bool(prefix_audit.get("mismatch"))
+    truncated = bool(prefix_audit.get("truncated"))
     valid = max(0, total - invalid)
     evidence = {
         "total_files": total,
+        "manifest_total_files": int(summary.get("generated_file_count") or 0),
         "valid_files": valid,
         "invalid_files": invalid,
         "configured_prefix": prefix_audit.get("configured_prefix"),
         "mismatch": mismatch,
+        "truncated": truncated,
         "entries": (prefix_audit.get("entries") or [])[:10],
     }
+    trunc_note = "（仅抽样前部文件，建议前往 STRM 页执行全量异步前缀审计）" if truncated else ""
     if invalid > 0:
         return _make_result(
             group="data",
@@ -501,7 +519,7 @@ def check_data_strm(db: Session) -> dict[str, Any]:
             title="STRM 巡检与前缀审计",
             status="fail",
             duration_ms=dur,
-            message=f".strm 有效 {valid}/{total}，发现 {invalid} 个损坏/空内容文件",
+            message=f".strm 有效 {valid}/{total}，发现 {invalid} 个损坏/空内容文件{trunc_note}",
             evidence=evidence,
             recommendation="前往「302 代理 → STRM 管理」执行前缀修正或重新生成 STRM",
             priority=1,
@@ -513,9 +531,21 @@ def check_data_strm(db: Session) -> dict[str, Any]:
             title="STRM 巡检与前缀审计",
             status="warn",
             duration_ms=dur,
-            message=f".strm {valid}/{total} 有效，但存在前缀与当前配置不一致",
+            message=f".strm {valid}/{total} 有效，但存在前缀与当前配置不一致{trunc_note}",
             evidence=evidence,
             recommendation="使用「前缀原地替换」统一 .strm 首行地址前缀",
+            priority=2,
+        )
+    if truncated:
+        return _make_result(
+            group="data",
+            name="data.strm_prefix",
+            title="STRM 巡检与前缀审计",
+            status="warn",
+            duration_ms=dur,
+            message=f"仅抽样检查前 {valid} 个 .strm（大库已截断，全量清单 {int(summary.get('generated_file_count') or total)} 个），未完成全库核验",
+            evidence=evidence,
+            recommendation="如需全库零抽样核验，可在「STRM 同步」页面运行后台全量前缀审计",
             priority=2,
         )
     return _make_result(

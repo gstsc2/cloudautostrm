@@ -22,6 +22,8 @@ import {
 } from 'lucide-vue-next'
 import WebPushCard from '@/components/business/settings/WebPushCard.vue'
 import { useToast } from '@/composables/useToast'
+import { NOTIFY_READ, NOTIFY_WRITE, TASK_READ, TASK_WRITE } from '@/constants/permissions'
+import { useAuthStore } from '@/stores/auth'
 import { useNotificationsQuery } from '@/hooks/queries/extensions'
 import { useUpdateNotificationConfigMutation, useTestNotificationMutation } from '@/hooks/mutations/notifications'
 import {
@@ -41,9 +43,14 @@ import {
 } from '@/api/aiAgent'
 
 const { toast } = useToast()
+const auth = useAuthStore()
+const canReadNotify = computed(() => auth.permissions.includes(NOTIFY_READ))
+const canWriteNotify = computed(() => auth.permissions.includes(NOTIFY_WRITE))
+const canReadTask = computed(() => auth.permissions.includes(TASK_READ))
+const canWriteTask = computed(() => auth.permissions.includes(TASK_WRITE))
 
 // ─── Queries & Mutations ───────────────────────────────────────────
-const { data: notifData, isLoading, refetch: refetchNotif } = useNotificationsQuery()
+const { data: notifData, isLoading, refetch: refetchNotif } = useNotificationsQuery(() => canReadNotify.value)
 const updateMutation = useUpdateNotificationConfigMutation()
 const testMutation = useTestNotificationMutation()
 
@@ -282,8 +289,12 @@ async function handleSaveTemplates() {
 }
 
 onMounted(() => {
-  void loadNotifyTemplates()
-  void loadWecomAgentConfig()
+  if (canReadNotify.value) {
+    void loadNotifyTemplates()
+  }
+  if (canReadTask.value) {
+    void loadWecomAgentConfig()
+  }
 })
 
 // Sync remote data → local state
@@ -808,8 +819,12 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
             </div>
             <!-- Toggle -->
             <button
-              class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors mt-0.5"
-              :class="isChannelEnabled(channel.id) ? 'bg-[hsl(var(--primary))]' : 'bg-[hsl(var(--muted))]'"
+              class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border-2 border-transparent transition-colors mt-0.5"
+              :class="[
+                isChannelEnabled(channel.id) ? 'bg-[hsl(var(--primary))]' : 'bg-[hsl(var(--muted))]',
+                (channel.id === 'wecom_app' ? canWriteTask : canWriteNotify) ? 'cursor-pointer' : 'cursor-not-allowed opacity-55',
+              ]"
+              :disabled="channel.id === 'wecom_app' ? !canWriteTask : !canWriteNotify"
               role="switch"
               :aria-checked="isChannelEnabled(channel.id)"
               @click.stop="toggleChannel(channel.id)"
@@ -836,7 +851,7 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
               variant="ghost"
               size="sm"
               class="h-7 text-xs px-2"
-              :disabled="!isChannelConfigured(channel) || testingChannel === channel.id"
+              :disabled="(channel.id === 'wecom_app' ? !canWriteTask : !canWriteNotify) || !isChannelConfigured(channel) || testingChannel === channel.id"
               @click="testChannel(channel.id)"
             >
               <Loader2 v-if="testingChannel === channel.id" class="mr-1 h-3 w-3 animate-spin" />
@@ -887,7 +902,9 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
                 </p>
               </div>
               <button
-                class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors mt-0.5 bg-[hsl(var(--muted))]"
+                class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border-2 border-transparent transition-colors mt-0.5 bg-[hsl(var(--muted))]"
+                :class="canWriteNotify ? 'cursor-pointer' : 'cursor-not-allowed opacity-55'"
+                :disabled="!canWriteNotify"
                 role="switch"
                 :aria-checked="false"
                 @click.stop="toggleChannel(channel.id)"
@@ -1103,14 +1120,14 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
                     </p>
                   </div>
                   <div class="flex flex-wrap items-center gap-1.5">
-                    <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="wecomMenuSyncing" @click="handleSyncWecomMenu(false)">
+                    <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="!canWriteTask || wecomMenuSyncing" @click="handleSyncWecomMenu(false)">
                       <Loader2 v-if="wecomMenuSyncing" class="mr-1 h-3 w-3 animate-spin" />
                       一键同步默认菜单
                     </Button>
                     <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" @click="wecomMenuCustomOpen = !wecomMenuCustomOpen">
                       {{ wecomMenuCustomOpen ? '收起 JSON' : '自定义 JSON' }}
                     </Button>
-                    <Button size="sm" variant="ghost" class="h-7 px-2 text-xs text-rose-600 dark:text-rose-400" :disabled="wecomMenuDeleting" @click="handleDeleteWecomMenu">
+                    <Button size="sm" variant="ghost" class="h-7 px-2 text-xs text-rose-600 dark:text-rose-400" :disabled="!canWriteTask || wecomMenuDeleting" @click="handleDeleteWecomMenu">
                       清空菜单
                     </Button>
                   </div>
@@ -1178,7 +1195,7 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
                     />
                     <div class="flex items-center justify-between text-[11px] text-[hsl(var(--muted-foreground))]">
                       <span>提示：自定义 click 菜单的 key 若非内置 cas_*，会直接作为指令文本发给 AI 智能体。</span>
-                      <Button size="sm" class="h-7 px-2.5 text-xs" :disabled="wecomMenuSyncing" @click="handleSyncWecomMenu(true)">
+                      <Button size="sm" class="h-7 px-2.5 text-xs" :disabled="!canWriteTask || wecomMenuSyncing" @click="handleSyncWecomMenu(true)">
                         同步上方自定义 JSON
                       </Button>
                     </div>
@@ -1251,7 +1268,7 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
               v-if="editingChannelDef.id === 'wecom_app'"
               size="sm"
               variant="outline"
-              :disabled="wecomAgentTesting"
+              :disabled="!canWriteTask || wecomAgentTesting"
               @click="handleTestWecomAgent"
             >
               <Loader2 v-if="wecomAgentTesting" class="mr-1 h-3.5 w-3.5 animate-spin" />
@@ -1264,14 +1281,14 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
               <Button
                 v-if="editingChannelDef.id === 'wecom_app'"
                 size="sm"
-                :disabled="wecomAgentSaving"
+                :disabled="!canWriteTask || wecomAgentSaving"
                 @click="handleSaveWecomUnified"
               >
                 <Loader2 v-if="wecomAgentSaving" class="mr-1 h-3.5 w-3.5 animate-spin" />
                 <Check v-else class="mr-1 h-3.5 w-3.5" />
                 保存全部配置
               </Button>
-              <Button v-else size="sm" :disabled="updateMutation.isPending.value" @click="saveChannelEditor">
+              <Button v-else size="sm" :disabled="!canWriteNotify || updateMutation.isPending.value" @click="saveChannelEditor">
                 <Loader2 v-if="updateMutation.isPending.value" class="mr-1 h-3.5 w-3.5 animate-spin" />
                 <Check v-else class="mr-1 h-3.5 w-3.5" />
                 保存
@@ -1288,10 +1305,10 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
     <div v-if="notifyTemplates" class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">事件通知模板与静默聚合（F-042）</h3>
+          <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">事件通知模板与静默聚合</h3>
           <p class="text-xs text-[hsl(var(--muted-foreground))]">按事件开关、标题/内容模板变量及夜间免打扰窗口管理通知行为</p>
         </div>
-        <Button size="sm" :disabled="savingTemplates" @click="handleSaveTemplates">
+        <Button size="sm" :disabled="!canWriteNotify || savingTemplates" @click="handleSaveTemplates">
           <Loader2 v-if="savingTemplates" class="mr-1 h-3.5 w-3.5 animate-spin" />
           <Check v-else class="mr-1 h-3.5 w-3.5" />
           保存模板设置
@@ -1334,7 +1351,7 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
                 size="sm"
                 variant="outline"
                 class="h-6 px-2 text-[11px]"
-                :disabled="testingEventKey === String(key)"
+                :disabled="!canWriteNotify || testingEventKey === String(key)"
                 @click="testEventTemplate(String(key))"
               >
                 <Loader2 v-if="testingEventKey === String(key)" class="mr-1 h-3 w-3 animate-spin" />

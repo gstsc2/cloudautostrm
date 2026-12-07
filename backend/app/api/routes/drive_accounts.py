@@ -13,7 +13,19 @@ from app.core.net_safety import get_client_ip
 from app.core.deps import CurrentUser, get_current_user, require_permissions
 from app.core.permissions import DRIVE_ACCOUNT_READ, DRIVE_ACCOUNT_WRITE
 from app.db.session import get_db
-from app.schemas.drive_account import DriveAccountCreateIn, DriveAccountLsdirCacheRefreshIn, DriveAccountLsdirCacheRefreshOut, DriveAccountLsdirCacheStatusListOut, DriveAccountLsdirCacheStatusOut, DriveAccountOut, DriveAccountStatusIn, DriveAccountUpdateIn, DriveTypeOut
+from app.schemas.drive_account import (
+    DriveAccountBatchActionIn,
+    DriveAccountBatchImportIn,
+    DriveAccountCreateIn,
+    DriveAccountLsdirCacheRefreshIn,
+    DriveAccountLsdirCacheRefreshOut,
+    DriveAccountLsdirCacheStatusListOut,
+    DriveAccountLsdirCacheStatusOut,
+    DriveAccountOut,
+    DriveAccountStatusIn,
+    DriveAccountUpdateIn,
+    DriveTypeOut,
+)
 from app.schemas.drive_account_auth import (
     DriveAccountCaptchaSubmitIn,
     DriveAccountQrcodeStartIn,
@@ -92,8 +104,10 @@ def _reload_dl302_if_needed(
     account: DriveAccount | None = None,
     account_id: int | None = None,
     account_name: str | None = None,
+    old_account_name: str | None = None,
+    account_deleted: bool = False,
 ) -> None:
-    """R2-36 / R2-42 / v2.50.0 (M-18): 账号变更即时通知独立播放面 :8001 失效适配器与 302 直链缓存，并按需触发 dl302 重载。"""
+    """R2-36 / R2-42 / v2.50.0 (M-18) / M-11: 账号变更即时通知独立播放面 :8001 失效适配器与 302 直链缓存，并按需触发 dl302 重载。"""
     import time as _t
     from app.services.dl302_settings import inspect_dl302_account_capability
     from app.services.playback_sync import notify_playback_sync
@@ -113,6 +127,8 @@ def _reload_dl302_if_needed(
         account_id=eff_aid,
         drive_type=dt or None,
         account_name=eff_aname,
+        old_account_name=str(old_account_name or "").strip() or None,
+        account_deleted=bool(account_deleted),
     )
     if not enabled:
         return
@@ -146,7 +162,12 @@ def _reload_dl302_if_needed(
     if not ok:
         logger.debug("dl302 reload skipped/failed: %s", msg)
 
-def _out(item, *, db: Session | None = None) -> DriveAccountOut:
+def _out(
+    item,
+    *,
+    db: Session | None = None,
+    batch_cache_stats: dict[int, dict[str, Any]] | None = None,
+) -> DriveAccountOut:
     from app.services.dl302_settings import extract_dl302_strm_scan_base_paths
 
     payload = serialize_drive_account(item)
@@ -161,7 +182,13 @@ def _out(item, *, db: Session | None = None) -> DriveAccountOut:
     payload["lsdir_cache_file_total"] = 0
     payload["lsdir_cache_updated_at"] = None
     payload["lsdir_cache_refresh"] = _lsdir_refresh_status_payload(getattr(item, "id", None))
-    if db is not None and getattr(item, "id", None) is not None and stats_base_path:
+    item_id = getattr(item, "id", None)
+    if batch_cache_stats is not None and item_id is not None:
+        st_b = batch_cache_stats.get(int(item_id))
+        if st_b:
+            payload["lsdir_cache_file_total"] = int(st_b.get("file_total") or 0)
+            payload["lsdir_cache_updated_at"] = normalize_api_datetime(st_b.get("scanned_at"))
+    elif db is not None and item_id is not None and stats_base_path:
         total = 0
         latest_scanned_at = None
 
@@ -169,7 +196,7 @@ def _out(item, *, db: Session | None = None) -> DriveAccountOut:
             nonlocal total, latest_scanned_at
             if not full_path:
                 return
-            stats = get_drive_account_lsdir_cache_subtree_stats(db, account_id=int(item.id), full_path=full_path)
+            stats = get_drive_account_lsdir_cache_subtree_stats(db, account_id=int(item_id), full_path=full_path)
             total += int(stats.get("file_total") or 0)
             scanned_at = stats.get("scanned_at")
             if scanned_at and (latest_scanned_at is None or scanned_at > latest_scanned_at):
@@ -181,10 +208,10 @@ def _out(item, *, db: Session | None = None) -> DriveAccountOut:
 
         payload["lsdir_cache_file_total"] = total
         payload["lsdir_cache_updated_at"] = normalize_api_datetime(latest_scanned_at)
-    if str(getattr(item, "drive_type", "") or "").strip().lower() == "115" and getattr(item, "id", None) is not None:
+    if str(getattr(item, "drive_type", "") or "").strip().lower() == "115" and item_id is not None:
         from app.services.lsdir_engine.delta_115 import load_115_life_cursor
 
-        life_st = load_115_life_cursor(int(item.id))
+        life_st = load_115_life_cursor(int(item_id))
         if life_st:
             now_s = int(time.time())
             fb_until = int(life_st.get("web_fallback_until") or 0)
@@ -200,10 +227,17 @@ def _drive_account_cache_signature(account: DriveAccount | None) -> dict[str, ob
         return None
     config = resolve_drive_account_config(account)
     dynamic_config = dict(config)
-    dynamic_config.pop("static_lsdir_cache_path", None)
-    dynamic_config.pop("default_transfer_dir", None)
-    dynamic_config.pop("default_library_root", None)
-    dynamic_config.pop("dl2_weight", None)
+    for ignore_key in (
+        "static_lsdir_cache_path",
+        "default_transfer_dir",
+        "default_library_root",
+        "dl2_weight",
+        "dl2_max_qps",
+        "dl2_daily_redirect_limit",
+        "account_group",
+        "proxy_url",
+    ):
+        dynamic_config.pop(ignore_key, None)
     base_paths = extract_dl302_cache_base_paths(account)
     return {
         "config": dynamic_config,
@@ -707,7 +741,11 @@ def get_auth_session_status(session_id: str):
 
 @router.get('', response_model=list[DriveAccountOut], dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_READ))])
 def get_accounts(db: Session = Depends(get_db)):
-    return [_out(item, db=db) for item in list_drive_accounts(db)]
+    from app.services.drive_account_lsdir_cache import get_all_drive_accounts_lsdir_cache_stats_batch
+
+    accounts = list_drive_accounts(db)
+    batch_stats = get_all_drive_accounts_lsdir_cache_stats_batch(db, [int(a.id) for a in accounts])
+    return [_out(item, batch_cache_stats=batch_stats) for item in accounts]
 
 
 @router.get('/lsdir-cache/status', response_model=DriveAccountLsdirCacheStatusListOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_READ))])
@@ -787,6 +825,7 @@ def _probe_scheduler_out(item) -> DriveAccountProbeSchedulerSettingOut:
         crontab=str(getattr(item, "crontab", "0 4 * * *") or "0 4 * * *"),
         timezone=str(getattr(item, "timezone", "Asia/Shanghai") or "Asia/Shanghai"),
         enabled_only=bool(getattr(item, "enabled_only", True)),
+        sign_in_enabled=bool(getattr(item, "sign_in_enabled", False)),
     )
 
 
@@ -859,7 +898,11 @@ def post_account(request: Request, payload: DriveAccountCreateIn, current: Curre
         AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
     except Exception as exc:
         logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
-    _reload_dl302_if_needed(account.drive_type, enabled=bool(account.enabled), account=account)
+    _reload_dl302_if_needed(
+        account.drive_type,
+        enabled=bool(account.enabled),
+        account=account,
+    )
     if bool(account.enabled):
         _request_lsdir_cache_rebuild(
             int(account.id),
@@ -917,7 +960,12 @@ def patch_account(request: Request, account_id: int, payload: DriveAccountUpdate
         AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
     except Exception as exc:
         logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
-    _reload_dl302_if_needed(account.drive_type, enabled=bool(account.enabled), account=account)
+    _reload_dl302_if_needed(
+        account.drive_type,
+        enabled=bool(account.enabled),
+        account=account,
+        old_account_name=(old_account_name if old_account_name and old_account_name != str(account.name or "") else None),
+    )
     if old_account_name and old_account_name != str(account.name or ""):
         try:
             AdapterFactory.clear_cache(drive_type=old_drive_type or str(account.drive_type or ""), account_name=old_account_name)
@@ -1022,7 +1070,11 @@ def post_account_default(request: Request, account_id: int, current: CurrentUser
         AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
     except Exception as exc:
         logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
-    _reload_dl302_if_needed(account.drive_type, enabled=bool(account.enabled), account=account)
+    _reload_dl302_if_needed(
+        account.drive_type,
+        enabled=bool(account.enabled),
+        account=account,
+    )
     return _out(account, db=db)
 
 
@@ -1083,6 +1135,41 @@ def get_account_references(account_id: int, db: Session = Depends(get_db)):
     }
 
 
+def _cleanup_deleted_accounts_runtime_state(deleted_accounts: list[tuple[int, str, str]]) -> None:
+    """M-25: 统一单号与批量删号的本地扫描断点、适配器缓存、115 运行态与调度器清理。"""
+    if not deleted_accounts:
+        return
+    has_115 = False
+    for aid, dt, aname in deleted_accounts:
+        clear_lsdir_scan_state(int(aid), str(dt or ""))
+        clear_static_scan_state(int(aid), str(dt or ""))
+        try:
+            from app.services.dl2_redirect import dl2_adapter_cache
+
+            dl2_adapter_cache.pop(int(aid))
+            AdapterFactory.clear_cache(drive_type=str(dt or ""), account_name=str(aname or ""))
+            if str(dt or "").strip().lower() == "115":
+                has_115 = True
+                from app.services.lsdir_engine.delta_115 import cleanup_115_account_runtime_state
+
+                cleanup_115_account_runtime_state(int(aid))
+        except Exception as exc:
+            logger.debug("删除账号后清理适配器/115运行态跳过 account_id=%s err=%s", aid, exc)
+    if has_115:
+        try:
+            from app.services.lsdir_engine.life_115_daemon import life_115_realtime_daemon
+
+            life_115_realtime_daemon.notify_config_changed()
+        except Exception as exc:
+            logger.debug("删除 115 账号后唤醒生活事件守护跳过 err=%s", exc)
+    try:
+        from app.extensions.runtime.task_scheduler import task_scheduler_manager
+
+        task_scheduler_manager.reload()
+    except Exception as exc:
+        logger.debug("删除账号后重载调度器跳过 err=%s", exc)
+
+
 @router.delete('/{account_id}', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def delete_account(
     request: Request,
@@ -1096,8 +1183,6 @@ def delete_account(
     drive_type = getattr(account, "drive_type", None)
     account_name = str(getattr(account, "name", "") or "")
     res = delete_drive_account(db, account_id, force=force)
-    clear_lsdir_scan_state(int(account_id), str(drive_type or ""))
-    clear_static_scan_state(int(account_id), str(drive_type or ""))
     audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.delete', target_type='drive_account', target_id=str(account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     _write_drive_account_oplog(
         db,
@@ -1110,24 +1195,13 @@ def delete_account(
         extra={"force": bool(force), "refs": res.get("refs") or {}, "disabled": res.get("disabled") or {}},
     )
     db.commit()
-    try:
-        from app.extensions.runtime.task_scheduler import task_scheduler_manager
-        from app.services.dl2_redirect import dl2_adapter_cache
-
-        dl2_adapter_cache.pop(int(account_id))
-        AdapterFactory.clear_cache(drive_type=str(drive_type or ""), account_name=account_name)
-        if str(drive_type or "").strip().lower() == "115":
-            from app.services.lsdir_engine.delta_115 import cleanup_115_account_runtime_state
-
-            cleanup_115_account_runtime_state(int(account_id))
-        task_scheduler_manager.reload()
-    except Exception as exc:
-        logger.debug("删除账号后清理适配器缓存/重载调度器跳过 account_id=%s err=%s", account_id, exc)
+    _cleanup_deleted_accounts_runtime_state([(int(account_id), str(drive_type or ""), account_name)])
     _reload_dl302_if_needed(
         drive_type,
         enabled=was_enabled,
         account_id=int(account_id),
         account_name=account_name,
+        account_deleted=True,
     )
     return {'ok': True, 'disabled': res.get("disabled") or {}}
 
@@ -1145,7 +1219,11 @@ def post_account_probe(request: Request, account_id: int, current: CurrentUser =
         AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
     except Exception as exc:
         logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
-    _reload_dl302_if_needed(account.drive_type, enabled=bool(account.enabled), account=account)
+    _reload_dl302_if_needed(
+        account.drive_type,
+        enabled=bool(account.enabled),
+        account=account,
+    )
     return _out(account, db=db)
 
 
@@ -1269,7 +1347,11 @@ def post_account_open_token_start(
         AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
     except Exception as exc:
         logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
-    _reload_dl302_if_needed(account.drive_type, enabled=bool(account.enabled), account=account)
+    _reload_dl302_if_needed(
+        account.drive_type,
+        enabled=bool(account.enabled),
+        account=account,
+    )
     return _out(account, db=db)
 
 
@@ -1345,7 +1427,11 @@ def post_account_auth_qrcode_poll(
             AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
         except Exception as exc:
             logger.debug("扫码确认清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
-        _reload_dl302_if_needed(account.drive_type, enabled=bool(account.enabled), account=account)
+        _reload_dl302_if_needed(
+        account.drive_type,
+        enabled=bool(account.enabled),
+        account=account,
+    )
         _request_lsdir_cache_rebuild(
             int(account.id),
             source="api.drive_accounts.auth_qrcode_confirm_tv" if adapter_mode == "tv" else "api.drive_accounts.auth_qrcode_confirm",
@@ -1705,7 +1791,11 @@ def post_account_auth_sms_submit(request: Request, session_id: str, payload: Dri
         AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
     except Exception as exc:
         logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
-    _reload_dl302_if_needed(account.drive_type, enabled=bool(account.enabled), account=account)
+    _reload_dl302_if_needed(
+        account.drive_type,
+        enabled=bool(account.enabled),
+        account=account,
+    )
     _request_lsdir_cache_rebuild(
         int(account.id),
         source="api.drive_accounts.auth_sms_submit",
@@ -1726,7 +1816,14 @@ def post_account_sign_in(
     db: Session = Depends(get_db),
 ):
     if async_mode:
-        get_drive_account(db, account_id)
+        account = get_drive_account(db, account_id)
+        if not AdapterFactory.supports_sign_in(getattr(account, "drive_type", None)):
+            meta = AdapterRegistry.get_drive_type_meta(str(getattr(account, "drive_type", "") or "").strip().lower())
+            drive_label = str(meta.get("drive_name") or getattr(account, "drive_type", "") or "该网盘").strip()
+            raise bad_request(
+                "DRIVE_SIGNIN_UNSUPPORTED",
+                f"当前网盘（{drive_label}）不支持签到；仅天翼云盘、移动云盘、百度网盘、夸克网盘（需手机 App 参数）支持签到",
+            )
         job = submit_drive_account_signin_job(int(account_id))
         audit.write_audit_log(
             db,
@@ -1782,12 +1879,162 @@ def get_account_sign_in_job(job_id: str):
 
 @router.post('/refresh-profiles', response_model=list[DriveAccountOut], dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def post_refresh_profiles(request: Request, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services.drive_account_lsdir_cache import get_all_drive_accounts_lsdir_cache_stats_batch
+
     items = refresh_drive_account_profiles(db)
     audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.refresh_profiles', target_type='drive_account', target_id='*', ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     for item in items:
         db.refresh(item)
-    return [_out(item, db=db) for item in items]
+    batch_stats = get_all_drive_accounts_lsdir_cache_stats_batch(db, [int(a.id) for a in items])
+    return [_out(item, batch_cache_stats=batch_stats) for item in items]
+
+
+@router.post('/refresh-profiles/async', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
+def post_refresh_profiles_async(
+    request: Request,
+    payload: dict[str, Any] = Body(default_factory=dict),
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """v2.54.0: 异步批量探测全部或指定网盘账号健康状态与容量，彻底避免数十个账号 504 超时。"""
+    from app.services.drive_accounts import submit_bulk_drive_probe_job
+
+    raw_ids = payload.get("account_ids") if isinstance(payload, dict) else None
+    acc_ids = [int(i) for i in raw_ids if str(i).isdigit()] if isinstance(raw_ids, list) else None
+    result = submit_bulk_drive_probe_job(account_ids=acc_ids)
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action='drive_account.refresh_profiles_async',
+        target_type='drive_account',
+        target_id=','.join(str(x) for x in (acc_ids or ['*']))[:64],
+        ip=get_client_ip(request),
+        user_agent=request.headers.get('user-agent'),
+        success=True,
+    )
+    db.commit()
+    return result
+
+
+@router.get('/refresh-profiles/status', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_READ))])
+def get_refresh_profiles_async_status():
+    """查询后台批量探测进度。"""
+    from app.services.drive_accounts import get_bulk_drive_probe_status
+
+    return get_bulk_drive_probe_status()
+
+
+@router.post('/batch-action', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
+def post_batch_drive_account_action(
+    payload: DriveAccountBatchActionIn,
+    request: Request,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """v2.54.0: 数十个网盘账号批量操作（enable/disable/probe/update_routing/delete）。"""
+    from app.services.drive_accounts import batch_update_drive_accounts, submit_bulk_drive_probe_job
+    from app.services.playback_sync import notify_playback_sync
+
+    act = str(payload.action or "").strip().lower()
+    if act == "probe":
+        res = submit_bulk_drive_probe_job(account_ids=list(payload.account_ids))
+        audit.write_audit_log(
+            db,
+            actor_user_id=current.user.id,
+            action='drive_account.batch_probe',
+            target_type='drive_account',
+            target_id=','.join(str(x) for x in payload.account_ids[:20]),
+            ip=get_client_ip(request),
+            user_agent=request.headers.get('user-agent'),
+            success=True,
+        )
+        db.commit()
+        return {"ok": True, "action": "probe", **res}
+
+    res = batch_update_drive_accounts(
+        db,
+        account_ids=list(payload.account_ids),
+        action=act,
+        priority=payload.priority,
+        dl2_weight=payload.dl2_weight,
+        dl2_max_qps=payload.dl2_max_qps,
+        dl2_daily_redirect_limit=payload.dl2_daily_redirect_limit,
+        account_group=payload.account_group,
+        proxy_url=payload.proxy_url,
+        clear_proxy=payload.clear_proxy,
+        force_delete=payload.force_delete,
+    )
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action=f'drive_account.batch_{act}',
+        target_type='drive_account',
+        target_id=','.join(str(x) for x in res["updated_ids"][:20]),
+        ip=get_client_ip(request),
+        user_agent=request.headers.get('user-agent'),
+        success=True,
+        detail=f"updated={res['updated_count']},skipped={len(res['skipped'])}",
+    )
+    db.commit()
+    touched = res.pop("touched_accounts", [])
+    if act == "delete" and touched:
+        _cleanup_deleted_accounts_runtime_state([(int(aid), str(dt or ""), str(aname or "")) for aid, dt, aname in touched])
+    if touched:
+        # M-11 / P1-R8: 批量合并为单次回环热同步（避免 50 账号串行发 50 次 HTTP）；update_routing 变更或清除代理时同步淘汰旧直链
+        notify_playback_sync(
+            clear_dl2_cache=(
+                act in {"disable", "delete"}
+                or (act == "update_routing" and (payload.proxy_url is not None or bool(payload.clear_proxy)))
+            ),
+            account_deleted=(act == "delete"),
+            invalidate_accounts=True,
+            accounts=[
+                {
+                    "account_id": int(aid),
+                    "drive_type": str(dt or "").strip() or None,
+                    "account_name": str(aname or "").strip() or None,
+                    "account_deleted": (act == "delete"),
+                }
+                for aid, dt, aname in touched
+            ],
+        )
+    return res
+
+
+@router.post('/batch-import', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
+def post_batch_import_drive_accounts(
+    payload: DriveAccountBatchImportIn,
+    request: Request,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """v2.54.0: 批量导入多个网盘账号（适合快速接入数十个 115 / 123 账号）。"""
+    from app.services.drive_accounts import batch_import_drive_accounts, submit_bulk_drive_probe_job
+    from app.services.playback_sync import notify_playback_sync
+
+    res = batch_import_drive_accounts(
+        db,
+        items=[item.model_dump() for item in payload.items],
+        skip_existing=payload.skip_existing,
+    )
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action='drive_account.batch_import',
+        target_type='drive_account',
+        target_id='*',
+        ip=get_client_ip(request),
+        user_agent=request.headers.get('user-agent'),
+        success=True,
+        detail=f"created={res['created_count']},skipped={len(res['skipped'])},errors={len(res['errors'])}",
+    )
+    db.commit()
+    if res["created_ids"]:
+        notify_playback_sync(clear_dl2_cache=False, invalidate_accounts=True)
+        if payload.probe_after_import:
+            res["probe_job"] = submit_bulk_drive_probe_job(account_ids=res["created_ids"])
+    return res
 
 
 # ── F-078: 可审计的网盘文件浏览、安全移入回收站与还原接口 ──

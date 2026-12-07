@@ -62,7 +62,7 @@ onMounted(() => void loadQuality())
 <template>
   <div class="space-y-5">
     <p class="text-xs text-[hsl(var(--muted-foreground))]">
-      基于 302 直链与反代请求实时统计首帧响应延迟（TTFB）、错误率与转码占比；异常影片点击「去换链」将跳转追剧页快速替换分享源，不会删改现有媒体文件。
+      基于 302 直链与反代请求实时统计首帧响应延迟（TTFB）、错误率与转码占比；异常影片点击「去换链」可原地搜索替换链接并复制到剪贴板，再粘贴至对应追剧任务，不会删改现有媒体文件。
     </p>
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex items-center gap-2 text-xs">

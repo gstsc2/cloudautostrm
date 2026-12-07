@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import json
 import logging
 import re
+import threading
 from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -558,13 +559,25 @@ def probe_drive_account(db: Session, account_id: int) -> DriveAccount:
     return get_drive_account(db, account_id)
 
 
+def _unsupported_signin_message(drive_type: str | None) -> str:
+    meta = AdapterRegistry.get_drive_type_meta(str(drive_type or "").strip().lower())
+    drive_label = str(meta.get("drive_name") or drive_type or "该网盘").strip()
+    return (
+        f"当前网盘（{drive_label}）不支持签到；"
+        "仅天翼云盘、移动云盘、百度网盘、夸克网盘（需手机 App 参数）支持签到"
+    )
+
+
 def sign_in_drive_account(db: Session, account_id: int, *, trigger: str = "api") -> dict[str, Any]:
     with SessionLocal() as rdb:
         snapshot = _load_drive_account_snapshot(rdb, account_id)
+    if not AdapterFactory.supports_sign_in(snapshot.drive_type):
+        raise bad_request("DRIVE_SIGNIN_UNSUPPORTED", _unsupported_signin_message(snapshot.drive_type))
     runtime_config = AdapterRegistry.parse_config_json(snapshot.drive_type, snapshot.config_json, snapshot.cookie)
     runtime_cookie = AdapterRegistry.serialize_config(snapshot.drive_type, runtime_config)
 
     def _log_signin(status: str, message: str, *, error_class: str = "", extra: dict[str, Any] | None = None) -> None:
+        status_label = "成功" if status == "success" else ("已跳过" if status == "skipped" else "失败")
         with SessionLocal() as ldb:
             _write_drive_account_oplog(
                 ldb,
@@ -577,7 +590,7 @@ def sign_in_drive_account(db: Session, account_id: int, *, trigger: str = "api")
                 trigger=trigger,
                 error_class=error_class,
                 error_message=message if status != "success" else None,
-                summary_override=f"[{snapshot.drive_type}] {snapshot.name} 签到{'成功' if status == 'success' else '失败'}：{message[:160]}",
+                summary_override=f"[{snapshot.drive_type}] {snapshot.name} 签到{status_label}：{message[:160]}",
                 config=runtime_config,
                 extra=extra,
             )
@@ -721,6 +734,7 @@ def _drive_secret_keys(drive_type: str) -> set[str]:
             "device_id",
             "password",
             "passWord",
+            "proxy_url",
             "authorization",
             "client_secret",
             "token",
@@ -858,16 +872,39 @@ def mask_drive_account_config(drive_type: str, config: dict[str, Any] | None) ->
 
 def serialize_drive_account(account: DriveAccount) -> dict[str, Any]:
     from app.services.account_selector import compute_free_ratio, get_account_runtime_state
+    from app.services.dl2_redirect_parts.pool_cache import mask_proxy_url, normalize_account_proxy_url
+    from app.services.playback_sync import get_playback_account_runtime_overlay
 
     profile = resolve_drive_account_profile(account)
     used_space, total_space, usage_ratio = extract_capacity_metrics(profile)
     raw_config = resolve_drive_account_config(account)
     rt_state = get_account_runtime_state(account.name)
     free_ratio = compute_free_ratio(used_space, total_space) if (used_space is not None and total_space and total_space > 0) else None
+
+    raw_weight = raw_config.get("dl2_weight") if isinstance(raw_config, dict) else None
+    try:
+        dl2_weight = 100 if raw_weight in (None, "") else max(0, min(100, int(raw_weight)))
+    except (TypeError, ValueError):
+        dl2_weight = 100
+    raw_qps = raw_config.get("dl2_max_qps") if isinstance(raw_config, dict) else None
+    try:
+        dl2_max_qps = max(0.0, min(50.0, float(raw_qps))) if raw_qps not in (None, "") else 0.0
+    except (TypeError, ValueError):
+        dl2_max_qps = 0.0
+    raw_daily = raw_config.get("dl2_daily_redirect_limit") if isinstance(raw_config, dict) else None
+    try:
+        dl2_daily_limit = max(0, min(1_000_000, int(raw_daily))) if raw_daily not in (None, "") else 0
+    except (TypeError, ValueError):
+        dl2_daily_limit = 0
+    account_group = str((raw_config.get("account_group") if isinstance(raw_config, dict) else "") or "").strip()[:48]
+    raw_proxy = normalize_account_proxy_url(raw_config.get("proxy_url") if isinstance(raw_config, dict) else None)
+    dl2_rt = get_playback_account_runtime_overlay(int(account.id))
+
     return {
         'id': account.id,
         'name': account.name,
         'drive_type': account.drive_type,
+        'supports_sign_in': AdapterFactory.supports_sign_in(account.drive_type),
         'config': mask_drive_account_config(account.drive_type, raw_config),
         'profile': profile,
         'enabled': account.enabled,
@@ -887,6 +924,16 @@ def serialize_drive_account(account: DriveAccount) -> dict[str, Any]:
         'last_checked_at': normalize_api_datetime(account.last_checked_at),
         'profile_updated_at': normalize_api_datetime(account.last_checked_at),
         'last_error': account.last_error,
+        'account_group': account_group,
+        'dl2_weight': dl2_weight,
+        'dl2_max_qps': dl2_max_qps,
+        'dl2_daily_redirect_limit': dl2_daily_limit,
+        'has_proxy': bool(raw_proxy),
+        'proxy_url_masked': mask_proxy_url(raw_proxy) if raw_proxy else "",
+        'dl2_in_cooldown': bool(dl2_rt.get("in_cooldown")),
+        'dl2_cooldown_remaining_s': int(dl2_rt.get("cooldown_remaining_s") or 0),
+        'dl2_daily_redirects': int(dl2_rt.get("daily_redirects") or 0),
+        'dl2_quota_exhausted': bool(dl2_rt.get("quota_exhausted")),
         'created_at': normalize_api_datetime(account.created_at),
         'updated_at': normalize_api_datetime(account.updated_at),
     }
@@ -910,6 +957,312 @@ def refresh_drive_account_profiles(db: Session) -> list[DriveAccount]:
         probe_drive_account(db, account_id)
     db.expire_all()
     return list_drive_accounts(db)
+
+
+_BULK_PROBE_LOCK = threading.Lock()
+_BULK_PROBE_STATE: dict[str, Any] = {
+    "running": False,
+    "job_id": None,
+    "total": 0,
+    "done": 0,
+    "ok": 0,
+    "failed": 0,
+    "current_account": "",
+    "started_at": None,
+    "finished_at": None,
+    "message": "",
+}
+
+
+def get_bulk_drive_probe_status() -> dict[str, Any]:
+    with _BULK_PROBE_LOCK:
+        return dict(_BULK_PROBE_STATE)
+
+
+def submit_bulk_drive_probe_job(account_ids: list[int] | None = None) -> dict[str, Any]:
+    """v2.54.0: 后台异步批量探测网盘账号健康度与容量，彻底消除 30-50 个账号同步刷新撞 504 超时。"""
+    from app.services.background_jobs import background_job_manager
+
+    with _BULK_PROBE_LOCK:
+        if _BULK_PROBE_STATE["running"]:
+            return {"ok": True, "already_running": True, **dict(_BULK_PROBE_STATE)}
+
+    with SessionLocal() as rdb:
+        stmt = select(DriveAccount.id, DriveAccount.name).order_by(
+            DriveAccount.priority.asc(),
+            DriveAccount.is_default.desc(),
+            DriveAccount.id.asc(),
+        )
+        if account_ids:
+            clean_ids = [int(i) for i in dict.fromkeys(account_ids) if int(i) > 0]
+            stmt = stmt.where(DriveAccount.id.in_(clean_ids))
+        targets = [(int(r[0]), str(r[1] or "")) for r in rdb.execute(stmt).all()]
+
+    if not targets:
+        return {
+            "ok": True,
+            "already_running": False,
+            "running": False,
+            "job_id": None,
+            "total": 0,
+            "done": 0,
+            "ok_count": 0,
+            "failed": 0,
+            "message": "没有可探测的网盘账号",
+        }
+
+    started_iso = normalize_api_datetime(utc_naive_now())
+    with _BULK_PROBE_LOCK:
+        # B-04: 跨 DB 查库释放锁后必须二次判重，防并发 TOCTOU 竞态
+        if _BULK_PROBE_STATE["running"]:
+            return {"ok": True, "already_running": True, **dict(_BULK_PROBE_STATE)}
+        _BULK_PROBE_STATE.update(
+            {
+                "running": True,
+                "job_id": None,
+                "total": len(targets),
+                "done": 0,
+                "ok": 0,
+                "failed": 0,
+                "current_account": targets[0][1],
+                "started_at": started_iso,
+                "finished_at": None,
+                "message": f"正在异步探测 {len(targets)} 个网盘账号...",
+            }
+        )
+
+    def _runner(job_ctx: Any) -> dict[str, Any]:
+        ok_cnt = 0
+        fail_cnt = 0
+        summary = ""
+        try:
+            for idx, (aid, aname) in enumerate(targets, start=1):
+                if getattr(job_ctx, "cancel_event", None) is not None and job_ctx.cancel_event.is_set():
+                    break
+                with _BULK_PROBE_LOCK:
+                    _BULK_PROBE_STATE["current_account"] = aname or f"#{aid}"
+                    _BULK_PROBE_STATE["message"] = f"正在探测 [{idx}/{len(targets)}] {aname or f'#{aid}'}"
+                if hasattr(job_ctx, "update"):
+                    job_ctx.update(stage="probing", done=idx, total=len(targets), message=f"探测 {aname}")
+                try:
+                    with SessionLocal() as pdb:
+                        acc = probe_drive_account(pdb, aid)
+                        pdb.commit()
+                        if str(getattr(acc, "runtime_status", "") or "").lower() == "active":
+                            ok_cnt += 1
+                        else:
+                            fail_cnt += 1
+                except Exception as exc:
+                    fail_cnt += 1
+                    logger.warning("bulk drive probe failed account_id=%s err=%s", aid, exc)
+                with _BULK_PROBE_LOCK:
+                    _BULK_PROBE_STATE["done"] = idx
+                    _BULK_PROBE_STATE["ok"] = ok_cnt
+                    _BULK_PROBE_STATE["failed"] = fail_cnt
+            summary = f"批量探测完成：共 {len(targets)} 个账号，在线 {ok_cnt} 个，异常 {fail_cnt} 个"
+            return {"ok": True, "total": len(targets), "ok_count": ok_cnt, "failed": fail_cnt, "message": summary}
+        except Exception as exc:
+            summary = f"批量探测异常中断：{str(exc)[:160]}"
+            logger.warning("bulk drive probe runner crashed: %s", exc)
+            raise
+        finally:
+            fin_iso = normalize_api_datetime(utc_naive_now())
+            with _BULK_PROBE_LOCK:
+                _BULK_PROBE_STATE.update(
+                    {
+                        "running": False,
+                        "current_account": "",
+                        "finished_at": fin_iso,
+                        "message": summary or _BULK_PROBE_STATE.get("message") or "批量探测已结束",
+                    }
+                )
+
+    try:
+        handle = background_job_manager.submit(
+            "drive_probe",
+            _runner,
+            name=f"批量探测 {len(targets)} 个网盘账号",
+            dedup_key="bulk_drive_probe",
+        )
+    except Exception as exc:
+        fin_iso = normalize_api_datetime(utc_naive_now())
+        with _BULK_PROBE_LOCK:
+            _BULK_PROBE_STATE.update(
+                {
+                    "running": False,
+                    "job_id": None,
+                    "current_account": "",
+                    "finished_at": fin_iso,
+                    "message": f"提交批量探测任务失败：{str(exc)[:160]}",
+                }
+            )
+        raise
+
+    job_id = handle.get("job_id") if isinstance(handle, dict) else getattr(handle, "job_id", None)
+    with _BULK_PROBE_LOCK:
+        _BULK_PROBE_STATE["job_id"] = job_id
+        snap = dict(_BULK_PROBE_STATE)
+    return {"ok": True, "already_running": False, **snap}
+
+
+def batch_update_drive_accounts(
+    db: Session,
+    *,
+    account_ids: list[int],
+    action: str,
+    priority: int | None = None,
+    dl2_weight: int | None = None,
+    dl2_max_qps: float | None = None,
+    dl2_daily_redirect_limit: int | None = None,
+    account_group: str | None = None,
+    proxy_url: str | None = None,
+    clear_proxy: bool = False,
+    force_delete: bool = False,
+) -> dict[str, Any]:
+    """v2.54.0: 数十个网盘账号批量运维（批量启停 / 批量调权重限额分组与代理 / 批量删除）。"""
+    from app.core.net_safety import validate_account_proxy_url
+
+    act = str(action or "").strip().lower()
+    if act not in {"enable", "disable", "update_routing", "delete"}:
+        raise bad_request("VALIDATION_ERROR", f"不支持的批量操作类型：{action}")
+
+    clean_ids = [int(i) for i in dict.fromkeys(account_ids) if int(i) > 0]
+    updated_ids: list[int] = []
+    skipped: list[dict[str, Any]] = []
+    touched_accounts: list[tuple[int, str, str]] = []
+
+    norm_p = ""
+    if act == "update_routing" and proxy_url is not None and str(proxy_url).strip():
+        try:
+            norm_p = validate_account_proxy_url(proxy_url, resolve_dns=True)
+        except ValueError as exc:
+            raise bad_request("VALIDATION_ERROR", f"独立出口代理地址不合法：{exc}") from exc
+
+    for aid in clean_ids:
+        acc = db.get(DriveAccount, aid)
+        if acc is None:
+            skipped.append({"account_id": aid, "reason": "账号不存在"})
+            continue
+        dt = str(acc.drive_type or "")
+        aname = str(acc.name or "")
+        if act in {"enable", "disable"}:
+            set_drive_account_enabled(db, aid, act == "enable")
+            updated_ids.append(aid)
+            touched_accounts.append((aid, dt, aname))
+        elif act == "update_routing":
+            cfg = resolve_drive_account_config(acc)
+            if priority is not None:
+                acc.priority = _validate_priority(priority, default=int(acc.priority or 100))
+            if dl2_weight is not None:
+                cfg["dl2_weight"] = max(0, min(100, int(dl2_weight)))
+            if dl2_max_qps is not None:
+                cfg["dl2_max_qps"] = round(max(0.0, min(50.0, float(dl2_max_qps))), 2)
+            if dl2_daily_redirect_limit is not None:
+                cfg["dl2_daily_redirect_limit"] = max(0, min(1_000_000, int(dl2_daily_redirect_limit)))
+            if account_group is not None:
+                cfg["account_group"] = str(account_group or "").strip()[:48]
+            if clear_proxy:
+                cfg.pop("proxy_url", None)
+            elif proxy_url is not None and norm_p:
+                cfg["proxy_url"] = norm_p
+            acc.config_json = json.dumps(cfg, ensure_ascii=False)
+            updated_ids.append(aid)
+            touched_accounts.append((aid, dt, aname))
+        elif act == "delete":
+            from app.core.net_safety import mask_secrets, scrub_sensitive_text
+
+            try:
+                with db.begin_nested():
+                    delete_drive_account(db, aid, force=force_delete)
+                updated_ids.append(aid)
+                touched_accounts.append((aid, dt, aname))
+            except Exception as del_exc:
+                safe_del_reason = mask_secrets(scrub_sensitive_text(str(del_exc), max_len=160)) or type(del_exc).__name__
+                skipped.append({"account_id": aid, "name": aname, "reason": safe_del_reason})
+    db.flush()
+    return {
+        "ok": True,
+        "action": act,
+        "updated_count": len(updated_ids),
+        "updated_ids": updated_ids,
+        "skipped": skipped,
+        "touched_accounts": touched_accounts,
+    }
+
+
+def batch_import_drive_accounts(
+    db: Session,
+    *,
+    items: list[dict[str, Any]],
+    skip_existing: bool = True,
+) -> dict[str, Any]:
+    """v2.54.0: 批量导入多个网盘账号（适合快速录入数十个 115 / 123 账号；M-25 支持顶层 cookie 合并、逐项保存点隔离与错误脱敏）。"""
+    from app.core.net_safety import mask_secrets, scrub_sensitive_text, validate_account_proxy_url
+
+    supported = set(AdapterFactory.get_supported_types())
+    created_ids: list[int] = []
+    skipped: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+
+    for idx, raw in enumerate(items, start=1):
+        name = str(raw.get("name") or "").strip()
+        dt = str(raw.get("drive_type") or "").strip()
+        if not name or not dt:
+            errors.append({"index": idx, "name": name, "reason": "名称或网盘类型为空"})
+            continue
+        if dt not in supported:
+            errors.append({"index": idx, "name": name, "reason": f"不支持的网盘类型: {dt}"})
+            continue
+        exists = db.execute(select(DriveAccount.id).where(DriveAccount.name == name)).first()
+        if exists:
+            if skip_existing:
+                skipped.append({"index": idx, "name": name, "reason": "同名账号已存在"})
+            else:
+                errors.append({"index": idx, "name": name, "reason": "同名账号已存在"})
+            continue
+        raw_cookie = str(raw.get("cookie") or "").strip()
+        raw_cfg = raw.get("config")
+        cfg: dict[str, Any] | None = dict(raw_cfg) if isinstance(raw_cfg, dict) and raw_cfg else None
+        if raw_cookie and cfg is not None:
+            # M-25 / P1-R11: 先反序列化顶层 cookie 再叠加 config，跳过 cfg 内空串 "cookie": "" 防止覆盖有效 cookie
+            merged_from_cookie = AdapterRegistry.deserialize_cookie(dt, raw_cookie)
+            for ck, cv in cfg.items():
+                if ck == "cookie" and not str(cv or "").strip():
+                    continue
+                merged_from_cookie[ck] = cv
+            cfg = merged_from_cookie
+        if cfg and cfg.get("proxy_url"):
+            try:
+                cfg["proxy_url"] = validate_account_proxy_url(str(cfg.get("proxy_url")), resolve_dns=True)
+            except ValueError as exc:
+                safe_reason = mask_secrets(scrub_sensitive_text(str(exc), max_len=160))
+                errors.append({"index": idx, "name": name, "reason": f"独立代理地址不合法：{safe_reason}"})
+                continue
+        try:
+            with db.begin_nested():
+                acc = create_drive_account(
+                    db,
+                    name=name,
+                    drive_type=dt,
+                    cookie=raw_cookie or None,
+                    config=cfg,
+                    enabled=bool(raw.get("enabled", True)),
+                    is_default=False,
+                    priority=int(raw.get("priority") or 100),
+                    capacity_warning_threshold=int(raw.get("capacity_warning_threshold") or 85),
+                )
+            created_ids.append(int(acc.id))
+        except Exception as exc:
+            safe_err = mask_secrets(scrub_sensitive_text(str(exc), max_len=160))
+            errors.append({"index": idx, "name": name, "reason": safe_err})
+    db.flush()
+    return {
+        "ok": True,
+        "created_count": len(created_ids),
+        "created_ids": created_ids,
+        "skipped": skipped,
+        "errors": errors,
+    }
 
 
 def build_capacity_overview(db: Session) -> dict[str, Any]:
@@ -1195,6 +1548,17 @@ def _normalize_account_payload(
         normalized_config,
         strip_password_when_token_present=False,
     )
+    if "proxy_url" in normalized_config:
+        raw_proxy = str(normalized_config.get("proxy_url") or "").strip()
+        if not raw_proxy:
+            normalized_config["proxy_url"] = ""
+        else:
+            from app.core.net_safety import validate_account_proxy_url
+
+            try:
+                normalized_config["proxy_url"] = validate_account_proxy_url(raw_proxy, resolve_dns=True)
+            except ValueError as exc:
+                raise bad_request("VALIDATION_ERROR", f"独立出口代理地址不合法：{exc}") from exc
     runtime_cookie = AdapterRegistry.serialize_config(drive_type, normalized_config)
     if not runtime_cookie.strip():
         raise bad_request('DRIVE_ACCOUNT_CONFIG_REQUIRED', '请填写驱动账号登录参数')

@@ -369,13 +369,23 @@ def account_detail_message(item: dict[str, Any]) -> str:
     return truncate("\n".join(lines))
 
 
-def account_detail_keyboard(account_id: int, enabled: bool, is_default: bool, *, back_page: int = 1) -> dict[str, Any]:
+def account_detail_keyboard(
+    account_id: int,
+    enabled: bool,
+    is_default: bool,
+    *,
+    back_page: int = 1,
+    supports_sign_in: bool = True,
+) -> dict[str, Any]:
     toggle_text = "⏸️ 停用" if enabled else "▶️ 启用"
     default_text = "⭐ 已默认" if is_default else "⭐ 设默认"
+    probe_row = [button("🛰️ 探测", "acc", "probe", account_id)]
+    if supports_sign_in:
+        probe_row.append(button("🪪 签到", "acc", "signin", account_id))
     return keyboard(
         [
             [button(toggle_text, "acc", "toggle", account_id), button(default_text, "acc", "default", account_id)],
-            [button("🛰️ 探测", "acc", "probe", account_id), button("🪪 签到", "acc", "signin", account_id)],
+            probe_row,
             [button("🔐 认证", "acc", "auth", account_id), button("✏️ 编辑", "acc", "edit", account_id)],
             [button("📋 返回列表", "acc", "list", back_page), button("🏠 首页", "home")],
         ]

@@ -496,7 +496,7 @@ const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
   { label: '预览库内重命名', prompt: '帮我预览一下「夸克」账号 /媒体库 下的库内重命名与重整计划（只做预览，先不要应用）。' },
   { label: '检查 NFO 刮削缺口', prompt: '帮我查看当前媒体库 NFO 刮削状态，看看还有多少未刮削的文件，如果缺口不多请告诉我是否建议立刻补刮。' },
   { label: '排查 24h 异常日志', prompt: '查一下最近 24 小时的失败运行日志，帮我分析报错根因并给出修复建议。' },
-  { label: '查看追剧与求片', prompt: '列出当前所有追剧任务、工作流和待审核的订阅求片列表。' },
+  { label: '查看追剧与求片', prompt: '列出当前所有追剧任务、监控整理和待审核的订阅求片列表。' },
   { label: '检查跨盘搬运记录', prompt: '查看最近的跨盘搬运记录和网盘目录情况。' },
 ]
 
@@ -857,7 +857,12 @@ onBeforeUnmount(() => {
           @click="selectSession(s.id)"
         >
           <Bot :size="14" class="shrink-0 opacity-75" />
-          <span class="min-w-0 flex-1 truncate">{{ s.title }}</span>
+          <div class="min-w-0 flex-1">
+            <div class="truncate">{{ s.title }}</div>
+            <div v-if="s.updated_at || s.created_at" class="truncate text-[10px] font-normal text-[hsl(var(--muted-foreground))]">
+              {{ formatShortTime(s.updated_at || s.created_at) }} · #{{ s.id }}
+            </div>
+          </div>
           <span
             v-if="s.pending_approvals > 0"
             class="rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-white"
@@ -1020,7 +1025,7 @@ onBeforeUnmount(() => {
             class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-3 text-xs text-amber-800 dark:text-amber-200"
           >
             <div>
-              <strong>尚未接入可用大模型 API</strong>：点击右侧「API 设置」填写任意 OpenAI 兼容接口（DeepSeek / OpenAI / 阿里云百炼 / 硅基流动 / 本地 Ollama 等），或复用「设置 → AI 识别配置」。
+              <strong>尚未接入可用大模型 API</strong>：点击右侧「API 设置」填写任意 OpenAI 兼容接口（DeepSeek / OpenAI / 阿里云百炼 / 硅基流动 / 本地 Ollama 等），或复用「系统设置 → 引擎与模型 → AI 模型」。
             </div>
             <Button size="sm" @click="sidePanel = 'settings'">去配置 API</Button>
           </div>

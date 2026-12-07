@@ -7,6 +7,7 @@ import { useDl302Context } from './useDl302State'
 const {
   props,
   canWrite,
+  configLoaded,
   showQuarkCompareTable,
   policySubTab,
   QUARK_PRESETS,
@@ -261,7 +262,7 @@ const {
         </div>
       </div>
       <template #footer>
-        <Button size="sm" :disabled="!canWrite || savingDl302" @click="saveDl302">
+        <Button size="sm" :disabled="!canWrite || !configLoaded || savingDl302" @click="saveDl302">
           <Save class="mr-1 h-4 w-4" />
           {{ savingDl302 ? '保存中...' : '保存夸克播放策略' }}
         </Button>

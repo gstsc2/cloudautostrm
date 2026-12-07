@@ -65,9 +65,10 @@ export function useResourceSearchSourcesQuery() {
   })
 }
 
-export function useOpenListConfigQuery() {
+export function useOpenListConfigQuery(enabled: () => boolean = () => true) {
   return useQuery({
     queryKey: ['openlist', 'config'],
     queryFn: () => fetchOpenListConfig(),
+    enabled,
   })
 }

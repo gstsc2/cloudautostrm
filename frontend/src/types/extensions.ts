@@ -16,6 +16,8 @@ export type DriveTypeItem = {
   config_format: 'raw' | 'kv'
   default_config: Record<string, any>
   config_fields: ConfigFieldItem[]
+  supports_sign_in?: boolean
+  sign_in_note?: string
 }
 
 export type DriveScanProfileItem = {
@@ -114,8 +116,63 @@ export type DriveAccountItem = {
   life_cursor_ts?: number | null
   life_active_channel?: string | null
   life_in_web_fallback?: boolean
+  supports_sign_in?: boolean
+  account_group?: string
+  dl2_weight?: number
+  dl2_max_qps?: number
+  dl2_daily_redirect_limit?: number
+  has_proxy?: boolean
+  proxy_url_masked?: string
+  dl2_in_cooldown?: boolean
+  dl2_cooldown_remaining_s?: number
+  dl2_daily_redirects?: number
+  dl2_quota_exhausted?: boolean
   created_at: string
   updated_at: string
+}
+
+export type BulkDriveProbeStatus = {
+  ok?: boolean
+  already_running?: boolean
+  running: boolean
+  job_id?: string | null
+  total: number
+  done: number
+  ok_count?: number
+  failed: number
+  current_account?: string
+  started_at?: string | null
+  finished_at?: string | null
+  message?: string
+}
+
+export type DriveAccountBatchActionPayload = {
+  account_ids: number[]
+  action: 'enable' | 'disable' | 'probe' | 'update_routing' | 'delete'
+  priority?: number | null
+  dl2_weight?: number | null
+  dl2_max_qps?: number | null
+  dl2_daily_redirect_limit?: number | null
+  account_group?: string | null
+  proxy_url?: string | null
+  clear_proxy?: boolean
+  force_delete?: boolean
+}
+
+export type DriveAccountBatchImportItem = {
+  name: string
+  drive_type: string
+  cookie?: string
+  config?: Record<string, any>
+  enabled?: boolean
+  priority?: number
+  capacity_warning_threshold?: number
+}
+
+export type DriveAccountBatchImportPayload = {
+  items: DriveAccountBatchImportItem[]
+  skip_existing?: boolean
+  probe_after_import?: boolean
 }
 
 export type DriveAccountLsdirCacheRefreshResult = {
@@ -135,6 +192,7 @@ export type DriveAccountProbeScheduler = {
   crontab: string
   timezone: string
   enabled_only: boolean
+  sign_in_enabled: boolean
 }
 
 export type DriveAccountAuthMethod = 'captcha' | 'sms' | 'qrcode'

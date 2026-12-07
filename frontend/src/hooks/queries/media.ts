@@ -2,10 +2,11 @@ import { useQuery } from '@tanstack/vue-query'
 import { computed, type Ref } from 'vue'
 import { fetchDoubanCategories, fetchDoubanList, fetchTmdbDiscover, searchTMDB } from '@/api/media'
 
-export function useMediaDiscoverQuery() {
+export function useMediaDiscoverQuery(enabled: () => boolean = () => true) {
   return useQuery({
     queryKey: ['media', 'douban-categories'],
     queryFn: () => fetchDoubanCategories(),
+    enabled,
   })
 }
 
@@ -14,6 +15,7 @@ export function useDoubanListQuery(
   subCategory: Ref<string>,
   start: Ref<number>,
   limit?: number,
+  extraEnabled: () => boolean = () => true,
 ) {
   return useQuery({
     queryKey: computed(() => ['media', 'douban-list', mainCategory.value, subCategory.value, start.value, limit ?? 20]),
@@ -24,7 +26,7 @@ export function useDoubanListQuery(
         start: start.value,
         limit: limit ?? 20,
       }),
-    enabled: computed(() => mainCategory.value.length > 0),
+    enabled: computed(() => extraEnabled() && mainCategory.value.length > 0),
   })
 }
 

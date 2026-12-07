@@ -145,12 +145,17 @@ class DL302ConfigOut(BaseModel):
     strm_include_cas_root_dir: bool = False
     strm_embed_fid_anchor: bool = False
     strm_mirror_sidecars: bool = False
+    strm_sidecar_categories: list[Literal["subtitle", "nfo", "artwork"]] = Field(
+        default_factory=lambda: ["subtitle", "nfo", "artwork"]
+    )
+    strm_sidecar_max_files: int = 200
+    strm_sidecar_overwrite_existing: bool = False
     strm_auto_refresh_media: bool = False
     strm_source_priority: Literal["video_first", "cas_first"] = "video_first"
     cas_root_dir: str | None = None
     cas_workers: int = 4
     dl2_strm_drives: list[str] = Field(default_factory=lambda: ["cloud189"])
-    dl2_route_strategy: Literal["priority", "weighted_rr", "smart"] = "priority"
+    dl2_route_strategy: Literal["priority", "weighted_rr", "smart", "sticky_ip"] = "priority"
     dl2_prefer_cached_account: bool = True
     quark_download_api: Literal["auto", "tv", "web"] = "auto"
     quark_intranet_transport: Literal["auto", "redirect", "proxy"] = "auto"
@@ -161,6 +166,7 @@ class DL302ConfigOut(BaseModel):
     quark_streaming_fallback: Literal["fallback_raw", "strict"] = "fallback_raw"
     dl2_url_token: str = ""
     strm_summary: DL302StrmSummaryOut = Field(default_factory=DL302StrmSummaryOut)
+    strm_rebuild_job_id: str | None = None
     proxy_targets: list[ProxyTargetOut] = Field(default_factory=list)
 
 
@@ -178,12 +184,15 @@ class DL302ConfigUpdateIn(BaseModel):
     strm_include_cas_root_dir: bool | None = Field(default=None)
     strm_embed_fid_anchor: bool | None = Field(default=None)
     strm_mirror_sidecars: bool | None = Field(default=None)
+    strm_sidecar_categories: list[Literal["subtitle", "nfo", "artwork"]] | None = Field(default=None)
+    strm_sidecar_max_files: int | None = Field(default=None, ge=10, le=2000)
+    strm_sidecar_overwrite_existing: bool | None = Field(default=None)
     strm_auto_refresh_media: bool | None = Field(default=None)
     strm_source_priority: Literal["video_first", "cas_first"] | None = Field(default=None)
     cas_root_dir: str | None = Field(default=None)
     cas_workers: int | None = Field(default=None)
     dl2_strm_drives: list[str] | None = Field(default=None)
-    dl2_route_strategy: Literal["priority", "weighted_rr", "smart"] | None = Field(default=None)
+    dl2_route_strategy: Literal["priority", "weighted_rr", "smart", "sticky_ip"] | None = Field(default=None)
     dl2_prefer_cached_account: bool | None = Field(default=None)
     quark_download_api: Literal["auto", "tv", "web"] | None = Field(default=None)
     quark_intranet_transport: Literal["auto", "redirect", "proxy"] | None = Field(default=None)
@@ -306,3 +315,27 @@ class DL302CASRapidDryRunOut(BaseModel):
     existing_cas_replicas: list[str] = Field(default_factory=list)
     targets: list[DL302CASRapidDryRunTargetOut] = Field(default_factory=list)
     message: str = ""
+
+
+class DL302StrmPlatformMigratePreviewIn(BaseModel):
+    mode: Literal["rewrite_strm", "import_metadata"] = "rewrite_strm"
+    source_dir: str | None = Field(default=None, max_length=1024)
+    target_dir: str | None = Field(default=None, max_length=1024)
+    account_ids: list[int] | None = Field(default=None)
+    strip_prefix: str | None = Field(default=None, max_length=512)
+    prepend_prefix: str | None = Field(default=None, max_length=512)
+    only_matched_strm_dirs: bool = Field(default=True)
+    overwrite_existing: bool = Field(default=False)
+    transfer_mode: Literal["auto", "copy"] = "auto"
+    # v2.55.0: 迁移闭环——缺失 NFO 自动排队 TMDB 补全（默认开启）& 可选清理目标目录已失联孤儿 .strm 与空作品文件夹（默认关闭）
+    auto_queue_missing_nfo: bool = Field(default=True)
+    prune_orphan_strm: bool = Field(default=False)
+
+
+class DL302StrmPlatformMigrateJobIn(DL302StrmPlatformMigratePreviewIn):
+    backup: bool = Field(default=True)
+
+
+class DL302StrmPlatformMigrateRollbackIn(BaseModel):
+    backup_filename: str = Field(..., min_length=1, max_length=255)
+    target_dir: str | None = Field(default=None, max_length=1024)

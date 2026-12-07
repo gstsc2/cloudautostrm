@@ -98,8 +98,8 @@ export interface RunningOperationsResult {
   items: RunningOperationItem[]
 }
 
-export async function fetchRunningOperations() {
-  const { data } = await http.get<RunningOperationsResult>('/operation-logs/running')
+export async function fetchRunningOperations(signal?: AbortSignal) {
+  const { data } = await http.get<RunningOperationsResult>('/operation-logs/running', { signal })
   return data
 }
 
@@ -198,6 +198,23 @@ export interface StrmPrefixAuditResult {
   configured_prefix: string
   mismatch: boolean
   truncated?: boolean
+  full_scan?: boolean
+  cancelled?: boolean
+}
+
+export interface StrmPrefixAuditJobSnap {
+  ok?: boolean
+  async?: boolean
+  job_id: string
+  status: string
+  finished: boolean
+  stage?: string
+  done?: number
+  total?: number
+  message?: string
+  error?: string | null
+  cancel_requested?: boolean
+  result?: StrmPrefixAuditResult | null
 }
 
 export interface StrmRewriteResult {
@@ -220,6 +237,23 @@ export async function fetchStrmPrefixAudit(force = false) {
   const { data } = await http.get<StrmPrefixAuditResult>('/dl302/strm/prefix-audit', {
     params: force ? { refresh: 1 } : undefined,
   })
+  return data
+}
+
+export async function startStrmPrefixAuditJob() {
+  const { data } = await http.post<StrmPrefixAuditJobSnap>('/dl302/strm/prefix-audit/jobs')
+  return data
+}
+
+export async function fetchStrmPrefixAuditJob(jobId: string, signal?: AbortSignal) {
+  const { data } = await http.get<StrmPrefixAuditJobSnap>(`/dl302/strm/prefix-audit/jobs/${encodeURIComponent(jobId)}`, {
+    signal,
+  })
+  return data
+}
+
+export async function cancelStrmPrefixAuditJob(jobId: string) {
+  const { data } = await http.post<StrmPrefixAuditJobSnap>(`/dl302/strm/prefix-audit/jobs/${encodeURIComponent(jobId)}/cancel`)
   return data
 }
 
@@ -253,10 +287,21 @@ export interface StrmSyncStateResult {
   states: StrmSyncStateItem[]
 }
 
+export interface StrmSyncIntegrityReport {
+  complete: boolean
+  expected_candidates: number
+  generated_strm_files: number
+  missing_count: number
+  failed_dirs: number
+  failed_dir_paths: string[]
+  recovered_failed_dirs: number
+  refresh_errors: string[]
+}
+
 export interface StrmSyncResult {
   ok: boolean
   paused?: boolean
-  mode: 'full' | 'incremental'
+  mode: 'full' | 'incremental' | 'rebuild' | string
   dry_run?: boolean
   prune_orphans?: boolean
   reason?: string
@@ -271,6 +316,17 @@ export interface StrmSyncResult {
   skipped_orphans?: number
   skipped_static_accounts?: string[]
   total_files?: number
+  generated_files?: number
+  added_files?: number
+  updated_files?: number
+  removed_files?: number
+  unchanged_files?: number
+  failed_dirs?: number
+  failed_dir_paths?: string[]
+  recovered_failed_dirs?: number
+  integrity?: StrmSyncIntegrityReport
+  sidecar_mirror_triggered?: boolean
+  write_duration_ms?: number
   duration_ms?: number
   message: string
 }
@@ -312,7 +368,7 @@ export interface StrmSyncJobState {
   finished: boolean
   paused: boolean
   pause_requested?: boolean
-  mode: 'full' | 'incremental'
+  mode: 'full' | 'incremental' | 'rebuild' | string
   account_ids?: number[]
   request_interval_sec?: number | null
   max_concurrency?: number
@@ -331,6 +387,8 @@ export interface StrmSyncJobState {
   resumed_from_checkpoint: boolean
   write_done: number
   write_total: number
+  eta_seconds?: number | null
+  eta_basis?: string
   elapsed_sec: number
   message: string
   error?: string | null
@@ -340,6 +398,19 @@ export interface StrmSyncJobState {
   finished_at?: string | null
 }
 
+export interface StrmFullSyncEstimate {
+  is_first_full: boolean
+  account_count: number
+  cached_files: number
+  cached_dirs: number
+  pending_checkpoint_dirs: number
+  fast_scan_accounts: number
+  estimated_min_sec?: number | null
+  estimated_max_sec?: number | null
+  basis: 'checkpoint' | 'cached_history' | 'cold_no_cache' | 'no_accounts' | string
+  summary_text: string
+}
+
 export interface StrmSyncActiveJobResponse {
   ok: boolean
   active_job: StrmSyncJobState | null
@@ -347,6 +418,7 @@ export interface StrmSyncActiveJobResponse {
   checkpoints: StrmScanCheckpointItem[]
   running_scans?: StrmRunningBackgroundScanItem[]
   accounts: Array<{ id: number; name: string; drive_type: string }>
+  full_sync_estimate?: StrmFullSyncEstimate | null
 }
 
 export async function fetchStrmSyncState() {
@@ -1211,6 +1283,8 @@ export interface LibraryRepairApplyResult {
   emby_refresh?: Record<string, any> | null
   errors: string[]
   elapsed_ms: number
+  cancelled?: boolean
+  circuit_broken?: boolean
 }
 
 export interface LibraryRepairRunItem {
@@ -1265,13 +1339,13 @@ export interface LibraryRepairJobStatus<TResult = any> {
   result?: TResult | null
 }
 
-export async function fetchLibraryRepairState() {
+export async function fetchLibraryRepairState(signal?: AbortSignal) {
   const { data } = await http.get<{
     running: boolean
     active_batches: Array<Record<string, any>>
     active_jobs?: LibraryRepairJobStatus[]
     recent_jobs?: LibraryRepairJobStatus[]
-  }>('/library-repair/state')
+  }>('/library-repair/state', { signal })
   return data
 }
 

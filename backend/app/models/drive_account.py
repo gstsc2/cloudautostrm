@@ -54,6 +54,10 @@ class DriveAccount(Base):
         else:
             self._cookie_stored = raw
 
+    @cookie.expression
+    def cookie(cls):
+        return cls._cookie_stored
+
     @hybrid_property
     def config_json(self) -> str | None:
         return decrypt_secret(
@@ -74,6 +78,10 @@ class DriveAccount(Base):
             self._config_json_stored = encrypt_secret(raw)
         else:
             self._config_json_stored = raw
+
+    @config_json.expression
+    def config_json(cls):
+        return cls._config_json_stored
 
 
 def _apply_drive_account_encryption(_mapper, _connection, target: DriveAccount) -> None:

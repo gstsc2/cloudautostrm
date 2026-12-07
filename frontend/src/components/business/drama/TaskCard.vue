@@ -6,6 +6,8 @@ import { getDriveTypeLabel } from '@/utils/driveType'
 import { previewTaskTransferPlan, triggerTaskAutoSearch, type TaskTransferPlanResult } from '@/api/opsCenter'
 import { formatBytes } from '@/lib/capacity'
 import { useToast } from '@/composables/useToast'
+import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
+import { useAuthStore } from '@/stores/auth'
 import { useQueryClient } from '@tanstack/vue-query'
 import { Play, Pencil, Copy, Trash2, Power, Link2, FolderClosed, History, ShieldAlert, Camera, Search, Loader2, Eye, X, RefreshCw } from 'lucide-vue-next'
 
@@ -203,7 +205,7 @@ const accountLabel = computed(() => {
 })
 
 const preferredAccounts = computed<string[]>(() => {
-  const raw = (props.task.extra as any)?.preferred_accounts
+  const raw = props.task.extra?.preferred_accounts
   if (!Array.isArray(raw)) return []
   return raw.map((x) => String(x || '').trim()).filter(Boolean)
 })
@@ -215,12 +217,15 @@ const preferredAccountsTitle = computed(() =>
 )
 
 const syncCount = computed(() => (props.task.sync_task_uids || []).length)
-const autoSearchEnabled = computed(() => Boolean((props.task.extra as any)?.auto_search?.enabled))
+const autoSearchEnabled = computed(() => Boolean(props.task.extra?.auto_search?.enabled))
 const isZeroLinkPending = computed(() => !String(props.task.shareurl || '').trim())
 const searchingNow = ref(false)
 const planningTransfer = ref(false)
 const transferPlanResult = ref<TaskTransferPlanResult | null>(null)
 const { toast } = useToast()
+const auth = useAuthStore()
+const canWriteTask = computed(() => auth.permissions.includes(TASK_WRITE))
+const canRunTask = computed(() => auth.permissions.includes(TASK_RUN))
 const queryClient = useQueryClient()
 
 async function handlePlanTransfer() {
@@ -323,7 +328,11 @@ async function handleAutoSearchNow() {
     <!-- 网盘与账号 -->
     <div v-if="account" class="drama-card__account">
       <span class="pill pill--primary">{{ getDriveTypeLabel(account.driveType) }}</span>
-      <span class="truncate" :title="accountLabel">{{ accountLabel }}</span>
+      <span
+        v-if="accountLabel && accountLabel !== getDriveTypeLabel(account.driveType)"
+        class="truncate"
+        :title="accountLabel"
+      >{{ accountLabel }}</span>
       <span
         v-if="preferredAccounts.length > 1"
         class="pill pill--info shrink-0"
@@ -383,7 +392,7 @@ async function handleAutoSearchNow() {
       <div class="drama-card__actions flex flex-wrap items-center gap-1">
         <!-- F-064 / F-073 / R2-124: 立即执行一次全网盘自动搜源回填/换链 -->
         <button
-          v-if="autoSearchEnabled || isZeroLinkPending"
+          v-if="canWriteTask && (autoSearchEnabled || isZeroLinkPending)"
           type="button"
           class="icon-action w-auto gap-1 px-2 text-[11px] max-md:h-auto max-md:flex-col max-md:gap-0.5 max-md:px-1.5 max-md:py-1"
           aria-label="立即自动搜源换链"
@@ -410,6 +419,7 @@ async function handleAutoSearchNow() {
           <span class="max-md:text-[10px] max-md:leading-none">转存预演</span>
         </button>
         <button
+          v-if="canRunTask"
           type="button"
           class="icon-action w-auto gap-1 px-2 text-[11px] max-md:h-auto max-md:flex-col max-md:gap-0.5 max-md:px-1.5 max-md:py-1"
           aria-label="运行一次"
@@ -420,6 +430,7 @@ async function handleAutoSearchNow() {
           <span class="max-md:text-[10px] max-md:leading-none">运行</span>
         </button>
         <button
+          v-if="canWriteTask"
           type="button"
           class="icon-action w-auto gap-1 px-2 text-[11px] max-md:h-auto max-md:flex-col max-md:gap-0.5 max-md:px-1.5 max-md:py-1"
           :class="{ 'icon-action--on': task.enabled }"
@@ -431,6 +442,7 @@ async function handleAutoSearchNow() {
           <span class="max-md:text-[10px] max-md:leading-none">{{ task.enabled ? '暂停' : '启用' }}</span>
         </button>
         <button
+          v-if="canWriteTask"
           type="button"
           class="icon-action w-auto gap-1 px-2 text-[11px] max-md:h-auto max-md:flex-col max-md:gap-0.5 max-md:px-1.5 max-md:py-1"
           aria-label="克隆副本"
@@ -441,6 +453,7 @@ async function handleAutoSearchNow() {
           <span class="max-md:text-[10px] max-md:leading-none">克隆</span>
         </button>
         <button
+          v-if="canWriteTask"
           type="button"
           class="icon-action w-auto gap-1 px-2 text-[11px] max-md:h-auto max-md:flex-col max-md:gap-0.5 max-md:px-1.5 max-md:py-1"
           aria-label="编辑任务"
@@ -451,6 +464,7 @@ async function handleAutoSearchNow() {
           <span class="max-md:text-[10px] max-md:leading-none">编辑</span>
         </button>
         <button
+          v-if="canWriteTask"
           type="button"
           class="icon-action icon-action--danger w-auto gap-1 px-2 text-[11px] max-md:h-auto max-md:flex-col max-md:gap-0.5 max-md:px-1.5 max-md:py-1"
           aria-label="删除任务"

@@ -21,14 +21,20 @@ import Input from '@/components/ui/input/Input.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import { useAuthStore } from '@/stores/auth'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
-import { USER_WRITE } from '@/constants/permissions'
+import { ROLE_READ, ROLE_WRITE, USER_WRITE } from '@/constants/permissions'
 
 const { toast } = useToast()
+const { confirm: confirmDialog } = useConfirmDialog()
 const authStore = useAuthStore()
 const queryClient = useQueryClient()
 
 const canWrite = computed(() => authStore.permissions.includes(USER_WRITE))
+const canReadRoles = computed(() => authStore.permissions.includes(ROLE_READ))
+const canAssignRoles = computed(
+  () => authStore.permissions.includes(USER_WRITE) && authStore.permissions.includes(ROLE_WRITE),
+)
 
 const page = ref(1)
 const pageSize = ref(20)
@@ -81,6 +87,7 @@ const { data: usersData, isLoading } = useQuery({
 const { data: rolesData } = useQuery({
   queryKey: ['roles'],
   queryFn: () => fetchRoles(),
+  enabled: canReadRoles,
 })
 
 const users = computed(() => usersData.value?.items ?? [])
@@ -158,8 +165,14 @@ const deleteUserMutation = useMutation({
   },
 })
 
-function handleDeleteUser(user: UserItem) {
-  if (!window.confirm(`确定永久删除用户「${user.username}」吗？该操作不可撤销。`)) return
+async function handleDeleteUser(user: UserItem) {
+  const ok = await confirmDialog({
+    title: `确认永久删除用户「${user.username}」？`,
+    description: '删除后该账号立即无法登录，此操作不可撤销。',
+    confirmText: '确认删除',
+    variant: 'destructive',
+  })
+  if (!ok) return
   deleteUserMutation.mutate(user.id)
 }
 
@@ -253,6 +266,14 @@ function closeCreateDialog() {
 function getUserInitial(name: string) {
   return name.charAt(0).toUpperCase()
 }
+
+function roleDisplayName(name: string) {
+  if (name === 'admin') return '管理员'
+  if (name === 'operator') return '运维员'
+  if (name === 'viewer') return '只读成员'
+  if (name === 'user') return '普通用户'
+  return name
+}
 </script>
 
 <template>
@@ -287,7 +308,7 @@ function getUserInitial(name: string) {
           </div>
           <div class="glass-tile">
             <div class="flex items-center justify-between">
-              <span class="glass-tile__label">已启用</span>
+              <span class="glass-tile__label">本页已启用</span>
               <span class="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-500">
                 <ShieldCheck :size="16" />
               </span>
@@ -333,7 +354,7 @@ function getUserInitial(name: string) {
         <Button variant="outline" size="sm" @click="handleBatchStatus(false)">
           批量禁用
         </Button>
-        <Button variant="outline" size="sm" @click="openRoleDialog()">
+        <Button v-if="canAssignRoles" variant="outline" size="sm" @click="openRoleDialog()">
           批量分配角色
         </Button>
       </div>
@@ -431,7 +452,7 @@ function getUserInitial(name: string) {
                 >
                   <ShieldCheck v-if="role.name === 'admin'" class="mr-1 h-3 w-3" />
                   <Shield v-else class="mr-1 h-3 w-3" />
-                  {{ role.name }}
+                  {{ roleDisplayName(role.name) }}
                 </Badge>
                 <span
                   v-if="!user.roles.length"
@@ -453,6 +474,7 @@ function getUserInitial(name: string) {
             <td v-if="canWrite" class="px-4 py-3 text-right">
               <div class="flex items-center justify-end gap-2">
                 <Button
+                  v-if="canAssignRoles"
                   variant="outline"
                   size="sm"
                   @click="openRoleDialog(user)"
@@ -511,7 +533,7 @@ function getUserInitial(name: string) {
           class="absolute inset-0 modal-backdrop"
           @click="closeCreateDialog"
         />
-        <Card class="modal-surface relative z-10 w-full max-w-md">
+        <Card class="modal-surface relative z-10 w-full max-w-md rounded-[24px] sm:rounded-[28px]">
           <CardHeader>
             <div class="flex items-center gap-2">
               <UserCircle class="h-5 w-5 text-[hsl(var(--cinema-gold))]" />
@@ -566,7 +588,7 @@ function getUserInitial(name: string) {
           class="absolute inset-0 modal-backdrop"
           @click="closeRoleDialog"
         />
-        <Card class="modal-surface relative z-10 w-full max-w-md">
+        <Card class="modal-surface relative z-10 w-full max-w-md rounded-[24px] sm:rounded-[28px]">
           <CardHeader>
             <div class="flex items-center gap-2">
               <Shield class="h-5 w-5 text-[hsl(var(--cinema-gold))]" />
@@ -603,7 +625,7 @@ function getUserInitial(name: string) {
                   <div class="flex items-center gap-2">
                     <ShieldCheck v-if="role.name === 'admin'" class="h-4 w-4 text-[hsl(var(--cinema-gold))]" />
                     <Shield v-else class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
-                    <span class="text-sm font-medium text-[hsl(var(--foreground))]">{{ role.name }}</span>
+                    <span class="text-sm font-medium text-[hsl(var(--foreground))]">{{ roleDisplayName(role.name) }}</span>
                   </div>
                   <p v-if="role.description" class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
                     {{ role.description }}

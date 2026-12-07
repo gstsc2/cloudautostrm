@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.orm import Session
 import requests
 
-from app.core.deps import require_permissions
+from app.core.deps import require_permissions, require_permissions_scoped
 from app.core.errors import bad_request
 from app.core.permissions import TASK_READ
 from app.core.settings import settings
@@ -14,6 +14,7 @@ from app.db.session import get_db
 from app.schemas.media_discovery import DoubanCategoryListOut, MediaDiscoverListOut, TMDBDetailOut, TMDBSearchListOut
 from app.services.media_discovery import (
     fetch_douban_list,
+    is_tmdb_configured_short_session,
     list_douban_categories,
     tmdb_detail,
     tmdb_discover,
@@ -33,22 +34,19 @@ def get_douban_categories() -> DoubanCategoryListOut:
     return DoubanCategoryListOut(categories=list_douban_categories())
 
 
-@router.get("/douban/list", response_model=MediaDiscoverListOut, dependencies=[Depends(require_permissions(TASK_READ))])
+@router.get("/douban/list", response_model=MediaDiscoverListOut, dependencies=[Depends(require_permissions_scoped(TASK_READ))])
 def get_douban_list(
     main_category: str = Query(..., min_length=1, max_length=64),
     sub_category: str = Query("", max_length=64),
     start: int = Query(0, ge=0, le=5000),
     limit: int = Query(20, ge=1, le=50),
-    db: Session = Depends(get_db),
 ) -> MediaDiscoverListOut:
     raw = fetch_douban_list(main_category=main_category, sub_category=sub_category, start=start, limit=limit)
     data = raw.get("data") or {}
     items = list(data.get("items") or [])
     total = int(data.get("total") or len(items))
 
-    setting = get_or_create_tmdb_setting(db)
-    cfg = get_tmdb_runtime_config(setting)
-    tmdb_configured = bool(str(cfg.get("api_key") or "").strip())
+    tmdb_configured = is_tmdb_configured_short_session()
 
     enriched = [{**x, "tmdb": None} for x in items]
     return MediaDiscoverListOut(
@@ -63,15 +61,14 @@ def get_douban_list(
     )
 
 
-@router.get("/search", response_model=TMDBSearchListOut, dependencies=[Depends(require_permissions(TASK_READ))])
+@router.get("/search", response_model=TMDBSearchListOut, dependencies=[Depends(require_permissions_scoped(TASK_READ))])
 def get_tmdb_search(
     q: str = Query(..., min_length=1, max_length=128),
     type: str = Query("multi", max_length=16),
     page: int = Query(1, ge=1, le=500),
     year: str | None = Query(default=None, max_length=8),
-    db: Session = Depends(get_db),
 ) -> TMDBSearchListOut:
-    configured, items, page_no, total_pages, total_results = tmdb_search(db, q=q, search_type=type, page=page, year=year)
+    configured, items, page_no, total_pages, total_results = tmdb_search(None, q=q, search_type=type, page=page, year=year)
     return TMDBSearchListOut(
         configured=configured,
         page=page_no,
@@ -81,7 +78,7 @@ def get_tmdb_search(
     )
 
 
-@router.get("/tmdb/discover", response_model=TMDBSearchListOut, dependencies=[Depends(require_permissions(TASK_READ))])
+@router.get("/tmdb/discover", response_model=TMDBSearchListOut, dependencies=[Depends(require_permissions_scoped(TASK_READ))])
 def get_tmdb_discover(
     type: str = Query("movie", max_length=16),
     kind: str = Query("popular", max_length=32),
@@ -92,7 +89,6 @@ def get_tmdb_discover(
     genres: str | None = Query(default=None, max_length=128),
     genre_mode: str = Query("any", max_length=8),
     min_vote: float | None = Query(default=None, ge=0.0, le=10.0),
-    db: Session = Depends(get_db),
 ) -> TMDBSearchListOut:
     """F-064c-1 / F-064c-2: 影视发现页 TMDB 榜单（含年份/语言/类型片/最低评分筛选）。"""
     parsed_genres: list[int] = []
@@ -116,7 +112,7 @@ def get_tmdb_discover(
         extra_kwargs["min_vote"] = min_vote
 
     res = tmdb_discover(
-        db,
+        None,
         media_type=type,
         kind=kind,
         page=page,

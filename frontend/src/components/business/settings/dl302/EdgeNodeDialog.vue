@@ -3,6 +3,8 @@ import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   KeyRound,
   Link2,
@@ -10,6 +12,8 @@ import {
   Plus,
   RefreshCw,
   ShieldAlert,
+  SlidersHorizontal,
+  Terminal,
   Trash2,
   X,
 } from 'lucide-vue-next'
@@ -65,6 +69,12 @@ const pairForm = reactive({
   origin_url: '',
 })
 const pairResult = ref<EdgePairResult | null>(null)
+const showBootstrapSnippet = ref(false)
+const snippetKind = ref<'docker' | 'compose' | 'binary'>('docker')
+const snippetOpts = reactive({
+  nodeName: 'strmedge-edge-01',
+  webhookUrl: '',
+})
 const nowMs = ref(Date.now())
 let countdownTimer: ReturnType<typeof setInterval> | null = null
 
@@ -72,13 +82,39 @@ let countdownTimer: ReturnType<typeof setInterval> | null = null
 const nodeForm = reactive({
   name: '',
   scope: 'redirect_only' as EdgeGatewayScope,
+  group_name: '',
+  admin_url: '',
   allowed_cidrs: '',
   invalidate_webhook_url: '',
+  allowed_drives: '',
+  max_resolve_qps: 0,
   enabled: true,
 })
+const showAdvancedGuardrails = ref(false)
+const rotateGraceSeconds = ref<number>(300)
+
+const DRIVE_WHITELIST_OPTIONS: Array<{ key: string; label: string }> = [
+  { key: '115', label: '115' },
+  { key: '189', label: '天翼 189' },
+  { key: '139', label: '移动 139' },
+  { key: '123', label: '123 云盘' },
+  { key: 'quark', label: '夸克' },
+  { key: 'uc', label: 'UC' },
+  { key: 'aliyun', label: '阿里云盘' },
+  { key: 'guangya', label: '光鸭云盘' },
+  { key: 'cas', label: 'CAS 灾备' },
+  { key: 'auto', label: 'Auto' },
+]
 
 // Secret display state (set on manual create or rotate)
-const displayedSecret = ref<{ nodeId: string; nodeName: string; secret: string; rotated?: boolean } | null>(null)
+const displayedSecret = ref<{
+  nodeId: string
+  nodeName: string
+  secret: string
+  rotated?: boolean
+  graceSeconds?: number
+  prevSecretExpiresAt?: string | null
+} | null>(null)
 const currentMode = ref<EdgeDialogMode>('pairing')
 
 function stopCountdown() {
@@ -113,19 +149,35 @@ watch(
       pairForm.scope = 'redirect_only'
       pairForm.origin_url = ''
       pairResult.value = null
+      showBootstrapSnippet.value = false
+      snippetKind.value = 'docker'
+      snippetOpts.nodeName = 'strmedge-edge-01'
+      snippetOpts.webhookUrl = ''
       stopCountdown()
     } else if (nextMode === 'create') {
       nodeForm.name = ''
       nodeForm.scope = 'redirect_only'
+      nodeForm.group_name = ''
+      nodeForm.admin_url = ''
       nodeForm.allowed_cidrs = ''
       nodeForm.invalidate_webhook_url = ''
+      nodeForm.allowed_drives = ''
+      nodeForm.max_resolve_qps = 0
       nodeForm.enabled = true
+      showAdvancedGuardrails.value = false
     } else if (nextMode === 'edit' && targetNode) {
       nodeForm.name = targetNode.name || ''
       nodeForm.scope = targetNode.scope || 'redirect_only'
+      nodeForm.group_name = targetNode.group_name || ''
+      nodeForm.admin_url = targetNode.admin_url || ''
       nodeForm.allowed_cidrs = targetNode.allowed_cidrs || ''
       nodeForm.invalidate_webhook_url = targetNode.invalidate_webhook_url || ''
+      nodeForm.allowed_drives = targetNode.allowed_drives || ''
+      nodeForm.max_resolve_qps = Number(targetNode.max_resolve_qps || 0)
       nodeForm.enabled = Boolean(targetNode.enabled)
+      showAdvancedGuardrails.value = Boolean(nodeForm.allowed_drives.trim() || nodeForm.max_resolve_qps > 0)
+    } else if (nextMode === 'rotate_confirm') {
+      rotateGraceSeconds.value = 300
     } else if (nextMode === 'secret') {
       displayedSecret.value = initSecret ? { ...initSecret } : null
     }
@@ -145,6 +197,65 @@ const countdownText = computed(() => {
   const m = Math.floor(secs / 60)
   const s = secs % 60
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+})
+
+function shellQuote(val: string): string {
+  return `'${val.replace(/'/g, `'\\''`)}'`
+}
+
+const bootstrapSnippet = computed(() => {
+  if (!pairResult.value) return ''
+  const token = pairResult.value.pairing_token
+  const nodeName = snippetOpts.nodeName.trim() || 'strmedge-edge-01'
+  const webhook = snippetOpts.webhookUrl.trim()
+
+  if (snippetKind.value === 'docker') {
+    const lines = [
+      'docker run -d --name strmedge --restart unless-stopped \\',
+      '  -p 8097:8097 -p 8098:8098 \\',
+      '  -v ./strmedge-data:/data \\',
+      '  -e STRMEDGE_DB=/data/strmedge.db \\',
+      `  -e STRMEDGE_NODE_NAME=${shellQuote(nodeName)} \\`,
+      `  -e STRMEDGE_PAIR_TOKEN=${shellQuote(token)} \\`,
+    ]
+    if (webhook) {
+      lines.push(`  -e STRMEDGE_WEBHOOK_URL=${shellQuote(webhook)} \\`)
+    }
+    lines.push('  ghcr.io/strmedge/strmedge:v1.1.0')
+    return lines.join('\n')
+  }
+
+  if (snippetKind.value === 'compose') {
+    const lines = [
+      'services:',
+      '  strmedge:',
+      '    image: ghcr.io/strmedge/strmedge:v1.1.0',
+      '    container_name: strmedge',
+      '    restart: unless-stopped',
+      '    ports:',
+      '      - "8097:8097"',
+      '      - "8098:8098"',
+      '    volumes:',
+      '      - ./strmedge-data:/data',
+      '    environment:',
+      '      STRMEDGE_DB: /data/strmedge.db',
+      `      STRMEDGE_NODE_NAME: ${JSON.stringify(nodeName)}`,
+      `      STRMEDGE_PAIR_TOKEN: ${JSON.stringify(token)}`,
+    ]
+    if (webhook) {
+      lines.push(`      STRMEDGE_WEBHOOK_URL: ${JSON.stringify(webhook)}`)
+    }
+    return lines.join('\n')
+  }
+
+  const envParts = [
+    `STRMEDGE_NODE_NAME=${shellQuote(nodeName)}`,
+    `STRMEDGE_PAIR_TOKEN=${shellQuote(token)}`,
+  ]
+  if (webhook) {
+    envParts.push(`STRMEDGE_WEBHOOK_URL=${shellQuote(webhook)}`)
+  }
+  return `${envParts.join(' ')} \\\n  ./strmedge -db ./data/strmedge.db`
 })
 
 const dialogTitle = computed(() => {
@@ -209,6 +320,28 @@ async function handleGeneratePairing() {
   }
 }
 
+function selectedDriveKeys(): string[] {
+  return nodeForm.allowed_drives
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+}
+
+function isDriveAllowedSelected(key: string): boolean {
+  return selectedDriveKeys().includes(key)
+}
+
+function toggleAllowedDrive(key: string) {
+  const cur = selectedDriveKeys()
+  const idx = cur.indexOf(key)
+  if (idx >= 0) {
+    cur.splice(idx, 1)
+  } else {
+    cur.push(key)
+  }
+  nodeForm.allowed_drives = cur.join(',')
+}
+
 async function handleSaveNode() {
   const trimmedName = nodeForm.name.trim()
   if (!trimmedName) {
@@ -221,11 +354,19 @@ async function handleSaveNode() {
     if (currentMode.value === 'create') {
       const trimmedCidrs = nodeForm.allowed_cidrs.trim()
       const trimmedWebhook = nodeForm.invalidate_webhook_url.trim()
+      const trimmedGroup = nodeForm.group_name.trim()
+      const trimmedAdminUrl = nodeForm.admin_url.trim()
+      const trimmedDrives = nodeForm.allowed_drives.trim()
+      const qpsVal = Math.max(0, Math.min(10000, Math.floor(Number(nodeForm.max_resolve_qps || 0))))
       const created = await createEdgeNode({
         name: trimmedName,
         scope: nodeForm.scope,
+        group_name: trimmedGroup ? trimmedGroup : null,
+        admin_url: trimmedAdminUrl ? trimmedAdminUrl : null,
         allowed_cidrs: trimmedCidrs ? trimmedCidrs : null,
         invalidate_webhook_url: trimmedWebhook ? trimmedWebhook : null,
+        allowed_drives: trimmedDrives ? trimmedDrives : null,
+        max_resolve_qps: qpsVal,
         enabled: nodeForm.enabled,
       })
       displayedSecret.value = {
@@ -246,6 +387,16 @@ async function handleSaveNode() {
       if (nodeForm.scope !== props.node.scope) {
         payload.scope = nodeForm.scope
       }
+      const nextGroup = nodeForm.group_name.trim()
+      const prevGroup = (props.node.group_name || '').trim()
+      if (nextGroup !== prevGroup) {
+        payload.group_name = nextGroup ? nextGroup : null
+      }
+      const nextAdminUrl = nodeForm.admin_url.trim()
+      const prevAdminUrl = (props.node.admin_url || '').trim()
+      if (nextAdminUrl !== prevAdminUrl) {
+        payload.admin_url = nextAdminUrl ? nextAdminUrl : null
+      }
       const nextCidrs = nodeForm.allowed_cidrs.trim()
       const prevCidrs = (props.node.allowed_cidrs || '').trim()
       if (nextCidrs !== prevCidrs) {
@@ -255,6 +406,16 @@ async function handleSaveNode() {
       const prevWebhook = (props.node.invalidate_webhook_url || '').trim()
       if (nextWebhook !== prevWebhook) {
         payload.invalidate_webhook_url = nextWebhook ? nextWebhook : null
+      }
+      const nextDrives = nodeForm.allowed_drives.trim()
+      const prevDrives = (props.node.allowed_drives || '').trim()
+      if (nextDrives !== prevDrives) {
+        payload.allowed_drives = nextDrives ? nextDrives : null
+      }
+      const nextQps = Math.max(0, Math.min(10000, Math.floor(Number(nodeForm.max_resolve_qps || 0))))
+      const prevQps = Number(props.node.max_resolve_qps || 0)
+      if (nextQps !== prevQps) {
+        payload.max_resolve_qps = nextQps
       }
       if (nodeForm.enabled !== Boolean(props.node.enabled)) {
         payload.enabled = nodeForm.enabled
@@ -282,15 +443,21 @@ async function handleConfirmRotate() {
   if (!props.node) return
   submitting.value = true
   try {
-    const res = await rotateEdgeNodeSecret(props.node.node_id)
+    const res = await rotateEdgeNodeSecret(props.node.node_id, rotateGraceSeconds.value)
     displayedSecret.value = {
       nodeId: res.node_id,
       nodeName: props.node.name,
       secret: res.node_secret,
       rotated: true,
+      graceSeconds: res.grace_seconds || 0,
+      prevSecretExpiresAt: res.prev_secret_expires_at || null,
     }
     currentMode.value = 'secret'
-    toast.success(`已为「${props.node.name}」轮换密钥，旧密钥已立即失效`)
+    if ((res.grace_seconds || 0) > 0) {
+      toast.success(`已为「${props.node.name}」签发新密钥（旧密钥保留 ${res.grace_seconds}s 双密钥平滑过渡）`)
+    } else {
+      toast.success(`已为「${props.node.name}」轮换密钥，旧密钥已立即失效`)
+    }
     emit('rotated', {
       nodeId: res.node_id,
       nodeName: props.node.name,
@@ -324,6 +491,29 @@ function handleOverlayClick() {
   if (submitting.value) return
   emit('close')
 }
+
+function handleDialogKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && props.open && !submitting.value) {
+    ev.preventDefault()
+    emit('close')
+  }
+}
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (isOpen) {
+      window.addEventListener('keydown', handleDialogKeydown)
+    } else {
+      window.removeEventListener('keydown', handleDialogKeydown)
+    }
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleDialogKeydown)
+})
 </script>
 
 <template>
@@ -514,6 +704,83 @@ function handleOverlayClick() {
                     </div>
                   </div>
                 </div>
+
+                <!-- 30 秒首启自动配对部署命令生成器（默认折叠，一键展开复制） -->
+                <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--background)/0.7)] p-2.5 space-y-2.5">
+                  <button
+                    type="button"
+                    class="flex w-full items-center justify-between gap-2 text-left text-xs font-medium text-[hsl(var(--foreground))] cursor-pointer"
+                    @click="showBootstrapSnippet = !showBootstrapSnippet"
+                  >
+                    <span class="inline-flex items-center gap-1.5">
+                      <Terminal class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
+                      30 秒首启自动配对命令（Docker / Compose / 二进制）
+                    </span>
+                    <ChevronUp v-if="showBootstrapSnippet" class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+                    <ChevronDown v-else class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+                  </button>
+
+                  <div v-if="showBootstrapSnippet" class="space-y-2.5 pt-1">
+                    <div class="grid gap-2 sm:grid-cols-2">
+                      <div class="space-y-1">
+                        <label class="text-[11px] text-[hsl(var(--muted-foreground))]">节点名称（STRMEDGE_NODE_NAME）</label>
+                        <Input v-model="snippetOpts.nodeName" class="h-8 text-xs" placeholder="strmedge-edge-01" />
+                      </div>
+                      <div class="space-y-1">
+                        <label class="text-[11px] text-[hsl(var(--muted-foreground))]">失效 Webhook（可选，STRMEDGE_WEBHOOK_URL）</label>
+                        <Input
+                          v-model="snippetOpts.webhookUrl"
+                          class="h-8 text-xs"
+                          placeholder="http://<节点IP>:8098/api/edge/invalidate"
+                        />
+                      </div>
+                    </div>
+
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <div class="inline-flex rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] p-0.5 text-[11px]">
+                        <button
+                          type="button"
+                          class="rounded-md px-2 py-0.5 transition cursor-pointer"
+                          :class="snippetKind === 'docker' ? 'bg-[hsl(var(--background))] font-semibold text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))]'"
+                          @click="snippetKind = 'docker'"
+                        >
+                          docker run
+                        </button>
+                        <button
+                          type="button"
+                          class="rounded-md px-2 py-0.5 transition cursor-pointer"
+                          :class="snippetKind === 'compose' ? 'bg-[hsl(var(--background))] font-semibold text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))]'"
+                          @click="snippetKind = 'compose'"
+                        >
+                          Compose
+                        </button>
+                        <button
+                          type="button"
+                          class="rounded-md px-2 py-0.5 transition cursor-pointer"
+                          :class="snippetKind === 'binary' ? 'bg-[hsl(var(--background))] font-semibold text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))]'"
+                          @click="snippetKind = 'binary'"
+                        >
+                          二进制首启
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        class="inline-flex items-center gap-1 text-[11px] font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                        @click="copyText(bootstrapSnippet, 'bootstrap_snippet', '部署命令')"
+                      >
+                        <Check v-if="copiedKey === 'bootstrap_snippet'" class="h-3 w-3 text-emerald-500" />
+                        <Copy v-else class="h-3 w-3" />
+                        复制部署命令
+                      </button>
+                    </div>
+
+                    <pre class="max-h-40 overflow-auto rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] p-2.5 font-mono text-[11px] leading-relaxed text-[hsl(var(--foreground))]">{{ bootstrapSnippet }}</pre>
+                    <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                      <code class="font-mono">STRMEDGE_PAIR_TOKEN</code> 仅首启一次性消费（10 分钟有效），配对成功后自动持久化至边缘本地 SQLite，后续重启幂等跳过；建议首次启动后从编排环境变量中移除。
+                    </p>
+                  </div>
+                </div>
               </div>
             </template>
 
@@ -605,6 +872,31 @@ function handleOverlayClick() {
                 </p>
               </div>
 
+              <div class="grid gap-3 sm:grid-cols-2">
+                <div class="space-y-1">
+                  <label class="field-label mb-0">节点管理台地址（admin_url，可选）</label>
+                  <Input
+                    v-model="nodeForm.admin_url"
+                    maxlength="512"
+                    placeholder="例如：http://192.168.1.100:8098"
+                  />
+                  <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                    配置后在节点卡片显示「管理台」快捷外链按钮，不耦合节点内部配置。
+                  </p>
+                </div>
+                <div class="space-y-1">
+                  <label class="field-label mb-0">分组 / 区域标签（group_name，可选）</label>
+                  <Input
+                    v-model="nodeForm.group_name"
+                    maxlength="64"
+                    placeholder="例如：香港 BGP / 家庭局域网"
+                  />
+                  <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                    便于多节点场景按区域或业务归类识别与分组清缓存。
+                  </p>
+                </div>
+              </div>
+
               <div class="modal-inset flex items-center justify-between rounded-xl px-3.5 py-2.5">
                 <div>
                   <div class="text-xs font-medium text-[hsl(var(--foreground))]">启用该边缘节点</div>
@@ -613,6 +905,89 @@ function handleOverlayClick() {
                   </p>
                 </div>
                 <ToggleSwitch v-model="nodeForm.enabled" />
+              </div>
+
+              <!-- 折叠式高级车队防风控护栏（默认折叠，个人用户零负担） -->
+              <div class="rounded-xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--muted)/0.22)] p-3 space-y-3">
+                <button
+                  type="button"
+                  class="flex w-full items-center justify-between gap-2 text-left text-xs font-medium text-[hsl(var(--foreground))] cursor-pointer"
+                  @click="showAdvancedGuardrails = !showAdvancedGuardrails"
+                >
+                  <span class="inline-flex items-center gap-1.5">
+                    <SlidersHorizontal class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
+                    高级车队防风控护栏（网盘白名单 · 单节点 QPS 限流，默认留空不限）
+                  </span>
+                  <ChevronUp v-if="showAdvancedGuardrails" class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+                  <ChevronDown v-else class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+                </button>
+
+                <div v-if="showAdvancedGuardrails" class="space-y-3 pt-1">
+                  <div class="space-y-1.5">
+                    <div class="flex items-center justify-between gap-2">
+                      <label class="field-label mb-0">允许解析的网盘白名单（allowed_drives，留空 = 全部放行）</label>
+                      <button
+                        v-if="nodeForm.allowed_drives.trim()"
+                        type="button"
+                        class="text-[11px] text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                        @click="nodeForm.allowed_drives = ''"
+                      >
+                        清空不限
+                      </button>
+                    </div>
+                    <div class="flex flex-wrap gap-1.5">
+                      <button
+                        v-for="item in DRIVE_WHITELIST_OPTIONS"
+                        :key="item.key"
+                        type="button"
+                        class="rounded-full border px-2.5 py-1 text-[11px] transition cursor-pointer"
+                        :class="
+                          isDriveAllowedSelected(item.key)
+                            ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.14)] font-semibold text-[hsl(var(--foreground))]'
+                            : 'border-[hsl(var(--border))] bg-[hsl(var(--background)/0.65)] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+                        "
+                        @click="toggleAllowedDrive(item.key)"
+                      >
+                        {{ item.label }}
+                      </button>
+                    </div>
+                    <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                      未选中任何网盘表示放行全部受支持网盘；勾选后仅允许解析对应网盘（其余返回 <code class="font-mono">403 EDGE_DRIVE_FORBIDDEN</code>）。
+                    </p>
+                  </div>
+
+                  <div class="space-y-1.5">
+                    <label class="field-label mb-0">单节点每秒解析上限（max_resolve_qps，0 = 不限）</label>
+                    <div class="flex flex-wrap items-center gap-2">
+                      <Input
+                        v-model.number="nodeForm.max_resolve_qps"
+                        type="number"
+                        min="0"
+                        max="10000"
+                        class="w-32 font-mono text-xs"
+                      />
+                      <div class="flex flex-wrap gap-1.5 text-[11px]">
+                        <button
+                          v-for="preset in [0, 5, 20, 50]"
+                          :key="preset"
+                          type="button"
+                          class="rounded-lg border px-2 py-1 transition cursor-pointer"
+                          :class="
+                            Number(nodeForm.max_resolve_qps) === preset
+                              ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.12)] font-semibold text-[hsl(var(--foreground))]'
+                              : 'border-[hsl(var(--border))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+                          "
+                          @click="nodeForm.max_resolve_qps = preset"
+                        >
+                          {{ preset === 0 ? '不限' : `${preset} QPS` }}
+                        </button>
+                      </div>
+                    </div>
+                    <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                      采用令牌桶限流保护主站网盘账号不被单台异常节点打爆风控，超限返回 <code class="font-mono">429 EDGE_RATE_LIMITED</code>（不影响 <code class="font-mono">__ping__</code> 与心跳）。
+                    </p>
+                  </div>
+                </div>
               </div>
             </template>
 
@@ -626,6 +1001,16 @@ function handleOverlayClick() {
                     主站仅加密存储密钥摘要与密文，明文 <code class="font-mono">node_secret</code> <b>仅在本次弹窗展示一次</b>。关闭后若遗失，可通过「轮换密钥」重新签发。
                   </p>
                 </div>
+              </div>
+
+              <div
+                v-if="displayedSecret.rotated && (displayedSecret.graceSeconds || 0) > 0"
+                class="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-2.5 text-xs text-emerald-800 dark:text-emerald-200"
+              >
+                <div class="font-semibold">已开启 {{ displayedSecret.graceSeconds }} 秒双密钥平滑过渡窗口</div>
+                <p class="mt-0.5 text-[11px] opacity-95">
+                  在过渡期截止（<code class="font-mono">{{ displayedSecret.prevSecretExpiresAt || '-' }}</code>）前，旧密钥与上方新密钥均可正常鉴权播放；请在窗口内前往边缘节点管理台替换新密钥以实现零中断切换。
+                </p>
               </div>
 
               <div class="space-y-3 rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] p-3.5 text-xs">
@@ -681,10 +1066,44 @@ function handleOverlayClick() {
                 <div class="space-y-1">
                   <div class="font-semibold">确认轮换「{{ props.node.name }}」的 HMAC 密钥？</div>
                   <p class="text-[11px] opacity-95">
-                    轮换后将生成全新 256-bit 密钥，<b>旧密钥会立即失效</b>，正在运行中的边缘网关需要同步更新为新密钥后才能继续调用 <code class="font-mono">/api/dl2/edge/resolve</code> 与验签 Webhook。
+                    将生成全新 256-bit 密钥。为防旧密钥泄露时被顺藤摸瓜窃取新密钥，主站绝不在明文心跳里自动下发新密钥，建议多用户在线时开启双密钥过渡宽限期后平滑更新边缘端配置。
                   </p>
                 </div>
               </div>
+
+              <div class="space-y-2">
+                <label class="field-label mb-0">旧密钥过渡策略（grace_seconds）</label>
+                <div class="grid gap-2 sm:grid-cols-3">
+                  <button
+                    type="button"
+                    class="rounded-xl border p-2.5 text-left transition cursor-pointer"
+                    :class="rotateGraceSeconds === 300 ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.08)]' : 'border-[hsl(var(--border))] hover:bg-[hsl(var(--muted)/0.35)]'"
+                    @click="rotateGraceSeconds = 300"
+                  >
+                    <div class="text-xs font-semibold text-[hsl(var(--foreground))]">平滑过渡 5 分钟</div>
+                    <div class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">300s 双密钥并行（车队推荐）</div>
+                  </button>
+                  <button
+                    type="button"
+                    class="rounded-xl border p-2.5 text-left transition cursor-pointer"
+                    :class="rotateGraceSeconds === 900 ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.08)]' : 'border-[hsl(var(--border))] hover:bg-[hsl(var(--muted)/0.35)]'"
+                    @click="rotateGraceSeconds = 900"
+                  >
+                    <div class="text-xs font-semibold text-[hsl(var(--foreground))]">平滑过渡 15 分钟</div>
+                    <div class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">900s 充裕窗口滚动替换</div>
+                  </button>
+                  <button
+                    type="button"
+                    class="rounded-xl border p-2.5 text-left transition cursor-pointer"
+                    :class="rotateGraceSeconds === 0 ? 'border-rose-500/70 bg-rose-500/10' : 'border-[hsl(var(--border))] hover:bg-[hsl(var(--muted)/0.35)]'"
+                    @click="rotateGraceSeconds = 0"
+                  >
+                    <div class="text-xs font-semibold text-[hsl(var(--foreground))]">立即失效 (0s)</div>
+                    <div class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">应急吊销泄露密钥</div>
+                  </button>
+                </div>
+              </div>
+
               <div class="modal-inset rounded-xl px-3.5 py-2.5 text-xs text-[hsl(var(--muted-foreground))]">
                 节点标识：<code class="font-mono text-[hsl(var(--foreground))]">{{ props.node.node_id }}</code>
               </div>

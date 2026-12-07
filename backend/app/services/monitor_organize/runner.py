@@ -1728,7 +1728,11 @@ def execute_plan(
                 )
                 prev_rec = db.scalars(
                     select(MonitorFileRecord)
-                    .where(MonitorFileRecord.dest_path == expected_dest, MonitorFileRecord.status == "applied")
+                    .where(
+                        MonitorFileRecord.source_id == ctx.task.source_id,
+                        MonitorFileRecord.dest_path == expected_dest,
+                        MonitorFileRecord.status == "applied",
+                    )
                     .order_by(MonitorFileRecord.id.desc())
                     .limit(1)
                 ).first()

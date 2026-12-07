@@ -206,6 +206,22 @@ def _lookup_cached_meta(db: Session, account_id: int, candidates: list[str]) -> 
     return fid, is_dir, size
 
 
+def _lookup_meta_with_optional_db(
+    db: Session | None,
+    account_id: int,
+    candidates: list[str],
+    *,
+    session_bind: Any = None,
+) -> tuple[str | None, bool, int, str]:
+    """允许解耦短会话模式（db=None）按需开 <2ms 短会话查单号缓存元数据，避免长持连接。"""
+    if db is not None:
+        return _lookup_cached_meta_full(db, account_id, candidates)
+    from app.db.session import session_scope
+
+    with session_scope(bind=session_bind, auto_commit=False) as short_db:
+        return _lookup_cached_meta_full(short_db, account_id, candidates)
+
+
 def _format_exc(exc: Exception) -> str:
     text = str(exc).strip()
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
@@ -286,8 +302,10 @@ def _get_adapter_init_lock(account_id: int) -> threading.Lock:
         return lock
 
 
-def _get_or_init_adapter(account: DriveAccount, drive_key: str, drive_type: str) -> Any:
-    """v2.30.0 / v2.38.0: 按 account_id 加锁复用受支持真 302 网盘的已初始化适配器实例（TTLCache 300s），init 失败时驱逐缓存。"""
+def _get_or_init_adapter(account: Any, drive_key: str, drive_type: str) -> Any:
+    """v2.30.0 / v2.38.0 / v2.54.0: 按 account_id 加锁复用受支持真 302 网盘的已初始化适配器实例（maxsize=256, TTL=900s），优先使用预解密快照零重复 Fernet 开销。"""
+    from app.services.dl2_redirect_parts.pool_cache import AccountPlayMeta
+
     account_id = int(account.id)
     cached = dl2_adapter_cache.get(account_id)
     if cached is not None and getattr(cached, "is_active", False):
@@ -298,8 +316,12 @@ def _get_or_init_adapter(account: DriveAccount, drive_key: str, drive_type: str)
         if cached is not None and getattr(cached, "is_active", False):
             return cached
 
-        runtime_config = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
-        runtime_cookie = AdapterRegistry.serialize_config(account.drive_type, runtime_config)
+        if isinstance(account, AccountPlayMeta):
+            runtime_config = dict(account.runtime_config)
+            runtime_cookie = account.runtime_cookie
+        else:
+            runtime_config = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
+            runtime_cookie = AdapterRegistry.serialize_config(account.drive_type, runtime_config)
         adapter = AdapterFactory.create_adapter(
             drive_type,
             runtime_cookie,
@@ -319,7 +341,7 @@ def _get_or_init_adapter(account: DriveAccount, drive_key: str, drive_type: str)
             if not ok:
                 dl2_adapter_cache.pop(account_id)
                 raise Dl2UpstreamError(getattr(adapter, "last_init_error", None) or f"{drive_key} 账号初始化失败")
-        dl2_adapter_cache.set(account_id, adapter, ttl_seconds=300.0)
+        dl2_adapter_cache.set(account_id, adapter, ttl_seconds=900.0)
         return adapter
 
 
@@ -402,7 +424,7 @@ def _get_proxy_cache_snapshot() -> dict[str, Any]:
 
 
 def _resolve_drive_link(
-    db: Session,
+    db: Session | None,
     account: DriveAccount,
     drive_key: str,
     clean_path: str,
@@ -417,6 +439,8 @@ def _resolve_drive_link(
     quality: str = "",
     quark_download_api: str = "",
     quark_allow_raw_fallback: bool = True,
+    session_bind: Any = None,
+    meta_already_checked: bool = False,
 ) -> DirectLink:
     spec = DL2_DRIVE_SPECS.get(drive_key)
     if spec is None:
@@ -425,8 +449,10 @@ def _resolve_drive_link(
     adapter = _get_or_init_189_adapter(account) if drive_key == "189" else _get_or_init_adapter(account, drive_key, spec.drive_type)
     cand_list = candidates if candidates is not None else _candidate_drive_paths(account, clean_path)
 
-    if cached_fid is None:
-        cached_fid, is_dir, found_size, found_pc = _lookup_cached_meta_full(db, account_id, cand_list)
+    if cached_fid is None and not meta_already_checked:
+        cached_fid, is_dir, found_size, found_pc = _lookup_meta_with_optional_db(
+            db, account_id, cand_list, session_bind=session_bind
+        )
         if not cached_size and found_size:
             cached_size = found_size
         if not cached_pick_code and found_pc:
@@ -456,7 +482,13 @@ def _resolve_drive_link(
         if spec.follow_cdn_hop:
             final_url, hop_ms, hop_status = _resolve_189_final_cdn_url(raw_url, user_agent=user_agent)
             if hop_status in (403, 412) and _retry_after_evict:
-                dl2_adapter_cache.pop(account_id)
+                from app.services.dl2_redirect_parts.pool_cache import evict_account_adapter_everywhere
+
+                evict_account_adapter_everywhere(
+                    account_id,
+                    drive_type=str(getattr(account, "drive_type", "") or ""),
+                    account_name=str(getattr(account, "name", "") or ""),
+                )
                 return None
         else:
             final_url, hop_ms = raw_url, 0.0
@@ -469,6 +501,11 @@ def _resolve_drive_link(
             eff_size = int(file_size or 0)
         else:
             eff_size = int(file_size or cached_size or 0)
+        acc_proxy_url = str(getattr(account, "proxy_url", "") or "").strip()
+        if not acc_proxy_url:
+            rt_cfg = getattr(account, "runtime_config", None)
+            if isinstance(rt_cfg, dict):
+                acc_proxy_url = str(rt_cfg.get("proxy_url") or "").strip()
         return DirectLink(
             url=final_url,
             fid=fid_val,
@@ -482,6 +519,7 @@ def _resolve_drive_link(
             expires_at=_compute_link_expires_at(final_url, eff_ttl),
             quality=str(quality_val or ""),
             api_source=str(api_source_val or ""),
+            proxy_url=acc_proxy_url,
         )
 
     # 123pan Web download_info 需要 etag/s3KeyFlag/size，但 123 OpenAPI V2 与其余 ID 型网盘支持 fid 直取 O(1) 加速
@@ -577,10 +615,14 @@ def _resolve_drive_link(
                     quality=quality,
                     quark_download_api=quark_download_api,
                     quark_allow_raw_fallback=quark_allow_raw_fallback,
+                    session_bind=session_bind,
+                    meta_already_checked=True,
                 )
             elif fid_from_hint:
-                # v2.50.0 (M-13): 适配器返回空串而非抛异常时，同样触发 DB 最新 fid/pick_code 自愈重查
-                db_fid, db_is_dir, db_size, db_pc = _lookup_cached_meta_full(db, account_id, cand_list)
+                # v2.50.0 (M-13) / B-02: 适配器返回空串而非抛异常时，同样触发 DB 最新 fid/pick_code 自愈重查
+                db_fid, db_is_dir, db_size, db_pc = _lookup_meta_with_optional_db(
+                    db, account_id, cand_list, session_bind=session_bind
+                )
                 if db_is_dir:
                     raise Dl2PathNotFoundError("目标路径为目录，非可播放文件")
                 if db_fid and (db_fid != cached_fid or (db_pc and db_pc != cached_pick_code)):
@@ -599,16 +641,26 @@ def _resolve_drive_link(
                         quality=quality,
                         quark_download_api=quark_download_api,
                         quark_allow_raw_fallback=quark_allow_raw_fallback,
+                        session_bind=session_bind,
+                        meta_already_checked=True,
                     )
         except Exception as exc:
             if type(exc).__name__ == "QuarkStreamingUnavailableError":
                 raise Dl2QuarkStreamingUnavailableError(str(exc)) from exc
             if _should_evict_adapter_on_error(exc):
-                dl2_adapter_cache.pop(account_id)
+                from app.services.dl2_redirect_parts.pool_cache import evict_account_adapter_everywhere
+
+                evict_account_adapter_everywhere(
+                    account_id,
+                    drive_type=str(getattr(account, "drive_type", "") or ""),
+                    account_name=str(getattr(account, "name", "") or ""),
+                )
             logger.debug("dl2/%s 缓存/锚点 fid=%s 直取失败，降级查找: %s", drive_key, cached_fid, _format_exc(exc))
             if fid_from_hint:
-                # v2.47.0: URL 锚点 ?fid= 失效（如文件被移走或重建）时回查 DB 缓存最新 fid 兜底一次
-                db_fid, db_is_dir, db_size, db_pc = _lookup_cached_meta_full(db, account_id, cand_list)
+                # v2.47.0 / B-02: URL 锚点 ?fid= 失效（如文件被移走或重建）时回查 DB 缓存最新 fid 兜底一次
+                db_fid, db_is_dir, db_size, db_pc = _lookup_meta_with_optional_db(
+                    db, account_id, cand_list, session_bind=session_bind
+                )
                 if db_is_dir:
                     raise Dl2PathNotFoundError("目标路径为目录，非可播放文件") from exc
                 if db_fid and (db_fid != cached_fid or (db_pc and db_pc != cached_pick_code)):
@@ -627,6 +679,8 @@ def _resolve_drive_link(
                         quality=quality,
                         quark_download_api=quark_download_api,
                         quark_allow_raw_fallback=quark_allow_raw_fallback,
+                        session_bind=session_bind,
+                        meta_already_checked=True,
                     )
 
     # 完整遍历所有候选路径（含同步根目录前缀拼接），再汇总定最终错误类型
@@ -694,7 +748,13 @@ def _resolve_drive_link(
             if type(exc).__name__ == "QuarkStreamingUnavailableError":
                 raise Dl2QuarkStreamingUnavailableError(str(exc)) from exc
             if _should_evict_adapter_on_error(exc):
-                dl2_adapter_cache.pop(account_id)
+                from app.services.dl2_redirect_parts.pool_cache import evict_account_adapter_everywhere
+
+                evict_account_adapter_everywhere(
+                    account_id,
+                    drive_type=str(getattr(account, "drive_type", "") or ""),
+                    account_name=str(getattr(account, "name", "") or ""),
+                )
             msg = str(exc)
             formatted = _format_exc(exc)
             if any(kw in msg for kw in _NOT_FOUND_KEYWORDS):
@@ -748,33 +808,47 @@ def _resolve_drive_link(
                         trigger_strm=False,
                     )
 
-                heal_res = report_cache_miss_and_heal(
-                    db,
+                # M-10: report_cache_miss_and_heal 不依赖 DB 会话，先在无 DB 会话状态下执行云端急诊快刷，
+                # 完成后再开毫秒级短会话回查更新后的 lsdir_cache，严禁持 DB 连接跨云端网络 I/O。
+                hr = report_cache_miss_and_heal(
+                    None,
                     account,
                     parent_dir,
                     refresh_fn=_heal_parent_once,
                 )
-                if heal_res.get("healed"):
-                    # P1-1 (B-02): 外部独立会话刷完缓存后先结束旧事务快照再回查，防止 MySQL MVCC 读旧快照
-                    db.rollback()
-                    db.expire_all()
-                    new_fid, new_is_dir, new_size, new_pc = _lookup_cached_meta_full(db, account_id, cand_list)
-                    if new_fid and not new_is_dir and (new_fid != cached_fid or (new_pc and new_pc != cached_pick_code)):
-                        return _resolve_drive_link(
-                            db,
-                            account,
-                            drive_key,
-                            clean_path,
-                            user_agent=user_agent,
-                            cached_fid=new_fid,
-                            cached_size=new_size or cached_size,
-                            cached_pick_code=new_pc,
-                            candidates=cand_list,
-                            _retry_after_evict=False,
-                            quality=quality,
-                            quark_download_api=quark_download_api,
-                            quark_allow_raw_fallback=quark_allow_raw_fallback,
-                        )
+                healed_ok = bool(hr.get("healed"))
+                new_fid: str | None = None
+                new_is_dir = False
+                new_size = 0
+                new_pc = ""
+                if healed_ok:
+                    if db is not None:
+                        db.rollback()
+                        db.expire_all()
+                        new_fid, new_is_dir, new_size, new_pc = _lookup_cached_meta_full(db, account_id, cand_list)
+                    else:
+                        from app.db.session import session_scope
+
+                        with session_scope(bind=session_bind, auto_commit=False) as short_db:
+                            new_fid, new_is_dir, new_size, new_pc = _lookup_cached_meta_full(short_db, account_id, cand_list)
+                if healed_ok and new_fid and not new_is_dir and (new_fid != cached_fid or (new_pc and new_pc != cached_pick_code)):
+                    return _resolve_drive_link(
+                        db,
+                        account,
+                        drive_key,
+                        clean_path,
+                        user_agent=user_agent,
+                        cached_fid=new_fid,
+                        cached_size=new_size or cached_size,
+                        cached_pick_code=new_pc,
+                        candidates=cand_list,
+                        _retry_after_evict=False,
+                        quality=quality,
+                        quark_download_api=quark_download_api,
+                        quark_allow_raw_fallback=quark_allow_raw_fallback,
+                        session_bind=session_bind,
+                        meta_already_checked=True,
+                    )
             except Exception as heal_exc:
                 logger.debug("dl2/%s 缓存自愈跳过 path=%s err=%s", drive_key, clean_path, heal_exc)
         raise Dl2PathNotFoundError(not_found_errors[-1])
@@ -782,7 +856,7 @@ def _resolve_drive_link(
 
 
 def _resolve_189_link(
-    db: Session,
+    db: Session | None,
     account: DriveAccount,
     clean_path: str,
     *,
@@ -792,6 +866,8 @@ def _resolve_189_link(
     fid_from_hint: bool = False,
     candidates: list[str] | None = None,
     _retry_after_evict: bool = True,
+    session_bind: Any = None,
+    meta_already_checked: bool = False,
 ) -> DirectLink:
     """向后兼容别名：委托通用 _resolve_drive_link('189')。"""
     return _resolve_drive_link(
@@ -805,6 +881,8 @@ def _resolve_189_link(
         fid_from_hint=fid_from_hint,
         candidates=candidates,
         _retry_after_evict=_retry_after_evict,
+        session_bind=session_bind,
+        meta_already_checked=meta_already_checked,
     )
 
 
@@ -839,8 +917,21 @@ def resolve_direct_link(
     return _resolve_drive_link(db, account, drive_key, clean_path, user_agent=user_agent)
 
 
+def _normalize_allowed_drive_keys(allowed_drive_keys: Iterable[str] | None) -> set[str] | None:
+    """M-02: 归一化边缘节点/调用方允许的目标网盘白名单（忽略 auto/cas 元路由，空返回 None 表示不限）。"""
+    if allowed_drive_keys is None:
+        return None
+    norm: set[str] = set()
+    for raw in allowed_drive_keys:
+        k = str(raw or "").strip().lower()
+        if not k or k in {"auto", "cas"}:
+            continue
+        norm.add(DL2_DRIVE_TYPE_TO_KEY.get(k, k))
+    return norm or None
+
+
 def _resolve_cas_manifest_link(
-    db: Session,
+    db: Session | None,
     drive_key: str,
     clean_path: str,
     *,
@@ -848,15 +939,26 @@ def _resolve_cas_manifest_link(
     quality: str = "",
     quark_download_api: str = "",
     exclude_account_ids: Iterable[int] | None = None,
+    allowed_drive_keys: set[str] | None = None,
+    session_bind: Any = None,
 ) -> DirectLink:
-    """v2.32.0: 解析 `.cas` 多源聚合清单并按「真 302 优先 → 请求驱动优先 → 故障自动切换」返回直链。"""
+    """v2.32.0 / M-10: 解析 `.cas` 多源聚合清单并按「真 302 优先 → 请求驱动优先 → 故障自动切换」返回直链（短会话解耦网络 I/O）。"""
+    from app.db.session import session_scope as _cas_session_scope
     from app.services import native_cas
+    from app.services.dl2_redirect_parts.pool_cache import build_account_play_meta
     from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
+
+    def _cas_short_db(fn: Any) -> Any:
+        if db is not None:
+            return fn(db)
+        with _cas_session_scope(bind=session_bind, auto_commit=False) as sdb:
+            return fn(sdb)
 
     cas_root_dir = ""
     try:
-        cfg = load_dl302_config(get_or_create_dl302_setting(db))
-        cas_root_dir = str(cfg.get("cas_root_dir") or "").strip()
+        cas_root_dir = _cas_short_db(
+            lambda sdb: str(load_dl302_config(get_or_create_dl302_setting(sdb)).get("cas_root_dir") or "").strip()
+        )
     except Exception as exc:
         logger.debug("dl2 cas load_dl302_config skipped: %s", exc)
 
@@ -871,12 +973,14 @@ def _resolve_cas_manifest_link(
             manifest = native_cas.read_local_cas_manifest(rest_path, cas_root_dir=cas_root_dir)
     if manifest is None:
         # 兼容旧版 CASX `.cas` 哈希侧车与云端标准清单：按需拉取并尝试秒传转换，无法转换时给出明确诊断而非笼统 404
-        cloud_res = native_cas.resolve_or_convert_legacy_cas_from_cloud(
-            db,
-            lookup_path,
-            cas_root_dir=cas_root_dir,
-            preferred_drive=preferred_drive,
-            allow_rapid_materialize=True,
+        cloud_res = _cas_short_db(
+            lambda sdb: native_cas.resolve_or_convert_legacy_cas_from_cloud(
+                sdb,
+                lookup_path,
+                cas_root_dir=cas_root_dir,
+                preferred_drive=preferred_drive,
+                allow_rapid_materialize=True,
+            )
         )
         if cloud_res.get("ok") and isinstance(cloud_res.get("manifest"), dict):
             manifest = cloud_res["manifest"]
@@ -906,25 +1010,38 @@ def _resolve_cas_manifest_link(
     excluded_set = {int(x) for x in (exclude_account_ids or ()) if x is not None and int(x) > 0}
     ordered = sorted(sources, key=_source_rank)
     last_err: Exception | None = None
+    blocked_by_allowlist = False
     manifest_size = int(manifest.get("size") or 0)
-    for src in ordered:
-        dkey = str(src.get("drive") or "").strip().lower()
-        if dkey not in DL2_DRIVE_SPECS:
-            continue
-        acc_id = int(src.get("account_id") or 0)
-        if acc_id > 0:
-            if acc_id in excluded_set:
+
+    def _load_cas_source_metas(sdb: Session) -> list[tuple[str, Any, str, str | None]]:
+        nonlocal blocked_by_allowlist
+        prepared: list[tuple[str, Any, str, str | None]] = []
+        for src in ordered:
+            dkey = str(src.get("drive") or "").strip().lower()
+            dkey = DL2_DRIVE_TYPE_TO_KEY.get(dkey, dkey)
+            if dkey not in DL2_DRIVE_SPECS:
                 continue
-            acc = db.get(DriveAccount, acc_id)
-        else:
-            cand_accs = [a for a in _select_accounts(db, DL2_DRIVE_SPECS[dkey].drive_type) if int(a.id) not in excluded_set]
-            acc = cand_accs[0] if cand_accs else None
-        if acc is None or not bool(getattr(acc, "enabled", False)) or int(acc.id) in excluded_set:
-            continue
-        src_path = str(src.get("path") or manifest.get("rel_path") or "").strip().lstrip("/")
-        src_fid = str(src.get("fid") or "").strip() or None
-        if not src_path and not src_fid:
-            continue
+            if allowed_drive_keys is not None and dkey not in allowed_drive_keys:
+                blocked_by_allowlist = True
+                continue
+            acc_id = int(src.get("account_id") or 0)
+            if acc_id > 0:
+                if acc_id in excluded_set:
+                    continue
+                acc_orm = sdb.get(DriveAccount, acc_id)
+            else:
+                cand_accs = [a for a in _select_accounts(sdb, DL2_DRIVE_SPECS[dkey].drive_type) if int(a.id) not in excluded_set]
+                acc_orm = cand_accs[0] if cand_accs else None
+            if acc_orm is None or not bool(getattr(acc_orm, "enabled", False)) or int(acc_orm.id) in excluded_set:
+                continue
+            src_path = str(src.get("path") or manifest.get("rel_path") or "").strip().lstrip("/")
+            src_fid = str(src.get("fid") or "").strip() or None
+            if not src_path and not src_fid:
+                continue
+            prepared.append((dkey, build_account_play_meta(acc_orm) if db is None else acc_orm, src_path, src_fid))
+        return prepared
+
+    for dkey, acc, src_path, src_fid in _cas_short_db(_load_cas_source_metas):
         try:
             return _resolve_drive_link(
                 db,
@@ -937,6 +1054,7 @@ def _resolve_cas_manifest_link(
                 candidates=[f"/{src_path}"] if src_path else [],
                 quality=quality if dkey == "quark" else "",
                 quark_download_api=quark_download_api if dkey == "quark" else "",
+                session_bind=session_bind,
             )
         except Exception as exc:
             last_err = exc
@@ -945,11 +1063,17 @@ def _resolve_cas_manifest_link(
 
     if isinstance(last_err, Dl2Error):
         raise last_err
+    if blocked_by_allowlist and last_err is None:
+        raise Dl2Error(
+            "EDGE_DRIVE_FORBIDDEN",
+            "安全拦截：CAS 清单内可用源均不在当前节点允许的网盘白名单内",
+            http_status=403,
+        )
     raise Dl2UpstreamError(f"CAS 多源播放均不可用：{last_err or '无启用源账号'}")
 
 
 def _try_transparent_cas_failover(
-    db: Session,
+    db: Session | None,
     drive_key: str,
     clean_path: str,
     *,
@@ -957,18 +1081,29 @@ def _try_transparent_cas_failover(
     quality: str = "",
     quark_download_api: str = "",
     exclude_account_ids: set[int] | None = None,
-    candidate_accounts: list[DriveAccount] | None = None,
+    candidate_accounts: list[Any] | None = None,
+    allowed_drive_keys: set[str] | None = None,
+    session_bind: Any = None,
 ) -> DirectLink | None:
-    """Batch 4: 普通 `/dl2/{drive}/{path}` 主盘全账号失败时，静默查找本地 `.cas` 清单并透明跨盘切至备用源。
+    """Batch 4 / M-10: 普通 `/dl2/{drive}/{path}` 主盘全账号失败时，静默查找本地 `.cas` 清单并透明跨盘切至备用源。
 
-    仅读本地 `.cas` 磁盘清单（O(1) 无云端 I/O），绝不回退旧版 CASX 云端拉取；若无本地清单或所有备用源不可用则返回 None。
+    短会话读取配置与账号快照后立即释放 DB 连接，网络取链阶段绝不持 DB 连接。
     """
+    from app.db.session import session_scope as _cas_session_scope
     from app.services import native_cas
+    from app.services.dl2_redirect_parts.pool_cache import build_account_play_meta
     from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
 
+    def _cas_short_db(fn: Any) -> Any:
+        if db is not None:
+            return fn(db)
+        with _cas_session_scope(bind=session_bind, auto_commit=False) as sdb:
+            return fn(sdb)
+
     try:
-        cfg = load_dl302_config(get_or_create_dl302_setting(db))
-        cas_root_dir = str(cfg.get("cas_root_dir") or "").strip()
+        cas_root_dir = _cas_short_db(
+            lambda sdb: str(load_dl302_config(get_or_create_dl302_setting(sdb)).get("cas_root_dir") or "").strip()
+        )
     except Exception as exc:
         logger.debug("dl2 transparent cas failover config unavailable: %s", exc)
         return None
@@ -1006,24 +1141,34 @@ def _try_transparent_cas_failover(
         return (mode_rank, cross_drive_rank)
 
     manifest_size = int(manifest.get("size") or 0)
-    for src in sorted(sources, key=_rank):
-        dkey = str(src.get("drive") or "").strip().lower()
-        if dkey not in DL2_DRIVE_SPECS:
-            continue
-        acc_id = int(src.get("account_id") or 0)
-        if acc_id > 0:
-            if acc_id in excluded:
+
+    def _load_failover_metas(sdb: Session) -> list[tuple[str, Any, str, str | None]]:
+        prepared: list[tuple[str, Any, str, str | None]] = []
+        for src in sorted(sources, key=_rank):
+            dkey = str(src.get("drive") or "").strip().lower()
+            dkey = DL2_DRIVE_TYPE_TO_KEY.get(dkey, dkey)
+            if dkey not in DL2_DRIVE_SPECS:
                 continue
-            acc = db.get(DriveAccount, acc_id)
-        else:
-            cand_accs = [a for a in _select_accounts(db, DL2_DRIVE_SPECS[dkey].drive_type) if int(a.id) not in excluded]
-            acc = cand_accs[0] if cand_accs else None
-        if acc is None or not bool(getattr(acc, "enabled", False)) or int(acc.id) in excluded:
-            continue
-        src_path = str(src.get("path") or manifest.get("rel_path") or "").strip().lstrip("/")
-        src_fid = str(src.get("fid") or "").strip() or None
-        if not src_path and not src_fid:
-            continue
+            if allowed_drive_keys is not None and dkey not in allowed_drive_keys:
+                continue
+            acc_id = int(src.get("account_id") or 0)
+            if acc_id > 0:
+                if acc_id in excluded:
+                    continue
+                acc_orm = sdb.get(DriveAccount, acc_id)
+            else:
+                cand_accs = [a for a in _select_accounts(sdb, DL2_DRIVE_SPECS[dkey].drive_type) if int(a.id) not in excluded]
+                acc_orm = cand_accs[0] if cand_accs else None
+            if acc_orm is None or not bool(getattr(acc_orm, "enabled", False)) or int(acc_orm.id) in excluded:
+                continue
+            src_path = str(src.get("path") or manifest.get("rel_path") or "").strip().lstrip("/")
+            src_fid = str(src.get("fid") or "").strip() or None
+            if not src_path and not src_fid:
+                continue
+            prepared.append((dkey, build_account_play_meta(acc_orm) if db is None else acc_orm, src_path, src_fid))
+        return prepared
+
+    for dkey, acc, src_path, src_fid in _cas_short_db(_load_failover_metas):
         try:
             fallback_link = _resolve_drive_link(
                 db,
@@ -1036,6 +1181,7 @@ def _try_transparent_cas_failover(
                 candidates=[f"/{src_path}"] if src_path else [],
                 quality=quality if dkey == "quark" else "",
                 quark_download_api=quark_download_api if dkey == "quark" else "",
+                session_bind=session_bind,
             )
             dl2_stats.record_failover()
             logger.info(
@@ -1057,8 +1203,9 @@ def _resolve_auto_drive_key(
     clean_path: str,
     *,
     exclude_account_ids: Iterable[int] | None = None,
+    allowed_drive_keys: set[str] | None = None,
 ) -> str:
-    """v2.33.0: 兼容旧 `/dl/auto/<path>` 链接——按 lsdir 缓存自动匹配拥有该文件的启用账号（真 302 优先）。"""
+    """v2.33.0 / M-02: 兼容旧 `/dl/auto/<path>` 链接——按 lsdir 缓存自动匹配拥有该文件的启用账号（真 302 优先，严守白名单）。"""
     excluded_set = {int(x) for x in (exclude_account_ids or ()) if x is not None and int(x) > 0}
     accounts = [
         a
@@ -1078,6 +1225,8 @@ def _resolve_auto_drive_key(
         dkey = DL2_DRIVE_TYPE_TO_KEY.get(str(acc.drive_type or "").strip())
         if not dkey:
             continue
+        if allowed_drive_keys is not None and dkey not in allowed_drive_keys:
+            continue
         spec = DL2_DRIVE_SPECS.get(dkey)
         if spec is None:
             continue
@@ -1093,17 +1242,20 @@ def _resolve_auto_drive_key(
     for mode_want in ("redirect", "proxy"):
         for acc in accounts:
             dkey = DL2_DRIVE_TYPE_TO_KEY.get(str(acc.drive_type or "").strip())
+            if allowed_drive_keys is not None and dkey not in allowed_drive_keys:
+                continue
             if dkey and DL2_DRIVE_SPECS[dkey].mode == mode_want:
                 return dkey
     raise Dl2NoAccountError("auto")
 
 
 def resolve_for_redirect(
-    db: Session,
+    db: Session | None,
     drive: str,
     path: str,
     *,
     user_agent: str = "",
+    client_ip: str = "",
     nocache: bool = False,
     is_head: bool = False,
     from_prewarm: bool = False,
@@ -1118,16 +1270,51 @@ def resolve_for_redirect(
     strict_account_id: int | None = None,
     priority_override: int | None = None,
     exclude_account_ids: Iterable[int] | None = None,
+    session_bind: Any = None,
+    allowed_drive_keys: Iterable[str] | None = None,
 ) -> tuple[DirectLink, str, float, float]:
-    """统一入口：查缓存（115 自动按 UA 分桶，支持 .cas 多源故障转移与 /dl/auto 智能匹配），未命中走 single-flight 并发去重。
+    """统一入口：查缓存（115 按 UA 分桶 + v2.54.0 零 DB 热缓存快路径 + 混合分片/多副本 Sticky-IP 分流），未命中走 single-flight 并发去重。
 
     返回 (DirectLink, cache_state["hit"|"miss"|"prewarm"], resolve_ms, hop_ms)。
     """
+    from app.db.session import session_scope
+    from app.services.dl2_redirect_parts.pool_cache import (
+        AccountPlayMeta,
+        build_account_play_meta,
+        candidate_drive_paths_from_meta,
+        dl2_account_snapshot,
+        dl2_path_meta_cache,
+        evict_account_adapter_everywhere,
+        lookup_cached_meta_batch,
+    )
+    from app.services.dl2_redirect_parts.router import (
+        get_account_dl2_limits,
+        get_cached_dl2_playback_options_fast,
+        get_cached_dl2_routing_policy_fast,
+    )
+
+    def _run_short_db(fn: Any) -> Any:
+        if db is not None:
+            return fn(db)
+        with session_scope(bind=session_bind, auto_commit=False) as short_db:
+            return fn(short_db)
+
+    bind_obj = getattr(db, "bind", None) if db is not None else session_bind
+    bind_key = str(getattr(bind_obj, "url", "") or id(bind_obj)) if bind_obj is not None else ""
+
+    norm_allowed_drives = _normalize_allowed_drive_keys(allowed_drive_keys)
     excluded_set = {int(x) for x in (exclude_account_ids or ()) if x is not None and int(x) > 0}
     drive_key = str(drive or "").strip().lower()
     clean_path = normalize_dl2_path(path, decode=(not already_decoded))
     if drive_key == "auto":
-        drive_key = _resolve_auto_drive_key(db, clean_path, exclude_account_ids=excluded_set)
+        drive_key = _run_short_db(
+            lambda sdb: _resolve_auto_drive_key(
+                sdb,
+                clean_path,
+                exclude_account_ids=excluded_set,
+                allowed_drive_keys=norm_allowed_drives,
+            )
+        )
     # D-17: 全面支持 `/dl2/cas/<path>[.cas]`、`/dl2/cas/<drive>/<path>[.cas]` 以及 `/dl2/<drive>/cas/<path>[.cas]`
     is_cas_route = drive_key == "cas"
     is_drive_cas_path = (
@@ -1143,9 +1330,17 @@ def resolve_for_redirect(
         cas_q = str(quality or "").strip().lower()
         if cas_q in {"original", "raw", "source"}:
             cas_q = ""
-        cas_opts = get_dl2_playback_options(db)
+        cas_opts = get_cached_dl2_playback_options_fast() or _run_short_db(get_dl2_playback_options)
         cas_quark_api = str(cas_opts.get("quark_download_api") or "auto").strip().lower()
-        base_cas_cache_key: tuple[Any, ...] = ("cas", drive_key, clean_path, cas_ua_bucket, f"q:{cas_q or 'raw'}", f"api:{cas_quark_api}")
+        allow_key_part = (("allow", tuple(sorted(norm_allowed_drives))),) if norm_allowed_drives is not None else ()
+        base_cas_cache_key: tuple[Any, ...] = (
+            "cas",
+            drive_key,
+            clean_path,
+            cas_ua_bucket,
+            f"q:{cas_q or 'raw'}",
+            f"api:{cas_quark_api}",
+        ) + allow_key_part
         cas_cache_key: tuple[Any, ...] = (
             base_cas_cache_key + (("excl", tuple(sorted(excluded_set))),)
             if excluded_set
@@ -1170,6 +1365,8 @@ def resolve_for_redirect(
                     quality=cas_q,
                     quark_download_api=cas_quark_api,
                     exclude_account_ids=excluded_set,
+                    allowed_drive_keys=norm_allowed_drives,
+                    session_bind=session_bind,
                 )
 
             sf_key = ("nocache",) + cas_cache_key if nocache else cas_cache_key
@@ -1187,17 +1384,28 @@ def resolve_for_redirect(
         raise Dl2DriveNotRedirectableError(drive_key)
     if drive_key not in DL2_SUPPORTED:
         raise Dl2DriveUnsupportedError(drive_key or "unknown")
+    if norm_allowed_drives is not None and drive_key not in norm_allowed_drives:
+        raise Dl2Error(
+            "EDGE_DRIVE_FORBIDDEN",
+            f"当前节点未获授权解析网盘「{drive_key}」",
+            http_status=403,
+        )
 
+    allow_scope: tuple[str, ...] | None = (
+        tuple(sorted(norm_allowed_drives)) if norm_allowed_drives is not None else None
+    )
     neg_strict_aid = int(strict_account_id) if (strict_account_id is not None and int(strict_account_id) > 0) else 0
     neg_key: tuple[Any, ...] = (
         drive_key,
         clean_path,
         neg_strict_aid,
         tuple(sorted(excluded_set)),
-        id(getattr(db, "bind", None)),
+        id(bind_obj),
+        allow_scope,
     )
     if nocache:
         dl2_negative_cache.evict_account_path(neg_strict_aid, clean_path)
+        dl2_path_meta_cache.evict_path(clean_path)
     elif not from_prewarm and not (hint_fid and (hint_trusted or hint_sig)):
         neg_hit = dl2_negative_cache.get(neg_key)
         if neg_hit is not None:
@@ -1210,7 +1418,37 @@ def resolve_for_redirect(
 
     spec = DL2_DRIVE_SPECS[drive_key]
     target_drive_type = DL2_SUPPORTED[drive_key]
-    raw_accounts = _select_accounts(db, target_drive_type)
+
+    # v2.54.0 / M-10 / P1-R8: 30s 账号快照与 3s 播放/选路策略独立懒加载，3s 策略过期绝不连带重建 30-50 账号 Fernet 解密快照
+    raw_accounts: list[AccountPlayMeta] | None = dl2_account_snapshot.get(bind_key, target_drive_type)
+    playback_opts = get_cached_dl2_playback_options_fast()
+    cached_policy = get_cached_dl2_routing_policy_fast() if db is None else None
+    route_strategy: str | None = None
+    prefer_cached: bool = True
+
+    need_accounts = raw_accounts is None
+    need_opts = playback_opts is None
+    need_policy = cached_policy is None
+    if need_accounts or need_opts or need_policy:
+        def _load_missing_meta(sdb: Session) -> tuple[list[AccountPlayMeta] | None, dict[str, Any] | None, tuple[str, bool] | None]:
+            loaded_metas = [build_account_play_meta(a) for a in _select_accounts(sdb, target_drive_type)] if need_accounts else None
+            loaded_opts = get_dl2_playback_options(sdb) if need_opts else None
+            loaded_pol = get_dl2_routing_policy(sdb) if need_policy else None
+            return loaded_metas, loaded_opts, loaded_pol
+
+        loaded_metas, loaded_opts, loaded_pol = _run_short_db(_load_missing_meta)
+        if need_accounts and loaded_metas is not None:
+            raw_accounts = loaded_metas
+            dl2_account_snapshot.put(bind_key, target_drive_type, raw_accounts)
+        if need_opts and loaded_opts is not None:
+            playback_opts = loaded_opts
+        if need_policy and loaded_pol is not None:
+            route_strategy, prefer_cached = loaded_pol
+        elif cached_policy is not None:
+            route_strategy, prefer_cached = cached_policy
+    else:
+        route_strategy, prefer_cached = cached_policy
+
     if not raw_accounts:
         if neg_strict_aid <= 0:
             cas_fb = _try_transparent_cas_failover(
@@ -1220,6 +1458,8 @@ def resolve_for_redirect(
                 user_agent=user_agent,
                 quality=quality,
                 exclude_account_ids=excluded_set,
+                allowed_drive_keys=norm_allowed_drives,
+                session_bind=session_bind,
             )
             if cas_fb is not None:
                 return cas_fb, "miss", cas_fb.resolve_ms, cas_fb.hop_ms
@@ -1241,6 +1481,8 @@ def resolve_for_redirect(
                     user_agent=user_agent,
                     quality=quality,
                     exclude_account_ids=excluded_set,
+                    allowed_drive_keys=norm_allowed_drives,
+                    session_bind=session_bind,
                 )
                 if cas_fb is not None:
                     return cas_fb, "miss", cas_fb.resolve_ms, cas_fb.hop_ms
@@ -1249,7 +1491,6 @@ def resolve_for_redirect(
                 dl2_negative_cache.set(neg_key, code=no_acc_err.code, message=no_acc_err.message, http_status=no_acc_err.http_status)
             raise no_acc_err
 
-    playback_opts = get_dl2_playback_options(db)
     expected_url_token = str(playback_opts.get("dl2_url_token") or "").strip()
 
     # v2.50.0 (B-01/B-02/M-03/M-04): 强制锚点必须通过 HMAC 验签（或内部可信调用显式 hint_trusted=True），
@@ -1281,7 +1522,7 @@ def resolve_for_redirect(
                 verified_hint_aid = v_aid
                 verified_hint_size = v_sz
 
-    # M-03: 精准锁定目标账号（strict_account_id 优先；签名锚点含 aid 且存在于启用账号池时亦锁定优先）
+    # M-03: 精准锁定目标账号（strict_account_id 优先；签名锚点含 aid 且存在于启用账号池时按单/多副本策略决定）
     effective_strict_aid: int | None = None
     if strict_account_id is not None and int(strict_account_id) > 0:
         effective_strict_aid = int(strict_account_id)
@@ -1293,27 +1534,45 @@ def resolve_for_redirect(
 
     use_anchor_fast_path = bool(verified_hint_fid and drive_key not in {"baidu", "local"})
     anchor_target_aid: int | None = effective_strict_aid or verified_hint_aid
-    # 若多同盘账号存在但签名锚点指定了 aid，仅给该 aid 注入锚点快路，其他账号走正常 DB 元数据防串号
     anchor_aid_present = bool(anchor_target_aid and any(int(a.id) == anchor_target_aid for a in raw_accounts))
     if verified_hint_aid is not None and not anchor_aid_present:
         use_anchor_fast_path = False
 
-    meta_by_account: dict[int, tuple[list[str], str | None, bool, int, str]] = {}
+    # v2.54.0: 批量 IN (...) 查询 + 20s 进程内热缓存替代 50 次逐账号 N+1 SQL
+    cached_batch = None if nocache else dl2_path_meta_cache.get(bind_key, target_drive_type, clean_path)
+    missing_metas = [a for a in raw_accounts if cached_batch is None or int(a.id) not in cached_batch]
+    # 若仅 1 个账号且命中签名锚点，彻底跳过 DB lsdir_cache 查表（0 SQL 秒开）
+    skip_db_for_single_anchor = bool(
+        use_anchor_fast_path
+        and len(raw_accounts) == 1
+        and (not anchor_aid_present or int(raw_accounts[0].id) == anchor_target_aid)
+    )
+    meta_by_account: dict[int, tuple[list[str], str | None, bool, int, str]] = dict(cached_batch or {})
+    if missing_metas and not skip_db_for_single_anchor:
+        fetched_batch = _run_short_db(lambda sdb: lookup_cached_meta_batch(sdb, missing_metas, clean_path))
+        meta_by_account.update(fetched_batch)
+        if not excluded_set and effective_strict_aid is None:
+            dl2_path_meta_cache.put(bind_key, target_drive_type, clean_path, meta_by_account)
+
     cached_hit_ids: set[int] = set()
     file_size_hint = verified_hint_size if use_anchor_fast_path else 0
     for acc in raw_accounts:
         aid = int(acc.id)
-        cands = _candidate_drive_paths(acc, clean_path)
         apply_anchor_to_acc = use_anchor_fast_path and (
             (anchor_aid_present and aid == anchor_target_aid)
             or (not anchor_aid_present and len(raw_accounts) == 1)
         )
         if apply_anchor_to_acc:
+            cands = meta_by_account[aid][0] if aid in meta_by_account else candidate_drive_paths_from_meta(acc, clean_path)
             meta_by_account[aid] = (cands, verified_hint_fid, False, verified_hint_size, verified_hint_pc)
             cached_hit_ids.add(aid)
         else:
-            c_fid, c_is_dir, c_size, c_pc = _lookup_cached_meta_full(db, aid, cands)
-            meta_by_account[aid] = (cands, c_fid, c_is_dir, int(c_size or 0), c_pc)
+            entry_m = meta_by_account.get(aid)
+            if entry_m is None:
+                cands = candidate_drive_paths_from_meta(acc, clean_path)
+                entry_m = (cands, None, False, 0, "")
+                meta_by_account[aid] = entry_m
+            _, c_fid, c_is_dir, c_size, _ = entry_m
             if c_fid and not c_is_dir:
                 cached_hit_ids.add(aid)
             if c_size and int(c_size) > file_size_hint:
@@ -1343,66 +1602,116 @@ def resolve_for_redirect(
             return base + (f"api:{quark_download_api}", f"q:{eff_quality or 'raw'}", f"fb:{quark_streaming_fallback}")
         return base
 
-    route_strategy, prefer_cached = get_dl2_routing_policy(db)
     cache_ttl = min(get_dl2_cache_ttl(), spec.default_ttl)
+    eff_client_ip = str(client_ip or "").strip()
+    is_multi_replica_pool = len(cached_hit_ids) >= 2 and effective_strict_aid is None
+    # M-12: 仅显式选择 sticky_ip 时才先按 IP 粘性选路再查缓存，尊重 weighted_rr / smart 策略语义
+    use_sticky_before_cache = bool(route_strategy == "sticky_ip")
 
-    # v2.38.2 P1-2: 热直链缓存亲和——非 nocache 请求先查候选池热缓存（优先未冷却账号），
-    # 避免单次播放的 HEAD + 多段 Range 连续推进 SWRR 权重造成 N 倍冷解析与快缓击穿。
-    if not nocache:
-        probe_order = (
-            [a for a in raw_accounts if int(a.id) in cached_hit_ids]
-            + [a for a in raw_accounts if int(a.id) not in cached_hit_ids]
-            if prefer_cached and cached_hit_ids
-            else list(raw_accounts)
+    def _record_served(acc_obj: Any) -> None:
+        if is_head or from_prewarm:
+            return
+        max_q, d_lim = get_account_dl2_limits(acc_obj)
+        dl2_account_router.record_redirect_served(
+            int(acc_obj.id),
+            str(getattr(acc_obj, "name", "") or ""),
+            drive_key,
+            weight=get_account_dl2_weight(acc_obj),
+            max_qps=max_q,
+            daily_limit=d_lim,
         )
-        cooling_fallback: tuple[DirectLink, str] | None = None
-        for cand_acc in probe_order:
-            cand_id = int(cand_acc.id)
-            _, cand_fid, cand_is_dir, _, _ = meta_by_account[cand_id]
-            if cand_is_dir:
-                continue
-            cand_key = _make_cache_key(cand_id, cand_fid)
-            hit_link, hit_state = dl2_link_cache.get_with_state(
-                cand_key,
-                consume_prewarm=(not is_head and not from_prewarm),
-            )
-            if hit_link is not None:
-                if not dl2_account_router.is_in_cooldown(cand_id):
+
+    # v2.54.0: 多副本池 / sticky_ip 模式先按客户端 IP 一致性选路再查对应副本热缓存，
+    # 彻底避免 30–50 人并发把 100% 流量钉死在 1 号账号吃满 20 分钟；同观众 Range/Seek 仍 100% 命中同一副本热缓存！
+    if use_sticky_before_cache:
+        accounts = dl2_account_router.order_candidates(
+            drive_key,
+            raw_accounts,
+            strategy=route_strategy,
+            prefer_cached=prefer_cached,
+            cached_ids=cached_hit_ids,
+            file_size_hint=file_size_hint,
+            record_selection=(not from_prewarm),
+            client_ip=eff_client_ip,
+            sticky_key=clean_path,
+        )
+        if not nocache and accounts:
+            top_acc = accounts[0]
+            top_id = int(top_acc.id)
+            _, top_fid, top_is_dir, _, _ = meta_by_account[top_id]
+            if not top_is_dir:
+                hit_link, hit_state = dl2_link_cache.get_with_state(
+                    _make_cache_key(top_id, top_fid),
+                    consume_prewarm=(not is_head and not from_prewarm),
+                )
+                if hit_link is not None:
+                    _record_served(top_acc)
                     return hit_link, hit_state, 0.0, 0.0
-                if cooling_fallback is None:
-                    cooling_fallback = (hit_link, hit_state)
-        if cooling_fallback is not None:
-            return cooling_fallback[0], cooling_fallback[1], 0.0, 0.0
     else:
-        for acc in raw_accounts:
-            dl2_link_cache.evict_account_path(int(acc.id), clean_path)
+        # 传统单号/主备或无 IP 调用：先查未冷却/未超日限额的候选热缓存
+        if not nocache:
+            probe_order = (
+                [a for a in raw_accounts if int(a.id) in cached_hit_ids]
+                + [a for a in raw_accounts if int(a.id) not in cached_hit_ids]
+                if prefer_cached and cached_hit_ids
+                else list(raw_accounts)
+            )
+            cooling_fallback: tuple[DirectLink, str, Any] | None = None
+            for cand_acc in probe_order:
+                cand_id = int(cand_acc.id)
+                _, cand_fid, cand_is_dir, _, _ = meta_by_account[cand_id]
+                if cand_is_dir:
+                    continue
+                cand_key = _make_cache_key(cand_id, cand_fid)
+                hit_link, hit_state = dl2_link_cache.get_with_state(
+                    cand_key,
+                    consume_prewarm=(not is_head and not from_prewarm),
+                )
+                if hit_link is not None:
+                    if not dl2_account_router.is_in_cooldown(cand_id):
+                        _record_served(cand_acc)
+                        return hit_link, hit_state, 0.0, 0.0
+                    if cooling_fallback is None:
+                        cooling_fallback = (hit_link, hit_state, cand_acc)
+            # 仅当池内已无任何健康备选号时才复用冷却号旧热链
+            has_healthy_other = any(not dl2_account_router.is_in_cooldown(int(a.id)) for a in probe_order)
+            if cooling_fallback is not None and not has_healthy_other:
+                _record_served(cooling_fallback[2])
+                return cooling_fallback[0], cooling_fallback[1], 0.0, 0.0
 
-    accounts = dl2_account_router.order_candidates(
-        drive_key,
-        raw_accounts,
-        strategy=route_strategy,
-        prefer_cached=prefer_cached,
-        cached_ids=cached_hit_ids,
-        file_size_hint=file_size_hint,
-        record_selection=(not from_prewarm),
-    )
-    if anchor_aid_present and anchor_target_aid is not None:
-        accounts = [a for a in accounts if int(a.id) == anchor_target_aid] + [
-            a for a in accounts if int(a.id) != anchor_target_aid
-        ]
+        accounts = dl2_account_router.order_candidates(
+            drive_key,
+            raw_accounts,
+            strategy=route_strategy,
+            prefer_cached=prefer_cached,
+            cached_ids=cached_hit_ids,
+            file_size_hint=file_size_hint,
+            record_selection=(not from_prewarm),
+            client_ip=eff_client_ip,
+            sticky_key=clean_path,
+        )
+        # v2.54.0: 签名 ?aid= 锚点在单副本且账号健康时置顶快开；若该号在冷却中或多副本池启用负载均衡，不强钉死该号
+        if (
+            anchor_aid_present
+            and anchor_target_aid is not None
+            and not is_multi_replica_pool
+            and not dl2_account_router.is_in_cooldown(anchor_target_aid)
+        ):
+            accounts = [a for a in accounts if int(a.id) == anchor_target_aid] + [
+                a for a in accounts if int(a.id) != anchor_target_aid
+            ]
+
     account = accounts[0]
-
     account_id = int(account.id)
     candidates, cached_fid, is_dir, cached_size, cached_pick_code = meta_by_account[account_id]
     if is_dir:
-        # 仅当所有候选账号在本地缓存中均明确为目录时才提前 404；尚未建缓存的备选号仍需放行探测
         if all(bool(meta_by_account[int(a.id)][2]) for a in accounts):
             raise Dl2PathNotFoundError("目标路径为目录，非可播放文件")
 
     cache_key: tuple[Any, ...] = _make_cache_key(account_id, cached_fid)
 
     def _resolve_for_single_account(
-        acc: DriveAccount,
+        acc: Any,
         acc_cands: list[str],
         acc_fid: str | None,
         acc_size: int,
@@ -1418,8 +1727,6 @@ def resolve_for_redirect(
         )
 
         with playback_probe_shield.guard_if_probe(drive_key=drive_key, user_agent=user_agent) as is_probe:
-            # v2.50.0 (M-05): 尊重调用方显式 priority_override 及外层更低优先级（如后台伴随镜像 PRIORITY_BACKGROUND），
-            # 绝不把后台任务反覆提升回 PRIORITY_PLAYBACK 抢占真人播放车道。
             if priority_override is not None:
                 prio = int(priority_override)
             elif from_prewarm or is_probe:
@@ -1428,6 +1735,7 @@ def resolve_for_redirect(
                 outer_prio = get_current_drive_priority()
                 prio = outer_prio if outer_prio >= PRIORITY_BACKGROUND else PRIORITY_PLAYBACK
             with drive_op_priority(prio):
+                already_checked = bool(int(acc.id) in meta_by_account and not acc_used_hint)
                 if drive_key == "189":
                     return _resolve_189_link(
                         db,
@@ -1438,6 +1746,8 @@ def resolve_for_redirect(
                         cached_size=int(acc_size or 0),
                         fid_from_hint=acc_used_hint,
                         candidates=acc_cands,
+                        session_bind=session_bind,
+                        meta_already_checked=already_checked,
                     )
                 return _resolve_drive_link(
                     db,
@@ -1453,6 +1763,8 @@ def resolve_for_redirect(
                     quality=eff_quality,
                     quark_download_api=quark_download_api,
                     quark_allow_raw_fallback=quark_allow_raw_fallback,
+                    session_bind=session_bind,
+                    meta_already_checked=already_checked,
                 )
 
     def _do_resolve() -> DirectLink:
@@ -1463,6 +1775,7 @@ def resolve_for_redirect(
         primary_exc: Exception | None = None
         link: DirectLink | None = None
         resolved_account_id = account_id
+        resolved_acc_obj: Any = account
         resolved_fid = str(cached_fid or "")
         primary_used_hint = bool(
             use_anchor_fast_path
@@ -1501,13 +1814,28 @@ def resolve_for_redirect(
                 weight=get_account_dl2_weight(account),
             )
             if _should_evict_adapter_on_error(exc):
-                dl2_adapter_cache.pop(account_id)
+                evict_account_adapter_everywhere(
+                    account_id,
+                    drive_type=str(getattr(account, "drive_type", "") or ""),
+                    account_name=str(getattr(account, "name", "") or ""),
+                )
                 record_dl2_auth_failure(account_id, str(getattr(account, "name", "") or ""), drive_key, str(exc))
-            # v2.35.0 / v2.38.1: 同类型存在备用启用账号时按选路排序依次自动故障切换
-            for backup_acc in accounts[1:]:
+            # v2.54.0 / M-12 故障转移有界保护：
+            # - 若 cached_hit_ids 非空，同样过滤冷却账号并硬上限 [:3]（防 50 副本池死链连撞 50 号风暴）；
+            # - 若 cached_hit_ids 为空，最多盲探 3 个未冷却备选号。
+            if cached_hit_ids:
+                healthy_cached = [
+                    a
+                    for a in accounts[1:]
+                    if int(a.id) in cached_hit_ids and not dl2_account_router.is_in_cooldown(int(a.id))
+                ]
+                failover_candidates = (healthy_cached or [a for a in accounts[1:] if int(a.id) in cached_hit_ids])[:3]
+            else:
+                failover_candidates = [a for a in accounts[1:] if not dl2_account_router.is_in_cooldown(int(a.id))][:3]
+            for backup_acc in failover_candidates:
                 b_id = int(backup_acc.id)
                 b_cands, b_fid, b_is_dir, b_size, b_pc = meta_by_account.get(b_id) or (
-                    _candidate_drive_paths(backup_acc, clean_path),
+                    candidate_drive_paths_from_meta(backup_acc, clean_path),
                     None,
                     False,
                     0,
@@ -1525,6 +1853,7 @@ def resolve_for_redirect(
                         acc_used_hint=False,
                     )
                     resolved_account_id = b_id
+                    resolved_acc_obj = backup_acc
                     resolved_fid = str((link.fid if link else "") or b_fid or "")
                     record_dl2_auth_success(b_id)
                     dl2_account_router.record_outcome(
@@ -1555,7 +1884,11 @@ def resolve_for_redirect(
                         weight=get_account_dl2_weight(backup_acc),
                     )
                     if _should_evict_adapter_on_error(b_exc):
-                        dl2_adapter_cache.pop(b_id)
+                        evict_account_adapter_everywhere(
+                            b_id,
+                            drive_type=str(getattr(backup_acc, "drive_type", "") or ""),
+                            account_name=str(getattr(backup_acc, "name", "") or ""),
+                        )
                         record_dl2_auth_failure(b_id, str(getattr(backup_acc, "name", "") or ""), drive_key, str(b_exc))
                     logger.debug("dl2 failover candidate skipped account_id=%s err=%s", b_id, b_exc)
             if link is None:
@@ -1570,6 +1903,8 @@ def resolve_for_redirect(
                         quark_download_api=quark_download_api,
                         exclude_account_ids=tried_ids,
                         candidate_accounts=accounts,
+                        allowed_drive_keys=norm_allowed_drives,
+                        session_bind=session_bind,
                     )
                     if cas_fb is not None:
                         link = cas_fb
@@ -1589,8 +1924,6 @@ def resolve_for_redirect(
         eff_cache_ttl = float(cache_ttl)
         if link.expires_at > 0:
             eff_cache_ttl = min(eff_cache_ttl, max(5.0, link.expires_at - time.time()))
-        # v2.38.2 P1-1 / v2.50.0 (B-02/M-04): 按实际解析成功的 (account_id, fid) 写缓存键；
-        # 若请求初始无缓存 fid（""），同步写入 "" 槽与实际 fid 槽以便后续同路径命中。
         actual_account_id = int(link.account_id or resolved_account_id)
         actual_fid = str(link.fid or resolved_fid or "").strip()
         actual_cache_key = _make_cache_key(actual_account_id, actual_fid)
@@ -1599,14 +1932,24 @@ def resolve_for_redirect(
             dl2_link_cache.set(_make_cache_key(actual_account_id, ""), link, ttl_seconds=eff_cache_ttl, from_prewarm=from_prewarm)
         if from_prewarm:
             dl2_stats.record_prewarm_populated(1)
+        _record_served(resolved_acc_obj)
         return link
 
+    sf_base_key: tuple[Any, ...] = (
+        cache_key + (("allow", allow_scope),) if allow_scope is not None else cache_key
+    )
     if nocache:
-        link, _shared = dl2_single_flight.do(("nocache",) + cache_key, _do_resolve)
+        link, _shared = dl2_single_flight.do(("nocache",) + sf_base_key, _do_resolve)
         return link, "miss", link.resolve_ms, link.hop_ms
 
-    link, shared = dl2_single_flight.do(cache_key, _do_resolve)
+    link, shared = dl2_single_flight.do(sf_base_key, _do_resolve)
     if shared:
+        # M-12: SingleFlight 跟随者按实际落点 link.account_id 记账，避免故障转移后误记到已失效主号
+        served_acc = next((a for a in accounts if int(a.id) == int(link.account_id or 0)), None)
+        if served_acc is not None:
+            _record_served(served_acc)
+        elif int(link.account_id or 0) <= 0:
+            _record_served(account)
         return link, "hit", 0.0, 0.0
     return link, ("prewarm" if from_prewarm else "miss"), link.resolve_ms, link.hop_ms
 
@@ -1621,6 +1964,7 @@ def resolve_for_redirect_in_fresh_session(
     clean_path: str,
     *,
     user_agent: str = "",
+    client_ip: str = "",
     nocache: bool = False,
     is_head: bool = False,
     quality: str = "",
@@ -1634,27 +1978,30 @@ def resolve_for_redirect_in_fresh_session(
     strict_account_id: int | None = None,
     priority_override: int | None = None,
     exclude_account_ids: Iterable[int] | None = None,
+    allowed_drive_keys: Iterable[str] | None = None,
+    from_prewarm: bool = False,
 ):
-    """在独立短事务中解析直链（支持传入 bind 保持多库/测试引擎隔离，替代路由层裸 SessionLocal）。"""
-    from app.db.session import session_scope
-
-    with session_scope(bind=bind, auto_commit=False) as thread_db:
-        return resolve_for_redirect(
-            thread_db,
-            drive_key,
-            clean_path,
-            user_agent=user_agent,
-            nocache=nocache,
-            is_head=is_head,
-            quality=quality,
-            already_decoded=already_decoded,
-            hint_fid=hint_fid,
-            hint_pick_code=hint_pick_code,
-            hint_account_id=hint_account_id,
-            hint_size=hint_size,
-            hint_sig=hint_sig,
-            hint_trusted=hint_trusted,
-            strict_account_id=strict_account_id,
-            priority_override=priority_override,
-            exclude_account_ids=exclude_account_ids,
-        )
+    """v2.54.0: 彻底解耦 DB 短会话——热缓存命中 0 DB 会话，冷解析仅在毫秒级元数据查表时借用连接，SingleFlight/上游 HTTP 全程零持 DB 连接。"""
+    return resolve_for_redirect(
+        None,
+        drive_key,
+        clean_path,
+        user_agent=user_agent,
+        client_ip=client_ip,
+        nocache=nocache,
+        is_head=is_head,
+        quality=quality,
+        already_decoded=already_decoded,
+        hint_fid=hint_fid,
+        hint_pick_code=hint_pick_code,
+        hint_account_id=hint_account_id,
+        hint_size=hint_size,
+        hint_sig=hint_sig,
+        hint_trusted=hint_trusted,
+        strict_account_id=strict_account_id,
+        priority_override=priority_override,
+        exclude_account_ids=exclude_account_ids,
+        session_bind=bind,
+        allowed_drive_keys=allowed_drive_keys,
+        from_prewarm=from_prewarm,
+    )

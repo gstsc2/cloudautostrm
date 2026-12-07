@@ -26,7 +26,7 @@ const testing = ref(false)
 const testResult = ref<OutboundProxyTestResult | null>(null)
 
 const SCOPE_META: Array<{ key: string; label: string; desc: string }> = [
-  { key: 'drive_api', label: '网盘 API', desc: '夸克/115/天翼等网盘接口' },
+  { key: 'drive_api', label: '网盘 API', desc: '国内网盘与伴随下载默认直连，一般无需勾选' },
   { key: 'tmdb', label: 'TMDB', desc: '影视元数据与海报搜索' },
   { key: 'ai', label: 'AI 识别', desc: '外部大模型兜底接口' },
   { key: 'notify', label: '通知推送', desc: 'Webhook / Web Push 等通知' },
@@ -40,7 +40,7 @@ const form = reactive({
   url: '',
   username: '',
   password: '',
-  scope: ['drive_api', 'tmdb', 'subreq'] as string[],
+  scope: ['tmdb', 'subreq'] as string[],
   no_proxy_text: '',
   timeout_s: 15,
 })
@@ -124,7 +124,7 @@ onMounted(() => void loadConfig())
 <template>
   <div class="space-y-5">
     <SettingCard
-      title="出站代理（F-055）"
+      title="出站代理"
       description="支持 HTTP / SOCKS5 代理、按业务作用域生效，并自动对内网网段（Emby / AI 网关 / 本机）直连放行"
       :icon="Network"
     >
@@ -145,7 +145,7 @@ onMounted(() => void loadConfig())
               <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">代理地址（HTTP / SOCKS5 / SOCKS5H）</label>
               <Input
                 v-model="form.url"
-                placeholder="例如：http://192.168.9.123:7890 或 socks5h://192.168.9.123:7891"
+                placeholder="例如：http://192.168.1.100:7890 或 socks5h://192.168.1.100:7891"
                 :disabled="!canWrite"
               />
               <p class="mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">

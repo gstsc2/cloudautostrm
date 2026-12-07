@@ -8,6 +8,7 @@ class DriveAccountProbeSchedulerSettingOut(BaseModel):
     crontab: str = Field(default="0 4 * * *", max_length=64)
     timezone: str = Field(default="Asia/Shanghai", max_length=64)
     enabled_only: bool = True
+    sign_in_enabled: bool = False
 
 
 class DriveAccountProbeSchedulerSettingUpdateIn(BaseModel):
@@ -15,4 +16,5 @@ class DriveAccountProbeSchedulerSettingUpdateIn(BaseModel):
     crontab: str | None = Field(default=None, max_length=64)
     timezone: str | None = Field(default=None, max_length=64)
     enabled_only: bool | None = None
+    sign_in_enabled: bool | None = None
 

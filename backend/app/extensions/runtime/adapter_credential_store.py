@@ -68,20 +68,24 @@ def persist_adapter_runtime_config(
     owner = f"cred:{os.getpid()}:{threading.get_ident()}"
     try:
         with _persist_lock, SessionLocal() as db:
-            stmt = select(DriveAccount).where(DriveAccount.drive_type == dt)
-            rows = db.execute(stmt).scalars().all()
             account = None
             if name:
-                account = next((row for row in rows if str(row.name or "") == name), None)
-            if account is None and len(rows) == 1:
-                # 未提供账号名（如 cloud189 旧调用约定）时，仅在该类型只有一个账号时才可安全定位
-                account = rows[0]
+                account = db.execute(
+                    select(DriveAccount).where(DriveAccount.drive_type == dt, DriveAccount.name == name).limit(1)
+                ).scalars().first()
+                cand_count = 1 if account is not None else 0
+            else:
+                rows = db.execute(select(DriveAccount).where(DriveAccount.drive_type == dt).limit(2)).scalars().all()
+                cand_count = len(rows)
+                if cand_count == 1:
+                    # 未提供账号名（如 cloud189 旧调用约定）时，仅在该类型只有一个账号时才可安全定位
+                    account = rows[0]
             if account is None:
                 logger.warning(
                     "[credential_store] 未定位到账号，跳过凭证落库 drive_type=%s account=%s candidates=%s",
                     dt,
                     name or "<空>",
-                    len(rows),
+                    cand_count,
                 )
                 return False
 
@@ -176,10 +180,15 @@ def token_refresh_lock_context(
 
     try:
         with SessionLocal() as db:
-            rows = db.execute(select(DriveAccount).where(DriveAccount.drive_type == dt)).scalars().all()
-            account = next((r for r in rows if name and str(r.name or "") == name), None)
-            if account is None and not name and len(rows) == 1:
-                account = rows[0]
+            account = None
+            if name:
+                account = db.execute(
+                    select(DriveAccount).where(DriveAccount.drive_type == dt, DriveAccount.name == name).limit(1)
+                ).scalars().first()
+            else:
+                rows = db.execute(select(DriveAccount).where(DriveAccount.drive_type == dt).limit(2)).scalars().all()
+                if len(rows) == 1:
+                    account = rows[0]
             if account is not None:
                 account_id = int(account.id)
                 try:

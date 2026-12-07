@@ -22,6 +22,26 @@ OUTBOUND_PROXY_CONFIG_KEY = "outbound_proxy"
 
 ALLOWED_SCOPES: tuple[str, ...] = ("drive_api", "tmdb", "ai", "notify", "telegram", "subreq", "juying", "re0")
 
+DOMESTIC_CLOUD_NO_PROXY_DOMAINS: tuple[str, ...] = (
+    ".115.com",
+    ".115cdn.net",
+    ".115cdn.com",
+    ".quark.cn",
+    ".uc.cn",
+    ".189.cn",
+    ".21cn.com",
+    ".wo189.cn",
+    ".139.com",
+    ".baidu.com",
+    ".baidupcs.com",
+    ".123pan.com",
+    ".123pan.cn",
+    ".123684.com",
+    ".alipan.com",
+    ".aliyundrive.com",
+    ".xunlei.com",
+)
+
 DEFAULT_NO_PROXY: list[str] = [
     "127.0.0.1",
     "localhost",
@@ -32,6 +52,7 @@ DEFAULT_NO_PROXY: list[str] = [
     "10.0.0.0/8",
     "172.16.0.0/12",
     ".local",
+    *DOMESTIC_CLOUD_NO_PROXY_DOMAINS,
 ]
 
 DEFAULT_OUTBOUND_PROXY_CONFIG: dict[str, Any] = {
@@ -39,7 +60,7 @@ DEFAULT_OUTBOUND_PROXY_CONFIG: dict[str, Any] = {
     "url": "",
     "username": "",
     "password": "",
-    "scope": ["drive_api", "tmdb", "subreq"],
+    "scope": ["tmdb", "subreq"],
     "no_proxy": list(DEFAULT_NO_PROXY),
     "timeout_s": 15.0,
 }
@@ -81,7 +102,8 @@ def _normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         no_proxy = raw.get("no_proxy")
         if isinstance(no_proxy, list):
             cleaned_np = [str(x).strip() for x in no_proxy if str(x).strip()]
-            data["no_proxy"] = cleaned_np or list(DEFAULT_NO_PROXY)
+            # m-15: 区分显式传入空列表 [] 与未配置（None），不静默回退 DEFAULT_NO_PROXY
+            data["no_proxy"] = cleaned_np
         try:
             timeout_s = float(raw.get("timeout_s", 15.0))
         except (TypeError, ValueError):
@@ -149,7 +171,7 @@ def save_outbound_proxy_config(db: Session, payload: dict[str, Any]) -> dict[str
     if "scope" in payload and isinstance(payload["scope"], list):
         merged["scope"] = [str(s).strip() for s in payload["scope"] if str(s).strip() in ALLOWED_SCOPES]
     if "no_proxy" in payload and isinstance(payload["no_proxy"], list):
-        merged["no_proxy"] = [str(x).strip() for x in payload["no_proxy"] if str(x).strip()] or list(DEFAULT_NO_PROXY)
+        merged["no_proxy"] = [str(x).strip() for x in payload["no_proxy"] if str(x).strip()]
     if "timeout_s" in payload and payload["timeout_s"] is not None:
         merged["timeout_s"] = max(2.0, min(60.0, float(payload["timeout_s"])))
 
@@ -203,10 +225,11 @@ def is_no_proxy_target(target_url: str | None, no_proxy_entries: list[str] | Non
     if not target_url:
         return False
     parsed = urlparse(str(target_url))
-    host = (parsed.hostname or "").strip().lower()
+    # m-15: 去除 FQDN 尾点（如 115.com. / localhost.），防止尾点绕过 no_proxy 白名单
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
         return False
-    entries = no_proxy_entries or DEFAULT_NO_PROXY
+    entries = DEFAULT_NO_PROXY if no_proxy_entries is None else no_proxy_entries
     ip_obj = None
     try:
         ip_obj = ipaddress.ip_address(host)
@@ -214,7 +237,7 @@ def is_no_proxy_target(target_url: str | None, no_proxy_entries: list[str] | Non
         ip_obj = None
 
     for raw_rule in entries:
-        rule = str(raw_rule or "").strip().lower()
+        rule = str(raw_rule or "").strip().lower().rstrip(".")
         if not rule:
             continue
         if rule == "*":
@@ -264,9 +287,15 @@ def build_telegram_proxy_url(
     db: Session | None = None,
     *,
     target_url: str | None = "https://api.telegram.org",
+    enforce_scope: bool = False,
 ) -> str:
-    """统一读取全局「设置 → 出站代理」供 Telegram Bot / MTProto 个人号监控 / TG 通知共用。"""
-    proxies = build_proxies("", target_url=target_url, db=db)
+    """统一读取全局「设置 → 出站代理」供 Telegram Bot / MTProto 个人号监控 / TG 通知共用。
+
+    产品约定（见 OutboundProxySection.vue / test_telegram_unified_proxy.py）：前端代理作用域卡片不单独暴露
+    telegram 复选框，启用全局出站代理后 Telegram 自动复用（仍受 no_proxy 约束）；调用方可显式传
+    enforce_scope=True 强制按 `"telegram" in scope` 过滤。
+    """
+    proxies = build_proxies("telegram" if enforce_scope else "", target_url=target_url, db=db)
     if proxies and proxies.get("https"):
         return str(proxies["https"])
     return ""
@@ -472,6 +501,7 @@ def get_egress_status(db: Session) -> dict[str, Any]:
 __all__ = [
     "ALLOWED_SCOPES",
     "DEFAULT_NO_PROXY",
+    "DOMESTIC_CLOUD_NO_PROXY_DOMAINS",
     "apply_outbound_proxies",
     "build_proxies",
     "build_telegram_proxy_url",

@@ -5,7 +5,10 @@ import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import { RefreshCw, X, Trash2, Timer, Loader2, Copy, Download, HelpCircle } from 'lucide-vue-next'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
+import { TASK_WRITE } from '@/constants/permissions'
+import { useAuthStore } from '@/stores/auth'
 import {
   deleteTMDBCacheItem,
   fetchTMDBCacheItem,
@@ -23,6 +26,9 @@ import { validateCrontab5, validateTimezone } from '@/utils/cron'
 import { parseServerDate } from '@/lib/datetime'
 
 const { toast } = useToast()
+const { confirm: confirmDialog } = useConfirmDialog()
+const auth = useAuthStore()
+const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 
 type MediaType = '' | 'movie' | 'tv'
 type TTLUnit = 'minute' | 'hour' | 'day'
@@ -235,7 +241,13 @@ async function runRefreshLinkedTasks() {
 }
 
 async function runPurge() {
-  if (!confirm(`确认清理冷数据？保留天数：${tools.retentionDays}`)) return
+  const ok = await confirmDialog({
+    title: '确认清理 TMDB 过期冷数据？',
+    description: `将清理超过 ${tools.retentionDays} 天未访问的 TMDB 本地缓存，后续查询时会自动重新拉取。`,
+    confirmText: '确认清理',
+    variant: 'destructive',
+  })
+  if (!ok) return
   tools.purging = true
   try {
     const out = await purgeTMDBCache({ retention_days: tools.retentionDays })
@@ -550,9 +562,9 @@ onMounted(refreshAll)
               <td class="px-3 py-2 text-right">
                 <div class="flex justify-end gap-1">
                   <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" @click.stop="openDrawer(row)">详情</Button>
-                  <Button variant="ghost" size="sm" class="h-7 w-7 p-0" title="强制刷新" @click.stop="refreshRow(row)"><RefreshCw class="h-3.5 w-3.5" /></Button>
-                  <Button variant="ghost" size="sm" class="h-7 w-7 p-0" title="设置 TTL" @click.stop="openTTLDialog(row)"><Timer class="h-3.5 w-3.5" /></Button>
-                  <Button variant="ghost" size="sm" class="h-7 w-7 p-0 text-red-500 hover:text-red-600" title="删除" @click.stop="openDeleteDialog(row)"><Trash2 class="h-3.5 w-3.5" /></Button>
+                  <Button v-if="canWrite" variant="ghost" size="sm" class="h-7 w-7 p-0" title="强制刷新" @click.stop="refreshRow(row)"><RefreshCw class="h-3.5 w-3.5" /></Button>
+                  <Button v-if="canWrite" variant="ghost" size="sm" class="h-7 w-7 p-0" title="设置 TTL" @click.stop="openTTLDialog(row)"><Timer class="h-3.5 w-3.5" /></Button>
+                  <Button v-if="canWrite" variant="ghost" size="sm" class="h-7 w-7 p-0 text-red-500 hover:text-red-600" title="删除" @click.stop="openDeleteDialog(row)"><Trash2 class="h-3.5 w-3.5" /></Button>
                 </div>
               </td>
             </tr>
@@ -586,7 +598,7 @@ onMounted(refreshAll)
           <label class="flex items-center gap-2 text-sm text-[hsl(var(--foreground))]">
             <ToggleSwitch v-model="tools.force" /> 强制刷新
           </label>
-          <Button size="sm" class="h-8 text-xs" :disabled="tools.refreshingLinked" @click="runRefreshLinkedTasks">
+          <Button size="sm" class="h-8 text-xs" :disabled="!canWrite || tools.refreshingLinked" @click="runRefreshLinkedTasks">
             <Loader2 v-if="tools.refreshingLinked" class="mr-1 h-3.5 w-3.5 animate-spin" />
             执行
           </Button>
@@ -602,7 +614,7 @@ onMounted(refreshAll)
             <div class="mb-1 text-xs text-[hsl(var(--muted-foreground))]">保留天数</div>
             <Input v-model.number="tools.retentionDays" type="number" min="1" max="3650" class="h-8 w-28 text-sm" />
           </div>
-          <Button variant="outline" size="sm" class="h-8 text-xs text-red-500 hover:text-red-600" :disabled="tools.purging" @click="runPurge">
+          <Button variant="outline" size="sm" class="h-8 text-xs text-red-500 hover:text-red-600" :disabled="!canWrite || tools.purging" @click="runPurge">
             <Loader2 v-if="tools.purging" class="mr-1 h-3.5 w-3.5 animate-spin" />
             <Trash2 v-else class="mr-1 h-3.5 w-3.5" />
             清理
@@ -643,7 +655,7 @@ onMounted(refreshAll)
             />
           </div>
           <Button variant="outline" size="sm" class="h-8 text-xs" :disabled="quick.loading || !quick.tmdbId" @click="quickQuery">查询</Button>
-          <Button size="sm" class="h-8 text-xs" :disabled="quick.loading || !quick.tmdbId" @click="quickRefresh">强刷</Button>
+          <Button size="sm" class="h-8 text-xs" :disabled="!canWrite || quick.loading || !quick.tmdbId" @click="quickRefresh">强刷</Button>
         </div>
         <div v-if="quick.status" class="mt-3 space-y-1 rounded-lg bg-[hsl(var(--muted))]/40 p-3 text-xs text-[hsl(var(--muted-foreground))]">
           <div>configured：{{ quick.status.configured ? 'true' : 'false' }} / exists：{{ quick.status.exists ? 'true' : 'false' }}</div>
@@ -664,7 +676,7 @@ onMounted(refreshAll)
               按 Crontab 定期增量刷新临期或在播剧集的 TMDB 季集信息，保持追剧日历与连载进度准确，同时避免对已完结冷数据高频请求。
             </p>
           </div>
-          <Button size="sm" class="h-8 shrink-0 text-xs" :disabled="scheduler.saving" @click="saveScheduler">
+          <Button size="sm" class="h-8 shrink-0 text-xs" :disabled="!canWrite || scheduler.saving" @click="saveScheduler">
             <Loader2 v-if="scheduler.saving" class="mr-1 h-3.5 w-3.5 animate-spin" />
             保存
           </Button>
@@ -679,7 +691,7 @@ onMounted(refreshAll)
               <label class="mb-1 flex items-center gap-1 text-sm font-medium text-[hsl(var(--foreground))]">
                 定时表达式（Crontab）
                 <a
-                  href="http://tool.lu/crontab"
+                  href="https://tool.lu/crontab"
                   target="_blank"
                   rel="noopener noreferrer"
                   title="crontab 表达式在线工具（新页面打开）"

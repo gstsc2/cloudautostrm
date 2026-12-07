@@ -15,12 +15,15 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
+import threading
 from typing import Any, Iterable
 from xml.sax.saxutils import escape
 
 import requests
+from requests.adapters import HTTPAdapter
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from urllib3.util.retry import Retry
 
 from app.models.monitor_organize_run import MonitorOrganizePlanItem
 from app.services.media_post.strm import DEFAULT_STRM_ROOT_DIR, load_strm_config_snapshot
@@ -379,21 +382,180 @@ def render_episode_nfo(item: Any, details: dict[str, Any]) -> bytes:
     return _document("episodedetails", [line for line in cleaned if line])
 
 
+_ORIG_REQUESTS_GET = requests.get
+_IMAGE_SESSION_TLS = threading.local()
+_IMAGE_SESSIONS_LOCK = threading.Lock()
+_IMAGE_SESSIONS: set[requests.Session] = set()
+_IMAGE_SESSION_GENERATION = 0
+_IMAGE_MAX_BYTES = 15 * 1024 * 1024
+_IMAGE_MAX_REDIRECTS = 5
+_IMAGE_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
+_IMAGE_CROSS_ORIGIN_STRIP = frozenset({"cookie", "authorization", "referer", "proxy-authorization"})
+
+
+def _get_image_session(proxies: dict[str, Any] | None) -> requests.Session:
+    """线程级长连接 Keep-Alive Session 池（带代际号防跨批复用已关闭 Session）；统一登记供任务结束集中释放。"""
+    proxy_sig = tuple(sorted((str(k), str(v)) for k, v in (proxies or {}).items()))
+    cached_sig = getattr(_IMAGE_SESSION_TLS, "proxy_sig", None)
+    cached_gen = getattr(_IMAGE_SESSION_TLS, "generation", -1)
+    sess = getattr(_IMAGE_SESSION_TLS, "session", None)
+    with _IMAGE_SESSIONS_LOCK:
+        cur_gen = _IMAGE_SESSION_GENERATION
+        still_alive = sess is not None and cached_gen == cur_gen and sess in _IMAGE_SESSIONS
+    if still_alive and cached_sig == proxy_sig:
+        return sess
+    if sess is not None:
+        with _IMAGE_SESSIONS_LOCK:
+            _IMAGE_SESSIONS.discard(sess)
+        try:
+            sess.close()
+        except Exception as exc:
+            logger.debug("close stale image session skipped: %s", exc)
+    sess = requests.Session()
+    retry = Retry(total=1, backoff_factor=0.3, status_forcelist=[500, 502, 503, 504], allowed_methods=["GET"])
+    adapter = HTTPAdapter(max_retries=retry, pool_connections=16, pool_maxsize=16)
+    sess.mount("http://", adapter)
+    sess.mount("https://", adapter)
+    if proxies:
+        sess.proxies.update(proxies)
+    with _IMAGE_SESSIONS_LOCK:
+        gen_now = _IMAGE_SESSION_GENERATION
+        _IMAGE_SESSIONS.add(sess)
+    _IMAGE_SESSION_TLS.session = sess
+    _IMAGE_SESSION_TLS.proxy_sig = proxy_sig
+    _IMAGE_SESSION_TLS.generation = gen_now
+    return sess
+
+
+def close_all_image_sessions() -> int:
+    """M-24 / P1-R11: 刮削批次结束时递增代际号并释放线程池遗留的 requests.Session，杜绝 TCP/FD 泄漏与已关闭 Session 复用。"""
+    global _IMAGE_SESSION_GENERATION
+    with _IMAGE_SESSIONS_LOCK:
+        _IMAGE_SESSION_GENERATION += 1
+        sessions = list(_IMAGE_SESSIONS)
+        _IMAGE_SESSIONS.clear()
+    cur_tls = getattr(_IMAGE_SESSION_TLS, "session", None)
+    if cur_tls is not None:
+        _IMAGE_SESSION_TLS.session = None
+        _IMAGE_SESSION_TLS.proxy_sig = None
+        _IMAGE_SESSION_TLS.generation = -1
+    closed = 0
+    for sess in sessions:
+        try:
+            sess.close()
+            closed += 1
+        except Exception as exc:
+            logger.debug("close image session skipped: %s", exc)
+    return closed
+
+
 def _download_image(url: str, dest: Path, *, overwrite: bool = False, timeout: int = 12) -> str:
-    """下载单张海报/背景图/分集缩略图（自动挂载 tmdb 出站代理）；返回 downloaded / unchanged / failed。"""
+    """下载单张海报/背景图/分集缩略图（手动逐跳 SSRF 校验 + 跨源剥头 + 15 MiB 流式上限 + 长连接复用）；返回 downloaded / unchanged / failed。"""
+    if dest.is_symlink():
+        logger.warning("拒绝写入符号链接图片目标 dest=%s", dest)
+        return "failed"
     if dest.exists() and not overwrite:
         return "unchanged"
     try:
+        from urllib.parse import urljoin
+
+        from app.core.net_safety import is_same_origin, validate_outbound_url
         from app.core.outbound import build_proxies
 
-        proxies = build_proxies("tmdb", target_url=url)
-        resp = requests.get(url, timeout=timeout, proxies=proxies or None)
-        resp.raise_for_status()
-        if not resp.content:
-            return "failed"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(resp.content)
-        return "downloaded"
+        use_session = requests.get is _ORIG_REQUESTS_GET
+        cur_url = str(url or "").strip()
+        cur_headers: dict[str, str] = {}
+
+        for hop in range(_IMAGE_MAX_REDIRECTS + 1):
+            validate_outbound_url(
+                cur_url,
+                allow_private_networks=False,
+                allow_loopback=False,
+                resolve_dns=use_session,
+            )
+            proxies = build_proxies("tmdb", target_url=cur_url)
+            if use_session:
+                sess = _get_image_session(proxies)
+                resp = sess.get(
+                    cur_url,
+                    headers=cur_headers or None,
+                    timeout=timeout,
+                    allow_redirects=False,
+                    stream=True,
+                )
+            else:
+                resp = requests.get(
+                    cur_url,
+                    headers=cur_headers or None,
+                    timeout=timeout,
+                    proxies=proxies or None,
+                    allow_redirects=False,
+                    stream=True,
+                )
+
+            status_code = int(getattr(resp, "status_code", 200) or 200)
+            resp_headers = getattr(resp, "headers", None) or {}
+            if status_code in _IMAGE_REDIRECT_CODES:
+                location = str(resp_headers.get("Location") or resp_headers.get("location") or "").strip()
+                if hasattr(resp, "close"):
+                    try:
+                        resp.close()
+                    except Exception as close_exc:
+                        logger.debug("close redirect image resp skipped: %s", close_exc)
+                if not location or hop >= _IMAGE_MAX_REDIRECTS:
+                    return "failed"
+                next_url = urljoin(cur_url, location)
+                if not is_same_origin(cur_url, next_url):
+                    cur_headers = {
+                        k: v
+                        for k, v in cur_headers.items()
+                        if str(k).strip().lower() not in _IMAGE_CROSS_ORIGIN_STRIP
+                    }
+                cur_url = next_url
+                continue
+
+            try:
+                resp.raise_for_status()
+                raw_cl = resp_headers.get("Content-Length") or resp_headers.get("content-length")
+                if raw_cl:
+                    try:
+                        if int(raw_cl) > _IMAGE_MAX_BYTES:
+                            logger.warning("拒绝超大图片下载 url=%s content_length=%s", cur_url, raw_cl)
+                            return "failed"
+                    except (TypeError, ValueError) as cl_exc:
+                        logger.debug("parse image content-length skipped value=%r: %s", raw_cl, cl_exc)
+
+                if hasattr(resp, "iter_content"):
+                    buf = bytearray()
+                    for chunk in resp.iter_content(chunk_size=16384):
+                        if not chunk:
+                            continue
+                        buf.extend(chunk)
+                        if len(buf) > _IMAGE_MAX_BYTES:
+                            logger.warning("图片响应流超过 15 MiB 安全上限 url=%s", cur_url)
+                            return "failed"
+                    data = bytes(buf)
+                else:
+                    data = bytes(getattr(resp, "content", b"") or b"")
+                    if len(data) > _IMAGE_MAX_BYTES:
+                        logger.warning("图片响应体超过 15 MiB 安全上限 url=%s size=%d", cur_url, len(data))
+                        return "failed"
+            finally:
+                if hasattr(resp, "close"):
+                    try:
+                        resp.close()
+                    except Exception as close_exc:
+                        logger.debug("close image resp skipped: %s", close_exc)
+
+            if not data:
+                return "failed"
+            if dest.is_symlink():
+                return "failed"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            return "downloaded"
+
+        return "failed"
     except Exception as exc:
         logger.debug("下载图片失败 url=%s dest=%s: %s", url, dest, exc)
         return "failed"
@@ -409,15 +571,19 @@ def download_artwork_for_dir(
     episode: int | None = None,
     tmdb_episode: int | None = None,
     episode_stem: str | None = None,
+    stem_prefix: str | None = None,
 ) -> dict[str, int]:
-    """在本地目录补齐 poster.jpg / fanart.jpg（及可选的分集 <stem>-thumb.jpg）。"""
+    """在本地目录补齐 poster.jpg / fanart.jpg（扁平多片传 stem_prefix 写 <stem>-poster.jpg / <stem>-fanart.jpg；可选分集 <stem>-thumb.jpg）。"""
     stats = {"downloaded": 0, "unchanged": 0, "failed": 0}
+    prefix = str(stem_prefix or "").strip()
+    poster_name = f"{prefix}-poster.jpg" if prefix else "poster.jpg"
+    fanart_name = f"{prefix}-fanart.jpg" if prefix else "fanart.jpg"
     poster_url = _tmdb_image_url(details.get("poster_path"), size="w500")
     if poster_url:
-        stats[_download_image(poster_url, dest_dir / "poster.jpg", overwrite=overwrite)] += 1
+        stats[_download_image(poster_url, dest_dir / poster_name, overwrite=overwrite)] += 1
     backdrop_url = _tmdb_image_url(details.get("backdrop_path"), size="w780")
     if backdrop_url:
-        stats[_download_image(backdrop_url, dest_dir / "fanart.jpg", overwrite=overwrite)] += 1
+        stats[_download_image(backdrop_url, dest_dir / fanart_name, overwrite=overwrite)] += 1
     if download_episode_thumb and episode_stem:
         lookup_ep = tmdb_episode
         if lookup_ep is None:
@@ -845,29 +1011,59 @@ def backfill_strm_nfo_and_artwork(
     download_images: bool = True,
     download_episode_thumbs: bool = False,
     strm_root: str | None = None,
+    concurrency: int = 3,
+    tmdb_qps: float = 5.0,
 ) -> dict[str, Any]:
-    """R2-90: 扫描本地 STRM 库，为缺少 NFO 或 poster.jpg/fanart.jpg 的作品目录自动补齐元数据与封面。"""
+    """R2-90 / v2.52.0: 扫描本地 STRM 库，为缺少 NFO 或 poster.jpg/fanart.jpg 的作品目录自动补齐元数据与封面。"""
     from app.services.strm_scrape import scraper
 
-    idx_res = scraper.refresh_index(db, strm_root=strm_root)
+    if not scraper.begin_backfill_progress():
+        return {
+            "ok": False,
+            "already_running": True,
+            "index": {},
+            "scrape": {},
+            "message": "已有 NFO 补全任务正在运行中，请稍候或在设置页查看进度",
+        }
+    ran_scrape = False
     try:
-        db.commit()
-    except Exception:
-        db.rollback()
-    scrape_res = scraper.scrape_items(
-        db,
-        dir_prefix=dir_prefix,
-        mode=mode,
-        download_images=download_images,
-        download_episode_thumbs=download_episode_thumbs,
-        strm_root=strm_root,
-    )
-    try:
-        db.commit()
-    except Exception:
-        db.rollback()
+        idx_res = scraper.refresh_index(db, strm_root=strm_root, report_progress=True)
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+        if idx_res.get("stopped"):
+            scraper.finish_backfill_paused("已安全暂停（索引阶段已停止，下次可直接继续）")
+            return {
+                "ok": True,
+                "stopped": True,
+                "index": idx_res,
+                "scrape": {"ok": True, "stopped": True, "scraped": 0, "skipped": 0, "failed": 0},
+                "message": "已安全暂停（索引阶段已停止）",
+            }
+        ran_scrape = True
+        scrape_res = scraper.scrape_items(
+            db,
+            dir_prefix=dir_prefix,
+            mode=mode,
+            download_images=download_images,
+            download_episode_thumbs=download_episode_thumbs,
+            strm_root=strm_root,
+            concurrency=concurrency,
+            tmdb_qps=tmdb_qps,
+            _lock_preacquired=True,
+        )
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+    except Exception as exc:
+        if not ran_scrape:
+            scraper.abort_backfill_progress(f"NFO 补全异常：{exc}")
+        raise
     return {
         "ok": bool(scrape_res.get("ok", True)),
+        "stopped": bool(scrape_res.get("stopped", False)),
         "index": idx_res,
         "scrape": scrape_res,
         "message": (

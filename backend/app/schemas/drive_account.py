@@ -91,8 +91,48 @@ class DriveAccountOut(BaseModel):
     life_cursor_ts: int | None = None
     life_active_channel: str | None = None
     life_in_web_fallback: bool = False
+    supports_sign_in: bool = False
+    account_group: str = ""
+    dl2_weight: int = 100
+    dl2_max_qps: float = 0.0
+    dl2_daily_redirect_limit: int = 0
+    has_proxy: bool = False
+    proxy_url_masked: str = ""
+    dl2_in_cooldown: bool = False
+    dl2_cooldown_remaining_s: int = 0
+    dl2_daily_redirects: int = 0
+    dl2_quota_exhausted: bool = False
     created_at: datetime
     updated_at: datetime
+
+
+class DriveAccountBatchActionIn(BaseModel):
+    account_ids: list[int] = Field(min_length=1, max_length=200)
+    action: str = Field(min_length=1, max_length=32)  # enable | disable | probe | update_routing | delete
+    priority: int | None = Field(default=None, ge=1, le=999)
+    dl2_weight: int | None = Field(default=None, ge=0, le=100)
+    dl2_max_qps: float | None = Field(default=None, ge=0.0, le=50.0)
+    dl2_daily_redirect_limit: int | None = Field(default=None, ge=0, le=1_000_000)
+    account_group: str | None = Field(default=None, max_length=48)
+    proxy_url: str | None = Field(default=None, max_length=512)
+    clear_proxy: bool = False
+    force_delete: bool = False
+
+
+class DriveAccountBatchImportItemIn(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    drive_type: str = Field(min_length=1, max_length=32)
+    cookie: str | None = Field(default=None, max_length=16384)
+    config: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = True
+    priority: int = Field(default=100, ge=1, le=999)
+    capacity_warning_threshold: int = Field(default=85, ge=50, le=99)
+
+
+class DriveAccountBatchImportIn(BaseModel):
+    items: list[DriveAccountBatchImportItemIn] = Field(min_length=1, max_length=100)
+    skip_existing: bool = True
+    probe_after_import: bool = False
 
 
 class DriveTypeOut(BaseModel):
@@ -102,6 +142,8 @@ class DriveTypeOut(BaseModel):
     config_format: str = "raw"
     default_config: dict[str, Any] = {}
     config_fields: list[dict[str, Any]] = []
+    supports_sign_in: bool = False
+    sign_in_note: str = ""
 
 
 class DriveAccountLsdirCacheRefreshOut(BaseModel):

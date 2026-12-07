@@ -266,7 +266,7 @@ watch(
                 </Badge>
               </div>
               <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
-                对接 115 官方 <code>behavior/detail</code>（ProAPI 主通道 + WebAPI 405 自动容灾）与 <code>calendar/setoption</code>，支持增/移/改/删分类语义落库与 O(1) 直写 STRM（删除同步 STRM：{{ status?.life_delete_sync_strm ? '开' : '关' }}）。
+                对接 115 官方操作动态时间线，支持增/移/改/删分类语义落库与秒级直写 STRM（删除同步 STRM：{{ status?.life_delete_sync_strm ? '开' : '关' }}）。
               </p>
             </div>
             <div class="flex shrink-0 items-center gap-1.5">

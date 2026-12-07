@@ -14,7 +14,6 @@ import {
   ChevronRight,
 } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
-import { SettingCard } from '@/components/ui/setting-card'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import {
   downloadThreeWayReconcileExport,
@@ -29,6 +28,13 @@ import { useAuthStore } from '@/stores/auth'
 import { TASK_WRITE } from '@/constants/permissions'
 import { formatTime } from '@/lib/monitorOrganize'
 import { formatBytes } from '@/lib/capacity'
+
+const props = withDefaults(
+  defineProps<{
+    embedded?: boolean
+  }>(),
+  { embedded: false },
+)
 
 const { toast } = useToast()
 const auth = useAuthStore()
@@ -159,11 +165,11 @@ async function handleRepair(action: 'generate_missing_strm' | 'trash_orphans' | 
 const fiveCards = computed(() => {
   const s = data.value?.summary
   return [
-    { key: 'drive_missing' as DiffTabKey, label: '网盘缺失（缓存有/网盘无）', count: s?.drive_missing_count ?? 0, tone: 'text-rose-600 dark:text-rose-400' },
-    { key: 'drive_extra' as DiffTabKey, label: '网盘新增（网盘有/缓存无）', count: s?.drive_extra_count ?? 0, tone: 'text-indigo-600 dark:text-indigo-400' },
-    { key: 'size_mismatch' as DiffTabKey, label: '文件大小不一致', count: s?.size_mismatch_count ?? 0, tone: 'text-orange-600 dark:text-orange-400' },
-    { key: 'missing_strm' as DiffTabKey, label: '缺 STRM（缓存有/磁盘无）', count: s?.missing_strm_count ?? 0, tone: 'text-sky-600 dark:text-sky-400' },
-    { key: 'orphan_strm' as DiffTabKey, label: '孤儿 STRM（磁盘多余）', count: s?.orphan_strm_count ?? 0, tone: 'text-amber-600 dark:text-amber-400' },
+    { key: 'drive_missing' as DiffTabKey, label: '网盘缺失', fullLabel: '网盘缺失（缓存有/网盘无）', count: s?.drive_missing_count ?? 0, tone: 'text-rose-600 dark:text-rose-400' },
+    { key: 'drive_extra' as DiffTabKey, label: '网盘新增', fullLabel: '网盘新增（网盘有/缓存无）', count: s?.drive_extra_count ?? 0, tone: 'text-indigo-600 dark:text-indigo-400' },
+    { key: 'size_mismatch' as DiffTabKey, label: '大小不一致', fullLabel: '文件大小不一致', count: s?.size_mismatch_count ?? 0, tone: 'text-orange-600 dark:text-orange-400' },
+    { key: 'missing_strm' as DiffTabKey, label: '缺 STRM', fullLabel: '缺 STRM（缓存有/磁盘无）', count: s?.missing_strm_count ?? 0, tone: 'text-sky-600 dark:text-sky-400' },
+    { key: 'orphan_strm' as DiffTabKey, label: '孤儿 STRM', fullLabel: '孤儿 STRM（磁盘多余）', count: s?.orphan_strm_count ?? 0, tone: 'text-amber-600 dark:text-amber-400' },
   ]
 })
 
@@ -221,186 +227,198 @@ onMounted(() => {
 </script>
 
 <template>
-  <SettingCard
-    title="数据库缓存 ↔ 网盘实时清单 ↔ 本地 STRM 三方差集对账"
-    description="【深度全面核对】跨网盘、本地 STRM 与 Emby 找出多出或遗漏的条目（只报告、绝不自动删，耗时相对较长）；日常快速检查坏链请用左侧「死链巡检」"
-    :icon="GitCompareArrows"
+  <div
+    :class="
+      props.embedded
+        ? 'space-y-2.5'
+        : 'rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 shadow-2xs space-y-3'
+    "
   >
-    <div class="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-      <div class="text-[hsl(var(--muted-foreground))]">
-        STRM 根目录：<span class="font-mono text-[hsl(var(--foreground))]">{{ data?.strm_root_dir || '/strm' }}</span>
-        <span v-if="data?.generated_at" class="ml-2">· 更新于 {{ formatTime(data.generated_at) }}</span>
-        <span v-if="data?.drive_scan?.enabled" class="ml-2 text-emerald-600 dark:text-emerald-400">
-          · 已扫 {{ data.drive_scan.account_count }} 账号 / {{ data.drive_scan.scanned_dirs }} 目录 / {{ data.drive_scan.scanned_files }} 文件（{{ (data.drive_scan.duration_ms / 1000).toFixed(1) }}s）
+    <div v-if="!props.embedded" class="flex items-center gap-2.5">
+      <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[hsl(var(--muted)/0.65)] text-[hsl(var(--foreground))]">
+        <GitCompareArrows class="h-4 w-4" />
+      </span>
+      <div class="min-w-0">
+        <div class="text-sm font-semibold text-[hsl(var(--foreground))]">网盘缓存 ↔ 本地 STRM ↔ 外部媒体库三方差集对账</div>
+        <p class="text-[11px] text-[hsl(var(--muted-foreground))]">只读报告，绝不自动删文件；开启网盘实扫可核对实时差集</p>
+      </div>
+    </div>
+
+    <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+      <div class="text-[11px] text-[hsl(var(--muted-foreground))]">
+        根目录：<span class="font-mono text-[hsl(var(--foreground))]">{{ data?.strm_root_dir || '/strm' }}</span>
+        <span v-if="data?.generated_at" class="ml-1.5">· {{ formatTime(data.generated_at) }}</span>
+        <span v-if="data?.drive_scan?.enabled" class="ml-1.5 text-emerald-600 dark:text-emerald-400">
+          · 实扫 {{ data.drive_scan.account_count }} 号 / {{ data.drive_scan.scanned_files }} 文件（{{ (data.drive_scan.duration_ms / 1000).toFixed(1) }}s）
         </span>
       </div>
-      <div class="flex flex-wrap items-center gap-2">
-        <label class="inline-flex items-center gap-1.5 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/30 px-2.5 py-1">
-          <HardDrive class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
-          <span>含网盘实时扫描</span>
+      <div class="flex flex-wrap items-center gap-1.5">
+        <label class="inline-flex items-center gap-1.5 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 px-2 py-1 text-[11px]">
+          <HardDrive class="h-3 w-3 text-[hsl(var(--muted-foreground))]" />
+          <span>含网盘实扫</span>
           <ToggleSwitch v-model="includeDriveScan" :disabled="scanningDrive" />
         </label>
-        <Button size="sm" variant="outline" :disabled="loading || scanningDrive" @click="loadReconcile">
-          <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="loading || scanningDrive ? 'animate-spin' : ''" />
-          {{ scanningDrive ? '扫描中...' : (includeDriveScan ? '开始三方扫描' : '重新对账') }}
+        <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="loading || scanningDrive" @click="loadReconcile">
+          <RefreshCw class="mr-1 h-3 w-3" :class="loading || scanningDrive ? 'animate-spin' : ''" />
+          {{ scanningDrive ? '扫描中...' : (includeDriveScan ? '三方实扫' : '重新对账') }}
         </Button>
-        <Button size="sm" variant="outline" :disabled="exporting || !data" @click="handleExportCsv">
-          <Download class="mr-1.5 h-3.5 w-3.5" />
-          导出 CSV
+        <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="exporting || !data" @click="handleExportCsv">
+          <Download class="mr-1 h-3 w-3" />
+          CSV
         </Button>
       </div>
     </div>
 
-    <div v-if="scanningDrive" class="mb-3 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-700 dark:text-sky-300">
-      {{ jobStatusText || '后台正在执行只读网盘扫描...' }}（可在「运行日志 → 进行中」查看 `module=reconcile` 进度）
+    <div v-if="scanningDrive" class="rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-[11px] text-sky-700 dark:text-sky-300">
+      {{ jobStatusText || '后台正在执行只读网盘扫描...' }}
     </div>
 
-    <div v-if="data?.warnings?.length" class="mb-3 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
-      <div class="font-semibold">对账告警（第三边结果不完整或不可信）：</div>
+    <div v-if="data?.warnings?.length" class="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
+      <div class="font-semibold">对账告警：</div>
       <div v-for="(w, idx) in data.warnings" :key="idx">· {{ w }}</div>
     </div>
 
-    <div v-if="data?.drive_scan?.skipped_accounts?.length" class="mb-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
-      已跳过账号：
+    <div v-if="data?.drive_scan?.skipped_accounts?.length" class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+      已跳过：
       <span v-for="(sk, idx) in data.drive_scan.skipped_accounts" :key="idx" class="mr-2 font-mono">
         {{ sk.account_name }}({{ sk.reason }})
       </span>
     </div>
 
-    <div v-if="data" class="space-y-4">
-      <!-- 5 项核心差集概览卡（可点击切换下方明细表） -->
-      <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+    <div v-if="data" class="space-y-2.5">
+      <!-- 紧凑 5 项差集胶囊行 -->
+      <div class="grid grid-cols-2 gap-1.5 sm:grid-cols-5">
         <button
           v-for="card in fiveCards"
           :key="card.key"
           type="button"
-          class="rounded-xl border p-3 text-left transition-all"
+          class="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left transition cursor-pointer"
           :class="
             activeDiffTab === card.key
-              ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary))]/8 shadow-xs'
-              : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] hover:bg-[hsl(var(--muted))]/35'
+              ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary))]/8'
+              : 'border-[hsl(var(--border))] bg-[hsl(var(--background)/0.6)] hover:bg-[hsl(var(--muted))]/35'
           "
+          :title="card.fullLabel"
           @click="switchDiffTab(card.key)"
         >
-          <div class="text-[11px] text-[hsl(var(--muted-foreground))]">{{ card.label }}</div>
-          <div class="mt-1 text-xl font-bold tabular-nums" :class="card.count > 0 ? card.tone : 'text-emerald-600 dark:text-emerald-400'">
+          <span class="truncate text-[11px] text-[hsl(var(--muted-foreground))]">{{ card.label }}</span>
+          <span class="text-sm font-bold tabular-nums shrink-0" :class="card.count > 0 ? card.tone : 'text-emerald-600 dark:text-emerald-400'">
             {{ card.count }}
-          </div>
+          </span>
         </button>
       </div>
 
-      <!-- 差集明细表（每页 50 条） -->
-      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/20 p-3 space-y-2.5 text-xs">
+      <!-- 差集明细（无差异时仅占单行，不撑大空白框） -->
+      <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/18 px-2.5 py-2 space-y-2 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="font-semibold">
-            {{ fiveCards.find((c) => c.key === activeDiffTab)?.label }}（共 {{ currentRows.length }} 条）
+          <div class="flex items-center gap-1.5 text-[11px]">
+            <CheckCircle2 v-if="!pagedRows.length" class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span class="font-medium text-[hsl(var(--foreground))]">
+              {{ fiveCards.find((c) => c.key === activeDiffTab)?.fullLabel }}（{{ currentRows.length }}）
+            </span>
+            <span
+              v-if="!pagedRows.length"
+              class="text-[hsl(var(--muted-foreground))]"
+            >
+              — {{ !data.drive_scan?.enabled && ['drive_missing', 'drive_extra', 'size_mismatch'].includes(activeDiffTab) ? '需开启「含网盘实扫」核对' : '无差异' }}
+            </span>
           </div>
-          <div class="flex items-center gap-2">
+          <div class="flex items-center gap-1.5">
             <Button
               v-if="activeDiffTab === 'missing_strm' && data.summary.missing_strm_count > 0"
               size="sm"
               variant="outline"
+              class="h-6 px-2 text-[11px]"
               :disabled="!canWrite || Boolean(repairingAction)"
               @click="handleRepair('generate_missing_strm')"
             >
-              <FolderPlus class="mr-1 h-3.5 w-3.5" />
-              {{ repairingAction === 'generate_missing_strm' ? '补生成中...' : '一键补生成 STRM' }}
+              <FolderPlus class="mr-1 h-3 w-3" />
+              {{ repairingAction === 'generate_missing_strm' ? '补生成中...' : '一键补生成' }}
             </Button>
             <Button
               v-if="activeDiffTab === 'orphan_strm' && data.summary.orphan_strm_count > 0"
               size="sm"
               variant="outline"
+              class="h-6 px-2 text-[11px]"
               :disabled="!canWrite || Boolean(repairingAction)"
               @click="handleRepair('trash_orphans')"
             >
-              <Trash2 class="mr-1 h-3.5 w-3.5" />
+              <Trash2 class="mr-1 h-3 w-3" />
               {{ repairingAction === 'trash_orphans' ? '移入中...' : '移入 .trash/' }}
             </Button>
           </div>
         </div>
 
-        <div v-if="!pagedRows.length" class="flex items-center gap-1.5 py-6 justify-center text-emerald-600 dark:text-emerald-400">
-          <CheckCircle2 class="h-4 w-4" />
-          <span v-if="!data.drive_scan?.enabled && ['drive_missing', 'drive_extra', 'size_mismatch'].includes(activeDiffTab)">
-            开启「含网盘实时扫描」后点击扫描以核对网盘真实文件差异
-          </span>
-          <span v-else>当前类别无差异</span>
-        </div>
-
-        <div v-else class="overflow-x-auto rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
-          <table class="w-full text-left text-xs">
-            <thead class="bg-[hsl(var(--muted))]/50 text-[11px] text-[hsl(var(--muted-foreground))]">
+        <div v-if="pagedRows.length" class="max-h-56 overflow-auto rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
+          <table class="w-full text-left text-[11px]">
+            <thead class="sticky top-0 bg-[hsl(var(--muted))]/80 text-[hsl(var(--muted-foreground))]">
               <tr>
-                <th class="px-3 py-2">路径</th>
-                <th class="px-3 py-2 whitespace-nowrap">缓存大小</th>
-                <th class="px-3 py-2 whitespace-nowrap">网盘大小</th>
-                <th class="px-3 py-2">说明</th>
+                <th class="px-2.5 py-1.5">路径</th>
+                <th class="px-2.5 py-1.5 whitespace-nowrap">缓存 / 网盘大小</th>
+                <th class="px-2.5 py-1.5">说明</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="(r, i) in pagedRows" :key="`${r.path}-${i}`" class="border-t border-[hsl(var(--border))]">
-                <td class="max-w-[420px] truncate px-3 py-1.5 font-mono" :title="r.path">{{ r.path }}</td>
-                <td class="px-3 py-1.5 whitespace-nowrap font-mono">{{ r.sizeDb != null ? formatBytes(r.sizeDb) : '—' }}</td>
-                <td class="px-3 py-1.5 whitespace-nowrap font-mono">{{ r.sizeDrive != null ? formatBytes(r.sizeDrive) : '—' }}</td>
-                <td class="px-3 py-1.5 text-[hsl(var(--muted-foreground))]">{{ r.detail }}</td>
+                <td class="max-w-[360px] truncate px-2.5 py-1 font-mono" :title="r.path">{{ r.path }}</td>
+                <td class="px-2.5 py-1 whitespace-nowrap font-mono text-[10.5px]">
+                  {{ r.sizeDb != null ? formatBytes(r.sizeDb) : '—' }} / {{ r.sizeDrive != null ? formatBytes(r.sizeDrive) : '—' }}
+                </td>
+                <td class="px-2.5 py-1 text-[hsl(var(--muted-foreground))]">{{ r.detail }}</td>
               </tr>
             </tbody>
           </table>
         </div>
 
-        <div v-if="totalPages > 1" class="flex items-center justify-end gap-2 text-xs">
-          <Button size="sm" variant="outline" :disabled="page <= 1" @click="page -= 1">
-            <ChevronLeft class="h-3.5 w-3.5" />
+        <div v-if="totalPages > 1" class="flex items-center justify-end gap-1.5 text-[11px]">
+          <Button size="sm" variant="outline" class="h-6 w-6 p-0" :disabled="page <= 1" @click="page -= 1">
+            <ChevronLeft class="h-3 w-3" />
           </Button>
-          <span>第 {{ page }} / {{ totalPages }} 页</span>
-          <Button size="sm" variant="outline" :disabled="page >= totalPages" @click="page += 1">
-            <ChevronRight class="h-3.5 w-3.5" />
+          <span>{{ page }} / {{ totalPages }}</span>
+          <Button size="sm" variant="outline" class="h-6 w-6 p-0" :disabled="page >= totalPages" @click="page += 1">
+            <ChevronRight class="h-3 w-3" />
           </Button>
         </div>
       </div>
 
-      <!-- 外部媒体库刷新水位 -->
-      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/20 p-3 space-y-2 text-xs">
-        <div class="flex items-center justify-between">
-          <span class="font-semibold text-violet-600 dark:text-violet-400">
-            外部媒体库水位（{{ data.targets.length }} 个目标 · 已对齐 {{ data.summary.synced_count }}/{{ data.summary.drive_cache_count }} STRM）
+      <!-- 外部媒体库水位：单行紧凑排布 -->
+      <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/18 px-2.5 py-1.5 text-[11px]">
+        <div class="flex flex-wrap items-center gap-2 min-w-0">
+          <span class="font-medium text-violet-600 dark:text-violet-400 shrink-0">
+            媒体库水位（已对齐 {{ data.summary.synced_count }}/{{ data.summary.drive_cache_count }}）
           </span>
-          <Button
-            v-if="data.targets.length > 0"
-            size="sm"
-            variant="outline"
-            :disabled="!canWrite || Boolean(repairingAction)"
-            @click="handleRepair('refresh_targets')"
-          >
-            <Tv class="mr-1 h-3.5 w-3.5" />
-            {{ repairingAction === 'refresh_targets' ? '刷新中...' : '全部刷新' }}
-          </Button>
-        </div>
-        <div v-if="!data.targets.length" class="flex items-center gap-1.5 py-2 text-[hsl(var(--muted-foreground))]">
-          <AlertTriangle class="h-4 w-4 text-amber-500" />
-          尚未启用外部媒体库（Emby/Plex/飞牛）
-        </div>
-        <div v-else class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-          <div
+          <span v-if="!data.targets.length" class="inline-flex items-center gap-1 text-[hsl(var(--muted-foreground))]">
+            <AlertTriangle class="h-3 w-3 text-amber-500" />
+            未启用外部媒体库
+          </span>
+          <span
             v-for="t in data.targets"
             :key="t.id"
-            class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-2.5 py-1.5"
+            class="inline-flex items-center gap-1.5 rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-2 py-0.5"
+            :title="`上次刷新：${t.last_refreshed_at ? formatTime(t.last_refreshed_at) : '从未刷新'}`"
           >
-            <div class="flex items-center justify-between gap-2">
-              <span class="font-semibold truncate">{{ t.name }} ({{ t.kind }})</span>
-              <span
-                class="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
-                :class="t.pending_count > 0 ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300' : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'"
-              >
-                {{ t.pending_count > 0 ? `待刷 ${t.pending_count}` : '已同步' }}
-              </span>
-            </div>
-            <div class="mt-0.5 text-[10.5px] text-[hsl(var(--muted-foreground))]">
-              上次刷新：{{ t.last_refreshed_at ? formatTime(t.last_refreshed_at) : '从未刷新' }}
-            </div>
-          </div>
+            <span class="font-medium text-[hsl(var(--foreground))]">{{ t.name }}</span>
+            <span class="text-[10px] text-[hsl(var(--muted-foreground))]">({{ t.kind }})</span>
+            <span
+              class="rounded-full px-1.5 py-0 text-[10px] font-semibold"
+              :class="t.pending_count > 0 ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300' : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'"
+            >
+              {{ t.pending_count > 0 ? `待刷 ${t.pending_count}` : '已同步' }}
+            </span>
+          </span>
         </div>
+        <Button
+          v-if="data.targets.length > 0"
+          size="sm"
+          variant="outline"
+          class="h-6 px-2 text-[11px] shrink-0"
+          :disabled="!canWrite || Boolean(repairingAction)"
+          @click="handleRepair('refresh_targets')"
+        >
+          <Tv class="mr-1 h-3 w-3" />
+          {{ repairingAction === 'refresh_targets' ? '刷新中...' : '全部刷新' }}
+        </Button>
       </div>
     </div>
-  </SettingCard>
+  </div>
 </template>

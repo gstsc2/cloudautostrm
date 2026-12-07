@@ -116,7 +116,7 @@ export const appRoutes: RouteRecordRaw[] = [
         path: 'drives/strm',
         name: 'StrmSync',
         component: () => import('@/pages/StrmSyncPage.vue'),
-        meta: { title: 'STRM 同步' },
+        meta: { title: 'STRM 同步', permission: TASK_READ },
       },
       {
         // 库内重整独立页已并入「文件管理 → 批量重整」，旧书签自动跳转
@@ -127,6 +127,14 @@ export const appRoutes: RouteRecordRaw[] = [
         // v2.39.12: 媒体库与刮削补全已归入「系统设置 → 媒体库与刮削补全」，旧书签自动跳转
         path: 'tools/media-targets',
         name: 'MediaTargets',
+        redirect: (to) => ({
+          path: '/settings',
+          query: { section: 'media_library', sub: String(to.query.tab || 'scrape') },
+        }),
+      },
+      {
+        // m-23: 兼容历史 /media-targets 书签跳转
+        path: 'media-targets',
         redirect: (to) => ({
           path: '/settings',
           query: { section: 'media_library', sub: String(to.query.tab || 'scrape') },

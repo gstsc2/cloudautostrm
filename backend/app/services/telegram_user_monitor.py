@@ -269,7 +269,10 @@ def start_user_auth_send_code(
     try:
         phone_code_hash, temp_session = asyncio.run(_send())
     except Exception as exc:
-        raise bad_request("TG_USER_AUTH_FAILED", f"发送 Telegram 登录验证码失败：{exc}") from exc
+        from app.core.net_safety import mask_secrets, scrub_sensitive_text
+
+        safe_err = mask_secrets(scrub_sensitive_text(str(exc), max_len=240))
+        raise bad_request("TG_USER_AUTH_FAILED", f"发送 Telegram 登录验证码失败：{safe_err}") from exc
 
     sid = f"tgauth-{uuid.uuid4().hex[:12]}"
     with _AUTH_LOCK:
@@ -345,7 +348,10 @@ def verify_user_auth_code(
     try:
         final_session, user_info, needs_2fa = asyncio.run(_verify())
     except Exception as exc:
-        raise bad_request("TG_USER_AUTH_FAILED", f"Telegram 登录校验失败：{exc}") from exc
+        from app.core.net_safety import mask_secrets, scrub_sensitive_text
+
+        safe_err = mask_secrets(scrub_sensitive_text(str(exc), max_len=240))
+        raise bad_request("TG_USER_AUTH_FAILED", f"Telegram 登录校验失败：{safe_err}") from exc
 
     if needs_2fa:
         return {"ok": False, "needs_2fa": True, "message": "该账号启用了二步验证（2FA），请输入云端密码后再次提交"}
@@ -413,7 +419,10 @@ def list_user_dialogs(db: Session, *, limit: int = 100) -> list[dict[str, Any]]:
         )
         return dialogs_out
     except Exception as exc:
-        raise bad_request("TG_USER_DIALOGS_FAILED", f"拉取 Telegram 群组/频道列表失败：{exc}") from exc
+        from app.core.net_safety import mask_secrets, scrub_sensitive_text
+
+        safe_err = mask_secrets(scrub_sensitive_text(str(exc), max_len=200))
+        raise bad_request("TG_USER_DIALOGS_FAILED", f"拉取 Telegram 群组/频道列表失败：{safe_err}") from exc
 
 
 def scan_recent_monitored_messages(
@@ -636,7 +645,10 @@ class TelegramUserMonitorManager:
                 with SessionLocal() as db:
                     cfg = _load_raw_user_monitor_config(db)
             except Exception as exc:
-                self._last_error = f"读取配置失败: {exc}"
+                from app.core.net_safety import mask_secrets, scrub_sensitive_text
+
+                safe_err = mask_secrets(scrub_sensitive_text(str(exc), max_len=200))
+                self._last_error = f"读取配置失败: {safe_err}"
                 self._stop.wait(10.0)
                 continue
 
@@ -657,9 +669,12 @@ class TelegramUserMonitorManager:
             try:
                 asyncio.run(self._listen_loop(cfg, active_chats))
             except Exception as exc:
+                from app.core.net_safety import mask_secrets, scrub_sensitive_text
+
+                safe_err = mask_secrets(scrub_sensitive_text(str(exc), max_len=200))
                 self._connected = False
-                self._last_error = f"{type(exc).__name__}: {exc}"
-                logger.warning("telegram user monitor loop error: %s", exc)
+                self._last_error = f"{type(exc).__name__}: {safe_err}"
+                logger.warning("telegram user monitor loop error: %s", safe_err)
                 self._reload_ev.wait(timeout=15.0)
 
     async def _listen_loop(self, cfg: dict[str, Any], active_chats: list[dict[str, Any]]) -> None:
@@ -747,11 +762,16 @@ class TelegramUserMonitorManager:
                 if not client.is_connected():
                     break
         finally:
-            with self._lock:
-                self._active_client = None
-                self._active_loop = None
-            self._connected = False
-            await client.disconnect()
+            # m-18: 断开长驻 MTProto 连接时持 _session_conn_lock，避免与并发短连接产生 AuthKeyDuplicated 竞态
+            await asyncio.to_thread(self._session_conn_lock.acquire)
+            try:
+                with self._lock:
+                    self._active_client = None
+                    self._active_loop = None
+                self._connected = False
+                await client.disconnect()
+            finally:
+                self._session_conn_lock.release()
 
 
 telegram_user_monitor_manager = TelegramUserMonitorManager()
@@ -761,7 +781,8 @@ _TG_RATE_STATE_LOCK = threading.Lock()
 _TG_SEARCH_LOCK = _TG_RATE_STATE_LOCK  # 向后兼容旧引用
 _TG_SEARCH_LAST_AT: float = 0.0
 _TG_SEARCH_FLOOD_UNTIL: float = 0.0
-_TG_PROBE_CACHE: dict[str, Any] = {"ts": 0.0, "result": None}
+# m-18: 按 scope/monitored_count 分键缓存探活结果，避免 scope="all" 污染 scope="monitored"
+_TG_PROBE_CACHE: dict[str, dict[str, Any]] = {}
 
 
 def reset_user_search_rate_state() -> None:
@@ -769,8 +790,7 @@ def reset_user_search_rate_state() -> None:
     with _TG_RATE_STATE_LOCK:
         _TG_SEARCH_LAST_AT = 0.0
         _TG_SEARCH_FLOOD_UNTIL = 0.0
-        _TG_PROBE_CACHE["ts"] = 0.0
-        _TG_PROBE_CACHE["result"] = None
+        _TG_PROBE_CACHE.clear()
     try:
         from app.services.outbound_probe_coordinator import outbound_probe_coordinator
 
@@ -781,6 +801,7 @@ def reset_user_search_rate_state() -> None:
 
 def probe_user_monitor_connectivity(db: Session, *, scope: str = "monitored", force: bool = False) -> dict[str, Any]:
     """v2.50.0 (M-17/UX-10): 真实探测 Telegram 个人号连通性（复用在线长连接或带 60s 缓存轻量 get_me()，彻底告别 0ms 伪绿）。"""
+    global _TG_SEARCH_FLOOD_UNTIL
     import os
 
     t0 = time.monotonic()
@@ -835,8 +856,10 @@ def probe_user_monitor_connectivity(db: Session, *, scope: str = "monitored", fo
                 "error": f"Telegram 触发频率限制退避中（剩余约 {rem}s）",
                 "latency_ms": int((time.monotonic() - t0) * 1000),
             }
-        if not force and _TG_PROBE_CACHE.get("result") is not None and (now_m - float(_TG_PROBE_CACHE.get("ts") or 0.0)) < 60.0:
-            cached = dict(_TG_PROBE_CACHE["result"])
+        probe_cache_key = f"{eff_scope}:{mon_cnt}"
+        cached_slot = _TG_PROBE_CACHE.get(probe_cache_key)
+        if not force and isinstance(cached_slot, dict) and cached_slot.get("result") is not None and (now_m - float(cached_slot.get("ts") or 0.0)) < 60.0:
+            cached = dict(cached_slot["result"])
             cached["cached"] = True
             return cached
 
@@ -863,8 +886,7 @@ def probe_user_monitor_connectivity(db: Session, *, scope: str = "monitored", fo
             "message": f"已就绪（{reuse_txt} · {scope_txt}）",
         }
         with _TG_RATE_STATE_LOCK:
-            _TG_PROBE_CACHE["ts"] = time.monotonic()
-            _TG_PROBE_CACHE["result"] = dict(res)
+            _TG_PROBE_CACHE[f"{eff_scope}:{mon_cnt}"] = {"ts": time.monotonic(), "result": dict(res)}
         return res
     except Exception as exc:
         flood_secs = getattr(exc, "seconds", None)
@@ -891,7 +913,9 @@ def probe_user_monitor_connectivity(db: Session, *, scope: str = "monitored", fo
                 "latency_ms": int((time.monotonic() - t0) * 1000),
                 "error": f"Telegram 触发 FloodWait（{wait_sec}s），已自动退避保护账号",
             }
-        err_s = str(exc)
+        from app.core.net_safety import mask_secrets, scrub_sensitive_text
+
+        err_s = mask_secrets(scrub_sensitive_text(str(exc), max_len=200))
         mode = "session_revoked" if ("失效" in err_s or "AuthKey" in err_s or "Unauthorized" in err_s) else "connect_error"
         return {
             "ok": False,
@@ -1126,4 +1150,7 @@ def search_user_messages(
                 "flood_wait_seconds": wait_sec,
                 "items": [],
             }
-        return {"ok": False, "error": f"Telegram 频道检索失败: {exc}", "items": []}
+        from app.core.net_safety import mask_secrets, scrub_sensitive_text
+
+        safe_err = mask_secrets(scrub_sensitive_text(str(exc), max_len=200))
+        return {"ok": False, "error": f"Telegram 频道检索失败: {safe_err}", "items": []}

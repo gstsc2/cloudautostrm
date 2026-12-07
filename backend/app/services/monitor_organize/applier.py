@@ -98,6 +98,11 @@ def norm_join(base: str, *parts: str) -> str:
     return "/" + joined.lstrip("/")
 
 
+def _is_path_fid(val: str) -> bool:
+    norm = str(val or "").strip().replace("\\", "/")
+    return bool(norm) and (norm.startswith("/") or bool(_RE_WIN_DRIVE.match(norm)))
+
+
 def _derive_renamed_fid(old_fid: str, new_name: str, resp_data: Any) -> str:
     """P0-R1: 推导 rename 后的新 fid（优先采用适配器返回的 data.fid；路径型 fid 缺失返回时自动推导新路径）。"""
     if isinstance(resp_data, dict):
@@ -538,6 +543,15 @@ def _move_to_redundant(
         month = _dt.now().strftime("%Y-%m")
         sub_dir = norm_join(redundant_root, month, rel_dir) if rel_dir else norm_join(redundant_root, month)
 
+    # B-11: 改名前先确认适配器支持 move_files，避免不支持移动的网盘（如 BaiduAdapter）改名后留下 .dup-* 残骸
+    if getattr(adapter, "supports_move", True) is False or not callable(getattr(adapter, "move_files", None)):
+        return ApplyOutcome(
+            status="unsupported",
+            dest_path=sub_dir,
+            message="该网盘不支持移动，请改用转存直落",
+            error="该网盘不支持移动，请改用转存直落",
+        )
+
     red_dir_fid = ensure_dir_path(adapter, sub_dir, dir_cache, create=True)
     if not red_dir_fid:
         return ApplyOutcome(status="skipped", dest_path=sub_dir, message=f"冗余区目录不可用，已跳过并保留源文件：{sub_dir}")
@@ -551,21 +565,39 @@ def _move_to_redundant(
     red_dest = norm_join(sub_dir, dup_name)
 
     move_fid = str(fid)
+    renamed_to_dup = False
     if dup_name != origin_name:
         try:
             r_ren = _call_with_retry(adapter.rename, fid, dup_name, retries=retries)
-            data = r_ren.get("data") if isinstance(r_ren, dict) else None
-            renamed_fid = (data or {}).get("fid") if isinstance(data, dict) else None
-            if renamed_fid:
-                move_fid = str(renamed_fid)
+            ren_code = r_ren.get("code") if isinstance(r_ren, dict) else None
+            if ren_code not in (None, 0):
+                logger.warning("冗余区改名返回非 0（回退原名移动） fid=%s code=%s msg=%s", fid, ren_code, (r_ren or {}).get("message") if isinstance(r_ren, dict) else "")
+                dup_name = origin_name
+                red_dest = norm_join(sub_dir, dup_name)
+            else:
+                data = r_ren.get("data") if isinstance(r_ren, dict) else None
+                move_fid = _derive_renamed_fid(str(fid), dup_name, data)
+                renamed_to_dup = True
         except Exception as exc:
             logger.warning("冗余区改名失败（回退原名移动） fid=%s err=%s", fid, exc)
             dup_name = origin_name
             red_dest = norm_join(sub_dir, dup_name)
 
+    def _rollback_dup_rename() -> None:
+        if not renamed_to_dup:
+            return
+        try:
+            rb_resp = _call_with_retry(adapter.rename, move_fid, origin_name, retries=1)
+            rb_code = rb_resp.get("code") if isinstance(rb_resp, dict) else None
+            if rb_code not in (None, 0):
+                logger.warning("冗余区移动失败后回滚原名返回非 0 fid=%s origin=%s code=%s", move_fid, origin_name, rb_code)
+        except Exception as rb_exc:
+            logger.warning("冗余区移动失败后回滚原名失败 fid=%s origin=%s err=%s", move_fid, origin_name, rb_exc)
+
     try:
         resp = _call_with_retry(adapter.move_files, [move_fid], red_dir_fid, retries=retries)
     except NotImplementedError:
+        _rollback_dup_rename()
         return ApplyOutcome(
             status="unsupported",
             dest_path=red_dest,
@@ -573,17 +605,23 @@ def _move_to_redundant(
             error="该网盘不支持移动，请改用转存直落",
         )
     except Exception as exc:
+        _rollback_dup_rename()
         return ApplyOutcome(status="skipped", dest_path=red_dest, message=f"移入冗余区失败，已保留源文件：{exc}")
     code = resp.get("code") if isinstance(resp, dict) else None
     if code not in (None, 0):
+        _rollback_dup_rename()
         msg = (resp or {}).get("message") if isinstance(resp, dict) else ""
         return ApplyOutcome(status="skipped", dest_path=red_dest, message=f"移入冗余区返回异常（已保留源文件）：code={code} {msg}")
-    # R2-24: 返回移动后文件自身的 fid（供台账 dst_fid 精准还原/清理）
+    # R2-24 / B-11: 返回移动后文件自身的 fid（供台账 dst_fid 与洗版失败回滚精准还原；路径型适配器推导新路径）
     moved_file_fid = move_fid
     if isinstance(resp, dict):
         rdata = resp.get("data")
         if isinstance(rdata, dict) and rdata.get("fid"):
             moved_file_fid = str(rdata["fid"])
+        elif _is_path_fid(move_fid):
+            moved_file_fid = norm_join(red_dir_fid, dup_name) if _is_path_fid(red_dir_fid) else red_dest
+    elif _is_path_fid(move_fid):
+        moved_file_fid = norm_join(red_dir_fid, dup_name) if _is_path_fid(red_dir_fid) else red_dest
     return ApplyOutcome(
         status="redundant",
         dest_path=red_dest,
@@ -844,26 +882,46 @@ def execute_item(
                     if not _delete_fids(adapter, old_fids):
                         return ApplyOutcome(status="skipped", dest_path=dest_path, message="冲突策略 replace 删除旧目标文件失败或适配器不支持 delete，已跳过")
 
-    def _restore_staged_replace_backups() -> None:
+    def _restore_staged_replace_backups() -> tuple[bool, str]:
+        rollback_errors: list[str] = []
         for bak_fid, orig_old_name in staged_replace_backups:
             try:
-                _call_with_retry(adapter.rename, bak_fid, orig_old_name, retries=1)
+                rb_resp = _call_with_retry(adapter.rename, bak_fid, orig_old_name, retries=1)
+                rb_code = rb_resp.get("code") if isinstance(rb_resp, dict) else None
+                if rb_code not in (None, 0):
+                    msg = (rb_resp or {}).get("message") if isinstance(rb_resp, dict) else ""
+                    rollback_errors.append(f"replace 占位恢复返回非 0（code={rb_code} {msg}）")
+                    logger.warning("replace 失败后恢复旧目标返回非 0 fid=%s name=%s code=%s", bak_fid, orig_old_name, rb_code)
             except Exception as rb_old_exc:
+                rollback_errors.append(f"replace 占位恢复异常（{rb_old_exc}）")
                 logger.warning("replace 失败后恢复旧目标失败 fid=%s name=%s err=%s", bak_fid, orig_old_name, rb_old_exc)
         if upgraded_old_backup is not None:
             try:
                 rb_fid = str(upgraded_old_backup["red_fid"])
                 rb_name = str(upgraded_old_backup["orig_name"])
                 r_ren = _call_with_retry(adapter.rename, rb_fid, rb_name, retries=1)
-                r_data = r_ren.get("data") if isinstance(r_ren, dict) else None
-                rb_move_fid = _derive_renamed_fid(rb_fid, rb_name, r_data)
-                _call_with_retry(adapter.move_files, [rb_move_fid], upgraded_old_backup["orig_dir_fid"], retries=1)
+                ren_code = r_ren.get("code") if isinstance(r_ren, dict) else None
+                if ren_code not in (None, 0):
+                    rmsg = (r_ren or {}).get("message") if isinstance(r_ren, dict) else ""
+                    rollback_errors.append(f"旧版改回原名失败（code={ren_code} {rmsg}）")
+                    logger.warning("upgrade 失败后恢复旧版改名返回非 0 red_path=%s code=%s", upgraded_old_backup.get("red_path"), ren_code)
+                else:
+                    r_data = r_ren.get("data") if isinstance(r_ren, dict) else None
+                    rb_move_fid = _derive_renamed_fid(rb_fid, rb_name, r_data)
+                    r_mv = _call_with_retry(adapter.move_files, [rb_move_fid], upgraded_old_backup["orig_dir_fid"], retries=1)
+                    mv_code = r_mv.get("code") if isinstance(r_mv, dict) else None
+                    if mv_code not in (None, 0):
+                        mmsg = (r_mv or {}).get("message") if isinstance(r_mv, dict) else ""
+                        rollback_errors.append(f"旧版移回原目录失败（code={mv_code} {mmsg}）")
+                        logger.warning("upgrade 失败后恢复旧版移回返回非 0 red_path=%s code=%s", upgraded_old_backup.get("red_path"), mv_code)
             except Exception as rb_upg_exc:
+                rollback_errors.append(f"旧版恢复异常（{rb_upg_exc}）")
                 logger.warning(
                     "upgrade 失败后恢复旧版失败 red_path=%s err=%s",
                     upgraded_old_backup.get("red_path"),
                     rb_upg_exc,
                 )
+        return (len(rollback_errors) == 0), "；".join(rollback_errors)
 
     # 先改名再移动：网盘 fid 不变，但本地/百度等路径型适配器改完名路径会变，优先用返回的新 fid 并在缺失时自动推导
     move_fid = str(fid)
@@ -872,13 +930,15 @@ def execute_item(
         try:
             response = _call_with_retry(adapter.rename, fid, final_name, retries=retries)
         except Exception as exc:
-            _restore_staged_replace_backups()
-            return ApplyOutcome(status="failed", dest_path=dest_path, error=f"改名失败（已重试 {retries} 次）：{exc}")
+            rb_ok, rb_err = _restore_staged_replace_backups()
+            suffix = f"；回滚警告：{rb_err}" if not rb_ok else ""
+            return ApplyOutcome(status="failed", dest_path=dest_path, error=f"改名失败（已重试 {retries} 次）：{exc}{suffix}")
         rcode = response.get("code") if isinstance(response, dict) else None
         if rcode not in (None, 0):
-            _restore_staged_replace_backups()
+            rb_ok, rb_err = _restore_staged_replace_backups()
             rmsg = (response or {}).get("message") if isinstance(response, dict) else ""
-            return ApplyOutcome(status="failed", dest_path=dest_path, error=f"改名失败：code={rcode} {rmsg}")
+            suffix = f"；回滚警告：{rb_err}" if not rb_ok else ""
+            return ApplyOutcome(status="failed", dest_path=dest_path, error=f"改名失败：code={rcode} {rmsg}{suffix}")
         data = response.get("data") if isinstance(response, dict) else None
         move_fid = _derive_renamed_fid(str(fid), final_name, data)
         renamed_done = True
@@ -893,35 +953,58 @@ def execute_item(
             )
             if safe_bak_fids and not _delete_fids(adapter, safe_bak_fids):
                 logger.warning("replace 原地落盘后清理旧占位文件未完全成功 dest=%s", dest_path)
+        if upgraded_old_backup is not None:
+            return ApplyOutcome(
+                status="applied",
+                dest_path=dest_path,
+                dest_fid=dir_fid,
+                message=f"智能洗版原地升级成功（{upgrade_cmp_detail}），旧版已移入冗余区：{upgraded_old_backup['red_path']}",
+                old_redundant_path=str(upgraded_old_backup["red_path"] or ""),
+                old_redundant_fid=str(upgraded_old_backup["red_fid"] or ""),
+                old_origin_name=str(upgraded_old_backup["orig_label"] or final_name),
+                old_size=int(upgraded_old_backup["size"] or 0),
+            )
         return ApplyOutcome(status="applied", dest_path=dest_path, dest_fid=dir_fid, message=f"已原地改名为 {final_name}")
 
-    def _rollback_rename_best_effort() -> None:
+    def _rollback_rename_best_effort() -> tuple[bool, str]:
+        errs: list[str] = []
         if renamed_done:
             try:
-                _call_with_retry(adapter.rename, move_fid, origin_name, retries=1)
+                rb_resp = _call_with_retry(adapter.rename, move_fid, origin_name, retries=1)
+                rb_code = rb_resp.get("code") if isinstance(rb_resp, dict) else None
+                if rb_code not in (None, 0):
+                    errs.append(f"原名回滚返回非 0（code={rb_code}）")
+                    logger.warning("移动失败后回滚原名返回非 0 fid=%s origin=%s code=%s", move_fid, origin_name, rb_code)
             except Exception as rb_exc:
+                errs.append(f"原名回滚异常（{rb_exc}）")
                 logger.warning("移动失败后回滚原名失败 fid=%s origin=%s err=%s", move_fid, origin_name, rb_exc)
-        _restore_staged_replace_backups()
+        rb_ok, rb_err = _restore_staged_replace_backups()
+        if not rb_ok and rb_err:
+            errs.append(rb_err)
+        return (len(errs) == 0), "；".join(errs)
 
     try:
         response = _call_with_retry(adapter.move_files, [move_fid], dir_fid, retries=retries)
     except NotImplementedError:
-        _rollback_rename_best_effort()
+        rb_ok, rb_err = _rollback_rename_best_effort()
+        suffix = f"；回滚警告：{rb_err}" if not rb_ok else ""
         return ApplyOutcome(
             status="unsupported",
             dest_path=dest_path,
-            message="该网盘不支持移动，请改用转存直落",
-            error="该网盘不支持移动，请改用转存直落",
+            message=f"该网盘不支持移动，请改用转存直落{suffix}",
+            error=f"该网盘不支持移动，请改用转存直落{suffix}",
         )
     except Exception as exc:
-        _rollback_rename_best_effort()
-        return ApplyOutcome(status="failed", dest_path=dest_path, error=f"移动失败（已重试 {retries} 次）：{exc}")
+        rb_ok, rb_err = _rollback_rename_best_effort()
+        suffix = f"；回滚警告：{rb_err}" if not rb_ok else ""
+        return ApplyOutcome(status="failed", dest_path=dest_path, error=f"移动失败（已重试 {retries} 次）：{exc}{suffix}")
 
     code = response.get("code") if isinstance(response, dict) else None
     if code not in (None, 0):
-        _rollback_rename_best_effort()
+        rb_ok, rb_err = _rollback_rename_best_effort()
+        suffix = f"；回滚警告：{rb_err}" if not rb_ok else ""
         message = (response or {}).get("message") if isinstance(response, dict) else ""
-        return ApplyOutcome(status="failed", dest_path=dest_path, error=f"移动失败：code={code} {message}")
+        return ApplyOutcome(status="failed", dest_path=dest_path, error=f"移动失败：code={code} {message}{suffix}")
 
     # D-43: 移动调用返回成功后核验目标目录是否确实出现该文件，杜绝假成功
     verified, verify_err = verify_move_landed(
@@ -931,8 +1014,9 @@ def execute_item(
         expected_name=final_name,
     )
     if not verified:
-        _rollback_rename_best_effort()
-        return ApplyOutcome(status="failed", dest_path=dest_path, error=verify_err)
+        rb_ok, rb_err = _rollback_rename_best_effort()
+        suffix = f"；回滚警告：{rb_err}" if not rb_ok else ""
+        return ApplyOutcome(status="failed", dest_path=dest_path, error=f"{verify_err}{suffix}")
 
     if staged_replace_backups:
         safe_bak_fids = _filter_safe_backup_fids(
@@ -966,8 +1050,9 @@ def verify_move_landed(
     moved_fid: str,
     expected_name: str,
     retry_delay: float = 0.5,
+    expect_dir: bool = False,
 ) -> tuple[bool, str]:
-    """D-43: 移动后调用目标目录 ls_dir 核验文件是否已落地（覆盖真网盘适配器及显式开启校验的测试适配器）。"""
+    """D-43 / B-05: 移动后调用目标目录 ls_dir 核验文件或目录是否已落地（覆盖真网盘适配器及显式开启校验的测试适配器）。"""
     from app.extensions.adapters.base_adapter import BaseCloudDriveAdapter
 
     if not (isinstance(adapter, BaseCloudDriveAdapter) or bool(getattr(adapter, "verify_move_after_call", False))):
@@ -994,7 +1079,7 @@ def verify_move_landed(
         if not isinstance(entries, list):
             return True, ""
         for entry in entries:
-            if not isinstance(entry, dict) or _entry_is_dir(entry):
+            if not isinstance(entry, dict) or bool(_entry_is_dir(entry)) != bool(expect_dir):
                 continue
             entry_fid = str(entry.get("fid") or entry.get("file_id") or entry.get("id") or "").strip()
             entry_name = _entry_name(entry)
@@ -1003,9 +1088,10 @@ def verify_move_landed(
         if attempt == 0 and retry_delay > 0:
             time.sleep(retry_delay)
 
+    kind_label = "目录" if expect_dir else "文件"
     return (
         False,
-        f"移动后核验失败：目标目录({target_dir_fid})中未找到文件 {want_name or want_fid}（fid={want_fid}），网盘可能未实际执行移动",
+        f"移动后核验失败：目标目录({target_dir_fid})中未找到{kind_label} {want_name or want_fid}（fid={want_fid}），网盘可能未实际执行移动",
     )
 
 

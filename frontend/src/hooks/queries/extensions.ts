@@ -10,10 +10,11 @@ import {
 import { fetchNotificationConfig } from '@/api/notifications'
 import type { DriveAccountLsdirCacheStatus, DriveAccountProbeScheduler } from '@/types/extensions'
 
-export function useDriveAccountsQuery() {
+export function useDriveAccountsQuery(enabled: () => boolean = () => true) {
   return useQuery({
     queryKey: ['drive-accounts'],
     queryFn: () => fetchDriveAccounts(),
+    enabled,
   })
 }
 
@@ -60,9 +61,10 @@ export function useSyncPluginsQuery() {
   })
 }
 
-export function useNotificationsQuery() {
+export function useNotificationsQuery(enabled: () => boolean = () => true) {
   return useQuery({
     queryKey: ['notifications'],
     queryFn: () => fetchNotificationConfig(),
+    enabled,
   })
 }

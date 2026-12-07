@@ -4,8 +4,11 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { RefreshCw, Search, X, Trash2, Eraser, MemoryStick, Loader2 } from 'lucide-vue-next'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
+import { TASK_WRITE } from '@/constants/permissions'
 import { parseServerDate } from '@/lib/datetime'
+import { useAuthStore } from '@/stores/auth'
 import {
   clearInvalidShareLinks,
   clearSharePreviewBatchMemoryCache,
@@ -18,6 +21,9 @@ import {
 import type { InvalidShareLinkListItem, SharePreviewBatchCacheListItem } from '@/types/shareLinkCache'
 
 const { toast } = useToast()
+const { confirm: confirmDialog } = useConfirmDialog()
+const auth = useAuthStore()
+const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 
 type OkFilter = 'all' | 'ok' | 'fail'
 const activeTab = ref<'cache' | 'invalid'>('cache')
@@ -171,7 +177,13 @@ async function runCacheAction(kind: 'expired' | 'history' | 'memory') {
 }
 
 async function handleClearInvalidAll() {
-  if (!confirm('确认清空所有「永久异常 shareurl」？这会影响资源搜索/修复的失效过滤。')) return
+  const ok = await confirmDialog({
+    title: '确认清空全部失效分享链接黑名单？',
+    description: '清空后，资源搜索与自动修复会重新尝试校验此前被标记为失效的链接。',
+    confirmText: '确认清空',
+    variant: 'destructive',
+  })
+  if (!ok) return
   invalid.busy = true
   try {
     const out = await clearInvalidShareLinks({})
@@ -293,7 +305,7 @@ onMounted(() => {
       </div>
 
       <!-- Bulk actions -->
-      <div class="flex flex-wrap justify-end gap-2">
+      <div v-if="canWrite" class="flex flex-wrap justify-end gap-2">
         <Button variant="outline" size="sm" class="h-8 text-xs" :disabled="cache.busy" @click="runCacheAction('memory')">
           <MemoryStick class="mr-1 h-3.5 w-3.5" /> 清空内存缓存
         </Button>
@@ -332,7 +344,7 @@ onMounted(() => {
               <td class="whitespace-nowrap px-3 py-2 text-[hsl(var(--muted-foreground))]">{{ fmtTime(row.expires_at) }}</td>
               <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">{{ row.hit_count ?? 0 }}</td>
               <td class="px-3 py-2 text-right">
-                <Button variant="ghost" size="sm" class="h-7 w-7 p-0 text-red-500 hover:text-red-600" @click="handleDeleteCacheItem(row.shareurl)">
+                <Button v-if="canWrite" variant="ghost" size="sm" class="h-7 w-7 p-0 text-red-500 hover:text-red-600" @click="handleDeleteCacheItem(row.shareurl)">
                   <Trash2 class="h-3.5 w-3.5" />
                 </Button>
               </td>
@@ -368,7 +380,7 @@ onMounted(() => {
           <X class="mr-1 h-3 w-3" /> 清除筛选
         </Button>
         <div class="flex-1" />
-        <Button variant="outline" size="sm" class="h-8 text-xs text-red-500 hover:text-red-600" :disabled="invalid.busy" @click="handleClearInvalidAll">
+        <Button v-if="canWrite" variant="outline" size="sm" class="h-8 text-xs text-red-500 hover:text-red-600" :disabled="invalid.busy" @click="handleClearInvalidAll">
           <Loader2 v-if="invalid.busy" class="mr-1 h-3.5 w-3.5 animate-spin" />
           <Trash2 v-else class="mr-1 h-3.5 w-3.5" />
           清空全部
@@ -398,7 +410,7 @@ onMounted(() => {
               <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">{{ row.hit_count ?? 0 }}</td>
               <td class="whitespace-nowrap px-3 py-2 text-[hsl(var(--muted-foreground))]">{{ fmtTime(row.updated_at) }}</td>
               <td class="px-3 py-2 text-right">
-                <Button variant="ghost" size="sm" class="h-7 w-7 p-0 text-red-500 hover:text-red-600" @click="handleDeleteInvalidItem(row.shareurl)">
+                <Button v-if="canWrite" variant="ghost" size="sm" class="h-7 w-7 p-0 text-red-500 hover:text-red-600" @click="handleDeleteInvalidItem(row.shareurl)">
                   <Trash2 class="h-3.5 w-3.5" />
                 </Button>
               </td>

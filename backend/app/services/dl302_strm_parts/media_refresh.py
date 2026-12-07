@@ -139,9 +139,16 @@ def refresh_media_for_strm_dirty_dirs(
     root_depth = 0 if root_norm == "/" else root_norm.count("/")
     batch_cap = max(1, int(max_dirs or DEFAULT_MAX_DIRTY_DIRS))
 
-    # 绝不上卷到 root_norm；Deleted 更严格保留至少 root_depth + 2（禁止对 /strm 或 /strm/<账号> 发 Deleted）
+    # 绝不上卷到 root_norm；Deleted 更严格保留至少 root_depth + 2，且禁止将批量删除上卷合并到未删除的分类父目录（由下方分批发送承载）
     created_abs = collapse_dirty_dirs(root_norm, changed_dirs or (), max_dirs=batch_cap, allow_root=False, min_depth_offset=1)
-    removed_abs_raw = collapse_dirty_dirs(root_norm, removed_dirs or (), max_dirs=batch_cap, allow_root=False, min_depth_offset=2)
+    removed_list = list(removed_dirs or ())
+    removed_abs_raw = collapse_dirty_dirs(
+        root_norm,
+        removed_list,
+        max_dirs=max(batch_cap, len(removed_list) + 1),
+        allow_root=False,
+        min_depth_offset=2,
+    )
     created_set = set(created_abs)
     deleted_only_abs = [
         p

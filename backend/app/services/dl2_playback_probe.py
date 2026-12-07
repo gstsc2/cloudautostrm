@@ -52,12 +52,14 @@ _MAX_PROBE_REDIRECT_HOPS = 5
 _PROBE_RANGE_BYTES = 1024
 _DL_ROUTE_RE = re.compile(r"^/dl2?/([^/]+)/(.+)$", re.IGNORECASE)
 _SECRET_KV_RE = re.compile(
-    r"(?i)(token|cookie|password|secret|authorization|access_token|refresh_token|sig|key)=[^&\s;]+"
+    r"(?i)(?<![A-Za-z0-9_])(token|cookie|password|secret|authorization|access_token|refresh_token|sig|signature|auth_key|edge_ticket|ticket|sign|key|k|t|u|s)=[^&\s;]+"
 )
 
 
 def _scrub_text(raw: Any, *, limit: int = 220) -> str:
-    text = str(raw or "").strip()
+    from app.core.net_safety import mask_url_credentials
+
+    text = mask_url_credentials(str(raw or "").strip())
     if not text:
         return ""
     return _SECRET_KV_RE.sub(r"\1=***", text)[:limit]
@@ -191,11 +193,14 @@ def _safe_probe_upstream(
     headers: dict[str, str],
     drive_key: str,
     timeout: float = 10.0,
+    proxy_url: str = "",
 ) -> dict[str, Any]:
     """手动逐跳 SSRF 校验 + 天翼/夸克/UC HEAD-403 自动降级 GET Range: bytes=0-1023 探活。"""
     t0 = time.monotonic()
     cur_url = str(url or "").strip()
     cur_headers = {k: v for k, v in (headers or {}).items() if k and v}
+    eff_proxy = str(proxy_url or "").strip()
+    req_proxies = {"http": eff_proxy, "https": eff_proxy} if eff_proxy else None
     initial_origin = ""
     try:
         p0 = urlsplit(cur_url)
@@ -219,14 +224,15 @@ def _safe_probe_upstream(
                 for sensitive in ("Cookie", "cookie", "Authorization", "authorization", "Referer", "referer"):
                     req_hdrs.pop(sensitive, None)
             last_host = (p_cur.hostname or "").strip().lower()
-            with requests.request(
-                method,
-                hop_url,
-                headers=req_hdrs,
-                allow_redirects=False,
-                stream=(method == "GET"),
-                timeout=(min(5.0, timeout), timeout),
-            ) as resp:
+            req_kwargs: dict[str, Any] = {
+                "headers": req_hdrs,
+                "allow_redirects": False,
+                "stream": (method == "GET"),
+                "timeout": (min(5.0, timeout), timeout),
+            }
+            if req_proxies is not None:
+                req_kwargs["proxies"] = req_proxies
+            with requests.request(method, hop_url, **req_kwargs) as resp:
                 status = int(resp.status_code)
                 if status in (301, 302, 303, 307, 308):
                     loc = str(resp.headers.get("Location") or "").strip()
@@ -409,12 +415,17 @@ def collect_playback_diagnostics_hints(
             fix_label="检查网盘凭据",
         )
     probe_shield_snap = stats.get("probe_shield") if isinstance(stats.get("probe_shield"), dict) else playback_probe_shield.stats()
-    if int(probe_shield_snap.get("throttled_total") or 0) > 0:
+    throttled_probe_count = int(
+        probe_shield_snap.get("throttled_probe_requests")
+        or probe_shield_snap.get("throttled_total")
+        or 0
+    )
+    if throttled_probe_count > 0:
         _add(
             "PROBE_SHIELD_ACTIVE",
             "info",
             "Emby 扫库防抖护盾已生效拦截",
-            f"累计平滑延后 {probe_shield_snap.get('throttled_total')} 次批量扫库探测，优先保障了实时观影请求免受 115 风控。",
+            f"累计平滑延后 {throttled_probe_count} 次批量扫库探测，优先保障了实时观影请求免受 115 风控。",
             fix_route="/logs?tab=playback",
             fix_label="查看播放统计",
         )
@@ -486,7 +497,7 @@ def collect_playback_diagnostics_hints(
 
 
 def probe_playback_chain(
-    db: Session,
+    db: Session | None,
     *,
     strm_rel_path: str | None = None,
     url: str | None = None,
@@ -498,11 +509,29 @@ def probe_playback_chain(
     mode: str = "",
     nocache: bool = True,
     probe_upstream: bool = True,
+    session_bind: Any = None,
 ) -> dict[str, Any]:
-    """执行完整 302 播放链端到端探针（零 Cookie/内部账号名泄露，后台低优先级执行）。"""
+    """执行完整 302 播放链端到端探针（零 Cookie/内部账号名泄露，后台低优先级执行，M-10 解耦 DB 与网络 I/O）。"""
+    from app.db.session import engine as _default_engine, session_scope
+    from app.services.dl2_redirect_parts.pool_cache import build_account_play_meta
+
     t_total = time.monotonic()
-    dl302_cfg = load_dl302_config(get_or_create_dl302_setting(db))
-    pb_opts = dl2_redirect.get_dl2_playback_options(db)
+
+    def _run_short_db(fn: Any) -> Any:
+        if db is not None:
+            return fn(db)
+        if session_bind is not None:
+            with Session(session_bind) as tmp_db:
+                return fn(tmp_db)
+        with session_scope(auto_commit=False) as tmp_db:
+            return fn(tmp_db)
+
+    dl302_cfg, pb_opts = _run_short_db(
+        lambda s: (
+            load_dl302_config(get_or_create_dl302_setting(s)),
+            dl2_redirect.get_dl2_playback_options(s),
+        )
+    )
 
     stage1: dict[str, Any] = {
         "input_kind": "explicit",
@@ -553,7 +582,7 @@ def probe_playback_chain(
             "stage3_resolve": {"skipped": True},
             "stage4_upstream": {"skipped": True},
         }
-        result["hints"] = collect_playback_diagnostics_hints(db, probe_result=result)
+        result["hints"] = _run_short_db(lambda s: collect_playback_diagnostics_hints(s, probe_result=result))
         return result
 
     stage1["ok"] = True
@@ -569,7 +598,7 @@ def probe_playback_chain(
         "used_signed_anchor": bool(verified_anchor.get("fid") or verified_anchor.get("pc")),
     }
 
-    # Stage 3: 后台低优先级直链解析
+    # Stage 3: 后台低优先级直链解析（当 db is None 时走短会话工厂，零持连接执行网络 I/O）
     stage3: dict[str, Any] = {"ok": False}
     stage4: dict[str, Any] = {"skipped": not probe_upstream}
     resolved_link = None
@@ -578,10 +607,7 @@ def probe_playback_chain(
         eff_quality = resolve_effective_quark_quality(drive_key, pb_opts, client_ip=client_ip)
 
     try:
-        link, cache_state, resolve_ms, hop_ms = dl2_redirect.resolve_for_redirect(
-            db,
-            drive_key,
-            clean_path,
+        resolve_kwargs = dict(
             user_agent=user_agent,
             nocache=bool(nocache),
             is_head=False,
@@ -594,6 +620,20 @@ def probe_playback_chain(
             already_decoded=True,
             priority_override=PRIORITY_BACKGROUND,
         )
+        if db is not None:
+            link, cache_state, resolve_ms, hop_ms = dl2_redirect.resolve_for_redirect(
+                db,
+                drive_key,
+                clean_path,
+                **resolve_kwargs,
+            )
+        else:
+            link, cache_state, resolve_ms, hop_ms = dl2_redirect.resolve_for_redirect_in_fresh_session(
+                session_bind or _default_engine,
+                drive_key,
+                clean_path,
+                **resolve_kwargs,
+            )
         resolved_link = link
         eff_transport = link.mode
         transport_reason = "drive_default"
@@ -621,7 +661,8 @@ def probe_playback_chain(
             "cache_state": cache_state,
             "resolve_ms": round(float(resolve_ms), 2),
             "hop_ms": round(float(hop_ms), 2),
-            "expires_in": max(0, int(link.expires_at - time.monotonic())),
+            # M-14: DirectLink.expires_at 为 Unix epoch（time.time()），修复此前混减 time.monotonic() 导致天文数字
+            "expires_in": max(0, int(link.expires_at - time.time())),
             "api_source": str(getattr(link, "api_source", "") or ""),
             "quality": str(getattr(link, "quality", "") or ""),
             "upstream_host": _extract_host_safe(link.url),
@@ -644,15 +685,25 @@ def probe_playback_chain(
             "error": _scrub_text(f"{type(exc).__name__}: {exc}"),
         }
 
-    # Stage 4: 安全上游探活
+    # Stage 4: 安全上游探活（完全脱离 DB 连接，并自动尊重命中的单账号出口代理）
     if probe_upstream and resolved_link is not None:
         up_hdrs = {k: v for k, v in (resolved_link.upstream_headers or ()) if k and v}
         if user_agent and not any(k.lower() == "user-agent" for k in up_hdrs):
             up_hdrs["User-Agent"] = user_agent
+        acc_proxy_url = ""
+        if int(getattr(resolved_link, "account_id", 0) or 0) > 0:
+            try:
+                acc_id = int(resolved_link.account_id)
+                acc_row = _run_short_db(lambda s: s.get(DriveAccount, acc_id))
+                if acc_row is not None:
+                    acc_proxy_url = build_account_play_meta(acc_row).proxy_url
+            except Exception as px_exc:
+                logger.debug("probe account proxy lookup skipped: %s", px_exc)
         stage4 = _safe_probe_upstream(
             resolved_link.url,
             headers=up_hdrs,
             drive_key=drive_key,
+            proxy_url=acc_proxy_url,
         )
 
     overall_ok = bool(stage1.get("ok") and stage3.get("ok") and (not probe_upstream or stage4.get("ok")))
@@ -666,7 +717,7 @@ def probe_playback_chain(
         "stage3_resolve": stage3,
         "stage4_upstream": stage4,
     }
-    result["hints"] = collect_playback_diagnostics_hints(db, probe_result=result)
+    result["hints"] = _run_short_db(lambda s: collect_playback_diagnostics_hints(s, probe_result=result))
     return result
 
 

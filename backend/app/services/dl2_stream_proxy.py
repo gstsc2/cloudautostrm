@@ -23,10 +23,13 @@ import re
 import threading
 import time
 from typing import Any, AsyncIterator, Callable
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from fastapi import Request
 from fastapi.responses import Response, StreamingResponse
+
+from app.core.net_safety import mask_url_credentials, validate_outbound_url
 
 logger = logging.getLogger(__name__)
 
@@ -227,36 +230,152 @@ range_block_cache = _RangeBlockCache()
 
 _async_client_lock = threading.Lock()
 _async_client: httpx.AsyncClient | None = None
+_proxy_async_clients: OrderedDict[str, httpx.AsyncClient] = OrderedDict()
+_retired_proxy_clients: list[tuple[float, httpx.AsyncClient]] = []
+_MAX_PROXY_ASYNC_CLIENTS = 32
+_EVICTED_CLIENT_GRACE_SEC = 120.0
+_MAX_STREAM_REDIRECT_HOPS = 5
+
+
+def _build_stream_async_client(*, proxy_url: str = "") -> httpx.AsyncClient:
+    parallel = get_proxy_parallel()
+    kwargs: dict[str, Any] = {
+        # M-14: 禁止 httpx 自动跟跳，统一走 _send_with_safe_redirects 手动逐跳 SSRF 校验与跨源剥头
+        "follow_redirects": False,
+        "timeout": httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0),
+        "limits": httpx.Limits(
+            max_connections=max(64, parallel * 16),
+            max_keepalive_connections=max(32, parallel * 8),
+            keepalive_expiry=60.0,
+        ),
+    }
+    if proxy_url:
+        kwargs["proxy"] = proxy_url
+    return httpx.AsyncClient(**kwargs)
 
 
 def _get_async_client() -> httpx.AsyncClient:
     global _async_client
     with _async_client_lock:
         if _async_client is None or _async_client.is_closed:
-            parallel = get_proxy_parallel()
-            _async_client = httpx.AsyncClient(
-                follow_redirects=True,
-                timeout=httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0),
-                limits=httpx.Limits(
-                    max_connections=max(64, parallel * 16),
-                    max_keepalive_connections=max(32, parallel * 8),
-                    keepalive_expiry=60.0,
-                ),
-            )
+            _async_client = _build_stream_async_client()
         return _async_client
 
 
+def _get_async_client_for_proxy(proxy_url: str = "") -> httpx.AsyncClient:
+    clean_proxy = str(proxy_url or "").strip()
+    if not clean_proxy:
+        return _get_async_client()
+    with _async_client_lock:
+        existing = _proxy_async_clients.get(clean_proxy)
+        if existing is not None and not existing.is_closed:
+            _proxy_async_clients.move_to_end(clean_proxy)
+            return existing
+        client = _build_stream_async_client(proxy_url=clean_proxy)
+        _proxy_async_clients[clean_proxy] = client
+        _proxy_async_clients.move_to_end(clean_proxy)
+        while len(_proxy_async_clients) > _MAX_PROXY_ASYNC_CLIENTS:
+            _, evicted = _proxy_async_clients.popitem(last=False)
+            # P1-R8: 延迟关闭被 LRU 驱逐的代理客户端，防止强关正在流式传输中的在途响应
+            _retired_proxy_clients.append((time.monotonic() + _EVICTED_CLIENT_GRACE_SEC, evicted))
+        now_m = time.monotonic()
+        due_close = [c for exp, c in _retired_proxy_clients if now_m >= exp]
+        if due_close:
+            _retired_proxy_clients[:] = [(exp, c) for exp, c in _retired_proxy_clients if now_m < exp]
+            for old_c in due_close:
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(old_c.aclose())
+                except RuntimeError as exc:
+                    logger.debug("retired proxy async client close deferred: %s", exc)
+        return client
+
+
+def _should_resolve_dns_for_client(client: Any) -> bool:
+    if not isinstance(client, httpx.AsyncClient):
+        return False
+    transport = getattr(client, "_transport", None)
+    if isinstance(transport, httpx.MockTransport):
+        return False
+    return True
+
+
+def _strip_cross_origin_headers(headers: dict[str, str]) -> dict[str, str]:
+    sensitive = {"cookie", "authorization", "referer"}
+    return {k: v for k, v in headers.items() if str(k).lower() not in sensitive}
+
+
+async def _send_with_safe_redirects(
+    client: Any,
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    stream: bool = False,
+    max_hops: int = _MAX_STREAM_REDIRECT_HOPS,
+) -> httpx.Response:
+    """M-14: 手动逐跳 SSRF 校验（禁止内网/回环/元数据）+ 跨源跳转剥离 Cookie/Authorization/Referer。"""
+    cur_url = str(url or "").strip()
+    cur_method = str(method or "GET").upper()
+    cur_headers = dict(headers or {})
+    resolve_dns = _should_resolve_dns_for_client(client)
+    p0 = urlsplit(cur_url)
+    initial_origin = f"{p0.scheme.lower()}://{p0.netloc.lower()}" if p0.scheme and p0.netloc else ""
+
+    for _hop in range(max(0, int(max_hops)) + 1):
+        validate_outbound_url(
+            cur_url,
+            allow_private_networks=False,
+            allow_loopback=False,
+            resolve_dns=resolve_dns,
+        )
+        p_cur = urlsplit(cur_url)
+        cur_origin = f"{p_cur.scheme.lower()}://{p_cur.netloc.lower()}" if p_cur.scheme and p_cur.netloc else ""
+        hop_headers = (
+            _strip_cross_origin_headers(cur_headers)
+            if (initial_origin and cur_origin and cur_origin != initial_origin)
+            else dict(cur_headers)
+        )
+        if stream:
+            req_obj = client.build_request(cur_method, cur_url, headers=hop_headers)
+            resp = await client.send(req_obj, stream=True)
+        else:
+            resp = await client.request(cur_method, cur_url, headers=hop_headers)
+
+        status_code = int(getattr(resp, "status_code", 0) or 0)
+        if status_code in (301, 302, 303, 307, 308):
+            loc = str(resp.headers.get("location") or resp.headers.get("Location") or "").strip()
+            if not loc:
+                return resp
+            if callable(getattr(resp, "aclose", None)):
+                try:
+                    await resp.aclose()
+                except Exception as close_exc:
+                    logger.debug("dl2 stream redirect close intermediate resp skipped: %s", close_exc)
+            cur_url = urljoin(cur_url, loc)
+            if status_code == 303 and cur_method != "HEAD":
+                cur_method = "GET"
+            continue
+        return resp
+    raise ValueError(f"upstream redirect hops exceeded ({max_hops})")
+
+
 async def shutdown_stream_proxy_client() -> None:
-    """P1-3 (M-16): 优雅停机钩子——锁内置 None 后锁外异步关闭流式代理共享 AsyncClient。"""
+    """P1-3 (M-16): 优雅停机钩子——锁内置 None 后锁外异步关闭流式代理共享 AsyncClient 与单账号代理池。"""
     global _async_client
     with _async_client_lock:
         client = _async_client
         _async_client = None
-    if client is not None and not client.is_closed:
-        try:
-            await client.aclose()
-        except Exception as exc:
-            logger.debug("shutdown dl2_stream_proxy async client ignored: %s", exc)
+        proxy_clients = list(_proxy_async_clients.values())
+        _proxy_async_clients.clear()
+        retired_clients = [c for _exp, c in _retired_proxy_clients]
+        _retired_proxy_clients.clear()
+    for c in [client, *proxy_clients, *retired_clients]:
+        if c is not None and not c.is_closed:
+            try:
+                await c.aclose()
+            except Exception as exc:
+                logger.debug("shutdown dl2_stream_proxy async client ignored: %s", exc)
 
 
 def is_head_or_tail_range(content_range: str | None, content_length: int) -> bool:
@@ -447,7 +566,7 @@ async def _iter_parallel_windowed_segments(
                 clean_path[:120],
                 win_start,
                 win_end,
-                seg_exc,
+                mask_url_credentials(str(seg_exc)),
             )
             return None
 
@@ -565,8 +684,13 @@ async def _proxy_windowed_stream_response(
     async def _open_segment(s: int, e: int, *, allow_refresh: bool = True) -> httpx.Response:
         nonlocal cur_url, cur_base_headers, refresh_attempt_epoch, last_refresh_ok
         seen_attempt = refresh_attempt_epoch
-        req_obj = client.build_request("GET", cur_url, headers=_build_win_headers(s, e))
-        resp: httpx.Response | None = await client.send(req_obj, stream=True)
+        resp: httpx.Response | None = await _send_with_safe_redirects(
+            client,
+            "GET",
+            cur_url,
+            headers=_build_win_headers(s, e),
+            stream=True,
+        )
         retry_resp: httpx.Response | None = None
         try:
             if resp.status_code in (401, 403, 412):
@@ -582,7 +706,7 @@ async def _proxy_windowed_stream_response(
                                         "dl2 windowed proxy refresh upstream failed drive=%s path=%s err=%s",
                                         drive_key,
                                         clean_path[:120],
-                                        refresh_exc,
+                                        mask_url_credentials(str(refresh_exc)),
                                     )
                                     new_url, new_hdrs = "", ()
                                 refresh_attempt_epoch += 1
@@ -595,8 +719,13 @@ async def _proxy_windowed_stream_response(
                             refreshed_ok = bool(last_refresh_ok and refresh_attempt_epoch > seen_attempt)
                         if refreshed_ok:
                             range_block_cache.record_refresh_retry(failed=False)
-                            retry_req = client.build_request("GET", cur_url, headers=_build_win_headers(s, e))
-                            retry_resp = await client.send(retry_req, stream=True)
+                            retry_resp = await _send_with_safe_redirects(
+                                client,
+                                "GET",
+                                cur_url,
+                                headers=_build_win_headers(s, e),
+                                stream=True,
+                            )
                             # v2.38.2 P1-3 + P2-2 (M-19): 新流建立后安全关闭旧流；关闭旧流异常绝不影响返回新流
                             old_resp = resp
                             resp = None
@@ -620,7 +749,7 @@ async def _proxy_windowed_stream_response(
                             "dl2 windowed proxy retry upstream failed drive=%s path=%s err=%s",
                             drive_key,
                             clean_path[:120],
-                            retry_exc,
+                            mask_url_credentials(str(retry_exc)),
                         )
                         if resp is None:
                             raise
@@ -647,7 +776,12 @@ async def _proxy_windowed_stream_response(
         first_resp = await _open_segment(start, first_end, allow_refresh=True)
     except Exception as exc:
         range_block_cache.record_upstream_connect_error()
-        logger.warning("dl2 windowed proxy connect failed drive=%s path=%s err=%s", drive_key, clean_path[:120], exc)
+        logger.warning(
+            "dl2 windowed proxy connect failed drive=%s path=%s err=%s",
+            drive_key,
+            clean_path[:120],
+            mask_url_credentials(str(exc)),
+        )
         return Response(status_code=502, content=b"upstream connect failed")
 
     # 越界 Range（如 bytes=total-）：原样返回 416
@@ -772,7 +906,7 @@ async def _proxy_windowed_stream_response(
                         drive_key,
                         clean_path[:120],
                         cursor,
-                        seg_exc,
+                        mask_url_credentials(str(seg_exc)),
                     )
                     break
                 active_resp = seg_resp
@@ -863,6 +997,7 @@ async def proxy_stream_response(
     file_size: int | None = None,
     on_auth_error: Any = None,
     refresh_upstream: Callable[[], tuple[str, tuple[tuple[str, str], ...]]] | None = None,
+    proxy_url: str = "",
 ) -> Response:
     """将上游网盘直链以零缓冲流式转发给客户端，自动命中片头片尾快缓并对无界/大区间启用 8 MiB 有界窗口循环。"""
     req_range = str(request.headers.get("range") or "").strip()
@@ -884,7 +1019,7 @@ async def proxy_stream_response(
             return Response(content=cached.body, status_code=cached.status_code, headers=resp_headers)
 
     base_headers: dict[str, str] = {k: v for k, v in upstream_headers if k and v}
-    client = _get_async_client()
+    client = _get_async_client_for_proxy(proxy_url)
 
     # 2) HEAD 请求：优先用已知元数据直出 200（免疫 UC/夸克等阿里系 CDN 拒绝 HEAD 返回 403/502），
     #    未知大小或带 Range 时先试上游 HEAD，遇 >=400/异常自动回退 1 字节 GET Range: bytes=0-0 探测总大小。
@@ -910,7 +1045,13 @@ async def proxy_stream_response(
         up_resp = None
         head_exc: Exception | None = None
         try:
-            up_resp = await client.request("HEAD", upstream_url, headers=send_headers)
+            up_resp = await _send_with_safe_redirects(
+                client,
+                "HEAD",
+                upstream_url,
+                headers=send_headers,
+                stream=False,
+            )
         except Exception as exc:
             head_exc = exc
 
@@ -936,39 +1077,82 @@ async def proxy_stream_response(
             if req_if_range:
                 probe_headers["If-Range"] = req_if_range
             try:
-                async with client.stream("GET", probe_url, headers=probe_headers) as probe_resp:
-                    probe_status = probe_resp.status_code
-                    if probe_status in (200, 206):
-                        out_headers = {}
-                        for h in _PASS_THROUGH_RESP_HEADERS:
-                            if h in probe_resp.headers:
-                                out_headers[h] = probe_resp.headers[h]
-                        if not req_range:
-                            parsed_cr = _parse_content_range(probe_resp.headers.get("content-range"))
-                            if parsed_cr is not None and parsed_cr[2] > 0:
-                                out_headers["content-length"] = str(parsed_cr[2])
-                                out_headers.pop("content-range", None)
-                            elif known_size > 0:
-                                out_headers["content-length"] = str(known_size)
-                                out_headers.pop("content-range", None)
-                            final_status = 200
-                        else:
-                            final_status = probe_status
-                        out_headers.setdefault("accept-ranges", "bytes")
-                        out_headers.setdefault("content-type", guessed_ct)
-                        out_headers.update(extra_headers)
-                        out_headers["X-DL2-Mode"] = "proxy"
-                        out_headers["X-DL2-Range-Cache"] = "head_fallback"
-                        range_block_cache.record_head_fallback()
-                        return Response(status_code=final_status, headers=out_headers)
+                if callable(getattr(client, "build_request", None)) and callable(getattr(client, "send", None)):
+                    probe_resp = await _send_with_safe_redirects(
+                        client,
+                        "GET",
+                        probe_url,
+                        headers=probe_headers,
+                        stream=True,
+                    )
+                    try:
+                        probe_status = probe_resp.status_code
+                        if probe_status in (200, 206):
+                            out_headers = {}
+                            for h in _PASS_THROUGH_RESP_HEADERS:
+                                if h in probe_resp.headers:
+                                    out_headers[h] = probe_resp.headers[h]
+                            if not req_range:
+                                parsed_cr = _parse_content_range(probe_resp.headers.get("content-range"))
+                                if parsed_cr is not None and parsed_cr[2] > 0:
+                                    out_headers["content-length"] = str(parsed_cr[2])
+                                    out_headers.pop("content-range", None)
+                                elif known_size > 0:
+                                    out_headers["content-length"] = str(known_size)
+                                    out_headers.pop("content-range", None)
+                                final_status = 200
+                            else:
+                                final_status = probe_status
+                            out_headers.setdefault("accept-ranges", "bytes")
+                            out_headers.setdefault("content-type", guessed_ct)
+                            out_headers.update(extra_headers)
+                            out_headers["X-DL2-Mode"] = "proxy"
+                            out_headers["X-DL2-Range-Cache"] = "head_fallback"
+                            range_block_cache.record_head_fallback()
+                            return Response(status_code=final_status, headers=out_headers)
+                    finally:
+                        if callable(getattr(probe_resp, "aclose", None)):
+                            await probe_resp.aclose()
+                else:
+                    validate_outbound_url(
+                        probe_url,
+                        allow_private_networks=False,
+                        allow_loopback=False,
+                        resolve_dns=False,
+                    )
+                    async with client.stream("GET", probe_url, headers=probe_headers) as probe_resp:
+                        probe_status = probe_resp.status_code
+                        if probe_status in (200, 206):
+                            out_headers = {}
+                            for h in _PASS_THROUGH_RESP_HEADERS:
+                                if h in probe_resp.headers:
+                                    out_headers[h] = probe_resp.headers[h]
+                            if not req_range:
+                                parsed_cr = _parse_content_range(probe_resp.headers.get("content-range"))
+                                if parsed_cr is not None and parsed_cr[2] > 0:
+                                    out_headers["content-length"] = str(parsed_cr[2])
+                                    out_headers.pop("content-range", None)
+                                elif known_size > 0:
+                                    out_headers["content-length"] = str(known_size)
+                                    out_headers.pop("content-range", None)
+                                final_status = 200
+                            else:
+                                final_status = probe_status
+                            out_headers.setdefault("accept-ranges", "bytes")
+                            out_headers.setdefault("content-type", guessed_ct)
+                            out_headers.update(extra_headers)
+                            out_headers["X-DL2-Mode"] = "proxy"
+                            out_headers["X-DL2-Range-Cache"] = "head_fallback"
+                            range_block_cache.record_head_fallback()
+                            return Response(status_code=final_status, headers=out_headers)
             except Exception as probe_exc:
                 range_block_cache.record_upstream_connect_error()
                 logger.warning(
                     "dl2 proxy HEAD+fallback failed drive=%s path=%s head_err=%s probe_err=%s",
                     drive_key,
                     clean_path[:120],
-                    head_exc or (up_resp.status_code if up_resp is not None else None),
-                    probe_exc,
+                    mask_url_credentials(str(head_exc)) if head_exc else (up_resp.status_code if up_resp is not None else None),
+                    mask_url_credentials(str(probe_exc)),
                 )
                 return Response(status_code=502, content=b"upstream head failed")
 
@@ -984,7 +1168,7 @@ async def proxy_stream_response(
                         "dl2 proxy HEAD fallback refresh failed drive=%s path=%s err=%s",
                         drive_key,
                         clean_path[:120],
-                        refresh_exc,
+                        mask_url_credentials(str(refresh_exc)),
                     )
             break
 
@@ -1023,12 +1207,22 @@ async def proxy_stream_response(
     if req_if_range:
         send_headers["If-Range"] = req_if_range
 
-    req_obj = client.build_request("GET", upstream_url, headers=send_headers)
     try:
-        up_resp = await client.send(req_obj, stream=True)
+        up_resp = await _send_with_safe_redirects(
+            client,
+            "GET",
+            upstream_url,
+            headers=send_headers,
+            stream=True,
+        )
     except Exception as exc:
         range_block_cache.record_upstream_connect_error()
-        logger.warning("dl2 proxy GET connect failed drive=%s path=%s err=%s", drive_key, clean_path[:120], exc)
+        logger.warning(
+            "dl2 proxy GET connect failed drive=%s path=%s err=%s",
+            drive_key,
+            clean_path[:120],
+            mask_url_credentials(str(exc)),
+        )
         return Response(status_code=502, content=b"upstream connect failed")
 
     if up_resp.status_code in (401, 403, 412) and callable(refresh_upstream):
@@ -1041,8 +1235,13 @@ async def proxy_stream_response(
                     retry_hdrs["Range"] = req_range
                 if req_if_range:
                     retry_hdrs["If-Range"] = req_if_range
-                retry_req = client.build_request("GET", new_url, headers=retry_hdrs)
-                retry_resp = await client.send(retry_req, stream=True)
+                retry_resp = await _send_with_safe_redirects(
+                    client,
+                    "GET",
+                    new_url,
+                    headers=retry_hdrs,
+                    stream=True,
+                )
                 # v2.38.2 P1-3: 新流成功建连后再关闭旧流，确保后续读取绝不会踩到已关流
                 await up_resp.aclose()
                 up_resp = retry_resp
@@ -1052,7 +1251,7 @@ async def proxy_stream_response(
                 "dl2 proxy small-range refresh failed drive=%s path=%s err=%s",
                 drive_key,
                 clean_path[:120],
-                refresh_exc,
+                mask_url_credentials(str(refresh_exc)),
             )
 
     if up_resp.status_code >= 400:

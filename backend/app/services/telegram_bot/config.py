@@ -22,6 +22,24 @@ def sanitize_telegram_error(raw: str | None) -> str:
     return mask_secrets(txt)
 
 
+def is_telegram_local_db_error(raw: str | None) -> bool:
+    """判断异常是否源自本地 SQLite/SQLAlchemy 锁竞争或连接池繁忙（与出站代理无关）。"""
+    safe = sanitize_telegram_error(raw)
+    if not safe:
+        return False
+    low = safe.lower()
+    db_markers = (
+        "sqlite3.operationalerror",
+        "database is locked",
+        "database table is locked",
+        "database schema is locked",
+        "sqlalchemy.exc",
+        "queuepool limit",
+        "lock wait timeout",
+    )
+    return any(m in low for m in db_markers)
+
+
 def is_telegram_api_business_error(raw: str | None) -> bool:
     """判断异常是否属于 Telegram API 已连通并返回的业务/Token 错误（如 409 Conflict / 401 / chat not found）。"""
     safe = sanitize_telegram_error(raw)
@@ -75,6 +93,8 @@ def humanize_telegram_error(raw: str | None) -> str:
     if not safe:
         return ""
     low = safe.lower()
+    if is_telegram_local_db_error(safe):
+        return f"本地数据库写入繁忙（常见于后台正在执行全量扫盘或 STRM 同步），与出站代理无关，稍后将自动重试恢复。（详情：{safe[:160]}）"
     if "proxyerror" in low or "unable to connect to proxy" in low or "cannot connect to proxy" in low:
         return f"代理服务器连接失败：请检查代理协议（http / socks5h）、主机 IP、端口及认证是否正确，以及代理软件是否开启「允许局域网连接」。（详情：{safe[:180]}）"
     if "network is unreachable" in low or "network unreachable" in low or "errno 101" in low or "failed to establish a new connection" in low or "connection refused" in low:

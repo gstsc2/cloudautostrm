@@ -496,7 +496,7 @@ def build_tool_specs() -> list[AgentToolSpec]:
                     category="system_drive",
                     category_label="系统与网盘运维",
                     label="管理与运维网盘账号",
-                    description="对指定网盘账号执行运维操作：probe（连通探测）、sign_in（立即签到）、refresh_cache（刷新目录缓存）、enable（启用）、disable（禁用）、set_default（设为默认账号）；所有操作都会自动写入网盘账号日志。",
+                    description="对指定网盘账号执行运维操作：probe（连通探测）、sign_in（立即签到，仅天翼 189 / 移动 139 / 百度 / 夸克 App 参数支持）、refresh_cache（刷新目录缓存）、enable（启用）、disable（禁用）、set_default（设为默认账号）；所有操作都会自动写入网盘账号日志。",
                     default_risk="high",
                     required_permission=DRIVE_ACCOUNT_WRITE,
                     parameters={
@@ -505,7 +505,7 @@ def build_tool_specs() -> list[AgentToolSpec]:
                             "operation": {
                                 "type": "string",
                                 "enum": ["probe", "sign_in", "refresh_cache", "enable", "disable", "set_default"],
-                                "description": "操作类型：probe 探测连通、sign_in 签到、refresh_cache 刷目录缓存、enable 启用、disable 禁用、set_default 设为默认",
+                                "description": "操作类型：probe 探测连通、sign_in 签到（仅天翼/移动/百度/夸克 App 参数支持）、refresh_cache 刷目录缓存、enable 启用、disable 禁用、set_default 设为默认",
                             },
                             "account_name": {"type": "string", "description": "网盘账号名（如 移动 / 夸克）"},
                             "account_id": {"type": "integer", "description": "可选网盘账号 ID"},

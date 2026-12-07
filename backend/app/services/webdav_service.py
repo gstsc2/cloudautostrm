@@ -875,6 +875,7 @@ async def build_virtual_video_get_response(
             is_head=False,
             on_auth_error=_evict_on_auth,
             refresh_upstream=_refresh_upstream,
+            proxy_url=str(getattr(link, "proxy_url", "") or ""),
         )
 
     # 真 302 直连：统一返回 302 Found（兼容 Infuse / VidHub / SenPlayer / Fileball / Kodi / AfuseKt / PotPlayer / RaiDrive）

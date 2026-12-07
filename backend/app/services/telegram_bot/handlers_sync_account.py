@@ -80,7 +80,13 @@ class SyncAccountHandlerMixin:
             chat_id,
             account_detail_message(item),
             message_id=message_id,
-            reply_markup=account_detail_keyboard(account_id, bool(item.get("enabled")), bool(item.get("is_default")), back_page=back_page),
+            reply_markup=account_detail_keyboard(
+                account_id,
+                bool(item.get("enabled")),
+                bool(item.get("is_default")),
+                back_page=back_page,
+                supports_sign_in=bool(item.get("supports_sign_in", False)),
+            ),
         )
         save_session_data(
             db,

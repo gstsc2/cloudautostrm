@@ -29,12 +29,14 @@ import {
   type WebDavConfigResponse,
   type WebDavSelfTestResult,
 } from '@/api/webdav'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
 import { parseServerDate } from '@/lib/datetime'
 import { useDl302Context } from './useDl302State'
 
 const { canWrite } = useDl302Context()
 const { toast } = useToast()
+const { confirm: confirmDialog } = useConfirmDialog()
 
 function formatTs(raw: string | null | undefined): string {
   const dt = parseServerDate(raw)
@@ -184,9 +186,13 @@ async function handleSaveAccount() {
 }
 
 async function handleDeleteAccount(item: WebDavAccountItem) {
-  if (!window.confirm(`确定删除 WebDAV 只读子账号「${item.username}」吗？删除后该客户端将立即失去访问权限。`)) {
-    return
-  }
+  const ok = await confirmDialog({
+    title: `确认删除 WebDAV 子账号「${item.username}」？`,
+    description: '删除后使用该子账号的 Infuse / VidHub / Kodi 客户端将立即失去访问权限。',
+    confirmText: '确认删除',
+    variant: 'destructive',
+  })
+  if (!ok) return
   try {
     await deleteWebDavAccount(item.id)
     toast.success(`已删除子账号「${item.username}」`)
@@ -445,7 +451,7 @@ onMounted(() => {
         class="fixed inset-0 z-[90] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
         @click.self="modalOpen = false"
       >
-        <div class="modal-surface max-h-[90dvh] w-full max-w-lg overflow-y-auto p-5 space-y-4">
+        <div class="modal-surface max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-[24px] sm:rounded-[28px] p-5 space-y-4">
           <div class="flex items-center justify-between gap-2">
             <div class="text-base font-semibold text-[hsl(var(--foreground))]">
               {{ editingId ? '编辑 WebDAV 只读子账号' : '新建 WebDAV 只读子账号' }}

@@ -11,6 +11,7 @@ const {
   props,
   router,
   canWrite,
+  configLoaded,
   policySubTab,
   accelStats,
   accelForm,
@@ -113,9 +114,9 @@ const {
     <template #footer>
       <div class="space-y-3 w-full">
         <div class="flex flex-wrap items-center gap-2">
-          <Button size="sm" :disabled="!canWrite || savingDl302" @click="saveDl302">
+          <Button size="sm" :disabled="!canWrite || !configLoaded || savingDl302" @click="saveDl302">
             <Save class="mr-1 h-4 w-4" />
-            {{ savingDl302 ? '保存中...' : '保存自研 302 路由' }}
+            {{ savingDl302 ? '保存中...' : '保存 302 路由设置' }}
           </Button>
           <Button variant="outline" size="sm" :disabled="dl2Warming" @click="handleWarmupDl2">
             <RefreshCw class="mr-1 h-4 w-4" :class="{ 'animate-spin': dl2Warming }" />
@@ -253,7 +254,7 @@ const {
     :icon="Activity"
   >
     <div class="space-y-4">
-      <div class="grid gap-2.5 sm:grid-cols-3">
+      <div class="grid gap-2.5 sm:grid-cols-2">
         <button
           v-for="opt in DL2_ROUTE_STRATEGY_OPTIONS"
           :key="opt.value"
@@ -409,9 +410,9 @@ const {
             去调整账号权重
           </button>
         </div>
-        <div class="overflow-x-auto rounded-lg border border-[hsl(var(--border))]">
+        <div class="max-h-[380px] overflow-auto rounded-lg border border-[hsl(var(--border))]">
           <table class="w-full text-left text-xs">
-            <thead class="border-b border-[hsl(var(--border))] bg-[hsl(var(--muted))]/50 text-[11px] text-[hsl(var(--muted-foreground))]">
+            <thead class="sticky top-0 z-10 border-b border-[hsl(var(--border))] bg-[hsl(var(--muted))] text-[11px] text-[hsl(var(--muted-foreground))]">
               <tr>
                 <th class="px-2.5 py-2 font-medium">账号 / 网盘</th>
                 <th class="px-2 py-2 font-medium text-right">权重</th>
@@ -498,9 +499,9 @@ const {
     </div>
     <template #footer>
       <div class="flex flex-wrap items-center gap-2">
-        <Button size="sm" :disabled="!canWrite || savingDl302" @click="saveDl302">
+        <Button size="sm" :disabled="!canWrite || !configLoaded || savingDl302" @click="saveDl302">
           <Save class="mr-1 h-4 w-4" />
-          {{ savingDl302 ? '保存中...' : '保存选路与 302 设置' }}
+          {{ savingDl302 ? '保存中...' : '保存 302 路由设置' }}
         </Button>
         <Button size="sm" variant="outline" @click="loadDl2Stats">
           <RefreshCw class="mr-1 h-3.5 w-3.5" />

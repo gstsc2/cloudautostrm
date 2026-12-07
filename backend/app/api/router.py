@@ -20,6 +20,7 @@ from app.api.routes import (
     health,
     inbound,
     library_admin,
+    library_governance,
     library_health,
     library_repair,
     magic_regex,
@@ -91,6 +92,7 @@ api_router.include_router(subscriptions.router, prefix="/subscriptions", tags=["
 api_router.include_router(extended_subscriptions.router, prefix="/subscriptions", tags=["subscriptions"])
 api_router.include_router(library_repair.router, prefix="/library-repair", tags=["library-repair"])
 api_router.include_router(library_health.router, prefix="/library-health", tags=["library-health"])
+api_router.include_router(library_governance.router, prefix="/library-governance", tags=["library-governance"])
 api_router.include_router(library_admin.router, prefix="/library-admin", tags=["library-admin"])
 api_router.include_router(inbound.router, prefix="/inbound", tags=["inbound"])
 api_router.include_router(templates.router, prefix="/templates", tags=["templates"])

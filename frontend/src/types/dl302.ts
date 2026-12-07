@@ -122,11 +122,14 @@ export type DL302Config = {
   strm_include_cas_root_dir: boolean
   strm_embed_fid_anchor?: boolean
   strm_mirror_sidecars?: boolean
+  strm_sidecar_categories?: ('subtitle' | 'nfo' | 'artwork')[]
+  strm_sidecar_max_files?: number
+  strm_sidecar_overwrite_existing?: boolean
   strm_auto_refresh_media?: boolean
   strm_source_priority: 'video_first' | 'cas_first'
   cas_workers: number
   dl2_strm_drives?: string[]
-  dl2_route_strategy?: 'priority' | 'weighted_rr' | 'smart'
+  dl2_route_strategy?: 'priority' | 'weighted_rr' | 'smart' | 'sticky_ip'
   dl2_prefer_cached_account?: boolean
   quark_download_api?: 'auto' | 'tv' | 'web'
   quark_intranet_transport?: 'auto' | 'redirect' | 'proxy'
@@ -137,6 +140,7 @@ export type DL302Config = {
   quark_streaming_fallback?: 'fallback_raw' | 'strict'
   dl2_url_token?: string
   proxy_targets: ProxyTarget[]
+  strm_rebuild_job_id?: string | null
   strm_summary: {
     enabled: boolean
     mode: 'auto' | 'independent'

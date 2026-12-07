@@ -8,6 +8,7 @@ import { useDl302Context } from './useDl302State'
 const {
   props,
   canWrite,
+  configLoaded,
   policySubTab,
   activeTab,
   form,
@@ -132,7 +133,7 @@ const {
           </div>
           <div>
             <label class="mb-1 block text-xs text-[hsl(var(--muted-foreground))]">目标地址（原生 Emby/Jellyfin）</label>
-            <Input v-model="target.target_url" placeholder="http://192.168.9.117:8096" :disabled="!canWrite" class="h-8 text-sm" />
+            <Input v-model="target.target_url" placeholder="http://192.168.1.100:8096" :disabled="!canWrite" class="h-8 text-sm" />
           </div>
           <div>
             <label class="mb-1 block text-xs text-[hsl(var(--muted-foreground))]">监听端口（容器内端口）</label>
@@ -203,11 +204,11 @@ const {
       <div class="mt-3 rounded-lg border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.35)] p-3 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] space-y-1">
         <div class="font-medium text-[hsl(var(--foreground))]">Lucky 对接速查（保持 .strm 内网 IP 不改）</div>
         <div>1. 容器设 <code class="rounded bg-[hsl(var(--background))] px-1">REVERSE_PROXY_302_ENABLED=1</code> 并映射 <code class="rounded bg-[hsl(var(--background))] px-1">8097:8097</code>；</div>
-        <div>2. 左侧添加 Emby 目标：目标填原生 Emby（如 <code class="rounded bg-[hsl(var(--background))] px-1">http://192.168.9.117:8096</code>）、监听填 <code class="rounded bg-[hsl(var(--background))] px-1">:8097</code>、勾选「外网改写 PlaybackInfo」；</div>
+        <div>2. 左侧添加 Emby 目标：目标填原生 Emby（如 <code class="rounded bg-[hsl(var(--background))] px-1">http://192.168.1.100:8096</code>）、监听填 <code class="rounded bg-[hsl(var(--background))] px-1">:8097</code>、勾选「外网改写 PlaybackInfo」；</div>
         <div>3. Lucky 把外网 Emby 域名后端从 <code class="rounded bg-[hsl(var(--background))] px-1">:8096</code> 改指到 <code class="rounded bg-[hsl(var(--background))] px-1">http://NAS_IP:8097</code>（保留默认透传 X-Forwarded-For）。</div>
       </div>
       <template #footer>
-        <Button size="sm" :disabled="!canWrite || savingProxy" @click="saveProxy">
+        <Button size="sm" :disabled="!canWrite || !configLoaded || savingProxy" @click="saveProxy">
           <Save class="mr-1 h-4 w-4" />
           {{ savingProxy ? '保存中...' : '保存反代设置' }}
         </Button>

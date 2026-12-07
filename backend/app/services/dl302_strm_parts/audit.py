@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import logging
+import os
 from pathlib import Path
 import re
 import threading
@@ -35,23 +36,52 @@ def _normalize_strm_base(raw: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
-def iter_safe_strm_files(root: Path):
+def iter_safe_strm_files(root: Path, *, deadline: float | None = None):
+    """v2.55.0 / M-16: 真正流式 O(深度) 内存的 `os.scandir` DFS 遍历，并在目录与条目双层检查 deadline 防超大非 .strm 伴随目录超时。"""
     from app.core.net_safety import is_path_within
 
     if not root.exists() or not root.is_dir():
         return
     resolved_root = root.resolve()
-    for path in sorted(resolved_root.rglob("*.strm")):
-        if path.is_symlink() or not path.is_file():
-            continue
+    stack: list[Path] = [resolved_root]
+    checked_entries = 0
+    while stack:
+        if deadline is not None and time.monotonic() >= deadline:
+            return
+        cur_dir = stack.pop()
         try:
-            resolved = path.resolve()
+            entries = sorted(os.scandir(cur_dir), key=lambda e: e.name)
         except OSError as exc:
-            logger.debug("解析 .strm 路径失败 path=%s err=%s", path, exc)
+            logger.debug("流式扫描 .strm 目录跳过 dir=%s err=%s", cur_dir, exc)
             continue
-        if not is_path_within(resolved, resolved_root, strict_child=True):
-            continue
-        yield resolved, resolved.relative_to(resolved_root).as_posix()
+        subdirs: list[Path] = []
+        for entry in entries:
+            checked_entries += 1
+            if deadline is not None and (checked_entries & 63) == 0 and time.monotonic() >= deadline:
+                return
+            name = entry.name
+            if not name or name.startswith(".") or name == ".trash":
+                continue
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    child_resolved = Path(entry.path).resolve()
+                    if is_path_within(child_resolved, resolved_root, strict_child=True):
+                        subdirs.append(child_resolved)
+                    continue
+                if not name.lower().endswith(".strm") or not entry.is_file(follow_symlinks=False):
+                    continue
+                resolved = Path(entry.path).resolve()
+            except OSError as exc:
+                logger.debug("解析 .strm 路径失败 path=%s err=%s", entry.path, exc)
+                continue
+            if not is_path_within(resolved, resolved_root, strict_child=True):
+                continue
+            yield resolved, resolved.relative_to(resolved_root).as_posix()
+        # 逆序入栈保持按目录名正序遍历
+        for sd in reversed(subdirs):
+            stack.append(sd)
 
 
 _iter_safe_strm_files = iter_safe_strm_files
@@ -60,48 +90,73 @@ _iter_safe_strm_files = iter_safe_strm_files
 _AUDIT_MAX_FILES = 20000
 _AUDIT_ROUTE_MAX_FILES = 5000
 _AUDIT_CACHE_TTL_SEC = 120.0
+_AUDIT_TRUNCATED_CACHE_TTL_SEC = 20.0
+_AUDIT_CACHE_MAX_SLOTS = 4
 _audit_cache_lock = threading.Lock()
-_audit_cache: dict[str, Any] = {"at": 0.0, "key": None, "result": None}
+_audit_cache: dict[str, Any] = {"at": 0.0, "key": None, "result": None, "entries": {}}
 
 
-def audit_strm_prefixes_cached(*, force: bool = False, max_files: int = _AUDIT_ROUTE_MAX_FILES) -> dict[str, Any]:
-    """F-057 / P0-2 / P2-2 (M-21): 带配置敏感 TTL 缓存 + Single-Flight 的前缀审计（供 HTTP 路由使用）。
-    - 短会话读配置后立即释放 DB 连接，磁盘遍历期间 0 占用连接池；
-    - 缓存键纳入 (strm_prefix_url, strm_root_dir, max_files)，改配置即时失效无伪绿/伪红；
-    - 并发请求由 Single-Flight 锁合并为 1 次磁盘遍历；TTL 内直接复用，force=True 强制重扫。
-    """
+def _audit_cache_ttl_for(cached_result: dict[str, Any] | None) -> float:
+    if isinstance(cached_result, dict) and bool(cached_result.get("truncated")):
+        return _AUDIT_TRUNCATED_CACHE_TTL_SEC
+    return _AUDIT_CACHE_TTL_SEC
+
+
+def _lookup_audit_cache_locked(cache_key: tuple[Any, ...], full_cache_key: tuple[Any, ...], now: float) -> dict[str, Any] | None:
+    entries: dict[Any, tuple[float, dict[str, Any]]] = _audit_cache.setdefault("entries", {})
+    for k in (full_cache_key, cache_key):
+        hit = entries.get(k)
+        if hit is not None:
+            at_val, res_val = hit
+            if (now - float(at_val or 0.0)) < _audit_cache_ttl_for(res_val):
+                return res_val
+    return None
+
+
+def _store_audit_cache_locked(cache_key: tuple[Any, ...], result: dict[str, Any], now: float) -> None:
+    entries: dict[Any, tuple[float, dict[str, Any]]] = _audit_cache.setdefault("entries", {})
+    entries[cache_key] = (now, result)
+    while len(entries) > _AUDIT_CACHE_MAX_SLOTS:
+        oldest_key = min(entries.items(), key=lambda kv: kv[1][0])[0]
+        entries.pop(oldest_key, None)
+    _audit_cache["key"] = cache_key
+    _audit_cache["result"] = result
+    _audit_cache["at"] = now
+
+
+def audit_strm_prefixes_cached(
+    *,
+    force: bool = False,
+    max_files: int = _AUDIT_ROUTE_MAX_FILES,
+    max_seconds: float = 8.0,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """F-057 / P0-2 / P2-2 (M-21) / M-16 / P1-R5: 多槽位配置敏感 TTL 缓存 + Single-Flight 的前缀审计（0 占用 DB 连接池）。"""
     from app.db.session import SessionLocal
 
-    with SessionLocal() as short_db:
-        config = _facade().load_effective_strm_config(short_db)
-    cfg_prefix = str(config.get("strm_prefix_url") or "").strip().rstrip("/")
-    cfg_root = str(config.get("strm_root_dir") or "/strm").strip() or "/strm"
+    if config is None:
+        with SessionLocal() as short_db:
+            eff_config = _facade().load_effective_strm_config(short_db)
+    else:
+        eff_config = config
+    cfg_prefix = str(eff_config.get("strm_prefix_url") or "").strip().rstrip("/")
+    cfg_root = str(eff_config.get("strm_root_dir") or "/strm").strip() or "/strm"
     cache_key = (cfg_prefix, cfg_root, int(max_files))
     full_cache_key = (cfg_prefix, cfg_root, "full")
 
-    now = time.monotonic()
-    cached = _audit_cache.get("result")
-    if (
-        not force
-        and cached is not None
-        and _audit_cache.get("key") in (cache_key, full_cache_key)
-        and (now - float(_audit_cache.get("at") or 0.0)) < _AUDIT_CACHE_TTL_SEC
-    ):
-        return cached
     with _audit_cache_lock:
-        cached = _audit_cache.get("result")
         now = time.monotonic()
-        if (
-            not force
-            and cached is not None
-            and _audit_cache.get("key") in (cache_key, full_cache_key)
-            and (now - float(_audit_cache.get("at") or 0.0)) < _AUDIT_CACHE_TTL_SEC
-        ):
-            return cached
-        result = _facade()._audit_strm_prefixes_impl(config, root_dir=None, max_files=max_files)
-        _audit_cache["key"] = cache_key
-        _audit_cache["result"] = result
-        _audit_cache["at"] = time.monotonic()
+        if not force:
+            hit = _lookup_audit_cache_locked(cache_key, full_cache_key, now)
+            if hit is not None:
+                return hit
+        result = _facade()._audit_strm_prefixes_impl(
+            eff_config,
+            root_dir=None,
+            max_files=max_files,
+            max_seconds=max_seconds,
+        )
+        _store_audit_cache_locked(cache_key, result, time.monotonic())
         return result
 
 
@@ -111,6 +166,7 @@ def invalidate_strm_prefix_audit_cache() -> None:
         _audit_cache["key"] = None
         _audit_cache["result"] = None
         _audit_cache["at"] = 0.0
+        _audit_cache["entries"] = {}
 
 
 def audit_strm_prefixes(
@@ -129,6 +185,7 @@ def _audit_strm_prefixes_impl(
     *,
     root_dir: str | None,
     max_files: int,
+    max_seconds: float | None = None,
 ) -> dict[str, Any]:
     eff_root = Path(str(root_dir or config.get("strm_root_dir") or "/strm").strip() or "/strm")
     configured_raw = str(config.get("strm_prefix_url") or "").strip().rstrip("/")
@@ -144,8 +201,9 @@ def _audit_strm_prefixes_impl(
     invalid_files = 0
     truncated = False
     limit = max(1, int(max_files))
-    for fpath, rel in _iter_safe_strm_files(eff_root):
-        if total_files >= limit:
+    deadline = (time.monotonic() + float(max_seconds)) if (max_seconds is not None and float(max_seconds) > 0) else None
+    for fpath, rel in _iter_safe_strm_files(eff_root, deadline=deadline):
+        if total_files >= limit or (deadline is not None and time.monotonic() >= deadline):
             truncated = True
             break
         total_files += 1
@@ -164,6 +222,9 @@ def _audit_strm_prefixes_impl(
         entry["count"] += 1
         if len(entry["sample_paths"]) < 3:
             entry["sample_paths"].append(rel)
+
+    if deadline is not None and time.monotonic() >= deadline:
+        truncated = True
 
     entries = sorted(buckets.values(), key=lambda x: (-int(x["count"]), str(x["base"])))
     mismatch = bool(configured_base and any(e["base"] != configured_base for e in entries))
@@ -386,13 +447,15 @@ def _run_full_strm_prefix_audit_job(ctx: Any, *, root_dir: str | None = None) ->
     }
     if not cancelled and root_dir is None:
         with _audit_cache_lock:
-            _audit_cache["key"] = (
-                configured_raw,
-                str(config.get("strm_root_dir") or "/strm").strip() or "/strm",
-                "full",
+            _store_audit_cache_locked(
+                (
+                    configured_raw,
+                    str(config.get("strm_root_dir") or "/strm").strip() or "/strm",
+                    "full",
+                ),
+                result,
+                time.monotonic(),
             )
-            _audit_cache["result"] = result
-            _audit_cache["at"] = time.monotonic()
 
     ctx.update(
         stage="cancelled" if cancelled else "done",

@@ -34,7 +34,11 @@ DL302_STRM_PREFIX_URL_KEY = "StrmPrefixURL"
 DL302_STRM_INCLUDE_CAS_ROOT_KEY = "StrmIncludeCASRootDir"
 DL302_STRM_EMBED_FID_ANCHOR_KEY = "StrmEmbedFidAnchor"
 DL302_STRM_MIRROR_SIDECARS_KEY = "StrmMirrorSidecars"
+DL302_STRM_SIDECAR_CATEGORIES_KEY = "StrmSidecarCategories"
+DL302_STRM_SIDECAR_MAX_FILES_KEY = "StrmSidecarMaxFiles"
+DL302_STRM_SIDECAR_OVERWRITE_KEY = "StrmSidecarOverwriteExisting"
 DL302_STRM_AUTO_REFRESH_MEDIA_KEY = "StrmAutoRefreshMedia"
+DL302_STRM_SIDECAR_CATEGORIES = ("subtitle", "nfo", "artwork")
 DL302_STRM_SOURCE_PRIORITY_KEY = "StrmSourcePriority"
 DL302_CAS_ROOT_DIR_KEY = "CASRootDir"
 DL302_CAS_WORKERS_KEY = "CASWorkers"
@@ -49,7 +53,7 @@ DL302_QUARK_LAN_QUALITY_KEY = "QuarkLanDefaultQuality"
 DL302_QUARK_WAN_QUALITY_KEY = "QuarkWanDefaultQuality"
 DL302_QUARK_STREAMING_FALLBACK_KEY = "QuarkStreamingFallback"
 DL302_DL2_URL_TOKEN_KEY = "Dl2UrlToken"
-DL2_ROUTE_STRATEGIES = ("priority", "weighted_rr", "smart")
+DL2_ROUTE_STRATEGIES = ("priority", "weighted_rr", "smart", "sticky_ip")
 QUARK_DOWNLOAD_APIS = ("auto", "tv", "web")
 QUARK_INTRANET_TRANSPORTS = ("auto", "redirect", "proxy")
 QUARK_PLAY_MODES = ("all_streaming", "wan_streaming", "download")
@@ -132,6 +136,9 @@ def serialize_dl302_config_kv(payload: dict[str, object]) -> str:
         DL302_STRM_INCLUDE_CAS_ROOT_KEY,
         DL302_STRM_EMBED_FID_ANCHOR_KEY,
         DL302_STRM_MIRROR_SIDECARS_KEY,
+        DL302_STRM_SIDECAR_CATEGORIES_KEY,
+        DL302_STRM_SIDECAR_MAX_FILES_KEY,
+        DL302_STRM_SIDECAR_OVERWRITE_KEY,
         DL302_STRM_AUTO_REFRESH_MEDIA_KEY,
         DL302_STRM_SOURCE_PRIORITY_KEY,
         DL302_CAS_ROOT_DIR_KEY,
@@ -187,6 +194,15 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
     strm_embed_fid_anchor = strm_embed_fid_anchor_raw in {"1", "true", "yes", "on"}
     strm_mirror_sidecars_raw = str(payload.get(DL302_STRM_MIRROR_SIDECARS_KEY, "") or "").strip().lower()
     strm_mirror_sidecars = strm_mirror_sidecars_raw in {"1", "true", "yes", "on"}
+    strm_sidecar_categories = parse_strm_sidecar_categories(payload.get(DL302_STRM_SIDECAR_CATEGORIES_KEY))
+    strm_sidecar_max_files_raw = str(payload.get(DL302_STRM_SIDECAR_MAX_FILES_KEY, "") or "").strip()
+    try:
+        strm_sidecar_max_files = int(strm_sidecar_max_files_raw) if strm_sidecar_max_files_raw else 200
+    except ValueError:
+        strm_sidecar_max_files = 200
+    strm_sidecar_max_files = max(10, min(2000, strm_sidecar_max_files))
+    strm_sidecar_overwrite_raw = str(payload.get(DL302_STRM_SIDECAR_OVERWRITE_KEY, "") or "").strip().lower()
+    strm_sidecar_overwrite_existing = strm_sidecar_overwrite_raw in {"1", "true", "yes", "on"}
     strm_auto_refresh_media_raw = str(payload.get(DL302_STRM_AUTO_REFRESH_MEDIA_KEY, "") or "").strip().lower()
     strm_auto_refresh_media = strm_auto_refresh_media_raw in {"1", "true", "yes", "on"}
     strm_source_priority = str(payload.get(DL302_STRM_SOURCE_PRIORITY_KEY, "") or "").strip().lower() or "video_first"
@@ -245,6 +261,9 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
         "strm_include_cas_root_dir": strm_include_cas_root,
         "strm_embed_fid_anchor": strm_embed_fid_anchor,
         "strm_mirror_sidecars": strm_mirror_sidecars,
+        "strm_sidecar_categories": strm_sidecar_categories,
+        "strm_sidecar_max_files": strm_sidecar_max_files,
+        "strm_sidecar_overwrite_existing": strm_sidecar_overwrite_existing,
         "strm_auto_refresh_media": strm_auto_refresh_media,
         "strm_source_priority": strm_source_priority,
         "cas_root_dir": cas_root_dir,
@@ -401,6 +420,46 @@ def validate_proxy_targets(targets: list[dict] | None) -> str | None:
             "enabled": enabled,
         })
     return json.dumps(out, ensure_ascii=False)
+
+
+def parse_strm_sidecar_categories(value: object) -> list[str]:
+    if value is None:
+        return list(DL302_STRM_SIDECAR_CATEGORIES)
+    if isinstance(value, (list, tuple, set)):
+        parts = [str(v or "").strip().lower() for v in value]
+    else:
+        text = str(value or "").strip()
+        if not text:
+            return list(DL302_STRM_SIDECAR_CATEGORIES)
+        parts = [chunk.strip().lower() for chunk in text.replace(";", ",").split(",")]
+    picked = {p for p in parts if p in DL302_STRM_SIDECAR_CATEGORIES}
+    if not picked:
+        return list(DL302_STRM_SIDECAR_CATEGORIES)
+    return [c for c in DL302_STRM_SIDECAR_CATEGORIES if c in picked]
+
+
+def validate_strm_sidecar_categories(value: object) -> list[str]:
+    if isinstance(value, (list, tuple, set)):
+        parts = [str(v or "").strip().lower() for v in value]
+    else:
+        parts = [chunk.strip().lower() for chunk in str(value or "").replace(";", ",").split(",")]
+    picked = {p for p in parts if p in DL302_STRM_SIDECAR_CATEGORIES}
+    invalid = [p for p in parts if p and p not in DL302_STRM_SIDECAR_CATEGORIES]
+    if invalid:
+        raise bad_request("VALIDATION_ERROR", f"伴随文件类型不合法: {', '.join(invalid)}")
+    if not picked:
+        raise bad_request("VALIDATION_ERROR", "请至少选择一种伴随文件类型（外挂字幕 / NFO / 海报封面）")
+    return [c for c in DL302_STRM_SIDECAR_CATEGORIES if c in picked]
+
+
+def validate_strm_sidecar_max_files(value: object) -> int:
+    try:
+        parsed = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise bad_request("VALIDATION_ERROR", "单批最多镜像文件数必须为 10–2000 之间的整数") from exc
+    if parsed < 10 or parsed > 2000:
+        raise bad_request("VALIDATION_ERROR", "单批最多镜像文件数必须在 10–2000 之间")
+    return parsed
 
 
 def parse_intranet_cidrs(value: object) -> list[str]:
@@ -616,7 +675,10 @@ def _extract_explicit_dl302_cache_base_paths(data: dict[str, object]) -> list[st
 
 
 def extract_dl302_cache_base_paths(account: DriveAccount) -> list[str]:
-    """F-110 / v2.45.5: 提取账号动态同步根目录；显式留空时自动回退至 default_transfer_dir。"""
+    """F-110 / v2.45.5 / M-10: 提取账号动态同步根目录（优先复用预解密 AccountPlayMeta.cache_base_paths）；显式留空时自动回退至 default_transfer_dir。"""
+    pre_paths = getattr(account, "cache_base_paths", None)
+    if isinstance(pre_paths, (list, tuple)):
+        return [str(p) for p in pre_paths if str(p or "").strip()]
     data = _load_drive_account_config(account)
     explicit = _extract_explicit_dl302_cache_base_paths(data)
     if explicit:
@@ -680,7 +742,10 @@ def build_dl302_static_lsdir_signature(account: DriveAccount) -> str | None:
 
 
 def extract_dl302_strm_scan_base_paths(account: DriveAccount) -> list[str]:
-    """提取 STRM/CAS 扫描根目录：显式 strm_scan_path → default_library_root → static_lsdir_cache_path → 动态缓存路径 → 旧 302_path。"""
+    """提取 STRM/CAS 扫描根目录：优先复用 AccountPlayMeta 预解析结果，再回退显式 strm_scan_path → default_library_root → static → 动态缓存 → 旧 302_path。"""
+    prebuilt = getattr(account, "strm_scan_base_paths", None)
+    if isinstance(prebuilt, (list, tuple)):
+        return [str(p) for p in prebuilt if str(p or "").strip()]
     data = _load_drive_account_config(account)
     paths = _normalize_account_posix_paths(data.get(DL302_ACCOUNT_STRM_SCAN_PATH_KEY))
     if paths:
@@ -902,6 +967,27 @@ def update_dl302_setting(db: Session, *, payload: dict[str, object]) -> DL302Set
             current.pop(DL302_STRM_MIRROR_SIDECARS_KEY, None)
         else:
             current[DL302_STRM_MIRROR_SIDECARS_KEY] = "true" if bool(value) else "false"
+
+    if "strm_sidecar_categories" in payload:
+        value = payload.get("strm_sidecar_categories")
+        if value is None:
+            current.pop(DL302_STRM_SIDECAR_CATEGORIES_KEY, None)
+        else:
+            current[DL302_STRM_SIDECAR_CATEGORIES_KEY] = ",".join(validate_strm_sidecar_categories(value))
+
+    if "strm_sidecar_max_files" in payload:
+        value = payload.get("strm_sidecar_max_files")
+        if value is None:
+            current.pop(DL302_STRM_SIDECAR_MAX_FILES_KEY, None)
+        else:
+            current[DL302_STRM_SIDECAR_MAX_FILES_KEY] = str(validate_strm_sidecar_max_files(value))
+
+    if "strm_sidecar_overwrite_existing" in payload:
+        value = payload.get("strm_sidecar_overwrite_existing")
+        if value is None:
+            current.pop(DL302_STRM_SIDECAR_OVERWRITE_KEY, None)
+        else:
+            current[DL302_STRM_SIDECAR_OVERWRITE_KEY] = "true" if bool(value) else "false"
 
     if "strm_auto_refresh_media" in payload:
         value = payload.get("strm_auto_refresh_media")

@@ -273,7 +273,16 @@ def _collect_local_nfo_movie_keys(db: Session, *, strm_root_dirs: Iterable[str] 
     scanned_nfos = 0
     max_nfo_scan = 2000
     for root in roots:
-        for dirpath, _dirnames, filenames in os.walk(root):
+        for dirpath, dirnames, filenames in os.walk(root):
+            # m-17: 跳过 .trash / 隐藏目录 / _artifacts-backup* 等备份隔离目录，防止历史备份 NFO 污染判重集
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if d
+                and not d.startswith(".")
+                and not d.startswith("_artifacts-backup")
+                and d.lower() not in {".trash", "_回收", "冗余"}
+            ]
             if scanned_nfos >= max_nfo_scan:
                 break
             low_files = {fn.lower(): fn for fn in filenames}
@@ -291,6 +300,8 @@ def _collect_local_nfo_movie_keys(db: Session, *, strm_root_dirs: Iterable[str] 
                 if scanned_nfos > max_nfo_scan:
                     break
                 nfo_path = Path(dirpath) / orig_fn
+                if nfo_path.is_symlink():
+                    continue
                 try:
                     if nfo_path.stat().st_size > 65536:
                         continue
@@ -353,21 +364,28 @@ def extract_episode_signature(filename: str, *, full_path: str = "") -> dict[str
             if 1 <= mo <= 12 and 1 <= dy <= 31:
                 period = f"{mo:02d}{dy:02d}"
 
-    # 若正则未抽到集号，回退到 identify.parse_media_name
+    # 若正则未抽到集号，回退到 identify.parse_media_name + parse_variety_tags
     if season is None and episode is None and period is None:
         try:
             parsed = identify.parse_media_name(raw)
             if parsed.episode is not None:
-                season = int(parsed.season or 1)
+                season = 0 if parsed.season == 0 else int(parsed.season or 1)
                 episode = int(parsed.episode)
-            elif parsed.period:
-                period = str(parsed.period)
+            else:
+                p_attr = getattr(parsed, "period", None)
+                if p_attr:
+                    period = str(p_attr)
+                else:
+                    vtags = identify.parse_variety_tags(raw)
+                    p_no = vtags.get("period_no") if isinstance(vtags, dict) else None
+                    if p_no:
+                        period = str(p_no)
         except Exception as exc:
             logger.debug("identify.parse_media_name 解析集号失败 raw=%r err=%s", raw, exc)
 
     keys: list[tuple[str, ...]] = []
     if episode is not None:
-        s_val = int(season or 1)
+        s_val = 1 if season is None else int(season)
         keys.append(("se", str(s_val), str(episode), part, version))
     if period:
         keys.append(("period", period, part, version))
@@ -491,54 +509,65 @@ def collect_library_existing_episodes(
                         stat_max_dt = stat_max_dt.replace(tzinfo=timezone.utc)
                     latest_cache_scan_by_acc[aid_int] = stat_max_dt
 
-            rows = (
-                db.execute(
-                    select(
-                        DriveAccountLsdirCache.account_id,
-                        DriveAccountLsdirCache.full_path,
-                        DriveAccountLsdirCache.name,
-                        DriveAccountLsdirCache.size,
-                    ).where(
-                        DriveAccountLsdirCache.account_id.in_(acc_ids),
-                        DriveAccountLsdirCache.is_dir.is_(False),
-                    )
-                )
-                .all()
-            )
+            # m-17: 改为按主键游标分页读取 lsdir_cache（WHERE id > last_id ORDER BY id LIMIT 5000），杜绝百万级大库 OOM
             from app.services.dl302_strm import is_staging_path
 
-            for row_aid, full_path, name, size in rows:
-                fp = str(full_path or "")
-                norm_fp = "/" + fp.replace("\\", "/").strip("/")
-                cached_paths_by_acc.setdefault(int(row_aid), set()).add(norm_fp.lower())
-                # F-110 + R2-129: 暂存转存目录（如 /转存目录）尚未整理入库，不计入「媒体库已有」判重源
-                if is_staging_path(fp):
-                    continue
-                fn = str(name or posixpath.basename(fp))
-                ext = os.path.splitext(fn)[1].lower()
-                if ext not in _VIDEO_EXTS:
-                    continue
-                work_matched = _path_matches_work(fp, work_tokens)
-                sig = extract_episode_signature(fn, full_path=fp)
-                if work_matched:
-                    existing_keys.update(sig["keys"])
-                    # 电影文件额外记录 work_token + 年份，以及大小 ±1% 签名
-                    if sig["episode"] is None and sig["period"] is None:
-                        yr = sig.get("movie_year")
-                        if yr:
-                            for wt in work_tokens:
-                                existing_keys.add(("movie_ty", wt, str(yr)))
+            last_cache_id = 0
+            while True:
+                batch_rows = (
+                    db.execute(
+                        select(
+                            DriveAccountLsdirCache.id,
+                            DriveAccountLsdirCache.account_id,
+                            DriveAccountLsdirCache.full_path,
+                            DriveAccountLsdirCache.name,
+                            DriveAccountLsdirCache.size,
+                        )
+                        .where(
+                            DriveAccountLsdirCache.account_id.in_(acc_ids),
+                            DriveAccountLsdirCache.is_dir.is_(False),
+                            DriveAccountLsdirCache.id > last_cache_id,
+                        )
+                        .order_by(DriveAccountLsdirCache.id.asc())
+                        .limit(5000)
+                    )
+                    .all()
+                )
+                if not batch_rows:
+                    break
+                last_cache_id = int(batch_rows[-1][0])
+                for _rid, row_aid, full_path, name, size in batch_rows:
+                    fp = str(full_path or "")
+                    norm_fp = "/" + fp.replace("\\", "/").strip("/")
+                    cached_paths_by_acc.setdefault(int(row_aid), set()).add(norm_fp.lower())
+                    # F-110 + R2-129: 暂存转存目录（如 /转存目录）尚未整理入库，不计入「媒体库已有」判重源
+                    if is_staging_path(fp):
+                        continue
+                    fn = str(name or posixpath.basename(fp))
+                    ext = os.path.splitext(fn)[1].lower()
+                    if ext not in _VIDEO_EXTS:
+                        continue
+                    work_matched = _path_matches_work(fp, work_tokens)
+                    sig = extract_episode_signature(fn, full_path=fp)
+                    if work_matched:
+                        existing_keys.update(sig["keys"])
+                        # 电影文件额外记录 work_token + 年份，以及大小 ±1% 签名
+                        if sig["episode"] is None and sig["period"] is None:
+                            yr = sig.get("movie_year")
+                            if yr:
+                                for wt in work_tokens:
+                                    existing_keys.add(("movie_ty", wt, str(yr)))
+                            if size is not None and int(size) >= _MOVIE_SIZE_MIN_BYTES:
+                                lib_title = (sig.get("movie_titles") or ("",))[0]
+                                existing_keys.add(("movie_size", str(int(size)), lib_title))
+                    elif is_movie_hint and sig["episode"] is None and sig["period"] is None:
+                        # 电影任务下，即便目录/文件名是外文名（未命中中文 taskname），仍保留 Tier 2（标题+年份）与 Tier 3（大小±1%）
+                        for k in sig["keys"]:
+                            if k[0] == "movie_ty":
+                                existing_keys.add(k)
                         if size is not None and int(size) >= _MOVIE_SIZE_MIN_BYTES:
                             lib_title = (sig.get("movie_titles") or ("",))[0]
                             existing_keys.add(("movie_size", str(int(size)), lib_title))
-                elif is_movie_hint and sig["episode"] is None and sig["period"] is None:
-                    # 电影任务下，即便目录/文件名是外文名（未命中中文 taskname），仍保留 Tier 2（标题+年份）与 Tier 3（大小±1%）
-                    for k in sig["keys"]:
-                        if k[0] == "movie_ty":
-                            existing_keys.add(k)
-                    if size is not None and int(size) >= _MOVIE_SIZE_MIN_BYTES:
-                        lib_title = (sig.get("movie_titles") or ("",))[0]
-                        existing_keys.add(("movie_size", str(int(size)), lib_title))
     except Exception as exc:
         logger.debug("收集 lsdir 缓存已入库集号失败: %s", exc)
 
@@ -584,12 +613,13 @@ def collect_library_existing_episodes(
                     plan_target_acc = ""
             src_acc_s = plan_target_acc or str(src_acc_name or "").strip()
 
-            # 指定了目标账号集合时，不串读其他网盘账号的历史整理台账
-            if target_acc_names and src_type_s == "account" and src_acc_s and src_acc_s not in target_acc_names:
+            # 指定了目标账号集合时，不串读其他网盘账号的历史整理台账（含 offline 云盘离线源）
+            if target_acc_names and src_type_s != "local" and src_acc_s and src_acc_s not in target_acc_names:
                 continue
 
             # 实时存在性核验：已删除文件不再作为「媒体库已存在」判重依据
-            if src_type_s in ("local", "offline"):
+            # m-17: source_type="offline" 属于云盘离线下载（dest_path 为云端路径），严禁按本地磁盘 Path.is_file() 误丢弃
+            if src_type_s == "local":
                 if tp and not Path(tp).is_file():
                     continue
             else:
@@ -649,7 +679,7 @@ def collect_library_existing_episodes(
                     existing_keys.update(sig["keys"])
                 if ep is not None:
                     v_tag, p_tag = _extract_version_and_part(posixpath.basename(tp or rec_name or ""))
-                    existing_keys.add(("se", str(int(sn or 1)), str(int(ep)), p_tag, v_tag))
+                    existing_keys.add(("se", str(1 if sn is None else int(sn)), str(int(ep)), p_tag, v_tag))
     except Exception as exc:
         logger.debug("收集整理台账已入库集号失败: %s", exc)
 
@@ -680,7 +710,7 @@ def should_skip_by_episode_dedup(
     # 1. only_after_episode 守卫
     if only_after_episode is not None and int(only_after_episode) > 0 and episode is not None:
         cutoff_ep = int(only_after_episode)
-        cur_s = int(season or 1)
+        cur_s = 1 if season is None else int(season)
         if only_after_season is not None and int(only_after_season) > 0:
             cutoff_s = int(only_after_season)
             if (cur_s, int(episode)) <= (cutoff_s, cutoff_ep):
@@ -697,7 +727,7 @@ def should_skip_by_episode_dedup(
             for k in sig.get("keys") or ():
                 if k in key_set:
                     label = (
-                        f"S{int(season or 1):02d}E{int(episode):02d}"
+                        f"S{(1 if season is None else int(season)):02d}E{int(episode):02d}"
                         if episode is not None
                         else f"第{period}期"
                     )

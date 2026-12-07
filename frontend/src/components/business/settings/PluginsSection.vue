@@ -2,11 +2,10 @@
 import { ref, computed, reactive } from 'vue'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
-import SettingsSubRail, { type SettingsSubRailItem } from '@/components/business/settings/SettingsSubRail.vue'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Badge } from '@/components/ui/badge'
-import { Clock, Download, FileText, Play, Puzzle, RefreshCw, Settings2, ShieldCheck, Sparkles, Store, Trash2, Upload, X, Zap } from 'lucide-vue-next'
+import { Clock, Download, FileText, Play, Puzzle, RefreshCw, Settings2, ShieldCheck, Sparkles, Trash2, Upload, X, Zap } from 'lucide-vue-next'
 import PluginHubMarketAndAI from '@/components/business/settings/PluginHubMarketAndAI.vue'
 import { usePluginsQuery, useSyncPluginsQuery } from '@/hooks/queries/extensions'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
@@ -26,19 +25,21 @@ import {
 } from '@/api/extensions'
 import { formatTime } from '@/lib/monitorOrganize'
 import { useToast } from '@/composables/useToast'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
+import { PLUGIN_WRITE } from '@/constants/permissions'
+import { useAuthStore } from '@/stores/auth'
 import { PLUGIN_CATEGORIES, type PluginItem, type ConfigFieldItem, type PluginTriggerType } from '@/types/extensions'
 
 const viewMode = ref<'installed' | 'market'>('installed')
-const PLUGIN_VIEW_ITEMS: SettingsSubRailItem[] = [
-  { key: 'installed', label: '已安装', description: '按 6 大业务场景管理扩展', icon: Puzzle },
-  { key: 'market', label: '扩展市场', description: '浏览 4 类触发扩展并一键安装', icon: Store },
-]
 const selectedCategory = ref<string>('全部')
 const uploadKind = ref<PluginTriggerType>('cas')
 const aiModalOpen = ref(false)
 const sourcesModalOpen = ref(false)
 const queryClient = useQueryClient()
+const auth = useAuthStore()
+const canWritePlugin = computed(() => auth.permissions.includes(PLUGIN_WRITE))
 const { toast } = useToast()
+const { confirm: confirmDialog } = useConfirmDialog()
 
 const TRIGGER_META: Record<PluginTriggerType, { label: string; cls: string }> = {
   cas: { label: '追剧转存', cls: 'bg-sky-500/12 text-sky-700 dark:text-sky-300' },
@@ -294,10 +295,14 @@ const deleteMutation = useMutation({
   },
 })
 
-function handleDeleteCustom(plugin: PluginItem) {
-  if (!window.confirm(`确定删除自定义插件「${plugin.plugin_key}」吗？对应的 .py 文件与配置将被永久移除。`)) {
-    return
-  }
+async function handleDeleteCustom(plugin: PluginItem) {
+  const ok = await confirmDialog({
+    title: `确认删除自定义插件「${plugin.plugin_key}」`,
+    description: '对应的 .py 插件文件与配置将被永久移除，此操作不可撤销。',
+    confirmText: '确认删除',
+    variant: 'destructive',
+  })
+  if (!ok) return
   deleteMutation.mutate(plugin)
 }
 
@@ -316,7 +321,7 @@ async function handleTestCustomPlugin(plugin: PluginItem) {
     if (res.ok) {
       toast.success(res.message)
     } else {
-      toast.error(res.message || '自定义插件干跑失败')
+      toast.error(res.message || '自定义插件试运行失败')
     }
     if (logsDialogOpen.value && logsPluginKey.value === plugin.plugin_key) {
       await openPluginLogs(plugin)
@@ -364,14 +369,34 @@ async function openPluginLogs(plugin: PluginItem) {
 
 <template>
   <div class="space-y-5">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div>
-        <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">插件扩展中心</h2>
-        <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">支持追剧转存、跨盘同步、整理入库与独立定时（Cron）4 类触发器，统一按 6 大业务场景分类管理</p>
+    <div class="flex flex-wrap items-center justify-between gap-2.5">
+      <div class="flex flex-wrap items-center gap-3">
+        <div>
+          <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">插件扩展中心</h2>
+          <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">支持追剧转存、跨盘同步、整理入库与定时触发 4 类扩展（基础推送请优先用「通知与交互」）</p>
+        </div>
+        <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
+          <button
+            type="button"
+            class="rounded-full px-3 py-1 font-medium transition cursor-pointer"
+            :class="viewMode === 'installed' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+            @click="viewMode = 'installed'"
+          >
+            已安装
+          </button>
+          <button
+            type="button"
+            class="rounded-full px-3 py-1 font-medium transition cursor-pointer"
+            :class="viewMode === 'market' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+            @click="viewMode = 'market'"
+          >
+            扩展市场
+          </button>
+        </div>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <Button
-          v-if="uploadPolicy?.upload_enabled !== false"
+          v-if="canWritePlugin && uploadPolicy?.upload_enabled !== false"
           size="sm"
           class="bg-gradient-to-r from-amber-500 to-orange-500 text-white hover:from-amber-600 hover:to-orange-600 shadow-sm"
           @click="aiModalOpen = true"
@@ -379,32 +404,29 @@ async function openPluginLogs(plugin: PluginItem) {
           <Sparkles class="mr-1 h-4 w-4" />
           AI 生成插件
         </Button>
-        <Button variant="outline" size="sm" @click="handleDownloadTemplate(uploadKind)">
-          <Download class="mr-1 h-4 w-4" />
-          下载模板
-        </Button>
-        <Button
-          v-if="uploadPolicy?.upload_enabled !== false"
-          variant="outline"
-          size="sm"
-          @click="openUploadDialog"
-        >
-          <Upload class="mr-1 h-4 w-4" />
-          上传插件
-        </Button>
-        <Button variant="outline" size="sm" :disabled="refreshMutation.isPending.value" @click="refreshMutation.mutate()">
-          <RefreshCw class="mr-1 h-4 w-4" :class="{ 'animate-spin': refreshMutation.isPending.value }" />
-          扫描插件
-        </Button>
+        <template v-if="viewMode === 'installed'">
+          <Button variant="outline" size="sm" @click="handleDownloadTemplate(uploadKind)">
+            <Download class="mr-1 h-4 w-4" />
+            下载模板
+          </Button>
+          <Button
+            v-if="canWritePlugin && uploadPolicy?.upload_enabled !== false"
+            variant="outline"
+            size="sm"
+            @click="openUploadDialog"
+          >
+            <Upload class="mr-1 h-4 w-4" />
+            上传插件
+          </Button>
+          <Button v-if="canWritePlugin" variant="outline" size="sm" :disabled="refreshMutation.isPending.value" @click="refreshMutation.mutate()">
+            <RefreshCw class="mr-1 h-4 w-4" :class="{ 'animate-spin': refreshMutation.isPending.value }" />
+            扫描插件
+          </Button>
+        </template>
       </div>
     </div>
 
-    <SettingsSubRail
-      :items="PLUGIN_VIEW_ITEMS"
-      :model-value="viewMode"
-      aria-label="插件管理子设置"
-      @update:model-value="viewMode = $event as 'installed' | 'market'"
-    >
+    <div class="space-y-4">
       <!-- 扩展市场 + GitHub 插件源 + AI 一句话生成弹窗 -->
       <PluginHubMarketAndAI
         v-model:ai-modal-open="aiModalOpen"
@@ -509,8 +531,10 @@ async function openPluginLogs(plugin: PluginItem) {
                 </template>
                 <button
                   v-else
-                  class="text-xs font-mono text-[hsl(var(--foreground))] hover:underline cursor-pointer"
-                  @click="startEditPriority(plugin)"
+                  class="text-xs font-mono text-[hsl(var(--foreground))]"
+                  :class="canWritePlugin ? 'hover:underline cursor-pointer' : 'cursor-default'"
+                  :disabled="!canWritePlugin"
+                  @click="canWritePlugin && startEditPriority(plugin)"
                 >
                   {{ plugin.priority }}
                 </button>
@@ -518,7 +542,7 @@ async function openPluginLogs(plugin: PluginItem) {
               <!-- Actions -->
               <div class="flex flex-wrap items-center gap-1">
                 <Button
-                  v-if="plugin.source_type === 'custom_py' && getTriggerType(plugin) === 'schedule'"
+                  v-if="canWritePlugin && plugin.source_type === 'custom_py' && getTriggerType(plugin) === 'schedule'"
                   variant="ghost"
                   size="sm"
                   class="h-7 px-2 text-xs text-amber-600 dark:text-amber-400"
@@ -530,16 +554,16 @@ async function openPluginLogs(plugin: PluginItem) {
                   {{ runningPluginKey === plugin.plugin_key ? '运行中' : '立即运行' }}
                 </Button>
                 <Button
-                  v-if="plugin.source_type === 'custom_py'"
+                  v-if="canWritePlugin && plugin.source_type === 'custom_py'"
                   variant="ghost"
                   size="sm"
                   class="h-7 px-2 text-xs"
                   :disabled="testingPluginKey === plugin.plugin_key"
-                  title="安全干跑测试（AST 复检 + 初始化）"
+                  title="安全试运行测试（代码检查 + 初始化）"
                   @click="handleTestCustomPlugin(plugin)"
                 >
                   <Play class="mr-1 h-3 w-3" />
-                  {{ testingPluginKey === plugin.plugin_key ? '测试中' : '干跑' }}
+                  {{ testingPluginKey === plugin.plugin_key ? '测试中' : '试运行' }}
                 </Button>
                 <Button
                   v-if="plugin.source_type === 'custom_py'"
@@ -553,7 +577,7 @@ async function openPluginLogs(plugin: PluginItem) {
                   日志
                 </Button>
                 <Button
-                  v-if="plugin.source_type === 'custom_py'"
+                  v-if="canWritePlugin && plugin.source_type === 'custom_py'"
                   variant="ghost"
                   size="sm"
                   class="h-7 px-2 text-xs text-red-500 hover:text-red-600"
@@ -564,6 +588,7 @@ async function openPluginLogs(plugin: PluginItem) {
                   <Trash2 class="h-3.5 w-3.5" />
                 </Button>
                 <Button
+                  v-if="canWritePlugin"
                   variant="ghost"
                   size="sm"
                   class="h-7 text-xs px-2"
@@ -573,6 +598,7 @@ async function openPluginLogs(plugin: PluginItem) {
                   配置
                 </Button>
                 <Button
+                  v-if="canWritePlugin"
                   variant="outline"
                   size="sm"
                   class="h-7 text-xs"
@@ -589,7 +615,7 @@ async function openPluginLogs(plugin: PluginItem) {
         </Card>
       </div>
       </template>
-    </SettingsSubRail>
+    </div>
 
     <!-- Config Modal (unified with ManualOrganize glass modal) -->
     <Teleport to="body">
@@ -823,7 +849,7 @@ async function openPluginLogs(plugin: PluginItem) {
                 插件运行日志 · {{ logsPluginKey }}
               </h3>
               <p class="text-xs text-[hsl(var(--muted-foreground))]">
-                最近 20 条钩子/干跑执行记录与实时熔断器状态
+                最近 20 条运行/试运行记录与实时熔断器状态
               </p>
             </div>
             <button class="text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]" @click="logsDialogOpen = false">
@@ -842,7 +868,7 @@ async function openPluginLogs(plugin: PluginItem) {
             </div>
             <div v-if="logsLoading" class="py-6 text-center text-[hsl(var(--muted-foreground))]">加载中...</div>
             <div v-else-if="!logsData?.logs?.length" class="rounded-lg border border-dashed border-[hsl(var(--border))] py-8 text-center text-[hsl(var(--muted-foreground))]">
-              暂无运行或干跑记录，可先点击卡片上的「干跑」按钮测试插件加载。
+              暂无运行或试运行记录，可先点击卡片上的「试运行」按钮测试插件加载。
             </div>
             <div v-else class="divide-y divide-[hsl(var(--border)/0.6)] rounded-lg border border-[hsl(var(--border))]">
               <div v-for="(entry, idx) in logsData.logs" :key="idx" class="px-3 py-2 space-y-0.5">

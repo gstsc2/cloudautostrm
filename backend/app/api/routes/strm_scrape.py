@@ -97,6 +97,21 @@ def post_run_scrape(
     current: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    if payload.async_mode:
+        res = scraper.submit_scrape_job(
+            item_ids=payload.item_ids,
+            dir_prefix=payload.dir_prefix,
+            mode=payload.mode,
+            download_images=payload.download_images,
+            download_episode_thumbs=payload.download_episode_thumbs,
+            auto_refresh_index=payload.auto_refresh_index,
+            concurrency=payload.concurrency,
+            tmdb_qps=payload.tmdb_qps,
+        )
+        _audit(db, current, request, action="strm_scrape.run", target_id=payload.dir_prefix or "all")
+        db.commit()
+        return res
+
     res = scraper.scrape_items(
         db,
         item_ids=payload.item_ids,
@@ -104,6 +119,8 @@ def post_run_scrape(
         mode=payload.mode,
         download_images=payload.download_images,
         download_episode_thumbs=payload.download_episode_thumbs,
+        concurrency=payload.concurrency,
+        tmdb_qps=payload.tmdb_qps,
     )
     _audit(db, current, request, action="strm_scrape.run", target_id=payload.dir_prefix or "all")
     db.commit()
@@ -113,7 +130,7 @@ def post_run_scrape(
 @router.post("/stop", dependencies=[Depends(require_permissions(TASK_RUN))])
 def post_stop_scrape(current: CurrentUser = Depends(get_current_user)):
     stopped = scraper.request_stop()
-    return {"ok": True, "stopped": stopped}
+    return {"ok": True, "stopped": stopped, "progress": scraper.get_progress()}
 
 
 @router.get("/progress", response_model=StrmScrapeProgressOut, dependencies=[Depends(require_permissions(TASK_READ))])

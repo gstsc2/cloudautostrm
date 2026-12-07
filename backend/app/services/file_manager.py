@@ -1733,6 +1733,11 @@ def execute_storage_delete(
     deleted_cloud = 0
     deleted_local = 0
     deleted_strm = 0
+    removed_sidecars = 0
+    removed_dirs: list[str] = []
+    instant_strm_applied = False
+    instant_needs_full_rebuild = False
+    media_refresh_triggered = False
     cache_evicted = 0
     paused_tasks: list[str] = []
     errors: list[str] = []
@@ -1793,6 +1798,7 @@ def execute_storage_delete(
                 fids = [str(it.get("fid") or "") for it in items if str(it.get("fid") or "").strip()]
                 paths = [_norm_cloud_path(str(it.get("path") or "")) for it in items if str(it.get("path") or "").strip()]
                 trashed_now = 0
+                trash_res: dict[str, Any] = {}
                 try:
                     trash_res = drive_trash.trash_drive_files(
                         db,
@@ -1804,24 +1810,87 @@ def execute_storage_delete(
                         permanent=False,
                         deleted_by=deleted_by,
                         reason=f"文件管理删除({mode})",
-                    )
-                    trashed_now = int((trash_res or {}).get("trashed_count") or 0)
+                        sync_strm_delete=False,
+                    ) or {}
+                    trashed_now = int(trash_res.get("trashed_count") or 0)
                     deleted_cloud += trashed_now
-                    if not bool((trash_res or {}).get("ok", True)) or (paths and trashed_now == 0):
-                        raw_errs = (trash_res or {}).get("errors") or []
+                    if not bool(trash_res.get("ok", True)) or (paths and trashed_now == 0):
+                        raw_errs = trash_res.get("errors") or []
                         err_hint = "; ".join(str(x) for x in raw_errs[:3]) if raw_errs else "云端未命中或移入回收站返回 0"
                         errors.append(f"删除云盘项未成功：{err_hint}")
                 except Exception as exc:
                     errors.append(f"删除云盘项失败：{exc}")
+                # M-20: 仅按 drive_trash 实际删除成功的 targets 子集清缓存与删本地 .strm，禁止波及未删成功项
+                raw_targets = trash_res.get("targets") if isinstance(trash_res, dict) else None
+                succeeded_items: list[dict[str, Any]] = []
                 if trashed_now > 0:
-                    cache_evicted += invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=paths)
-                if paths:
+                    if isinstance(raw_targets, list) and raw_targets:
+                        ok_fids = {
+                            str(t.get("fid") or "").strip()
+                            for t in raw_targets
+                            if isinstance(t, dict) and str(t.get("fid") or "").strip()
+                        }
+                        ok_paths = {
+                            _norm_cloud_path(str(t.get("path") or ""))
+                            for t in raw_targets
+                            if isinstance(t, dict) and str(t.get("path") or "").strip()
+                        }
+                        succeeded_items = [
+                            it
+                            for it in items
+                            if (str(it.get("fid") or "").strip() and str(it.get("fid") or "").strip() in ok_fids)
+                            or (str(it.get("path") or "").strip() and _norm_cloud_path(str(it.get("path") or "")) in ok_paths)
+                        ]
+                        if not succeeded_items:
+                            succeeded_items = [
+                                {
+                                    "path": _norm_cloud_path(str(t.get("path") or "")),
+                                    "is_dir": bool(t.get("is_dir")),
+                                    "fid": str(t.get("fid") or ""),
+                                }
+                                for t in raw_targets
+                                if isinstance(t, dict) and str(t.get("path") or "").strip()
+                            ]
+                    elif trashed_now >= len(items):
+                        succeeded_items = list(items)
+                succeeded_paths = [
+                    _norm_cloud_path(str(it.get("path") or ""))
+                    for it in succeeded_items
+                    if str(it.get("path") or "").strip()
+                ]
+                if succeeded_paths:
+                    cache_evicted += invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=succeeded_paths)
+                acc_row = db.get(DriveAccount, acc_id) if succeeded_paths else None
+                if succeeded_paths and acc_row is not None:
+                    # v2.55.0: 全网盘站内删除 0 秒 O(1) 联动清理本地 .strm、伴随元数据、单版本空作品文件夹并局部刷新 Emby
+                    from app.services.dl302_strm_parts.delete_sync import apply_instant_cloud_delete_strm_sync
+
+                    inc_items = [
+                        {
+                            "path": _norm_cloud_path(str(it.get("path") or "")),
+                            "is_dir": bool(it.get("is_dir")),
+                            "fid": str(it.get("fid") or ""),
+                        }
+                        for it in succeeded_items
+                        if str(it.get("path") or "").strip()
+                    ]
+                    inc_res = apply_instant_cloud_delete_strm_sync(
+                        db,
+                        account=acc_row,
+                        deleted_items=inc_items,
+                        trigger=f"file_manager.delete_{mode}",
+                    )
+                    instant_strm_applied = bool(inc_res.get("applied"))
+                    instant_needs_full_rebuild = bool(inc_res.get("needs_full_rebuild"))
+                    deleted_strm += int(inc_res.get("removed") or 0)
+                    removed_sidecars += int(inc_res.get("removed_sidecars") or 0)
+                    removed_dirs.extend(list(inc_res.get("removed_dirs") or []))
+                    media_refresh_triggered = media_refresh_triggered or bool(inc_res.get("media_refresh_triggered"))
+                if succeeded_paths and acc_row is not None:
                     from app.services.cache_freshness_coordinator import notify_mutation
 
-                    parent_dirs = [p.rsplit("/", 1)[0] or "/" for p in paths]
-                    acc_row = db.get(DriveAccount, acc_id)
-                    if acc_row is not None:
-                        notify_mutation(
+                    parent_dirs = [p.rsplit("/", 1)[0] or "/" for p in succeeded_paths]
+                    notify_mutation(
                             acc_row,
                             parent_dirs,
                             write_through_done=bool(trashed_now > 0 and not errors),
@@ -1866,16 +1935,19 @@ def execute_storage_delete(
     db.flush()
     pending_sync: dict[str, Any] | None = None
     if deleted_cloud > 0 or deleted_local > 0 or deleted_strm > 0:
-        pending_sync = {
-            "storage_kind": str(src.get("storage_kind") or "local"),
-            "account_id": int(src["account_id"]) if src.get("account_id") else None,
-            "touched_paths": [str(it.get("path") or "") for it in items],
-            "trigger": f"file_manager.delete_{mode}",
-            "rebuild_strm": (src.get("storage_kind") == "cloud"),
-            "refresh_media": True,
-        }
-        if not defer_media_sync:
-            sync_after_storage_mutation(db, **pending_sync)
+        need_rebuild_hook = (src.get("storage_kind") == "cloud") and (not instant_strm_applied or instant_needs_full_rebuild)
+        need_media_hook = not media_refresh_triggered
+        if need_rebuild_hook or need_media_hook:
+            pending_sync = {
+                "storage_kind": str(src.get("storage_kind") or "local"),
+                "account_id": int(src["account_id"]) if src.get("account_id") else None,
+                "touched_paths": [str(it.get("path") or "") for it in items],
+                "trigger": f"file_manager.delete_{mode}",
+                "rebuild_strm": need_rebuild_hook,
+                "refresh_media": need_media_hook,
+            }
+            if not defer_media_sync:
+                sync_after_storage_mutation(db, **pending_sync)
     out: dict[str, Any] = {
         "ok": len(errors) == 0,
         "mode": mode,
@@ -1883,6 +1955,9 @@ def execute_storage_delete(
         "deleted_cloud": deleted_cloud,
         "deleted_local": deleted_local,
         "deleted_strm": deleted_strm,
+        "removed_sidecars": removed_sidecars,
+        "removed_dirs": removed_dirs,
+        "media_refresh_triggered": media_refresh_triggered,
         "cache_evicted": cache_evicted,
         "paused_tasks": paused_tasks,
         "errors": errors,

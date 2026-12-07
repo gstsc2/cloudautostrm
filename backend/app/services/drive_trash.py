@@ -88,6 +88,22 @@ def get_adapter_supports_recycle(adapter: Any, drive_type: str = "") -> bool:
     return bool(_DEFAULT_SUPPORTS_RECYCLE.get(dt, False))
 
 
+def get_drive_safe_trash_capability(drive_type: str) -> tuple[bool, str, bool]:
+    """B-08: 判断网盘驱动是否具备可恢复删除能力（原生回收站 recycle，或支持移入 /_回收 软删隔离区）。"""
+    key = str(drive_type or "").strip().lower()
+    if key == "189":
+        key = "cloud189"
+    adapter_cls = AdapterFactory.ADAPTER_MAP.get(key)
+    semantics = (
+        get_adapter_delete_semantics(adapter_cls, key)
+        if adapter_cls is not None
+        else _DEFAULT_DELETE_SEMANTICS.get(key, "unknown")
+    )
+    supports_move = AdapterFactory.supports_move(key)
+    can_safe = (semantics == "recycle") or (semantics == "permanent" and supports_move)
+    return can_safe, semantics, supports_move
+
+
 def get_soft_delete_keep_days(account: DriveAccount | None = None) -> int:
     """R2-152: 读取软删除保留天数（优先账号 config_json.soft_delete_keep_days，缺省读 settings 默认 30 天）。"""
     if account is not None:
@@ -485,20 +501,25 @@ def list_drive_account_files_short_session(
 
 
 def _clean_lsdir_cache(db: Session, account_id: int, fid_list: list[str], targets: list[dict[str, Any]]) -> None:
+    from app.services.drive_account_lsdir_cache import _escape_like
+
     try:
-        db.execute(
-            delete(DriveAccountLsdirCache).where(
-                DriveAccountLsdirCache.account_id == int(account_id),
-                DriveAccountLsdirCache.fid.in_(fid_list),
+        if fid_list:
+            db.execute(
+                delete(DriveAccountLsdirCache).where(
+                    DriveAccountLsdirCache.account_id == int(account_id),
+                    DriveAccountLsdirCache.fid.in_(fid_list),
+                )
             )
-        )
         for t in targets:
-            if t.get("is_dir") and t.get("path"):
-                p = _norm_path(t["path"])
+            raw_path = t.get("path") or t.get("full_path")
+            if t.get("is_dir") and raw_path:
+                p = _norm_path(raw_path)
+                escaped_p = _escape_like(p)
                 db.execute(
                     delete(DriveAccountLsdirCache).where(
                         DriveAccountLsdirCache.account_id == int(account_id),
-                        DriveAccountLsdirCache.full_path.like(f"{p}/%"),
+                        DriveAccountLsdirCache.full_path.like(f"{escaped_p}/%", escape="\\"),
                     )
                 )
         db.commit()
@@ -534,6 +555,8 @@ def trash_drive_files(
     reason: str = "",
     trigger: str = "manual",
     adapter_override: Any = None,
+    sync_strm_delete: bool = True,
+    require_safe_trash: bool = False,
 ) -> dict[str, Any]:
     """F-078 / R2-151 / R2-152: 按驱动删除语义安全删除网盘文件。
 
@@ -555,6 +578,11 @@ def trash_drive_files(
     semantics = get_adapter_delete_semantics(adapter, account.drive_type)
     soft_delete_available = _is_soft_delete_enabled(adapter, semantics)
     use_soft_delete = (not bool(permanent)) and soft_delete_available
+    if require_safe_trash and not (semantics == "recycle" or use_soft_delete):
+        raise bad_request(
+            "DRIVE_TRASH_UNSUPPORTED",
+            f"安全拦截：当前网盘（{account.drive_type}，删除语义={semantics}）不支持回收站或软删隔离区，拒绝静默永久物理删除",
+        )
     keep_days = get_soft_delete_keep_days(account)
 
     targets: list[dict[str, Any]] = []
@@ -792,7 +820,7 @@ def trash_drive_files(
                 if created_rows:
                     partial_fids = [str(r.fid) for r in created_rows if getattr(r, "fid", None)]
                     partial_targets = [
-                        {"fid": str(r.fid), "full_path": str(r.src_path), "is_dir": bool(r.is_dir)}
+                        {"fid": str(r.fid), "path": str(r.src_path), "is_dir": bool(r.is_dir)}
                         for r in created_rows
                     ]
                     try:
@@ -853,6 +881,23 @@ def trash_drive_files(
             },
             entries=[("INFO", "soft_delete", summary_text)],
         )
+        strm_sync_res: dict[str, Any] | None = None
+        if sync_strm_delete and targets:
+            from app.services.dl302_strm_parts.delete_sync import apply_instant_cloud_delete_strm_sync
+
+            strm_sync_res = apply_instant_cloud_delete_strm_sync(
+                db,
+                account=account,
+                deleted_items=targets,
+                trigger=f"drive_trash.soft_delete.{trigger}",
+            )
+            if isinstance(strm_sync_res, dict) and strm_sync_res.get("needs_full_rebuild"):
+                try:
+                    from app.services.dl302_strm_parts.jobs import submit_strm_rebuild_job
+
+                    submit_strm_rebuild_job(db, trigger=f"drive_trash.soft_delete.{trigger}")
+                except Exception as rb_exc:
+                    logger.warning("drive_trash soft_delete deferred strm rebuild failed: %s", rb_exc)
         return {
             "ok": True,
             "dry_run": False,
@@ -870,6 +915,7 @@ def trash_drive_files(
             "trashed_count": len(targets),
             "targets": targets,
             "unresolved_paths": unresolved_paths,
+            "strm_sync": strm_sync_res,
             "message": summary_text,
         }
 
@@ -956,6 +1002,24 @@ def trash_drive_files(
         entries=[("WARNING" if is_permanent else "INFO", log_stage, summary_text)],
     )
 
+    strm_sync_res_native: dict[str, Any] | None = None
+    if sync_strm_delete and targets:
+        from app.services.dl302_strm_parts.delete_sync import apply_instant_cloud_delete_strm_sync
+
+        strm_sync_res_native = apply_instant_cloud_delete_strm_sync(
+            db,
+            account=account,
+            deleted_items=targets,
+            trigger=f"drive_trash.{log_stage}.{trigger}",
+        )
+        if isinstance(strm_sync_res_native, dict) and strm_sync_res_native.get("needs_full_rebuild"):
+            try:
+                from app.services.dl302_strm_parts.jobs import submit_strm_rebuild_job
+
+                submit_strm_rebuild_job(db, trigger=f"drive_trash.{log_stage}.{trigger}")
+            except Exception as rb_exc:
+                logger.warning("drive_trash native deferred strm rebuild failed: %s", rb_exc)
+
     return {
         "ok": True,
         "dry_run": False,
@@ -969,6 +1033,7 @@ def trash_drive_files(
         "trashed_count": len(targets),
         "targets": targets,
         "unresolved_paths": unresolved_paths,
+        "strm_sync": strm_sync_res_native,
         "message": summary_text,
     }
 
@@ -1167,6 +1232,8 @@ def restore_drive_trash(
     record_ids: list[str],
     trigger: str = "manual",
     adapter_override: Any = None,
+    sync_strm_delete: bool = True,
+    require_safe_trash: bool = False,
 ) -> dict[str, Any]:
     """F-078 / R2-82 / R2-149 / R2-152: 还原回收站或软删隔离区记录。"""
     clean_ids = list(dict.fromkeys(str(x or "").strip() for x in (record_ids or []) if str(x or "").strip()))
@@ -1516,6 +1583,8 @@ def clean_drive_native_recycle(
     confirm: bool = False,
     trigger: str = "manual",
     adapter_override: Any = None,
+    sync_strm_delete: bool = True,
+    require_safe_trash: bool = False,
 ) -> dict[str, Any]:
     """D-51 / v2.37.12: 显式确认后彻底清空网盘官方原生回收站（支持单条/批量/全量，不可恢复，仅对声明 supports_recycle_clean 的驱动开放）。"""
     if not confirm:

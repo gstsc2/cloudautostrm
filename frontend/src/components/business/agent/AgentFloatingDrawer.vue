@@ -223,7 +223,7 @@ onBeforeUnmount(() => {
                   @click.stop="openMascotCustomizer"
                 >
                   <Palette :size="11" />
-                  <span class="hidden sm:inline">形象</span>
+                  <span>形象</span>
                 </button>
                 <button
                   v-if="hasCustomOffset"

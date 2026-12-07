@@ -56,11 +56,26 @@ export type StrmScrapeOrphan = {
 
 export type StrmScrapeProgress = {
   running: boolean
+  paused?: boolean
+  pause_requested?: boolean
+  stopped?: boolean
+  stage?: 'idle' | 'indexing' | 'scraping' | 'cooling_down' | 'paused' | 'done' | string
   total: number
   processed: number
   scraped: number
   skipped: number
   failed: number
+  works_total?: number
+  works_done?: number
+  percent?: number
+  rate_per_sec?: number
+  eta_seconds?: number | null
+  elapsed_sec?: number
+  tmdb_cache_hits?: number
+  tmdb_api_calls?: number
+  rate_limited_events?: number
+  workers?: number
+  tmdb_qps?: number
   current: string
   started_at: string | null
   finished_at: string | null

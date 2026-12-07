@@ -16,6 +16,9 @@ import {
 } from 'lucide-vue-next'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
+import { AUDIT_READ, NOTIFY_READ, PLUGIN_READ, SYNC_READ, TASK_READ } from '@/constants/permissions'
+import { hasPermission } from '@/lib/permission'
+import { useAuthStore } from '@/stores/auth'
 
 // v2.46.2: 异步设置分片统一包裹加载骨架屏 + 失败重试/版本升级热刷兜底，杜绝弱网或发版切换 Tab 时空白假死
 const SettingsChunkLoading = defineComponent({
@@ -124,6 +127,7 @@ type SettingsTab = {
   label: string
   icon: Component
   component: Component
+  permission?: string | string[] | null
 }
 
 type SearchShortcut = {
@@ -135,6 +139,7 @@ type SearchShortcut = {
   channel?: string
   path?: string
   keywords: string[]
+  permission?: string | string[] | null
 }
 
 const TABS: SettingsTab[] = [
@@ -143,48 +148,56 @@ const TABS: SettingsTab[] = [
     label: '媒体库与刮削补全',
     icon: markRaw(FileSearch),
     component: markRaw(MediaLibrarySettingsSection),
+    permission: TASK_READ,
   },
   {
     key: 'dl302',
     label: '播放与 302',
     icon: markRaw(Globe),
     component: markRaw(Dl302PolicySettingsSection),
+    permission: TASK_READ,
   },
   {
     key: 'category_rules',
     label: '分类规则',
     icon: markRaw(FolderTree),
     component: markRaw(CategoryRulesSection),
+    permission: TASK_READ,
   },
   {
     key: 'magic_regex',
     label: '识别与命名',
     icon: markRaw(Wand2),
     component: markRaw(TransferAndRenameSection),
+    permission: TASK_READ,
   },
   {
     key: 'notifications',
     label: '通知与交互',
     icon: markRaw(Bell),
     component: markRaw(NotifyAndChannelsSection),
+    permission: [NOTIFY_READ, TASK_READ],
   },
   {
     key: 'engines',
     label: 'TMDB、搜源与 AI',
     icon: markRaw(Sparkles),
     component: markRaw(SearchAndAiEnginesSection),
+    permission: TASK_READ,
   },
   {
     key: 'plugins',
     label: '插件扩展',
     icon: markRaw(Puzzle),
     component: markRaw(PluginsSection),
+    permission: PLUGIN_READ,
   },
   {
     key: 'system',
     label: '网络与外观',
     icon: markRaw(SlidersHorizontal),
     component: markRaw(SystemMaintenanceSection),
+    permission: TASK_READ,
   },
 ]
 
@@ -327,6 +340,7 @@ const SEARCH_SHORTCUTS: SearchShortcut[] = [
     section: 'system',
     path: '/logs?tab=diagnostics',
     keywords: ['诊断', 'debug', '日志', '诊断包', 'zip', '排障', '写锁', 'diagnostics'],
+    permission: AUDIT_READ,
   },
 ]
 
@@ -352,10 +366,27 @@ const LEGACY_SECTION_MAP: Record<string, { section: string; sub?: string }> = {
 
 const route = useRoute()
 const router = useRouter()
-const validKeys = new Set(TABS.map((t) => t.key))
+const auth = useAuthStore()
+const visibleTabs = computed(() =>
+  TABS.filter((t) => hasPermission(t.permission ?? null, auth.permissions)),
+)
+const visibleTabKeys = computed(() => new Set(visibleTabs.value.map((t) => t.key)))
 
 const searchQuery = ref('')
 const searchOpen = ref(false)
+
+function shortcutPermitted(item: SearchShortcut): boolean {
+  if (item.permission !== undefined) {
+    return hasPermission(item.permission, auth.permissions)
+  }
+  if (item.path?.startsWith('/sync')) {
+    return hasPermission(SYNC_READ, auth.permissions)
+  }
+  if (item.path?.startsWith('/logs')) {
+    return hasPermission(TASK_READ, auth.permissions)
+  }
+  return visibleTabKeys.value.has(item.section)
+}
 
 function redirectMovedSection(value: unknown, subValue?: unknown): boolean {
   const key = String(value || '')
@@ -386,14 +417,25 @@ function redirectMovedSection(value: unknown, subValue?: unknown): boolean {
 
 function resolveTabKey(value: unknown): string {
   const key = String(value || '')
-  if (LEGACY_SECTION_MAP[key]) return LEGACY_SECTION_MAP[key].section
-  return validKeys.has(key) ? key : 'media_library'
+  const mapped = LEGACY_SECTION_MAP[key]?.section || key
+  if (visibleTabKeys.value.has(mapped)) return mapped
+  return visibleTabs.value[0]?.key || ''
 }
 
 redirectMovedSection(route.query.section, route.query.sub)
 const activeKey = ref(resolveTabKey(route.query.section))
 
+watch(
+  visibleTabs,
+  (tabs) => {
+    if (tabs.length && !tabs.some((t) => t.key === activeKey.value)) {
+      activeKey.value = resolveTabKey(route.query.section)
+    }
+  },
+)
+
 function selectTab(key: string) {
+  if (!visibleTabKeys.value.has(key)) return
   activeKey.value = key
   void router.replace({
     path: route.path,
@@ -402,6 +444,7 @@ function selectTab(key: string) {
 }
 
 function jumpToShortcut(item: SearchShortcut) {
+  if (!shortcutPermitted(item)) return
   searchQuery.value = ''
   searchOpen.value = false
   if (item.path) {
@@ -421,20 +464,21 @@ watch(
     if (redirectMovedSection(value, subValue)) return
     const key = String(value || '')
     if (!key) return
-    if (LEGACY_SECTION_MAP[key]) {
-      activeKey.value = LEGACY_SECTION_MAP[key].section
-    } else if (validKeys.has(key)) {
-      activeKey.value = key
+    const mapped = LEGACY_SECTION_MAP[key]?.section || key
+    if (visibleTabKeys.value.has(mapped)) {
+      activeKey.value = mapped
     }
   },
 )
 
-const activeTab = computed(() => TABS.find((t) => t.key === activeKey.value) || TABS[0])
+const activeTab = computed(() => visibleTabs.value.find((t) => t.key === activeKey.value) || visibleTabs.value[0] || null)
+
+const visibleShortcuts = computed(() => SEARCH_SHORTCUTS.filter((item) => shortcutPermitted(item)))
 
 const matchedShortcuts = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
-  if (!q) return SEARCH_SHORTCUTS.slice(0, 8)
-  return SEARCH_SHORTCUTS.filter((item) => {
+  if (!q) return visibleShortcuts.value.slice(0, 8)
+  return visibleShortcuts.value.filter((item) => {
     const hay = `${item.label} ${item.tabLabel} ${item.keywords.join(' ')}`.toLowerCase()
     return hay.includes(q)
   })
@@ -452,17 +496,17 @@ const matchedShortcuts = computed(() => {
     <!-- Preset A：MP v2 风格顶部横排 8 Tab + 右侧「搜设置项」直达搜索（悬浮白卡强化视觉层级） -->
     <div class="sticky top-0 z-20 shrink-0 bg-[hsl(var(--background)/0.86)] backdrop-blur-md">
       <div class="mx-auto w-full max-w-[1440px] px-4 pt-3 pb-2 sm:px-6">
-        <div class="flex flex-col gap-2.5 rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2 shadow-sm lg:flex-row lg:items-center lg:justify-between">
-        <!-- 横排 8 Tab（移动端与窄屏自动横向流畅滚动） -->
+        <div class="flex flex-col gap-2 rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2 shadow-sm lg:flex-row lg:items-center lg:justify-between">
+        <!-- 横排 8 Tab（宽屏自适应换行防裁切，移动端横向滚动） -->
         <nav
-          class="flex items-center gap-1 overflow-x-auto pb-0.5 lg:pb-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          class="flex items-center gap-1 overflow-x-auto pb-0.5 lg:flex-wrap lg:overflow-visible lg:pb-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           aria-label="系统设置分区"
         >
           <button
-            v-for="tab in TABS"
+            v-for="tab in visibleTabs"
             :key="tab.key"
             type="button"
-            class="inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-2 text-[13px] font-medium whitespace-nowrap transition-all cursor-pointer"
+            class="inline-flex shrink-0 items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12.5px] font-medium whitespace-nowrap transition-all cursor-pointer xl:px-3 xl:text-[13px]"
             :class="
               activeKey === tab.key
                 ? 'mp-gradient-btn text-[hsl(var(--primary-foreground))] font-semibold shadow-sm'
@@ -470,13 +514,13 @@ const matchedShortcuts = computed(() => {
             "
             @click="selectTab(tab.key)"
           >
-            <component :is="tab.icon" class="h-4 w-4 shrink-0" />
+            <component :is="tab.icon" class="h-3.5 w-3.5 shrink-0 xl:h-4 xl:w-4" />
             <span>{{ tab.label }}</span>
           </button>
         </nav>
 
         <!-- 右侧直达搜索框 -->
-        <div class="relative w-full shrink-0 lg:w-60">
+        <div class="relative w-full shrink-0 lg:w-44 xl:w-56">
           <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
           <input
             v-model="searchQuery"
@@ -532,7 +576,10 @@ const matchedShortcuts = computed(() => {
       <div class="mx-auto w-full max-w-[1440px] px-4 pt-3 pb-8 sm:px-6">
         <PageFrame>
           <Transition name="page-pane" mode="out-in">
-            <component :is="activeTab.component" :key="activeKey" />
+            <component :is="activeTab.component" v-if="activeTab" :key="activeKey" />
+            <div v-else class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-8 text-center text-sm text-[hsl(var(--muted-foreground))]">
+              当前角色暂无可访问的系统设置分区，请联系管理员分配权限。
+            </div>
           </Transition>
         </PageFrame>
       </div>

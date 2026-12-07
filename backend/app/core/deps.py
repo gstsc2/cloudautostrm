@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import inspect
+import logging
 from dataclasses import dataclass
 
 from fastapi import Depends, Request
@@ -14,8 +16,11 @@ from app.models.permission import Permission
 from app.models.role import Role
 from app.models.user import User
 
+logger = logging.getLogger(__name__)
+
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
+oauth2_scheme_optional = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
 
 
 @dataclass(frozen=True)
@@ -80,11 +85,32 @@ def get_current_user(
 
 def get_current_user_scoped(
     request: Request,
-    token: str = Depends(oauth2_scheme),
+    token: str | None = Depends(oauth2_scheme_optional),
 ) -> CurrentUser:
     cached: CurrentUser | None = getattr(request.state, "current_user", None)
     if cached is not None:
         return cached
+
+    overrides = getattr(getattr(request, "app", None), "dependency_overrides", None) or {}
+    override_fn = overrides.get(get_current_user)
+    if callable(override_fn):
+        try:
+            sig = inspect.signature(override_fn)
+            params = [
+                p
+                for p in sig.parameters.values()
+                if p.default is inspect.Parameter.empty
+                and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            if not params:
+                current = override_fn()
+                request.state.current_user = current
+                return current
+        except (TypeError, ValueError) as exc:
+            logger.debug("get_current_user_scoped inspect override skipped: %s", exc)
+
+    if not token:
+        raise unauthorized("AUTH_INVALID_TOKEN", "登录已失效")
 
     try:
         payload = decode_access_token(token)

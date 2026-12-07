@@ -15,11 +15,12 @@ import { useToast } from '@/composables/useToast'
 import { TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatTime } from '@/lib/monitorOrganize'
+import { hasPermission } from '@/lib/permission'
 import { useAuthStore } from '@/stores/auth'
 import type { OrganizePlanItem, OrganizeRunItem, OrganizeTaskItem, RunBoardResult } from '@/types/monitorOrganize'
 
 const auth = useAuthStore()
-const canWrite = computed(() => auth.permissions.length === 0 || auth.permissions.includes(TASK_WRITE))
+const canWrite = computed(() => hasPermission(TASK_WRITE, auth.permissions))
 const { toast } = useToast()
 
 const tasks = ref<OrganizeTaskItem[]>([])
@@ -230,7 +231,7 @@ onMounted(() => void loadTasks())
       </div>
       <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3">
         <div class="text-xs text-[hsl(var(--muted-foreground))]">TMDB 未命中</div>
-        <div class="mt-1 text-base font-bold text-rose-500">{{ (board.precheck as any).tmdb_unmatched ?? board.precheck.unmatched }}</div>
+        <div class="mt-1 text-base font-bold text-rose-500">{{ board.precheck.tmdb_unmatched ?? board.precheck.unmatched }}</div>
       </div>
       <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3">
         <div class="text-xs text-[hsl(var(--muted-foreground))]">已人工锁定</div>

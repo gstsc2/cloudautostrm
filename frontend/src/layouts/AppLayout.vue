@@ -62,8 +62,8 @@ onUnmounted(() => {
     <!-- Full-width Cinema × Swiss Editorial shell (F-079: mobile uses bottom MobileNav exclusively) -->
     <Header />
 
-    <!-- Main full-width gallery canvas -->
-    <main ref="mainScrollRef" class="flex-1 overflow-auto overscroll-y-contain pb-[calc(86px+env(safe-area-inset-bottom,0px))] md:pb-4">
+    <!-- Main full-width gallery canvas (bottom padding clears floating mascot on desktop) -->
+    <main ref="mainScrollRef" class="flex-1 overflow-auto overscroll-y-contain pb-[calc(86px+env(safe-area-inset-bottom,0px))] md:pb-16">
       <RouterView />
     </main>
 

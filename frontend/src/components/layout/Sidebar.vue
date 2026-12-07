@@ -14,6 +14,7 @@ import {
 import { useTheme } from '@/composables/useTheme'
 import { useOnboarding } from '@/composables/useOnboarding'
 import { getHealth } from '@/api/health'
+import { useAuthStore } from '@/stores/auth'
 import {
   filterVisibleNavItems,
   isNavGroupActive,
@@ -71,34 +72,22 @@ function openGuide() {
   props.onNavigate?.()
 }
 
-// Reactive state for user info
-const userPermissions = ref<string[]>([])
-const userName = ref('用户')
+// Reactive state for user info (M-26: direct reactive computed binding to Pinia authStore)
+const authStore = useAuthStore()
+const userPermissions = computed(() => authStore.permissions)
+const userName = computed(() => authStore.user?.username || '用户')
 
 const userInitial = computed(() => {
   const s = (userName.value || 'U').trim()
   return s ? s.charAt(0).toUpperCase() : 'U'
 })
 
-async function loadAuthInfo() {
-  try {
-    const { useAuthStore } = await import('@/stores/auth')
-    const authStore = useAuthStore()
-    if (authStore.user) {
-      userName.value = authStore.user.username || '用户'
-      userPermissions.value = authStore.permissions
-    }
-  } catch {
-    // auth store not available
-  }
-}
-
 // --- Version display (local self-hosted build info, no external GitHub jump) ---
-const buildTag = ref<string>('v2.7.0')
+const buildTag = ref<string>('')
 const buildSha = ref<string | null>(null)
 
 const versionText = computed(() => {
-  const tag = (buildTag.value || '').trim() || 'v2.7.0'
+  const tag = (buildTag.value || '').trim() || '—'
   const sha = (buildSha.value || '').trim()
   if (sha && sha !== 'local' && sha !== 'cloudautostrm-full') return `${tag} (${sha.slice(0, 7)})`
   return tag
@@ -144,14 +133,13 @@ function handleTourExpandGroup(event: Event) {
 
 onMounted(async () => {
   window.addEventListener('casx:expand-nav-group', handleTourExpandGroup)
-  await loadAuthInfo()
   ensureActiveGroupExpanded(route.path)
   try {
     const health = await getHealth()
-    buildTag.value = health.build_tag || 'v2.7.0'
+    buildTag.value = health.build_tag || ''
     buildSha.value = health.build_sha || null
   } catch {
-    buildTag.value = 'v2.7.0'
+    buildTag.value = ''
     buildSha.value = null
   }
 })

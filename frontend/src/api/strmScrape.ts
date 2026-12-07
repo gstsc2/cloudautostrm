@@ -43,22 +43,44 @@ export async function runScrape(payload: {
   item_ids?: number[]
   download_images?: boolean
   download_episode_thumbs?: boolean
+  async_mode?: boolean
+  auto_refresh_index?: boolean
+  concurrency?: number
+  tmdb_qps?: number
 }) {
-  const { data } = await http.post<{ ok: boolean; scraped: number; skipped: number; failed: number; message: string }>(
+  const { data } = await http.post<{
+    ok: boolean
+    async?: boolean
+    reused?: boolean
+    job_id?: string | null
+    scraped?: number
+    skipped?: number
+    failed?: number
+    message: string
+    progress?: StrmScrapeProgress
+  }>(
     '/strm-scrape/run',
     payload,
-    { ...SILENT, timeout: 300000 },
+    { ...SILENT, timeout: payload.async_mode ? 30000 : 300000 },
   )
   return data
 }
 
 export async function stopScrape() {
-  const { data } = await http.post<{ ok: boolean; stopped: boolean }>('/strm-scrape/stop', {}, SILENT)
+  const { data } = await http.post<{ ok: boolean; stopped: boolean; progress?: StrmScrapeProgress }>(
+    '/strm-scrape/stop',
+    {},
+    SILENT,
+  )
   return data
 }
 
-export async function fetchScrapeProgress() {
-  const { data } = await http.get<StrmScrapeProgress>('/strm-scrape/progress')
+export async function fetchScrapeProgress(signal?: AbortSignal) {
+  const { data } = await http.get<StrmScrapeProgress>('/strm-scrape/progress', {
+    ...SILENT,
+    params: { _t: Date.now() },
+    signal,
+  })
   return data
 }
 

@@ -14,11 +14,13 @@ import {
   Network,
 } from 'lucide-vue-next'
 import {
+  cancelStrmPrefixAuditJob,
   clearStreamHeadCache,
   fetchActiveStrmSyncJob,
   fetchPlaybackSessions,
   fetchStreamCacheStats,
   fetchStrmPrefixAudit,
+  fetchStrmPrefixAuditJob,
   fetchStrmSyncJob,
   fetchStrmSyncState,
   pauseStrmAccountScan,
@@ -26,11 +28,14 @@ import {
   reconcileStrmOrphans,
   rewriteStrmPrefix,
   runStrmHealthCheck,
+  startStrmPrefixAuditJob,
   submitStrmSyncJob,
   updatePlaybackAccelConfig,
   type PlaybackSessionItem,
   type StreamCacheStatsResult,
+  type StrmFullSyncEstimate,
   type StrmHealthCheckResult,
+  type StrmPrefixAuditJobSnap,
   type StrmPrefixAuditResult,
   type StrmReconcileResult,
   type StrmRewriteResult,
@@ -48,6 +53,8 @@ import {
   generateDL302Strm,
   runDL302SidecarMirror,
   fetchDL302SidecarMirrorStatus,
+  stopDL302SidecarMirror,
+  type DL302SidecarCategory,
   type DL302SidecarMirrorResult,
   type DL302SidecarMirrorStatus,
   submitDL302CasTask,
@@ -66,6 +73,7 @@ import {
   type Dl2HealthResult,
   type DL302CasLegacyMigrateResult,
 } from '@/api/dl302'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
 import { fetchMediaTargets } from '@/api/mediaTargets'
 import { useAuthStore } from '@/stores/auth'
@@ -97,6 +105,7 @@ export interface Dl302SectionProps {
 export function useDl302State(props: Dl302SectionProps) {
   const router = useRouter()
   const { toast } = useToast()
+  const { confirm: confirmDialog } = useConfirmDialog()
   const auth = useAuthStore()
   const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 
@@ -154,9 +163,9 @@ export function useDl302State(props: Dl302SectionProps) {
     { key: 'proxy', label: '播放器反代', icon: Server },
   ]
 
-  type StrmSubTabKey = 'preview' | 'migrate' | 'sync' | 'config' | 'health' | 'reconcile'
+  type StrmSubTabKey = 'preview' | 'migrate' | 'sync' | 'config' | 'health' | 'reconcile' | 'sidecars'
   type StrmGroupKey = 'ops_group' | 'config_group'
-  const STRM_SUB_KEYS: readonly string[] = ['sync', 'preview', 'health', 'reconcile', 'config', 'migrate']
+  const STRM_SUB_KEYS: readonly string[] = ['sync', 'preview', 'health', 'reconcile', 'config', 'migrate', 'sidecars']
 
   const DL302_TAB_KEYS: readonly string[] = ['strm', 'dl302', 'telemetry', 'sessions', 'quality', 'cas', 'proxy']
   const route = useRoute()
@@ -577,7 +586,7 @@ export function useDl302State(props: Dl302SectionProps) {
     cas_workers: 4,
     copy_download_mode: '0' as '0' | '1',
     dl2_strm_drives: ['cloud189'] as string[],
-    dl2_route_strategy: 'priority' as 'priority' | 'weighted_rr' | 'smart',
+    dl2_route_strategy: 'priority' as 'priority' | 'weighted_rr' | 'smart' | 'sticky_ip',
     dl2_prefer_cached_account: true,
     quark_download_api: 'auto' as 'auto' | 'tv' | 'web',
     quark_intranet_transport: 'auto' as 'auto' | 'redirect' | 'proxy',
@@ -610,7 +619,7 @@ export function useDl302State(props: Dl302SectionProps) {
     }
     form.dl2_url_token = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('')
     showDl2UrlToken.value = true
-    toast.info('已生成 24 位随机 Token，请点击下方「保存 302 设置」使其生效')
+    toast.info('已生成 24 位随机 Token，请点击下方「保存 302 路由设置」使其生效')
   }
   async function copyDl2UrlToken() {
     const tok = form.dl2_url_token.trim()
@@ -628,19 +637,25 @@ export function useDl302State(props: Dl302SectionProps) {
       value: 'priority' as const,
       label: '固定主备优先',
       badge: '默认',
-      desc: '按账号默认/优先级顺序固定尝试，主号失效或 401/403/429 时自动故障切换至同网盘备号。',
+      desc: '按账号默认/优先级顺序固定尝试，主号失效、429 冷却或日配额耗尽时自动切至同网盘健康备号。',
+    },
+    {
+      value: 'sticky_ip' as const,
+      label: 'IP 粘性副本均衡',
+      badge: '30-50人多号推荐',
+      desc: '同一观众 IP 固定命中同一健康副本号（Range/拖动零漂移），不同观众按权重均匀打散到多号，兼顾 115 防异地多 IP 风控与 123 每日流量均摊。',
     },
     {
       value: 'weighted_rr' as const,
       label: '平滑加权轮询 (SWRR)',
       badge: '负载均衡',
-      desc: '按各账号播放权重 (0–100) 平滑分摊并发播放压力；权重为 0 的账号仅作故障备胎。',
+      desc: '按各账号播放权重 (0–100) 平滑分摊并发播放压力（多副本池下自动按客户端 IP 粘性防挤单号）；权重 0 仅作故障备胎。',
     },
     {
       value: 'smart' as const,
       label: '智能最优健康选路',
-      badge: '推荐多号',
-      desc: '结合近期解析耗时、错误率、401/429 冷却及非会员大文件限速自动动态调权，优先走最快健康号。',
+      badge: '动态调权',
+      desc: '结合近期解析耗时、错误率、401/429 冷却、日取链上限及非会员大文件限速动态调权，优先走最快健康号。',
     },
   ] as const
 
@@ -717,15 +732,106 @@ export function useDl302State(props: Dl302SectionProps) {
   }
   const savingStrm = ref(false)
   const generatingStrm = ref(false)
+  const savingSidecarPrefs = ref(false)
   const mirroringSidecars = ref(false)
+  const stoppingSidecars = ref(false)
   const sidecarMirrorAccountId = ref<number | ''>('')
   const sidecarMirrorMaxFiles = ref(200)
+  const sidecarMirrorCategories = ref<DL302SidecarCategory[]>(['subtitle', 'nfo', 'artwork'])
+  const sidecarMirrorOverwriteExisting = ref(false)
   const sidecarMirrorStatus = ref<DL302SidecarMirrorStatus | null>(null)
   const lastSidecarMirrorResult = ref<DL302SidecarMirrorResult | null>(null)
   const enabledEmbyTargetCount = ref<number | null>(null)
   const savedEmbedFidAnchor = ref<boolean>(false)
+  const savedStrmSnapshot = reactive({
+    strm_enabled: false,
+    strm_mode: 'auto' as 'auto' | 'independent',
+    strm_layout: 'account' as 'account' | 'flat',
+    strm_root_dir: '/strm',
+    strm_prefix_url: '',
+    strm_include_cas_root_dir: false,
+    strm_embed_fid_anchor: false,
+    strm_auto_refresh_media: false,
+    strm_source_priority: 'video_first' as 'video_first' | 'cas_first',
+  })
+  const lastStrmSaveTriggeredRebuild = ref(false)
   let sidecarPollTimer: ReturnType<typeof setTimeout> | null = null
+  let sidecarPollAbortController: AbortController | null = null
   let sidecarPollInFlight = false
+
+  function toggleSidecarCategory(category: DL302SidecarCategory) {
+    if (!canWrite.value || mirroringSidecars.value || savingSidecarPrefs.value) return
+    const next = [...sidecarMirrorCategories.value]
+    const idx = next.indexOf(category)
+    if (idx >= 0) {
+      if (next.length <= 1) {
+        toast.info('至少需保留一种伴随文件类型')
+        return
+      }
+      next.splice(idx, 1)
+    } else {
+      next.push(category)
+    }
+    const ordered: DL302SidecarCategory[] = (['subtitle', 'nfo', 'artwork'] as const).filter((c) => next.includes(c))
+    sidecarMirrorCategories.value = ordered
+    void saveSidecarPrefs({ strm_sidecar_categories: ordered })
+  }
+
+  async function saveSidecarPrefs(patch: {
+    strm_mirror_sidecars?: boolean
+    strm_sidecar_categories?: DL302SidecarCategory[]
+    strm_sidecar_max_files?: number
+    strm_sidecar_overwrite_existing?: boolean
+  }) {
+    if (!canWrite.value) return false
+    const prevMirror = Boolean(form.strm_mirror_sidecars)
+    const prevCategories = [...sidecarMirrorCategories.value]
+    const prevMaxFiles = Number(sidecarMirrorMaxFiles.value) || 200
+    const prevOverwrite = Boolean(sidecarMirrorOverwriteExisting.value)
+
+    const nextMirror = patch.strm_mirror_sidecars !== undefined ? Boolean(patch.strm_mirror_sidecars) : prevMirror
+    const nextCategories =
+      patch.strm_sidecar_categories && patch.strm_sidecar_categories.length > 0
+        ? [...patch.strm_sidecar_categories]
+        : prevCategories
+    const nextMaxFiles = Math.max(
+      10,
+      Math.min(2000, Math.round(Number(patch.strm_sidecar_max_files ?? prevMaxFiles) || 200)),
+    )
+    const nextOverwrite =
+      patch.strm_sidecar_overwrite_existing !== undefined
+        ? Boolean(patch.strm_sidecar_overwrite_existing)
+        : prevOverwrite
+
+    form.strm_mirror_sidecars = nextMirror
+    sidecarMirrorCategories.value = nextCategories
+    sidecarMirrorMaxFiles.value = nextMaxFiles
+    sidecarMirrorOverwriteExisting.value = nextOverwrite
+
+    savingSidecarPrefs.value = true
+    try {
+      const data = await patchDL302Config({
+        strm_mirror_sidecars: nextMirror,
+        strm_sidecar_categories: nextCategories,
+        strm_sidecar_max_files: nextMaxFiles,
+        strm_sidecar_overwrite_existing: nextOverwrite,
+      })
+      applyConfig(data)
+      if (patch.strm_mirror_sidecars !== undefined) {
+        toast.success(nextMirror ? '已开启同步伴随补全（手动同步与后台自动入库均生效）' : '已关闭同步伴随补全')
+      }
+      return true
+    } catch (e) {
+      form.strm_mirror_sidecars = prevMirror
+      sidecarMirrorCategories.value = prevCategories
+      sidecarMirrorMaxFiles.value = prevMaxFiles
+      sidecarMirrorOverwriteExisting.value = prevOverwrite
+      toast.error(extractErrorMessage(e, '保存伴随补全偏好失败'))
+      return false
+    } finally {
+      savingSidecarPrefs.value = false
+    }
+  }
 
   function clearSidecarMirrorResult() {
     lastSidecarMirrorResult.value = null
@@ -735,6 +841,10 @@ export function useDl302State(props: Dl302SectionProps) {
     if (sidecarPollTimer) {
       clearTimeout(sidecarPollTimer)
       sidecarPollTimer = null
+    }
+    if (sidecarPollAbortController) {
+      sidecarPollAbortController.abort()
+      sidecarPollAbortController = null
     }
   }
 
@@ -750,33 +860,54 @@ export function useDl302State(props: Dl302SectionProps) {
   async function pollSidecarMirrorStatus(notifyOnFinish = false) {
     if (sidecarPollInFlight || strmJobDisposed) return
     sidecarPollInFlight = true
+    const ctrl = new AbortController()
+    sidecarPollAbortController = ctrl
     try {
-      const st = await fetchDL302SidecarMirrorStatus()
+      const st = await fetchDL302SidecarMirrorStatus(ctrl.signal)
+      if (strmJobDisposed) return
       sidecarMirrorStatus.value = st
       if (st.last_result) {
         lastSidecarMirrorResult.value = st.last_result
       }
       if (st.running) {
-        stopSidecarPoll()
+        mirroringSidecars.value = true
+        if (sidecarPollTimer) {
+          clearTimeout(sidecarPollTimer)
+          sidecarPollTimer = null
+        }
         sidecarPollTimer = setTimeout(() => {
           void pollSidecarMirrorStatus(true)
-        }, 2000)
+        }, 1200)
       } else {
-        stopSidecarPoll()
+        if (sidecarPollTimer) {
+          clearTimeout(sidecarPollTimer)
+          sidecarPollTimer = null
+        }
         mirroringSidecars.value = false
+        stoppingSidecars.value = false
         if (notifyOnFinish && st.last_result) {
           const r = st.last_result
-          if (!r.ok || (r.failed_files ?? 0) > 0) {
-            toast.info('伴随元数据镜像已结束（存在部分失败）', { description: r.message })
+          if (r.stopped) {
+            toast.info('伴随元数据镜像已安全停止', { description: r.message })
+          } else if (!r.ok || (r.failed_files ?? 0) > 0 || (r.skipped_circuit_break ?? 0) > 0) {
+            toast.info('伴随元数据镜像已结束（存在部分失败或熔断跳过）', { description: r.message })
           } else {
             toast.success('伴随元数据镜像完成', { description: r.message })
           }
         }
       }
     } catch {
-      stopSidecarPoll()
+      if (strmJobDisposed) return
+      if (sidecarPollTimer) {
+        clearTimeout(sidecarPollTimer)
+        sidecarPollTimer = null
+      }
       mirroringSidecars.value = false
+      stoppingSidecars.value = false
     } finally {
+      if (sidecarPollAbortController === ctrl) {
+        sidecarPollAbortController = null
+      }
       sidecarPollInFlight = false
     }
   }
@@ -850,6 +981,7 @@ export function useDl302State(props: Dl302SectionProps) {
 
   // 第十区 D-9/D-10：追踪已落库 302 路由网盘集合与播放 Token，变更保存后提示一键零风控后台更新存量 .strm
   const savedDl2StrmDrives = ref<string[]>([])
+  const configLoaded = ref(false)
   const savedDl2UrlToken = ref<string>('')
   const pendingStrmRewriteHint = ref<{
     reason: string
@@ -862,6 +994,7 @@ export function useDl302State(props: Dl302SectionProps) {
   }
 
   function applyConfig(data: DL302Config) {
+    configLoaded.value = true
     form.intranet_cidrs_text = Array.isArray(data.intranet_cidrs) ? data.intranet_cidrs.filter(Boolean).join('\n') : ''
     form.auto_balance = Boolean(data.auto_balance)
     form.cas_root_dir = String(data.cas_root_dir || '')
@@ -872,7 +1005,9 @@ export function useDl302State(props: Dl302SectionProps) {
       : ['cloud189', '115', 'cloud139', '123pan', 'aliyun', 'quark', 'uc', 'guangya']
     savedDl2StrmDrives.value = [...form.dl2_strm_drives].sort()
     form.dl2_route_strategy =
-      data.dl2_route_strategy === 'weighted_rr' || data.dl2_route_strategy === 'smart'
+      data.dl2_route_strategy === 'weighted_rr' ||
+      data.dl2_route_strategy === 'smart' ||
+      data.dl2_route_strategy === 'sticky_ip'
         ? data.dl2_route_strategy
         : 'priority'
     form.dl2_prefer_cached_account = data.dl2_prefer_cached_account !== false
@@ -915,8 +1050,29 @@ export function useDl302State(props: Dl302SectionProps) {
     form.strm_embed_fid_anchor = Boolean(data.strm_embed_fid_anchor)
     savedEmbedFidAnchor.value = Boolean(data.strm_embed_fid_anchor)
     form.strm_mirror_sidecars = Boolean(data.strm_mirror_sidecars)
+    if (Array.isArray(data.strm_sidecar_categories) && data.strm_sidecar_categories.length > 0) {
+      const valid = (['subtitle', 'nfo', 'artwork'] as const).filter((c) =>
+        data.strm_sidecar_categories?.includes(c),
+      )
+      sidecarMirrorCategories.value = valid.length > 0 ? valid : ['subtitle', 'nfo', 'artwork']
+    }
+    if (data.strm_sidecar_max_files != null && Number.isFinite(Number(data.strm_sidecar_max_files))) {
+      sidecarMirrorMaxFiles.value = Math.max(10, Math.min(2000, Math.round(Number(data.strm_sidecar_max_files))))
+    }
+    if (data.strm_sidecar_overwrite_existing !== undefined) {
+      sidecarMirrorOverwriteExisting.value = Boolean(data.strm_sidecar_overwrite_existing)
+    }
     form.strm_auto_refresh_media = Boolean(data.strm_auto_refresh_media)
     form.strm_source_priority = data.strm_source_priority === 'cas_first' ? 'cas_first' : 'video_first'
+    savedStrmSnapshot.strm_enabled = form.strm_enabled
+    savedStrmSnapshot.strm_mode = form.strm_mode
+    savedStrmSnapshot.strm_layout = form.strm_layout
+    savedStrmSnapshot.strm_root_dir = form.strm_root_dir
+    savedStrmSnapshot.strm_prefix_url = form.strm_prefix_url
+    savedStrmSnapshot.strm_include_cas_root_dir = form.strm_include_cas_root_dir
+    savedStrmSnapshot.strm_embed_fid_anchor = form.strm_embed_fid_anchor
+    savedStrmSnapshot.strm_auto_refresh_media = form.strm_auto_refresh_media
+    savedStrmSnapshot.strm_source_priority = form.strm_source_priority
     const s = data.strm_summary
     strmSummary.enabled = Boolean(s?.enabled)
     strmSummary.mode = s?.mode === 'independent' ? 'independent' : 'auto'
@@ -1208,7 +1364,7 @@ export function useDl302State(props: Dl302SectionProps) {
 
   // --- section saves ---
   async function saveProxy() {
-    if (!canWrite.value) return
+    if (!canWrite.value || !configLoaded.value) return
     savingProxy.value = true
     try {
       const targets = proxyTargets.value.map(({ _key, ...rest }) => rest)
@@ -1226,7 +1382,7 @@ export function useDl302State(props: Dl302SectionProps) {
     }
   }
   async function saveDl302() {
-    if (!canWrite.value) return
+    if (!canWrite.value || !configLoaded.value) return
     const prevDrivesKey = [...savedDl2StrmDrives.value].sort().join(',')
     const nextDrivesKey = [...form.dl2_strm_drives].sort().join(',')
     const prevToken = savedDl2UrlToken.value
@@ -1320,7 +1476,7 @@ export function useDl302State(props: Dl302SectionProps) {
   }
 
   async function saveCas() {
-    if (!canWrite.value) return
+    if (!canWrite.value || !configLoaded.value) return
     savingCas.value = true
     try {
       const data = await patchDL302Config({
@@ -1336,10 +1492,10 @@ export function useDl302State(props: Dl302SectionProps) {
       savingCas.value = false
     }
   }
-  async function saveStrm() {
-    if (!canWrite.value) return
+  async function saveStrm(options?: { silent?: boolean }): Promise<boolean> {
+    if (!canWrite.value || !configLoaded.value) return false
     savingStrm.value = true
-    const anchorChanged = Boolean(form.strm_embed_fid_anchor) !== savedEmbedFidAnchor.value
+    lastStrmSaveTriggeredRebuild.value = false
     try {
       const data = await patchDL302Config({
         strm_enabled: Boolean(form.strm_enabled),
@@ -1350,26 +1506,102 @@ export function useDl302State(props: Dl302SectionProps) {
         strm_include_cas_root_dir: Boolean(form.strm_include_cas_root_dir),
         strm_embed_fid_anchor: form.strm_mode === 'independent' ? Boolean(form.strm_embed_fid_anchor) : false,
         strm_mirror_sidecars: Boolean(form.strm_mirror_sidecars),
+        strm_sidecar_categories: [...sidecarMirrorCategories.value],
+        strm_sidecar_max_files: Math.max(10, Math.min(2000, Math.round(Number(sidecarMirrorMaxFiles.value) || 200))),
+        strm_sidecar_overwrite_existing: Boolean(sidecarMirrorOverwriteExisting.value),
         strm_auto_refresh_media: Boolean(form.strm_auto_refresh_media),
         strm_source_priority: form.strm_source_priority,
       })
       applyConfig(data)
       savedEmbedFidAnchor.value = Boolean(data.strm_embed_fid_anchor)
-      if (anchorChanged && data.strm_mode === 'independent') {
-        toast.success('STRM 设置已保存', {
-          description: '锚点开关已更新，系统正在后台 0-API 静默重写现有 .strm 文件以注入/移除防篡改签名锚点。',
-        })
-      } else {
+      if (data.strm_rebuild_job_id) {
+        lastStrmSaveTriggeredRebuild.value = true
+        attachStrmRebuildJob(data.strm_rebuild_job_id)
+        if (!options?.silent) {
+          toast.info('STRM 设置已保存，正在后台 0-API 重写存量 .strm', {
+            description: '无需重新请求网盘接口，可在当前页直接查看实时进度，写完后自动弹窗提醒。',
+          })
+        }
+      } else if (!options?.silent) {
         toast.success('STRM 设置已保存')
       }
+      return true
     } catch (e) {
       toast.error(extractErrorMessage(e, '保存失败'))
+      return false
+    } finally {
+      savingStrm.value = false
+    }
+  }
+
+  async function toggleStrmEnabled(nextEnabled: boolean): Promise<boolean> {
+    if (!canWrite.value || !configLoaded.value || savingStrm.value) return false
+    if (!nextEnabled) {
+      const confirmed = await confirmDialog({
+        title: '关闭全局 STRM 生成总开关？',
+        description: '关闭后扫盘与整理入库将不再自动生成或维护 .strm 文件；本地已生成的 .strm 文件不会被删除。',
+        confirmText: '确认关闭',
+        variant: 'destructive',
+      })
+      if (!confirmed) return false
+    }
+    savingStrm.value = true
+    try {
+      const needAutoPrefix =
+        nextEnabled
+        && !savedStrmSnapshot.strm_prefix_url.trim()
+        && !form.strm_prefix_url.trim()
+      const autoPrefix = needAutoPrefix && typeof window !== 'undefined' ? window.location.origin : ''
+      const patchPayload: Record<string, unknown> = {
+        strm_enabled: nextEnabled,
+      }
+      if (autoPrefix) {
+        patchPayload.strm_prefix_url = autoPrefix
+      }
+      const data = await patchDL302Config(patchPayload as any)
+      // 仅更新总开关、摘要与自动补齐的前缀，避免覆盖用户在展开卡中尚未点击保存的其他草稿编辑
+      form.strm_enabled = Boolean(data.strm_enabled)
+      savedStrmSnapshot.strm_enabled = form.strm_enabled
+      if (autoPrefix && data.strm_prefix_url) {
+        form.strm_prefix_url = String(data.strm_prefix_url)
+        savedStrmSnapshot.strm_prefix_url = form.strm_prefix_url
+      }
+      const s = data.strm_summary
+      if (s) {
+        strmSummary.enabled = Boolean(s.enabled)
+        strmSummary.mode = s.mode === 'independent' ? 'independent' : 'auto'
+        strmSummary.prefix_ready = Boolean(s.prefix_ready)
+        strmSummary.root_exists = Boolean(s.root_exists)
+        strmSummary.source_account_count = Number(s.source_account_count || 0)
+        strmSummary.path_ready_account_count = Number(s.path_ready_account_count || 0)
+        strmSummary.path_missing_account_count = Number(s.path_missing_account_count || 0)
+        strmSummary.unsupported_account_count = Number(s.unsupported_account_count || 0)
+        strmSummary.cookie_missing_accounts = Array.isArray(s.cookie_missing_accounts) ? s.cookie_missing_accounts : []
+        strmSummary.generated_file_count = Number(s.generated_file_count || 0)
+        strmSummary.generated_dir_count = Number(s.generated_dir_count || 0)
+      }
+      if (data.strm_rebuild_job_id) {
+        attachStrmRebuildJob(data.strm_rebuild_job_id)
+        toast.info('已开启全局 STRM 生成，正在后台 0-API 生成 .strm', {
+          description: '可在当前页查看实时进度，完成后将自动弹窗提醒。',
+        })
+      } else if (nextEnabled) {
+        toast.success('已开启全局 STRM 生成', {
+          description: '后续扫描/整理入库时将自动生成 .strm 文件，也可直接点击「全量同步」或「按本地缓存快速重写」。',
+        })
+      } else {
+        toast.info('已关闭全局 STRM 生成总开关')
+      }
+      return true
+    } catch (e) {
+      toast.error(extractErrorMessage(e, nextEnabled ? '开启 STRM 失败' : '关闭 STRM 失败'))
+      return false
     } finally {
       savingStrm.value = false
     }
   }
   async function quickEnableStrm() {
-    if (!canWrite.value || savingStrm.value) return
+    if (!canWrite.value || !configLoaded.value || savingStrm.value) return
     savingStrm.value = true
     try {
       const autoPrefix = form.strm_prefix_url.trim() || (typeof window !== 'undefined' ? window.location.origin : '')
@@ -1382,13 +1614,23 @@ export function useDl302State(props: Dl302SectionProps) {
         strm_include_cas_root_dir: Boolean(form.strm_include_cas_root_dir),
         strm_embed_fid_anchor: Boolean(form.strm_embed_fid_anchor),
         strm_mirror_sidecars: Boolean(form.strm_mirror_sidecars),
+        strm_sidecar_categories: [...sidecarMirrorCategories.value],
+        strm_sidecar_max_files: Math.max(10, Math.min(2000, Math.round(Number(sidecarMirrorMaxFiles.value) || 200))),
+        strm_sidecar_overwrite_existing: Boolean(sidecarMirrorOverwriteExisting.value),
         strm_auto_refresh_media: Boolean(form.strm_auto_refresh_media),
         strm_source_priority: form.strm_source_priority,
       })
       applyConfig(data)
-      toast.success('已开启全局 STRM 生成', {
-        description: '后续扫描/整理入库时将自动生成 .strm 文件，也可直接点击「立即生成 STRM」。',
-      })
+      if (data.strm_rebuild_job_id) {
+        attachStrmRebuildJob(data.strm_rebuild_job_id)
+        toast.info('已开启全局 STRM 生成，正在后台 0-API 生成 .strm', {
+          description: '可在当前页查看实时进度，完成后将自动弹窗提醒。',
+        })
+      } else {
+        toast.success('已开启全局 STRM 生成', {
+          description: '后续扫描/整理入库时将自动生成 .strm 文件，也可直接点击「立即生成 STRM」。',
+        })
+      }
     } catch (e) {
       toast.error(extractErrorMessage(e, '开启 STRM 失败'))
     } finally {
@@ -1397,18 +1639,25 @@ export function useDl302State(props: Dl302SectionProps) {
   }
   async function handleMirrorSidecars(dryRun = false) {
     if (!canWrite.value || mirroringSidecars.value) return
+    if (sidecarMirrorCategories.value.length === 0) {
+      toast.error('请至少勾选一种伴随文件类型（外挂字幕 / NFO / 海报封面）')
+      return
+    }
     mirroringSidecars.value = true
+    stoppingSidecars.value = false
     const effMax = Math.max(10, Math.min(2000, Number(sidecarMirrorMaxFiles.value) || 200))
-    const accId = sidecarMirrorAccountId.value === '' ? null : Number(sidecarMirrorAccountId.value)
+    const accId = strmSyncAccountId.value ? Number(strmSyncAccountId.value) : null
     try {
       const res = await runDL302SidecarMirror({
         account_id: accId,
         dry_run: dryRun,
         max_files: effMax,
+        categories: [...sidecarMirrorCategories.value],
+        overwrite_existing: Boolean(sidecarMirrorOverwriteExisting.value),
       })
       if (res.queued) {
         toast.info('伴随元数据镜像已转入后台异步执行', {
-          description: res.message || '正在后台限速镜像字幕/NFO/海报，完成后自动刷新结果。',
+          description: res.message || '正在后台直连限速镜像，可通过下方进度条查看实时进度。',
         })
         void pollSidecarMirrorStatus(true)
         return
@@ -1431,6 +1680,19 @@ export function useDl302State(props: Dl302SectionProps) {
     } catch (e) {
       toast.error(extractErrorMessage(e, '伴随元数据镜像失败'))
       mirroringSidecars.value = false
+    }
+  }
+
+  async function handleStopMirrorSidecars() {
+    if (!canWrite.value || stoppingSidecars.value) return
+    stoppingSidecars.value = true
+    try {
+      const res = await stopDL302SidecarMirror()
+      toast.info(res.message || '已发送安全停止信号，等待当前文件落盘后结束')
+      void pollSidecarMirrorStatus(true)
+    } catch (e) {
+      stoppingSidecars.value = false
+      toast.error(extractErrorMessage(e, '停止伴随元数据镜像失败'))
     }
   }
   async function handleGenerateStrm() {
@@ -1516,10 +1778,125 @@ export function useDl302State(props: Dl302SectionProps) {
     return runPrefixAudit(true)
   }
 
+  // --- PB 级后台全量不抽样 STRM 前缀审计 ---
+  const fullPrefixAuditJob = ref<StrmPrefixAuditJobSnap | null>(null)
+  const fullPrefixAuditRunning = computed(() =>
+    Boolean(fullPrefixAuditJob.value && !fullPrefixAuditJob.value.finished),
+  )
+  const fullPrefixAuditCancelling = ref(false)
+  let fullAuditTimer: number | null = null
+  let fullAuditInFlight = false
+  let fullAuditAbort: AbortController | null = null
+  let fullAuditPollAttempts = 0
+
+  function stopFullPrefixAuditPoll() {
+    if (fullAuditTimer !== null) {
+      window.clearTimeout(fullAuditTimer)
+      fullAuditTimer = null
+    }
+    if (fullAuditAbort) {
+      fullAuditAbort.abort()
+      fullAuditAbort = null
+    }
+    fullAuditInFlight = false
+  }
+
+  function scheduleFullPrefixAuditPoll(jobId: string) {
+    if (strmJobDisposed) return
+    if (fullAuditTimer !== null) {
+      window.clearTimeout(fullAuditTimer)
+    }
+    fullAuditTimer = window.setTimeout(async () => {
+      fullAuditTimer = null
+      if (strmJobDisposed || fullAuditInFlight) return
+      if (fullAuditPollAttempts >= 1800) {
+        stopFullPrefixAuditPoll()
+        toast.info('全量审计耗时较长，已停止前端自动轮询，稍后可点击「重新扫描分布」查看缓存结果')
+        return
+      }
+      fullAuditPollAttempts += 1
+      fullAuditInFlight = true
+      const controller = new AbortController()
+      fullAuditAbort = controller
+      try {
+        const snap = await fetchStrmPrefixAuditJob(jobId, controller.signal)
+        if (strmJobDisposed) return
+        fullPrefixAuditJob.value = snap
+        if (snap.finished) {
+          fullPrefixAuditCancelling.value = false
+          if (snap.result) {
+            prefixAudit.value = snap.result
+            if (!rewriteForm.old_prefix && snap.result.entries?.length) {
+              rewriteForm.old_prefix = snap.result.entries[0].base
+            }
+          }
+          if (snap.status === 'failed' || snap.error) {
+            toast.error(snap.error || snap.message || '后台全量前缀审计失败')
+          } else if (snap.stage === 'cancelled' || snap.result?.cancelled) {
+            toast.info(snap.message || '已取消后台全量前缀审计')
+          } else {
+            toast.success(snap.message || '后台全量 STRM 前缀审计完成')
+          }
+          stopFullPrefixAuditPoll()
+          return
+        }
+      } catch (e: any) {
+        if (strmJobDisposed || controller.signal.aborted || e?.code === 'ERR_CANCELED') return
+        stopFullPrefixAuditPoll()
+        toast.error(extractErrorMessage(e, '轮询后台全量前缀审计进度失败'))
+        return
+      } finally {
+        if (fullAuditAbort === controller) fullAuditAbort = null
+        fullAuditInFlight = false
+      }
+      if (!strmJobDisposed && fullPrefixAuditJob.value && !fullPrefixAuditJob.value.finished) {
+        scheduleFullPrefixAuditPoll(jobId)
+      }
+    }, 1500)
+  }
+
+  async function handleStartFullPrefixAudit() {
+    if (fullPrefixAuditRunning.value) return
+    try {
+      stopFullPrefixAuditPoll()
+      fullAuditPollAttempts = 0
+      fullPrefixAuditCancelling.value = false
+      const snap = await startStrmPrefixAuditJob()
+      fullPrefixAuditJob.value = snap
+      if (snap.finished && snap.result) {
+        prefixAudit.value = snap.result
+        toast.success(snap.message || '全量前缀审计完成')
+        return
+      }
+      toast.info('已启动后台全量不抽样前缀审计（不阻塞接口，可随时取消）')
+      scheduleFullPrefixAuditPoll(snap.job_id)
+    } catch (e) {
+      toast.error(extractErrorMessage(e, '启动后台全量前缀审计失败'))
+    }
+  }
+
+  async function handleCancelFullPrefixAudit() {
+    const jobId = fullPrefixAuditJob.value?.job_id
+    if (!jobId || fullPrefixAuditJob.value?.finished || fullPrefixAuditCancelling.value) return
+    fullPrefixAuditCancelling.value = true
+    try {
+      const snap = await cancelStrmPrefixAuditJob(jobId)
+      fullPrefixAuditJob.value = snap
+      if (snap.finished) {
+        fullPrefixAuditCancelling.value = false
+        stopFullPrefixAuditPoll()
+      }
+      toast.info('已发送取消信号')
+    } catch (e) {
+      fullPrefixAuditCancelling.value = false
+      toast.error(extractErrorMessage(e, '取消后台全量前缀审计失败'))
+    }
+  }
+
   async function handleRewritePrefix(dryRun: boolean) {
     const targetNew = rewriteForm.new_prefix.trim().replace(/\/+$/, '')
     if (!targetNew) {
-      toast.error('请输入新的播放地址前缀（如 http://192.168.9.200:5116）')
+      toast.error('请输入新的播放地址前缀（如 http://192.168.1.100:5116）')
       return
     }
     if (newPrefixValidation.value.error) {
@@ -1564,7 +1941,13 @@ export function useDl302State(props: Dl302SectionProps) {
   async function handleRollbackMigration() {
     const snap = lastMigrationSnapshot.value
     if (!snap) return
-    if (!window.confirm(`确定将 .strm 播放地址从 ${snap.to} 一键回滚至 ${snap.from} 吗？`)) return
+    const ok = await confirmDialog({
+      title: '确认一键回滚 .strm 播放地址？',
+      description: `将把 .strm 播放地址从 ${snap.to} 还原回 ${snap.from}。`,
+      confirmText: '确认回滚',
+      variant: 'destructive',
+    })
+    if (!ok) return
     rewriteForm.old_prefix = snap.to
     rewriteForm.new_prefix = snap.from
     await handleRewritePrefix(false)
@@ -1581,10 +1964,12 @@ export function useDl302State(props: Dl302SectionProps) {
   const strmScanConcurrency = ref<number>(2)
   const strmSyncResult = ref<StrmSyncResult | null>(null)
   const strmSyncJob = ref<StrmSyncJobState | null>(null)
+  const rebuildBannerDismissed = ref(true)
   const strmCheckpoints = ref<StrmScanCheckpointItem[]>([])
   const strmRunningScans = ref<StrmRunningBackgroundScanItem[]>([])
   const pausingAccountIds = reactive<Record<number, boolean>>({})
   const strmSyncAccounts = ref<Array<{ id: number; name: string; drive_type: string }>>([])
+  const strmFullSyncEstimate = ref<StrmFullSyncEstimate | null>(null)
   const strmPausing = ref(false)
   let strmJobPollTimer: number | null = null
   let strmJobDisposed = false
@@ -1620,10 +2005,16 @@ export function useDl302State(props: Dl302SectionProps) {
         strmCheckpoints.value = res.checkpoints || []
         strmRunningScans.value = res.running_scans || []
         strmSyncAccounts.value = res.accounts || []
+        if (res.full_sync_estimate !== undefined) {
+          strmFullSyncEstimate.value = res.full_sync_estimate || null
+        }
         if (res.active_job && !res.active_job.finished) {
           strmSyncJob.value = res.active_job
+          if (res.active_job.mode === 'rebuild') {
+            rebuildBannerDismissed.value = false
+          }
           strmSyncing.value = true
-          scheduleStrmJobPoll(res.active_job.job_id)
+          scheduleStrmJobPoll(res.active_job.job_id, res.active_job.mode === 'rebuild' ? 600 : 1500)
           return
         }
       } catch {
@@ -1656,6 +2047,46 @@ export function useDl302State(props: Dl302SectionProps) {
     }
   }
 
+  function attachStrmRebuildJob(jobId: string) {
+    const jid = String(jobId || '').trim()
+    if (!jid) return
+    stopBgScanPoll()
+    rebuildBannerDismissed.value = false
+    strmSyncing.value = true
+    strmPausing.value = false
+    const estTotal = Math.max(0, Number(strmSummary.generated_file_count || 0))
+    if (!strmSyncJob.value || strmSyncJob.value.job_id !== jid || strmSyncJob.value.finished) {
+      strmSyncJob.value = {
+        ok: true,
+        found: true,
+        job_id: jid,
+        status: 'running',
+        finished: false,
+        paused: false,
+        mode: 'rebuild',
+        stage: 'write_files',
+        percent: 5,
+        accounts_total: strmSummary.path_ready_account_count || 0,
+        accounts_done: strmSummary.path_ready_account_count || 0,
+        current_account: '',
+        current_path: '',
+        scanned_dirs: 0,
+        pending_dirs: 0,
+        cached_items: estTotal,
+        current_rps: 0,
+        rate_limited_events: 0,
+        resumed_from_checkpoint: false,
+        write_done: 0,
+        write_total: estTotal,
+        eta_seconds: null,
+        eta_basis: '',
+        elapsed_sec: 0,
+        message: estTotal > 0 ? `正在基于本地缓存 0-API 重写 .strm（预计 ${estTotal} 个文件）...` : '正在基于本地缓存 0-API 重写 .strm...',
+      }
+    }
+    scheduleStrmJobPoll(jid, 500)
+  }
+
   function scheduleStrmJobPoll(jobId: string, delayMs = 1500) {
     stopStrmJobPoll()
     if (strmJobDisposed) return
@@ -1672,21 +2103,38 @@ export function useDl302State(props: Dl302SectionProps) {
           return
         }
         strmSyncJob.value = latest
+        const isRebuild = latest.mode === 'rebuild'
         if (latest.finished) {
           strmSyncing.value = false
           strmPausing.value = false
-          if (latest.result) strmSyncResult.value = latest.result
-          if (latest.paused) {
+          if (latest.result && !isRebuild) strmSyncResult.value = latest.result
+          if (isRebuild) {
+            rebuildBannerDismissed.value = false
+            if (latest.status === 'success') {
+              toast.success('存量 .strm 已按新设置重写完成', {
+                description: latest.message || '所有 .strm 文件已按新设置更新，可前往「文件管理 → 本地 · STRM 媒体库」查看结果。',
+              })
+            } else {
+              toast.error('存量 .strm 重写失败', {
+                description: latest.error || latest.message || '请稍后重试或查看任务日志。',
+              })
+            }
+          } else if (latest.paused) {
             toast.info(latest.message || '已安全暂停并保存扫盘断点')
           } else if (latest.status === 'success') {
             toast.success(latest.message || 'STRM 同步完成')
+            if (latest.result?.sidecar_mirror_triggered || form.strm_mirror_sidecars) {
+              window.setTimeout(() => {
+                if (!strmJobDisposed) void pollSidecarMirrorStatus(true)
+              }, 1500)
+            }
           } else {
             toast.error(latest.error || latest.message || 'STRM 同步失败')
           }
           await Promise.all([loadStrmSyncState(), loadActiveStrmSyncJob(), loadPrefixAudit(), refreshConfig()])
           return
         }
-        scheduleStrmJobPoll(jobId, 1500)
+        scheduleStrmJobPoll(jobId, isRebuild ? 600 : 1500)
       } catch {
         if (strmJobDisposed) return
         strmJobPollFailures += 1
@@ -1718,15 +2166,23 @@ export function useDl302State(props: Dl302SectionProps) {
       strmCheckpoints.value = res.checkpoints || []
       strmRunningScans.value = res.running_scans || []
       strmSyncAccounts.value = res.accounts || []
+      if (res.full_sync_estimate !== undefined) {
+        strmFullSyncEstimate.value = res.full_sync_estimate || null
+      }
       if (res.active_job && !res.active_job.finished) {
         stopBgScanPoll()
         strmSyncJob.value = res.active_job
+        if (res.active_job.mode === 'rebuild') {
+          rebuildBannerDismissed.value = false
+        }
         strmSyncing.value = true
-        scheduleStrmJobPoll(res.active_job.job_id)
+        scheduleStrmJobPoll(res.active_job.job_id, res.active_job.mode === 'rebuild' ? 600 : 1500)
       } else {
         if (res.latest_job) {
           strmSyncJob.value = res.latest_job
-          if (res.latest_job.result) strmSyncResult.value = res.latest_job.result
+          if (res.latest_job.result && res.latest_job.mode !== 'rebuild') {
+            strmSyncResult.value = res.latest_job.result
+          }
         }
         strmSyncing.value = false
         if (strmRunningScans.value.length > 0) {
@@ -1829,6 +2285,7 @@ export function useDl302State(props: Dl302SectionProps) {
     stopStrmJobPoll()
     stopBgScanPoll()
     stopSidecarPoll()
+    stopFullPrefixAuditPoll()
   })
 
   return {
@@ -1875,6 +2332,7 @@ export function useDl302State(props: Dl302SectionProps) {
     applyQuarkPreset,
     quarkComboDiagnostics,
     loading,
+    configLoaded,
     drivers,
     form,
     showDl2UrlToken,
@@ -1924,17 +2382,32 @@ export function useDl302State(props: Dl302SectionProps) {
     handleLegacyCasMigrate,
     saveCas,
     saveStrm,
+    toggleStrmEnabled,
+    savedStrmSnapshot,
+    lastStrmSaveTriggeredRebuild,
     quickEnableStrm,
+    savingSidecarPrefs,
+    saveSidecarPrefs,
     mirroringSidecars,
+    stoppingSidecars,
     sidecarMirrorAccountId,
     sidecarMirrorMaxFiles,
+    sidecarMirrorCategories,
+    sidecarMirrorOverwriteExisting,
+    toggleSidecarCategory,
     sidecarMirrorStatus,
     lastSidecarMirrorResult,
     clearSidecarMirrorResult,
     handleMirrorSidecars,
+    handleStopMirrorSidecars,
     enabledEmbyTargetCount,
     handleGenerateStrm,
     prefixAudit,
+    fullPrefixAuditJob,
+    fullPrefixAuditRunning,
+    fullPrefixAuditCancelling,
+    handleStartFullPrefixAudit,
+    handleCancelFullPrefixAudit,
     rewriteLoading,
     rewriteForm,
     rewriteResult,
@@ -1951,10 +2424,12 @@ export function useDl302State(props: Dl302SectionProps) {
     strmScanConcurrency,
     strmSyncResult,
     strmSyncJob,
+    rebuildBannerDismissed,
     strmCheckpoints,
     strmRunningScans,
     pausingAccountIds,
     strmSyncAccounts,
+    strmFullSyncEstimate,
     strmPausing,
     globalSyncState,
     handleStrmSync,

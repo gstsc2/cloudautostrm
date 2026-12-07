@@ -40,6 +40,7 @@ _SECRET_KEY_TOKENS: tuple[str, ...] = (
     "client_secret",
     "access_key",
     "private_key",
+    "device_key",
     "auth",
 )
 
@@ -111,7 +112,7 @@ def is_masked_secret_placeholder(value: Any) -> bool:
         return False
     if text in ("***", "****") or set(text) == {"*"}:
         return True
-    if "****" in text:
+    if "****" in text or ":***@" in text or "://***@" in text:
         return True
     return False
 
@@ -169,15 +170,27 @@ _CREDENTIAL_INLINE_RE = re.compile(
     r"(SSON|COOKIE_LOGIN_USER|access_token|refresh_token|password|passwd|authorization|token|cookie)=([^;\s\"']+)",
     re.I,
 )
-_HTTP_URL_IN_ERR_RE = re.compile(r"https?://([^\s/\"']+)[^\s\"']*", re.I)
+_URL_USER_PASS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@:\"']*):([^/\s@\"']+)@")
+_URL_USER_ONLY_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@:\"']+)@")
+_HTTP_URL_IN_ERR_RE = re.compile(r"(?:https?|socks(?:4a?|5h?))://(?:[^\s/@\"']+@)?([^\s/\"']+)[^\s\"']*", re.I)
+
+
+def mask_url_credentials(text: Any) -> str:
+    """将文本或 URL 中内嵌的 scheme://user:pass@ 或 scheme://user@ 凭据脱敏（兼容 http(s)/socks*）。"""
+    raw = str(text or "")
+    if not raw or "://" not in raw or "@" not in raw:
+        return raw
+    masked = _URL_USER_PASS_RE.sub(r"\1\2:***@", raw)
+    return _URL_USER_ONLY_RE.sub(r"\1***@", masked)
 
 
 def scrub_sensitive_text(text: str | None, *, max_len: int = 240) -> str:
-    """F-063 N.4: 清洗错误文本里的凭据片段与冗余长路径，确保零明文落日志。"""
+    """F-063 N.4 / M-08: 清洗错误文本里的凭据片段与 URL user:pass@，确保零明文落日志。"""
     raw = str(text or "").strip()
     if not raw:
         return ""
-    cleaned = _CREDENTIAL_INLINE_RE.sub(r"\1=***", raw)
+    cleaned = mask_url_credentials(raw)
+    cleaned = _CREDENTIAL_INLINE_RE.sub(r"\1=***", cleaned)
     # Bearer / Basic 认证头脱敏
     cleaned = re.sub(r"\b(Bearer|Basic)\s+[A-Za-z0-9_\-./+=]{6,}", r"\1 ***", cleaned, flags=re.I)
     # JWT / base64 cookiejar 片段脱敏
@@ -186,8 +199,8 @@ def scrub_sensitive_text(text: str | None, *, max_len: int = 240) -> str:
 
 
 def humanize_adapter_error(exc: BaseException | str) -> str:
-    """R2-35: 把 requests/HTTP/编码等底层原始异常转成可读中文消息，URL 仅保留域名，不泄露内部接口路径。"""
-    raw = str(exc or "").strip()
+    """R2-35 / M-08: 把 requests/HTTP/编码等底层原始异常转成可读中文消息，URL 仅保留脱敏域名，不泄露账密与内部路径。"""
+    raw = mask_url_credentials(str(exc or "").strip())
     if not raw:
         return "请求失败，请稍后重试"
     lower = raw.lower()
@@ -215,7 +228,7 @@ def humanize_adapter_error(exc: BaseException | str) -> str:
     if "connection refused" in lower or "failed to establish a new connection" in lower or "name or service not known" in lower:
         return f"无法连接到上游服务{host_hint}，请检查网络或服务地址"
 
-    # 剥离 URL 路径仅留域名并脱敏敏感键值
+    # 剥离 URL 路径与账密仅留脱敏域名并脱敏敏感键值
     sanitized = _HTTP_URL_IN_ERR_RE.sub(lambda m: f"https://{m.group(1)}/...", raw)
     return scrub_sensitive_text(sanitized, max_len=200)
 
@@ -633,7 +646,12 @@ def validate_local_organize_path(raw_path: str | None, *, field_name: str = "dir
         raise ValueError(
             f"本地路径 {text} 不在允许的根目录下（当前允许：{allowed_display}，可通过环境变量 MONITOR_LOCAL_ALLOWED_ROOTS 调整）"
         )
-    return text
+    # P1-R10 (m-13): MONITOR_LOCAL_ALLOWED_ROOTS="" 显式清空时必须 Fail-Closed，严禁退化放行任意宿主机路径
+    if is_testing and os.getenv("MONITOR_LOCAL_ALLOWED_ROOTS") is None:
+        return text
+    raise ValueError(
+        f"本地路径 {text} 被安全拦截：当前未配置任何允许的本地根目录（MONITOR_LOCAL_ALLOWED_ROOTS 为空）"
+    )
 
 
 def validate_strm_root_path(raw_path: str | None) -> str:
@@ -704,12 +722,11 @@ def validate_strm_root_path(raw_path: str | None) -> str:
         return text
     if is_testing and os.getenv("MONITOR_LOCAL_ALLOWED_ROOTS") is None:
         return text
-    if allowed_roots:
-        allowed_display = ", ".join(["/strm", *(str(r) for r in allowed_roots)])
-        raise ValueError(
-            f"STRM 目录 {text} 不在允许的根目录下（当前允许：{allowed_display}，可通过环境变量 MONITOR_LOCAL_ALLOWED_ROOTS 调整）"
-        )
-    return text
+    # m-13: MONITOR_LOCAL_ALLOWED_ROOTS="" 时 Fail-Closed（仅允许 /strm），禁止退化为全盘放行
+    allowed_display = ", ".join(["/strm", *(str(r) for r in allowed_roots)])
+    raise ValueError(
+        f"STRM 目录 {text} 不在允许的根目录下（当前允许：{allowed_display}，可通过环境变量 MONITOR_LOCAL_ALLOWED_ROOTS 调整）"
+    )
 
 
 # ---------------------------------------------------------------- 4. 正则 ReDoS 防护
@@ -790,6 +807,8 @@ _SENSITIVE_QUERY_KEYS: frozenset[str] = frozenset(
         "refresh_token",
         "sig",
         "signature",
+        "ticket",
+        "edge_ticket",
     }
 )
 
@@ -865,7 +884,7 @@ def sanitize_query_string(raw_query: str) -> str:
     changed = False
     for k, v in pairs:
         kl = k.lower()
-        if kl in _SENSITIVE_QUERY_KEYS or any(tok in kl for tok in ("token", "secret", "password", "key", "cookie")):
+        if kl in _SENSITIVE_QUERY_KEYS or any(tok in kl for tok in ("token", "secret", "password", "key", "cookie", "ticket")):
             masked.append((k, "***"))
             changed = True
         else:
@@ -874,19 +893,8 @@ def sanitize_query_string(raw_query: str) -> str:
 
 
 _SECRET_TEXT_RE = re.compile(
-    r"(?i)(?P<prefix>(?:[?&,\s\"']|\b)(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|passcode|password|pwd|secret|key)\s*[=:]\s*)(?P<val>[^&\s\"',;)}\]]+)"
+    r"(?i)(?P<prefix>(?:[?&,\s\"']|\b)(?:api[_-]?key|access[_-]?token|refresh[_-]?token|edge[_-]?ticket|token|passcode|password|pwd|secret|key)\s*[=:]\s*)(?P<val>[^&\s\"',;)}\]]+)"
 )
-
-
-_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@:]+):([^/\s@]+)@")
-
-
-def mask_url_credentials(text: Any) -> str:
-    """将文本或 URL 中内嵌的 scheme://user:pass@ 凭据替换为 scheme://user:***@。"""
-    raw = str(text or "")
-    if not raw:
-        return ""
-    return _URL_CRED_RE.sub(r"\1\2:***@", raw)
 
 
 def mask_secrets(text: Any) -> str:
@@ -895,3 +903,172 @@ def mask_secrets(text: Any) -> str:
     if not raw:
         return ""
     return _SECRET_TEXT_RE.sub(r"\g<prefix>***", mask_url_credentials(raw))
+
+
+_ALLOWED_ACCOUNT_PROXY_SCHEMES: frozenset[str] = frozenset({"http", "https", "socks5", "socks5h", "socks4", "socks4a"})
+
+
+def validate_account_proxy_url(raw: str | None, *, resolve_dns: bool = False) -> str:
+    """M-08: 严格校验单账号独立出口代理 URL（协议白名单 + validate_outbound_url 防 SSRF/回环/云元数据/高危端口）。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if any(ch in text for ch in ("\r", "\n", "\x00")):
+        raise ValueError("代理地址包含非法控制字符")
+    parsed = urlparse(text)
+    scheme = (parsed.scheme or "").strip().lower()
+    if scheme not in _ALLOWED_ACCOUNT_PROXY_SCHEMES:
+        raise ValueError("独立代理格式仅支持 http://、https://、socks5://、socks5h://、socks4:// 或 socks4a://")
+    if scheme == "socks5":
+        normalized = "socks5h://" + text[len("socks5://") :]
+    elif scheme == "socks4":
+        normalized = "socks4a://" + text[len("socks4://") :]
+    else:
+        normalized = text
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise ValueError("代理地址缺少有效主机名")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("代理地址端口号不合法") from exc
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    check_url = f"http://{host_fmt}:{port}/" if port else f"http://{host_fmt}/"
+    validate_outbound_url(
+        check_url,
+        allow_private_networks=True,
+        allow_loopback=False,
+        resolve_dns=resolve_dns,
+    )
+    return normalized
+
+
+def normalize_account_proxy_url(raw: str | None) -> str:
+    """校验并规范化单账号独立出口代理 URL（非法或命中 SSRF 时降级返回空串，确保运行时安全）。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        return validate_account_proxy_url(text, resolve_dns=False)
+    except ValueError as exc:
+        logger.warning("忽略不安全或非法的账号代理配置: %s", mask_url_credentials(str(exc)))
+        return ""
+
+
+_SAFE_HTTP_METHODS: frozenset[str] = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
+_SAFE_HTTP_REDIRECT_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+_SAFE_HTTP_STRIP_ON_CROSS_ORIGIN: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "cookie",
+        "referer",
+        "proxy-authorization",
+        "x-api-key",
+        "x-emby-token",
+        "x-gotify-key",
+    }
+)
+
+
+def safe_http_request(
+    method: str,
+    url: str,
+    *,
+    timeout: float = 15.0,
+    max_redirects: int = 3,
+    max_bytes: int = 2 * 1024 * 1024,
+    allow_private_networks: bool | None = None,
+    allow_loopback: bool | None = False,
+    headers: dict[str, Any] | None = None,
+    **kwargs: Any,
+):
+    """B-12: 插件与出网组件统一安全 HTTP 请求封装：禁自动跳转 + 逐跳 SSRF/DNS 校验 + 跨源剥密头 + 2 MiB 流式体积上限。"""
+    from urllib.parse import urljoin
+    import requests as _requests
+
+    cur_method = str(method or "GET").strip().upper()
+    if cur_method not in _SAFE_HTTP_METHODS:
+        raise ValueError(f"不支持的 HTTP 请求方法：{cur_method}")
+
+    current_url = str(url or "").strip()
+    cur_headers = {str(k): v for k, v in (headers or {}).items()}
+    cur_kwargs = dict(kwargs)
+    cur_kwargs.pop("allow_redirects", None)
+    cur_kwargs.pop("stream", None)
+    eff_timeout = max(1.0, min(60.0, float(timeout or 15.0)))
+    eff_max_bytes = max(1024, min(16 * 1024 * 1024, int(max_bytes or (2 * 1024 * 1024))))
+    eff_max_redirects = max(0, min(5, int(max_redirects)))
+
+    for hop in range(eff_max_redirects + 1):
+        validate_outbound_url(
+            current_url,
+            allow_private_networks=allow_private_networks,
+            allow_loopback=allow_loopback,
+        )
+        try:
+            resp = _requests.request(
+                cur_method,
+                current_url,
+                headers=cur_headers,
+                timeout=eff_timeout,
+                allow_redirects=False,
+                stream=True,
+                **cur_kwargs,
+            )
+        except Exception as exc:
+            raise RuntimeError(f"出网请求失败：{mask_secrets(scrub_sensitive_text(str(exc), max_len=240))}") from None
+
+        if int(getattr(resp, "status_code", 0) or 0) in _SAFE_HTTP_REDIRECT_CODES:
+            location = str(resp.headers.get("Location") or "").strip()
+            try:
+                resp.close()
+            except Exception as close_exc:
+                logger.debug("safe_http_request close redirect resp err=%s", close_exc)
+            if not location:
+                raise ValueError(f"目标返回空重定向（HTTP {resp.status_code}）")
+            if hop >= eff_max_redirects:
+                raise ValueError(f"目标重定向次数超过 {eff_max_redirects} 次上限")
+            next_url = urljoin(current_url, location)
+            if not is_same_origin(current_url, next_url):
+                cur_headers = {
+                    k: v
+                    for k, v in cur_headers.items()
+                    if str(k).strip().lower() not in _SAFE_HTTP_STRIP_ON_CROSS_ORIGIN
+                }
+                cur_kwargs.pop("auth", None)
+                cur_kwargs.pop("cookies", None)
+            cur_kwargs.pop("params", None)
+            if int(resp.status_code) == 303 or (int(resp.status_code) in (301, 302) and cur_method == "POST"):
+                cur_method = "GET"
+                cur_kwargs.pop("data", None)
+                cur_kwargs.pop("json", None)
+            current_url = next_url
+            continue
+
+        try:
+            raw_cl = resp.headers.get("Content-Length") if hasattr(resp, "headers") else None
+            if raw_cl:
+                try:
+                    if int(raw_cl) > eff_max_bytes:
+                        raise ValueError(f"响应体超过 {eff_max_bytes // 1024} KB 安全上限")
+                except ValueError as cl_exc:
+                    if "安全上限" in str(cl_exc):
+                        raise
+            if hasattr(resp, "iter_content"):
+                buf = bytearray()
+                for chunk in resp.iter_content(chunk_size=16384):
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if len(buf) > eff_max_bytes:
+                        raise ValueError(f"响应体超过 {eff_max_bytes // 1024} KB 安全上限")
+                resp._content = bytes(buf)
+                resp._content_consumed = True
+            return resp
+        finally:
+            try:
+                resp.close()
+            except Exception as close_exc:
+                logger.debug("safe_http_request close resp err=%s", close_exc)
+
+    raise ValueError(f"目标重定向次数超过 {eff_max_redirects} 次上限")

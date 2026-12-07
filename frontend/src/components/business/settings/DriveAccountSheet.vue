@@ -64,6 +64,12 @@ const state = reactive({
   is_default: false,
   priority: 100,
   dl2_weight: 100,
+  dl2_max_qps: '' as string | number,
+  dl2_daily_redirect_limit: '' as string | number,
+  account_group: '',
+  proxy_url: '',
+  clear_proxy: false,
+  existing_proxy_masked: '',
   scan_rps: '' as string | number,
   scan_concurrency: '' as string | number,
   default_transfer_dir: '',
@@ -574,7 +580,10 @@ async function startInlineQr() {
   }
 }
 
-onBeforeUnmount(stopInlineQrPoll)
+onBeforeUnmount(() => {
+  stopInlineQrPoll()
+  stopInlineSmsCooldown()
+})
 
 // 路径类配置字段：label 旁展示「路径说明」文档跳转
 const PATH_FIELD_KEYS = new Set([
@@ -629,6 +638,11 @@ function buildFormSnapshot(): string {
     is_default: state.is_default,
     priority: Number(state.priority) || 100,
     dl2_weight: Number(state.dl2_weight) || 100,
+    dl2_max_qps: String(state.dl2_max_qps ?? '').trim(),
+    dl2_daily_redirect_limit: String(state.dl2_daily_redirect_limit ?? '').trim(),
+    account_group: String(state.account_group || '').trim(),
+    proxy_url: String(state.proxy_url || '').trim(),
+    clear_proxy: Boolean(state.clear_proxy),
     scan_rps: String(state.scan_rps ?? '').trim(),
     scan_concurrency: String(state.scan_concurrency ?? '').trim(),
     default_transfer_dir: state.default_transfer_dir,
@@ -647,6 +661,11 @@ const hasCustomAdvancedOptions = computed(
   () =>
     Number(state.priority) !== 100 ||
     Number(state.dl2_weight) !== 100 ||
+    String(state.dl2_max_qps ?? '').trim() !== '' ||
+    String(state.dl2_daily_redirect_limit ?? '').trim() !== '' ||
+    String(state.account_group || '').trim() !== '' ||
+    String(state.proxy_url || '').trim() !== '' ||
+    Boolean(state.existing_proxy_masked) ||
     Number(state.capacity_warning_threshold) !== 85 ||
     String(state.scan_rps ?? '').trim() !== '' ||
     String(state.scan_concurrency ?? '').trim() !== '' ||
@@ -1001,6 +1020,20 @@ function syncState() {
     const rawW = loadedConfig.dl2_weight
     const parsedW = rawW === undefined || rawW === null || rawW === '' ? 100 : Number(rawW)
     state.dl2_weight = Number.isFinite(parsedW) ? Math.max(0, Math.min(100, Math.round(parsedW))) : 100
+    state.dl2_max_qps =
+      loadedConfig.dl2_max_qps !== undefined && loadedConfig.dl2_max_qps !== null && Number(loadedConfig.dl2_max_qps) > 0
+        ? String(loadedConfig.dl2_max_qps)
+        : ''
+    state.dl2_daily_redirect_limit =
+      loadedConfig.dl2_daily_redirect_limit !== undefined &&
+      loadedConfig.dl2_daily_redirect_limit !== null &&
+      Number(loadedConfig.dl2_daily_redirect_limit) > 0
+        ? String(loadedConfig.dl2_daily_redirect_limit)
+        : ''
+    state.account_group = String(props.editAccount.account_group || loadedConfig.account_group || '').trim()
+    state.proxy_url = ''
+    state.clear_proxy = false
+    state.existing_proxy_masked = String(props.editAccount.proxy_url_masked || '').trim()
     state.scan_rps = loadedConfig.scan_rps !== undefined && loadedConfig.scan_rps !== null && String(loadedConfig.scan_rps).trim() !== ''
       ? String(loadedConfig.scan_rps)
       : ''
@@ -1021,6 +1054,12 @@ function syncState() {
   state.is_default = false
   state.priority = 100
   state.dl2_weight = 100
+  state.dl2_max_qps = ''
+  state.dl2_daily_redirect_limit = ''
+  state.account_group = ''
+  state.proxy_url = ''
+  state.clear_proxy = false
+  state.existing_proxy_masked = ''
   state.scan_rps = ''
   state.scan_concurrency = ''
   state.default_transfer_dir = ''
@@ -1030,7 +1069,7 @@ function syncState() {
 }
 
 watch(
-  () => [props.open, props.editAccount, props.driveTypes] as const,
+  () => [props.open, props.editAccount?.id ?? null] as const,
   ([visible]) => {
     if (!visible) {
       stopInlineQrPoll()
@@ -1047,7 +1086,20 @@ watch(
       familyLoadedAccountId.value = null
     }
   },
-  { immediate: true, deep: true },
+  { immediate: true },
+)
+
+watch(
+  () => props.driveTypes,
+  (list) => {
+    if (!props.open || isEditing.value || state.drive_type || !list.length) return
+    const first = list[0]
+    if (first) {
+      state.drive_type = first.code
+      state.configData = cloneConfig(first.default_config || {})
+      initialFormSnapshot.value = buildFormSnapshot()
+    }
+  },
 )
 
 watch(
@@ -1144,6 +1196,40 @@ function handleSubmit() {
   const dl2Weight = Number.isFinite(rawWeight) ? Math.max(0, Math.min(100, Math.round(rawWeight))) : 100
   const submitConfig = cloneConfig(state.configData)
   submitConfig.dl2_weight = dl2Weight
+  const rawMaxQps = String(state.dl2_max_qps ?? '').trim()
+  if (rawMaxQps) {
+    const parsedQps = Number(rawMaxQps)
+    if (Number.isFinite(parsedQps) && parsedQps > 0) {
+      submitConfig.dl2_max_qps = Math.min(50, Math.round(parsedQps * 100) / 100)
+    }
+  } else {
+    delete submitConfig.dl2_max_qps
+  }
+  const rawDailyLimit = String(state.dl2_daily_redirect_limit ?? '').trim()
+  if (rawDailyLimit) {
+    const parsedDaily = Math.round(Number(rawDailyLimit))
+    if (Number.isFinite(parsedDaily) && parsedDaily > 0) {
+      submitConfig.dl2_daily_redirect_limit = Math.min(1000000, parsedDaily)
+    }
+  } else {
+    delete submitConfig.dl2_daily_redirect_limit
+  }
+  const cleanGroup = String(state.account_group || '').trim().slice(0, 48)
+  if (cleanGroup) {
+    submitConfig.account_group = cleanGroup
+  } else {
+    delete submitConfig.account_group
+  }
+  const rawProxy = String(state.proxy_url || '').trim()
+  if (state.clear_proxy) {
+    submitConfig.proxy_url = ''
+  } else if (rawProxy) {
+    if (!/^(https?|socks5h?|socks4a?):\/\//i.test(rawProxy)) {
+      toast.error('独立出口代理格式无效，仅支持 http://、https://、socks5:// 或 socks5h://')
+      return
+    }
+    submitConfig.proxy_url = rawProxy
+  }
   const rawScanRps = String(state.scan_rps ?? '').trim()
   if (rawScanRps) {
     const parsedRps = Number(rawScanRps)
@@ -1390,6 +1476,81 @@ function handleSubmit() {
                       max="100"
                       placeholder="85"
                     />
+                  </div>
+                </div>
+
+                <div class="rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.45)] p-3 space-y-2.5">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="text-xs font-medium text-[hsl(var(--foreground))]">
+                      302 并发池、配额与独立出口代理（多账号高并发推荐）
+                    </div>
+                    <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
+                      留空均按默认放行 / 直连
+                    </span>
+                  </div>
+                  <div class="grid gap-3 sm:grid-cols-3">
+                    <div class="space-y-1">
+                      <label class="text-xs text-[hsl(var(--muted-foreground))]">账号分组标签</label>
+                      <Input
+                        v-model="state.account_group"
+                        placeholder="如：115主力池 / 123电影库"
+                        maxlength="48"
+                        class="h-8 text-xs"
+                      />
+                    </div>
+                    <div class="space-y-1">
+                      <label class="text-xs text-[hsl(var(--muted-foreground))]">播放 QPS 软上限（0/空=不限）</label>
+                      <Input
+                        v-model="state.dl2_max_qps"
+                        type="number"
+                        step="0.5"
+                        min="0"
+                        max="50"
+                        placeholder="如：3（超限优先分流备号）"
+                        class="h-8 text-xs"
+                      />
+                    </div>
+                    <div class="space-y-1">
+                      <label class="text-xs text-[hsl(var(--muted-foreground))]">每日 302 取链上限（0/空=不限）</label>
+                      <Input
+                        v-model="state.dl2_daily_redirect_limit"
+                        type="number"
+                        step="10"
+                        min="0"
+                        max="1000000"
+                        placeholder="如：200（123防超流量）"
+                        class="h-8 text-xs"
+                      />
+                    </div>
+                  </div>
+                  <div class="space-y-1">
+                    <div class="flex items-center justify-between gap-2">
+                      <label class="text-xs text-[hsl(var(--muted-foreground))]">
+                        单账号独立出口代理（防 30+ 115 号挤同一出口 IP 连坐，留空直连）
+                      </label>
+                      <button
+                        v-if="state.existing_proxy_masked && !state.clear_proxy"
+                        type="button"
+                        class="text-[11px] text-rose-500 hover:underline cursor-pointer"
+                        @click="state.clear_proxy = true; state.proxy_url = ''"
+                      >
+                        清除已绑代理
+                      </button>
+                    </div>
+                    <Input
+                      v-model="state.proxy_url"
+                      :disabled="state.clear_proxy"
+                      placeholder="socks5h://user:pass@ip:port 或 http://ip:port（留空保留原值/直连）"
+                      class="h-8 font-mono text-xs"
+                    />
+                    <p v-if="state.clear_proxy" class="text-[11px] text-amber-600 dark:text-amber-300">
+                      保存后将清除该账号独立代理并恢复直连（
+                      <button type="button" class="underline cursor-pointer" @click="state.clear_proxy = false">撤销</button>
+                      ）
+                    </p>
+                    <p v-else-if="state.existing_proxy_masked" class="text-[11px] text-emerald-600 dark:text-emerald-400">
+                      当前已绑定代理：<span class="font-mono">{{ state.existing_proxy_masked }}</span>（留空不改）
+                    </p>
                   </div>
                 </div>
 
@@ -1984,7 +2145,7 @@ function handleSubmit() {
                       >
                         <span class="text-xs font-semibold text-[hsl(var(--foreground))]">高频实时监听</span>
                         <span class="mt-0.5 text-[11px] leading-snug text-[hsl(var(--muted-foreground))]">
-                          秒级常驻协程 O(1) 直推 STRM 与 Emby 局部刷新
+                          秒级常驻监听直推 STRM 与 Emby 局部刷新
                         </span>
                       </button>
                     </div>

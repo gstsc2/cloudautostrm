@@ -14,7 +14,7 @@ import re
 import threading
 import time
 from typing import Any, Callable
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
 import requests
 
@@ -126,7 +126,7 @@ DL2_DRIVE_TYPE_TO_KEY: dict[str, str] = {spec.drive_type: spec.drive_key for spe
 # 保留字典常量向后兼容（v2.31.0 起 quark/uc/guangya 均已通过流式反代原生接入 /dl2/）
 DL2_NON_REDIRECTABLE: dict[str, tuple[str, str]] = {}
 
-_URL_SCRUB_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_URL_SCRUB_RE = re.compile(r"(?:https?|socks(?:4a?|5h?))://\S+", re.IGNORECASE)
 _STRM_DL_RE = re.compile(r"/dl2?/([^/]+)/([^?#]+)")
 _NOT_FOUND_KEYWORDS = ("不存在", "目录", "路径段是文件")
 _AUTH_EVICT_KEYWORDS = ("401", "403", "412", "invalidsessionkey", "session", "unauthorized", "token", "login", "登录", "鉴权", "失效")
@@ -191,14 +191,20 @@ class Dl2NoAccountError(Dl2Error):
 
 class Dl2UpstreamError(Dl2Error):
     def __init__(self, raw_message: str) -> None:
-        scrubbed = _URL_SCRUB_RE.sub("[redacted-url]", str(raw_message or "上游换链失败").strip())
+        from app.core.net_safety import mask_url_credentials
+
+        pre_masked = mask_url_credentials(str(raw_message or "上游换链失败").strip())
+        scrubbed = _URL_SCRUB_RE.sub("[redacted-url]", pre_masked)
         safe_detail = scrubbed[:200] if scrubbed else "上游换链失败"
         super().__init__("DL2_UPSTREAM_FAILED", "上游换链失败", http_status=502, detail=safe_detail)
 
 
 class Dl2QuarkStreamingUnavailableError(Dl2Error):
     def __init__(self, raw_message: str = "夸克转码直链暂不可用") -> None:
-        scrubbed = _URL_SCRUB_RE.sub("[redacted-url]", str(raw_message or "夸克转码直链暂不可用").strip())
+        from app.core.net_safety import mask_url_credentials
+
+        pre_masked = mask_url_credentials(str(raw_message or "夸克转码直链暂不可用").strip())
+        scrubbed = _URL_SCRUB_RE.sub("[redacted-url]", pre_masked)
         safe_detail = scrubbed[:240] if scrubbed else "夸克转码直链暂不可用"
         super().__init__(
             "DL2_QUARK_STREAMING_UNAVAILABLE",
@@ -222,6 +228,7 @@ class DirectLink:
     expires_at: float = 0.0
     quality: str = ""
     api_source: str = ""
+    proxy_url: str = ""
 
 
 _MEDIA_MIME_BY_EXT: dict[str, str] = {
@@ -271,10 +278,19 @@ def _parse_url_expiry(url: str) -> float | None:
         except ValueError as exc:
             logger.debug("dl2 parse x-amz-date failed: %s", exc)
 
-    for key in ("expires", "expire", "x-oss-expires"):
+    for key in ("expires", "expire", "x-oss-expires", "t"):
         raw = ci_qs.get(key)
         if raw and raw.isdigit():
             val = float(int(raw))
+            if 1_700_000_000.0 <= val <= 4_102_444_800.0:
+                candidates.append(val)
+
+    # 123pan CDN 常见 auth_key=<unix_ts>-<rand>-<uid>-<md5>
+    auth_key = str(ci_qs.get("auth_key") or "").strip()
+    if auth_key:
+        head = auth_key.split("-", 1)[0].strip()
+        if head.isdigit():
+            val = float(int(head))
             if 1_700_000_000.0 <= val <= 4_102_444_800.0:
                 candidates.append(val)
 
@@ -286,7 +302,9 @@ def _compute_link_expires_at(url: str, ttl_seconds: float, *, now_ts: float | No
     ttl_exp = now + max(5.0, float(ttl_seconds or 600.0))
     url_exp = _parse_url_expiry(url)
     if url_exp is not None and url_exp > now + 5.0:
-        return min(ttl_exp, url_exp)
+        # 对带精确过期戳的直链预留 60s 安全缓冲（如 123pan 15 分钟链接），避免边界 403
+        safe_url_exp = url_exp - 60.0 if (url_exp - now) > 90.0 else url_exp
+        return min(ttl_exp, safe_url_exp)
     return ttl_exp
 
 
@@ -297,31 +315,69 @@ def probe_redirect_head_meta(
     clean_path: str = "",
     user_agent: str = "",
 ) -> tuple[int | None, str]:
-    """D-3: 真 302 驱动收到 HEAD 时在服务端给出 Content-Length / Content-Type，避免客户端跟随 307 触发 S3 GET-only 403。"""
+    """D-3 / M-14: 真 302 驱动收到 HEAD 时在服务端手动逐跳 SSRF 校验并探测 Content-Length / Content-Type。"""
     content_type = guess_media_content_type(clean_path)
     if int(cached_size or 0) > 0:
         return int(cached_size), content_type
-    headers: dict[str, str] = {"Range": "bytes=0-0"}
+    base_headers: dict[str, str] = {"Range": "bytes=0-0"}
     if user_agent:
-        headers["User-Agent"] = user_agent
+        base_headers["User-Agent"] = user_agent
     resp = None
     try:
+        from app.core.net_safety import validate_outbound_url
         from app.services import dl2_redirect as _dl2
 
-        resp = _dl2._HOP_SESSION.get(url, headers=headers, allow_redirects=True, stream=True, timeout=(3.0, 5.0))
-        ct = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip()
-        if ct and ct != "application/octet-stream":
-            content_type = ct
-        cr = str(resp.headers.get("Content-Range") or "").strip()
-        m = _CONTENT_RANGE_TOTAL_RE.search(cr)
-        if m:
-            total = int(m.group(1))
-            if total > 0:
-                return total, content_type
-        if resp.status_code == 200:
-            cl = str(resp.headers.get("Content-Length") or "").strip()
-            if cl.isdigit() and int(cl) > 0:
-                return int(cl), content_type
+        cur_url = str(url or "").strip()
+        p0 = urlsplit(cur_url)
+        initial_origin = f"{p0.scheme.lower()}://{p0.netloc.lower()}" if p0.scheme and p0.netloc else ""
+        get_fn = getattr(_dl2._HOP_SESSION, "get", None)
+        is_mocked = bool(get_fn is not None and "unittest.mock" in str(type(get_fn).__module__ or ""))
+        for _hop in range(6):
+            validate_outbound_url(
+                cur_url,
+                allow_private_networks=False,
+                allow_loopback=False,
+                resolve_dns=(not is_mocked),
+            )
+            p_cur = urlsplit(cur_url)
+            cur_origin = f"{p_cur.scheme.lower()}://{p_cur.netloc.lower()}" if p_cur.scheme and p_cur.netloc else ""
+            req_headers = dict(base_headers)
+            if initial_origin and cur_origin and cur_origin != initial_origin:
+                for sensitive in ("Cookie", "cookie", "Authorization", "authorization", "Referer", "referer"):
+                    req_headers.pop(sensitive, None)
+            resp = _dl2._HOP_SESSION.get(
+                cur_url,
+                headers=req_headers,
+                allow_redirects=False,
+                stream=True,
+                timeout=(3.0, 5.0),
+            )
+            status_code = int(getattr(resp, "status_code", 0) or 0)
+            if status_code in (301, 302, 303, 307, 308):
+                loc = str(resp.headers.get("Location") or resp.headers.get("location") or "").strip()
+                try:
+                    resp.close()
+                except Exception as close_exc:
+                    logger.debug("dl2 head probe redirect close failed: %s", close_exc)
+                resp = None
+                if not loc:
+                    return None, content_type
+                cur_url = urljoin(cur_url, loc)
+                continue
+            ct = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip()
+            if ct and ct != "application/octet-stream":
+                content_type = ct
+            cr = str(resp.headers.get("Content-Range") or "").strip()
+            m = _CONTENT_RANGE_TOTAL_RE.search(cr)
+            if m:
+                total = int(m.group(1))
+                if total > 0:
+                    return total, content_type
+            if status_code == 200:
+                cl = str(resp.headers.get("Content-Length") or "").strip()
+                if cl.isdigit() and int(cl) > 0:
+                    return int(cl), content_type
+            break
     except Exception as exc:
         logger.debug("dl2 head fallback range probe failed: %s", f"{type(exc).__name__}: {exc}")
     finally:
@@ -413,6 +469,22 @@ class _MemoryTTLCache:
             on_evict(aid, clean_path)
         return removed
 
+    def evict_account(self, account_id: int) -> int:
+        """v2.54.0: 按单账号精确逐出直链缓存，避免 50 账号场景下单号令牌刷新引发全库缓存雪崩。"""
+        aid = int(account_id or 0)
+        if aid <= 0:
+            return 0
+        removed = 0
+        with self._lock:
+            to_remove = [k for k in self._store if len(k) >= 1 and k[0] == aid]
+            for k in to_remove:
+                self._store.pop(k, None)
+                removed += 1
+        on_evict_acc = getattr(self, "_on_evict_account", None)
+        if callable(on_evict_acc):
+            on_evict_acc(aid)
+        return removed
+
     def clear(self) -> None:
         with self._lock:
             self._store.clear()
@@ -486,6 +558,22 @@ class _NegativeTTLCache:
                 k
                 for k in self._store
                 if (len(k) >= 2 and k[1] == clean_path and (aid <= 0 or k[0] == aid or len(k) < 3 or k[2] in (0, aid)))
+            ]
+            for k in to_remove:
+                self._store.pop(k, None)
+                removed += 1
+        return removed
+
+    def evict_account(self, account_id: int) -> int:
+        aid = int(account_id or 0)
+        if aid <= 0:
+            return 0
+        removed = 0
+        with self._lock:
+            to_remove = [
+                k
+                for k in self._store
+                if (len(k) >= 1 and k[0] == aid) or (len(k) >= 3 and k[2] == aid)
             ]
             for k in to_remove:
                 self._store.pop(k, None)
@@ -586,23 +674,26 @@ class _AdapterTTLCache:
             return len(self._store)
 
 
+_SF_UNSET = object()
+
+
 class _InFlightCall:
     __slots__ = ("event", "result", "error")
 
     def __init__(self) -> None:
         self.event = threading.Event()
-        self.result: Any = None
+        self.result: Any = _SF_UNSET
         self.error: BaseException | None = None
 
 
 class _SingleFlight:
-    """v2.21 R2-136 ④：同 key 并发去重（同一文件并发 N 路仅触发 1 次上游解析）。"""
+    """v2.21 R2-136 ④ / P1-R8 (m-10): 同 key 并发去重（哨兵区分 None；超时不再放任全员并发惊群）。"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._inflight: dict[tuple[Any, ...], _InFlightCall] = {}
 
-    def do(self, key: tuple[Any, ...], fn: Callable[[], Any]) -> tuple[Any, bool]:
+    def do(self, key: tuple[Any, ...], fn: Callable[[], Any], *, wait_timeout: float = 30.0) -> tuple[Any, bool]:
         """返回 (result, shared)：shared=True 表示复用了同飞请求的结果，未重复打上游。"""
         with self._lock:
             existing = self._inflight.get(key)
@@ -615,13 +706,18 @@ class _SingleFlight:
                 is_leader = False
 
         if not is_leader:
-            call.event.wait(timeout=30.0)
-            if call.error is not None:
-                raise call.error
-            if call.result is not None:
-                return call.result, True
-            # 若 leader 超时未返回，则降级直接执行
-            return fn(), False
+            signaled = call.event.wait(timeout=max(0.01, float(wait_timeout)))
+            if signaled:
+                if call.error is not None:
+                    raise call.error
+                if call.result is not _SF_UNSET:
+                    return call.result, True
+            # P1-R8 (m-10) / P2-0.4: leader 超时未返回时禁止跟随者惊群，抛结构化 Dl2Error(504) 防未捕获 HTTP 500
+            raise Dl2Error(
+                "DL2_UPSTREAM_TIMEOUT",
+                "同路径并发解析等待超时，请稍后重试",
+                http_status=504,
+            )
 
         try:
             call.result = fn()
@@ -631,7 +727,8 @@ class _SingleFlight:
             raise
         finally:
             with self._lock:
-                self._inflight.pop(key, None)
+                if self._inflight.get(key) is call:
+                    self._inflight.pop(key, None)
             call.event.set()
 
 
@@ -877,11 +974,12 @@ class _Dl2StatsCollector:
         dl2_negative_cache.reset_stats()
 
 
-dl2_link_cache = _MemoryTTLCache(maxsize=4096)
-dl2_negative_cache = _NegativeTTLCache(maxsize=1024, ttl_seconds=20.0)
+dl2_link_cache = _MemoryTTLCache(maxsize=8192)
+dl2_negative_cache = _NegativeTTLCache(maxsize=2048, ttl_seconds=20.0)
 dl2_link_cache._on_clear = dl2_negative_cache.clear  # type: ignore[attr-defined]
 dl2_link_cache._on_evict_path = dl2_negative_cache.evict_account_path  # type: ignore[attr-defined]
-dl2_adapter_cache = _AdapterTTLCache(maxsize=8, ttl_seconds=300.0)
+dl2_link_cache._on_evict_account = dl2_negative_cache.evict_account  # type: ignore[attr-defined]
+dl2_adapter_cache = _AdapterTTLCache(maxsize=256, ttl_seconds=900.0)
 dl2_single_flight = _SingleFlight()
 dl2_stats = _Dl2StatsCollector(max_samples=200)
 

@@ -144,7 +144,7 @@ const shortcuts = [
     sub: '任务周期与编排',
     icon: Clock,
     tone: 'bg-teal-500/12 text-teal-600 dark:text-teal-400',
-    action: () => go('/scheduler'),
+    action: () => go('/logs?tab=scheduler'),
   },
   {
     key: 'probes',

@@ -232,7 +232,7 @@ onMounted(() => void load())
               />
             </div>
             <div class="space-y-1.5">
-              <label class="text-xs font-medium text-[hsl(var(--foreground))]">API Key（Fernet 加密保存）</label>
+              <label class="text-xs font-medium text-[hsl(var(--foreground))]">API Key（静态加密保存）</label>
               <Input
                 v-model="form.api_key"
                 type="password"
@@ -252,10 +252,10 @@ onMounted(() => void load())
         </div>
         <div class="grid grid-cols-1 gap-2 text-xs text-[hsl(var(--muted-foreground))]">
           <div class="rounded-lg bg-emerald-500/10 px-2.5 py-1.5 text-emerald-700 dark:text-emerald-300">
-            <strong>只读 / 预演（自动执行）</strong>：查询概览、巡检对账、浏览网盘、搜源、重命名/删除 dry-run 预览。
+            <strong>只读 / 预演（自动执行）</strong>：查询概览、巡检对账、浏览网盘、搜源、重命名/删除仅预览不改动。
           </div>
           <div class="rounded-lg bg-amber-500/10 px-2.5 py-1.5 text-amber-700 dark:text-amber-300">
-            <strong>常规写入（可配自动或确认）</strong>：NFO 刮削、库内重命名应用、同步 STRM、刷缓存、刷 Emby、触发工作流、搬运（不删源）。
+            <strong>常规写入（可配自动或确认）</strong>：NFO 刮削、库内重命名应用、同步 STRM、刷缓存、刷 Emby、触发整理与跨盘搬运（不删源）。
           </div>
           <div class="rounded-lg bg-rose-500/10 px-2.5 py-1.5 text-rose-700 dark:text-rose-300">
             <strong>高危操作（强制人工审批）</strong>：删除网盘作品/单集、搬运并删源——始终弹出确认卡片，点「批准执行」才动手。
@@ -345,7 +345,7 @@ onMounted(() => void load())
             <button
               type="button"
               class="inline-flex shrink-0 items-center gap-0.5 font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
-              @click="router.push('/settings?section=engines')"
+              @click="router.push('/settings?section=engines&sub=ai')"
             >
               去配置引擎 <ArrowUpRight :size="12" />
             </button>

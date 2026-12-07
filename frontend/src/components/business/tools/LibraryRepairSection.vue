@@ -37,11 +37,12 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useLongJob } from '@/composables/useLongJob'
 import { useToast } from '@/composables/useToast'
-import { TASK_WRITE } from '@/constants/permissions'
+import { DRIVE_ACCOUNT_READ, TASK_WRITE } from '@/constants/permissions'
 import { useDriveAccountsQuery } from '@/hooks/queries/extensions'
 import { formatBytes } from '@/lib/capacity'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatTime } from '@/lib/monitorOrganize'
+import { hasPermission } from '@/lib/permission'
 import { useAuthStore } from '@/stores/auth'
 
 const props = defineProps<{
@@ -61,9 +62,9 @@ watch(
 )
 
 const auth = useAuthStore()
-const canWrite = computed(() => auth.permissions.length === 0 || auth.permissions.includes(TASK_WRITE))
+const canWrite = computed(() => hasPermission(TASK_WRITE, auth.permissions))
 const { toast } = useToast()
-const { data: accountsData } = useDriveAccountsQuery()
+const { data: accountsData } = useDriveAccountsQuery(() => hasPermission(DRIVE_ACCOUNT_READ, auth.permissions))
 const accounts = computed(() => (accountsData.value || []).filter((a) => a.enabled))
 
 const form = reactive({
@@ -134,9 +135,9 @@ function applyPreviewResultToView(res: LibraryRepairPreviewResult) {
 async function applyExecuteResultToView(res: LibraryRepairApplyResult) {
   applyResult.value = res
   const scrapePart = typeof res.scraped === 'number' && res.scraped > 0 ? ` / 刮削 ${res.scraped}` : ''
-  if ((res as any).cancelled) {
+  if (res.cancelled) {
     toast.info(`已安全停止（批次 #${res.batch_id}）：已完成移动 ${res.moved} / 改名 ${res.renamed}${scrapePart}（可回滚）`)
-  } else if ((res as any).circuit_broken) {
+  } else if (res.circuit_broken) {
     toast.error(`已触发连续失败熔断（批次 #${res.batch_id}）：已完成 ${res.moved + res.renamed} / 失败 ${res.failed}`)
   } else if (res.ok) {
     toast.success(`重整完成（批次 #${res.batch_id}）：移动 ${res.moved} / 改名 ${res.renamed}${scrapePart}`)
@@ -210,10 +211,19 @@ const applyJob = useLongJob<LibraryRepairApplyResult>({
   },
 })
 
+let statePollInFlight = false
+let statePollAbort: AbortController | null = null
+let componentDisposed = false
+
 async function refreshState() {
+  if (componentDisposed || statePollInFlight) return
+  statePollInFlight = true
+  const controller = new AbortController()
+  statePollAbort = controller
   try {
     const wasRunning = remoteRunning.value
-    const st = await fetchLibraryRepairState()
+    const st = await fetchLibraryRepairState(controller.signal)
+    if (componentDisposed) return
     remoteRunning.value = Boolean(st?.running)
     activeBatches.value = Array.isArray(st?.active_batches) ? st.active_batches : []
     // 自动接管正在运行中的后台异步任务（刷新页面/跨标签打开即可实时看到真实进度）
@@ -238,7 +248,10 @@ async function refreshState() {
       void loadRuns()
     }
   } catch {
-    // 轮询静默忽略瞬时抖动
+    // 轮询静默忽略瞬时抖动或组件卸载中止
+  } finally {
+    if (statePollAbort === controller) statePollAbort = null
+    statePollInFlight = false
   }
 }
 
@@ -491,9 +504,14 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  componentDisposed = true
   if (statePollTimer !== null) {
     clearInterval(statePollTimer)
     statePollTimer = null
+  }
+  if (statePollAbort) {
+    statePollAbort.abort()
+    statePollAbort = null
   }
 })
 </script>

@@ -6,6 +6,7 @@ import { RefreshCw } from 'lucide-vue-next'
 import SettingsSubRail, { type SettingsSubRailItem } from '@/components/business/settings/SettingsSubRail.vue'
 import LongJobProgressBar from '@/components/common/LongJobProgressBar.vue'
 import PlaybackQualityTab from '@/components/business/playback/PlaybackQualityTab.vue'
+import PlaybackSessionsTab from '@/components/business/playback/PlaybackSessionsTab.vue'
 import PlaybackTelemetryTab from '@/components/business/playback/PlaybackTelemetryTab.vue'
 import Dl302RoutingPanel from './dl302/Dl302RoutingPanel.vue'
 import Dl302QuarkPanel from './dl302/Dl302QuarkPanel.vue'
@@ -144,7 +145,7 @@ const policyRailItems = computed<SettingsSubRailItem[]>(() =>
     <div v-if="props.mode === 'policy'" class="mb-5">
       <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">播放与 302</h2>
       <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-        全宽分栏管理 8 大网盘 /dl2/ 直链路由、多账号负载均衡、夸克转码策略，以及 CAS 秒传与播放器反代进阶引擎
+        管理 8 大直连/反代网盘直链路由、多账号负载均衡、夸克转码策略，以及跨盘秒传与播放器反代进阶能力
       </p>
     </div>
 
@@ -194,6 +195,11 @@ const policyRailItems = computed<SettingsSubRailItem[]>(() =>
         <!-- 302 播放遥测（原「订阅与播放」页迁入） -->
         <div v-if="activeTab === 'telemetry'" class="space-y-6">
           <PlaybackTelemetryTab />
+        </div>
+
+        <!-- 播放会话日志（修复 analytics 模式下点击播放日志白屏） -->
+        <div v-if="activeTab === 'sessions'" class="space-y-4">
+          <PlaybackSessionsTab />
         </div>
 
         <!-- ================= 302 设置与播放加速 ================= -->

@@ -1,6 +1,6 @@
 # cloudautostrm 容器镜像打包与生产部署工作文档
 
-> 适用版本：**cloudautostrm v2.51.0（开源体验 5 批次深度打磨〔前端体验清零 + 扫盘入池与无锁异步通知 + 302 端到端探针/负缓存/双进程聚合 + CAS 原生哈希复用与透明跨盘切源 + 0→1 五步引导与开箱 Compose〕+ External Edge Protocol v1；Alembic Schema Head：`20261206_edge_gateway_nodes`，OpenAPI 473 路由，吞错基线 `0/0`，5 项架构门禁全 `0`，SQLite / MySQL 8.0 双数据库兼容）**  
+> 适用版本：**cloudautostrm v2.57.2（v2.57.0 全站上线前深度审计 P0 + P1 + P2 全量整改闭环：安全边界/SSRF/单号代理纵深加固 + MySQL `utf8mb4_0900_ai_ci` 免疫 + 30–50 并发 302 热路径 0-DB/SingleFlight 504 与双进程收敛 + Edge v1.1 防 DoS 与 Nonce 分区 + PB 级 STRM 短随机原子写盘/全量后台前缀审计 + 跨平台迁移/去重/蓝光/NFO 加固 + 前端全站 RBAC/表单防丢/轮询防泄漏/无障碍收口；零新迁移，Alembic Schema Head：`20261207_drive_probe_signin_opt`，OpenAPI 498 路由，吞错基线 `0/0`，5 项架构门禁全 `0`，27 组隔离库回归 `218 passed`，SQLite / MySQL 8.0 双数据库兼容）**  
 > 镜像架构：`linux/amd64`、`linux/arm64`（100% 纯 Python FastAPI 控制面 :8000 + 独立播放数据面 :8001 + Nginx 三进程物理隔离，支持 `DUAL_PROCESS_PLAYBACK=0` 退回低内存单进程，内置 `telethon==1.38.1` 与 `watchdog==6.0.0`；支持 `docker build --target test` 跑全量测试）  
 > 提示：配置 `StrmPrefixURL` 时请指向 Nginx `WEB_PORT`（如 `http://<宿主机IP>:5115` 或宿主机映射端口 `5116`）；可选纯 Python 播放器反代 302 插件默认关闭（`REVERSE_PROXY_302_ENABLED=0` 零开销），需对接 Emby/Jellyfin 透明反代时可设 `REVERSE_PROXY_302_ENABLED=1` 并在「反代设置」配置目标。  
 > 时间与发布门禁约定：全站时间**一律 UTC 存储、`Z` 后缀输出、前端统一使用 `parseServerDate()` 解析**；发布前必跑 `sh scripts/run_tests.sh`（自动初始化独立临时 `APP_DATA_DIR` + `alembic upgrade head`，串联 `pytest -q`、`check_static_f823.py`、`check_error_catalog.py`、`check_cross_module_calls.py`、`check_swallow.py --baseline`、`check_architecture_bounds.py` 与 `pnpm build`）。  
@@ -9,7 +9,58 @@
 
 ---
 
-## 0. 最新版本变更摘要（v2.51.0 / v2.50.1 / v2.50.0 ...）
+## 0. 最新版本变更摘要（v2.57.2 / v2.57.1 / v2.57.0 / v2.56.1 / v2.56.0 / v2.55.0 / v2.54.0 ...）
+
+- **v2.57.2 全站上线前深度审计 P0 + P1 + P2 全量整改闭环（零新迁移，Alembic Head `20261207_drive_probe_signin_opt`，OpenAPI 498 路由，吞错基线 `0/0`，5 道静态门禁全 `0`，27 组隔离库回归 `218 passed, 0 failed`，前端构建 `0` 错误，`Dockerfile` `BUILD_TAG=v2.57.2`，PWA `sw.js` `v2.57.2`）**：
+  - **Batch P0 安全边界与单号代理纵深防护**：收紧 `/api/dl2/edge/resolve`、`:8097` 反代与 `dl2_stream_proxy` 鉴权、跨源剥头与手动逐跳 SSRF；新增 `validate_account_proxy_url()` 覆盖单号 CRUD/批量/`AdapterFactory`，统一补齐 `socks*`/空用户名代理脱敏与 `MONITOR_LOCAL_ALLOWED_ROOTS=""` Fail-Closed；修复 `backup_restore` 声明式导入回归；
+  - **Batch P1 MySQL 双库、30–50 并发 302、Edge v1.1 与 PB 级 STRM/媒体治理加固**：`drive_account_lsdir_cache` 升级 `NFKD`+`casefold` 免疫 `utf8mb4_0900_ai_ci`；夸克/UC 补持久 Session 接入单号代理，补齐 8 个非凭据键彻底防 Cookie 污染；新增 `get_cached_dl2_routing_policy_fast()` 实现热命中 0-DB、拆离 CAS/自愈/`dl2_probe`/`prewarm` DB 长会话、SingleFlight 超时返 `504 DL2_UPSTREAM_TIMEOUT`、跨进程冷却/配额与全链路失效收敛；Edge v1.1 `/register`/`/resolve`/`/heartbeat` 限流解耦 DB + Webhook `stream=True` 16 KiB 上限 + 按 `node_id` 隔离 Nonce；PB STRM 短随机 `.strmtmp.*` 原子写盘（防 Linux 255B `ENAMETOOLONG` 与双关 FD）、锁排空 Fail-Closed/防 TOCTOU、全量前缀审计多槽缓存回填；修复 `media_discovery` 误回滚、`library_episode_dedup` S00 保留、蓝光防混片移动与扁平多片目录 `<stem>-poster.jpg` 独立海报；
+  - **Batch P2 前端全站 RBAC、表单防丢、轮询卫生与测试文档收口**：`lib/permission.ts` 空权限 Fail-Closed、`http.ts` 静默/可选只读 403 不强跳 `/403`、联动对齐后端 `/strm/delete-sync/quick-enable` `DRIVE_ACCOUNT_WRITE` 及全站 15+ 写/执行按钮与次要只读守卫；`DriveAccountSheet` 防切窗清空、`useDl302State` + 5 面板 `configLoaded` 守卫、`TmdbSection`/`OrganizeTasksSection`/`DriveBulkImportModal`/`EdgeNodeDialog` 防误覆盖；8 个轮询组件全补 `disposed` + `AbortController` + `inFlight` + 上限；`GlobalConfirmDialog` 升级 FIFO 队列 + `openSeq` 聚焦 + 捕获阶段 `Escape`；`Dl302StrmOpsPanel` 展示抽样截断提示并接入「全量后台审计」作业；修复历史迁移/Edge 测试夹具漂移并同步 `EXTERNAL_EDGE_PROTOCOL_V1.md` §4、`openapi.json`、`CHANGELOG.md` 与 `DEPLOYMENT.md`。
+
+- **v2.57.1 STRM 同步主卡合并伴随补全 + 115 外部删源说明 + 全局调度总闸全覆盖与清理空转配额框（零新迁移，Alembic Head `20261207_drive_probe_signin_opt`，OpenAPI 498 路由，吞错基线 `0/0`，5 项架构门禁全 `0`，隔离库回归 `29 passed`，PWA `sw.js` `v2.57.1`）**：
+  - **STRM 伴随补全合并进主同步卡（唯一真相来源）**：撤掉下方工具箱独立「伴随字幕 / NFO」磁贴（精简为 3 格均衡布局，兼容 `?sub=sidecars` 深链）并移除 `StrmConfigModal` 重复开关；主同步卡常驻简洁伴随开关与摘要胶囊，展开支持类型多选、单批上限（10–2000）、覆盖保护与「仅预览 / 仅补伴随」并复用主卡账号范围，阶段 2 限速进度与「安全停止 / 继续下一批」内联主卡；后端新增持久化字段 `strm_sidecar_categories` / `strm_sidecar_max_files` / `strm_sidecar_overwrite_existing`（同步 `backup_restore` 声明式配置白名单），实现**全量同步=所选账号全库补漏、增量同步/后台自动入库=仅补变动目录**；
+  - **115 外部实时删源小字补充**：在 STRM 首页删源联动状态条下补充用途、15–120 秒轮询说明与选配建议；
+  - **全局调度暂停总闸全覆盖 + 移除空转配额框**：`task_scheduler.py` 全部后台业务定时任务统一接入 `_skip_if_scheduler_paused()`（与监控整理/115 增量与实时守护/静态库探针汇合全覆盖，不影响 Emby 302 播放与手动运行）；移除「调度管理」页未接通的 3 个空转配额输入框及恒 `0 / 4` 虚假槽位显示，清晰列出暂停受控清单。
+
+- **v2.57.0 全站深度体检与 3 批次打磨收口（零新迁移，Alembic Head `20261207_drive_probe_signin_opt`，OpenAPI 498 路由，吞错基线 `0/0`，5 项架构门禁全 `0`，PWA `sw.js` `v2.57.0-r2`）**：
+  - **后端 4 项线上实测缺陷根治 + 慢速 NFS/SMB 8s 封顶**：修复 `telegram_user_monitor.py` 探活缺失 `global _TG_SEARCH_FLOOD_UNTIL` 的 `UnboundLocalError`；修复 `share_preview_batch.py` 跨线程 ORM `DetachedInstanceError` 与内部异常污染坏链黑名单；`strm_scrape/scraper.py` 过滤 `.trash` 与隐藏目录；`task_scheduler.py` + `scheduler_calendar.py` 错峰 `subscriptions_auto_sync`（`6-59/15`）与 `edge_nodes_health_check`（`2-59/2`）将 24h 内置调度冲突由 50 降至 `0` 并补中文名；`dl302_strm_parts/audit.py` 增加 `max_seconds=8.0` 墙钟上限；
+  - **批次 1（修白屏断链与去重清理）**：提取 `PlaybackSessionsTab.vue` 修复「播放记录 → 播放日志」白屏；修复 `/media-targets` 404 等全部 4 处断链及历史旧路由；移除 `TmdbSection.vue` 重复模板编辑器、合并 `DiagnosticsSection.vue` 5 处重复刷新按钮、删除 7 份废弃组件；修复首页 `skipped` 误标红、账号名重复显示及停用账号状态文案；
+  - **批次 2（去套娃导航、115 离线置顶、`<select>` 对齐与 30–50 账号布局防护）**：`OperationLogsPage.vue` 展平 4 组嵌套 Tab 为 8 项单层左侧栏；`SettingsPage.vue` 顶栏防裁切；`SystemMaintenanceSection` / `PluginsSection` / `ResourceSearchSection` / `CacheSection` / `AuditLogSection` / `TelegramPage` 去嵌套 Tab；`TasksPage.vue`「115 离线下载」与 `SubscriptionsHubPage.vue`「求片与审批」折叠条均移至页面顶部防止条目增多顶到底部；`globals.css` 统一修复原生 `<select>` 垂直居中与浅/深色箭头；补齐 8 处多账号限高滚动/紧凑表/下拉自适应防护；
+  - **批次 3（清零原生弹窗与全站文案脱敏打磨）**：全站 20 处原生 `window.confirm`/`prompt` 全部升级为居中毛玻璃 `useConfirmDialog()` 并补齐 6 处高危删除二次确认；清零 8 处泄露内部编号（`F-0xx`/`T5/T8/T9`）、8 处真实私网示例 IP（`192.168.9.*`）、`Sidebar.vue` 硬编码 `v2.7.0` 及 `Go dl302`/`赌狗签到`/`干跑`/`Dry-Run`/`Fernet`/`0-API`/英文表头等术语，同步站内 `DocsPage.vue` 至 `v2.57.0`。
+
+- **v2.56.1 全站 4 大高频工作台极简瘦身与冗余收口（零新迁移，Alembic Head `20261207_drive_probe_signin_opt`，OpenAPI 498 路由〔向后兼容 `GET /api/dl302/strm/preview?accounts_only=true`〕，吞错基线 `0/0`，5 项架构门禁全 `0`，PWA `sw.js` `v2.56.1-r1`）**：
+  - **STRM 各网盘目录缓存状态毫秒化（`preview.py` + `StrmDirectoryPreviewCard.vue` + `StrmConfigModal.vue`）**：新增 `accounts_only=true` 毫秒极速通道（跳过磁盘遍历与后台整库差异统计），删除与「文件管理」重合的冗余目录树、慢速 6 格计数卡及「验收成品」按钮，改为直达 `/organize/files` 查看 `/strm`；
+  - **「追剧任务（`/tasks`）」单页全宽重构（`TasksPage.vue` + `DramaSchedulerModal.vue` + `OfflineAdFilterModal.vue`）**：去掉 2 项左侧栏与 Tab 套 Tab，合并统计/调度为单行状态条 + 居中弹窗、删重复「新建任务」按钮、单盘自动隐藏筛选行；底部收口可折叠「115 离线下载」与居中弹窗版广告过滤规则，兼容 `?tab=offline` / `?tab=magnet` 旧书签；
+  - **「自动订阅（`/subscriptions`）」6 源统一合表（`SubscriptionsHubPage.vue` + `CreateSubscriptionModal.vue` + `MagnetSourcesModal.vue`）**：去掉 6 项左侧栏，合并豆瓣/关键词/RSS 片单/TMDB/115 磁力/MoviePilot 为单张响应式规则表 + 来源胶囊筛选 + 居中弹窗新建与磁力源配置，底部可折叠「求片与审批」（有待审批自动展开并亮角标），清零遗留 `window.confirm`；
+  - **「监控与整理目录（`/organize/directories`）」去重（`MonitorTasksSettingsSection.vue`）**：移除顶部与「网盘账号 / 文件管理 / 新建监控目录」三重重合的「存储与网盘」卡片墙与冗余目录浏览弹窗，适配 30–50 多账号不撑爆首屏。
+
+- **v2.56.0 网盘媒体库精准去重 + 蓝光原盘（BDMV / .iso）自动识别与一键归集 + flat 多号副本删保护修复（零新迁移，Alembic Head `20261207_drive_probe_signin_opt`，OpenAPI 498 路由〔新增 `/api/library-governance/dedup/*` 与 `/api/library-governance/bluray/*` 共 8 条路由〕，吞错基线 `0/0`，5 项架构门禁全 `0`，PWA `sw.js` `v2.56.0-r1`）**：
+  - **网盘媒体库精准去重（`services/library_dedup.py` + `LibraryDedupSection.vue`）**：零云盘 API 主键游标扫描本地缓存，默认「精确哈希 + 同体积」100% 相同零误杀（同时支持无哈希盘「同作品同集 + 精确同体积」），自动排除 `/_回收`、`/冗余`、暂存目录与 `BDMV/VIDEO_TS` 原盘内部碎片；智能推荐保留项并强制每组至少保留 1 份；后台软删走回收站/30 天隔离区，并 0 秒 O(1) 同步删除对应本地 `.strm`、伴随与单版本空目录、裁剪 `StrmScrapeItem` 并局部刷新 Emby；
+  - **蓝光原盘（`BDMV` / `.iso`）识别与一键归集（`services/bluray_migrate.py` + `BlurayMigrateSection.vue`）**：自动识别混放在普通电影目录的 BDMV 文件夹原盘与 `.iso` 镜像（跳过已在目标目录与受保护根）；BDMV 与独占作品目录 ISO 整目录原子移动，混放在大类/多片目录的散落 ISO 自动新建作品目录单文件移入防误搬大类目录；支持 115/夸克/UC/阿里/天翼云端移动与真实落盘核验，同步迁移 `lsdir_cache` 子树与本地 `.strm`；
+  - **入口与缺陷修复**：在「设置 → 媒体库与刮削补全」左侧分栏平级新增「网盘重复去重」与「蓝光原盘归集」及 `Ctrl+K` 快捷指令；修复 `incremental_ops._flat_other_replica_exists()` 列名与多账号 `strm_scan_path` 匹配缺陷。
+
+- **v2.55.0 MySQL / PB 级大库 5 项诊断故障清零 + 跨平台 STRM/NFO 迁移全闭环 + 全网盘删源即时联动与一键配置（零新迁移，Alembic Head `20261207_drive_probe_signin_opt`，OpenAPI 490 路由〔新增 `GET /api/dl302/strm/delete-sync/status`、`POST /api/dl302/strm/delete-sync/quick-enable`〕，吞错基线 `0/0`，5 项架构门禁全 `0`，PWA `sw.js` `v2.55.0-r1`）**：
+  - **MySQL / PB 级大库 5 项诊断故障根因清零 + 伴随 403 强刷**：修复 MySQL `utf8mb4_0900_ai_ci` 大小写/尾空格不敏感引发 `lsdir_scan` 1062 唯一键重试死循环（归一去重 + 存量复用 + `IntegrityError` 快速失败）；`audit.iter_safe_strm_files` 改用 O(深度) 流式 `os.scandir` DFS 消除大库 `sorted(rglob)` 阻塞；`preview._count_account_cached_media_fast` 改用稳定键 + 扫盘期 300s 快照复用与 SQL 计数兜底防止穿透；`strm_scrape` `list_items`/`list_dirs` 改为 SQL 单次聚合防止 MySQL `2013` 断连；修复 `library_episode_dedup` `.period` 异常并为 `sidecar_mirror` 缓存 403 增加强刷重试；
+  - **跨平台 STRM + NFO 迁移闭环**：模式 1（原地改写 `.strm`）与模式 2（只读导入 NFO/海报/字幕）均支持默认开启的「缺 NFO 自动排队 TMDB 后台补全」与默认关闭的「安全清理目标失联孤儿 `.strm`/单版本空目录」（源目录只读 + Fail-Closed 完整缓存/断点/刷新守卫 + ZIP 备份回滚 + 多版本保护 + Emby 局部刷新）；
+  - **全网盘删源即时联动与一键配置**：站内「文件管理 / 云盘回收站」删源立即 O(1) 清理对应 `.strm`、伴随与单版本空目录并 O(Δ) 裁剪 `StrmScrapeItem` 与局部刷新 Emby；新增 `/api/dl302/strm/delete-sync/{status,quick-enable}` 与 STRM 首屏紧凑状态条 + 居中 `.modal-surface` 一键开启弹窗（批量配置 115 实时删源与 Emby 局部刷新）。
+
+- **v2.54.0 数十账号 115/123 × 30–50 人峰值 Emby 302 高并发引擎 + IP 粘性副本均衡 / 配额熔断 / 单账号独立出口代理 + `:8097` 并发加固 + 多账号批量运维工作台（零新迁移，Alembic Head `20261207_drive_probe_signin_opt`，OpenAPI 488 路由〔新增异步批量探测、批量治理与批量导入 4 接口〕，吞错基线 `0/0`，5 项架构门禁全 `0`，PWA `sw.js` `v2.54.0-r1`）**：
+  - **30–50 人峰值 302 播放引擎高并发重构**：新增 `dl2_redirect_parts/pool_cache.py`（专用 `DL2_PLAYBACK_THREADS=64` 有界播放线程池、前置 `async_probe_gate` 防 Emby `ffprobe` 挤垮线程、`dl2_account_snapshot` 预解密与 `IN (...)` 批量缓存查表替代 50 次 N+1）；`resolve_for_redirect_in_fresh_session` 零 DB 连接跨 SingleFlight/HTTP 取链；`dl2_adapter_cache` 扩至 `256`、`dl2_link_cache` 扩至 `8192` 并精确解析 115 `t=` / 123 `auth_key=` 过期时间；`PlaybackStateWatcher` 升级为逐账号外科式失效（消灭 2h Token 轮换触发 50 号全清雪崩）；新增 `sticky_ip` 加权一致性哈希副本均衡、账号级 QPS/日取链配额、115 风控/123 日流量耗尽自动冷却切源、有界切源防 49 号风暴与 `flat` 副本删保护；容器 `:8001` 扩容 `DB_POOL_SIZE=10/MAX_OVERFLOW=20/THREADS=64`，Nginx 扩容 `keepalive 64` + 缓冲访问日志；
+  - **115/123 协议加固 + 单账号独立出口代理 + `:8097` 反代并发升级**：支持在加密 `config_json` 配置账号级独立 `proxy_url`（`socks5://→socks5h://`、脱敏展示、备份自动剥离、零迁移）且轮换 Token 淘汰旧缓存防 Session 泄漏；修复 123 登录并发锁、401 `failed_token` 透传、连接池复用与 429 快速失败，115 OpenAPI 405 快速失败及 `PriorityDrivePacer` 冷却尊重；`:8097` 扩容 `httpx.Limits(256/64)`、新增 30s `/Items` 缓存并保留 `.strm` 签名锚点参数；
+  - **数十账号批量运维工作台**：`GET /api/drive-accounts` 改单 SQL `GROUP BY` 统计并附实时冷却/日取链状态；新增异步批量探测、批量启停/调权/分组/限额/代理、批量多行导入（115 Cookie & 123 OpenAPI/账密）与 `DriveAccountsSection.vue` 紧凑表格（`>=12` 账号自动切换）、健康/分组筛选及居中毛玻璃弹窗；「播放与 302」选路策略同步上线 `IP 粘性副本均衡`。
+
+- **v2.53.0 PB 级 STRM 扫盘零遗漏 & 偶发 502 根因清零 + 115 流式扁平建库页级断点续扫 + STRM 同步面板极简瘦身（零新迁移，Alembic Head `20261207_drive_probe_signin_opt`，OpenAPI 484 路由，吞错基线 `0/0`，5 项架构门禁全 `0`，PWA `sw.js` `v2.53.0-r1`）**：
+  - **502 根因清零与 115 瞬时重试**：双 Uvicorn 进程（`:8000`/`:8001`）显式启用 `--timeout-keep-alive 75 --backlog 2048`，Nginx 上游 `keepalive_timeout` 下调至 `55s` 并对 `/api/` 与 `/api/dl2/` 开启 `proxy_next_upstream http_502` 2 次保护，消除半关连接竞态 `502`；115 扁平翻页与 `get_dir_path_by_cid` 内置 3 次瞬时 502/429/断连带抖动重试；
+  - **PB 级流式建库与零静默遗漏闭环**：115 默认扫盘速率调优至 `1.0 req/s`（抖动 `0.8–1.2`），扁平建库提升至 `2,000` 页（`230 万+` 文件）/`50,000` 目录反查，改为每 `5,000` 文件流式落库并写入页级断点续扫（暂停不丢已拉页、完整收官安全清理陈旧行且保护静态排除子树）；BFS 扫盘新增 2 轮末尾死信回炉，顽固失败目录落盘精准遗漏断点（剔除 `visited_paths` 确保一键仅补扫遗漏）并输出 `integrity` 核验报告且锁死孤儿删除；
+  - **STRM 同步面板极简瘦身**：合并顶部 KPI 为单行状态条，将「STRM 开关与配置」移入居中毛玻璃弹窗（`StrmConfigModal.vue`），精简主同步卡为双核心按钮 + 折叠参数 + 完整性核验/一键补扫遗漏条，将「目录预览与缓存」「伴随字幕 / NFO」「巡检、孤儿与对账」「跨平台迁移 / 换前缀」收口为 2×2 单开互斥工具箱。
+
+- **v2.52.1 伴随元数据镜像故障根治 + 防风控限速熔断加固 + 文件筛选 / 本地保护 / 实时进度与安全停止（零新迁移，Alembic Head `20261207_drive_probe_signin_opt`，OpenAPI 484 路由〔新增 `POST /api/dl302/strm/mirror-sidecars/stop`〕，吞错基线 `0/0`，5 项架构门禁全 `0`，PWA `sw.js` `v2.52.1-r1`）**：
+  - **代理路由与防风控故障根治**：`sidecar_mirror` 下载默认直连并批内复用 `requests.Session(trust_env=False)`（彻底消除开启 SOCKS5 代理后 115 等国内网盘 CDN 报 `SSLEOFError` / `ConnectionResetError`）；`core/outbound.py` 默认作用域移出 `drive_api` 并在 `DEFAULT_NO_PROXY` 自动放行主流国内网盘 CDN；修复失败跳过限速导致的 0ms 连撞风控 Bug（成败均限速：115 默认 1.2s、其余盘 0.6s），补齐同直链瞬时断连退避重试 2 次、单账号连续失败 5 次批内自动熔断与签名链接脱敏人话报错；
+  - **功能与运行态交互升级**：默认保护本地已有非空 `.nfo`/海报/字幕不被网盘覆盖（提供可选 `overwrite_existing` 开关），新增外挂字幕/NFO/海报三类独立勾选，修复前端运行态进度错位，补齐实时进度条/百分比/ETA/当前文件、「安全停止」按钮及达单批上限一键「继续补齐下一批」。
+
+- **v2.52.0 PB 级流式分批 + 有界并发 `.strm` 落盘引擎 + 全量同步 ETA 估算 + STRM 单页工作台 + NFO 异步作品聚合补全 + External Edge Protocol v1.1 + 网盘签到默认关闭与能力区分 + 跨平台 STRM/NFO 一键迁移向导（新增 2 迁移 `20261207_edge_gateway_v11` / `20261207_drive_probe_signin_opt`，OpenAPI 483 路由，吞错基线 `0/0`，5 项架构门禁全 `0`，PWA `sw.js` `v2.52.0-r7`）**：
+  - **External Edge Protocol v1.1（Phase 1 + Phase 2 全量落地）**：新增双库幂等迁移 `20261207_edge_gateway_v11`（扩展 `edge_gateway_nodes` 心跳遥测、Webhook 回执、治理与双密钥宽限字段并同步备份脱敏）；新增 `POST /api/dl2/edge/heartbeat`（30–60s HMAC 心跳上报、>180s 离线判定、兼容 `__ping__` 及双进程遥测聚合）、`POST /api/dl2/edge/nodes/{node_id}/test-webhook`（签名 `event="ping"` 零副作用探活）、`POST /api/dl2/edge/invalidate-all`（分组/全节点清缓存 + 瞬断重试与回执落库）与 `POST /api/dl2/edge/nodes/batch-toggle`（批量启停）；落地单节点 `allowed_drives` 网盘白名单（`403 EDGE_DRIVE_FORBIDDEN`）、`max_resolve_qps` 令牌桶限流（`429 EDGE_RATE_LIMITED`）、`rotate-secret` `grace_seconds` 双密钥平滑轮换及 2 分钟定时离线巡检 / 连续 3 次 Webhook 失败异步站内告警（`send_runtime_async`）；升级前端「外部边缘网关」渐进式单页控制台（5 项实况卡、在线绿灯、遥测条、30 秒部署命令生成器、`>=4` 节点自动浮现车队搜索/分组筛选/表格视图与批量治理、折叠式防风控护栏与宽限期轮换）及「系统诊断」边缘遥测卡；配套 `strmedge v1.1.0` 跨进程 E2E 13/13 全通过；
+  - 新增 `services/dl302_strm_parts/streaming_writer.py`，`rebuild_dl302_strm` / `run_strm_sync` 全面切为游标分批流式边读边写（零整树常驻内存、预热 URL 采样封顶 `2048`），配合可配置微批有界并发写盘（`STRM_WRITE_WORKERS`，默认 `2–8` 线程）、`_SafeDirCache` 目录级安全解析缓存（先验符号链接逃逸再 `mkdir`）、单次 `os.lstat()` 哈希快路径、写盘中途安全暂停续写与原子紧凑 Manifest/Hashes 持久化；本地 Windows NTFS 20,000 文件实测 8 线程冷写 `5,315 files/s`（堆峰值 `8.36 MiB`）、热差量 `41,996 files/s`；
+  - 新增全量 STRM 同步启动前耗时估算（`full_sync_estimate`）与运行中实时 `eta_seconds` 动态倒计时；将 STRM 运维彻底合并精简为单页 5 层工作台（移除仅 2 项的左侧分栏，低频配置/预览/对账/迁移智能折叠），更名「播放直链极速秒开（内嵌防伪文件 ID）」并标注「独立模式推荐开启」，配置变更保存后当页直出 0-API 重写实时进度条与写完弹窗提醒；升级全库 STRM NFO 补全引擎（`strm_scrape/batch_engine.py`）：支持后台异步作业防超时、按作品目录聚合刮削（同剧多集共享 1 次 TMDB/封面、复用本地 `.nfo`）、海报长连接池、3 档并发令牌桶与 429 自适应降速退避、设置页实时进度条与安全暂停/断点续刮；新增网盘定时签到独立开关 `sign_in_enabled`（默认关闭不勾选）并全栈按网盘能力前置区分签到支持度（支持：天翼 189/移动 139/百度/夸克 App 参数；115/UC/阿里/123/光鸭/迅雷隐藏按钮与跳过调度）；新增跨平台 STRM 一键改写与本地 NFO/海报保留迁移向导（支持 CMS/P115StrmHelper/OpenList/CD2 4 级零 API 匹配原地改写+ZIP 备份回滚，以及从只读旧目录同卷硬链/跨卷复制导入 NFO/海报/字幕）；修复手机端看板娘换肤按钮遮挡立绘、Telegram 机器人写锁误报代理故障及诊断页各卡「刷新」无反馈问题。
 
 - **v2.51.0 开源体验 5 批次深度打磨 + External Edge Protocol v1（新增 1 迁移 `20261206_edge_gateway_nodes`，OpenAPI 473 路由，吞错基线 `0/0`，5 项架构门禁全 `0`）**：
   - **Batch 1（前端缺陷与双端体验）**：新增 404 页与历史路由重定向、修复 `/setup`/写操作 403 误跳、替换全站原生 `confirm/prompt` 为 `.modal-surface` 弹窗、收敛设置页单层滚动并修复移动端搜索/捷径裁切与空态引导；
@@ -983,7 +1034,7 @@ docker exec cloudautostrm supervisorctl status
 # 2. 查看后端实时日志
 docker logs -f --tail 200 cloudautostrm
 
-# 3. 检查数据库迁移版本（应为 20261206_edge_gateway_nodes (head)）
+# 3. 检查数据库迁移版本（应为 20261207_drive_probe_signin_opt (head)）
 docker exec cloudautostrm sh -c "cd /app/backend && python -m alembic current"
 
 # 4. 检查 302 播放遥测日志是否正常落盘

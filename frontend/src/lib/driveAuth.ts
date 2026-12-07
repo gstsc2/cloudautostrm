@@ -15,6 +15,8 @@ export const FULL_QRCODE_DRIVES = ['quark', 'uc', 'aliyun', '115', 'cloud189']
 export const QRCODE_DRIVES = [...FULL_QRCODE_DRIVES, ...TV_QRCODE_DRIVES]
 /** 支持「手机号 + 短信验证码」一键登录的驱动（123 云盘官方短信受滑块风控限制，请使用账号密码登录） */
 export const SMS_LOGIN_DRIVES = ['cloud189', 'cloud139', 'guangya']
+/** 支持每日签到的驱动兜底列表（以服务端 /api/drive-accounts/types 返回的 supports_sign_in 为准） */
+export const SIGN_IN_SUPPORTED_DRIVES = ['quark', 'cloud189', 'cloud139', 'baidu']
 
 /** 115 网盘扫码可选客户端端型（不同端型互不踢下线） */
 export const CLOUD115_CLIENT_OPTIONS: Array<{ value: string; label: string }> = [
@@ -46,6 +48,11 @@ export function supportsQrcodeAuth(driveType?: string | null) {
 
 export function supportsSmsLoginAuth(driveType?: string | null) {
   return SMS_LOGIN_DRIVES.includes(normalizeDriveType(driveType))
+}
+
+export function supportsDriveSignIn(driveType?: string | null) {
+  const key = normalizeDriveType(driveType)
+  return SIGN_IN_SUPPORTED_DRIVES.includes(key === '189' ? 'cloud189' : key)
 }
 
 export function supportsQrcodeClientType(driveType?: string | null) {

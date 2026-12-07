@@ -31,11 +31,15 @@ import {
 import { useTMDBConfigQuery } from '@/hooks/queries/settings'
 import { usePatchTMDBConfigMutation } from '@/hooks/mutations/settings'
 import { useToast } from '@/composables/useToast'
+import { TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
+import { useAuthStore } from '@/stores/auth'
 import type { CustomNamingTemplate, VarietyEpisodeMode, VarietyExtraPolicy } from '@/types/monitorOrganize'
 
 const route = useRoute()
 const router = useRouter()
+const auth = useAuthStore()
+const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const { toast } = useToast()
 
 type CenterTab = 'identify_words' | 'naming_style' | 'specials_policy'
@@ -489,7 +493,7 @@ onMounted(() => void loadPolicies())
               size="sm"
               variant="outline"
               class="h-8 gap-1 text-xs"
-              :disabled="savingStyle || restoringStyle"
+              :disabled="!canWrite || savingStyle || restoringStyle"
               title="将剧集与电影模板一键恢复为系统内置默认（标准简洁）并保存"
               @click="restoreBuiltinDefault('standard', true)"
             >
@@ -497,7 +501,7 @@ onMounted(() => void loadPolicies())
               <RotateCcw v-else class="h-3.5 w-3.5" />
               一键还原默认模板
             </Button>
-            <Button size="sm" class="h-8 gap-1 text-xs" :disabled="savingStyle || restoringStyle" @click="saveNamingStyle">
+            <Button size="sm" class="h-8 gap-1 text-xs" :disabled="!canWrite || savingStyle || restoringStyle" @click="saveNamingStyle">
               <Loader2 v-if="savingStyle" class="h-3.5 w-3.5 animate-spin" />
               <Save v-else class="h-3.5 w-3.5" />
               保存命名风格
@@ -602,7 +606,7 @@ onMounted(() => void loadPolicies())
               size="sm"
               variant="outline"
               class="h-7 gap-1 px-2.5 text-[11px]"
-              :disabled="savingCustomList"
+              :disabled="!canWrite || savingCustomList"
               @click="openCreateCustomTemplate"
             >
               <Plus class="h-3.5 w-3.5" />
@@ -620,7 +624,7 @@ onMounted(() => void loadPolicies())
               placeholder="输入模板名称，例如：动漫保留帧率版"
               @keyup.enter="confirmCreateCustomTemplate"
             />
-            <Button size="sm" class="h-7 px-2.5 text-[11px]" :disabled="savingCustomList" @click="confirmCreateCustomTemplate">
+            <Button size="sm" class="h-7 px-2.5 text-[11px]" :disabled="!canWrite || savingCustomList" @click="confirmCreateCustomTemplate">
               <Check class="mr-1 h-3 w-3" />
               保存此套模板
             </Button>
@@ -670,7 +674,7 @@ onMounted(() => void loadPolicies())
                 </template>
                 <template v-else>
                   <span class="truncate text-xs font-semibold text-[hsl(var(--foreground))]">{{ tpl.name }}</span>
-                  <div class="flex shrink-0 items-center gap-0.5" @click.stop>
+                  <div v-if="canWrite" class="flex shrink-0 items-center gap-0.5" @click.stop>
                     <button
                       type="button"
                       class="rounded p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))] cursor-pointer"
@@ -757,7 +761,7 @@ onMounted(() => void loadPolicies())
               普通剧集/动漫特别篇（OVA/SP/番外/前传/半集）与综艺上下期/加更/抢鲜/剧透版分治处理，互不串扰。
             </p>
           </div>
-          <Button size="sm" class="h-8 gap-1 text-xs" :disabled="savingPolicy || loadingPolicy" @click="savePolicies">
+          <Button size="sm" class="h-8 gap-1 text-xs" :disabled="!canWrite || savingPolicy || loadingPolicy" @click="savePolicies">
             <Loader2 v-if="savingPolicy" class="h-3.5 w-3.5 animate-spin" />
             <Save v-else class="h-3.5 w-3.5" />
             保存策略

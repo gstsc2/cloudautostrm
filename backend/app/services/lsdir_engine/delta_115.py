@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 import os
@@ -1735,14 +1736,9 @@ def _sync_115_life_behavior_delta_impl(
 
 
 def _has_real_115_web_cookie(cfg: dict[str, Any], raw_cookie: str | None) -> bool:
-    for cand in (cfg.get("cookie"), raw_cookie):
-        s = str(cand or "").strip()
-        if not s:
-            continue
-        low = s.lower()
-        if any(tok in low for tok in ("uid=", "cid=", "seid=", "kid=")):
-            return True
-    return False
+    from app.services.lsdir_engine.life_115_daemon import _has_real_115_web_cookie as _daemon_has_real_115_web_cookie
+
+    return _daemon_has_real_115_web_cookie(cfg, raw_cookie)
 
 
 def get_115_life_status_for_api(account_id: int) -> dict[str, Any]:
@@ -2180,7 +2176,9 @@ def poll_enabled_115_life_delta_accounts(*, now_ts: int | None = None) -> dict[s
             if _parse_bool_flag(cfg.get("life_realtime_enabled")):
                 continue
             iv_min = _parse_interval_minutes(cfg.get("life_delta_interval_minutes"), default=5)
-            candidates.append((int(acc.id), str(acc.name or ""), iv_min))
+            raw_ck = str(cfg.get("cookie") or acc.cookie or "").strip()
+            ck_hash = hashlib.sha256(raw_ck.encode("utf-8", errors="ignore")).hexdigest()[:12] if raw_ck else ""
+            candidates.append((int(acc.id), str(acc.name or ""), iv_min, ck_hash))
 
     if not candidates:
         return {"ok": True, "checked": 0, "ran": 0, "results": []}
@@ -2188,9 +2186,12 @@ def poll_enabled_115_life_delta_accounts(*, now_ts: int | None = None) -> dict[s
     ran = 0
     skipped = 0
     results: list[dict[str, Any]] = []
-    for acc_id, acc_name, iv_min in candidates:
+    for acc_id, acc_name, iv_min, ck_hash in candidates:
         health_key = f"115:{acc_name or acc_id}"
-        if account_health_gatekeeper.get_cooldown_remaining(health_key) > 0:
+        in_cool = account_health_gatekeeper.get_cooldown_remaining(health_key) > 0 or (
+            bool(ck_hash) and account_health_gatekeeper.get_cooldown_remaining(f"115:{ck_hash}") > 0
+        )
+        if in_cool:
             skipped += 1
             continue
         write_key = normalize_account_key(acc_name) if acc_name else f"cloud:id:{acc_id}"

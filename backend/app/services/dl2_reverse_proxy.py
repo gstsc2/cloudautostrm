@@ -245,8 +245,8 @@ def map_emby_strm_path(
     return raw
 
 
-def extract_dl_target_from_url(url_text: str) -> tuple[str, str] | None:
-    """从 `/dl2/{drive}/{path}` 或 `/dl/{drive}/{path}` URL 提取 `(drive_key, rel_path)`。"""
+def extract_dl_target_with_anchors_from_url(url_text: str) -> tuple[str, str, dict[str, str]] | None:
+    """v2.54.0: 提取 `(drive_key, rel_path, anchors_dict)`，保留 .strm 中的签名 ?fid=&pc=&aid=&sz=&sig= 锚点供 :8097 O(1) 秒播。"""
     text = str(url_text or "").strip()
     if not text:
         return None
@@ -257,16 +257,35 @@ def extract_dl_target_from_url(url_text: str) -> tuple[str, str] | None:
     rel_path = unquote(m.group(2).strip().lstrip("/"))
     if not drive_key or not rel_path:
         return None
-    return drive_key, rel_path
+    anchors: dict[str, str] = {}
+    if "?" in text:
+        try:
+            from urllib.parse import parse_qs
+
+            qs = parse_qs(urlsplit(text).query, keep_blank_values=False)
+            for k in ("fid", "pc", "aid", "sz", "sig"):
+                vals = qs.get(k)
+                if vals and str(vals[0] or "").strip():
+                    anchors[k] = str(vals[0]).strip()
+        except Exception as exc:
+            logger.debug("reverse_proxy parse strm anchor query failed: %s", exc)
+    return drive_key, rel_path, anchors
 
 
-def extract_dl_target_from_strm_file(
+def extract_dl_target_from_url(url_text: str) -> tuple[str, str] | None:
+    """从 `/dl2/{drive}/{path}` 或 `/dl/{drive}/{path}` URL 提取 `(drive_key, rel_path)`。"""
+    parsed = extract_dl_target_with_anchors_from_url(url_text)
+    if parsed is None:
+        return None
+    return parsed[0], parsed[1]
+
+
+def extract_dl_target_with_anchors_from_strm_file(
     strm_path: str,
     *,
     strm_path_map: Any = None,
     fallback_strm_root: str = "",
-) -> tuple[str, str] | None:
-    """从本地 `.strm` 文件中提取 `(drive_key, rel_path)`，供 Emby/Jellyfin 302 劫持复用自研 `/dl2/`。"""
+) -> tuple[str, str, dict[str, str]] | None:
     text_path = str(strm_path or "").strip()
     if not text_path.lower().endswith(".strm"):
         return None
@@ -284,7 +303,42 @@ def extract_dl_target_from_strm_file(
         logger.debug("reverse_proxy read strm failed path=%s err=%s", mapped_path, exc)
         return None
     first_line = content.splitlines()[0].strip() if content else ""
-    return extract_dl_target_from_url(first_line)
+    return extract_dl_target_with_anchors_from_url(first_line)
+
+
+def extract_dl_target_from_strm_file(
+    strm_path: str,
+    *,
+    strm_path_map: Any = None,
+    fallback_strm_root: str = "",
+) -> tuple[str, str] | None:
+    """从本地 `.strm` 文件中提取 `(drive_key, rel_path)`，供 Emby/Jellyfin 302 劫持复用自研 `/dl2/`。"""
+    parsed = extract_dl_target_with_anchors_from_strm_file(
+        strm_path,
+        strm_path_map=strm_path_map,
+        fallback_strm_root=fallback_strm_root,
+    )
+    if parsed is None:
+        return None
+    return parsed[0], parsed[1]
+
+
+def extract_dl_target_with_anchors_from_media_path(
+    media_path: str,
+    *,
+    strm_path_map: Any = None,
+    fallback_strm_root: str = "",
+) -> tuple[str, str, dict[str, str]] | None:
+    text = str(media_path or "").strip()
+    if not text:
+        return None
+    if text.lower().endswith(".strm"):
+        return extract_dl_target_with_anchors_from_strm_file(
+            text,
+            strm_path_map=strm_path_map,
+            fallback_strm_root=fallback_strm_root,
+        )
+    return extract_dl_target_with_anchors_from_url(text)
 
 
 def extract_dl_target_from_media_path(
@@ -294,16 +348,14 @@ def extract_dl_target_from_media_path(
     fallback_strm_root: str = "",
 ) -> tuple[str, str] | None:
     """兼容 Emby/Jellyfin 返回 `.strm` 本地路径或已展开的 `/dl2/` 内网 URL。"""
-    text = str(media_path or "").strip()
-    if not text:
+    parsed = extract_dl_target_with_anchors_from_media_path(
+        media_path,
+        strm_path_map=strm_path_map,
+        fallback_strm_root=fallback_strm_root,
+    )
+    if parsed is None:
         return None
-    if text.lower().endswith(".strm"):
-        return extract_dl_target_from_strm_file(
-            text,
-            strm_path_map=strm_path_map,
-            fallback_strm_root=fallback_strm_root,
-        )
-    return extract_dl_target_from_url(text)
+    return parsed[0], parsed[1]
 
 
 def _detect_emby_path_prefix(request_path: str) -> str:
@@ -413,36 +465,69 @@ def _build_proxy_asgi_app(
     target_type = str(norm.get("type") or "generic").strip().lower()
     strm_path_map = parse_strm_path_map(norm.get("strm_path_map"))
     rewrite_playback_info = bool(norm.get("rewrite_playback_info", True))
+    raw_max_conn = str(os.getenv("REVERSE_PROXY_MAX_CONNECTIONS") or "").strip()
+    max_conns = max(64, min(1024, int(raw_max_conn))) if raw_max_conn.isdigit() else 256
     client = httpx.AsyncClient(
-        timeout=httpx.Timeout(connect=10.0, read=120.0, write=60.0, pool=10.0),
+        timeout=httpx.Timeout(connect=10.0, read=120.0, write=60.0, pool=15.0),
         follow_redirects=False,
-        limits=httpx.Limits(max_connections=64, max_keepalive_connections=16),
+        limits=httpx.Limits(max_connections=max_conns, max_keepalive_connections=min(64, max_conns // 2)),
     )
+    # v2.54.0: 30s 有界 LRU 缓存 Emby/Jellyfin Items 元数据，消除 50 并发每次 Range/Seek 重复打 Emby /Items 接口
+    from collections import OrderedDict as _OrderedDict
+    import hashlib as _hashlib
+
+    _emby_item_cache: _OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = _OrderedDict()
+    _EMBY_ITEM_CACHE_MAX = 4096
+    _EMBY_ITEM_CACHE_TTL = 30.0
+
+    async def _fetch_emby_item_cached(item_id: str, token: str) -> dict[str, Any] | None:
+        # m-07: 使用 sha256[:32] 摘要避免 sha1[:8] 碰撞，且优先经 Header 传递 Token 避免泄露进日志 URL query
+        tok_sig = _hashlib.sha256(token.encode("utf-8", errors="ignore")).hexdigest()[:32]
+        ck = (item_id, tok_sig)
+        now_m = time.monotonic()
+        cached_ent = _emby_item_cache.get(ck)
+        if cached_ent is not None:
+            exp_m, obj = cached_ent
+            if now_m < exp_m:
+                _emby_item_cache.move_to_end(ck)
+                return obj
+            _emby_item_cache.pop(ck, None)
+        info_resp = await client.get(
+            f"{target_url}/Items",
+            params={"Ids": item_id, "Fields": "Path,MediaSources"},
+            headers={"X-Emby-Token": token},
+            timeout=8.0,
+        )
+        if info_resp.status_code != 200:
+            return None
+        items = (info_resp.json() or {}).get("Items") or []
+        item_obj = (items[0] or {}) if items else {}
+        if isinstance(item_obj, dict) and item_obj:
+            _emby_item_cache[ck] = (now_m + _EMBY_ITEM_CACHE_TTL, item_obj)
+            _emby_item_cache.move_to_end(ck)
+            while len(_emby_item_cache) > _EMBY_ITEM_CACHE_MAX:
+                _emby_item_cache.popitem(last=False)
+            return item_obj
+        return None
 
     async def _try_hijack_emby_302(request: Request, item_id: str, *, client_ip: str) -> Response | None:
         token = _extract_emby_token(request)
         if not token:
             return None
         try:
-            info_resp = await client.get(
-                f"{target_url}/Items",
-                params={"Ids": item_id, "Fields": "Path,MediaSources", "api_key": token},
-                timeout=8.0,
-            )
-            if info_resp.status_code != 200:
+            item_obj = await _fetch_emby_item_cached(item_id, token)
+            if not item_obj:
                 return None
-            items = (info_resp.json() or {}).get("Items") or []
-            item_obj = (items[0] or {}) if items else {}
             media_source_id = _extract_query_param_ci(request, "MediaSourceId")
 
-            dl_target: tuple[str, str] | None = None
+            dl_target: tuple[str, str, dict[str, str]] | None = None
             media_sources = item_obj.get("MediaSources") or []
             matched_explicit_source = False
             if media_source_id and isinstance(media_sources, list):
                 for ms in media_sources:
                     if isinstance(ms, dict) and str(ms.get("Id") or "").strip() == media_source_id:
                         matched_explicit_source = True
-                        dl_target = extract_dl_target_from_media_path(
+                        dl_target = extract_dl_target_with_anchors_from_media_path(
                             str(ms.get("Path") or ""),
                             strm_path_map=strm_path_map,
                             fallback_strm_root=default_strm_root,
@@ -453,7 +538,7 @@ def _build_proxy_asgi_app(
                     return None
             if dl_target is None and not matched_explicit_source:
                 media_path = str(item_obj.get("Path") or "")
-                dl_target = extract_dl_target_from_media_path(
+                dl_target = extract_dl_target_with_anchors_from_media_path(
                     media_path,
                     strm_path_map=strm_path_map,
                     fallback_strm_root=default_strm_root,
@@ -461,7 +546,7 @@ def _build_proxy_asgi_app(
             if dl_target is None and not matched_explicit_source and isinstance(media_sources, list):
                 for ms in media_sources:
                     if isinstance(ms, dict):
-                        dl_target = extract_dl_target_from_media_path(
+                        dl_target = extract_dl_target_with_anchors_from_media_path(
                             str(ms.get("Path") or ""),
                             strm_path_map=strm_path_map,
                             fallback_strm_root=default_strm_root,
@@ -470,42 +555,56 @@ def _build_proxy_asgi_app(
                             break
             if dl_target is None:
                 return None
-            drive_key, rel_path = dl_target
-            from app.db.session import session_scope
+            drive_key, rel_path, anchors = dl_target
+            from app.db.session import engine as db_engine, session_scope
             from app.services import dl2_redirect
+            from app.services.dl2_redirect_parts.pool_cache import async_probe_gate, run_in_dl2_playback_pool
+            from app.services.dl2_redirect_parts.router import get_cached_dl2_playback_options_fast
 
             ua = str(request.headers.get("user-agent") or "")
             is_head = request.method.upper() == "HEAD"
+            hint_aid = int(anchors["aid"]) if str(anchors.get("aid") or "").isdigit() else None
+            hint_sz = int(anchors["sz"]) if str(anchors.get("sz") or "").isdigit() else 0
 
             def _resolve_sync():
-                with session_scope(auto_commit=False) as db:
-                    pb_opts = dl2_redirect.get_dl2_playback_options(db)
-                    eff_quality = dl2_redirect.resolve_effective_quark_quality(
-                        drive_key,
-                        pb_opts,
-                        client_ip=client_ip,
-                        force_wan=True,
-                    )
-                    res = dl2_redirect.resolve_for_redirect(
-                        db,
-                        drive_key,
-                        rel_path,
-                        user_agent=ua,
-                        is_head=is_head,
-                        quality=eff_quality,
-                        already_decoded=True,
-                    )
-                    return res, pb_opts
+                pb_opts = get_cached_dl2_playback_options_fast()
+                if pb_opts is None:
+                    with session_scope(auto_commit=False) as db:
+                        pb_opts = dl2_redirect.get_dl2_playback_options(db)
+                eff_quality = dl2_redirect.resolve_effective_quark_quality(
+                    drive_key,
+                    pb_opts,
+                    client_ip=client_ip,
+                    force_wan=True,
+                )
+                res = dl2_redirect.resolve_for_redirect_in_fresh_session(
+                    db_engine,
+                    drive_key,
+                    rel_path,
+                    user_agent=ua,
+                    client_ip=client_ip,
+                    is_head=is_head,
+                    quality=eff_quality,
+                    already_decoded=True,
+                    hint_fid=anchors.get("fid"),
+                    hint_pick_code=anchors.get("pc", ""),
+                    hint_account_id=hint_aid,
+                    hint_size=hint_sz,
+                    hint_sig=anchors.get("sig"),
+                )
+                return res, pb_opts
 
-            (link, _cache_state, _res_ms, _hop_ms), pb_opts = await asyncio.to_thread(_resolve_sync)
+            async with async_probe_gate(ua, is_head=is_head):
+                (link, _cache_state, _res_ms, _hop_ms), pb_opts = await run_in_dl2_playback_pool(_resolve_sync)
             if link.mode == "redirect":
                 if is_head:
-                    total_size, ct = await asyncio.to_thread(
-                        dl2_redirect.probe_redirect_head_meta,
-                        link.url,
-                        cached_size=link.size,
-                        clean_path=rel_path,
-                        user_agent=ua,
+                    total_size, ct = await run_in_dl2_playback_pool(
+                        lambda: dl2_redirect.probe_redirect_head_meta(
+                            link.url,
+                            cached_size=link.size,
+                            clean_path=rel_path,
+                            user_agent=ua,
+                        )
                     )
                     hdrs = {"Accept-Ranges": "bytes", "Content-Type": ct, "X-CloudAutoStrm-Proxy": "302-head"}
                     if total_size and total_size > 0:

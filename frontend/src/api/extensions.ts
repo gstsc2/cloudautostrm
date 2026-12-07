@@ -92,6 +92,56 @@ export async function refreshDriveAccountLsdirCache(accountId: number, payload?:
   return data
 }
 
+export async function refreshDriveAccountProfilesAsync(accountIds?: number[]) {
+  const { data } = await http.post<import('@/types/extensions').BulkDriveProbeStatus>(
+    '/drive-accounts/refresh-profiles/async',
+    accountIds && accountIds.length ? { account_ids: accountIds } : {},
+  )
+  return data
+}
+
+export async function fetchBulkDriveProbeStatus(signal?: AbortSignal) {
+  const { data } = await http.get<import('@/types/extensions').BulkDriveProbeStatus>(
+    '/drive-accounts/refresh-profiles/status',
+    { headers: { 'X-Silent-Toast': '1' }, signal },
+  )
+  return data
+}
+
+export async function batchDriveAccountAction(payload: import('@/types/extensions').DriveAccountBatchActionPayload) {
+  const { data } = await http.post<{
+    ok: boolean
+    action: string
+    updated_count?: number
+    updated_ids?: number[]
+    skipped?: Array<{ account_id?: number; name?: string; reason: string }>
+    running?: boolean
+    total?: number
+    message?: string
+  }>('/drive-accounts/batch-action', payload)
+  return data
+}
+
+export async function batchImportDriveAccounts(payload: import('@/types/extensions').DriveAccountBatchImportPayload) {
+  const { data } = await http.post<{
+    ok: boolean
+    created_count: number
+    created_ids: number[]
+    skipped: Array<{ index: number; name: string; reason: string }>
+    errors: Array<{ index: number; name: string; reason: string }>
+    probe_job?: import('@/types/extensions').BulkDriveProbeStatus
+  }>('/drive-accounts/batch-import', payload)
+  return data
+}
+
+export async function batchRefreshDriveLsdirCache(accountIds: number[], rescanStatic = false) {
+  const { data } = await http.post<{ ok: boolean; job_id?: string; queued?: number; message?: string }>(
+    '/drive-accounts/lsdir-cache/refresh',
+    { account_ids: accountIds, rescan_static: rescanStatic },
+  )
+  return data
+}
+
 export async function fetchDriveAccountLsdirCacheStatuses() {
   const { data } = await http.get<{ items: DriveAccountLsdirCacheStatus[] }>('/drive-accounts/lsdir-cache/status', {
     headers: { 'X-Silent-Toast': '1' },
@@ -117,8 +167,8 @@ export async function signInDriveAccount(accountId: number, options?: { silentTo
   return data as any
 }
 
-export async function getDriveAccountSignInJob(jobId: string) {
-  const { data } = await http.get(`/drive-accounts/sign-in-jobs/${jobId}`)
+export async function getDriveAccountSignInJob(jobId: string, signal?: AbortSignal) {
+  const { data } = await http.get(`/drive-accounts/sign-in-jobs/${jobId}`, { signal })
   return data as any
 }
 
@@ -277,7 +327,9 @@ export async function fetchDriveAccountProbeScheduler() {
   return data as any
 }
 
-export async function patchDriveAccountProbeScheduler(payload: Partial<{ enabled: boolean; crontab: string; timezone: string; enabled_only: boolean }>) {
+export async function patchDriveAccountProbeScheduler(
+  payload: Partial<{ enabled: boolean; crontab: string; timezone: string; enabled_only: boolean; sign_in_enabled: boolean }>,
+) {
   const { data } = await http.patch('/drive-accounts/probe/scheduler', payload)
   return data as any
 }

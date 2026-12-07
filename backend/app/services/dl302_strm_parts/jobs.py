@@ -4,14 +4,18 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import logging
+import math
 import threading
 import time
 from typing import Any
 import uuid
 
 from fastapi import Request
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
+from app.models.strm_sync_state import StrmSyncState
 from app.services.background_jobs import BackgroundJobExecutorProxy, JobContext, background_job_manager
 
 logger = logging.getLogger(__name__)
@@ -25,6 +29,10 @@ def _facade():
 _STRM_SYNC_JOBS_LOCK = threading.Lock()
 _STRM_SYNC_JOBS: dict[str, dict[str, Any]] = {}
 _STRM_SYNC_CANCEL_EVENTS: dict[str, threading.Event] = {}
+# 配置变更触发的 0-API 存量 .strm 重写单飞协调锁（锁序约定：先持本锁再持 _STRM_SYNC_JOBS_LOCK）
+_CONFIG_REBUILD_JOB_LOCK = threading.Lock()
+_ACTIVE_CONFIG_REBUILD_JOB_ID: str | None = None
+_ACTIVE_CONFIG_REBUILD_PENDING = False
 # 兼容代理：底层已统一归口 BackgroundJobManager("strm_sync", max_concurrency=2)
 _STRM_SYNC_EXECUTOR = BackgroundJobExecutorProxy("strm_sync", max_workers=2)
 _MAX_RETAINED_STRM_SYNC_JOBS = 20
@@ -167,8 +175,190 @@ def get_strm_sync_job(job_id: str) -> dict[str, Any]:
         return {"ok": True, "found": True, **_public_strm_sync_job(job)}
 
 
+def _format_duration_cn(seconds: int) -> str:
+    sec = max(1, int(round(seconds)))
+    if sec < 60:
+        return f"{sec} 秒"
+    mins, rem = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins} 分 {rem} 秒" if rem >= 5 else f"{mins} 分钟"
+    hours, rem_m = divmod(mins, 60)
+    return f"{hours} 小时 {rem_m} 分" if rem_m > 0 else f"{hours} 小时"
+
+
+def _format_eta_range_cn(min_sec: int, max_sec: int) -> str:
+    lo = max(1, int(round(min_sec)))
+    hi = max(lo, int(round(max_sec)))
+    if hi - lo <= 5 or hi <= 15:
+        return f"约 {_format_duration_cn(max(lo, (lo + hi) // 2))}"
+    if lo < 60 and hi < 60:
+        return f"约 {lo}–{hi} 秒"
+    if lo >= 60 and hi < 3600:
+        lo_m = max(1, lo // 60)
+        hi_m = max(lo_m + 1, int(math.ceil(hi / 60)))
+        return f"约 {lo_m}–{hi_m} 分钟"
+    return f"约 {_format_duration_cn(lo)} – {_format_duration_cn(hi)}"
+
+
+def estimate_full_sync_eta(
+    db: Session,
+    *,
+    accounts: list[Any],
+    checkpoints: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """估算全量 STRM 同步耗时（零云盘 API，纯本地缓存/断点/网盘限流模型；无缓存首次冷扫给透明参考档位）。"""
+    from app.services.lsdir_engine.profiles import get_drive_scan_profile, normalize_drive_type_key
+
+    config = _facade().load_effective_strm_config(db)
+    root_dir = str(config.get("strm_root_dir") or "/strm")[:255]
+    state_row = (
+        db.execute(
+            select(StrmSyncState).where(
+                StrmSyncState.account_id == 0,
+                StrmSyncState.root_dir == root_dir,
+            )
+        )
+        .scalars()
+        .first()
+    )
+    is_first_full = bool(state_row is None or state_row.last_full_at is None)
+
+    if not accounts:
+        return {
+            "is_first_full": is_first_full,
+            "account_count": 0,
+            "cached_files": 0,
+            "cached_dirs": 0,
+            "pending_checkpoint_dirs": 0,
+            "fast_scan_accounts": 0,
+            "estimated_min_sec": None,
+            "estimated_max_sec": None,
+            "basis": "no_accounts",
+            "summary_text": "暂无已启用 STRM 网盘账号",
+        }
+
+    acc_ids = [int(a.id) for a in accounts]
+    file_counts: dict[int, int] = {aid: 0 for aid in acc_ids}
+    dir_counts: dict[int, int] = {aid: 0 for aid in acc_ids}
+    try:
+        rows = db.execute(
+            select(
+                DriveAccountLsdirCache.account_id,
+                DriveAccountLsdirCache.is_dir,
+                func.count(DriveAccountLsdirCache.id),
+            )
+            .where(DriveAccountLsdirCache.account_id.in_(acc_ids))
+            .group_by(DriveAccountLsdirCache.account_id, DriveAccountLsdirCache.is_dir)
+        ).all()
+        for aid_raw, is_dir_flag, cnt in rows:
+            aid = int(aid_raw or 0)
+            if bool(is_dir_flag):
+                dir_counts[aid] = int(cnt or 0)
+            else:
+                file_counts[aid] = int(cnt or 0)
+    except Exception as exc:
+        logger.debug("estimate_full_sync_eta cache stats failed err=%s", exc)
+
+    cp_pending_by_acc: dict[int, int] = {}
+    for cp in checkpoints or []:
+        aid = int(cp.get("account_id") or 0)
+        if aid in file_counts:
+            cp_pending_by_acc[aid] = cp_pending_by_acc.get(aid, 0) + max(0, int(cp.get("pending_dirs") or 0))
+
+    total_files = sum(file_counts.values())
+    total_dirs = sum(dir_counts.values())
+    total_cp_pending = sum(cp_pending_by_acc.values())
+    fast_drives = {"115", "baidu"}
+    fast_scan_accounts = 0
+
+    per_acc_secs: list[float] = []
+    for acc in accounts:
+        aid = int(acc.id)
+        dtype = normalize_drive_type_key(getattr(acc, "drive_type", None))
+        prof = get_drive_scan_profile(dtype)
+        is_fast = dtype in fast_drives
+        if is_fast:
+            fast_scan_accounts += 1
+        rps = max(0.3, float(getattr(prof, "default_rps", 1.0) or 1.0))
+        conc = max(1, int(getattr(prof, "default_concurrency", 1) or 1))
+        page_sz = max(200, int(getattr(prof, "page_size_hint", 1000) or 1000))
+
+        cp_p = cp_pending_by_acc.get(aid, 0)
+        f_cnt = file_counts.get(aid, 0)
+        d_cnt = dir_counts.get(aid, 0)
+        if cp_p > 0:
+            scan_s = cp_p / max(0.35, rps * (1.0 if is_fast else min(2, conc)))
+        elif f_cnt > 0 or d_cnt > 0:
+            if is_fast:
+                pages = max(1, math.ceil(max(1, f_cnt) / page_sz))
+                scan_s = (pages / rps) + min(20.0, d_cnt * 0.02)
+            else:
+                scan_s = max(1, d_cnt) / max(0.35, rps * min(2, conc))
+        else:
+            scan_s = 0.0
+        per_acc_secs.append(scan_s)
+
+    if total_cp_pending > 0:
+        # 多账号默认 2 并发扫盘，取串行折半与最慢单盘的较大值
+        parallel_scan = max(max(per_acc_secs, default=0.0), sum(per_acc_secs) / min(2, len(accounts)))
+        write_s = max(0.5, (total_files + total_cp_pending * 12) / 3500.0)
+        base = max(3.0, parallel_scan + write_s)
+        lo, hi = max(2, int(round(base * 0.75))), max(5, int(round(base * 1.45)))
+        return {
+            "is_first_full": is_first_full,
+            "account_count": len(accounts),
+            "cached_files": total_files,
+            "cached_dirs": total_dirs,
+            "pending_checkpoint_dirs": total_cp_pending,
+            "fast_scan_accounts": fast_scan_accounts,
+            "estimated_min_sec": lo,
+            "estimated_max_sec": hi,
+            "basis": "checkpoint",
+            "summary_text": f"预计续扫耗时：{_format_eta_range_cn(lo, hi)}（剩余 {total_cp_pending} 个待扫目录）",
+        }
+
+    if total_files > 0 or total_dirs > 0:
+        parallel_scan = max(max(per_acc_secs, default=0.0), sum(per_acc_secs) / min(2, len(accounts)))
+        write_s = max(0.5, total_files / 3500.0)
+        base = max(3.0, parallel_scan + write_s)
+        lo, hi = max(2, int(round(base * 0.75))), max(5, int(round(base * 1.5)))
+        label_prefix = "预计首次全量耗时" if is_first_full else "预计全量同步耗时"
+        return {
+            "is_first_full": is_first_full,
+            "account_count": len(accounts),
+            "cached_files": total_files,
+            "cached_dirs": total_dirs,
+            "pending_checkpoint_dirs": 0,
+            "fast_scan_accounts": fast_scan_accounts,
+            "estimated_min_sec": lo,
+            "estimated_max_sec": hi,
+            "basis": "cached_history",
+            "summary_text": f"{label_prefix}：{_format_eta_range_cn(lo, hi)}（按 {len(accounts)} 个网盘 · {total_files} 项缓存估算）",
+        }
+
+    # 全新首次冷库（本地尚无缓存记录）：按网盘协议实测档位给透明参考，启动后切换实时动态倒计时
+    if fast_scan_accounts == len(accounts):
+        cold_text = "首次全量参考耗时：115/百度扁平快扫万级约 15–30 秒、十万级约 2–4 分钟（启动后实时估算剩余时间）"
+    elif fast_scan_accounts > 0:
+        cold_text = "首次全量参考耗时：115/百度万级约 15–30 秒，其余目录扫盘约 1–2 目录/秒（启动后实时估算剩余时间）"
+    else:
+        cold_text = "首次全量参考耗时：按目录逐层防风控扫盘约 1–2 目录/秒，落盘约 3000+ 文件/秒（启动后实时估算剩余时间）"
+    return {
+        "is_first_full": is_first_full,
+        "account_count": len(accounts),
+        "cached_files": 0,
+        "cached_dirs": 0,
+        "pending_checkpoint_dirs": 0,
+        "fast_scan_accounts": fast_scan_accounts,
+        "estimated_min_sec": None,
+        "estimated_max_sec": None,
+        "basis": "cold_no_cache",
+        "summary_text": cold_text,
+    }
+
+
 def get_active_strm_sync_job(db: Session) -> dict[str, Any]:
-    """返回当前正在运行或最近一次的后台 STRM 同步任务、可续扫断点列表及已启用账号清单。"""
+    """返回当前正在运行或最近一次的后台 STRM 同步任务、可续扫断点列表、全量耗时估算及已启用账号清单。"""
     active: dict[str, Any] | None = None
     latest: dict[str, Any] | None = None
     with _STRM_SYNC_JOBS_LOCK:
@@ -184,21 +374,24 @@ def get_active_strm_sync_job(db: Session) -> dict[str, Any]:
         if ordered:
             latest = _public_strm_sync_job(ordered[0])
 
+    source_accounts = _facade().list_strm_source_accounts(db)
+    checkpoints = list_strm_scan_checkpoints(db)
     accounts_meta = [
         {
             "id": int(a.id),
             "name": str(a.name or f"#{a.id}"),
             "drive_type": str(a.drive_type or ""),
         }
-        for a in _facade().list_strm_source_accounts(db)
+        for a in source_accounts
     ]
     return {
         "ok": True,
         "active_job": active,
         "latest_job": latest,
-        "checkpoints": list_strm_scan_checkpoints(db),
+        "checkpoints": checkpoints,
         "running_scans": list_running_strm_background_scans(db),
         "accounts": accounts_meta,
+        "full_sync_estimate": estimate_full_sync_eta(db, accounts=source_accounts, checkpoints=checkpoints),
     }
 
 
@@ -325,6 +518,8 @@ def submit_strm_sync_job(
         "resumed_from_checkpoint": False,
         "write_done": 0,
         "write_total": 0,
+        "eta_seconds": None,
+        "eta_basis": "",
         "message": f"正在启动 STRM {'全量同步' if sync_mode == 'full' else '增量同步'}...",
         "error": None,
         "result": None,
@@ -368,6 +563,7 @@ def submit_strm_sync_job(
                     total=payload.get("write_total"),
                 )
 
+        res: dict[str, Any] | None = None
         try:
             with SessionLocal() as bg_db:
                 res = _facade().run_strm_sync(
@@ -401,6 +597,8 @@ def submit_strm_sync_job(
                 scanned_dirs=int(res.get("scanned_dirs", job_record.get("scanned_dirs", 0)) or 0),
                 pending_dirs=int(res.get("pending_dirs", 0) or 0),
                 cached_items=int(res.get("scanned_files", job_record.get("cached_items", 0)) or 0),
+                eta_seconds=0 if (ok and not is_paused) else None,
+                eta_basis="done" if (ok and not is_paused) else "",
                 message=final_msg,
                 error=None if (ok or is_paused) else str(res.get("message") or "同步失败"),
                 result=res,
@@ -429,13 +627,13 @@ def submit_strm_sync_job(
             )
             raise
         finally:
-            with _facade()._strm_sync_guard_lock:
-                _facade()._active_strm_sync_keys.discard(root_lock_key)
+            _facade()._release_strm_root_lock(
+                root_lock_key,
+                dispatch_pending=(str((res or {}).get("reason") or "") != "incremental_ops_busy"),
+            )
 
     def _on_queued_cancel() -> None:
         with _STRM_SYNC_JOBS_LOCK:
-            with _facade()._strm_sync_guard_lock:
-                _facade()._active_strm_sync_keys.discard(root_lock_key)
             job = _STRM_SYNC_JOBS.get(job_id)
             if job is not None and not job.get("finished"):
                 now_iso = _now_utc_z()
@@ -448,6 +646,7 @@ def submit_strm_sync_job(
                     updated_at=now_iso,
                     _finished_mono=time.monotonic(),
                 )
+        _facade()._release_strm_root_lock(root_lock_key)
 
     try:
         background_job_manager.submit(
@@ -462,9 +661,305 @@ def submit_strm_sync_job(
         )
     except Exception as exc:
         with _STRM_SYNC_JOBS_LOCK:
-            with _facade()._strm_sync_guard_lock:
-                _facade()._active_strm_sync_keys.discard(root_lock_key)
-                _STRM_SYNC_JOBS.pop(job_id, None)
-                _STRM_SYNC_CANCEL_EVENTS.pop(job_id, None)
+            _STRM_SYNC_JOBS.pop(job_id, None)
+            _STRM_SYNC_CANCEL_EVENTS.pop(job_id, None)
+        _facade()._release_strm_root_lock(root_lock_key)
         raise exc
     return {"ok": True, "async": True, **get_strm_sync_job(job_id)}
+
+
+def submit_strm_rebuild_job(
+    db: Session,
+    *,
+    trigger: str = "config_update",
+    persist_prefix_if_empty: bool = True,
+) -> str:
+    """提交 0-API 后台存量 .strm 重写作业（供 STRM 设置保存后前端展示实时进度条与完成通知，支持快速连改合并重跑）。"""
+    global _ACTIVE_CONFIG_REBUILD_JOB_ID, _ACTIVE_CONFIG_REBUILD_PENDING
+    from app.db.session import SessionLocal
+    from app.services.dl302_strm_parts.streaming_writer import estimate_strm_candidate_count
+
+    cfg = _facade().load_effective_strm_config(db)
+    root_lock_key = _facade()._strm_root_lock_key(str(cfg.get("strm_root_dir") or "/strm"))
+    accounts = _facade().list_strm_source_accounts(db)
+    selected_ids = [int(a.id) for a in accounts]
+    try:
+        est_total = max(0, int(estimate_strm_candidate_count(db, accounts) or 0))
+    except Exception as exc:
+        logger.debug("submit_strm_rebuild_job estimate candidate count failed err=%s", exc)
+        est_total = 0
+
+    now_iso = _now_utc_z()
+    with _CONFIG_REBUILD_JOB_LOCK:
+        with _STRM_SYNC_JOBS_LOCK:
+            if _ACTIVE_CONFIG_REBUILD_JOB_ID:
+                existing = _STRM_SYNC_JOBS.get(_ACTIVE_CONFIG_REBUILD_JOB_ID)
+                if existing is not None and not existing.get("finished"):
+                    _ACTIVE_CONFIG_REBUILD_PENDING = True
+                    existing["message"] = "检测到最新 STRM 设置变更，本轮写完后将自动按最新配置补写..."
+                    existing["updated_at"] = now_iso
+                    return _ACTIVE_CONFIG_REBUILD_JOB_ID
+
+            job_id = f"rb_{uuid.uuid4().hex[:13]}"
+            cancel_event = threading.Event()
+            job_record: dict[str, Any] = {
+                "job_id": job_id,
+                "root_lock_key": root_lock_key,
+                "status": "running",
+                "finished": False,
+                "paused": False,
+                "pause_requested": False,
+                "mode": "rebuild",
+                "dry_run": False,
+                "prune_orphans": True,
+                "refresh_first": False,
+                "account_ids": selected_ids,
+                "request_interval_sec": None,
+                "max_concurrency": 1,
+                "skip_static_if_cached": True,
+                "stage": "write_files",
+                "percent": 5,
+                "accounts_total": len(selected_ids),
+                "accounts_done": len(selected_ids),
+                "current_account": "",
+                "current_path": "",
+                "scanned_dirs": 0,
+                "pending_dirs": 0,
+                "cached_items": est_total,
+                "current_rps": 0.0,
+                "rate_limited_events": 0,
+                "resumed_from_checkpoint": False,
+                "write_done": 0,
+                "write_total": est_total,
+                "eta_seconds": None,
+                "eta_basis": "",
+                "message": (
+                    f"正在基于本地缓存 0-API 重写 .strm（预计 {est_total} 个文件）..."
+                    if est_total > 0
+                    else "正在基于本地缓存 0-API 重写 .strm..."
+                ),
+                "error": None,
+                "result": None,
+                "started_at": now_iso,
+                "updated_at": now_iso,
+                "finished_at": None,
+                "_started_mono": time.monotonic(),
+                "_finished_mono": 0.0,
+            }
+            _STRM_SYNC_JOBS[job_id] = job_record
+            _STRM_SYNC_CANCEL_EVENTS[job_id] = cancel_event
+            _prune_old_strm_sync_jobs_locked()
+            _ACTIVE_CONFIG_REBUILD_JOB_ID = job_id
+            _ACTIVE_CONFIG_REBUILD_PENDING = False
+
+    def _runner(ctx: JobContext) -> None:
+        global _ACTIVE_CONFIG_REBUILD_JOB_ID, _ACTIVE_CONFIG_REBUILD_PENDING
+        try:
+            while True:
+                round_started = time.monotonic()
+
+                def _on_write_progress(done: int, total: int, current_rel: str) -> None:
+                    done_i = max(0, int(done or 0))
+                    eff_total = max(done_i, int(total or 0), est_total)
+                    pct = 96 if eff_total <= 0 else min(98, max(8, int(round(5 + 93 * (done_i / eff_total)))))
+                    elapsed = max(0.05, time.monotonic() - round_started)
+                    eta_sec: int | None = None
+                    eta_basis = ""
+                    if done_i >= 200 and eff_total > done_i and elapsed >= 0.25:
+                        rate = done_i / elapsed
+                        if rate > 0:
+                            eta_sec = max(1, int(round((eff_total - done_i) / rate)))
+                            eta_basis = "live_write"
+                    _update_strm_sync_job(
+                        job_id,
+                        stage="write_files",
+                        percent=pct,
+                        write_done=done_i,
+                        write_total=eff_total,
+                        current_path=str(current_rel or ""),
+                        eta_seconds=eta_sec,
+                        eta_basis=eta_basis,
+                        message=f"正在基于本地缓存 0-API 重写 .strm：{done_i} / {eff_total}（{pct}%）",
+                    )
+                    ctx.heartbeat.beat(
+                        "write_files",
+                        progress=f"{done_i}/{eff_total}",
+                        done=done_i,
+                        total=eff_total,
+                    )
+
+                res: dict[str, Any] = {}
+                wait_deadline = time.monotonic() + 12.0
+                while True:
+                    with SessionLocal() as bg_db:
+                        res = _facade().rebuild_dl302_strm(
+                            bg_db,
+                            request=None,
+                            trigger=trigger,
+                            persist_prefix_if_empty=persist_prefix_if_empty,
+                            progress_cb=_on_write_progress,
+                        )
+                        bg_db.commit()
+                    if bool(res.get("ok")) or str(res.get("reason") or "") != "strm_sync_running":
+                        break
+                    if cancel_event.is_set() or ctx.cancelled:
+                        break
+                    if time.monotonic() >= wait_deadline:
+                        # P1-R4: 同步仍在进行中，登记待同步收尾后自动补写，绝不直接 failed 丢弃配置更新重建
+                        eff_rk = _facade()._strm_root_lock_key(str(res.get("strm_root_dir") or root_lock_key))
+                        _facade()._queue_pending_rebuild_after_sync(
+                            eff_rk,
+                            trigger=trigger,
+                            persist_prefix_if_empty=persist_prefix_if_empty,
+                        )
+                        res = {
+                            **res,
+                            "ok": True,
+                            "deferred_after_sync": True,
+                            "message": "当前 STRM 目录正在同步中，已排队待同步完成后自动按最新配置补写 .strm",
+                        }
+                        break
+                    _update_strm_sync_job(
+                        job_id,
+                        stage="waiting_lock",
+                        message="当前 STRM 目录正在同步中，等待前序任务释放目录锁后自动按最新配置补写...",
+                    )
+                    cancel_event.wait(0.25)
+
+                ok = bool(res.get("ok"))
+                total_files = int(res.get("total_files", res.get("generated_files", 0)) or 0)
+                added = int(res.get("added_files", 0) or 0)
+                updated = int(res.get("updated_files", 0) or 0)
+                removed = int(res.get("removed_files", 0) or 0)
+                unchanged = int(res.get("unchanged_files", 0) or 0)
+                dur_ms = int(res.get("write_duration_ms", 0) or 0)
+                dur_text = f"{dur_ms / 1000:.1f} 秒" if dur_ms >= 1000 else f"{max(1, dur_ms)} ms"
+                empty_cnt = len(list(res.get("empty_cache_accounts") or []))
+                if ok and bool(res.get("deferred_after_sync")):
+                    final_msg = str(
+                        res.get("message")
+                        or "当前 STRM 目录正在同步中，已排队待同步完成后自动按最新配置补写 .strm"
+                    )
+                elif ok:
+                    final_msg = (
+                        f"存量 .strm 重写完成：共 {total_files} 个"
+                        f"（新增 {added} / 更新 {updated} / 删除 {removed} / 未变 {unchanged}，耗时 {dur_text}）"
+                    )
+                    if empty_cnt > 0:
+                        final_msg += f"；另有 {empty_cnt} 个网盘缓存为 0 未参与"
+                else:
+                    final_msg = str(res.get("message") or "存量 .strm 重写未完成")
+
+                with _CONFIG_REBUILD_JOB_LOCK:
+                    if _ACTIVE_CONFIG_REBUILD_PENDING:
+                        _ACTIVE_CONFIG_REBUILD_PENDING = False
+                        with _STRM_SYNC_JOBS_LOCK:
+                            job = _STRM_SYNC_JOBS.get(job_id)
+                            if job is not None:
+                                job.update(
+                                    stage="write_files",
+                                    percent=10,
+                                    write_done=0,
+                                    eta_seconds=None,
+                                    eta_basis="",
+                                    message="检测到配置再次更新，正在按最新设置补写存量 .strm...",
+                                    updated_at=_now_utc_z(),
+                                )
+                        continue
+
+                    with _STRM_SYNC_JOBS_LOCK:
+                        job = _STRM_SYNC_JOBS.get(job_id)
+                        if job is not None:
+                            done_iso = _now_utc_z()
+                            job.update(
+                                status="success" if ok else "failed",
+                                finished=True,
+                                paused=False,
+                                stage="done",
+                                percent=100 if ok else job.get("percent", 0),
+                                write_done=total_files,
+                                write_total=max(total_files, est_total),
+                                eta_seconds=0 if ok else None,
+                                eta_basis="done" if ok else "",
+                                message=final_msg,
+                                error=None if ok else str(res.get("message") or "重写失败"),
+                                result=res,
+                                finished_at=done_iso,
+                                updated_at=done_iso,
+                                _finished_mono=time.monotonic(),
+                            )
+                    if _ACTIVE_CONFIG_REBUILD_JOB_ID == job_id:
+                        _ACTIVE_CONFIG_REBUILD_JOB_ID = None
+                    break
+
+            if not ok:
+                ctx.finish(
+                    status="failed",
+                    stage="done",
+                    message=final_msg,
+                    error=str(res.get("message") or "重写失败")[:500],
+                    result=res,
+                )
+        except Exception as exc:
+            logger.exception("async strm config rebuild job failed job_id=%s", job_id)
+            with _CONFIG_REBUILD_JOB_LOCK:
+                with _STRM_SYNC_JOBS_LOCK:
+                    job = _STRM_SYNC_JOBS.get(job_id)
+                    if job is not None:
+                        fail_iso = _now_utc_z()
+                        job.update(
+                            status="failed",
+                            finished=True,
+                            stage="done",
+                            message=f"重写异常：{exc}",
+                            error=str(exc),
+                            finished_at=fail_iso,
+                            updated_at=fail_iso,
+                            _finished_mono=time.monotonic(),
+                        )
+                if _ACTIVE_CONFIG_REBUILD_JOB_ID == job_id:
+                    _ACTIVE_CONFIG_REBUILD_JOB_ID = None
+                    _ACTIVE_CONFIG_REBUILD_PENDING = False
+            raise
+
+    def _on_queued_cancel() -> None:
+        global _ACTIVE_CONFIG_REBUILD_JOB_ID, _ACTIVE_CONFIG_REBUILD_PENDING
+        with _CONFIG_REBUILD_JOB_LOCK:
+            with _STRM_SYNC_JOBS_LOCK:
+                job = _STRM_SYNC_JOBS.get(job_id)
+                if job is not None and not job.get("finished"):
+                    cancel_iso = _now_utc_z()
+                    job.update(
+                        status="cancelled",
+                        finished=True,
+                        stage="cancelled",
+                        message="存量 .strm 重写任务在排队阶段已取消",
+                        finished_at=cancel_iso,
+                        updated_at=cancel_iso,
+                        _finished_mono=time.monotonic(),
+                    )
+            if _ACTIVE_CONFIG_REBUILD_JOB_ID == job_id:
+                _ACTIVE_CONFIG_REBUILD_JOB_ID = None
+                _ACTIVE_CONFIG_REBUILD_PENDING = False
+
+    try:
+        background_job_manager.submit(
+            "strm_sync",
+            _runner,
+            name="STRM 配置变更 0-API 重写",
+            max_concurrency=2,
+            job_id=job_id,
+            cancel_event=cancel_event,
+            on_cancel=_on_queued_cancel,
+            stoppable=False,
+        )
+    except Exception:
+        with _CONFIG_REBUILD_JOB_LOCK:
+            with _STRM_SYNC_JOBS_LOCK:
+                _STRM_SYNC_JOBS.pop(job_id, None)
+                _STRM_SYNC_CANCEL_EVENTS.pop(job_id, None)
+            if _ACTIVE_CONFIG_REBUILD_JOB_ID == job_id:
+                _ACTIVE_CONFIG_REBUILD_JOB_ID = None
+                _ACTIVE_CONFIG_REBUILD_PENDING = False
+        raise
+    return job_id

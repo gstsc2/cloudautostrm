@@ -10,6 +10,7 @@ import {
   deleteDL302CasTask,
   purgeDL302CasTasks,
 } from '@/api/dl302'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatBytes } from '@/lib/capacity'
@@ -38,6 +39,7 @@ const props = withDefaults(defineProps<Props>(), { accountName: '' })
 const emit = defineEmits<{ close: [] }>()
 
 const { toast } = useToast()
+const { confirm: confirmDialog } = useConfirmDialog()
 
 const tasks = ref<DL302CASTask[]>([])
 const selectedTaskId = ref('')
@@ -56,9 +58,13 @@ async function handlePurgeFailedTasks() {
     toast.info('当前账号没有失败的 CAS 任务')
     return
   }
-  if (!window.confirm(`确定清理当前账号下 ${failedTaskCount.value} 条失败的 CAS 任务记录吗？（不影响已生成的 CAS 文件）`)) {
-    return
-  }
+  const ok = await confirmDialog({
+    title: `确认清理 ${failedTaskCount.value} 条失败的 CAS 任务记录？`,
+    description: '仅清除失败任务历史记录，不影响已生成的 CAS 备源清单与文件。',
+    confirmText: '确认清理',
+    variant: 'destructive',
+  })
+  if (!ok) return
   cleaningTasks.value = true
   try {
     const res = await purgeDL302CasTasks({ account_id: props.accountId, statuses: ['failed'] })
@@ -79,9 +85,13 @@ async function handleDeleteSelectedTask() {
     toast.info('运行中或已暂停的 CAS 任务需先取消，进入终态后再删除')
     return
   }
-  if (!window.confirm(`确定删除终态 CAS 任务记录 ${task.task_id} 吗？`)) {
-    return
-  }
+  const ok = await confirmDialog({
+    title: '确认删除该 CAS 任务记录？',
+    description: `将删除已结束的任务记录 ${task.task_id}，不影响已生成的 CAS 清单文件。`,
+    confirmText: '确认删除',
+    variant: 'destructive',
+  })
+  if (!ok) return
   cleaningTasks.value = true
   try {
     await deleteDL302CasTask(task.task_id)

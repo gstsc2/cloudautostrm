@@ -70,7 +70,7 @@ RUN cp /etc/apk/repositories /etc/apk/repositories.orig \
     && chmod 700 /app/backend/data /app/backend/data/backups
 
 ARG BUILD_SHA=local
-ARG BUILD_TAG=v2.39.0
+ARG BUILD_TAG=v2.57.2
 LABEL org.opencontainers.image.title="cloudautostrm" \
       org.opencontainers.image.description="网盘自动转存、监控整理、NFO 刮削与 302/STRM 媒体库管理系统" \
       org.opencontainers.image.revision="$BUILD_SHA" \
@@ -101,7 +101,7 @@ RUN printf '%s\n' \
     '[program:uvicorn-control]' \
     'directory=/app/backend' \
     'environment=APP_ROLE="control",DUAL_PROCESS_PLAYBACK="1"' \
-    'command=python -m uvicorn app.main:app --host 127.0.0.1 --port 8000' \
+    'command=python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --timeout-keep-alive 75 --backlog 2048' \
     'autostart=true' \
     'autorestart=true' \
     'stdout_logfile=/dev/fd/1' \
@@ -111,8 +111,8 @@ RUN printf '%s\n' \
     '' \
     '[program:uvicorn-playback]' \
     'directory=/app/backend' \
-    'environment=APP_ROLE="playback",RUN_MIGRATIONS="0",SCHEDULER_ENABLED="0",DUAL_PROCESS_PLAYBACK="1",DB_POOL_SIZE="6",DB_MAX_OVERFLOW="10"' \
-    'command=python -m uvicorn app.main:app --host 127.0.0.1 --port 8001' \
+    'environment=APP_ROLE="playback",RUN_MIGRATIONS="0",SCHEDULER_ENABLED="0",DUAL_PROCESS_PLAYBACK="1",DB_POOL_SIZE="10",DB_MAX_OVERFLOW="20",DL2_PLAYBACK_THREADS="64"' \
+    'command=python -m uvicorn app.main:app --host 127.0.0.1 --port 8001 --timeout-keep-alive 75 --backlog 2048' \
     'autostart=true' \
     'autorestart=true' \
     'stdout_logfile=/dev/fd/1' \

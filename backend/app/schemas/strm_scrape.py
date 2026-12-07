@@ -69,6 +69,10 @@ class StrmScrapeRunIn(BaseModel):
     item_ids: list[int] | None = None
     download_images: bool = True
     download_episode_thumbs: bool = False
+    async_mode: bool = False
+    auto_refresh_index: bool = False
+    concurrency: int = Field(default=3, ge=1, le=6)
+    tmdb_qps: float = Field(default=5.0, ge=0.5, le=12.0)
 
 
 class StrmScrapeRematchIn(BaseModel):
@@ -99,11 +103,26 @@ class StrmScrapeCleanOrphansIn(BaseModel):
 
 class StrmScrapeProgressOut(BaseModel):
     running: bool = False
+    paused: bool = False
+    pause_requested: bool = False
+    stopped: bool = False
+    stage: str = "idle"
     total: int = 0
     processed: int = 0
     scraped: int = 0
     skipped: int = 0
     failed: int = 0
+    works_total: int = 0
+    works_done: int = 0
+    percent: int = 0
+    rate_per_sec: float = 0.0
+    eta_seconds: int | None = None
+    elapsed_sec: float = 0.0
+    tmdb_cache_hits: int = 0
+    tmdb_api_calls: int = 0
+    rate_limited_events: int = 0
+    workers: int = 1
+    tmdb_qps: float = 5.0
     current: str = ""
     started_at: str | None = None
     finished_at: str | None = None

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.51.0"
+    "version": "v2.57.2"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -741,7 +741,7 @@
           "dl302"
         ],
         "summary": "Get Dl302 Strm Preview",
-        "description": "P0-2: 只读预览 STRM 目录树（磁盘实有逐层 O(当前层) / 缓存预期 Dry-Run 双视图），DB 阶段按需短会话即释放。",
+        "description": "P0-2 / v2.56.1: 只读预览 STRM 目录树或仅返回各网盘目录缓存状态（accounts_only=true 毫秒返回不触发全库差异扫描）。",
         "operationId": "get_dl302_strm_preview_api_dl302_strm_preview_get",
         "security": [
           {
@@ -792,6 +792,16 @@
               "minimum": 10,
               "default": 100,
               "title": "Limit"
+            }
+          },
+          {
+            "name": "accounts_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Accounts Only"
             }
           }
         ],
@@ -878,6 +888,266 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/DL302StrmRewritePrefixIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl302/strm/migrate/browse-dirs": {
+      "get": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Get Dl302 Strm Migrate Browse Dirs",
+        "description": "只读浏览允许根（/strm、/media、/downloads）内的目录，供跨平台迁移选择源/目标路径（无长 DB 会话）。",
+        "operationId": "get_dl302_strm_migrate_browse_dirs_api_dl302_strm_migrate_browse_dirs_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 1024
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Path"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl302/strm/migrate/preview": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Strm Migrate Preview",
+        "description": "跨平台 STRM 原地改写或本地 NFO/海报导入预演（Dry-Run，零写盘、零删文件，短会话读缓存后立即释放）。",
+        "operationId": "post_dl302_strm_migrate_preview_api_dl302_strm_migrate_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DL302StrmPlatformMigratePreviewIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl302/strm/migrate/jobs": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Strm Migrate Job",
+        "description": "提交后台异步跨平台 STRM 原地改写（保 NFO/海报）或只读本地元数据导入任务。",
+        "operationId": "post_dl302_strm_migrate_job_api_dl302_strm_migrate_jobs_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DL302StrmPlatformMigrateJobIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl302/strm/migrate/jobs/active": {
+      "get": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Get Dl302 Strm Migrate Active Job",
+        "description": "查询当前活动或最近一次跨平台迁移作业进度及可回滚 ZIP 备份列表。",
+        "operationId": "get_dl302_strm_migrate_active_job_api_dl302_strm_migrate_jobs_active_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl302/strm/migrate/jobs/{job_id}/pause": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Strm Migrate Pause",
+        "description": "安全暂停运行中的跨平台 STRM/元数据迁移任务。",
+        "operationId": "post_dl302_strm_migrate_pause_api_dl302_strm_migrate_jobs__job_id__pause_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl302/strm/migrate/rollback": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Strm Migrate Rollback",
+        "description": "从跨平台原地改写自动生成的 ZIP 备份原子还原旧 `.strm` 文件。",
+        "operationId": "post_dl302_strm_migrate_rollback_api_dl302_strm_migrate_rollback_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DL302StrmPlatformMigrateRollbackIn"
               }
             }
           },
@@ -2273,7 +2543,7 @@
           "dl302"
         ],
         "summary": "Post Dl302 Strm Backfill Nfo",
-        "description": "R2-90: 扫描本地 STRM 库并补齐缺失的 movie.nfo / tvshow.nfo / poster.jpg / fanart.jpg。",
+        "description": "R2-90 / v2.52.0: 扫描本地 STRM 库并补齐缺失的 movie.nfo / tvshow.nfo / poster.jpg / fanart.jpg（支持异步后台进度与限速并发）。",
         "operationId": "post_dl302_strm_backfill_nfo_api_dl302_strm_backfill_nfo_post",
         "requestBody": {
           "content": {
@@ -2589,7 +2859,7 @@
           "dl302"
         ],
         "summary": "Get Dl302 Strm Mirror Sidecars Status",
-        "description": "v2.50.0 (B-08/UX-01): 查询伴随元数据镜像后台实时进度与最近执行结果。",
+        "description": "v2.52.1: 查询伴随元数据镜像后台实时进度（含百分比/ETA/当前文件）与最近执行结果。",
         "operationId": "get_dl302_strm_mirror_sidecars_status_api_dl302_strm_mirror_sidecars_status_get",
         "responses": {
           "200": {
@@ -2612,13 +2882,42 @@
         ]
       }
     },
+    "/api/dl302/strm/mirror-sidecars/stop": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Strm Mirror Sidecars Stop",
+        "description": "v2.52.1: 协作式安全停止后台正在执行的伴随元数据镜像任务。",
+        "operationId": "post_dl302_strm_mirror_sidecars_stop_api_dl302_strm_mirror_sidecars_stop_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Dl302 Strm Mirror Sidecars Stop Api Dl302 Strm Mirror Sidecars Stop Post"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
     "/api/dl302/strm/mirror-sidecars": {
       "post": {
         "tags": [
           "dl302"
         ],
         "summary": "Post Dl302 Strm Mirror Sidecars",
-        "description": "v2.50.0 (B-08): 触发 STRM 伴随元数据镜像（dry_run 短会话立即返回；实拉默认后台单飞异步防 50s 超时）。",
+        "description": "v2.52.1: 触发 STRM 伴随元数据镜像（支持类型筛选与本地非空文件保护；实拉默认后台直连限速异步）。",
         "operationId": "post_dl302_strm_mirror_sidecars_api_dl302_strm_mirror_sidecars_post",
         "requestBody": {
           "content": {
@@ -2646,6 +2945,91 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Post Dl302 Strm Mirror Sidecars Api Dl302 Strm Mirror Sidecars Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl302/strm/delete-sync/status": {
+      "get": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Get Dl302 Strm Delete Sync Status",
+        "description": "v2.55.0: 查询全栈「删源即时联动」就绪态（站内 0 秒直推 + 115 实时守护 + Emby/Jellyfin 局部刷新）。",
+        "operationId": "get_dl302_strm_delete_sync_status_api_dl302_strm_delete_sync_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Dl302 Strm Delete Sync Status Api Dl302 Strm Delete Sync Status Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl302/strm/delete-sync/quick-enable": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Strm Delete Sync Quick Enable",
+        "description": "v2.55.0: 一键开启/配置「删源即时联动」（115 实时守护 + 删除同步清理 STRM/空作品目录 + Emby 局部刷新）。",
+        "operationId": "post_dl302_strm_delete_sync_quick_enable_api_dl302_strm_delete_sync_quick_enable_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DL302StrmDeleteSyncQuickEnableIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Dl302 Strm Delete Sync Quick Enable Api Dl302 Strm Delete Sync Quick Enable Post"
                 }
               }
             }
@@ -5071,6 +5455,167 @@
                   },
                   "type": "array",
                   "title": "Response Post Refresh Profiles Api Drive Accounts Refresh Profiles Post"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/drive-accounts/refresh-profiles/async": {
+      "post": {
+        "tags": [
+          "drive-accounts"
+        ],
+        "summary": "Post Refresh Profiles Async",
+        "description": "v2.54.0: 异步批量探测全部或指定网盘账号健康状态与容量，彻底避免数十个账号 504 超时。",
+        "operationId": "post_refresh_profiles_async_api_drive_accounts_refresh_profiles_async_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/drive-accounts/refresh-profiles/status": {
+      "get": {
+        "tags": [
+          "drive-accounts"
+        ],
+        "summary": "Get Refresh Profiles Async Status",
+        "description": "查询后台批量探测进度。",
+        "operationId": "get_refresh_profiles_async_status_api_drive_accounts_refresh_profiles_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/drive-accounts/batch-action": {
+      "post": {
+        "tags": [
+          "drive-accounts"
+        ],
+        "summary": "Post Batch Drive Account Action",
+        "description": "v2.54.0: 数十个网盘账号批量操作（enable/disable/probe/update_routing/delete）。",
+        "operationId": "post_batch_drive_account_action_api_drive_accounts_batch_action_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DriveAccountBatchActionIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/drive-accounts/batch-import": {
+      "post": {
+        "tags": [
+          "drive-accounts"
+        ],
+        "summary": "Post Batch Import Drive Accounts",
+        "description": "v2.54.0: 批量导入多个网盘账号（适合快速接入数十个 115 / 123 账号）。",
+        "operationId": "post_batch_import_drive_accounts_api_drive_accounts_batch_import_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DriveAccountBatchImportIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -11610,7 +12155,7 @@
           "system"
         ],
         "summary": "Get System Overview",
-        "description": "F-068: 聚合系统总览接口（15s 内存缓存，零重网络探活，目标耗时 <300ms）。",
+        "description": "F-068 / P1-R5: 聚合系统总览接口（短会话查库并退出后执行 STRM 轻量审计，15s 内存缓存）。",
         "operationId": "get_system_overview_api_system_overview_get",
         "security": [
           {
@@ -16218,6 +16763,384 @@
             "OAuth2PasswordBearer": []
           }
         ]
+      }
+    },
+    "/api/library-governance/dedup/scan": {
+      "post": {
+        "tags": [
+          "library-governance"
+        ],
+        "summary": "Post Dedup Scan",
+        "description": "只读零云盘 API 扫描网盘重复媒体文件组（默认精确哈希+同体积零误杀）。",
+        "operationId": "post_dedup_scan_api_library_governance_dedup_scan_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DedupScanIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/library-governance/dedup/execute": {
+      "post": {
+        "tags": [
+          "library-governance"
+        ],
+        "summary": "Post Dedup Execute",
+        "description": "提交后台网盘重复去重任务（软删移入回收站 + 0 秒清理 .strm/空目录 + 局部刷新媒体库）。",
+        "operationId": "post_dedup_execute_api_library_governance_dedup_execute_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DedupExecuteIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/library-governance/dedup/jobs/{job_id}": {
+      "get": {
+        "tags": [
+          "library-governance"
+        ],
+        "summary": "Get Dedup Job",
+        "description": "查询网盘重复去重后台任务进度（传 latest 获取最近任务）。",
+        "operationId": "get_dedup_job_api_library_governance_dedup_jobs__job_id__get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/library-governance/dedup/jobs/{job_id}/pause": {
+      "post": {
+        "tags": [
+          "library-governance"
+        ],
+        "summary": "Post Dedup Job Pause",
+        "description": "安全暂停正在运行的网盘重复去重任务。",
+        "operationId": "post_dedup_job_pause_api_library_governance_dedup_jobs__job_id__pause_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/library-governance/bluray/scan": {
+      "post": {
+        "tags": [
+          "library-governance"
+        ],
+        "summary": "Post Bluray Scan",
+        "description": "只读零云盘 API 扫描混在普通电影目录中的蓝光原盘（BDMV 文件夹 + .iso 镜像）。",
+        "operationId": "post_bluray_scan_api_library_governance_bluray_scan_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BlurayScanIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/library-governance/bluray/execute": {
+      "post": {
+        "tags": [
+          "library-governance"
+        ],
+        "summary": "Post Bluray Execute",
+        "description": "提交后台蓝光原盘一键归集任务（原子移动 + 缓存迁移 + STRM 同步 + Emby 局部刷新）。",
+        "operationId": "post_bluray_execute_api_library_governance_bluray_execute_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BlurayExecuteIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/library-governance/bluray/jobs/{job_id}": {
+      "get": {
+        "tags": [
+          "library-governance"
+        ],
+        "summary": "Get Bluray Job",
+        "description": "查询蓝光原盘归集后台任务进度（传 latest 获取最近任务）。",
+        "operationId": "get_bluray_job_api_library_governance_bluray_jobs__job_id__get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/library-governance/bluray/jobs/{job_id}/pause": {
+      "post": {
+        "tags": [
+          "library-governance"
+        ],
+        "summary": "Post Bluray Job Pause",
+        "description": "安全暂停正在运行的蓝光原盘归集任务。",
+        "operationId": "post_bluray_job_pause_api_library_governance_bluray_jobs__job_id__pause_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/library-admin/delete": {
@@ -24182,6 +25105,7 @@
           "dl2-edge"
         ],
         "summary": "Post Dl2 Edge Register",
+        "description": "M-03: 去除 Depends(get_db) 预占连接池，在服务层先限流并只读校验配对码，再执行 DNS 与短会话落库。",
         "operationId": "post_dl2_edge_register_api_dl2_edge_register_post",
         "requestBody": {
           "content": {
@@ -24439,6 +25363,54 @@
         }
       }
     },
+    "/api/dl2/edge/nodes/batch-toggle": {
+      "post": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Post Dl2 Edge Batch Toggle",
+        "description": "edge-v1.1: 批量启用或停用选中的边缘网关节点。",
+        "operationId": "post_dl2_edge_batch_toggle_api_dl2_edge_nodes_batch_toggle_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EdgeBatchToggleIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeBatchToggleOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
     "/api/dl2/edge/nodes/{node_id}/rotate-secret": {
       "post": {
         "tags": [
@@ -24463,6 +25435,23 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EdgeRotateSecretIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -24480,6 +25469,133 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl2/edge/nodes/{node_id}/test-webhook": {
+      "post": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Post Dl2 Edge Test Webhook",
+        "description": "edge-v1.1 / M-05: 切 scoped 短会话依赖释放连接池，纯标量 actor 跨线程安全写审计。",
+        "operationId": "post_dl2_edge_test_webhook_api_dl2_edge_nodes__node_id__test_webhook_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "node_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Node Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeWebhookTestOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl2/edge/invalidate-all": {
+      "post": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Post Dl2 Edge Invalidate All",
+        "description": "edge-v1.1 / M-05: 切 scoped 短会话依赖释放连接池，纯标量 actor 跨线程安全写审计。",
+        "operationId": "post_dl2_edge_invalidate_all_api_dl2_edge_invalidate_all_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EdgeInvalidateAllIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeInvalidateAllOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl2/edge/heartbeat": {
+      "post": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Post Dl2 Edge Heartbeat",
+        "description": "edge-v1.1 / M-04: 先鉴权头与 16 KiB 体积限制再流式读体。",
+        "operationId": "post_dl2_edge_heartbeat_api_dl2_edge_heartbeat_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeHeartbeatOut"
                 }
               }
             }
@@ -27792,6 +28908,161 @@
         ],
         "title": "BatchOverrideOut"
       },
+      "BlurayExecuteIn": {
+        "properties": {
+          "target_dir": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 2,
+            "title": "Target Dir"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BlurayExecuteItemIn"
+            },
+            "type": "array",
+            "maxItems": 300,
+            "minItems": 1,
+            "title": "Items"
+          },
+          "conflict_policy": {
+            "type": "string",
+            "const": "skip",
+            "title": "Conflict Policy",
+            "default": "skip"
+          },
+          "sync_strm": {
+            "type": "boolean",
+            "title": "Sync Strm",
+            "default": true
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "target_dir",
+          "items"
+        ],
+        "title": "BlurayExecuteIn"
+      },
+      "BlurayExecuteItemIn": {
+        "properties": {
+          "account_id": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Account Id"
+          },
+          "source_path": {
+            "type": "string",
+            "maxLength": 1024,
+            "minLength": 2,
+            "title": "Source Path"
+          },
+          "source_fid": {
+            "type": "string",
+            "maxLength": 128,
+            "title": "Source Fid",
+            "default": ""
+          },
+          "move_unit": {
+            "type": "string",
+            "enum": [
+              "dir",
+              "file"
+            ],
+            "title": "Move Unit",
+            "default": "dir"
+          },
+          "dest_parent_dir": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1024
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dest Parent Dir"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Size Bytes",
+            "default": 0
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "account_id",
+          "source_path"
+        ],
+        "title": "BlurayExecuteItemIn"
+      },
+      "BlurayScanIn": {
+        "properties": {
+          "account_id": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Id"
+          },
+          "source_root": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Root",
+            "default": "/"
+          },
+          "target_dir": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 2,
+            "title": "Target Dir",
+            "default": "/媒体库/蓝光原盘"
+          },
+          "include_bdmv": {
+            "type": "boolean",
+            "title": "Include Bdmv",
+            "default": true
+          },
+          "include_iso": {
+            "type": "boolean",
+            "title": "Include Iso",
+            "default": true
+          },
+          "min_iso_size_mb": {
+            "type": "integer",
+            "maximum": 102400.0,
+            "minimum": 50.0,
+            "title": "Min Iso Size Mb",
+            "default": 1024
+          },
+          "limit": {
+            "type": "integer",
+            "maximum": 1000.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "default": 300
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "BlurayScanIn"
+      },
       "BoardPrecheckOut": {
         "properties": {
           "total": {
@@ -29452,6 +30723,28 @@
             "title": "Strm Mirror Sidecars",
             "default": false
           },
+          "strm_sidecar_categories": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "subtitle",
+                "nfo",
+                "artwork"
+              ]
+            },
+            "type": "array",
+            "title": "Strm Sidecar Categories"
+          },
+          "strm_sidecar_max_files": {
+            "type": "integer",
+            "title": "Strm Sidecar Max Files",
+            "default": 200
+          },
+          "strm_sidecar_overwrite_existing": {
+            "type": "boolean",
+            "title": "Strm Sidecar Overwrite Existing",
+            "default": false
+          },
           "strm_auto_refresh_media": {
             "type": "boolean",
             "title": "Strm Auto Refresh Media",
@@ -29494,7 +30787,8 @@
             "enum": [
               "priority",
               "weighted_rr",
-              "smart"
+              "smart",
+              "sticky_ip"
             ],
             "title": "Dl2 Route Strategy",
             "default": "priority"
@@ -29577,6 +30871,17 @@
           },
           "strm_summary": {
             "$ref": "#/components/schemas/DL302StrmSummaryOut"
+          },
+          "strm_rebuild_job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strm Rebuild Job Id"
           },
           "proxy_targets": {
             "items": {
@@ -29749,6 +31054,49 @@
             ],
             "title": "Strm Mirror Sidecars"
           },
+          "strm_sidecar_categories": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "subtitle",
+                    "nfo",
+                    "artwork"
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strm Sidecar Categories"
+          },
+          "strm_sidecar_max_files": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 2000.0,
+                "minimum": 10.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strm Sidecar Max Files"
+          },
+          "strm_sidecar_overwrite_existing": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strm Sidecar Overwrite Existing"
+          },
           "strm_auto_refresh_media": {
             "anyOf": [
               {
@@ -29818,7 +31166,8 @@
                 "enum": [
                   "priority",
                   "weighted_rr",
-                  "smart"
+                  "smart",
+                  "sticky_ip"
                 ]
               },
               {
@@ -30103,6 +31452,25 @@
             "type": "boolean",
             "title": "Sync",
             "default": false
+          },
+          "categories": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Categories"
+          },
+          "overwrite_existing": {
+            "type": "boolean",
+            "title": "Overwrite Existing",
+            "default": false
           }
         },
         "type": "object",
@@ -30186,6 +31554,48 @@
           "account_id"
         ],
         "title": "DL302StrmAccountBreakdownOut"
+      },
+      "DL302StrmDeleteSyncQuickEnableIn": {
+        "properties": {
+          "enable_115_realtime": {
+            "type": "boolean",
+            "title": "Enable 115 Realtime",
+            "default": true
+          },
+          "enable_115_delete_sync": {
+            "type": "boolean",
+            "title": "Enable 115 Delete Sync",
+            "default": true
+          },
+          "interval_seconds": {
+            "type": "integer",
+            "maximum": 120.0,
+            "minimum": 15.0,
+            "title": "Interval Seconds",
+            "default": 30
+          },
+          "enable_auto_refresh_media": {
+            "type": "boolean",
+            "title": "Enable Auto Refresh Media",
+            "default": true
+          },
+          "account_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Ids"
+          }
+        },
+        "type": "object",
+        "title": "DL302StrmDeleteSyncQuickEnableIn"
       },
       "DL302StrmGenerateIn": {
         "properties": {
@@ -30342,6 +31752,250 @@
         },
         "type": "object",
         "title": "DL302StrmHealthCheckIn"
+      },
+      "DL302StrmPlatformMigrateJobIn": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "rewrite_strm",
+              "import_metadata"
+            ],
+            "title": "Mode",
+            "default": "rewrite_strm"
+          },
+          "source_dir": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1024
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Dir"
+          },
+          "target_dir": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1024
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Dir"
+          },
+          "account_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Ids"
+          },
+          "strip_prefix": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strip Prefix"
+          },
+          "prepend_prefix": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prepend Prefix"
+          },
+          "only_matched_strm_dirs": {
+            "type": "boolean",
+            "title": "Only Matched Strm Dirs",
+            "default": true
+          },
+          "overwrite_existing": {
+            "type": "boolean",
+            "title": "Overwrite Existing",
+            "default": false
+          },
+          "transfer_mode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "copy"
+            ],
+            "title": "Transfer Mode",
+            "default": "auto"
+          },
+          "auto_queue_missing_nfo": {
+            "type": "boolean",
+            "title": "Auto Queue Missing Nfo",
+            "default": true
+          },
+          "prune_orphan_strm": {
+            "type": "boolean",
+            "title": "Prune Orphan Strm",
+            "default": false
+          },
+          "backup": {
+            "type": "boolean",
+            "title": "Backup",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "DL302StrmPlatformMigrateJobIn"
+      },
+      "DL302StrmPlatformMigratePreviewIn": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "rewrite_strm",
+              "import_metadata"
+            ],
+            "title": "Mode",
+            "default": "rewrite_strm"
+          },
+          "source_dir": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1024
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Dir"
+          },
+          "target_dir": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1024
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Dir"
+          },
+          "account_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Ids"
+          },
+          "strip_prefix": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strip Prefix"
+          },
+          "prepend_prefix": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prepend Prefix"
+          },
+          "only_matched_strm_dirs": {
+            "type": "boolean",
+            "title": "Only Matched Strm Dirs",
+            "default": true
+          },
+          "overwrite_existing": {
+            "type": "boolean",
+            "title": "Overwrite Existing",
+            "default": false
+          },
+          "transfer_mode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "copy"
+            ],
+            "title": "Transfer Mode",
+            "default": "auto"
+          },
+          "auto_queue_missing_nfo": {
+            "type": "boolean",
+            "title": "Auto Queue Missing Nfo",
+            "default": true
+          },
+          "prune_orphan_strm": {
+            "type": "boolean",
+            "title": "Prune Orphan Strm",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "DL302StrmPlatformMigratePreviewIn"
+      },
+      "DL302StrmPlatformMigrateRollbackIn": {
+        "properties": {
+          "backup_filename": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Backup Filename"
+          },
+          "target_dir": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1024
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Dir"
+          }
+        },
+        "type": "object",
+        "required": [
+          "backup_filename"
+        ],
+        "title": "DL302StrmPlatformMigrateRollbackIn"
       },
       "DL302StrmRewritePrefixIn": {
         "properties": {
@@ -30742,6 +32396,127 @@
           "drive_name"
         ],
         "title": "DL302SupportedDriverOut"
+      },
+      "DedupExecuteGroupIn": {
+        "properties": {
+          "account_id": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Account Id"
+          },
+          "keep_id": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Keep Id"
+          },
+          "delete_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "maxItems": 50,
+            "minItems": 1,
+            "title": "Delete Ids"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "account_id",
+          "keep_id",
+          "delete_ids"
+        ],
+        "title": "DedupExecuteGroupIn"
+      },
+      "DedupExecuteIn": {
+        "properties": {
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/DedupExecuteGroupIn"
+            },
+            "type": "array",
+            "maxItems": 500,
+            "minItems": 1,
+            "title": "Groups"
+          },
+          "sync_strm": {
+            "type": "boolean",
+            "title": "Sync Strm",
+            "default": true
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "groups"
+        ],
+        "title": "DedupExecuteIn"
+      },
+      "DedupScanIn": {
+        "properties": {
+          "account_id": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Id"
+          },
+          "root_path": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Root Path",
+            "default": "/"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "exact_hash",
+              "same_work_same_size",
+              "both"
+            ],
+            "title": "Mode",
+            "default": "exact_hash"
+          },
+          "min_size_mb": {
+            "type": "integer",
+            "maximum": 102400.0,
+            "minimum": 1.0,
+            "title": "Min Size Mb",
+            "default": 50
+          },
+          "keep_strategy": {
+            "type": "string",
+            "enum": [
+              "canonical_path",
+              "oldest",
+              "newest"
+            ],
+            "title": "Keep Strategy",
+            "default": "canonical_path"
+          },
+          "limit_groups": {
+            "type": "integer",
+            "maximum": 1000.0,
+            "minimum": 1.0,
+            "title": "Limit Groups",
+            "default": 200
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "DedupScanIn"
       },
       "DiagnosticModeIn": {
         "properties": {
@@ -31749,6 +33524,203 @@
         "type": "object",
         "title": "Drive115LifeDeltaIn"
       },
+      "DriveAccountBatchActionIn": {
+        "properties": {
+          "account_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Account Ids"
+          },
+          "action": {
+            "type": "string",
+            "maxLength": 32,
+            "minLength": 1,
+            "title": "Action"
+          },
+          "priority": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 999.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Priority"
+          },
+          "dl2_weight": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 100.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dl2 Weight"
+          },
+          "dl2_max_qps": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 50.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dl2 Max Qps"
+          },
+          "dl2_daily_redirect_limit": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 1000000.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dl2 Daily Redirect Limit"
+          },
+          "account_group": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 48
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Group"
+          },
+          "proxy_url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proxy Url"
+          },
+          "clear_proxy": {
+            "type": "boolean",
+            "title": "Clear Proxy",
+            "default": false
+          },
+          "force_delete": {
+            "type": "boolean",
+            "title": "Force Delete",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "account_ids",
+          "action"
+        ],
+        "title": "DriveAccountBatchActionIn"
+      },
+      "DriveAccountBatchImportIn": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DriveAccountBatchImportItemIn"
+            },
+            "type": "array",
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Items"
+          },
+          "skip_existing": {
+            "type": "boolean",
+            "title": "Skip Existing",
+            "default": true
+          },
+          "probe_after_import": {
+            "type": "boolean",
+            "title": "Probe After Import",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "DriveAccountBatchImportIn"
+      },
+      "DriveAccountBatchImportItemIn": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "drive_type": {
+            "type": "string",
+            "maxLength": 32,
+            "minLength": 1,
+            "title": "Drive Type"
+          },
+          "cookie": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16384
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cookie"
+          },
+          "config": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Config"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          },
+          "priority": {
+            "type": "integer",
+            "maximum": 999.0,
+            "minimum": 1.0,
+            "title": "Priority",
+            "default": 100
+          },
+          "capacity_warning_threshold": {
+            "type": "integer",
+            "maximum": 99.0,
+            "minimum": 50.0,
+            "title": "Capacity Warning Threshold",
+            "default": 85
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "drive_type"
+        ],
+        "title": "DriveAccountBatchImportItemIn"
+      },
       "DriveAccountCaptchaSubmitIn": {
         "properties": {
           "code": {
@@ -32311,6 +34283,61 @@
             "title": "Life In Web Fallback",
             "default": false
           },
+          "supports_sign_in": {
+            "type": "boolean",
+            "title": "Supports Sign In",
+            "default": false
+          },
+          "account_group": {
+            "type": "string",
+            "title": "Account Group",
+            "default": ""
+          },
+          "dl2_weight": {
+            "type": "integer",
+            "title": "Dl2 Weight",
+            "default": 100
+          },
+          "dl2_max_qps": {
+            "type": "number",
+            "title": "Dl2 Max Qps",
+            "default": 0.0
+          },
+          "dl2_daily_redirect_limit": {
+            "type": "integer",
+            "title": "Dl2 Daily Redirect Limit",
+            "default": 0
+          },
+          "has_proxy": {
+            "type": "boolean",
+            "title": "Has Proxy",
+            "default": false
+          },
+          "proxy_url_masked": {
+            "type": "string",
+            "title": "Proxy Url Masked",
+            "default": ""
+          },
+          "dl2_in_cooldown": {
+            "type": "boolean",
+            "title": "Dl2 In Cooldown",
+            "default": false
+          },
+          "dl2_cooldown_remaining_s": {
+            "type": "integer",
+            "title": "Dl2 Cooldown Remaining S",
+            "default": 0
+          },
+          "dl2_daily_redirects": {
+            "type": "integer",
+            "title": "Dl2 Daily Redirects",
+            "default": 0
+          },
+          "dl2_quota_exhausted": {
+            "type": "boolean",
+            "title": "Dl2 Quota Exhausted",
+            "default": false
+          },
           "created_at": {
             "type": "string",
             "format": "date-time",
@@ -32358,6 +34385,11 @@
             "type": "boolean",
             "title": "Enabled Only",
             "default": true
+          },
+          "sign_in_enabled": {
+            "type": "boolean",
+            "title": "Sign In Enabled",
+            "default": false
           }
         },
         "type": "object",
@@ -32410,6 +34442,17 @@
               }
             ],
             "title": "Enabled Only"
+          },
+          "sign_in_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sign In Enabled"
           }
         },
         "type": "object",
@@ -33033,6 +35076,16 @@
             "type": "array",
             "title": "Config Fields",
             "default": []
+          },
+          "supports_sign_in": {
+            "type": "boolean",
+            "title": "Supports Sign In",
+            "default": false
+          },
+          "sign_in_note": {
+            "type": "string",
+            "title": "Sign In Note",
+            "default": ""
           }
         },
         "type": "object",
@@ -33042,6 +35095,227 @@
           "class_name"
         ],
         "title": "DriveTypeOut"
+      },
+      "EdgeBatchToggleIn": {
+        "properties": {
+          "node_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Node Ids"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          }
+        },
+        "type": "object",
+        "required": [
+          "node_ids",
+          "enabled"
+        ],
+        "title": "EdgeBatchToggleIn"
+      },
+      "EdgeBatchToggleOut": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "default": true
+          },
+          "updated": {
+            "type": "integer",
+            "title": "Updated"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          }
+        },
+        "type": "object",
+        "required": [
+          "updated",
+          "enabled"
+        ],
+        "title": "EdgeBatchToggleOut"
+      },
+      "EdgeHeartbeatOut": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "default": true
+          },
+          "protocol": {
+            "type": "string",
+            "title": "Protocol",
+            "default": "edge-v1.1"
+          },
+          "node_id": {
+            "type": "string",
+            "title": "Node Id"
+          },
+          "server_ts": {
+            "type": "integer",
+            "title": "Server Ts"
+          },
+          "node_enabled": {
+            "type": "boolean",
+            "title": "Node Enabled",
+            "default": true
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "key_rotation_grace_active": {
+            "type": "boolean",
+            "title": "Key Rotation Grace Active",
+            "default": false
+          },
+          "heartbeat_interval_sec": {
+            "type": "integer",
+            "title": "Heartbeat Interval Sec",
+            "default": 45
+          }
+        },
+        "type": "object",
+        "required": [
+          "node_id",
+          "server_ts",
+          "scope"
+        ],
+        "title": "EdgeHeartbeatOut"
+      },
+      "EdgeInvalidateAllIn": {
+        "properties": {
+          "group_name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Group Name"
+          },
+          "node_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 200,
+            "title": "Node Ids"
+          },
+          "drive": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Drive",
+            "default": ""
+          },
+          "clear_all": {
+            "type": "boolean",
+            "title": "Clear All",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "EdgeInvalidateAllIn"
+      },
+      "EdgeInvalidateAllOut": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "default": true
+          },
+          "sent": {
+            "type": "integer",
+            "title": "Sent"
+          },
+          "failed": {
+            "type": "integer",
+            "title": "Failed"
+          },
+          "skipped": {
+            "type": "integer",
+            "title": "Skipped",
+            "default": 0
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/EdgeInvalidateNodeResult"
+            },
+            "type": "array",
+            "title": "Results"
+          }
+        },
+        "type": "object",
+        "required": [
+          "sent",
+          "failed"
+        ],
+        "title": "EdgeInvalidateAllOut"
+      },
+      "EdgeInvalidateNodeResult": {
+        "properties": {
+          "node_id": {
+            "type": "string",
+            "title": "Node Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "http_status": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Http Status"
+          },
+          "latency_ms": {
+            "type": "integer",
+            "title": "Latency Ms",
+            "default": 0
+          },
+          "evicted": {
+            "type": "integer",
+            "title": "Evicted",
+            "default": 0
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          }
+        },
+        "type": "object",
+        "required": [
+          "node_id",
+          "name",
+          "ok"
+        ],
+        "title": "EdgeInvalidateNodeResult"
       },
       "EdgeNodeCreateIn": {
         "properties": {
@@ -33080,6 +35354,49 @@
               }
             ],
             "title": "Allowed Cidrs"
+          },
+          "group_name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Group Name"
+          },
+          "admin_url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admin Url"
+          },
+          "allowed_drives": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Drives"
+          },
+          "max_resolve_qps": {
+            "type": "integer",
+            "maximum": 10000.0,
+            "minimum": 0.0,
+            "title": "Max Resolve Qps",
+            "default": 0
           },
           "enabled": {
             "type": "boolean",
@@ -33133,6 +35450,44 @@
             ],
             "title": "Allowed Cidrs"
           },
+          "group_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Group Name"
+          },
+          "admin_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admin Url"
+          },
+          "allowed_drives": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Drives"
+          },
+          "max_resolve_qps": {
+            "type": "integer",
+            "title": "Max Resolve Qps",
+            "default": 0
+          },
           "enabled": {
             "type": "boolean",
             "title": "Enabled"
@@ -33144,6 +35499,11 @@
           "secret_status": {
             "type": "string",
             "title": "Secret Status"
+          },
+          "online_status": {
+            "type": "string",
+            "title": "Online Status",
+            "default": "never_connected"
           },
           "last_seen_at": {
             "anyOf": [
@@ -33166,6 +35526,94 @@
               }
             ],
             "title": "Last Ip"
+          },
+          "last_heartbeat_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Heartbeat At"
+          },
+          "heartbeat_meta": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Heartbeat Meta"
+          },
+          "last_webhook_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Webhook At"
+          },
+          "last_webhook_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Webhook Status"
+          },
+          "last_webhook_latency_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Webhook Latency Ms"
+          },
+          "last_webhook_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Webhook Error"
+          },
+          "consecutive_webhook_failures": {
+            "type": "integer",
+            "title": "Consecutive Webhook Failures",
+            "default": 0
+          },
+          "key_rotation_grace_active": {
+            "type": "boolean",
+            "title": "Key Rotation Grace Active",
+            "default": false
+          },
+          "prev_secret_expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prev Secret Expires At"
           },
           "created_at": {
             "type": "string",
@@ -33279,6 +35727,44 @@
             ],
             "title": "Allowed Cidrs"
           },
+          "group_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Group Name"
+          },
+          "admin_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admin Url"
+          },
+          "allowed_drives": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Drives"
+          },
+          "max_resolve_qps": {
+            "type": "integer",
+            "title": "Max Resolve Qps",
+            "default": 0
+          },
           "enabled": {
             "type": "boolean",
             "title": "Enabled"
@@ -33290,6 +35776,11 @@
           "secret_status": {
             "type": "string",
             "title": "Secret Status"
+          },
+          "online_status": {
+            "type": "string",
+            "title": "Online Status",
+            "default": "never_connected"
           },
           "last_seen_at": {
             "anyOf": [
@@ -33312,6 +35803,94 @@
               }
             ],
             "title": "Last Ip"
+          },
+          "last_heartbeat_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Heartbeat At"
+          },
+          "heartbeat_meta": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Heartbeat Meta"
+          },
+          "last_webhook_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Webhook At"
+          },
+          "last_webhook_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Webhook Status"
+          },
+          "last_webhook_latency_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Webhook Latency Ms"
+          },
+          "last_webhook_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Webhook Error"
+          },
+          "consecutive_webhook_failures": {
+            "type": "integer",
+            "title": "Consecutive Webhook Failures",
+            "default": 0
+          },
+          "key_rotation_grace_active": {
+            "type": "boolean",
+            "title": "Key Rotation Grace Active",
+            "default": false
+          },
+          "prev_secret_expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prev Secret Expires At"
           },
           "created_at": {
             "type": "string",
@@ -33386,6 +35965,55 @@
               }
             ],
             "title": "Allowed Cidrs"
+          },
+          "group_name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Group Name"
+          },
+          "admin_url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admin Url"
+          },
+          "allowed_drives": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Drives"
+          },
+          "max_resolve_qps": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 10000.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Resolve Qps"
           },
           "enabled": {
             "anyOf": [
@@ -33511,6 +36139,30 @@
               }
             ],
             "title": "Allowed Cidrs"
+          },
+          "admin_url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admin Url"
+          },
+          "group_name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Group Name"
           }
         },
         "type": "object",
@@ -33568,6 +36220,19 @@
         ],
         "title": "EdgeRegisterOut"
       },
+      "EdgeRotateSecretIn": {
+        "properties": {
+          "grace_seconds": {
+            "type": "integer",
+            "maximum": 3600.0,
+            "minimum": 0.0,
+            "title": "Grace Seconds",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "title": "EdgeRotateSecretIn"
+      },
       "EdgeRotateSecretOut": {
         "properties": {
           "ok": {
@@ -33586,6 +36251,22 @@
           "rotated_at": {
             "type": "string",
             "title": "Rotated At"
+          },
+          "grace_seconds": {
+            "type": "integer",
+            "title": "Grace Seconds",
+            "default": 0
+          },
+          "prev_secret_expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prev Secret Expires At"
           }
         },
         "type": "object",
@@ -33595,6 +36276,66 @@
           "rotated_at"
         ],
         "title": "EdgeRotateSecretOut"
+      },
+      "EdgeWebhookTestOut": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "node_id": {
+            "type": "string",
+            "title": "Node Id"
+          },
+          "webhook_url": {
+            "type": "string",
+            "title": "Webhook Url"
+          },
+          "http_status": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Http Status"
+          },
+          "latency_ms": {
+            "type": "integer",
+            "title": "Latency Ms"
+          },
+          "pong": {
+            "type": "boolean",
+            "title": "Pong",
+            "default": false
+          },
+          "evicted": {
+            "type": "integer",
+            "title": "Evicted",
+            "default": 0
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ok",
+          "node_id",
+          "webhook_url",
+          "latency_ms"
+        ],
+        "title": "EdgeWebhookTestOut"
       },
       "EmbyDriftReconcileIn": {
         "properties": {
@@ -45979,6 +48720,25 @@
             "type": "boolean",
             "title": "Download Episode Thumbs",
             "default": false
+          },
+          "async_mode": {
+            "type": "boolean",
+            "title": "Async Mode",
+            "default": false
+          },
+          "concurrency": {
+            "type": "integer",
+            "maximum": 6.0,
+            "minimum": 1.0,
+            "title": "Concurrency",
+            "default": 3
+          },
+          "tmdb_qps": {
+            "type": "number",
+            "maximum": 12.0,
+            "minimum": 0.5,
+            "title": "Tmdb Qps",
+            "default": 5.0
           }
         },
         "type": "object",
@@ -46285,6 +49045,26 @@
             "title": "Running",
             "default": false
           },
+          "paused": {
+            "type": "boolean",
+            "title": "Paused",
+            "default": false
+          },
+          "pause_requested": {
+            "type": "boolean",
+            "title": "Pause Requested",
+            "default": false
+          },
+          "stopped": {
+            "type": "boolean",
+            "title": "Stopped",
+            "default": false
+          },
+          "stage": {
+            "type": "string",
+            "title": "Stage",
+            "default": "idle"
+          },
           "total": {
             "type": "integer",
             "title": "Total",
@@ -46309,6 +49089,67 @@
             "type": "integer",
             "title": "Failed",
             "default": 0
+          },
+          "works_total": {
+            "type": "integer",
+            "title": "Works Total",
+            "default": 0
+          },
+          "works_done": {
+            "type": "integer",
+            "title": "Works Done",
+            "default": 0
+          },
+          "percent": {
+            "type": "integer",
+            "title": "Percent",
+            "default": 0
+          },
+          "rate_per_sec": {
+            "type": "number",
+            "title": "Rate Per Sec",
+            "default": 0.0
+          },
+          "eta_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Eta Seconds"
+          },
+          "elapsed_sec": {
+            "type": "number",
+            "title": "Elapsed Sec",
+            "default": 0.0
+          },
+          "tmdb_cache_hits": {
+            "type": "integer",
+            "title": "Tmdb Cache Hits",
+            "default": 0
+          },
+          "tmdb_api_calls": {
+            "type": "integer",
+            "title": "Tmdb Api Calls",
+            "default": 0
+          },
+          "rate_limited_events": {
+            "type": "integer",
+            "title": "Rate Limited Events",
+            "default": 0
+          },
+          "workers": {
+            "type": "integer",
+            "title": "Workers",
+            "default": 1
+          },
+          "tmdb_qps": {
+            "type": "number",
+            "title": "Tmdb Qps",
+            "default": 5.0
           },
           "current": {
             "type": "string",
@@ -46480,6 +49321,30 @@
             "type": "boolean",
             "title": "Download Episode Thumbs",
             "default": false
+          },
+          "async_mode": {
+            "type": "boolean",
+            "title": "Async Mode",
+            "default": false
+          },
+          "auto_refresh_index": {
+            "type": "boolean",
+            "title": "Auto Refresh Index",
+            "default": false
+          },
+          "concurrency": {
+            "type": "integer",
+            "maximum": 6.0,
+            "minimum": 1.0,
+            "title": "Concurrency",
+            "default": 3
+          },
+          "tmdb_qps": {
+            "type": "number",
+            "maximum": 12.0,
+            "minimum": 0.5,
+            "title": "Tmdb Qps",
+            "default": 5.0
           }
         },
         "type": "object",

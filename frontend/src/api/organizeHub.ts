@@ -75,10 +75,10 @@ export async function fetchManualOrganizeState() {
   return data
 }
 
-export async function fetchManualOrganizeJob(jobId: string) {
+export async function fetchManualOrganizeJob(jobId: string, signal?: AbortSignal) {
   const { data } = await http.get<ManualOrganizeJobSnapshot>(
     `/organize-hub/manual-organize/jobs/${encodeURIComponent(jobId)}`,
-    SILENT,
+    { ...SILENT, signal },
   )
   return data
 }

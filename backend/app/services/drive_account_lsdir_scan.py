@@ -7,7 +7,7 @@ import threading
 import time
 from collections import deque
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterator
 
@@ -107,7 +107,7 @@ def _resolve_lsdir_scan_max_concurrency() -> int:
     from app.db.session import driver as db_driver
 
     raw = max(1, int(getattr(settings, "drive_account_lsdir_scan_max_concurrency", 2) or 2))
-    is_sqlite = str(getattr(db_driver, "name", "") or "").lower() == "sqlite"
+    is_sqlite = str(getattr(db_driver, "name", "") or "").lower().startswith("sqlite")
     cap = 2 if is_sqlite else 4
     return max(1, min(raw, cap))
 
@@ -265,6 +265,8 @@ _MIN_ADAPTIVE_SCAN_RPS = 0.03
 _CHECKPOINT_SAVE_INTERVAL = 100
 _MAX_CONSECUTIVE_DIR_FAILURES = 5
 _LSDIR_RETRY_BACKOFFS: tuple[float, ...] = (3.0, 10.0, 25.0)
+_DEAD_LETTER_RECOVERY_ROUNDS = 2
+_DEAD_LETTER_COOLDOWNS: tuple[float, ...] = (10.0, 20.0)
 
 _account_pause_lock = threading.Lock()
 _account_pause_events: dict[int, threading.Event] = {}
@@ -413,12 +415,20 @@ def _is_local_db_error(exc: BaseException | None) -> bool:
 
 def _persist_with_local_db_backoff(fn, *, is_paused, delays: tuple[float, ...]):
     """写库带本地 DB 异常短退避重试；耗尽后包装为 _LocalDbPersistError，避免被外层误判为网盘限流。"""
+    from sqlalchemy.exc import DataError, IntegrityError
+
     for idx in range(len(delays) + 1):
         try:
             return _with_lock_retry(fn)
         except Exception as exc:
             if not _is_local_db_error(exc):
                 raise
+            # v2.55.0 / M-19: 确定性唯一键约束冲突或超长数据错误（MySQL 1062 / 1406）立即快速失败，绝不盲目退避或重复打网盘
+            cause = getattr(exc, "__cause__", None)
+            if isinstance(exc, (IntegrityError, DataError)) or isinstance(cause, (IntegrityError, DataError)):
+                err = _LocalDbPersistError(f"local db deterministic error: {exc}")
+                setattr(err, "deterministic", True)
+                raise err from exc
             if idx >= len(delays) or is_paused():
                 raise _LocalDbPersistError(f"local db persist failed: {exc}") from exc
             logger.warning(
@@ -512,6 +522,8 @@ class ScanStats:
     scanned_dirs: int = 0
     cached_items: int = 0
     failed_dirs: int = 0
+    failed_dir_paths: list[str] = field(default_factory=list)
+    recovered_failed_dirs: int = 0
     resumed_from_checkpoint: bool = False
     resume_partial: bool = False
     visited_total: int = 0
@@ -555,6 +567,11 @@ def scan_is_complete(
                     or bool(cp.get("queue_shards"))
                 ):
                     return False
+        if str(drive_type).strip().lower() == "115":
+            from app.services.drive_account_lsdir_static_state import list_115_flat_checkpoints
+
+            if list_115_flat_checkpoints(int(account_id)):
+                return False
     return True
 
 
@@ -2100,7 +2117,8 @@ def _refresh_account_paths(
     from app.services.lsdir_engine.profiles import resolve_effective_scan_settings
 
     adapter_cfg = getattr(adapter, "config", None) if adapter is not None else None
-    is_sqlite_db = str(getattr(db_driver, "name", "") or "").lower() == "sqlite"
+    # M-19: SQLAlchemy 驱动名为 "sqlite3" 而非 "sqlite"，用 startswith("sqlite") 对齐
+    is_sqlite_db = str(getattr(db_driver, "name", "") or "").lower().startswith("sqlite")
     eff_scan = resolve_effective_scan_settings(
         drive_type,
         runtime_config=adapter_cfg if isinstance(adapter_cfg, dict) else None,
@@ -2228,6 +2246,42 @@ def _refresh_account_paths(
                         stats.resume_partial,
                     )
                     continue
+        elif normalized_spec.recursive and not resumed_lsdir_base:
+            # P1-R9 (M-18): strm_scan_path != cache_base_path 的自定义递归目标同样加载未完成断点续扫
+            custom_sig = str(lsdir_signature or static_signature or "") or None
+            cp = load_lsdir_scan_checkpoint(
+                int(account_id),
+                str(drive_type or ""),
+                base_path=normalized_spec.full_path,
+                signature=custom_sig,
+            )
+            if cp is not None:
+                restored_q = _deserialize_queue_from_checkpoint(cp.get("pending_queue") or [])
+                if restored_q:
+                    mark_lsdir_scan_running(
+                        int(account_id),
+                        str(drive_type or ""),
+                        base_path=normalized_spec.full_path,
+                        signature=custom_sig,
+                    )
+                    queue.extend(restored_q)
+                    for item in cp.get("visited_keys") or []:
+                        if isinstance(item, (list, tuple)) and len(item) == 2:
+                            visited_paths[(str(item[0]), bool(item[1]))] = None
+                    resumed_lsdir_base = normalized_spec.full_path
+                    stats.resumed_from_checkpoint = True
+                    stats.visited_total = int(cp.get("visited_total") or len(visited_paths))
+                    if bool(cp.get("truncated")):
+                        stats.resume_partial = True
+                    logger.info(
+                        "drive account custom recursive lsdir scan resumed from checkpoint account_id=%s drive_type=%s base_path=%s pending=%s visited=%s",
+                        account_id,
+                        drive_type,
+                        normalized_spec.full_path,
+                        len(restored_q),
+                        len(visited_paths),
+                    )
+                    continue
         fid = _resolve_dir_fid(adapter, normalized_path)
         if not fid:
             def _delete_missing_subtree() -> None:
@@ -2272,6 +2326,8 @@ def _refresh_account_paths(
             cancel_event=cancel_event,
             progress_hook=progress_hook,
         ):
+            if stats.paused:
+                break
             continue
         if _try_115_fast_flat_prefill(
             account_id=int(account_id),
@@ -2284,8 +2340,36 @@ def _refresh_account_paths(
             cancel_event=cancel_event,
             progress_hook=progress_hook,
         ):
+            if stats.paused:
+                break
             continue
         queue.append((fid, normalized_spec))
+
+    if stats.paused:
+        # B-09: 极速预扫（115 扁平 / 百度 listall）阶段暂停时绝不继续跑后续目标或落盘 completed，必须明确写入 paused 状态
+        paused_base = (
+            cache_base_path
+            if (lsdir_targets and cache_base_path)
+            else (
+                static_targets[0].full_path
+                if static_targets
+                else (target_paths[0].full_path if target_paths else "/")
+            )
+        )
+        paused_sig = (
+            str(lsdir_signature or "") or None
+            if (lsdir_targets and cache_base_path)
+            else (str(static_signature or "") or None)
+        )
+        mark_lsdir_scan_paused(
+            int(account_id),
+            str(drive_type or ""),
+            base_path=paused_base,
+            signature=paused_sig,
+        )
+        stats.pending_dirs = max(1, len(queue))
+        stats.final_rps = round(current_rps, 3)
+        return stats
 
     testing_fast = os.getenv("XXM_TESTING") == "1"
     backoffs = (0.01, 0.02, 0.03) if testing_fast else _LSDIR_RETRY_BACKOFFS
@@ -2304,16 +2388,47 @@ def _refresh_account_paths(
             "visited_keys": [[k[0], k[1]] for k in visited_paths],
         }
 
+    # M-18: 当 strm_sync 递归扫描自定义 strm_scan_path（!= cache_base_path）时，同样跟踪可断点续扫的递归根路径
+    recursive_fallback_targets = [
+        TargetPathSpec(
+            full_path=_normalize_parent_path(sp.full_path),
+            recursive=bool(sp.recursive),
+            is_static=bool(sp.is_static),
+            excluded_subtrees=tuple(sp.excluded_subtrees),
+        )
+        for sp in target_paths
+        if bool(sp.recursive) and not is_path_excluded(_normalize_parent_path(sp.full_path), sp.excluded_subtrees)
+    ]
     checkpoint_base_path = (
         cache_base_path
         if (lsdir_targets and cache_base_path)
-        else (static_targets[0].full_path if (static_targets and static_targets[0].recursive) else None)
+        else (
+            static_targets[0].full_path
+            if (static_targets and static_targets[0].recursive)
+            else (recursive_fallback_targets[0].full_path if recursive_fallback_targets else None)
+        )
     )
     checkpoint_signature = (
         str(lsdir_signature or "") or None
         if (lsdir_targets and cache_base_path)
-        else (str(static_signature or "") or None)
+        else (
+            str(static_signature or "") or None
+            if (static_targets and static_targets[0].recursive)
+            else (str(lsdir_signature or static_signature or "") or None)
+        )
     )
+    fallback_tracked_recursive = bool(
+        not lsdir_targets
+        and not (static_targets and static_targets[0].recursive)
+        and checkpoint_base_path
+    )
+    if fallback_tracked_recursive and checkpoint_base_path:
+        mark_lsdir_scan_running(
+            int(account_id),
+            str(drive_type or ""),
+            base_path=checkpoint_base_path,
+            signature=checkpoint_signature,
+        )
 
     def _persist_checkpoint_if_full() -> dict[str, Any] | None:
         if not checkpoint_base_path or not queue:
@@ -2386,7 +2501,55 @@ def _refresh_account_paths(
             if stats.scanned_dirs % _CHECKPOINT_SAVE_INTERVAL == 0:
                 _persist_checkpoint_if_full()
 
-    def _flush_batch_buffer(*, force: bool = False) -> bool:
+    dead_letter_dirs: list[tuple[str, TargetPathSpec, tuple[str, bool], str]] = []
+    dead_letter_round = 0
+    dead_letter_active_keys: set[tuple[str, bool]] = set()
+    final_failed_queue: deque[tuple[str, TargetPathSpec]] = deque()
+
+    def _restore_in_flight_to_queue(
+        *,
+        extra_items: list[tuple[str, TargetPathSpec, tuple[str, bool]]] | None = None,
+    ) -> None:
+        """M-18: 暂停、熔断或本地 DB 连续失败中止前，统一把未落盘缓冲/波次剩余/dead_letter_dirs/终态失败目录回填队头，防断点漏目录。"""
+        if extra_items:
+            for e_fid, e_spec, e_vkey in reversed(extra_items):
+                visited_paths.pop(e_vkey, None)
+                queue.appendleft((str(e_fid), e_spec))
+        if dead_letter_dirs:
+            for dl_fid, dl_spec, dl_vkey, _dl_err in reversed(dead_letter_dirs):
+                visited_paths.pop(dl_vkey, None)
+                queue.appendleft((str(dl_fid), dl_spec))
+            dead_letter_dirs.clear()
+        if final_failed_queue:
+            for ff_fid, ff_spec in reversed(list(final_failed_queue)):
+                visited_paths.pop((str(ff_fid), bool(ff_spec.is_static)), None)
+                queue.appendleft((str(ff_fid), ff_spec))
+            final_failed_queue.clear()
+
+    def _record_terminal_failed_dir(pfid_val: str, sp_val: TargetPathSpec, err_obj: Exception | str) -> None:
+        stats.failed_dirs += 1
+        p_norm = str(sp_val.full_path or "").strip()
+        if p_norm and p_norm not in stats.failed_dir_paths and len(stats.failed_dir_paths) < 50:
+            stats.failed_dir_paths.append(p_norm)
+        # 必须从 visited_paths 移除顽固失败目录，确保下次点击「一键补扫遗漏」从断点续扫时不会将其误判为已访问而跳过
+        visited_paths.pop((str(pfid_val), bool(sp_val.is_static)), None)
+        final_failed_queue.append((str(pfid_val), sp_val))
+        logger.warning(
+            "lsdir scan terminal failed dir account_id=%s drive_type=%s fid=%s path=%s failed_dirs=%s round=%s err=%s",
+            account_id,
+            drive_type,
+            pfid_val,
+            p_norm,
+            stats.failed_dirs,
+            dead_letter_round,
+            err_obj,
+        )
+
+    def _flush_batch_buffer(
+        *,
+        force: bool = False,
+        extra_unprocessed: list[tuple[str, TargetPathSpec, tuple[str, bool]]] | None = None,
+    ) -> bool:
         """提交当前攒批目录；成功返回 True，本地 DB 失败后按规则重排并视阈值决定是否中止。"""
         nonlocal local_db_consecutive
         if len(batch_buffer) == 0:
@@ -2414,7 +2577,7 @@ def _refresh_account_paths(
             return True
         except _LocalDbPersistError as db_exc:
             # 批量写失败时降级为逐目录落盘以精确隔离问题目录，绝不丢数据
-            for entry in pending_entries:
+            for entry_idx, entry in enumerate(pending_entries):
                 single_pruned: set[str] = set()
                 try:
                     one_persisted = _persist_with_local_db_backoff(
@@ -2431,10 +2594,19 @@ def _refresh_account_paths(
                     )
                     _enqueue_children_and_update_stats(one_persisted, single_pruned)
                 except _LocalDbPersistError as single_exc:
+                    # M-19: 确定性 DB 约束/超长数据异常不重排打网盘，直接记为终态失败目录
+                    if bool(getattr(single_exc, "deterministic", False)):
+                        _record_terminal_failed_dir(entry.parent_fid, entry.spec, single_exc)
+                        continue
                     local_db_consecutive += 1
                     if local_db_consecutive >= _MAX_CONSECUTIVE_LOCAL_DB_FAILURES:
-                        visited_paths.pop(entry.visited_key, None)
-                        queue.appendleft((entry.parent_fid, entry.spec))
+                        remaining_batch = [
+                            (rem_e.parent_fid, rem_e.spec, rem_e.visited_key)
+                            for rem_e in pending_entries[entry_idx:]
+                        ]
+                        if extra_unprocessed:
+                            remaining_batch.extend(extra_unprocessed)
+                        _restore_in_flight_to_queue(extra_items=remaining_batch)
                         if checkpoint_base_path:
                             saved_state = save_lsdir_scan_checkpoint(
                                 int(account_id),
@@ -2473,14 +2645,7 @@ def _refresh_account_paths(
                             single_exc,
                         )
                     else:
-                        stats.failed_dirs += 1
-                        logger.warning(
-                            "lsdir scan local db failure, give up dir account_id=%s path=%s failed_dirs=%s err=%s",
-                            account_id,
-                            entry.parent_path,
-                            stats.failed_dirs,
-                            single_exc,
-                        )
+                        _record_terminal_failed_dir(entry.parent_fid, entry.spec, single_exc)
             return True
 
     def _handle_manual_pause() -> ScanStats:
@@ -2489,6 +2654,7 @@ def _refresh_account_paths(
                 _flush_batch_buffer(force=True)
             except Exception as flush_exc:
                 logger.warning("lsdir scan flush before pause failed account_id=%s err=%s", account_id, flush_exc)
+        _restore_in_flight_to_queue()
         stats.paused = True
         stats.pending_dirs = len(queue)
         stats.final_rps = round(current_rps, 3)
@@ -2511,11 +2677,44 @@ def _refresh_account_paths(
         )
         return stats
 
-    while queue or len(batch_buffer) > 0:
+    while queue or len(batch_buffer) > 0 or (dead_letter_dirs and dead_letter_round < _DEAD_LETTER_RECOVERY_ROUNDS):
         if _is_pause_requested(account_id, cancel_event):
+            if dead_letter_dirs:
+                for dl_fid, dl_spec, dl_vkey, _dl_err in reversed(dead_letter_dirs):
+                    visited_paths.pop(dl_vkey, None)
+                    queue.appendleft((dl_fid, dl_spec))
+                dead_letter_dirs.clear()
             return _handle_manual_pause()
-        if not queue:
+        if not queue and len(batch_buffer) > 0:
             _flush_batch_buffer(force=True)
+            continue
+        if not queue and dead_letter_dirs and dead_letter_round < _DEAD_LETTER_RECOVERY_ROUNDS:
+            dead_letter_round += 1
+            retry_batch = list(dead_letter_dirs)
+            dead_letter_dirs.clear()
+            cooldown_sec = 0.0 if testing_fast else _DEAD_LETTER_COOLDOWNS[min(dead_letter_round - 1, len(_DEAD_LETTER_COOLDOWNS) - 1)]
+            logger.info(
+                "lsdir scan end-of-scan dead-letter recovery round=%d/%d dirs=%d cooldown=%.1fs account_id=%s",
+                dead_letter_round,
+                _DEAD_LETTER_RECOVERY_ROUNDS,
+                len(retry_batch),
+                cooldown_sec,
+                account_id,
+            )
+            if cooldown_sec > 0.0:
+                sleep_end = time.monotonic() + cooldown_sec
+                while time.monotonic() < sleep_end:
+                    if _is_pause_requested(account_id, cancel_event):
+                        for dl_fid, dl_spec, dl_vkey, _dl_err in reversed(retry_batch):
+                            visited_paths.pop(dl_vkey, None)
+                            queue.appendleft((dl_fid, dl_spec))
+                        return _handle_manual_pause()
+                    time.sleep(min(0.25, max(0.0, sleep_end - time.monotonic())))
+            for dl_fid, dl_spec, dl_vkey, _dl_err in retry_batch:
+                visited_paths.pop(dl_vkey, None)
+                dead_letter_active_keys.add(dl_vkey)
+                queue.append((dl_fid, dl_spec))
+            consecutive_failures = 0
             continue
 
         # 组波拉取：多并发网盘（如天翼 3 并发 / 123 双并发）并行拉取一波，单并发盘（115/夸克/阿里）直接取 1 个零额外线程
@@ -2546,12 +2745,14 @@ def _refresh_account_paths(
             testing_fast=testing_fast,
         )
 
-        # 若波次中任意目录因暂停中断，将未处理目录放回队头并安全暂停
+        # 若波次中任意目录因暂停中断，将未处理目录与 dead_letter_dirs 统一放回队头并安全暂停
         for idx_o, outcome in enumerate(outcomes):
             if outcome.paused:
-                for rem_o in reversed(outcomes[idx_o:]):
-                    visited_paths.pop(rem_o.visited_key, None)
-                    queue.appendleft((rem_o.parent_fid, rem_o.spec))
+                rem_extra = [
+                    (rem_o.parent_fid, rem_o.spec, rem_o.visited_key)
+                    for rem_o in outcomes[idx_o:]
+                ]
+                _restore_in_flight_to_queue(extra_items=rem_extra)
                 return _handle_manual_pause()
 
             parent_fid = outcome.parent_fid
@@ -2589,6 +2790,9 @@ def _refresh_account_paths(
 
             if outcome.error is None and outcome.raw_items is not None:
                 consecutive_failures = 0
+                if visited_key in dead_letter_active_keys:
+                    dead_letter_active_keys.discard(visited_key)
+                    stats.recovered_failed_dirs += 1
                 current_rps = scan_pacer.current_rps
                 batch_buffer.add(
                     PendingDirPersist(
@@ -2601,7 +2805,11 @@ def _refresh_account_paths(
                     )
                 )
                 if batch_buffer.should_flush():
-                    _flush_batch_buffer(force=True)
+                    sibling_rem = [
+                        (rem_o.parent_fid, rem_o.spec, rem_o.visited_key)
+                        for rem_o in outcomes[idx_o + 1 :]
+                    ]
+                    _flush_batch_buffer(force=True, extra_unprocessed=sibling_rem)
                 continue
 
             # 发生错误：在协调器线程执行结构化错误分类、重试与退避（带 auth 续期锁）
@@ -2737,8 +2945,11 @@ def _refresh_account_paths(
                     sleep_end = time.monotonic() + delay
                     while time.monotonic() < sleep_end:
                         if _is_pause_requested(account_id, cancel_event):
-                            visited_paths.pop(visited_key, None)
-                            queue.appendleft((parent_fid, spec))
+                            rem_extra = [
+                                (rem_o.parent_fid, rem_o.spec, rem_o.visited_key)
+                                for rem_o in outcomes[idx_o:]
+                            ]
+                            _restore_in_flight_to_queue(extra_items=rem_extra)
                             return _handle_manual_pause()
                         time.sleep(min(0.2, max(0.0, sleep_end - time.monotonic())))
                     retry_out = fetch_dir_wave(
@@ -2755,8 +2966,11 @@ def _refresh_account_paths(
                         testing_fast=testing_fast,
                     )[0]
                     if retry_out.paused:
-                        visited_paths.pop(visited_key, None)
-                        queue.appendleft((parent_fid, spec))
+                        rem_extra = [
+                            (rem_o.parent_fid, rem_o.spec, rem_o.visited_key)
+                            for rem_o in outcomes[idx_o:]
+                        ]
+                        _restore_in_flight_to_queue(extra_items=rem_extra)
                         return _handle_manual_pause()
                     if retry_out.error is None and retry_out.raw_items is not None:
                         recovered_items = retry_out.raw_items
@@ -2769,6 +2983,9 @@ def _refresh_account_paths(
 
             if dir_exc is None and recovered_items is not None:
                 consecutive_failures = 0
+                if visited_key in dead_letter_active_keys:
+                    dead_letter_active_keys.discard(visited_key)
+                    stats.recovered_failed_dirs += 1
                 batch_buffer.add(
                     PendingDirPersist(
                         parent_fid=str(parent_fid),
@@ -2780,13 +2997,21 @@ def _refresh_account_paths(
                     )
                 )
                 if batch_buffer.should_flush():
-                    _flush_batch_buffer(force=True)
+                    sibling_rem = [
+                        (rem_o.parent_fid, rem_o.spec, rem_o.visited_key)
+                        for rem_o in outcomes[idx_o + 1 :]
+                    ]
+                    _flush_batch_buffer(force=True, extra_unprocessed=sibling_rem)
                 continue
 
             if dir_exc is not None:
                 # 先把前面已拉到的健康批次落库，再做中止/跳过判断
                 if len(batch_buffer) > 0:
-                    _flush_batch_buffer(force=True)
+                    sibling_rem_err = [
+                        (rem_o.parent_fid, rem_o.spec, rem_o.visited_key)
+                        for rem_o in outcomes[idx_o:]
+                    ]
+                    _flush_batch_buffer(force=True, extra_unprocessed=sibling_rem_err)
                 consecutive_failures += 1
                 is_root_first_fail = (
                     stats.scanned_dirs == 0
@@ -2799,8 +3024,11 @@ def _refresh_account_paths(
                     or is_root_first_fail
                 )
                 if must_abort:
-                    visited_paths.pop(visited_key, None)
-                    queue.appendleft((parent_fid, spec))
+                    rem_extra = [
+                        (rem_o.parent_fid, rem_o.spec, rem_o.visited_key)
+                        for rem_o in outcomes[idx_o:]
+                    ]
+                    _restore_in_flight_to_queue(extra_items=rem_extra)
                     if checkpoint_base_path:
                         saved_state = save_lsdir_scan_checkpoint(
                             int(account_id),
@@ -2834,23 +3062,45 @@ def _refresh_account_paths(
                         f"refresh directory failed fid={parent_fid} path={parent_path}: {dir_exc}",
                     ) from dir_exc
 
-                stats.failed_dirs += 1
-                logger.warning(
-                    "lsdir scan skipped failed dir account_id=%s drive_type=%s fid=%s path=%s failed_dirs=%s consecutive=%s err=%s",
-                    account_id,
-                    drive_type,
-                    parent_fid,
-                    parent_path,
-                    stats.failed_dirs,
-                    consecutive_failures,
-                    dir_exc,
-                )
+                if dead_letter_round < _DEAD_LETTER_RECOVERY_ROUNDS:
+                    dead_letter_dirs.append((str(parent_fid), spec, visited_key, str(dir_exc)))
+                    logger.warning(
+                        "lsdir scan queued failed dir for end-of-scan recovery account_id=%s drive_type=%s fid=%s path=%s pending_recovery=%s consecutive=%s err=%s",
+                        account_id,
+                        drive_type,
+                        parent_fid,
+                        parent_path,
+                        len(dead_letter_dirs),
+                        consecutive_failures,
+                        dir_exc,
+                    )
+                else:
+                    _record_terminal_failed_dir(str(parent_fid), spec, dir_exc)
 
     if len(batch_buffer) > 0:
         _flush_batch_buffer(force=True)
 
+    # 若经两轮回炉后仍有顽固遗漏目录，将其单独保存为精准断点队列（下次一键仅补扫这些遗漏目录，无需重扫全盘）
+    terminal_failed_checkpoint: dict[str, Any] | None = None
+    if final_failed_queue and checkpoint_base_path:
+        saved_failed = save_lsdir_scan_checkpoint(
+            int(account_id),
+            str(drive_type or ""),
+            base_path=checkpoint_base_path,
+            signature=checkpoint_signature,
+            pending_queue=_serialize_queue_for_checkpoint(final_failed_queue),
+            visited_keys=[[k[0], k[1]] for k in visited_paths],
+            scanned_dirs=stats.scanned_dirs,
+            cached_items=stats.cached_items,
+            failed_dirs=stats.failed_dirs,
+        )
+        if isinstance(saved_failed, dict):
+            terminal_failed_checkpoint = saved_failed.get("checkpoint")
+        stats.pending_dirs = len(final_failed_queue)
+    else:
+        stats.pending_dirs = 0
+
     stats.final_rps = round(current_rps, 3)
-    stats.pending_dirs = 0
     if aba_dirty_dirs:
         # P1-3 (M-11): 避免把全路径误传为 relative_dir_paths 拼出双前缀死路径；统一以 savepath="/" + 去前导 "/" 相对路径补刷
         clean_aba = [_normalize_parent_path(p) for p in aba_dirty_dirs[:32] if str(p or "").strip()]
@@ -2869,6 +3119,18 @@ def _refresh_account_paths(
                         "include_static_base": False,
                     }
                 )
+    if stats.paused:
+        paused_base = (
+            checkpoint_base_path
+            or (lsdir_targets[0].full_path if lsdir_targets else (static_targets[0].full_path if static_targets else "/"))
+        )
+        mark_lsdir_scan_paused(
+            int(account_id),
+            str(drive_type or ""),
+            base_path=paused_base,
+            signature=checkpoint_signature,
+        )
+        return stats
     for spec in static_targets:
         if stats.failed_dirs == 0:
             mark_static_scan_completed(
@@ -2907,7 +3169,33 @@ def _refresh_account_paths(
                 base_path=spec.full_path,
                 signature=str(lsdir_signature or "") or None,
                 error=f"partial_scan_failed_dirs={stats.failed_dirs}",
+                checkpoint=terminal_failed_checkpoint,
             )
+    if fallback_tracked_recursive and checkpoint_base_path:
+        if stats.failed_dirs == 0:
+            mark_lsdir_scan_completed(
+                int(account_id),
+                str(drive_type or ""),
+                base_path=checkpoint_base_path,
+                signature=checkpoint_signature,
+            )
+        else:
+            mark_lsdir_scan_failed(
+                int(account_id),
+                str(drive_type or ""),
+                base_path=checkpoint_base_path,
+                signature=checkpoint_signature,
+                error=f"partial_scan_failed_dirs={stats.failed_dirs}",
+                checkpoint=terminal_failed_checkpoint,
+            )
+
+    # M-17: 扫盘完成后主动失效本账号 STRM 预览媒体计数缓存（清掉扫盘期 is_approx 近似值）
+    try:
+        from app.services.dl302_strm_parts.preview import invalidate_account_media_count_cache
+
+        invalidate_account_media_count_cache(int(account_id))
+    except Exception as inv_exc:
+        logger.debug("invalidate account media count cache skipped account_id=%s err=%s", account_id, inv_exc)
 
     return stats
 

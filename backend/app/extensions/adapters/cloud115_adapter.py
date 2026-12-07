@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import base64
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -415,6 +416,11 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             "default_transfer_dir",
             "default_media_root_dir",
             "strm_output_subdir",
+            "proxy_url",
+            "dl2_weight",
+            "dl2_max_qps",
+            "dl2_daily_redirect_limit",
+            "account_group",
         }
     )
 
@@ -999,8 +1005,15 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                     token = new_tok
                     continue
             if not isinstance(payload, dict) or not payload.get("state"):
+                http_status = int(getattr(resp, "status_code", 0) or 0)
+                biz_code = (
+                    (payload.get("code") or payload.get("errno") or payload.get("errNo"))
+                    if isinstance(payload, dict)
+                    else None
+                )
                 err_msg = str((payload or {}).get("message") or (payload or {}).get("error") or "115 OpenAPI downurl 返回失败")
-                raise RuntimeError(err_msg)
+                # M-13: 将 HTTP 状态码与业务错误码编入异常文本，确保 405/429 命中 _is_115_risk_or_ratelimit 绝不二次回退 Web
+                raise RuntimeError(f"115 OpenAPI downurl 失败 (http={http_status}, code={biz_code}): {err_msg}")
             data_obj = payload.get("data")
             if isinstance(data_obj, dict):
                 if "url" in data_obj:
@@ -1068,36 +1081,102 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         except Exception as exc:
             return {"ok": False, "error": f"设置 115 生活事件开关失败: {exc}"}
 
-    def get_dir_path_by_cid(self, cid: str) -> Optional[Dict[str, Any]]:
-        """v2.48.1: 通过单次轻量 `/files?cid=<cid>&limit=1` 读取响应 `path` 面包屑反查任意目录完整路径与祖先链。"""
+    @staticmethod
+    def _sleep_cancelable(seconds: float, cancel_event: Any = None) -> bool:
+        """可中断退避等待；被取消返回 True，正常到期返回 False。"""
+        delay = max(0.0, float(seconds or 0.0))
+        if delay <= 0.0 or os.getenv("XXM_TESTING") == "1":
+            return bool(cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set())
+        deadline = time.monotonic() + delay
+        while True:
+            if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
+                return True
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return False
+            time.sleep(min(0.2, rem))
+
+    @staticmethod
+    def _is_transient_115_failure(data: Any, status_code: int = 200) -> bool:
+        """区分 115 瞬时 502/503/504/429/网络限流 与 不可重试的 Auth/风控/NotFound。"""
+        from app.extensions.runtime.drive_op import DriveErrorKind, classify_drive_error
+
+        if int(status_code or 200) in (408, 425, 429, 500, 502, 503, 504):
+            return True
+        if not isinstance(data, dict):
+            return True
+        err_code = int(data.get("errNo") or data.get("errno") or data.get("code") or 0)
+        err_msg = str(data.get("error") or data.get("message") or "").strip()
+        if err_code in (429, 500, 502, 503, 504):
+            return True
+        # 20130827 由调用方切换 order 字段处理，不走通用退避
+        if err_code == 20130827:
+            return False
+        classified = classify_drive_error(RuntimeError(f"code={err_code} {err_msg}"), drive_type="115")
+        if classified.kind in (DriveErrorKind.AUTH, DriveErrorKind.RISK_CONTROL, DriveErrorKind.NOT_FOUND):
+            return False
+        return classified.kind in (DriveErrorKind.TRANSIENT, DriveErrorKind.RATE_LIMIT)
+
+    def get_dir_path_by_cid(self, cid: str, *, cancel_event: Any = None) -> Optional[Dict[str, Any]]:
+        """v2.48.1 / v2.53.0: 通过单次轻量 `/files?cid=<cid>&limit=1` 读取响应 `path` 面包屑反查任意目录完整路径与祖先链（内置 502/断连退避重试）。"""
         cid_s = str(cid or "").strip()
         if not cid_s or cid_s == "0":
             return {"cid": "0", "path": "/", "ancestors": [("0", "/")]}
         if not self._has_web_cookie():
             return None
-        try:
-            resp = self._request(
-                self.auth_session,
-                "GET",
-                f"{self.API_URL}/files",
-                params={
-                    "aid": 1,
-                    "cid": cid_s,
-                    "limit": 1,
-                    "offset": 0,
-                    "show_dir": 1,
-                    "format": "json",
-                    "record_open_time": 0,
-                },
-                timeout=(10, 15),
-            )
-            data = self._safe_json(resp)
-            if not isinstance(data, dict) or not data.get("state"):
+        from app.extensions.runtime.drive_op import is_115_risk_dir_name
+
+        retry_backoffs = (1.2, 3.0, 6.5)
+        for attempt in range(len(retry_backoffs) + 1):
+            if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
                 return None
+            try:
+                resp = self._request(
+                    self.auth_session,
+                    "GET",
+                    f"{self.API_URL}/files",
+                    params={
+                        "aid": 1,
+                        "cid": cid_s,
+                        "limit": 1,
+                        "offset": 0,
+                        "show_dir": 1,
+                        "format": "json",
+                        "record_open_time": 0,
+                    },
+                    timeout=(10, 15),
+                )
+                status_code = int(getattr(resp, "status_code", 200) or 200)
+                data = self._safe_json(resp)
+            except Exception as exc:
+                if attempt < len(retry_backoffs):
+                    delay = retry_backoffs[attempt] + random.uniform(0.15, 0.55)
+                    logger.warning("[115] get_dir_path_by_cid(%s) 网络异常重试 %d/%d err=%s", cid_s, attempt + 1, len(retry_backoffs), exc)
+                    if self._sleep_cancelable(delay, cancel_event):
+                        return None
+                    continue
+                logger.debug("[115] get_dir_path_by_cid(%s) 失败: %s", cid_s, exc)
+                return None
+
+            if not isinstance(data, dict) or not data.get("state"):
+                if attempt < len(retry_backoffs) and self._is_transient_115_failure(data, status_code):
+                    delay = retry_backoffs[attempt] + random.uniform(0.15, 0.55)
+                    logger.warning(
+                        "[115] get_dir_path_by_cid(%s) 瞬时异常重试 %d/%d status=%s err=%s",
+                        cid_s,
+                        attempt + 1,
+                        len(retry_backoffs),
+                        status_code,
+                        (data or {}).get("error") if isinstance(data, dict) else "",
+                    )
+                    if self._sleep_cancelable(delay, cancel_event):
+                        return None
+                    continue
+                return None
+
             raw_path = data.get("path")
             if not isinstance(raw_path, list) or not raw_path:
                 return None
-            from app.extensions.runtime.drive_op import is_115_risk_dir_name
 
             parts: List[str] = []
             ancestors: List[Tuple[str, str]] = [("0", "/")]
@@ -1121,9 +1200,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                 return None
             full_path = "/" + "/".join(parts)
             return {"cid": cid_s, "path": full_path, "ancestors": ancestors}
-        except Exception as exc:
-            logger.debug("[115] get_dir_path_by_cid(%s) 失败: %s", cid_s, exc)
-            return None
+        return None
 
     @staticmethod
     def _is_http_405(resp: Any = None, payload: Any = None, exc: Exception | None = None) -> bool:
@@ -1791,26 +1868,35 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         self,
         root_cid: str,
         *,
-        max_pages: int = 150,
+        max_pages: int = 2000,
         max_items: int = 0,
+        start_offset: int = 0,
         on_page_progress: Any = None,
+        on_page_items: Any = None,
         cancel_event: Any = None,
     ) -> Dict[str, Any]:
-        """v2.49.0 / v2.51.0: 115 扁平拉取子树全部文件（`show_dir=0 & cur=0`，对齐 p115client::fs_files）。
+        """v2.49.0 / v2.51.0 / v2.53.0: 115 PB 级扁平流式拉取子树全部文件（`show_dir=0 & cur=0`）。
 
-        一次请求跨子目录拉取 1,150（Web）或 200（OpenAPI）个文件，并保留每条文件的 `parent_fid`（原始 `cid`）。
-        支持分页实时进度回调与安全暂停响应；触及 `max_pages` 或接口异常时返回 `truncated=True` / `code=1`，供上层 Fail-Closed 回退标准 BFS。
+        v2.53.0 升级要点：
+        1. 默认页上限提升至 `2000`（Web 支持 230 万+ 文件 / OpenAPI 40 万+ 文件）；
+        2. 支持 `start_offset` 断点续页与 `on_page_items(pages, page_items, next_offset, total_count)` 流式逐页回调（零全量常驻内存）；
+        3. 每页内置 HTTP 502/503/504/429/断连/瞬时 `state=False` 指数退避带抖动重试（最多 3 次重试），单页抖动不再白废前几十页进度。
         """
         target_cid = str(root_cid or "0").strip() or "0"
         use_open = self._has_openapi_credentials()
         limit = 200 if use_open else 1150
-        offset = 0
+        offset = max(0, int(start_offset or 0))
         pages = 0
+        total_fetched = 0
+        total_count = 0
+        streaming_cb = callable(on_page_items)
         items_out: List[Dict[str, Any]] = []
         truncated = False
         web_order_field = "user_ptime"
+        page_retry_backoffs = (1.5, 4.0, 9.0)
+        eff_max_pages = max(1, int(max_pages or 2000))
 
-        while pages < max(1, int(max_pages or 150)):
+        while pages < eff_max_pages:
             if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
                 return {
                     "code": 0,
@@ -1819,93 +1905,169 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                     "truncated": False,
                     "paused": True,
                     "pages": pages,
+                    "fetched": total_fetched,
+                    "next_offset": offset,
+                    "total_count": total_count,
                     "source": "openapi" if use_open else "web",
                 }
             pages += 1
-            if use_open:
+            data: Any = None
+            last_err_msg = ""
+
+            for attempt in range(len(page_retry_backoffs) + 1):
+                if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
+                    return {
+                        "code": 0,
+                        "message": "paused",
+                        "data": {"list": items_out},
+                        "truncated": False,
+                        "paused": True,
+                        "pages": pages - 1,
+                        "fetched": total_fetched,
+                        "next_offset": offset,
+                        "total_count": total_count,
+                        "source": "openapi" if use_open else "web",
+                    }
+                status_code = 200
                 try:
-                    resp = self._openapi_request(
-                        "GET",
-                        "/open/ufile/files",
-                        params={
-                            "cid": target_cid,
-                            "limit": limit,
-                            "offset": offset,
-                            "show_dir": 0,
-                            "cur": 0,
-                            "type": 0,
-                            "o": "user_ptime",
-                            "asc": 1,
-                        },
-                        timeout=(10, 25),
-                    )
-                    data = self._safe_json(resp)
+                    if use_open:
+                        resp = self._openapi_request(
+                            "GET",
+                            "/open/ufile/files",
+                            params={
+                                "cid": target_cid,
+                                "limit": limit,
+                                "offset": offset,
+                                "show_dir": 0,
+                                "cur": 0,
+                                "type": 0,
+                                "o": "user_ptime",
+                                "asc": 1,
+                            },
+                            timeout=(10, 25),
+                        )
+                        status_code = int(getattr(resp, "status_code", 200) or 200)
+                        data = self._safe_json(resp)
+                    else:
+                        def _fetch_web_flat_page(order_key: str) -> tuple[int, Any]:
+                            r = self._request(
+                                self.auth_session,
+                                "GET",
+                                f"{self.API_URL}/files",
+                                params={
+                                    "aid": 1,
+                                    "cid": target_cid,
+                                    "o": order_key,
+                                    "asc": 1,
+                                    "offset": offset,
+                                    "show_dir": 0,
+                                    "cur": 0,
+                                    "limit": limit,
+                                    "type": 0,
+                                    "format": "json",
+                                    "star": 0,
+                                    "suffix": "",
+                                    "natsort": 0,
+                                    "snap": 0,
+                                    "record_open_time": 0,
+                                    "fc_mix": 0,
+                                },
+                                timeout=(10, 25),
+                            )
+                            return int(getattr(r, "status_code", 200) or 200), self._safe_json(r)
+
+                        status_code, data = _fetch_web_flat_page(web_order_field)
+                        # U-7: 115 Web 遇目录自定义排序返 errNo=20130827 且带 order 建议值时自动重选并重试 1 次
+                        if (
+                            isinstance(data, dict)
+                            and not data.get("state")
+                            and int(data.get("errNo") or data.get("errno") or 0) == 20130827
+                            and str(data.get("order") or "").strip()
+                            and str(data.get("order") or "").strip() != web_order_field
+                        ):
+                            web_order_field = str(data["order"]).strip()
+                            status_code, data = _fetch_web_flat_page(web_order_field)
                 except Exception as exc:
-                    return {"code": 1, "message": f"115 OpenAPI 扁平拉取失败: {exc}", "data": {"list": []}, "truncated": True}
-                if not isinstance(data, dict) or not data.get("state"):
+                    last_err_msg = f"115 {'OpenAPI' if use_open else 'Web'} 扁平拉取失败(offset={offset}): {exc}"
+                    if attempt < len(page_retry_backoffs):
+                        delay = page_retry_backoffs[attempt] + random.uniform(0.2, 0.8)
+                        logger.warning("[115] 扁平第 %d 页(offset=%d) 网络异常，%.1fs 后重试 %d/%d: %s", pages, offset, delay, attempt + 1, len(page_retry_backoffs), exc)
+                        if self._sleep_cancelable(delay, cancel_event):
+                            return {
+                                "code": 0,
+                                "message": "paused",
+                                "data": {"list": items_out},
+                                "truncated": False,
+                                "paused": True,
+                                "pages": pages - 1,
+                                "fetched": total_fetched,
+                                "next_offset": offset,
+                                "total_count": total_count,
+                                "source": "openapi" if use_open else "web",
+                            }
+                        continue
                     return {
                         "code": 1,
-                        "message": str((data or {}).get("message") or (data or {}).get("error") or "115 OpenAPI 扁平拉取失败"),
+                        "message": last_err_msg,
                         "data": {"list": []},
                         "truncated": True,
+                        "pages": pages - 1,
+                        "fetched": total_fetched,
+                        "next_offset": offset,
+                        "total_count": total_count,
                     }
-                raw_list = data.get("data") or []
-                total_count = int(data.get("count") or 0)
-            else:
-                def _fetch_web_flat_page(order_key: str) -> Any:
-                    r = self._request(
-                        self.auth_session,
-                        "GET",
-                        f"{self.API_URL}/files",
-                        params={
-                            "aid": 1,
-                            "cid": target_cid,
-                            "o": order_key,
-                            "asc": 1,
-                            "offset": offset,
-                            "show_dir": 0,
-                            "cur": 0,
-                            "limit": limit,
-                            "type": 0,
-                            "format": "json",
-                            "star": 0,
-                            "suffix": "",
-                            "natsort": 0,
-                            "snap": 0,
-                            "record_open_time": 0,
-                            "fc_mix": 0,
-                        },
-                        timeout=(10, 25),
+
+                if isinstance(data, dict) and data.get("state"):
+                    break
+
+                last_err_msg = str(
+                    (data or {}).get("error")
+                    or (data or {}).get("message")
+                    or f"115 {'OpenAPI' if use_open else 'Web'} 扁平拉取失败(status={status_code})"
+                )
+                if attempt < len(page_retry_backoffs) and self._is_transient_115_failure(data, status_code):
+                    delay = page_retry_backoffs[attempt] + random.uniform(0.2, 0.8)
+                    logger.warning(
+                        "[115] 扁平第 %d 页(offset=%d) 瞬时异常(status=%s)，%.1fs 后重试 %d/%d: %s",
+                        pages,
+                        offset,
+                        status_code,
+                        delay,
+                        attempt + 1,
+                        len(page_retry_backoffs),
+                        last_err_msg,
                     )
-                    return self._safe_json(r)
+                    if self._sleep_cancelable(delay, cancel_event):
+                        return {
+                            "code": 0,
+                            "message": "paused",
+                            "data": {"list": items_out},
+                            "truncated": False,
+                            "paused": True,
+                            "pages": pages - 1,
+                            "fetched": total_fetched,
+                            "next_offset": offset,
+                            "total_count": total_count,
+                            "source": "openapi" if use_open else "web",
+                        }
+                    continue
+                return {
+                    "code": 1,
+                    "message": last_err_msg,
+                    "data": {"list": []},
+                    "truncated": True,
+                    "pages": pages - 1,
+                    "fetched": total_fetched,
+                    "next_offset": offset,
+                    "total_count": total_count,
+                }
 
-                try:
-                    data = _fetch_web_flat_page(web_order_field)
-                    # U-7: 115 Web 遇目录自定义排序返 errNo=20130827 且带 order 建议值时自动重选并重试 1 次
-                    if (
-                        isinstance(data, dict)
-                        and not data.get("state")
-                        and int(data.get("errNo") or data.get("errno") or 0) == 20130827
-                        and str(data.get("order") or "").strip()
-                        and str(data.get("order") or "").strip() != web_order_field
-                    ):
-                        web_order_field = str(data["order"]).strip()
-                        data = _fetch_web_flat_page(web_order_field)
-                except Exception as exc:
-                    return {"code": 1, "message": f"115 Web 扁平拉取失败: {exc}", "data": {"list": []}, "truncated": True}
-                if not isinstance(data, dict) or not data.get("state"):
-                    return {
-                        "code": 1,
-                        "message": str((data or {}).get("error") or (data or {}).get("message") or "115 Web 扁平拉取失败"),
-                        "data": {"list": []},
-                        "truncated": True,
-                    }
-                raw_list = data.get("data") or []
-                total_count = int(data.get("count") or 0)
-
+            raw_list = data.get("data") or []
+            total_count = int(data.get("count") or total_count or 0)
             if not isinstance(raw_list, list) or not raw_list:
                 break
 
+            page_converted: List[Dict[str, Any]] = []
             for raw in raw_list:
                 if not isinstance(raw, dict):
                     continue
@@ -1917,7 +2079,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                     fname_val = str(raw.get("fn") or raw.get("n") or "").strip()
                     if not fid_val or not fname_val:
                         continue
-                    items_out.append(
+                    page_converted.append(
                         {
                             "fid": fid_val,
                             "parent_fid": pfid_val,
@@ -1935,23 +2097,46 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                         continue
                     conv = self._convert_dir_item(raw)
                     conv["parent_fid"] = str(raw.get("cid") or raw.get("pid") or target_cid).strip()
-                    items_out.append(conv)
+                    page_converted.append(conv)
+
+            offset += len(raw_list)
+            total_fetched += len(page_converted)
+            if max_items > 0 and total_fetched >= max_items:
+                keep = max(0, len(page_converted) - (total_fetched - max_items))
+                page_converted = page_converted[:keep]
+                total_fetched = max_items
+                truncated = True
+
+            if streaming_cb:
+                cb_res = on_page_items(pages, page_converted, offset, int(total_count or 0))
+                if cb_res is False:
+                    return {
+                        "code": 0,
+                        "message": "stopped_by_consumer",
+                        "data": {"list": []},
+                        "truncated": False,
+                        "paused": bool(cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set()),
+                        "pages": pages,
+                        "fetched": total_fetched,
+                        "next_offset": offset,
+                        "total_count": total_count,
+                        "source": "openapi" if use_open else "web",
+                    }
+            else:
+                items_out.extend(page_converted)
 
             if callable(on_page_progress):
                 try:
-                    on_page_progress(pages, len(items_out), int(total_count or 0))
+                    on_page_progress(pages, total_fetched, int(total_count or 0))
                 except Exception as prog_exc:
                     logger.debug("115 flat page progress callback skipped: %s", prog_exc)
-            if max_items > 0 and len(items_out) >= max_items:
-                items_out = items_out[:max_items]
-                truncated = True
+            if truncated:
                 break
-            offset += len(raw_list)
             if total_count > 0 and offset >= total_count:
                 break
             if len(raw_list) < limit:
                 break
-            if pages >= max(1, int(max_pages or 150)):
+            if pages >= eff_max_pages:
                 truncated = True
                 break
 
@@ -1961,6 +2146,9 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             "data": {"list": items_out},
             "truncated": truncated,
             "pages": pages,
+            "fetched": total_fetched,
+            "next_offset": offset,
+            "total_count": total_count,
             "source": "openapi" if use_open else "web",
         }
 
@@ -2560,12 +2748,38 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         )
+        def _is_115_risk_or_ratelimit(msg: str, errno_val: Any = None) -> bool:
+            low = str(msg or "").lower()
+            code_s = str(errno_val or "").strip()
+            if code_s in ("405", "40501", "429", "99"):
+                return True
+            return any(
+                kw in low
+                for kw in (
+                    "405",
+                    "40501",
+                    "429",
+                    "验证码",
+                    "captcha",
+                    "风控",
+                    "频控",
+                    "限流",
+                    "频繁",
+                    "稍后再试",
+                    "账号异常",
+                    "rate limit",
+                    "too many requests",
+                )
+            )
+
         if self._has_openapi_credentials():
             try:
                 open_url = self._get_downurl_openapi(pc, ua)
                 if open_url:
                     return open_url
             except Exception as exc:
+                if _is_115_risk_or_ratelimit(str(exc)):
+                    raise RuntimeError(f"115 OpenAPI 触发风控或频控（fid={file_id}）: {exc}") from exc
                 if not self._has_web_cookie():
                     raise RuntimeError(f"115 OpenAPI 获取直链失败（fid={file_id}）: {exc}") from exc
                 logger.warning("[115] OpenAPI downurl failed fid=%s, falling back to m115: %s", file_id, exc)
@@ -2577,6 +2791,9 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             ("https://proapi.115.com/android/2.0/ufile/download", json.dumps({"pick_code": pc}, separators=(",", ":")).encode("utf-8")),
         ]
         last_err = ""
+        class _Cloud115RateLimitError(RuntimeError):
+            """M-13: 115 风控/频控专用异常，立即跳出多端点回退循环避免连打 2 次加倍触发 405/429。"""
+
         for endpoint, raw_params in endpoints:
             try:
                 encoded = m115_encode(raw_params, key)
@@ -2588,10 +2805,18 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                     data={"data": encoded},
                     headers={"User-Agent": ua},
                     timeout=20,
+                    retry_on=(500, 502, 503, 504),
+                    raise_on_retry_exhausted=False,
                 )
+                http_status = int(getattr(resp, "status_code", 0) or 0)
                 payload = self._safe_json(resp)
                 if not isinstance(payload, dict) or not payload.get("state"):
-                    last_err = str((payload or {}).get("msg") or (payload or {}).get("error") or "115 downurl 返回失败")
+                    err_no = (payload or {}).get("errno") or (payload or {}).get("errNo") or (payload or {}).get("code") if isinstance(payload, dict) else http_status
+                    last_err = str((payload or {}).get("msg") or (payload or {}).get("error") or f"115 downurl 返回失败 (http={http_status}, code={err_no})")
+                    if http_status in (405, 429) or _is_115_risk_or_ratelimit(last_err, err_no):
+                        raise _Cloud115RateLimitError(
+                            f"115 m115 触发风控/频控（http={http_status}, code={err_no}）: {last_err}"
+                        )
                     continue
                 enc_data = str(payload.get("data") or "").strip()
                 if not enc_data:
@@ -2617,8 +2842,15 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                         elif isinstance(u_obj, str) and u_obj.strip():
                             return u_obj.strip()
                 last_err = "115 downurl 解密后未包含有效直链"
+            except _Cloud115RateLimitError:
+                raise
             except Exception as exc:
                 last_err = str(exc)
+                exc_status = int(getattr(getattr(exc, "response", None), "status_code", 0) or 0)
+                if exc_status in (405, 429) or _is_115_risk_or_ratelimit(last_err, exc_status):
+                    raise _Cloud115RateLimitError(
+                        f"115 m115 触发风控/频控（http={exc_status}）: {last_err}"
+                    ) from exc
                 logger.debug("[115] downurl endpoint=%s failed: %s", endpoint, exc)
         raise RuntimeError(last_err or f"115 获取直链失败（fid={file_id}）")
 

@@ -3,6 +3,8 @@ import { fetchCapacityOverview, fetchDramaOverview, fetchSystemOverview } from '
 import { refreshDriveAccountProfiles } from '@/api/extensions'
 import { fetchTMDBDetail } from '@/api/media'
 import { useTasksQuery } from '@/hooks/queries/tasks'
+import { TASK_READ } from '@/constants/permissions'
+import { useAuthStore } from '@/stores/auth'
 import { formatBytes, formatPercent } from '@/lib/capacity'
 import type { CapacityOverview, DramaOverview } from '@/types/dashboard'
 import type { TMDBDetail } from '@/types/media'
@@ -48,10 +50,13 @@ async function runWithConcurrency<T>(items: T[], limit: number, worker: (item: T
 }
 
 export function useHomeDashboardData() {
-  const { data: allTasks } = useTasksQuery()
+  const auth = useAuthStore()
+  const canReadTask = computed(() => auth.permissions.includes(TASK_READ))
+  const { data: allTasks } = useTasksQuery(() => canReadTask.value)
   const dramaTasks = computed<TaskItem[]>(() => (allTasks.value || []).filter((t) => t.task_type === 'drama'))
 
   async function loadTMDBDetails() {
+    if (!canReadTask.value) return
     const ids = Array.from(
       new Set(
         dramaTasks.value
@@ -96,6 +101,7 @@ export function useHomeDashboardData() {
   }
 
   async function loadSystemOverview(refresh = false) {
+    if (!canReadTask.value) return
     try {
       systemOverview.value = await fetchSystemOverview({ hours: 24, refresh })
     } catch {

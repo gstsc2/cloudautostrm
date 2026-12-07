@@ -31,11 +31,14 @@ export async function patchDL302Config(payload: {
   strm_include_cas_root_dir?: boolean | null
   strm_embed_fid_anchor?: boolean | null
   strm_mirror_sidecars?: boolean | null
+  strm_sidecar_categories?: ('subtitle' | 'nfo' | 'artwork')[] | null
+  strm_sidecar_max_files?: number | null
+  strm_sidecar_overwrite_existing?: boolean | null
   strm_auto_refresh_media?: boolean | null
   strm_source_priority?: 'video_first' | 'cas_first' | null
   cas_workers?: number | null
   dl2_strm_drives?: string[] | null
-  dl2_route_strategy?: 'priority' | 'weighted_rr' | 'smart' | null
+  dl2_route_strategy?: 'priority' | 'weighted_rr' | 'smart' | 'sticky_ip' | null
   dl2_prefer_cached_account?: boolean | null
   quark_download_api?: 'auto' | 'tv' | 'web' | null
   quark_intranet_transport?: 'auto' | 'redirect' | 'proxy' | null
@@ -112,7 +115,7 @@ export type Dl2StatsResult = {
   p95_ms: number | null
   by_drive: Record<string, { hits: number; misses: number; errors: number }>
   routing?: {
-    strategy: 'priority' | 'weighted_rr' | 'smart' | string
+    strategy: 'priority' | 'weighted_rr' | 'smart' | 'sticky_ip' | string
     prefer_cached_account: boolean
     accounts: Dl2RoutingAccountItem[]
   }
@@ -148,11 +151,33 @@ export type NativeCasEngineInfo = {
   active_tasks: number
 }
 
+export type DL302SidecarCategory = 'subtitle' | 'nfo' | 'artwork'
+
 export type DL302SidecarMirrorSample = {
   rel_path: string
   drive?: string
   size?: number
   account_name?: string
+}
+
+export type DL302SidecarMirrorProgress = {
+  trigger?: string
+  account_id?: number | null
+  max_files?: number
+  categories?: DL302SidecarCategory[]
+  overwrite_existing?: boolean
+  planned: number
+  processed: number
+  percent: number
+  mirrored_files: number
+  failed_files: number
+  skipped_cooldown?: number
+  skipped_circuit_break?: number
+  current_file?: string
+  stop_requested?: boolean
+  elapsed_ms?: number
+  eta_seconds?: number | null
+  started_at?: string
 }
 
 export type DL302SidecarMirrorResult = {
@@ -161,12 +186,16 @@ export type DL302SidecarMirrorResult = {
   queued?: boolean
   running?: boolean
   partial_failed?: boolean
+  stopped?: boolean
   trigger: string
+  categories?: DL302SidecarCategory[]
+  overwrite_existing?: boolean
   candidates: number
   mirrored_files: number
   skipped_existing: number
   skipped_no_strm_dir: number
   skipped_cooldown?: number
+  skipped_circuit_break?: number
   skipped_too_large?: number
   failed_files: number
   total_bytes: number
@@ -180,7 +209,10 @@ export type DL302SidecarMirrorResult = {
 
 export type DL302SidecarMirrorStatus = {
   running: boolean
+  pending?: boolean
   pending_dirs: number
+  stop_requested?: boolean
+  progress?: DL302SidecarMirrorProgress | null
   last_started_at?: number | null
   last_finished_at?: number | null
   last_result?: DL302SidecarMirrorResult | null
@@ -191,15 +223,25 @@ export async function runDL302SidecarMirror(payload?: {
   dry_run?: boolean
   max_files?: number
   sync?: boolean
+  categories?: DL302SidecarCategory[]
+  overwrite_existing?: boolean
 }) {
   const { data } = await http.post<DL302SidecarMirrorResult>('/dl302/strm/mirror-sidecars', payload || {})
   return data
 }
 
-export async function fetchDL302SidecarMirrorStatus() {
+export async function fetchDL302SidecarMirrorStatus(signal?: AbortSignal) {
   const { data } = await http.get<DL302SidecarMirrorStatus>('/dl302/strm/mirror-sidecars/status', {
+    signal,
     headers: { 'X-Silent-Toast': '1' },
   })
+  return data
+}
+
+export async function stopDL302SidecarMirror() {
+  const { data } = await http.post<{ ok: boolean; running: boolean; stop_requested: boolean; message: string }>(
+    '/dl302/strm/mirror-sidecars/stop',
+  )
   return data
 }
 
@@ -452,6 +494,7 @@ export async function fetchStrmDirectoryPreview(
     view?: 'disk' | 'planned'
     q?: string
     limit?: number
+    accounts_only?: boolean
   },
   signal?: AbortSignal,
 ) {
@@ -462,6 +505,7 @@ export async function fetchStrmDirectoryPreview(
       view: params?.view || 'disk',
       q: params?.q || '',
       limit: params?.limit || 100,
+      accounts_only: Boolean(params?.accounts_only),
     },
   })
   return data
@@ -471,5 +515,225 @@ export async function fetchStrmFilePreview(relPath: string) {
   const { data } = await http.get<StrmFilePreviewResult>('/dl302/strm/file-preview', {
     params: { rel_path: relPath },
   })
+  return data
+}
+
+export interface StrmMigrateDirEntry {
+  path: string
+  name: string
+  writable: boolean
+  has_strm_hint: boolean
+  has_nfo_hint: boolean
+  is_strm_root?: boolean
+}
+
+export interface StrmMigrateBrowseDirsResult {
+  ok: boolean
+  current_path: string
+  parent_path: string
+  writable: boolean
+  strm_root_dir: string
+  entries: StrmMigrateDirEntry[]
+}
+
+export interface StrmPlatformMigratePayload {
+  mode: 'rewrite_strm' | 'import_metadata'
+  source_dir?: string | null
+  target_dir?: string | null
+  account_ids?: number[] | null
+  strip_prefix?: string | null
+  prepend_prefix?: string | null
+  only_matched_strm_dirs?: boolean
+  overwrite_existing?: boolean
+  transfer_mode?: 'auto' | 'copy'
+  backup?: boolean
+  auto_queue_missing_nfo?: boolean
+  prune_orphan_strm?: boolean
+}
+
+export interface StrmPlatformMigratePreviewResult {
+  ok: boolean
+  mode: 'rewrite_strm' | 'import_metadata'
+  source_dir?: string
+  target_dir: string
+  writable: boolean
+  same_filesystem?: boolean
+  effective_action?: 'hardlink' | 'copy'
+  tmdb_configured?: boolean
+  orphan_prune_allowed?: boolean
+  orphan_prune_guard_reason?: string
+  warning: string
+  cache_media_total?: number
+  target_strm_dir_count?: number
+  alignment: {
+    strip_prefix: string
+    prepend_prefix: string
+    match_field?: string
+  }
+  detected_sources?: Array<{ key: string; label: string; count: number }>
+  hit_rate_percent?: number
+  embed_fid_anchor?: boolean
+  prefix_url?: string
+  counts: Record<string, number>
+  samples: Array<Record<string, any>>
+  unmatched_samples?: Array<{ path: string; reason: string; old_url: string }>
+  missing_nfo_samples?: string[]
+  orphan_samples?: string[]
+  message: string
+}
+
+export interface StrmPlatformMigrateJob {
+  job_id: string
+  mode: 'rewrite_strm' | 'import_metadata'
+  source_dir: string
+  target_dir: string
+  status: 'queued' | 'running' | 'completed' | 'paused' | 'failed' | string
+  stage: string
+  finished: boolean
+  paused: boolean
+  cancel_requested: boolean
+  done: number
+  total: number
+  percent: number
+  rewritten: number
+  already_migrated: number
+  copied: number
+  hardlinked: number
+  skipped: number
+  ambiguous: number
+  unmatched: number
+  failed: number
+  bytes_transferred: number
+  pruned_orphans?: number
+  pruned_sidecars?: number
+  pruned_dirs?: number
+  missing_nfo_dirs?: number
+  tmdb_backfill_queued?: boolean
+  tmdb_backfill_job_id?: string | null
+  tmdb_backfill_message?: string
+  backup_filename?: string | null
+  elapsed_sec?: number
+  rate_per_sec?: number
+  eta_seconds?: number | null
+  message: string
+  error?: string | null
+  created_at?: string
+  updated_at?: string
+}
+
+export interface StrmPlatformMigrateBackupItem {
+  backup_filename: string
+  size_bytes: number
+  created_at: string
+  target_dir: string
+  file_count: number
+}
+
+export interface StrmPlatformMigrateActiveResult {
+  ok: boolean
+  job: StrmPlatformMigrateJob | null
+  backups: StrmPlatformMigrateBackupItem[]
+}
+
+export async function browseStrmMigrateDirs(path?: string) {
+  const { data } = await http.get<StrmMigrateBrowseDirsResult>('/dl302/strm/migrate/browse-dirs', {
+    params: path ? { path } : {},
+  })
+  return data
+}
+
+export async function previewStrmPlatformMigrate(payload: StrmPlatformMigratePayload) {
+  const { data } = await http.post<StrmPlatformMigratePreviewResult>('/dl302/strm/migrate/preview', payload, {
+    timeout: 120000,
+  })
+  return data
+}
+
+export async function submitStrmPlatformMigrateJob(payload: StrmPlatformMigratePayload) {
+  const { data } = await http.post<{ ok: boolean; reused?: boolean; job_id: string; job: StrmPlatformMigrateJob; message: string }>(
+    '/dl302/strm/migrate/jobs',
+    payload,
+  )
+  return data
+}
+
+export async function fetchActiveStrmPlatformMigrateJob(signal?: AbortSignal) {
+  const { data } = await http.get<StrmPlatformMigrateActiveResult>('/dl302/strm/migrate/jobs/active', {
+    signal,
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return data
+}
+
+export async function pauseStrmPlatformMigrateJob(jobId: string) {
+  const { data } = await http.post<{ ok: boolean; job: StrmPlatformMigrateJob; message: string }>(
+    `/dl302/strm/migrate/jobs/${jobId}/pause`,
+  )
+  return data
+}
+
+export async function rollbackStrmPlatformMigrate(payload: { backup_filename: string; target_dir?: string | null }) {
+  const { data } = await http.post<{ ok: boolean; backup_filename: string; target_dir: string; restored: number; skipped: number; message: string }>(
+    '/dl302/strm/migrate/rollback',
+    payload,
+    { timeout: 120000 },
+  )
+  return data
+}
+
+// ---------------- v2.55.0: 全栈「删源即时联动」状态与一键配置 ----------------
+export interface StrmDeleteSync115AccountItem {
+  account_id: number
+  name: string
+  has_cookie: boolean
+  life_realtime_enabled: boolean
+  life_realtime_interval_seconds: number
+  life_delete_sync_strm: boolean
+  daemon_watched: boolean
+  ready: boolean
+  last_removed_strm_count: number
+  last_updated_at?: string | null
+}
+
+export interface StrmDeleteSyncStatus {
+  ok: boolean
+  strm_enabled: boolean
+  strm_mode: string
+  strm_auto_refresh_media: boolean
+  media_servers_enabled_count: number
+  media_server_names: string[]
+  file_manager_instant_sync: boolean
+  daemon_running: boolean
+  cloud115_total: number
+  cloud115_ready: number
+  cloud115_accounts: StrmDeleteSync115AccountItem[]
+  other_drive_accounts_count: number
+  overall_ready: 'full' | 'partial' | 'off' | string
+  capability_note: string
+}
+
+export interface StrmDeleteSyncQuickEnablePayload {
+  enable_115_realtime?: boolean
+  enable_115_delete_sync?: boolean
+  interval_seconds?: number
+  enable_auto_refresh_media?: boolean
+  account_ids?: number[] | null
+}
+
+export async function fetchStrmDeleteSyncStatus() {
+  const { data } = await http.get<StrmDeleteSyncStatus>('/dl302/strm/delete-sync/status', {
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return data
+}
+
+export async function quickEnableStrmDeleteSync(payload: StrmDeleteSyncQuickEnablePayload) {
+  const { data } = await http.post<{
+    ok: boolean
+    updated_accounts: string[]
+    skipped_no_cookie: string[]
+    message: string
+    status: StrmDeleteSyncStatus
+  }>('/dl302/strm/delete-sync/quick-enable', payload)
   return data
 }

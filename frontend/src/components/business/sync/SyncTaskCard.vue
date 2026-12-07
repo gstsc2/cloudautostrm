@@ -10,11 +10,15 @@ interface Props {
   task: SyncTaskItem
   selected?: boolean
   running?: boolean
+  canWrite?: boolean
+  canRun?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
   selected: false,
   running: false,
+  canWrite: false,
+  canRun: false,
 })
 
 const emit = defineEmits<{
@@ -191,7 +195,7 @@ const lastTime = computed(() => {
     <!-- Row 5: Actions -->
     <div class="flex flex-wrap items-center gap-1 pt-1 border-t border-[hsl(var(--border))]">
       <Button
-        v-if="running"
+        v-if="running && canRun"
         variant="ghost"
         size="icon"
         class="h-7 w-7"
@@ -201,7 +205,7 @@ const lastTime = computed(() => {
         <Square class="h-3.5 w-3.5 text-[hsl(var(--destructive))]" />
       </Button>
       <Button
-        v-else
+        v-else-if="!running && canRun"
         variant="ghost"
         size="icon"
         class="h-7 w-7"
@@ -211,7 +215,7 @@ const lastTime = computed(() => {
         <Play class="h-3.5 w-3.5 text-[hsl(var(--chart-2))]" />
       </Button>
       <Button
-        v-if="hasFailedFiles && latestExec"
+        v-if="canRun && hasFailedFiles && latestExec"
         variant="outline"
         size="sm"
         class="h-7 gap-1 border-red-500/35 px-2 text-[11px] text-red-600 hover:bg-red-500/10 dark:text-red-400"
@@ -231,6 +235,7 @@ const lastTime = computed(() => {
         <FileText class="h-3.5 w-3.5 text-[hsl(var(--chart-1))]" />
       </Button>
       <Button
+        v-if="canWrite"
         variant="ghost"
         size="icon"
         class="h-7 w-7"
@@ -240,6 +245,7 @@ const lastTime = computed(() => {
         <Pencil class="h-3.5 w-3.5" />
       </Button>
       <Button
+        v-if="canWrite"
         variant="ghost"
         size="icon"
         class="h-7 w-7"
@@ -249,6 +255,7 @@ const lastTime = computed(() => {
         <Power class="h-3.5 w-3.5" :class="task.enabled ? 'text-[hsl(var(--chart-2))]' : 'text-[hsl(var(--muted-foreground))]'" />
       </Button>
       <Button
+        v-if="canWrite"
         variant="ghost"
         size="icon"
         class="h-7 w-7 text-[hsl(var(--destructive))] hover:text-red-600"

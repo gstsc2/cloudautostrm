@@ -6,13 +6,13 @@ import {
   Archive,
   CalendarClock,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Copy,
   Database,
   Download,
   FileCode2,
-  Gauge,
   Loader2,
   PauseCircle,
   PlayCircle,
@@ -50,7 +50,6 @@ import {
   resumeSchedulerGlobal,
   revokeAuthSession,
   revokeOtherAuthSessions,
-  updateQuotaConfig,
   type AuthSessionItem,
   type BackupRestoreMode,
   type BackupRestoreResult,
@@ -76,8 +75,9 @@ import CacheSection from '@/components/business/settings/CacheSection.vue'
 import CredentialsHealthCard from '@/components/business/settings/CredentialsHealthCard.vue'
 import Dl302Section from '@/components/business/settings/Dl302Section.vue'
 import DiagnosticsSection from '@/components/business/settings/system/DiagnosticsSection.vue'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
-import { TASK_WRITE, USER_WRITE } from '@/constants/permissions'
+import { AUDIT_READ, TASK_WRITE, USER_WRITE } from '@/constants/permissions'
 import { formatBytes } from '@/lib/capacity'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatTime } from '@/lib/monitorOrganize'
@@ -87,27 +87,29 @@ const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
 const { toast } = useToast()
+const { confirm: confirmDialog } = useConfirmDialog()
+const canReadAudit = computed(() => auth.permissions.includes(AUDIT_READ))
 const canWriteTask = computed(() => auth.permissions.includes(TASK_WRITE))
 const canWriteUser = computed(() => auth.permissions.includes(USER_WRITE))
 
-type OpsTab = 'logs' | 'playback' | 'scheduler' | 'probes' | 'backup'
-type LogsSubTab = 'ops' | 'audit'
-type SchedulerSubTab = 'calendar' | 'quota'
-type ProbesSubTab = 'health' | 'diagnostics'
-type BackupSubTab = 'snapshots' | 'cache'
+type OpsTab = 'logs' | 'audit' | 'playback' | 'scheduler' | 'probes' | 'diagnostics' | 'backup' | 'cache'
 const activeTab = ref<OpsTab>('logs')
-const logsSubTab = ref<LogsSubTab>('ops')
-const schedulerSubTab = ref<SchedulerSubTab>('calendar')
-const probesSubTab = ref<ProbesSubTab>('health')
-const backupSubTab = ref<BackupSubTab>('snapshots')
+const prometheusExpanded = ref(false)
 
-const TABS: SettingsSubRailItem[] = [
-  { key: 'logs', label: '日志中心', description: '模块运行日志与系统审计日志', icon: ScrollText },
-  { key: 'playback', label: '播放记录', description: '播放质量与 302 会话遥测分析', icon: PlayCircle },
-  { key: 'scheduler', label: '调度管理', description: '全局定时任务日历与冲突视图', icon: CalendarClock },
-  { key: 'probes', label: '探针与诊断', description: '系统健康探针与诊断包导出', icon: Activity },
-  { key: 'backup', label: '维护与备份', description: '缓存维护、数据备份与快照', icon: Archive },
+const AUDIT_ONLY_TABS = new Set<OpsTab>(['audit', 'diagnostics', 'backup'])
+const ALL_TABS: SettingsSubRailItem[] = [
+  { key: 'logs', label: '运行日志', description: '各模块执行记录与进行中任务', icon: ScrollText },
+  { key: 'audit', label: '审计日志', description: '用户登录与敏感操作审计', icon: ShieldCheck },
+  { key: 'playback', label: '播放记录', description: '播放日志、画质升级与 302 遥测', icon: PlayCircle },
+  { key: 'scheduler', label: '调度管理', description: '全局自动调度总闸与 24h 定时日历', icon: CalendarClock },
+  { key: 'probes', label: '自检与探针', description: '系统自检与依赖连通性探测', icon: Activity },
+  { key: 'diagnostics', label: '诊断与写锁', description: '实时写锁、调度遥测与诊断包', icon: Stethoscope },
+  { key: 'backup', label: '备份与安全', description: '凭据健康、快照备份与登录会话', icon: Archive },
+  { key: 'cache', label: '缓存与维护', description: '图片/分享/TMDB 缓存与库维护', icon: Database },
 ]
+const visibleTabs = computed(() =>
+  ALL_TABS.filter((t) => !AUDIT_ONLY_TABS.has(t.key as OpsTab) || canReadAudit.value),
+)
 
 // ---------------- Tab 1: Operation Logs ----------------
 const logsLoading = ref(false)
@@ -123,6 +125,9 @@ const runningItems = ref<RunningOperationItem[]>([])
 const runningCount = ref(0)
 const runningAsOf = ref<string | null>(null)
 let runningPollTimer: ReturnType<typeof setInterval> | null = null
+let runningPollInFlight = false
+let runningPollAbort: AbortController | null = null
+let pageDisposed = false
 const logFilters = reactive({
   module: '',
   action: '',
@@ -195,7 +200,6 @@ const MODULE_LABELS: Record<string, string> = {
   drama: '追剧转存',
   sync: '网盘同步',
   monitor_organize: '监控整理',
-  workflow: '工作流编排',
   dl302_strm: 'STRM 生成',
   dl302_cas: 'CAS 生成',
   strm_scrape: 'NFO 刮削',
@@ -204,20 +208,38 @@ const MODULE_LABELS: Record<string, string> = {
   hdhive: 'HDHive',
   notify: '消息通知',
   playback_ingest: '播放日志采集',
+  playback_302: '302 播放引擎',
   backup: '备份恢复',
   strm_health: 'STRM 死链巡检',
   strm_rewrite: 'STRM 改址',
   strm_sync: 'STRM 同步',
+  strm_reconcile: 'STRM 差异对账',
+  strm_prefix_audit: 'STRM 前缀巡检',
   organize_redundant: '冗余区整理',
   library_repair: '库内重整',
+  library_health: '媒体库健康',
   drive_account: '网盘账号',
+  drive_trash: '云盘回收站',
+  account_select: '账号调度选择',
   drama_auto_search: '任务自动追更',
   keyword_sub: '关键词订阅',
   rss_sub: 'RSS 订阅',
   tmdb_sub: 'TMDB 榜单订阅',
+  tmdb_cache: 'TMDB 缓存',
   offline: '离线监控',
+  offline_download: '115 离线下载',
   outbound: '出站代理',
   scheduler: '定时调度',
+  maintenance: '系统维护',
+  reconcile: '三方对账',
+  selfcheck: '系统自检',
+  credentials: '凭据轮换',
+  ingest_file: '文件入库',
+  bot_poll: '机器人轮询',
+  ai_agent: 'AI 智能体',
+  cross_drive_migrate: '跨盘搬运',
+  emby_sync: 'Emby 双向同步',
+  plugin: '扩展插件',
 }
 
 function moduleLabel(mod: string) {
@@ -238,10 +260,16 @@ function stopRunningPoll() {
     clearInterval(runningPollTimer)
     runningPollTimer = null
   }
+  if (runningPollAbort) {
+    runningPollAbort.abort()
+    runningPollAbort = null
+  }
+  runningPollInFlight = false
 }
 
 function syncRunningPoll() {
   stopRunningPoll()
+  if (pageDisposed) return
   if (activeTab.value === 'logs' && logFilters.status === 'running') {
     runningPollTimer = setInterval(() => {
       void loadRunningOnly()
@@ -250,13 +278,23 @@ function syncRunningPoll() {
 }
 
 async function loadRunningOnly() {
+  if (pageDisposed || runningPollInFlight) return
+  runningPollInFlight = true
+  const controller = new AbortController()
+  runningPollAbort = controller
   try {
-    const runRes = await fetchRunningOperations()
+    const runRes = await fetchRunningOperations(controller.signal)
+    if (pageDisposed || controller.signal.aborted) return
     runningItems.value = runRes.items || []
     runningCount.value = Number(runRes.running_count || 0)
     runningAsOf.value = runRes.as_of || null
   } catch {
-    // 轮询静默忽略瞬时网络波动
+    // 轮询静默忽略瞬时网络波动或取消
+  } finally {
+    if (runningPollAbort === controller) {
+      runningPollAbort = null
+    }
+    runningPollInFlight = false
   }
 }
 
@@ -380,6 +418,13 @@ watch(detailDrawerOpen, (open) => {
 })
 
 async function handlePurgeLogs() {
+  const ok = await confirmDialog({
+    title: '确认清理 30 天前的运行日志？',
+    description: '将永久删除 30 天以前的历史运行日志与明细，不影响最近 30 天的记录。',
+    confirmText: '确认清理',
+    variant: 'destructive',
+  })
+  if (!ok) return
   try {
     const res = await purgeOperationLogs(30)
     toast.success(`已清理 ${res.deleted} 条超过 30 天的日志`)
@@ -389,14 +434,10 @@ async function handlePurgeLogs() {
   }
 }
 
-// ---------------- Tab 2: Quota & Scheduler ----------------
+// ---------------- Tab 2: Global Scheduler Pause ----------------
 const quotaLoading = ref(false)
-const quotaSaving = ref(false)
 const quotaStatus = ref<QuotaRuntimeStatus | null>(null)
 const quotaForm = reactive({
-  global_max_concurrency: 4,
-  per_account_max_concurrency: 2,
-  per_account_qps: 3.0,
   pause_reason: '',
 })
 
@@ -405,31 +446,11 @@ async function loadQuota() {
   try {
     const res = await fetchQuotaStatus()
     quotaStatus.value = res
-    quotaForm.global_max_concurrency = res.config.global_max_concurrency
-    quotaForm.per_account_max_concurrency = res.config.per_account_max_concurrency
-    quotaForm.per_account_qps = res.config.per_account_qps
     quotaForm.pause_reason = res.config.pause_reason || ''
   } catch (err) {
-    toast.error(extractErrorMessage(err, '加载配额状态失败'))
+    toast.error(extractErrorMessage(err, '加载全局调度状态失败'))
   } finally {
     quotaLoading.value = false
-  }
-}
-
-async function handleSaveQuota() {
-  quotaSaving.value = true
-  try {
-    await updateQuotaConfig({
-      global_max_concurrency: Number(quotaForm.global_max_concurrency),
-      per_account_max_concurrency: Number(quotaForm.per_account_max_concurrency),
-      per_account_qps: Number(quotaForm.per_account_qps),
-    })
-    toast.success('配额配置已保存')
-    await loadQuota()
-  } catch (err) {
-    toast.error(extractErrorMessage(err, '保存失败'))
-  } finally {
-    quotaSaving.value = false
   }
 }
 
@@ -479,6 +500,7 @@ const configDiffPreview = ref<string>('')
 const backupTag = ref('')
 
 async function loadBackupAndSecurity() {
+  if (!canReadAudit.value) return
   backupLoading.value = true
   try {
     const [bRes, secRes, sessRes] = await Promise.all([
@@ -514,9 +536,21 @@ const backupPreview = ref<BackupRestoreResult | null>(null)
 
 async function handleRestoreBackup(filename: string, dryRun: boolean, mode: BackupRestoreMode = 'config_only') {
   if (!dryRun && mode === 'full_database') {
-    const ok = window.confirm(
-      `确认对「${filename}」执行【整库快照恢复】？\n\n这会用备份中的 SQLite 数据库完整覆盖当前的追剧任务、网盘账号、订阅、日志与播放记录（恢复前会自动留存一份 pre-restore 安全快照）。`,
-    )
+    const ok = await confirmDialog({
+      title: `确认整库还原「${filename}」？`,
+      description:
+        '这会用备份中的 SQLite 数据库完整覆盖当前的追剧任务、网盘账号、订阅、日志与播放记录（恢复前会自动留存一份恢复前安全快照）。',
+      confirmText: '确认整库还原',
+      variant: 'destructive',
+    })
+    if (!ok) return
+  } else if (!dryRun) {
+    const ok = await confirmDialog({
+      title: `确认从「${filename}」仅恢复配置？`,
+      description: '将覆盖当前的系统设置、302 播放与调度配置，不影响现有追剧任务与网盘账号。',
+      confirmText: '确认恢复配置',
+      variant: 'default',
+    })
     if (!ok) return
   }
   try {
@@ -565,6 +599,13 @@ async function handleDownloadBackup(filename: string) {
 }
 
 async function handleDeleteBackup(filename: string) {
+  const ok = await confirmDialog({
+    title: `确认删除备份快照「${filename}」？`,
+    description: '删除后该本地备份压缩包无法找回，请确认已下载留存或不再需要。',
+    confirmText: '确认删除',
+    variant: 'destructive',
+  })
+  if (!ok) return
   try {
     await deleteBackupSnapshot(filename)
     toast.success(`已删除备份 ${filename}`)
@@ -606,6 +647,13 @@ async function handleRevokeSession(id: number) {
 }
 
 async function handleRevokeOthers() {
+  const ok = await confirmDialog({
+    title: '确认注销其他全部设备？',
+    description: '除当前浏览器外，其余所有已登录设备都需要重新输入账号密码。',
+    confirmText: '确认注销',
+    variant: 'destructive',
+  })
+  if (!ok) return
   try {
     const res = await revokeOtherAuthSessions()
     toast.success(`已注销 ${res.revoked} 个其他设备会话`)
@@ -615,40 +663,22 @@ async function handleRevokeOthers() {
   }
 }
 
-function switchTab(tab: OpsTab) {
-  if (tab !== 'logs' && detailDrawerOpen.value) {
+function switchTab(tab: OpsTab, syncUrl = true) {
+  const effectiveTab: OpsTab = AUDIT_ONLY_TABS.has(tab) && !canReadAudit.value ? 'logs' : tab
+  if (effectiveTab !== 'logs' && detailDrawerOpen.value) {
     closeLogDrawer()
   }
-  activeTab.value = tab
+  activeTab.value = effectiveTab
   stopRunningPoll()
-  if (tab === 'logs' && logsSubTab.value === 'ops') loadLogs()
-  else if (tab === 'scheduler') loadQuota()
-  else if (tab === 'probes' && probesSubTab.value === 'health') loadProbesAndMetrics()
-  else if (tab === 'backup' && backupSubTab.value === 'snapshots') loadBackupAndSecurity()
-}
-
-function selectLogsSubTab(sub: LogsSubTab) {
-  if (sub !== 'ops' && detailDrawerOpen.value) {
-    closeLogDrawer()
+  if (syncUrl && String(route.query.tab || '') !== effectiveTab) {
+    const nextQuery: Record<string, any> = { ...route.query, tab: effectiveTab }
+    delete nextQuery.sub
+    void router.replace({ path: route.path, query: nextQuery })
   }
-  logsSubTab.value = sub
-  if (sub === 'ops') loadLogs()
-  else stopRunningPoll()
-}
-
-function selectSchedulerSubTab(sub: SchedulerSubTab) {
-  schedulerSubTab.value = sub
-  if (sub === 'quota') loadQuota()
-}
-
-function selectProbesSubTab(sub: ProbesSubTab) {
-  probesSubTab.value = sub
-  if (sub === 'health') loadProbesAndMetrics()
-}
-
-function selectBackupSubTab(sub: BackupSubTab) {
-  backupSubTab.value = sub
-  if (sub === 'snapshots') loadBackupAndSecurity()
+  if (effectiveTab === 'logs') loadLogs()
+  else if (effectiveTab === 'scheduler') loadQuota()
+  else if (effectiveTab === 'probes') loadProbesAndMetrics()
+  else if (effectiveTab === 'backup') loadBackupAndSecurity()
 }
 
 function applyRouteQueryFilters() {
@@ -665,36 +695,25 @@ function applyRouteQueryFilters() {
   }
   if (typeof q.tab === 'string') {
     const t = q.tab.trim()
+    let desired: OpsTab = activeTab.value
     if (t === 'audit') {
-      activeTab.value = 'logs'
-      logsSubTab.value = 'audit'
+      desired = 'audit'
     } else if (t === 'logs') {
-      activeTab.value = 'logs'
-      logsSubTab.value = String(q.sub || '') === 'audit' ? 'audit' : 'ops'
-    } else if (t === 'calendar') {
-      activeTab.value = 'scheduler'
-      schedulerSubTab.value = 'calendar'
-    } else if (t === 'quota') {
-      activeTab.value = 'scheduler'
-      schedulerSubTab.value = 'quota'
-    } else if (t === 'scheduler') {
-      activeTab.value = 'scheduler'
-      schedulerSubTab.value = String(q.sub || '') === 'quota' ? 'quota' : 'calendar'
+      desired = String(q.sub || '') === 'audit' ? 'audit' : 'logs'
+    } else if (t === 'calendar' || t === 'quota' || t === 'scheduler') {
+      desired = 'scheduler'
     } else if (t === 'diagnostics') {
-      activeTab.value = 'probes'
-      probesSubTab.value = 'diagnostics'
+      desired = 'diagnostics'
     } else if (t === 'probes') {
-      activeTab.value = 'probes'
-      probesSubTab.value = String(q.sub || '') === 'diagnostics' ? 'diagnostics' : 'health'
+      desired = String(q.sub || '') === 'diagnostics' ? 'diagnostics' : 'probes'
     } else if (t === 'cache' || t === 'maintenance') {
-      activeTab.value = 'backup'
-      backupSubTab.value = 'cache'
+      desired = 'cache'
     } else if (t === 'backup') {
-      activeTab.value = 'backup'
-      backupSubTab.value = String(q.sub || '') === 'cache' ? 'cache' : 'snapshots'
+      desired = String(q.sub || '') === 'cache' ? 'cache' : 'backup'
     } else if (t === 'playback') {
-      activeTab.value = t
+      desired = 'playback'
     }
+    activeTab.value = AUDIT_ONLY_TABS.has(desired) && !canReadAudit.value ? 'logs' : desired
   }
 }
 
@@ -731,30 +750,26 @@ watch(
   () => route.query,
   () => {
     const prevTab = activeTab.value
-    const prevProbesSub = probesSubTab.value
-    const prevBackupSub = backupSubTab.value
     applyRouteQueryFilters()
     void maybeAutoAckFromRoute()
     if (activeTab.value !== prevTab) {
-      switchTab(activeTab.value)
-    } else if (activeTab.value === 'logs' && logsSubTab.value === 'ops') {
+      switchTab(activeTab.value, false)
+    } else if (activeTab.value === 'logs') {
       loadLogs()
-    } else if (activeTab.value === 'probes' && probesSubTab.value !== prevProbesSub && probesSubTab.value === 'health') {
-      loadProbesAndMetrics()
-    } else if (activeTab.value === 'backup' && backupSubTab.value !== prevBackupSub && backupSubTab.value === 'snapshots') {
-      loadBackupAndSecurity()
     }
   },
 )
 
 onMounted(() => {
+  pageDisposed = false
   applyRouteQueryFilters()
   void maybeAutoAckFromRoute()
-  switchTab(activeTab.value)
+  switchTab(activeTab.value, false)
   window.addEventListener('keydown', handleDrawerKeydown)
 })
 
 onBeforeUnmount(() => {
+  pageDisposed = true
   stopRunningPoll()
   window.removeEventListener('keydown', handleDrawerKeydown)
   document.body.style.overflow = ''
@@ -772,54 +787,25 @@ onBeforeUnmount(() => {
     <div class="mx-auto max-w-7xl px-4 pb-8 sm:px-6">
       <PageFrame>
       <SettingsSubRail
-        :items="TABS"
+        :items="visibleTabs"
         :model-value="activeTab"
         :top-divider="false"
         aria-label="运维与日志导航"
-        @update:model-value="switchTab($event as OpsTab)"
+        @update:model-value="switchTab($event as OpsTab, true)"
       >
       <div class="space-y-6">
-      <!-- ================= Tab: 播放记录与质量分析（原「播放与 302 → 播放分析」归位） ================= -->
+      <!-- ================= Tab: 播放记录与质量分析 ================= -->
       <div v-if="activeTab === 'playback'">
         <Dl302Section mode="analytics" />
       </div>
 
-      <!-- ================= Tab 1: 日志中心（运行日志 + 审计日志） ================= -->
+      <!-- ================= Tab: 系统审计日志 ================= -->
+      <div v-if="activeTab === 'audit'">
+        <AuditLogSection />
+      </div>
+
+      <!-- ================= Tab 1: 模块运行日志 ================= -->
       <div v-if="activeTab === 'logs'" class="space-y-5">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
-            <button
-              type="button"
-              class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
-              :class="
-                logsSubTab === 'ops'
-                  ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
-                  : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
-              "
-              @click="selectLogsSubTab('ops')"
-            >
-              <ScrollText class="h-3.5 w-3.5" />
-              模块运行日志
-            </button>
-            <button
-              type="button"
-              class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
-              :class="
-                logsSubTab === 'audit'
-                  ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
-                  : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
-              "
-              @click="selectLogsSubTab('audit')"
-            >
-              <ShieldCheck class="h-3.5 w-3.5" />
-              系统审计日志
-            </button>
-          </div>
-        </div>
-
-        <AuditLogSection v-if="logsSubTab === 'audit'" />
-
-        <template v-else>
         <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
           <div class="glass-tile">
             <div class="glass-tile__top"><span class="glass-tile__label">24h 总记录</span></div>
@@ -1079,15 +1065,15 @@ onBeforeUnmount(() => {
 
               <!-- Desktop table (>= md) -->
               <div class="hidden overflow-x-auto md:block">
-                <table class="mp-table-lg w-full text-left text-xs">
+                <table class="mp-table w-full text-left text-xs">
                 <thead class="border-b border-[hsl(var(--border)/0.7)] text-[hsl(var(--muted-foreground))]">
                   <tr>
-                    <th class="py-2 pr-3">时间</th>
-                    <th class="py-2 pr-3">模块</th>
-                    <th class="py-2 pr-3">动作</th>
-                    <th class="py-2 pr-3">状态</th>
-                    <th class="py-2 pr-3">摘要</th>
-                    <th class="py-2 pr-3 text-right">耗时</th>
+                    <th class="py-2 pr-2">时间</th>
+                    <th class="py-2 pr-2">模块</th>
+                    <th class="py-2 pr-2">动作</th>
+                    <th class="py-2 pr-2">状态</th>
+                    <th class="py-2 pr-2">摘要</th>
+                    <th class="py-2 pr-2 text-right">耗时</th>
                     <th class="py-2 text-right">明细</th>
                   </tr>
                 </thead>
@@ -1099,18 +1085,18 @@ onBeforeUnmount(() => {
                     :class="activeLogId === item.id && detailDrawerOpen ? 'bg-[hsl(var(--primary)/0.08)]' : ''"
                     @click="openLogDetail(item)"
                   >
-                    <td class="whitespace-nowrap py-2.5 pr-3 text-[hsl(var(--muted-foreground))]">{{ formatTime(item.created_at) }}</td>
-                    <td class="whitespace-nowrap py-2.5 pr-3 font-medium">{{ moduleLabel(item.module) }}</td>
-                    <td class="whitespace-nowrap py-2.5 pr-3 text-[hsl(var(--muted-foreground))]">{{ item.action }}</td>
-                    <td class="whitespace-nowrap py-2.5 pr-3">
+                    <td class="whitespace-nowrap py-2 pr-2 text-[11px] text-[hsl(var(--muted-foreground))]">{{ formatTime(item.created_at) }}</td>
+                    <td class="whitespace-nowrap py-2 pr-2 font-medium">{{ moduleLabel(item.module) }}</td>
+                    <td class="max-w-[110px] truncate py-2 pr-2 text-[hsl(var(--muted-foreground))]" :title="item.action">{{ item.action }}</td>
+                    <td class="whitespace-nowrap py-2 pr-2">
                       <span class="inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium" :class="statusBadgeClass(item.status)">
                         {{ statusLabel(item.status) }}
                       </span>
                     </td>
-                    <td class="max-w-md truncate py-2.5 pr-3" :title="item.summary || ''">{{ item.summary || item.target_name || '-' }}</td>
-                    <td class="whitespace-nowrap py-2.5 pr-3 text-right text-[hsl(var(--muted-foreground))]">{{ item.duration_ms }} ms</td>
-                    <td class="whitespace-nowrap py-2.5 text-right">
-                      <Button size="sm" variant="ghost" @click.stop="openLogDetail(item)">查看</Button>
+                    <td class="max-w-[230px] truncate py-2 pr-2 xl:max-w-sm" :title="item.summary || ''">{{ item.summary || item.target_name || '-' }}</td>
+                    <td class="whitespace-nowrap py-2 pr-2 text-right text-[11px] tabular-nums text-[hsl(var(--muted-foreground))]">{{ formatDurationMs(item.duration_ms) }}</td>
+                    <td class="whitespace-nowrap py-2 text-right">
+                      <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" @click.stop="openLogDetail(item)">查看</Button>
                     </td>
                   </tr>
                 </tbody>
@@ -1264,128 +1250,58 @@ onBeforeUnmount(() => {
             </div>
           </Transition>
         </Teleport>
-        </template>
       </div>
 
-      <!-- ================= Tab 2: 调度管理（24h 日历 + 全局暂停与限流配额） ================= -->
-      <div v-if="activeTab === 'scheduler'" class="space-y-5">
-        <!-- 全局调度状态条（日历与配额共用，一眼掌握暂停/活跃槽位） -->
+      <!-- ================= Tab 2: 调度管理（全局自动调度总闸 + 24h 日历） ================= -->
+      <div v-if="activeTab === 'scheduler'" class="space-y-4">
         <div
           v-if="quotaStatus"
-          class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3"
+          class="rounded-2xl border px-4 py-3 space-y-1.5"
           :class="
             quotaStatus.config.scheduler_paused
-              ? 'border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300'
-              : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300'
+              ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+              : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
           "
         >
-          <div class="flex items-center gap-2.5 text-sm font-medium">
-            <PauseCircle v-if="quotaStatus.config.scheduler_paused" class="h-5 w-5" />
-            <PlayCircle v-else class="h-5 w-5" />
-            <span>
-              {{
-                quotaStatus.config.scheduler_paused
-                  ? `全局调度已暂停（${quotaStatus.config.pause_reason || '手动暂停'}）`
-                  : `全局调度运行中 · 当前活跃槽位 ${quotaStatus.active_global} / ${quotaStatus.config.global_max_concurrency}`
-              }}
-            </span>
-          </div>
-          <Button v-if="canWriteTask" size="sm" :variant="quotaStatus.config.scheduler_paused ? 'default' : 'outline'" @click="handleTogglePause">
-            {{ quotaStatus.config.scheduler_paused ? '恢复全局调度' : '一键暂停调度' }}
-          </Button>
-        </div>
-
-        <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
-          <button
-            type="button"
-            class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
-            :class="
-              schedulerSubTab === 'calendar'
-                ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
-                : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
-            "
-            @click="selectSchedulerSubTab('calendar')"
-          >
-            <CalendarClock class="h-3.5 w-3.5" />
-            24 小时调度日历
-          </button>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
-            :class="
-              schedulerSubTab === 'quota'
-                ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
-                : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
-            "
-            @click="selectSchedulerSubTab('quota')"
-          >
-            <Gauge class="h-3.5 w-3.5" />
-            并发与限流配额
-          </button>
-        </div>
-
-        <SchedulerCalendarSection v-if="schedulerSubTab === 'calendar'" />
-
-        <div v-else class="max-w-3xl">
-          <SettingCard title="全局并发与单账号限流配额" description="保护网盘账号免受多任务同时扫盘/转存触发风控限流" :icon="Gauge">
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
-              <div>
-                <label class="mb-1.5 block text-xs font-medium">全局最大并发任务数 (1-64)</label>
-                <Input v-model.number="quotaForm.global_max_concurrency" type="number" min="1" max="64" :disabled="!canWriteTask" />
-              </div>
-              <div>
-                <label class="mb-1.5 block text-xs font-medium">单账号并发上限 (1-16)</label>
-                <Input v-model.number="quotaForm.per_account_max_concurrency" type="number" min="1" max="16" :disabled="!canWriteTask" />
-              </div>
-              <div>
-                <label class="mb-1.5 block text-xs font-medium">单账号 API QPS 上限 (0.2-30)</label>
-                <Input v-model.number="quotaForm.per_account_qps" type="number" step="0.2" min="0.2" max="30" :disabled="!canWriteTask" />
-              </div>
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center gap-2.5 text-sm font-medium">
+              <PauseCircle v-if="quotaStatus.config.scheduler_paused" class="h-5 w-5 shrink-0" />
+              <PlayCircle v-else class="h-5 w-5 shrink-0" />
+              <span>
+                {{
+                  quotaStatus.config.scheduler_paused
+                    ? `全局后台自动调度已暂停（${quotaStatus.config.pause_reason || '手动暂停'}）`
+                    : '全局后台自动调度运行中'
+                }}
+              </span>
             </div>
-            <template #footer>
-              <Button size="sm" :disabled="!canWriteTask || quotaSaving" @click="handleSaveQuota">
-                {{ quotaSaving ? '保存中...' : '保存配额设置' }}
+            <div class="flex items-center gap-2">
+              <Button size="sm" variant="ghost" class="h-8 px-2.5 text-xs" :disabled="quotaLoading" @click="loadQuota">
+                <RefreshCw class="mr-1 h-3.5 w-3.5" :class="{ 'animate-spin': quotaLoading }" />
+                刷新
               </Button>
-              <Button size="sm" variant="outline" :disabled="quotaLoading" @click="loadQuota">刷新实时状态</Button>
-            </template>
-          </SettingCard>
+              <Button v-if="canWriteTask" size="sm" :variant="quotaStatus.config.scheduler_paused ? 'default' : 'outline'" @click="handleTogglePause">
+                {{ quotaStatus.config.scheduler_paused ? '恢复全局调度' : '一键暂停调度' }}
+              </Button>
+            </div>
+          </div>
+          <div class="space-y-0.5 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+            <p>
+              <strong class="text-[hsl(var(--foreground)/0.85)]">暂停范围：</strong>
+              仅挂起后台自动定时与轮询任务（追剧转存、监控整理、自动订阅/磁力离线、115 增量与实时删源、每日 STRM 对账、探活签到、CAS 补漏、TMDB 缓存/周报与定时插件）。
+            </p>
+            <p>
+              <strong class="text-[hsl(var(--foreground)/0.85)]">不受影响：</strong>
+              Emby / Jellyfin 302 播放与所有手动「立即执行」照常可用；各网盘并发与限速由各自同步/账号参数及风控冷却自动控制。
+            </p>
+          </div>
         </div>
+
+        <SchedulerCalendarSection />
       </div>
 
-      <!-- ================= Tab 3: 探针与诊断（系统自检/探针 + 诊断模式与实时写锁） ================= -->
+      <!-- ================= Tab 3: 自检与探针 ================= -->
       <div v-if="activeTab === 'probes'" class="space-y-5">
-        <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
-          <button
-            type="button"
-            class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
-            :class="
-              probesSubTab === 'health'
-                ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
-                : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
-            "
-            @click="selectProbesSubTab('health')"
-          >
-            <Activity class="h-3.5 w-3.5" />
-            系统自检与探针
-          </button>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
-            :class="
-              probesSubTab === 'diagnostics'
-                ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
-                : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
-            "
-            @click="selectProbesSubTab('diagnostics')"
-          >
-            <Stethoscope class="h-3.5 w-3.5" />
-            诊断模式与写锁
-          </button>
-        </div>
-
-        <DiagnosticsSection v-if="probesSubTab === 'diagnostics'" />
-
-        <template v-else>
         <SelfcheckCard :can-write="canWriteTask" />
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -1435,50 +1351,41 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <SettingCard title="Prometheus 指标预览（/api/metrics/prometheus）" description="可直接对接 Prometheus / Grafana 抓取运行态指标" :icon="Activity">
-          <pre class="max-h-72 overflow-auto rounded-xl bg-[hsl(var(--muted)/0.45)] p-3 font-mono text-[11px] leading-relaxed">{{
-            prometheusText || '# 暂无指标输出'
-          }}</pre>
-        </SettingCard>
-        </template>
+        <div class="mp-card overflow-hidden">
+          <button
+            type="button"
+            class="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition hover:bg-[hsl(var(--muted)/0.3)] cursor-pointer"
+            @click="prometheusExpanded = !prometheusExpanded"
+          >
+            <div class="flex items-center gap-2 text-xs">
+              <Activity class="h-4 w-4 text-[hsl(var(--primary))]" />
+              <span class="font-semibold text-[hsl(var(--foreground))]">Prometheus 监控指标（/api/metrics/prometheus）</span>
+              <span class="text-[hsl(var(--muted-foreground))]">供 Grafana / Prometheus 抓取</span>
+            </div>
+            <ChevronDown class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))] transition-transform" :class="prometheusExpanded ? 'rotate-180' : ''" />
+          </button>
+          <div v-if="prometheusExpanded" class="border-t border-[hsl(var(--border)/0.6)] p-4">
+            <pre class="max-h-72 overflow-auto rounded-xl bg-[hsl(var(--muted)/0.45)] p-3 font-mono text-[11px] leading-relaxed">{{
+              prometheusText || '# 暂无指标输出'
+            }}</pre>
+          </div>
+        </div>
       </div>
 
-      <!-- ================= Tab 4: 维护与备份（备份/配置/安全 + 缓存与数据库维护） ================= -->
+      <!-- ================= Tab 4: 诊断与写锁 ================= -->
+      <div v-if="activeTab === 'diagnostics'">
+        <DiagnosticsSection />
+      </div>
+
+      <!-- ================= Tab 5: 缓存与数据库维护 ================= -->
+      <div v-if="activeTab === 'cache'">
+        <CacheSection />
+      </div>
+
+      <!-- ================= Tab 6: 备份与安全 ================= -->
       <div v-if="activeTab === 'backup'" class="space-y-6">
-        <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
-          <button
-            type="button"
-            class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
-            :class="
-              backupSubTab === 'snapshots'
-                ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
-                : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
-            "
-            @click="selectBackupSubTab('snapshots')"
-          >
-            <Archive class="h-3.5 w-3.5" />
-            备份与安全
-          </button>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
-            :class="
-              backupSubTab === 'cache'
-                ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
-                : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
-            "
-            @click="selectBackupSubTab('cache')"
-          >
-            <Database class="h-3.5 w-3.5" />
-            缓存与数据库维护
-          </button>
-        </div>
-
-        <CacheSection v-if="backupSubTab === 'cache'" />
-
-        <template v-else>
         <CredentialsHealthCard :can-write="canWriteUser" />
-        <SettingCard title="一键备份与恢复（F-043）" description="打包 SQLite 在线快照、secrets.json 与声明式配置，并附带 SHA256 校验清单" :icon="Archive">
+        <SettingCard title="一键备份与恢复" description="打包 SQLite 在线快照、加密密钥文件与系统配置，并附带完整性校验清单" :icon="Archive">
           <div class="flex flex-wrap items-center gap-2.5">
             <Input v-model="backupTag" placeholder="可选标签（如 before-upgrade）" class="h-9 w-56 text-xs" />
             <Button size="sm" :disabled="!canWriteUser || creatingBackup" @click="handleCreateBackup">
@@ -1574,20 +1481,20 @@ onBeforeUnmount(() => {
           </div>
         </SettingCard>
 
-        <SettingCard title="配置即代码（F-050）" description="脱敏导出或导入系统/302/配额配置，支持 dry-run 差异预检" :icon="FileCode2">
+        <SettingCard title="配置导出与导入" description="脱敏导出或导入系统、302 播放与调度配置，支持先预览差异再应用，避免误覆盖" :icon="FileCode2">
           <div class="flex flex-wrap gap-2">
             <Button size="sm" variant="outline" @click="handleExportConfig">
               <Download class="mr-1 h-3.5 w-3.5" /> 导出当前配置 JSON
             </Button>
             <Button v-if="canWriteUser" size="sm" variant="outline" @click="handleImportConfig(true)">
-              <Upload class="mr-1 h-3.5 w-3.5" /> 预检差异（Dry Run）
+              <Upload class="mr-1 h-3.5 w-3.5" /> 预览差异（不修改）
             </Button>
             <Button v-if="canWriteUser" size="sm" @click="handleImportConfig(false)">应用导入配置</Button>
           </div>
           <textarea
             v-model="configJsonText"
             rows="7"
-            placeholder="点击「导出当前配置 JSON」或粘贴声明式配置 JSON..."
+            placeholder="点击「导出当前配置 JSON」或粘贴配置文件 JSON..."
             class="w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] p-3 font-mono text-xs"
           />
           <pre v-if="configDiffPreview" class="max-h-48 overflow-auto rounded-xl bg-[hsl(var(--muted)/0.45)] p-3 font-mono text-[11px]">{{
@@ -1595,12 +1502,12 @@ onBeforeUnmount(() => {
           }}</pre>
         </SettingCard>
 
-        <SettingCard title="安全状态与活跃登录会话（F-048）" description="查看业务凭据静态加密状态，并可随时踢下线异常设备" :icon="ShieldCheck">
+        <SettingCard title="安全状态与活跃登录会话" description="查看业务凭据静态加密状态，并可随时踢下线异常设备" :icon="ShieldCheck">
           <div v-if="securityStatus" class="grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
             <div class="rounded-xl bg-[hsl(var(--muted)/0.4)] p-3">
               <div class="text-[hsl(var(--muted-foreground))]">凭据静态加密</div>
               <div class="mt-1 font-semibold" :class="securityStatus.fernet_enabled ? 'text-emerald-500' : 'text-amber-500'">
-                {{ securityStatus.fernet_enabled ? 'Fernet 已启用' : '未启用' }}
+                {{ securityStatus.fernet_enabled ? '静态加密已启用' : '未启用' }}
               </div>
             </div>
             <div class="rounded-xl bg-[hsl(var(--muted)/0.4)] p-3">
@@ -1634,7 +1541,6 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </SettingCard>
-        </template>
       </div>
       </div>
       </SettingsSubRail>

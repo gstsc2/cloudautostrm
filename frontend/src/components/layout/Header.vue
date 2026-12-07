@@ -58,6 +58,20 @@ const userInitial = computed(() => {
   return s ? s.charAt(0).toUpperCase() : 'U'
 })
 const buildTag = ref<string>('')
+
+function safeExternalHttpUrl(raw: string | null | undefined): string | undefined {
+  const s = String(raw || '').trim()
+  if (!s) return undefined
+  try {
+    const parsed = new URL(s)
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href
+    }
+  } catch {
+    return undefined
+  }
+  return undefined
+}
 const buildSha = ref<string | null>(null)
 const githubUrl = ref<string>('https://github.com/hufangchao123/cloudautostrm')
 const versionCheck = ref<VersionCheckOut | null>(null)
@@ -478,20 +492,21 @@ onBeforeUnmount(() => {
               </button>
 
               <a
-                v-if="hasUpdate && versionCheck?.release_url"
-                :href="versionCheck.release_url"
+                v-if="hasUpdate && safeExternalHttpUrl(versionCheck?.release_url)"
+                :href="safeExternalHttpUrl(versionCheck?.release_url)"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="flex w-full items-center gap-2.5 rounded-xl bg-emerald-500/10 px-3 py-2 text-left text-xs font-medium text-emerald-700 transition hover:bg-emerald-500/15 dark:text-emerald-300"
                 @click="closeAllMenus"
               >
                 <ArrowUpCircle :size="14" />
-                <span class="flex-1 truncate">查看新版本 {{ versionCheck.latest_version }}</span>
+                <span class="flex-1 truncate">查看新版本 {{ versionCheck?.latest_version }}</span>
                 <ExternalLink :size="12" class="opacity-70" />
               </a>
 
               <a
-                :href="githubUrl"
+                v-if="safeExternalHttpUrl(githubUrl)"
+                :href="safeExternalHttpUrl(githubUrl)"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-[hsl(var(--foreground)/0.85)] transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))]"

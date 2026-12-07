@@ -15,11 +15,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
-from app.core.deps import require_permissions
+from app.core.deps import require_permissions, require_permissions_scoped
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.core.settings import settings
 from app.core.version import APP_VERSION
-from app.db.session import get_db
+from app.db.session import get_db, session_scope
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.monitor_file_record import MonitorFileRecord
@@ -58,7 +58,7 @@ def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat()
 
 
-def _build_overview_payload(db: Session, *, hours: int = 24) -> dict[str, Any]:
+def _collect_overview_db_part(db: Session, *, hours: int = 24) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], Any]:
     now_utc = datetime.now(timezone.utc)
     since_naive = (now_utc - timedelta(hours=hours)).replace(tzinfo=None)
 
@@ -217,26 +217,22 @@ def _build_overview_payload(db: Session, *, hours: int = 24) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 聚合失败不影响总览
         logger.warning("overview: 失败按模块聚合失败：%s", exc)
 
-    # 5. STRM (lightweight DB + manifest read only, never blocks on network)
-    strm_info: dict[str, Any] = {"total_files": 0, "broken": 0, "prefix": None, "mismatch": False, "last_sync_at": None}
+    # 5. STRM (P1-R5 / M-16: 先在短会话提取纯值摘要与配置，磁盘前缀审计严格在释放 DB 连接后执行)
+    strm_summary: dict[str, Any] = {}
+    strm_cfg: dict[str, Any] = {}
+    last_sync_dt = None
     try:
+        from app.services.dl302_strm import load_effective_strm_config
+
         strm_summary = get_dl302_strm_summary(db)
-        prefix_audit = audit_strm_prefixes(db)
+        strm_cfg = load_effective_strm_config(db)
         last_sync_row = (
             db.execute(select(StrmSyncState).order_by(StrmSyncState.updated_at.desc()).limit(1)).scalars().first()
         )
-        last_sync_dt = None
         if last_sync_row is not None:
             last_sync_dt = last_sync_row.last_incremental_at or last_sync_row.last_full_at or last_sync_row.updated_at
-        strm_info = {
-            "total_files": int(prefix_audit.get("total_files") or strm_summary.get("generated_file_count") or 0),
-            "broken": int(prefix_audit.get("invalid_files") or 0),
-            "prefix": prefix_audit.get("configured_prefix") or None,
-            "mismatch": bool(prefix_audit.get("mismatch")),
-            "last_sync_at": _iso(last_sync_dt),
-        }
     except Exception as exc:
-        logger.debug("overview strm summary failed: %s", exc)
+        logger.debug("overview strm db summary failed: %s", exc)
 
     # 6. Resource search last known health snapshot (zero network I/O)
     health_snap = get_last_health_snapshot()
@@ -302,7 +298,7 @@ def _build_overview_payload(db: Session, *, hours: int = 24) -> dict[str, Any]:
         "drives_with_302_path": 0,
         "tmdb_configured": False,
         "strm_enabled": False,
-        "strm_files": int(strm_info.get("total_files") or 0),
+        "strm_files": int(strm_summary.get("generated_file_count") or 0),
         "strm_prefix_configured": False,
         "strm_prefix_loopback": False,
         "media_targets_count": 0,
@@ -341,7 +337,7 @@ def _build_overview_payload(db: Session, *, hours: int = 24) -> dict[str, Any]:
     except Exception as ob_exc:
         logger.debug("overview onboarding summary failed: %s", ob_exc)
 
-    return {
+    payload = {
         "generated_at": now_utc.isoformat(),
         "cached": False,
         "health": {
@@ -383,7 +379,14 @@ def _build_overview_payload(db: Session, *, hours: int = 24) -> dict[str, Any]:
             "recent_failures": recent_failures,
             "by_module": by_module,
         },
-        "strm": strm_info,
+        "strm": {
+            "total_files": int(strm_summary.get("generated_file_count") or 0),
+            "broken": 0,
+            "prefix": str(strm_cfg.get("strm_prefix_url") or "").strip().rstrip("/") or None,
+            "mismatch": False,
+            "truncated": False,
+            "last_sync_at": _iso(last_sync_dt),
+        },
         "resource_search": {
             "sources": search_sources,
         },
@@ -405,15 +408,59 @@ def _build_overview_payload(db: Session, *, hours: int = 24) -> dict[str, Any]:
             },
         },
     }
+    return payload, strm_summary, strm_cfg, last_sync_dt
 
 
-@router.get("/overview", dependencies=[Depends(require_permissions(TASK_READ))])
+def _attach_overview_strm_disk_audit(
+    payload: dict[str, Any],
+    *,
+    strm_summary: dict[str, Any],
+    strm_cfg: dict[str, Any],
+    last_sync_dt: Any,
+) -> dict[str, Any]:
+    """P1-R5: 在 DB 会话已关闭归还连接池后执行磁盘前缀轻量审计。"""
+    if not strm_cfg:
+        return payload
+    try:
+        from app.services.dl302_strm_parts.audit import audit_strm_prefixes_cached
+
+        prefix_audit = audit_strm_prefixes_cached(config=strm_cfg, max_files=2000, max_seconds=2.5)
+        strm_info = {
+            "total_files": int(strm_summary.get("generated_file_count") or prefix_audit.get("total_files") or 0),
+            "broken": int(prefix_audit.get("invalid_files") or 0),
+            "prefix": prefix_audit.get("configured_prefix") or None,
+            "mismatch": bool(prefix_audit.get("mismatch")),
+            "truncated": bool(prefix_audit.get("truncated")),
+            "last_sync_at": _iso(last_sync_dt),
+        }
+        payload["strm"] = strm_info
+        if isinstance(payload.get("onboarding"), dict):
+            payload["onboarding"]["strm_files"] = int(strm_info.get("total_files") or 0)
+    except Exception as exc:
+        logger.debug("overview strm disk audit failed: %s", exc)
+    return payload
+
+
+def _build_overview_payload(db: Session, *, hours: int = 24) -> dict[str, Any]:
+    payload, strm_summary, strm_cfg, last_sync_dt = _collect_overview_db_part(db, hours=hours)
+    try:
+        db.close()
+    except Exception as close_exc:
+        logger.debug("overview close db before disk audit skipped: %s", close_exc)
+    return _attach_overview_strm_disk_audit(
+        payload,
+        strm_summary=strm_summary,
+        strm_cfg=strm_cfg,
+        last_sync_dt=last_sync_dt,
+    )
+
+
+@router.get("/overview", dependencies=[Depends(require_permissions_scoped(TASK_READ))])
 def get_system_overview(
     hours: int = Query(24, ge=1, le=720),
     refresh: bool = Query(False),
-    db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """F-068: 聚合系统总览接口（15s 内存缓存，零重网络探活，目标耗时 <300ms）。"""
+    """F-068 / P1-R5: 聚合系统总览接口（短会话查库并退出后执行 STRM 轻量审计，15s 内存缓存）。"""
     if not refresh:
         with _OVERVIEW_LOCK:
             hit = _OVERVIEW_CACHE.get(hours)
@@ -422,7 +469,14 @@ def get_system_overview(
             queue["active_writes"] = snapshot_active_writes()
             queue["background_jobs"] = background_job_manager.stats()
             return {**hit, "queue": queue, "cached": True}
-    payload = _build_overview_payload(db, hours=hours)
+    with session_scope(auto_commit=False) as db:
+        payload, strm_summary, strm_cfg, last_sync_dt = _collect_overview_db_part(db, hours=hours)
+    payload = _attach_overview_strm_disk_audit(
+        payload,
+        strm_summary=strm_summary,
+        strm_cfg=strm_cfg,
+        last_sync_dt=last_sync_dt,
+    )
     with _OVERVIEW_LOCK:
         _OVERVIEW_CACHE[hours] = payload
     return payload

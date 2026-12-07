@@ -45,7 +45,7 @@ _BUILTIN_JOB_CATALOG: list[dict[str, Any]] = [
         "name": "豆瓣/MP 订阅自动同步",
         "category": "system",
         "module": "subscriptions",
-        "cron": "4-59/15 * * * *",
+        "cron": "6-59/15 * * * *",
         "jitter": 25,
     },
     {
@@ -112,6 +112,14 @@ _BUILTIN_JOB_CATALOG: list[dict[str, Any]] = [
         "cron": "30 21 * * *",
         "jitter": 25,
     },
+    {
+        "id": "edge_nodes_health_check",
+        "name": "边缘网关节点心跳巡检",
+        "category": "system",
+        "module": "dl2_edge",
+        "cron": "2-59/2 * * * *",
+        "jitter": 10,
+    },
 ]
 
 _JOB_FRIENDLY_NAMES: dict[str, tuple[str, str]] = {
@@ -124,6 +132,8 @@ _JOB_FRIENDLY_NAMES.update(
         "tmdb_cache_refresh": ("TMDB 元数据缓存刷新", "tmdb_cache"),
         "cas_auto_reconcile": ("CAS 自动化夜间低峰增量补漏", "cas"),
         "static_library_mtime_probe": ("静态大库父目录 mtime 轻探针", "lsdir_scan"),
+        "poll_magnet_subscriptions": ("115 磁力订阅源轮询", "offline"),
+        "site_daily_checkins": ("资源站点每日自动签到", "resource_search"),
     }
 )
 

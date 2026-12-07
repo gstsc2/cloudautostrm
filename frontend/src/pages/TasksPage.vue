@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
-import { useRoute } from 'vue-router'
+import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useQueryClient } from '@tanstack/vue-query'
 import { batchDramaTasksAction, cloneTask, updateTask } from '@/api/tasks'
-import { fetchDramaProgressSummary, type DramaProgressSummaryResult } from '@/api/opsCenter'
+import { fetchDramaProgressSummary, fetchOfflineTasks, type DramaProgressSummaryResult } from '@/api/opsCenter'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -19,20 +19,21 @@ import {
 } from '@/components/ui/alert-dialog'
 import {
   Plus, Search, Film, Play, Wrench, Square, Camera,
-  HardDrive, User, HelpCircle, X, CalendarCheck, Save, Magnet, LayoutGrid, List, CheckSquare, Trash2, Power,
+  HardDrive, User, X, CalendarCheck, Magnet, LayoutGrid, List, CheckSquare, Trash2, Power,
+  SlidersHorizontal, ChevronDown, Filter, ArrowUpRight,
 } from 'lucide-vue-next'
 import TaskCard from '@/components/business/drama/TaskCard.vue'
 import TaskListRow from '@/components/business/drama/TaskListRow.vue'
 import TaskExecutionLogDialog from '@/components/business/drama/TaskExecutionLogDialog.vue'
 import ResourceSearchDialog from '@/components/business/drama/ResourceSearchDialog.vue'
 import OfflineTasksSection from '@/components/business/drama/OfflineTasksSection.vue'
-import MagnetSubscriptionsTab from '@/components/business/subscriptions/MagnetSubscriptionsTab.vue'
+import DramaSchedulerModal from '@/components/business/drama/DramaSchedulerModal.vue'
+import OfflineAdFilterModal from '@/components/business/drama/OfflineAdFilterModal.vue'
 import DramaTaskLauncher from '@/components/business/drama/DramaTaskLauncher.vue'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
-import SettingsSubRail, { type SettingsSubRailItem } from '@/components/business/settings/SettingsSubRail.vue'
 import type { TaskSuggestionItem } from '@/types/resourceSearch'
-import { TASK_WRITE } from '@/constants/permissions'
+import { DRIVE_ACCOUNT_READ, TASK_RUN, TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import { useTasksQuery, useTaskSchedulerSettingQuery } from '@/hooks/queries/tasks'
 import { useSaveRuleConfigQuery } from '@/hooks/queries/settings'
@@ -54,11 +55,15 @@ import { getDriveTypeLabel } from '@/utils/driveType'
 import { resolveTaskAccount, type ResolvedTaskAccount } from '@/utils/taskAccount'
 
 const route = useRoute()
+const router = useRouter()
 const auth = useAuthStore()
 const canWriteTask = computed(() => auth.permissions.includes(TASK_WRITE))
+const canRunTask = computed(() => auth.permissions.includes(TASK_RUN))
+const canReadDriveAccounts = computed(() => auth.permissions.includes(DRIVE_ACCOUNT_READ))
 const queryClient = useQueryClient()
 const { toast } = useToast()
 const launcher = useDramaTaskLauncher()
+
 const execLogDialogOpen = ref(false)
 const execLogTarget = ref<TaskItem | null>(null)
 function handleOpenExecLogs(task: TaskItem) {
@@ -66,28 +71,63 @@ function handleOpenExecLogs(task: TaskItem) {
   execLogDialogOpen.value = true
 }
 
-function resolvePageTab(qTab: unknown): 'drama' | 'offline' {
+// 兼容旧书签：/tasks?tab=magnet 或 /tasks?tab=offline&sub=subs 平滑跳转至「自动订阅 → 115 磁力」
+function redirectLegacyMagnetRoute(qTab: unknown, qSub: unknown): boolean {
   const t = String(qTab || '')
-  return t === 'offline' || t === 'magnet' ? 'offline' : 'drama'
+  const s = String(qSub || '')
+  if (t === 'magnet' || (t === 'offline' && s === 'subs')) {
+    void router.replace({ path: '/subscriptions', query: { source: 'magnet' } })
+    return true
+  }
+  return false
 }
 
-function resolveOfflineSub(qTab: unknown, qSub: unknown): 'tasks' | 'subs' {
-  if (String(qTab || '') === 'magnet' || String(qSub || '') === 'subs') return 'subs'
-  return 'tasks'
+const offlineExpanded = ref(String(route.query.tab || '') === 'offline')
+const offlineSectionEl = ref<HTMLElement | null>(null)
+const offlineSummary = reactive({ total: 0, active: 0, loaded: false })
+const schedulerModalOpen = ref(false)
+const adFilterModalOpen = ref(false)
+
+function scrollToOfflineSection() {
+  void nextTick(() => {
+    offlineSectionEl.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  })
 }
 
-const pageTab = ref<'drama' | 'offline'>(resolvePageTab(route.query.tab))
-const TASK_RAIL_ITEMS: SettingsSubRailItem[] = [
-  { key: 'drama', label: '追剧转存任务', description: 'TMDB 订阅、自动转存与调度管理', icon: Film },
-  { key: 'offline', label: '115 磁力与离线', description: '115 离线下载任务与磁力自动订阅', icon: Magnet },
-]
-const offlineSubTab = ref<'tasks' | 'subs'>(resolveOfflineSub(route.query.tab, route.query.sub))
+async function peekOfflineSummary() {
+  try {
+    const res = await fetchOfflineTasks()
+    const list = res.items || []
+    const active = list.filter((it) => {
+      const st = String(it.offline_state?.status || 'pending').toLowerCase()
+      return st === 'pending' || st === 'downloading' || st === 'running' || st === 'submitted'
+    }).length
+    offlineSummary.total = list.length
+    offlineSummary.active = active
+    offlineSummary.loaded = true
+    if (active > 0) {
+      offlineExpanded.value = true
+    }
+  } catch {
+    // 静默兜底，展开离线区时由子组件报错
+  }
+}
+
+function handleOfflineUpdated(summary: { total: number; active: number }) {
+  offlineSummary.total = summary.total
+  offlineSummary.active = summary.active
+  offlineSummary.loaded = true
+}
+
 const searchQuery = ref(String(route.query.q || ''))
 watch(
   () => [route.query.tab, route.query.sub],
   ([t, s]) => {
-    if (t) pageTab.value = resolvePageTab(t)
-    if (t === 'magnet' || s) offlineSubTab.value = resolveOfflineSub(t, s)
+    if (redirectLegacyMagnetRoute(t, s)) return
+    if (String(t || '') === 'offline') {
+      offlineExpanded.value = true
+      scrollToOfflineSection()
+    }
   },
 )
 watch(
@@ -97,6 +137,8 @@ watch(
     if (q) searchQuery.value = q
   },
 )
+
+const selectedCategory = ref<'' | TaskCategory>('')
 const selectedDriveType = ref('')
 const selectedAccountName = ref('')
 const showProgressBoard = ref(false)
@@ -141,7 +183,7 @@ function setSortMode(mode: TaskSortMode) {
   }
 }
 
-// v2.39.13: 批量管理多选模式（默认关闭，平时零勾选框干扰；Esc 退出，Shift 区间连选）
+// 批量管理多选模式（默认关闭，平时零勾选框干扰；Esc 退出，Shift 区间连选）
 const batchMode = ref(false)
 const selectedTaskIds = ref<number[]>([])
 const lastSelectAnchorId = ref<number | null>(null)
@@ -149,7 +191,7 @@ const batchBusy = ref(false)
 const batchDeleteDialogOpen = ref(false)
 const selectedTaskSet = computed(() => new Set(selectedTaskIds.value))
 
-// v2.39.13: 失效任务一键重搜换链弹窗状态
+// 失效任务一键重搜换链弹窗状态
 const replaceLinkDialogOpen = ref(false)
 const replaceLinkTarget = ref<TaskItem | null>(null)
 
@@ -240,7 +282,14 @@ async function handleSelectReplacementLink(item: TaskSuggestionItem) {
 }
 
 function handleTasksKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && batchMode.value && !batchDeleteDialogOpen.value && !replaceLinkDialogOpen.value) {
+  if (
+    e.key === 'Escape'
+    && batchMode.value
+    && !batchDeleteDialogOpen.value
+    && !replaceLinkDialogOpen.value
+    && !schedulerModalOpen.value
+    && !adFilterModalOpen.value
+  ) {
     batchMode.value = false
     selectedTaskIds.value = []
     lastSelectAnchorId.value = null
@@ -256,7 +305,12 @@ async function loadDramaProgress() {
 }
 
 onMounted(() => {
+  if (redirectLegacyMagnetRoute(route.query.tab, route.query.sub)) return
   void loadDramaProgress()
+  void peekOfflineSummary()
+  if (String(route.query.tab || '') === 'offline') {
+    scrollToOfflineSection()
+  }
   window.addEventListener('keydown', handleTasksKeydown)
 })
 
@@ -272,7 +326,7 @@ const taskToDelete = ref<TaskItem | null>(null)
 const { data: tasks, isLoading } = useTasksQuery()
 const { data: schedulerData } = useTaskSchedulerSettingQuery()
 const { data: saveRuleData } = useSaveRuleConfigQuery()
-const { data: driveAccounts } = useDriveAccountsQuery()
+const { data: driveAccounts } = useDriveAccountsQuery(() => canReadDriveAccounts.value)
 const skipTransferred = ref(false)
 const savingSkipTransferred = ref(false)
 watch(
@@ -309,7 +363,7 @@ const syncMutation = useSyncSnapshotsMutation()
 const schedulerMutation = useUpdateSchedulerMutation()
 const runAllMutation = useRunAllTasksMutation()
 
-// Scheduler form
+// Scheduler form snapshot
 const schedulerForm = reactive({
   enabled: false,
   crontab: '',
@@ -333,7 +387,6 @@ type TaskCategory = 'active' | 'ended' | 'disabled'
 
 function getTaskCategory(t: TaskItem): TaskCategory {
   if (!t.enabled) return 'disabled'
-  // v2.37.7: 仅真正已完成转存/追平的任务进入「已完结」；TMDB 已上映但尚未转存成功的任务留在「进行中」
   if (t.subscription_completed === true) return 'ended'
   return 'active'
 }
@@ -394,6 +447,14 @@ const accountOptions = computed(() => {
   return options
 })
 
+const showDriveAccountFilters = computed(
+  () =>
+    driveTypeOptions.value.length > 1
+    || accountOptions.value.length > 1
+    || Boolean(selectedDriveType.value)
+    || Boolean(selectedAccountName.value),
+)
+
 watch(accountOptions, (options) => {
   if (!selectedAccountName.value) return
   if (!options.some((opt) => opt.value === selectedAccountName.value)) {
@@ -401,12 +462,15 @@ watch(accountOptions, (options) => {
   }
 })
 
-const hasActiveFilters = computed(() => Boolean(searchQuery.value.trim() || selectedDriveType.value || selectedAccountName.value))
+const hasActiveFilters = computed(() =>
+  Boolean(searchQuery.value.trim() || selectedCategory.value || selectedDriveType.value || selectedAccountName.value),
+)
 
 const filteredTasks = computed(() => {
   const list = tasks.value || []
   const q = searchQuery.value.trim().toLowerCase()
   const filtered = list.filter((t) => {
+    if (selectedCategory.value && getTaskCategory(t) !== selectedCategory.value) return false
     const matchesKeyword = !q || t.taskname.toLowerCase().includes(q) || t.shareurl.toLowerCase().includes(q) || t.savepath.toLowerCase().includes(q)
     const resolved = getTaskAccount(t)
     const matchesDriveType = !selectedDriveType.value || resolved.driveType === selectedDriveType.value
@@ -416,7 +480,7 @@ const filteredTasks = computed(() => {
   })
   const lastActivityTs = (t: TaskItem) => {
     const execTs = t.executions?.[0]?.started_at ? Date.parse(t.executions[0].started_at) : 0
-    const updTs = (t as any).updated_at ? Date.parse((t as any).updated_at) : 0
+    const updTs = t.updated_at ? Date.parse(t.updated_at) : 0
     return Math.max(Number.isFinite(execTs) ? execTs : 0, Number.isFinite(updTs) ? updTs : 0, t.id)
   }
   return filtered.sort((a, b) => {
@@ -435,11 +499,15 @@ const filteredTasks = computed(() => {
 
 function clearFilters() {
   searchQuery.value = ''
+  selectedCategory.value = ''
   selectedDriveType.value = ''
   selectedAccountName.value = ''
 }
 
-// Grouped tasks with category headers for display
+function toggleCategoryFilter(cat: TaskCategory) {
+  selectedCategory.value = selectedCategory.value === cat ? '' : cat
+}
+
 const groupedTasks = computed(() => {
   const groups: { category: TaskCategory; label: string; tasks: TaskItem[] }[] = []
   for (const cat of ['active', 'ended', 'disabled'] as TaskCategory[]) {
@@ -449,7 +517,6 @@ const groupedTasks = computed(() => {
   return groups
 })
 
-// Category counts for stat tiles (over all tasks, not filtered)
 const categoryCounts = computed(() => {
   const list = tasks.value || []
   return {
@@ -498,18 +565,14 @@ function handleSyncSnapshots() {
 }
 
 // --- Scheduler ---
-function saveScheduler() {
-  schedulerMutation.mutate(
-    {
-      enabled: schedulerForm.enabled,
-      crontab: schedulerForm.crontab,
-      timezone: schedulerForm.timezone,
+function handleSaveScheduler(payload: { enabled: boolean; crontab: string; timezone: string }) {
+  schedulerMutation.mutate(payload, {
+    onSuccess: () => {
+      toast.success('调度配置已保存')
+      schedulerModalOpen.value = false
     },
-    {
-      onSuccess: () => toast.success('调度配置已保存'),
-      onError: (e: any) => toast.error(e?.message || '保存调度配置失败'),
-    },
-  )
+    onError: (e: any) => toast.error(e?.message || '保存调度配置失败'),
+  })
 }
 
 // --- Per-task actions ---
@@ -518,8 +581,6 @@ function buildRunOncePayloadFromTask(task: TaskItem) {
     .map((x) => String(x.url || '').trim())
     .filter(Boolean)
   return {
-    // 带上 task_uid 后端才能关联到真实任务行：
-    // 失败时写入 shareurl_ban 并触发自动修复，成功时触发115自动换链
     task_uid: String(task.task_uid || '').trim(),
     task_type: task.task_type,
     taskname: String(task.taskname || '').trim(),
@@ -595,7 +656,6 @@ async function handleCloneTask(task: TaskItem) {
     toast.error(e?.message || '克隆任务失败')
   }
 }
-
 </script>
 
 <template>
@@ -603,496 +663,536 @@ async function handleCloneTask(task: TaskItem) {
     <!-- Header -->
     <PageHeader
       title="追剧任务"
-      subtitle="管理追剧转存任务、全局 Cron 调度与一键批量运维"
+      subtitle="管理网盘分享追剧转存、全局调度策略与 115 离线下载"
       :icon="Film"
     >
       <template #actions>
-        <Button size="sm" @click="launcher.openCreate()">
+        <Button v-if="canWriteTask" size="sm" @click="launcher.openCreate()">
           <Plus class="mr-1.5 h-4 w-4" />
           新建追剧任务
         </Button>
       </template>
     </PageHeader>
 
-    <!-- Content -->
+    <!-- Content: 单页全宽平铺（无双项左侧栏） -->
     <div class="px-4 py-6 sm:px-6">
       <div class="mx-auto max-w-7xl">
-      <PageFrame>
-      <SettingsSubRail
-        :items="TASK_RAIL_ITEMS"
-        :model-value="pageTab"
-        :top-divider="false"
-        aria-label="追剧任务主导航"
-        @update:model-value="pageTab = $event as 'drama' | 'offline'"
-      >
-      <template v-if="pageTab === 'offline'">
-        <div class="sticky top-[42px] z-10 -mx-2 mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border-b border-[hsl(var(--border)/0.45)] bg-[hsl(var(--card)/0.97)] px-2 py-2 backdrop-blur-md lg:top-0 lg:z-20">
-          <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
-            <button
-              type="button"
-              class="rounded-full px-3 py-1 font-medium transition cursor-pointer"
-              :class="offlineSubTab === 'tasks' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-              @click="offlineSubTab = 'tasks'"
-            >
-              离线下载任务
-            </button>
-            <button
-              type="button"
-              class="rounded-full px-3 py-1 font-medium transition cursor-pointer"
-              :class="offlineSubTab === 'subs' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-              @click="offlineSubTab = 'subs'"
-            >
-              磁力订阅与广告过滤
-            </button>
-          </div>
-        </div>
-        <OfflineTasksSection v-if="offlineSubTab === 'tasks'" />
-        <MagnetSubscriptionsTab v-else :can-write="canWriteTask" />
-      </template>
+        <PageFrame>
+          <div class="space-y-4">
+            <!-- 1. 顶部单行紧凑状态 + 调度策略条 -->
+            <div class="glass-panel flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs">
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  class="status-chip"
+                  :class="{ 'status-chip--active': selectedCategory === 'active' }"
+                  title="点击仅看进行中任务"
+                  @click="toggleCategoryFilter('active')"
+                >
+                  <span class="stat-tile__dot stat-tile__dot--active" />
+                  <span>进行中</span>
+                  <strong class="tabular-nums">{{ categoryCounts.active }}</strong>
+                </button>
+                <button
+                  type="button"
+                  class="status-chip"
+                  :class="{ 'status-chip--active': selectedCategory === 'ended' }"
+                  title="点击仅看已完结任务"
+                  @click="toggleCategoryFilter('ended')"
+                >
+                  <span class="stat-tile__dot stat-tile__dot--ended" />
+                  <span>已完结</span>
+                  <strong class="tabular-nums">{{ categoryCounts.ended }}</strong>
+                </button>
+                <button
+                  type="button"
+                  class="status-chip"
+                  :class="{ 'status-chip--active': selectedCategory === 'disabled' }"
+                  title="点击仅看已禁用任务"
+                  @click="toggleCategoryFilter('disabled')"
+                >
+                  <span class="stat-tile__dot stat-tile__dot--disabled" />
+                  <span>已禁用</span>
+                  <strong class="tabular-nums">{{ categoryCounts.disabled }}</strong>
+                </button>
 
-      <template v-else>
-      <!-- Stat tiles -->
-      <div class="mb-4 grid grid-cols-3 gap-3">
-        <div class="glass-panel glass-panel--interactive stat-tile">
-          <div class="stat-tile__top">
-            <span class="stat-tile__dot stat-tile__dot--active" />
-            <span class="stat-tile__label">进行中</span>
-          </div>
-          <div class="stat-tile__value">{{ categoryCounts.active }}</div>
-        </div>
-        <div class="glass-panel glass-panel--interactive stat-tile">
-          <div class="stat-tile__top">
-            <span class="stat-tile__dot stat-tile__dot--ended" />
-            <span class="stat-tile__label">已完结</span>
-          </div>
-          <div class="stat-tile__value">{{ categoryCounts.ended }}</div>
-        </div>
-        <div class="glass-panel glass-panel--interactive stat-tile">
-          <div class="stat-tile__top">
-            <span class="stat-tile__dot stat-tile__dot--disabled" />
-            <span class="stat-tile__label">已禁用</span>
-          </div>
-          <div class="stat-tile__value">{{ categoryCounts.disabled }}</div>
-        </div>
-      </div>
+                <span class="hidden h-4 w-px bg-[hsl(var(--border))] sm:inline-block" />
 
-      <!-- Global Scheduler & Transfer Strategy Config -->
-      <div class="glass-panel mb-4 px-4 py-3.5">
-        <div class="mb-3">
-          <div class="panel-title !mb-0.5">
-            <CalendarCheck class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
-            全局调度与转存策略
-          </div>
-          <p class="text-xs text-[hsl(var(--muted-foreground))]">
-            按 Crontab 周期自动巡检所有已启用的追剧任务；开启「跳过已转存历史」后，已记录过的集数即使被移走/删掉也不会重复转存。
-          </p>
-        </div>
-        <div v-if="!schedulerData" class="flex flex-wrap gap-3">
-          <Skeleton class="h-9 w-40 rounded-full" />
-          <Skeleton class="h-9 w-40 rounded-full" />
-        </div>
-        <div v-else class="flex flex-wrap items-center gap-x-5 gap-y-3">
-          <label class="flex cursor-pointer items-center gap-2 text-sm text-[hsl(var(--foreground))]">
-            <ToggleSwitch v-model="schedulerForm.enabled" />
-            启用调度
-          </label>
-          <div class="flex items-center gap-2">
-            <span class="flex items-center gap-1 text-sm text-[hsl(var(--muted-foreground))]">
-              Crontab
-              <a
-                href="http://tool.lu/crontab"
-                target="_blank"
-                rel="noopener noreferrer"
-                title="crontab 表达式在线工具（新页面打开）"
-                class="transition-colors hover:text-[hsl(var(--primary))]"
-              >
-                <HelpCircle class="h-3.5 w-3.5" />
-              </a>
-            </span>
-            <Input v-model="schedulerForm.crontab" placeholder="0 */6 * * *" class="h-9 w-40 rounded-full bg-[hsl(var(--background))]" />
-          </div>
-          <div class="flex items-center gap-2">
-            <span class="text-sm text-[hsl(var(--muted-foreground))]">时区</span>
-            <Input v-model="schedulerForm.timezone" placeholder="Asia/Shanghai" class="h-9 w-40 rounded-full bg-[hsl(var(--background))]" />
-          </div>
-          <Button size="sm" class="rounded-full" :disabled="schedulerMutation.isPending.value" @click="saveScheduler">
-            <Save class="mr-1 h-4 w-4" />
-            {{ schedulerMutation.isPending.value ? '保存中...' : '保存' }}
-          </Button>
-          <span class="hidden h-5 w-px bg-[hsl(var(--border))] sm:block" />
-          <label
-            class="flex cursor-pointer items-center gap-2 text-sm text-[hsl(var(--foreground))]"
-            title="开启后转存时自动跳过历史记录中已成功转存过的文件，避免重复转存"
-          >
-            <ToggleSwitch
-              :model-value="skipTransferred"
-              :disabled="!canWriteTask || savingSkipTransferred"
-              @update:model-value="handleToggleSkipTransferred"
-            />
-            <span>跳过已转存历史</span>
-          </label>
-        </div>
-      </div>
-
-      <!-- Toolbar: search + batch actions + new task -->
-      <div class="glass-panel mb-4 flex flex-wrap items-center gap-2 px-4 py-3">
-        <div class="relative min-w-[11rem] flex-1 sm:max-w-xs">
-          <Search class="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
-          <Input
-            v-model="searchQuery"
-            placeholder="搜索任务..."
-            class="h-9 rounded-full border-[hsl(var(--border))] bg-[hsl(var(--background))] pl-10"
-          />
-        </div>
-        <span class="hidden h-5 w-px bg-[hsl(var(--border))] sm:block" />
-        <Button size="sm" variant="outline" class="rounded-full" :disabled="runAllMutation.isPending.value" @click="handleRunAll">
-          <Play class="mr-1 h-3.5 w-3.5" /> 执行全部
-        </Button>
-        <Button size="sm" variant="outline" class="rounded-full" :disabled="repairMutation.isPending.value" @click="handleRepairBanned">
-          <Wrench class="mr-1 h-3.5 w-3.5" /> 修复失效
-        </Button>
-        <Button size="sm" variant="outline" class="rounded-full" :disabled="stopMutation.isPending.value" @click="handleStopCompleted">
-          <Square class="mr-1 h-3.5 w-3.5" /> 停止完结
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          class="rounded-full"
-          title="重扫全部追剧保存目录更新卡片已存集数；平时各任务运行时会自动刷新自身快照"
-          :disabled="syncMutation.isPending.value"
-          @click="handleSyncSnapshots"
-        >
-          <Camera class="mr-1 h-3.5 w-3.5" /> 刷新进度快照
-        </Button>
-        <div class="ml-auto flex flex-wrap items-center gap-2">
-          <select
-            :value="sortMode"
-            class="h-8 rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))]"
-            title="切换追剧任务排序方式（自动记忆）"
-            @change="setSortMode(($event.target as HTMLSelectElement).value as TaskSortMode)"
-          >
-            <option value="recent">最近更新优先</option>
-            <option value="broken_first">失效链接置顶</option>
-            <option value="created">创建时间最新</option>
-            <option value="name">名称 A-Z</option>
-          </select>
-          <Button
-            v-if="canWriteTask"
-            size="sm"
-            :variant="batchMode ? 'default' : 'outline'"
-            class="rounded-full"
-            @click="toggleBatchMode"
-          >
-            <CheckSquare class="mr-1 h-3.5 w-3.5" />
-            {{ batchMode ? '退出批量' : '批量管理' }}
-          </Button>
-          <Button v-if="hasActiveFilters" size="sm" variant="ghost" class="rounded-full" @click="clearFilters">
-            清空筛选
-          </Button>
-          <div
-            class="inline-flex items-center rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--background))] p-0.5 text-xs"
-            role="group"
-            aria-label="切换任务视图"
-          >
-            <button
-              type="button"
-              class="inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition cursor-pointer"
-              :class="viewMode === 'card' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-              title="卡片视图"
-              @click="setViewMode('card')"
-            >
-              <LayoutGrid class="h-3.5 w-3.5" />
-              <span class="hidden sm:inline">卡片</span>
-            </button>
-            <button
-              type="button"
-              class="inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition cursor-pointer"
-              :class="viewMode === 'list' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-              title="紧凑列表视图（适合任务较多时快速浏览）"
-              @click="setViewMode('list')"
-            >
-              <List class="h-3.5 w-3.5" />
-              <span class="hidden sm:inline">列表</span>
-            </button>
-          </div>
-          <Button variant="outline" size="sm" class="rounded-full" @click="showProgressBoard = !showProgressBoard; if (showProgressBoard) loadDramaProgress()">
-            <CalendarCheck class="mr-1 h-4 w-4" />
-            {{ showProgressBoard ? '隐藏追剧进度' : '追剧进度视图' }}
-          </Button>
-          <Button size="sm" class="rounded-full" @click="launcher.openCreate()">
-            <Plus class="mr-1 h-4 w-4" />
-            新建任务
-          </Button>
-        </div>
-      </div>
-
-      <!-- F-045: 追剧进度视图 -->
-      <div v-if="showProgressBoard && dramaProgress" class="glass-panel mb-5 p-4 space-y-3">
-        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div class="font-semibold text-[hsl(var(--foreground))]">追剧进度总览（F-045）</div>
-          <div class="flex flex-wrap gap-3 text-[hsl(var(--muted-foreground))]">
-            <span>总任务 {{ dramaProgress.summary.total }}</span>
-            <span class="text-emerald-500">追更中 {{ dramaProgress.summary.active }}</span>
-            <span class="text-[hsl(var(--primary))]">已完结 {{ dramaProgress.summary.ended }}</span>
-            <span>累计入库 {{ dramaProgress.summary.total_saved_files }} 个文件</span>
-          </div>
-        </div>
-        <!-- 剧集 / 综艺卡片 -->
-        <div class="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-          <div
-            v-for="item in dramaProgress.items.filter((x) => x.is_series !== false)"
-            :key="item.id"
-            class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card)/0.65)] p-3 space-y-1.5 text-xs"
-          >
-            <div class="flex items-center justify-between gap-2">
-              <span class="truncate font-medium text-[hsl(var(--foreground))]">{{ item.name }}</span>
-              <span
-                class="shrink-0 rounded-full px-2 py-0.5 text-[10px]"
-                :class="!item.enabled ? 'bg-slate-500/15 text-slate-400' : item.is_ended ? 'bg-emerald-500/15 text-emerald-500' : 'bg-[hsl(var(--primary)/0.15)] text-[hsl(var(--primary))]'"
-              >
-                {{ !item.enabled ? '已禁用' : item.is_ended ? (item.media_type === 'movie' ? '已入库' : '已完结') : '追更中' }}
-              </span>
-            </div>
-            <div v-if="item.media_type !== 'movie' && item.progress_percent != null" class="h-1.5 w-full overflow-hidden rounded-full bg-[hsl(var(--muted))]">
-              <div
-                class="h-full rounded-full bg-gradient-to-r from-[hsl(var(--primary))] to-[hsl(var(--primary-end))]"
-                :style="{ width: `${item.progress_percent}%` }"
-              />
-            </div>
-            <div class="flex items-center justify-between text-[11px] text-[hsl(var(--muted-foreground))]">
-              <span v-if="item.media_type === 'movie'">
-                单片 · {{ item.saved_files_count ?? 0 }} 个文件
-              </span>
-              <span v-else>
-                已入库 {{ item.saved_episodes }} 集
-                <template v-if="item.total_episodes > 0">
-                  / {{ item.total_episodes }} 集（{{ item.progress_percent ?? 0 }}%）
-                </template>
-                <template v-else>· 总集数未知</template>
-              </span>
-              <span>{{ item.account_name || '未绑定账号' }}</span>
-            </div>
-            <div
-              v-if="item.missing_episodes && item.missing_episodes.length > 0"
-              class="text-[11px] text-amber-600 dark:text-amber-400"
-            >
-              缺 {{ item.missing_episodes.slice(0, 8).map((n) => `E${String(n).padStart(2, '0')}`).join(' / ') }}
-              <span v-if="item.missing_episodes.length > 8">等 {{ item.missing_episodes.length }} 集</span>
-            </div>
-            <div
-              v-if="item.variant_counts && Object.keys(item.variant_counts).length > 0"
-              class="flex flex-wrap gap-1 pt-0.5"
-            >
-              <span
-                v-for="(cnt, ver) in item.variant_counts"
-                :key="ver"
-                class="rounded-md bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]"
-              >
-                {{ ver }} {{ cnt }}
-              </span>
-            </div>
-          </div>
-        </div>
-        <!-- 电影任务单独展示（不显示剧集百分比） -->
-        <div
-          v-if="dramaProgress.items.some((x) => x.is_series === false)"
-          class="border-t border-[hsl(var(--border)/0.6)] pt-2.5 space-y-2"
-        >
-          <div class="text-[11px] font-medium text-[hsl(var(--muted-foreground))]">电影任务</div>
-          <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-            <div
-              v-for="item in dramaProgress.items.filter((x) => x.is_series === false)"
-              :key="item.id"
-              class="flex items-center justify-between gap-2 rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card)/0.55)] px-3 py-2 text-xs"
-            >
-              <span class="truncate font-medium text-[hsl(var(--foreground))]">{{ item.name }}</span>
-              <div class="flex shrink-0 items-center gap-2">
-                <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                  单片 · {{ item.saved_files_count ?? 0 }} 个文件
+                <span
+                  v-if="schedulerData"
+                  class="inline-flex items-center gap-1.5 rounded-full border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.35)] px-2.5 py-1 text-[11px] text-[hsl(var(--muted-foreground))]"
+                >
+                  <span
+                    class="h-1.5 w-1.5 rounded-full"
+                    :class="schedulerForm.enabled ? 'bg-emerald-500' : 'bg-slate-400'"
+                  />
+                  <span>{{ schedulerForm.enabled ? '定时调度' : '调度未启用' }}</span>
+                  <code v-if="schedulerForm.crontab" class="font-mono text-[hsl(var(--foreground))]">
+                    {{ schedulerForm.crontab }}
+                  </code>
                 </span>
                 <span
-                  class="rounded-full px-2 py-0.5 text-[10px]"
-                  :class="!item.enabled ? 'bg-slate-500/15 text-slate-400' : item.is_ended ? 'bg-emerald-500/15 text-emerald-500' : 'bg-[hsl(var(--primary)/0.15)] text-[hsl(var(--primary))]'"
+                  v-if="skipTransferred"
+                  class="hidden rounded-full bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 sm:inline-flex"
                 >
-                  {{ !item.enabled ? '已禁用' : item.is_ended ? '已入库' : '追更中' }}
+                  跳过已转存历史
                 </span>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  class="h-8 rounded-full text-xs"
+                  @click="schedulerModalOpen = true"
+                >
+                  <SlidersHorizontal class="mr-1.5 h-3.5 w-3.5" />
+                  调度与策略
+                </Button>
+              </div>
+            </div>
+
+            <!-- 2. 顶部可折叠：115 离线下载（置顶不随追剧任务增多而被顶到底部；有进行中任务或 ?tab=offline 自动展开） -->
+            <div ref="offlineSectionEl" id="offline-downloads" class="glass-panel overflow-hidden">
+              <div
+                class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 cursor-pointer select-none transition hover:bg-[hsl(var(--muted)/0.25)]"
+                @click="offlineExpanded = !offlineExpanded"
+              >
+                <div class="flex min-w-0 items-center gap-2.5">
+                  <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-500/12 text-amber-600 dark:text-amber-400">
+                    <Magnet class="h-4 w-4" />
+                  </span>
+                  <div class="min-w-0">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="text-sm font-semibold text-[hsl(var(--foreground))]">115 离线下载</span>
+                      <span
+                        v-if="offlineSummary.active > 0"
+                        class="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-sky-700 dark:text-sky-300"
+                      >
+                        进行中 {{ offlineSummary.active }}
+                      </span>
+                      <span
+                        v-else-if="offlineSummary.total > 0"
+                        class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10.5px] text-[hsl(var(--muted-foreground))]"
+                      >
+                        共 {{ offlineSummary.total }} 项
+                      </span>
+                      <span v-else class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                        支持 magnet / ed2k / HTTP(S) 直链，完成后自动广告清洗并唤醒整理
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2" @click.stop>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    class="h-7 rounded-full px-2.5 text-xs"
+                    @click="adFilterModalOpen = true"
+                  >
+                    <Filter class="mr-1 h-3 w-3 text-amber-500" />
+                    广告过滤规则
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    class="h-7 rounded-full px-2.5 text-xs text-[hsl(var(--muted-foreground))]"
+                    @click="router.push('/subscriptions?source=magnet')"
+                  >
+                    磁力自动订阅
+                    <ArrowUpRight class="ml-0.5 h-3 w-3" />
+                  </Button>
+                  <button
+                    type="button"
+                    class="flex h-7 w-7 items-center justify-center rounded-full text-[hsl(var(--muted-foreground))] transition hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+                    :aria-expanded="offlineExpanded"
+                    :title="offlineExpanded ? '收起 115 离线下载' : '展开 115 离线下载'"
+                    @click="offlineExpanded = !offlineExpanded"
+                  >
+                    <ChevronDown class="h-4 w-4 transition-transform duration-200" :class="offlineExpanded ? 'rotate-180' : ''" />
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="offlineExpanded" class="border-t border-[hsl(var(--border)/0.65)] p-4">
+                <OfflineTasksSection @updated="handleOfflineUpdated" />
+              </div>
+            </div>
+
+            <!-- 2. 工具栏：搜索 + 批量运维 + 排序/视图（单入口新建，不重复按钮） -->
+            <div class="glass-panel flex flex-wrap items-center gap-2 px-4 py-3">
+              <div class="relative min-w-[11rem] flex-1 sm:max-w-xs">
+                <Search class="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
+                <Input
+                  v-model="searchQuery"
+                  placeholder="搜索任务名称 / 链接 / 目录..."
+                  class="h-9 rounded-full border-[hsl(var(--border))] bg-[hsl(var(--background))] pl-10"
+                />
+              </div>
+              <span class="hidden h-5 w-px bg-[hsl(var(--border))] sm:block" />
+              <Button v-if="canRunTask" size="sm" variant="outline" class="rounded-full" :disabled="runAllMutation.isPending.value" @click="handleRunAll">
+                <Play class="mr-1 h-3.5 w-3.5" /> 执行全部
+              </Button>
+              <Button v-if="canWriteTask" size="sm" variant="outline" class="rounded-full" :disabled="repairMutation.isPending.value" @click="handleRepairBanned">
+                <Wrench class="mr-1 h-3.5 w-3.5" /> 修复失效
+              </Button>
+              <Button v-if="canWriteTask" size="sm" variant="outline" class="rounded-full" :disabled="stopMutation.isPending.value" @click="handleStopCompleted">
+                <Square class="mr-1 h-3.5 w-3.5" /> 停止完结
+              </Button>
+              <Button
+                v-if="canWriteTask"
+                size="sm"
+                variant="outline"
+                class="rounded-full"
+                title="重扫全部追剧保存目录更新卡片已存集数；平时各任务运行时会自动刷新自身快照"
+                :disabled="syncMutation.isPending.value"
+                @click="handleSyncSnapshots"
+              >
+                <Camera class="mr-1 h-3.5 w-3.5" /> 刷新进度快照
+              </Button>
+              <div class="ml-auto flex flex-wrap items-center gap-2">
+                <select
+                  :value="sortMode"
+                  class="h-8 rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))]"
+                  title="切换追剧任务排序方式（自动记忆）"
+                  @change="setSortMode(($event.target as HTMLSelectElement).value as TaskSortMode)"
+                >
+                  <option value="recent">最近更新优先</option>
+                  <option value="broken_first">失效链接置顶</option>
+                  <option value="created">创建时间最新</option>
+                  <option value="name">名称 A-Z</option>
+                </select>
+                <Button
+                  v-if="canWriteTask"
+                  size="sm"
+                  :variant="batchMode ? 'default' : 'outline'"
+                  class="rounded-full"
+                  @click="toggleBatchMode"
+                >
+                  <CheckSquare class="mr-1 h-3.5 w-3.5" />
+                  {{ batchMode ? '退出批量' : '批量管理' }}
+                </Button>
+                <Button v-if="hasActiveFilters" size="sm" variant="ghost" class="rounded-full" @click="clearFilters">
+                  清空筛选
+                </Button>
+                <div
+                  class="inline-flex items-center rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--background))] p-0.5 text-xs"
+                  role="group"
+                  aria-label="切换任务视图"
+                >
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition cursor-pointer"
+                    :class="viewMode === 'card' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+                    title="卡片视图"
+                    @click="setViewMode('card')"
+                  >
+                    <LayoutGrid class="h-3.5 w-3.5" />
+                    <span class="hidden sm:inline">卡片</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition cursor-pointer"
+                    :class="viewMode === 'list' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+                    title="紧凑列表视图（适合任务较多时快速浏览）"
+                    @click="setViewMode('list')"
+                  >
+                    <List class="h-3.5 w-3.5" />
+                    <span class="hidden sm:inline">列表</span>
+                  </button>
+                </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  class="rounded-full"
+                  @click="showProgressBoard = !showProgressBoard; if (showProgressBoard) loadDramaProgress()"
+                >
+                  <CalendarCheck class="mr-1 h-4 w-4" />
+                  {{ showProgressBoard ? '隐藏进度' : '追剧进度' }}
+                </Button>
+              </div>
+            </div>
+
+            <!-- 追剧进度总览（按需展开） -->
+            <div v-if="showProgressBoard && dramaProgress" class="glass-panel p-4 space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div class="font-semibold text-[hsl(var(--foreground))]">追剧进度总览</div>
+                <div class="flex flex-wrap gap-3 text-[hsl(var(--muted-foreground))]">
+                  <span>总任务 {{ dramaProgress.summary.total }}</span>
+                  <span class="text-emerald-500">追更中 {{ dramaProgress.summary.active }}</span>
+                  <span class="text-[hsl(var(--primary))]">已完结 {{ dramaProgress.summary.ended }}</span>
+                  <span>累计入库 {{ dramaProgress.summary.total_saved_files }} 个文件</span>
+                </div>
+              </div>
+              <div class="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                <div
+                  v-for="item in dramaProgress.items.filter((x) => x.is_series !== false)"
+                  :key="item.id"
+                  class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card)/0.65)] p-3 space-y-1.5 text-xs"
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="truncate font-medium text-[hsl(var(--foreground))]">{{ item.name }}</span>
+                    <span
+                      class="shrink-0 rounded-full px-2 py-0.5 text-[10px]"
+                      :class="!item.enabled ? 'bg-slate-500/15 text-slate-400' : item.is_ended ? 'bg-emerald-500/15 text-emerald-500' : 'bg-[hsl(var(--primary)/0.15)] text-[hsl(var(--primary))]'"
+                    >
+                      {{ !item.enabled ? '已禁用' : item.is_ended ? (item.media_type === 'movie' ? '已入库' : '已完结') : '追更中' }}
+                    </span>
+                  </div>
+                  <div v-if="item.media_type !== 'movie' && item.progress_percent != null" class="h-1.5 w-full overflow-hidden rounded-full bg-[hsl(var(--muted))]">
+                    <div
+                      class="h-full rounded-full bg-gradient-to-r from-[hsl(var(--primary))] to-[hsl(var(--primary-end))]"
+                      :style="{ width: `${item.progress_percent}%` }"
+                    />
+                  </div>
+                  <div class="flex items-center justify-between text-[11px] text-[hsl(var(--muted-foreground))]">
+                    <span v-if="item.media_type === 'movie'">
+                      单片 · {{ item.saved_files_count ?? 0 }} 个文件
+                    </span>
+                    <span v-else>
+                      已入库 {{ item.saved_episodes }} 集
+                      <template v-if="item.total_episodes > 0">
+                        / {{ item.total_episodes }} 集（{{ item.progress_percent ?? 0 }}%）
+                      </template>
+                      <template v-else>· 总集数未知</template>
+                    </span>
+                    <span>{{ item.account_name || '未绑定账号' }}</span>
+                  </div>
+                  <div
+                    v-if="item.missing_episodes && item.missing_episodes.length > 0"
+                    class="text-[11px] text-amber-600 dark:text-amber-400"
+                  >
+                    缺 {{ item.missing_episodes.slice(0, 8).map((n) => `E${String(n).padStart(2, '0')}`).join(' / ') }}
+                    <span v-if="item.missing_episodes.length > 8">等 {{ item.missing_episodes.length }} 集</span>
+                  </div>
+                  <div
+                    v-if="item.variant_counts && Object.keys(item.variant_counts).length > 0"
+                    class="flex flex-wrap gap-1 pt-0.5"
+                  >
+                    <span
+                      v-for="(cnt, ver) in item.variant_counts"
+                      :key="ver"
+                      class="rounded-md bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]"
+                    >
+                      {{ ver }} {{ cnt }}
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <div
+                v-if="dramaProgress.items.some((x) => x.is_series === false)"
+                class="border-t border-[hsl(var(--border)/0.6)] pt-2.5 space-y-2"
+              >
+                <div class="text-[11px] font-medium text-[hsl(var(--muted-foreground))]">电影任务</div>
+                <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                  <div
+                    v-for="item in dramaProgress.items.filter((x) => x.is_series === false)"
+                    :key="item.id"
+                    class="flex items-center justify-between gap-2 rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card)/0.55)] px-3 py-2 text-xs"
+                  >
+                    <span class="truncate font-medium text-[hsl(var(--foreground))]">{{ item.name }}</span>
+                    <div class="flex shrink-0 items-center gap-2">
+                      <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                        单片 · {{ item.saved_files_count ?? 0 }} 个文件
+                      </span>
+                      <span
+                        class="rounded-full px-2 py-0.5 text-[10px]"
+                        :class="!item.enabled ? 'bg-slate-500/15 text-slate-400' : item.is_ended ? 'bg-emerald-500/15 text-emerald-500' : 'bg-[hsl(var(--primary)/0.15)] text-[hsl(var(--primary))]'"
+                      >
+                        {{ !item.enabled ? '已禁用' : item.is_ended ? '已入库' : '追更中' }}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 3. 网盘 / 账号筛选（仅多盘或多账号时浮现，单盘单账号自动隐藏节省首屏空间） -->
+            <div v-if="showDriveAccountFilters" class="glass-panel px-4 py-2.5">
+              <div v-if="driveTypeOptions.length > 1 || selectedDriveType" class="flex flex-wrap items-center gap-1.5">
+                <span class="mr-1.5 flex w-12 flex-shrink-0 items-center gap-1 text-xs font-medium text-[hsl(var(--muted-foreground))]">
+                  <HardDrive class="h-3.5 w-3.5" />
+                  网盘
+                </span>
+                <button
+                  type="button"
+                  class="filter-pill"
+                  :class="{ 'filter-pill--active': !selectedDriveType }"
+                  @click="selectedDriveType = ''"
+                >
+                  全部
+                </button>
+                <button
+                  v-for="option in driveTypeOptions"
+                  :key="option.code"
+                  type="button"
+                  class="filter-pill"
+                  :class="{ 'filter-pill--active': selectedDriveType === option.code }"
+                  @click="selectedDriveType = selectedDriveType === option.code ? '' : option.code"
+                >
+                  {{ getDriveTypeLabel(option.code) }}
+                  <span class="filter-pill__count">{{ option.count }}</span>
+                </button>
+              </div>
+
+              <div
+                v-if="(driveTypeOptions.length > 1 || selectedDriveType) && (accountOptions.length > 1 || selectedAccountName)"
+                class="hairline my-2"
+              />
+
+              <div v-if="accountOptions.length > 1 || selectedAccountName" class="flex flex-wrap items-center gap-1.5">
+                <span class="mr-1.5 flex w-12 flex-shrink-0 items-center gap-1 text-xs font-medium text-[hsl(var(--muted-foreground))]">
+                  <User class="h-3.5 w-3.5" />
+                  账号
+                </span>
+                <select
+                  v-if="accountOptions.length > 8"
+                  v-model="selectedAccountName"
+                  class="h-8 min-w-[180px] rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-3 text-xs text-[hsl(var(--foreground))]"
+                  title="按网盘账号筛选追剧任务"
+                >
+                  <option value="">全部账号（{{ accountOptions.length }} 个）</option>
+                  <option v-for="account in accountOptions" :key="account.value" :value="account.value">
+                    {{ account.label }}（{{ account.count }}）
+                  </option>
+                </select>
+                <template v-else>
+                  <button
+                    type="button"
+                    class="filter-pill"
+                    :class="{ 'filter-pill--active': !selectedAccountName }"
+                    @click="selectedAccountName = ''"
+                  >
+                    全部
+                  </button>
+                  <button
+                    v-for="account in accountOptions"
+                    :key="account.value"
+                    type="button"
+                    class="filter-pill"
+                    :class="{ 'filter-pill--active': selectedAccountName === account.value }"
+                    @click="selectedAccountName = selectedAccountName === account.value ? '' : account.value"
+                  >
+                    {{ account.label }}
+                    <span class="filter-pill__count">{{ account.count }}</span>
+                  </button>
+                </template>
+              </div>
+            </div>
+
+            <!-- 4. 追剧转存任务主区 -->
+            <div v-if="isLoading" class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              <Skeleton v-for="i in 6" :key="i" class="h-52 rounded-[1.15rem]" />
+            </div>
+
+            <div
+              v-else-if="filteredTasks.length === 0 && hasActiveFilters"
+              class="glass-panel flex flex-col items-center justify-center gap-3 px-6 py-14"
+            >
+              <p class="text-sm text-[hsl(var(--muted-foreground))]">当前筛选条件下没有匹配的任务</p>
+              <Button size="sm" variant="outline" class="rounded-full" @click="clearFilters">清空筛选</Button>
+            </div>
+
+            <div
+              v-else-if="filteredTasks.length === 0"
+              class="glass-panel flex flex-col items-center justify-center px-6 py-14"
+            >
+              <div class="mb-3 flex h-14 w-14 items-center justify-center rounded-full bg-[hsl(var(--muted))]/70">
+                <Film class="h-7 w-7 text-[hsl(var(--muted-foreground))]" />
+              </div>
+              <h3 class="mb-1 text-base font-semibold tracking-tight text-[hsl(var(--foreground))]">还没有追剧任务</h3>
+              <p class="mb-4 text-xs text-[hsl(var(--muted-foreground))]">创建第一个分享链接追剧任务，开启定时自动转存与刮削</p>
+              <Button size="sm" class="rounded-full" @click="launcher.openCreate()">
+                <Plus class="mr-1 h-4 w-4" />
+                新建追剧任务
+              </Button>
+            </div>
+
+            <div v-else class="space-y-6">
+              <div v-for="group in groupedTasks" :key="group.category">
+                <div class="group-head">
+                  <span class="stat-tile__dot" :class="`stat-tile__dot--${group.category}`" />
+                  <h2 class="group-head__label">{{ group.label }}</h2>
+                  <span class="filter-pill__count">{{ group.tasks.length }}</span>
+                </div>
+                <div v-if="viewMode === 'card'" class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  <TaskCard
+                    v-for="task in group.tasks"
+                    :key="task.id"
+                    :task="task"
+                    :account="getTaskAccount(task)"
+                    :batch-mode="batchMode"
+                    :selected="selectedTaskSet.has(task.id)"
+                    @toggle-select="handleToggleSelectTask"
+                    @replace-link="handleOpenReplaceLink"
+                    @view-logs="handleOpenExecLogs"
+                    @run-once="handleRunOnceTask"
+                    @edit="handleEdit"
+                    @clone="handleCloneTask"
+                    @delete="handleDeleteConfirm"
+                    @toggle-status="handleToggleStatus"
+                  />
+                </div>
+                <div v-else class="glass-panel overflow-hidden">
+                  <div class="hidden md:grid md:grid-cols-[minmax(190px,1.5fr)_minmax(160px,1.2fr)_minmax(150px,1fr)_minmax(125px,0.85fr)_auto] items-center gap-3 border-b border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] px-4 py-2 text-[11px] font-medium text-[hsl(var(--muted-foreground))]">
+                    <span>任务名称 / 状态</span>
+                    <span>账号 / 保存目录</span>
+                    <span>更新进度</span>
+                    <span>最近执行</span>
+                    <span class="text-right">操作</span>
+                  </div>
+                  <div class="divide-y divide-[hsl(var(--border)/0.65)]">
+                    <TaskListRow
+                      v-for="task in group.tasks"
+                      :key="task.id"
+                      :task="task"
+                      :account="getTaskAccount(task)"
+                      :batch-mode="batchMode"
+                      :selected="selectedTaskSet.has(task.id)"
+                      @toggle-select="handleToggleSelectTask"
+                      @replace-link="handleOpenReplaceLink"
+                      @view-logs="handleOpenExecLogs"
+                      @run-once="handleRunOnceTask"
+                      @edit="handleEdit"
+                      @clone="handleCloneTask"
+                      @delete="handleDeleteConfirm"
+                      @toggle-status="handleToggleStatus"
+                    />
+                  </div>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      </div>
-
-      <!-- Global filters -->
-      <div class="glass-panel mb-5 px-4 py-3">
-        <!-- 网盘类型 -->
-        <div class="flex flex-wrap items-center gap-1.5">
-          <span class="mr-1.5 flex w-14 flex-shrink-0 items-center gap-1 text-xs font-medium text-[hsl(var(--muted-foreground))]">
-            <HardDrive class="h-3.5 w-3.5" />
-            网盘
-          </span>
-          <button
-            type="button"
-            class="filter-pill"
-            :class="{ 'filter-pill--active': !selectedDriveType }"
-            @click="selectedDriveType = ''"
-          >
-            全部
-          </button>
-          <button
-            v-for="option in driveTypeOptions"
-            :key="option.code"
-            type="button"
-            class="filter-pill"
-            :class="{ 'filter-pill--active': selectedDriveType === option.code }"
-            @click="selectedDriveType = selectedDriveType === option.code ? '' : option.code"
-          >
-            {{ getDriveTypeLabel(option.code) }}
-            <span class="filter-pill__count">{{ option.count }}</span>
-          </button>
-        </div>
-
-        <div class="hairline my-2.5" />
-
-        <!-- 网盘账号 -->
-        <div class="flex flex-wrap items-center gap-1.5">
-          <span class="mr-1.5 flex w-14 flex-shrink-0 items-center gap-1 text-xs font-medium text-[hsl(var(--muted-foreground))]">
-            <User class="h-3.5 w-3.5" />
-            账号
-          </span>
-          <button
-            type="button"
-            class="filter-pill"
-            :class="{ 'filter-pill--active': !selectedAccountName }"
-            @click="selectedAccountName = ''"
-          >
-            全部
-          </button>
-          <button
-            v-for="account in accountOptions"
-            :key="account.value"
-            type="button"
-            class="filter-pill"
-            :class="{ 'filter-pill--active': selectedAccountName === account.value }"
-            @click="selectedAccountName = selectedAccountName === account.value ? '' : account.value"
-          >
-            {{ account.label }}
-            <span class="filter-pill__count">{{ account.count }}</span>
-          </button>
-        </div>
-
-        <!-- 已选条件摘要 + 快速清空 -->
-        <template v-if="selectedDriveType || selectedAccountName">
-          <div class="hairline mt-2.5" />
-          <div class="mt-2.5 flex items-center gap-2 text-xs text-[hsl(var(--muted-foreground))]">
-            <span>
-              已筛选：{{ [selectedDriveType ? getDriveTypeLabel(selectedDriveType) : '', selectedAccountName === UNASSIGNED_ACCOUNT ? '未识别账号' : selectedAccountName].filter(Boolean).join(' / ') }}
-            </span>
-            <button
-              type="button"
-              class="inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 transition-colors hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))]"
-              @click="selectedDriveType = ''; selectedAccountName = ''"
-            >
-              <X class="h-3 w-3" />
-              清除
-            </button>
-          </div>
-        </template>
-      </div>
-
-      <!-- Loading -->
-      <div v-if="isLoading" class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        <Skeleton v-for="i in 6" :key="i" class="h-52 rounded-[1.15rem]" />
-      </div>
-
-      <!-- No results when filters active -->
-      <div
-        v-else-if="filteredTasks.length === 0 && hasActiveFilters"
-        class="glass-panel flex flex-col items-center justify-center gap-3 px-6 py-16"
-      >
-        <p class="text-sm text-[hsl(var(--muted-foreground))]">当前筛选条件下没有匹配的任务</p>
-        <Button size="sm" variant="outline" class="rounded-full" @click="clearFilters">清空筛选</Button>
-      </div>
-
-      <!-- Empty state -->
-      <div
-        v-else-if="filteredTasks.length === 0"
-        class="glass-panel flex flex-col items-center justify-center px-6 py-16"
-      >
-        <div class="mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-[hsl(var(--muted))]/70">
-          <Film class="h-8 w-8 text-[hsl(var(--muted-foreground))]" />
-        </div>
-        <h3 class="mb-1 text-lg font-semibold tracking-tight text-[hsl(var(--foreground))]">还没有追剧任务</h3>
-        <p class="mb-4 text-sm text-[hsl(var(--muted-foreground))]">创建第一个任务，开始自动追剧吧</p>
-        <Button size="sm" class="rounded-full" @click="launcher.openCreate()">
-          <Plus class="mr-1 h-4 w-4" />
-          创建任务
-        </Button>
-      </div>
-
-      <!-- Task grid grouped by category -->
-      <div v-else class="space-y-6">
-        <div v-for="group in groupedTasks" :key="group.category">
-          <div class="group-head">
-            <span class="stat-tile__dot" :class="`stat-tile__dot--${group.category}`" />
-            <h2 class="group-head__label">{{ group.label }}</h2>
-            <span class="filter-pill__count">{{ group.tasks.length }}</span>
-          </div>
-          <div v-if="viewMode === 'card'" class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            <TaskCard
-              v-for="task in group.tasks"
-              :key="task.id"
-              :task="task"
-              :account="getTaskAccount(task)"
-              :batch-mode="batchMode"
-              :selected="selectedTaskSet.has(task.id)"
-              @toggle-select="handleToggleSelectTask"
-              @replace-link="handleOpenReplaceLink"
-              @view-logs="handleOpenExecLogs"
-              @run-once="handleRunOnceTask"
-              @edit="handleEdit"
-              @clone="handleCloneTask"
-              @delete="handleDeleteConfirm"
-              @toggle-status="handleToggleStatus"
-            />
-          </div>
-          <div v-else class="glass-panel overflow-hidden">
-            <div class="hidden md:grid md:grid-cols-[minmax(190px,1.5fr)_minmax(160px,1.2fr)_minmax(150px,1fr)_minmax(125px,0.85fr)_auto] items-center gap-3 border-b border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] px-4 py-2 text-[11px] font-medium text-[hsl(var(--muted-foreground))]">
-              <span>任务名称 / 状态</span>
-              <span>账号 / 保存目录</span>
-              <span>更新进度</span>
-              <span>最近执行</span>
-              <span class="text-right">操作</span>
-            </div>
-            <div class="divide-y divide-[hsl(var(--border)/0.65)]">
-              <TaskListRow
-                v-for="task in group.tasks"
-                :key="task.id"
-                :task="task"
-                :account="getTaskAccount(task)"
-                :batch-mode="batchMode"
-                :selected="selectedTaskSet.has(task.id)"
-                @toggle-select="handleToggleSelectTask"
-                @replace-link="handleOpenReplaceLink"
-                @view-logs="handleOpenExecLogs"
-                @run-once="handleRunOnceTask"
-                @edit="handleEdit"
-                @clone="handleCloneTask"
-                @delete="handleDeleteConfirm"
-                @toggle-status="handleToggleStatus"
-              />
-            </div>
-          </div>
-        </div>
-      </div>
-      </template>
-      </SettingsSubRail>
-      </PageFrame>
+        </PageFrame>
       </div>
     </div>
 
     <DramaTaskLauncher :launcher="launcher" />
 
-    <!-- v2.39.13: 批量管理悬浮操作条（Shift 连选 / 按状态快选 / 批量启停删） -->
+    <!-- 全局调度与转存策略居中弹窗 -->
+    <DramaSchedulerModal
+      :open="schedulerModalOpen"
+      :can-write="canWriteTask"
+      :enabled="schedulerForm.enabled"
+      :crontab="schedulerForm.crontab"
+      :timezone="schedulerForm.timezone"
+      :skip-transferred="skipTransferred"
+      :saving-scheduler="schedulerMutation.isPending.value"
+      :saving-skip-transferred="savingSkipTransferred"
+      @close="schedulerModalOpen = false"
+      @save-scheduler="handleSaveScheduler"
+      @toggle-skip-transferred="handleToggleSkipTransferred"
+    />
+
+    <!-- 115 离线广告过滤居中弹窗 -->
+    <OfflineAdFilterModal
+      :open="adFilterModalOpen"
+      :can-write="canWriteTask"
+      @close="adFilterModalOpen = false"
+    />
+
+    <!-- 批量管理悬浮操作条（Shift 连选 / 按状态快选 / 批量启停删） -->
     <div
       v-if="batchMode"
       class="fixed bottom-20 left-1/2 z-40 flex max-w-[95vw] -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-2xl border border-[hsl(var(--primary)/0.45)] bg-[hsl(var(--card)/0.96)] px-4 py-2.5 shadow-xl backdrop-blur-md text-xs md:bottom-6 md:rounded-full"
@@ -1120,13 +1220,11 @@ async function handleCloneTask(task: TaskItem) {
       </button>
     </div>
 
-    <!-- v2.41.5: 追剧卡片左下角追剧执行日志弹窗 -->
     <TaskExecutionLogDialog
       v-model:open="execLogDialogOpen"
       :task="execLogTarget"
     />
 
-    <!-- v2.39.13: 失效链接一键重搜换链弹窗 -->
     <ResourceSearchDialog
       v-model:visible="replaceLinkDialogOpen"
       :initial-query="replaceLinkTarget?.taskname || ''"
@@ -1180,58 +1278,39 @@ async function handleCloneTask(task: TaskItem) {
 </template>
 
 <style scoped>
-/* 页头：半透明磨砂条，与内容区滚动内容形成层次 */
-.tasks-header {
-  padding: 1.25rem 1.5rem 1rem;
-  border-bottom: 1px solid hsl(var(--border) / 0.6);
-  background: hsl(var(--background) / 0.7);
-  backdrop-filter: blur(20px) saturate(1.6);
-  -webkit-backdrop-filter: blur(20px) saturate(1.6);
-}
-
-.tasks-header__title {
-  font-size: 1.5rem;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  color: hsl(var(--foreground));
-}
-
-.tasks-header__subtitle {
-  margin-top: 0.15rem;
-  font-size: 0.8rem;
-  color: hsl(var(--muted-foreground));
-}
-
-/* 统计瓷砖 */
-.stat-tile {
-  padding: 0.85rem 1rem;
-}
-
-.stat-tile__top {
-  display: flex;
+.status-chip {
+  display: inline-flex;
   align-items: center;
-  gap: 0.45rem;
-}
-
-.stat-tile__label {
+  gap: 0.4rem;
+  border-radius: 9999px;
+  border: 1px solid hsl(var(--border) / 0.7);
+  background: hsl(var(--background) / 0.7);
+  padding: 0.28rem 0.65rem;
   font-size: 0.75rem;
   color: hsl(var(--muted-foreground));
+  cursor: pointer;
+  transition: all 0.16s ease;
 }
 
-.stat-tile__value {
-  margin-top: 0.3rem;
-  font-size: 1.5rem;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: -0.02em;
-  line-height: 1.1;
+.status-chip:hover {
+  border-color: hsl(var(--primary) / 0.5);
   color: hsl(var(--foreground));
 }
 
-/* 分类色点（瓷砖与分组标题共用） */
+.status-chip strong {
+  color: hsl(var(--foreground));
+  font-weight: 600;
+}
+
+.status-chip--active {
+  border-color: hsl(var(--primary));
+  background: hsl(var(--primary) / 0.12);
+  color: hsl(var(--foreground));
+}
+
 .stat-tile__dot {
-  height: 0.5rem;
-  width: 0.5rem;
+  height: 0.48rem;
+  width: 0.48rem;
   flex-shrink: 0;
   border-radius: 9999px;
   background: hsl(var(--muted-foreground));
@@ -1252,7 +1331,6 @@ async function handleCloneTask(task: TaskItem) {
   box-shadow: 0 0 0 3px hsl(215 16% 55% / 0.16);
 }
 
-/* 分组标题行 */
 .group-head {
   display: flex;
   align-items: center;

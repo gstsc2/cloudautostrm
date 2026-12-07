@@ -26,6 +26,11 @@ const { toast } = useToast()
 const route = useRoute()
 const router = useRouter()
 
+function safeExternalHttpUrl(raw: string | undefined | null): string | undefined {
+  const s = String(raw || '').trim()
+  return /^https?:\/\//i.test(s) ? s : undefined
+}
+
 // F-064c-2: TMDB 榜单筛选常量（年份 / 语言 / 类型片 / 最低评分）
 const CURRENT_YEAR = new Date().getFullYear()
 const YEAR_OPTIONS = Array.from({ length: CURRENT_YEAR - 1969 }, (_, i) => CURRENT_YEAR - i)
@@ -323,7 +328,7 @@ async function handleAddFromDouban(item: DoubanListItem) {
     }
     if (result.manualSearch) {
       if (!result.configured) {
-        toast.info('TMDB 未配置', { description: '已打开追剧任务抽屉，你仍可先保存任务，后续再补 TMDB 关联。' })
+        toast.info('TMDB 未配置', { description: '已打开追剧任务弹窗，你仍可先保存任务，后续再补 TMDB 关联。' })
       }
       emit('add-task', result.manualSearch)
       return
@@ -620,11 +625,11 @@ function tmdbTracked(item: TMDBBrief): boolean {
           {{ doubanError ? '豆瓣片单请求失败或网络受限' : '当前分类暂无片单数据' }}
         </p>
         <p class="max-w-md text-xs text-[hsl(var(--muted-foreground))]">
-          若所在网络访问豆瓣受限，可点击重试，或切换至「TMDB 探索」按热门/高分榜发现与搜片。
+          若所在网络访问豆瓣受限，可点击重试，或切换至「TMDB 榜单」按热门/高分榜发现与搜片。
         </p>
         <div class="mt-1 flex flex-wrap items-center justify-center gap-2">
           <Button size="sm" variant="outline" @click="refetchDouban()">重新加载</Button>
-          <Button size="sm" @click="viewMode = 'tmdb'">切换至 TMDB 探索</Button>
+          <Button size="sm" @click="viewMode = 'tmdb'">切换至 TMDB 榜单</Button>
         </div>
       </div>
 
@@ -1119,7 +1124,8 @@ function tmdbTracked(item: TMDBBrief): boolean {
                 </div>
                 <div class="flex shrink-0 items-center gap-1.5">
                   <a
-                    :href="res.shareurl"
+                    v-if="safeExternalHttpUrl(res.shareurl)"
+                    :href="safeExternalHttpUrl(res.shareurl)"
                     target="_blank"
                     rel="noopener noreferrer"
                     class="rounded-lg border border-[hsl(var(--border))] p-1.5 text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]"

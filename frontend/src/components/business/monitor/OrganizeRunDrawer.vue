@@ -202,16 +202,27 @@ function qualityFlagLabel(flag?: string | null): string {
   return flag ? map[flag] || flag : ''
 }
 
+let runPollInFlight = false
+let runPollAbort: AbortController | null = null
+let runPollAttempts = 0
+let drawerDisposed = false
+
 function stopRunPolling() {
   if (runTimer) {
     clearInterval(runTimer)
     runTimer = null
   }
+  if (runPollAbort) {
+    runPollAbort.abort()
+    runPollAbort = null
+  }
+  runPollAttempts = 0
   polling.value = false
 }
 
 function ensureRunPolling() {
   stopRunPolling()
+  if (drawerDisposed || !props.open) return
   polling.value = true
   runTimer = setInterval(() => {
     void pollRuns()
@@ -263,24 +274,39 @@ async function loadRuns(selectRunId?: number | null) {
 }
 
 async function pollRuns() {
-  if (!props.open || !props.taskId) {
+  if (drawerDisposed || !props.open || !props.taskId) {
     stopRunPolling()
     return
   }
+  if (runPollInFlight) return
+  if (runPollAttempts >= 1200) {
+    stopRunPolling()
+    return
+  }
+  runPollAttempts += 1
+  runPollInFlight = true
+  const controller = new AbortController()
+  runPollAbort = controller
   try {
-    const list = await fetchOrganizeTaskRuns(props.taskId, 20)
+    const list = await fetchOrganizeTaskRuns(props.taskId, 20, controller.signal)
+    if (drawerDisposed || !props.open) return
     runs.value = list
     const targetId = detail.value?.id || list[0]?.id
     if (targetId) {
-      detail.value = await fetchOrganizeRunDetail(props.taskId, targetId)
-      board.value = await fetchOrganizeRunBoard(props.taskId, targetId).catch(() => null)
+      detail.value = await fetchOrganizeRunDetail(props.taskId, targetId, controller.signal)
+      if (drawerDisposed || !props.open) return
+      board.value = await fetchOrganizeRunBoard(props.taskId, targetId, controller.signal).catch(() => null)
     }
     if (!list.some((item) => item.status === 'running')) {
       stopRunPolling()
       emit('changed')
     }
-  } catch {
+  } catch (e: any) {
+    if (drawerDisposed || controller.signal.aborted || e?.code === 'ERR_CANCELED') return
     stopRunPolling()
+  } finally {
+    if (runPollAbort === controller) runPollAbort = null
+    runPollInFlight = false
   }
 }
 
@@ -436,7 +462,10 @@ watch(
   { immediate: true },
 )
 
-onBeforeUnmount(stopRunPolling)
+onBeforeUnmount(() => {
+  drawerDisposed = true
+  stopRunPolling()
+})
 </script>
 
 <template>
@@ -617,7 +646,7 @@ onBeforeUnmount(stopRunPolling)
                     { key: 'needs_confirm', label: `待确认 (${board?.precheck.needs_confirm ?? 0})` },
                     { key: 'mismatch', label: `疑似错配 (${board?.precheck.mismatch ?? 0})` },
                     { key: 'ambiguous', label: `多版本 (${board?.precheck.ambiguous ?? 0})` },
-                    { key: 'unmatched', label: `TMDB 未命中 (${(board?.precheck as any)?.tmdb_unmatched ?? board?.precheck.unmatched ?? 0})` },
+                    { key: 'unmatched', label: `TMDB 未命中 (${board?.precheck.tmdb_unmatched ?? board?.precheck.unmatched ?? 0})` },
                     { key: 'override', label: `人工锁定 (${board?.precheck.override_count ?? 0})` },
                   ]"
                   :key="opt.key"

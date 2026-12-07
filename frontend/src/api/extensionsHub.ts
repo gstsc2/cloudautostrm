@@ -61,6 +61,7 @@ export type DoubanSub = {
   top_n: number
   min_rating: number
   enabled: boolean
+  auto_create_task?: boolean
   last_synced_at: string | null
   last_error: string | null
 }

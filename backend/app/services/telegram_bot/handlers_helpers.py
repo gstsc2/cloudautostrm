@@ -74,6 +74,7 @@ SETTING_FIELD_MAP: dict[str, dict[str, dict[str, Any]]] = {
         "crontab": {"label": "Cron 表达式", "type": "str"},
         "timezone": {"label": "时区", "type": "str"},
         "enabled_only": {"label": "仅探测启用账号", "type": "bool"},
+        "sign_in_enabled": {"label": "探测后同时自动签到", "type": "bool"},
     },
     "tmdb": {
         "api_key": {"label": "TMDB API Key", "type": "str"},

@@ -1564,6 +1564,7 @@ class TelegramBotActions:
                     "crontab": str(item.crontab),
                     "timezone": str(item.timezone),
                     "enabled_only": bool(item.enabled_only),
+                    "sign_in_enabled": bool(getattr(item, "sign_in_enabled", False)),
                 },
             }
         if key == "resource_sources":

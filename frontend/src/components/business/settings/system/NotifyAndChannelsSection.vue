@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Bell,
@@ -26,6 +26,8 @@ import TelegramPage from '@/pages/TelegramPage.vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useToast } from '@/composables/useToast'
+import { NOTIFY_READ, NOTIFY_WRITE, TASK_READ } from '@/constants/permissions'
+import { useAuthStore } from '@/stores/auth'
 import { useTestNotificationMutation } from '@/hooks/mutations/notifications'
 import {
   fetchNotificationTemplates,
@@ -45,6 +47,16 @@ const NOTIFY_TABS: SettingsSubRailItem[] = [
 
 const route = useRoute()
 const router = useRouter()
+const auth = useAuthStore()
+const canReadNotify = computed(() => auth.permissions.includes(NOTIFY_READ))
+const canWriteNotify = computed(() => auth.permissions.includes(NOTIFY_WRITE))
+const canReadTask = computed(() => auth.permissions.includes(TASK_READ))
+const visibleNotifyTabs = computed(() =>
+  NOTIFY_TABS.filter((tab) => {
+    if (tab.key === 'templates') return canReadNotify.value
+    return canReadNotify.value || canReadTask.value
+  }),
+)
 const { toast } = useToast()
 const testMutation = useTestNotificationMutation()
 
@@ -52,7 +64,7 @@ function resolveInitialTab(): NotifyTab {
   const ch = String(route.query.channel || '').toLowerCase()
   const sub = String(route.query.sub || '').toLowerCase()
   if (ch === 'telegram' || sub === 'telegram') return 'telegram'
-  if (sub === 'templates') return 'templates'
+  if (sub === 'templates' && canReadNotify.value) return 'templates'
   return 'channels'
 }
 
@@ -365,6 +377,7 @@ async function handleResetAllTemplates() {
 }
 
 async function handleSendDailyDigestNow() {
+  if (!canWriteNotify.value) return
   sendingDailyDigest.value = true
   try {
     const res = await sendDailySubscriptionDigest(false)
@@ -381,7 +394,7 @@ async function handleSendDailyDigestNow() {
 }
 
 async function saveEditorModal() {
-  if (!notifyTemplates.value) return
+  if (!canWriteNotify.value || !notifyTemplates.value) return
   const key = editorState.key
   notifyTemplates.value.events[key] = {
     enabled: editorState.enabled,
@@ -394,7 +407,7 @@ async function saveEditorModal() {
 }
 
 async function toggleEventQuick(key: string) {
-  if (!notifyTemplates.value?.events?.[key]) return
+  if (!canWriteNotify.value || !notifyTemplates.value?.events?.[key]) return
   notifyTemplates.value.events[key].enabled = !notifyTemplates.value.events[key].enabled
   await persistTemplates(
     `${notifyTemplates.value.events[key].label || key} 已${notifyTemplates.value.events[key].enabled ? '启用' : '关闭'}`,
@@ -402,6 +415,7 @@ async function toggleEventQuick(key: string) {
 }
 
 async function sendTestForEvent(key: string) {
+  if (!canWriteNotify.value) return
   testingEventKey.value = key
   try {
     const result = await testMutation.mutateAsync({
@@ -421,8 +435,22 @@ async function sendTestForEvent(key: string) {
   }
 }
 
+function onEditorKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && editorState.visible) {
+    e.preventDefault()
+    closeTemplateEditor()
+  }
+}
+
 onMounted(() => {
-  void loadTemplates()
+  if (canReadNotify.value) {
+    void loadTemplates()
+  }
+  window.addEventListener('keydown', onEditorKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onEditorKeydown)
 })
 </script>
 
@@ -436,7 +464,7 @@ onMounted(() => {
     </div>
 
     <SettingsSubRail
-      :items="NOTIFY_TABS"
+      :items="visibleNotifyTabs"
       :model-value="activeTab"
       aria-label="通知与交互子设置"
       @update:model-value="selectTab($event as NotifyTab)"
@@ -468,7 +496,7 @@ onMounted(() => {
               size="sm"
               variant="outline"
               class="h-8 shrink-0 rounded-xl text-xs"
-              :disabled="resettingTemplates"
+              :disabled="!canWriteNotify || resettingTemplates"
               @click="handleResetAllTemplates()"
             >
               <Loader2 v-if="resettingTemplates" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
@@ -516,8 +544,12 @@ onMounted(() => {
               <div class="flex shrink-0 items-center gap-1.5 sm:gap-2">
                 <button
                   type="button"
-                  class="relative inline-flex h-5 w-9 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors"
-                  :class="notifyTemplates.events[item.key]?.enabled !== false ? 'bg-[hsl(var(--primary))]' : 'bg-[hsl(var(--muted))]'"
+                  class="relative inline-flex h-5 w-9 items-center rounded-full border-2 border-transparent transition-colors"
+                  :class="[
+                    notifyTemplates.events[item.key]?.enabled !== false ? 'bg-[hsl(var(--primary))]' : 'bg-[hsl(var(--muted))]',
+                    canWriteNotify ? 'cursor-pointer' : 'cursor-not-allowed opacity-55',
+                  ]"
+                  :disabled="!canWriteNotify"
                   :aria-label="`切换 ${item.badge} 开关`"
                   @click.stop="toggleEventQuick(item.key)"
                 >
@@ -539,7 +571,7 @@ onMounted(() => {
               系统告警与运维事件（{{ otherEventEntries.length }}）
             </h3>
             <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-              在网盘凭据失效、任务/工作流失败、STRM 死链巡检、每日日报与周报完成时按开关触发，点击卡片可自定义文案或发一条测试消息。
+              在网盘凭据失效、任务执行失败、STRM 死链巡检、每日日报与周报完成时按开关触发，点击卡片可自定义文案或发一条测试消息。
             </p>
           </div>
           <div class="grid min-w-0 grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
@@ -563,8 +595,12 @@ onMounted(() => {
               <div class="flex shrink-0 items-center gap-1.5 sm:gap-2">
                 <button
                   type="button"
-                  class="relative inline-flex h-4.5 w-8 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors"
-                  :class="entry.ev.enabled ? 'bg-[hsl(var(--primary))]' : 'bg-[hsl(var(--muted))]'"
+                  class="relative inline-flex h-4.5 w-8 items-center rounded-full border-2 border-transparent transition-colors"
+                  :class="[
+                    entry.ev.enabled ? 'bg-[hsl(var(--primary))]' : 'bg-[hsl(var(--muted))]',
+                    canWriteNotify ? 'cursor-pointer' : 'cursor-not-allowed opacity-55',
+                  ]"
+                  :disabled="!canWriteNotify"
                   @click.stop="toggleEventQuick(entry.key)"
                 >
                   <span
@@ -595,14 +631,14 @@ onMounted(() => {
                 size="sm"
                 variant="outline"
                 class="h-8 rounded-xl text-xs"
-                :disabled="sendingDailyDigest"
+                :disabled="!canWriteNotify || sendingDailyDigest"
                 @click="handleSendDailyDigestNow()"
               >
                 <Loader2 v-if="sendingDailyDigest" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
                 <Send v-else class="mr-1.5 h-3.5 w-3.5" />
                 立即推送今日日报
               </Button>
-              <Button size="sm" class="h-8 rounded-xl text-xs" :disabled="savingTemplates" @click="persistTemplates('每日订阅日报设置已保存并热生效')">
+              <Button size="sm" class="h-8 rounded-xl text-xs" :disabled="!canWriteNotify || savingTemplates" @click="persistTemplates('每日订阅日报设置已保存并热生效')">
                 <Loader2 v-if="savingTemplates" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
                 <Check v-else class="mr-1.5 h-3.5 w-3.5" />
                 保存日报设置
@@ -632,7 +668,7 @@ onMounted(() => {
                 <p class="text-xs text-[hsl(var(--muted-foreground))]">静默时段内暂存非紧急通知，窗口结束后统一合并下发</p>
               </div>
             </div>
-            <Button size="sm" class="h-8 shrink-0 rounded-xl text-xs" :disabled="savingTemplates" @click="persistTemplates()">
+            <Button size="sm" class="h-8 shrink-0 rounded-xl text-xs" :disabled="!canWriteNotify || savingTemplates" @click="persistTemplates()">
               <Loader2 v-if="savingTemplates" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
               <Check v-else class="mr-1.5 h-3.5 w-3.5" />
               保存免打扰设置
@@ -779,7 +815,7 @@ onMounted(() => {
                 size="sm"
                 variant="outline"
                 class="h-8 rounded-xl text-xs"
-                :disabled="testingEventKey === editorState.key"
+                :disabled="!canWriteNotify || testingEventKey === editorState.key"
                 @click="sendTestForEvent(editorState.key)"
               >
                 <Loader2 v-if="testingEventKey === editorState.key" class="mr-1 h-3.5 w-3.5 animate-spin" />
@@ -791,7 +827,7 @@ onMounted(() => {
               <Button size="sm" variant="outline" class="h-8 rounded-xl text-xs" @click="closeTemplateEditor">
                 取消
               </Button>
-              <Button size="sm" class="h-8 rounded-xl text-xs" :disabled="savingTemplates" @click="saveEditorModal">
+              <Button size="sm" class="h-8 rounded-xl text-xs" :disabled="!canWriteNotify || savingTemplates" @click="saveEditorModal">
                 <Loader2 v-if="savingTemplates" class="mr-1 h-3.5 w-3.5 animate-spin" />
                 <Check v-else class="mr-1 h-3.5 w-3.5" />
                 保存模板

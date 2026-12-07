@@ -49,16 +49,78 @@ def _share_preview_batch_cache_get(*, shareurl: str) -> SharePreviewBatchItemOut
         hit = _share_preview_batch_cache.get(key)
     if hit is None:
         return None
+    if (not bool(hit.ok)) and (not _should_persist_invalid_share_link(hit.message)):
+        with _share_preview_batch_cache_lock:
+            _share_preview_batch_cache.pop(key, None)
+        return None
     return hit.model_copy()
 
 
 def _share_preview_batch_cache_set(*, shareurl: str, item: SharePreviewBatchItemOut) -> None:
+    # M-25: 内存缓存同样受确定性死链白名单门控，严禁把瞬时超时/账号不可用/SSL/5xx 写入负缓存
+    if (not bool(item.ok)) and (not _should_persist_invalid_share_link(item.message)):
+        return
     key = shareurl
     with _share_preview_batch_cache_lock:
         _share_preview_batch_cache[key] = item
 
 
+_DETERMINISTIC_DEAD_SHARE_HINTS_ZH: tuple[str, ...] = (
+    "不存在",
+    "已失效",
+    "链接失效",
+    "分享失效",
+    "失效",
+    "已取消",
+    "被取消",
+    "取消分享",
+    "已删除",
+    "被删除",
+    "已过期",
+    "分享过期",
+    "链接过期",
+    "违规",
+    "涉嫌",
+    "提取码错误",
+    "访问码错误",
+    "密码错误",
+    "提取码不正确",
+    "链接无效",
+    "无效分享",
+    "停止分享",
+    "已被屏蔽",
+    "禁止访问",
+    "无法识别的网盘分享链接",
+    "找不到",
+    "已清空",
+    "分享为空",
+    "无文件",
+)
+_DETERMINISTIC_DEAD_SHARE_HINTS_EN: tuple[str, ...] = (
+    "not found",
+    "does not exist",
+    "no such",
+    "expired",
+    "deleted",
+    "cancelled",
+    "canceled",
+    "invalid share",
+    "share closed",
+    "revoked",
+    "violat",
+    "wrong password",
+    "wrong passcode",
+    "invalid passcode",
+    "invalid password",
+    "404",
+    "410",
+    "gone",
+    "removed",
+)
+
+
 def _should_persist_invalid_share_link(message: str | None) -> bool:
+    """M-25: 正向确定性死链白名单门控——先剔除本地/网络/账号/限流/5xx 瞬时错，再要求命中明确死链语义才允许写入负缓存与坏链库。"""
     msg = str(message or "").strip()
     if not msg:
         return False
@@ -66,6 +128,16 @@ def _should_persist_invalid_share_link(message: str | None) -> bool:
     if any(
         x in lowered
         for x in (
+            "detachedinstanceerror",
+            "is not bound to a session",
+            "sqlalchemy",
+            "operationalerror",
+            "interfaceerror",
+            "unboundlocalerror",
+            "attributeerror",
+            "typeerror",
+            "keyerror",
+            "runtimeerror",
             "timeout",
             "timed out",
             "connectionerror",
@@ -75,26 +147,62 @@ def _should_persist_invalid_share_link(message: str | None) -> bool:
             "connection reset",
             "name or service not known",
             "temporary failure",
+            "name resolution",
+            "getaddrinfo",
+            "ssl",
+            "tls",
+            "certificate",
+            "handshake",
+            "eof occurred",
+            "bad gateway",
+            "service unavailable",
+            "gateway timeout",
+            "internal server error",
+            "500",
+            "502",
+            "503",
+            "504",
+            "429",
+            "rate limit",
+            "ratelimit",
+            "too many requests",
+            "circuit",
         )
     ):
         return False
-    if any(x in msg for x in ("超时", "连接超时", "网络", "连接失败", "连接被重置")):
-        return False
-    if "没有可用的驱动账号" in msg:
-        return False
-    if "指定账号不存在" in msg:
-        return False
-    if "登录失败" in msg:
-        return False
-    if "响应解析失败" in msg:
-        return False
-    if "cookie" in lowered and any(x in msg for x in ("失效", "过期", "被限流", "限流")):
-        return False
-    if any(x in msg for x in ("被限流", "限流", "冷却中", "熔断")) or any(
-        x in lowered for x in ("rate limit", "ratelimit", "too many requests", "circuit")
+    if any(
+        x in msg
+        for x in (
+            "超时",
+            "连接超时",
+            "网络",
+            "连接失败",
+            "连接被重置",
+            "搜索总预算超限",
+            "候选预览超时",
+            "没有可用的驱动账号",
+            "没有可用账号",
+            "指定账号不存在",
+            "不可用",
+            "登录失败",
+            "未登录",
+            "响应解析失败",
+            "被限流",
+            "限流",
+            "冷却中",
+            "熔断",
+            "系统繁忙",
+            "服务繁忙",
+        )
     ):
         return False
-    return True
+    if "cookie" in lowered or "token" in lowered:
+        return False
+    if any(tok in msg for tok in _DETERMINISTIC_DEAD_SHARE_HINTS_ZH):
+        return True
+    if any(tok in lowered for tok in _DETERMINISTIC_DEAD_SHARE_HINTS_EN):
+        return True
+    return False
 
 
 def _classify_transient_preview_error(message: str | None) -> tuple[bool, int | None, float | None]:
@@ -380,13 +488,18 @@ def preview_share_batch(
             row, hit_changed = (None, False)
         if row is not None:
             if not bool(row.ok):
-                out = SharePreviewBatchItemOut(shareurl=row.shareurl, drive_type=row.drive_type, ok=bool(row.ok), message=row.message)
-                items.append(out)
-                _share_preview_batch_cache_set(shareurl=url, item=out)
-                if hit_changed:
-                    cache_changed = True
-                _emit_progress(url)
-                continue
+                if not _should_persist_invalid_share_link(row.message):
+                    # 忽略历史误写入的内部异常/瞬时超时脏缓存，重新实时校验
+                    row = None
+                else:
+                    out = SharePreviewBatchItemOut(shareurl=row.shareurl, drive_type=row.drive_type, ok=bool(row.ok), message=row.message)
+                    items.append(out)
+                    _share_preview_batch_cache_set(shareurl=url, item=out)
+                    if hit_changed:
+                        cache_changed = True
+                    _emit_progress(url)
+                    continue
+        if row is not None:
             drive_type = AdapterRegistry.detect_drive_type(url) or row.drive_type
         else:
             drive_type = AdapterRegistry.detect_drive_type(url)
@@ -410,26 +523,41 @@ def preview_share_batch(
         return text
 
     def _candidate_account_names_for_drive(drive_type: str) -> list[str]:
-        rows = (
-            db.execute(select(DriveAccount).where(DriveAccount.enabled.is_(True), DriveAccount.drive_type == drive_type).order_by(DriveAccount.id.asc()))
-            .scalars()
-            .all()
-        )
-        rows.sort(
+        raw_rows = db.execute(
+            select(
+                DriveAccount.id,
+                DriveAccount.name,
+                DriveAccount.is_default,
+                DriveAccount.runtime_status,
+            )
+            .where(DriveAccount.enabled.is_(True), DriveAccount.drive_type == drive_type)
+            .order_by(DriveAccount.id.asc())
+        ).all()
+        candidates = [
+            {
+                "id": int(r[0] or 0),
+                "name": str(r[1] or "").strip(),
+                "is_default": bool(r[2]),
+                "runtime_status": str(r[3] or ""),
+            }
+            for r in raw_rows
+            if str(r[1] or "").strip()
+        ]
+        candidates.sort(
             key=lambda x: (
-                0 if bool(getattr(x, "is_default", False)) else 1,
-                0 if str(getattr(x, "runtime_status", "") or "") == "active" else 1,
-                int(getattr(x, "id", 0) or 0),
+                0 if x["is_default"] else 1,
+                0 if x["runtime_status"] == "active" else 1,
+                x["id"],
             )
         )
         if payload.account_name:
             specified = str(payload.account_name or "").strip()
             if specified:
-                hit = next((x for x in rows if str(x.name) == specified), None)
+                hit = next((x for x in candidates if x["name"] == specified), None)
                 if hit is None:
                     raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "指定账号不存在或不可用")
-                rows = [hit] + [x for x in rows if str(x.name) != specified]
-        return [str(getattr(x, "name", "") or "").strip() for x in rows if str(getattr(x, "name", "") or "").strip()]
+                candidates = [hit] + [x for x in candidates if x["name"] != specified]
+        return [x["name"] for x in candidates]
 
     adapter_cache: dict[str, object] = {}
     adapter_cache_lock = threading.Lock()
@@ -632,24 +760,24 @@ def preview_share_batch(
             return out, local_cache_changed, local_invalid_changed
         except Exception as e:
             out = SharePreviewBatchItemOut(shareurl=url, drive_type=drive_type, ok=False, message=_safe_error(e))
-            _share_preview_batch_cache_set(shareurl=url, item=out)
-            try:
-                if _short_tx(
-                    lambda s: upsert_preview_batch_cache(
-                        s,
-                        shareurl=out.shareurl,
-                        drive_type=out.drive_type,
-                        ok=out.ok,
-                        message=out.message,
-                        ttl_seconds=int(
-                            getattr(settings, "tasks_share_preview_batch_db_cache_ttl_seconds", 6 * 60 * 60) or 6 * 60 * 60
-                        ),
-                    )
-                ):
-                    local_cache_changed = True
-            except Exception as cache_exc:
-                logger.debug("persist failed share preview cache failed: %s", cache_exc)
             if _should_persist_invalid_share_link(out.message):
+                _share_preview_batch_cache_set(shareurl=url, item=out)
+                try:
+                    if _short_tx(
+                        lambda s: upsert_preview_batch_cache(
+                            s,
+                            shareurl=out.shareurl,
+                            drive_type=out.drive_type,
+                            ok=out.ok,
+                            message=out.message,
+                            ttl_seconds=int(
+                                getattr(settings, "tasks_share_preview_batch_db_cache_ttl_seconds", 6 * 60 * 60) or 6 * 60 * 60
+                            ),
+                        )
+                    ):
+                        local_cache_changed = True
+                except Exception as cache_exc:
+                    logger.debug("persist failed share preview cache failed: %s", cache_exc)
                 try:
                     if _short_tx(
                         lambda s: upsert_invalid_share_link(

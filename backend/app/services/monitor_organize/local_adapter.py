@@ -165,6 +165,7 @@ class LocalAdapter:
             return {"code": -1, "message": err_dir}
         if not os.path.isdir(target_dir):
             return {"code": -1, "message": f"目标目录不存在：{target_dir}"}
+        moved_destinations: list[str] = []
         for fid in fids or []:
             source = _norm(fid)
             err_src = _check_safe(source, label="source")
@@ -177,13 +178,18 @@ class LocalAdapter:
             if err_dst:
                 return {"code": -1, "message": err_dst}
             if os.path.abspath(source) == os.path.abspath(destination):
+                moved_destinations.append(destination)
                 continue
             try:
                 shutil.move(source, destination)
             except (OSError, shutil.Error) as exc:
                 logger.warning("本地 move 失败 src=%s dst=%s: %s", source, destination, exc)
                 return {"code": -1, "message": str(exc)}
-        return {"code": 0, "message": "ok"}
+            moved_destinations.append(destination)
+        data: dict[str, Any] = {"fids": moved_destinations}
+        if moved_destinations:
+            data["fid"] = moved_destinations[-1]
+        return {"code": 0, "message": "ok", "data": data}
 
     def delete(self, filelist: Iterable[str]) -> dict[str, Any]:
         """删除文件或**空目录**（非空目录会失败，交给调用方判定是否继续向上）。"""

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, onMounted, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Command, X } from 'lucide-vue-next'
 import {
@@ -8,26 +8,14 @@ import {
   isNavPathActive,
   type AppNavItem,
 } from '@/constants/navigation'
+import { useAuthStore } from '@/stores/auth'
 
 const route = useRoute()
 const router = useRouter()
+const authStore = useAuthStore()
 
-const userPermissions = ref<string[]>([])
+const userPermissions = computed(() => authStore.permissions)
 const activeDrawerGroupId = ref<string | null>(null)
-
-async function loadAuthInfo() {
-  try {
-    const { useAuthStore } = await import('@/stores/auth')
-    const authStore = useAuthStore()
-    if (authStore.user) userPermissions.value = authStore.permissions
-  } catch {
-    // auth store not available
-  }
-}
-
-onMounted(() => {
-  loadAuthInfo()
-})
 
 watch(
   () => route.fullPath,

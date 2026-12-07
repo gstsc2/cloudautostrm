@@ -11,7 +11,7 @@ from app.api.deps.long_task import long_task
 from app.core.deps import CurrentUser, get_current_user, require_permissions
 from app.core.net_safety import get_client_ip
 from app.core.errors import bad_request, unauthorized
-from app.core.permissions import TASK_READ, TASK_WRITE
+from app.core.permissions import DRIVE_ACCOUNT_WRITE, TASK_READ, TASK_WRITE
 from app.core.settings import settings
 from app.db.session import get_db
 from app.schemas.dl302_settings import (
@@ -28,9 +28,13 @@ from app.schemas.dl302_settings import (
     DL302InternalCasRefreshOut,
     DL302StrmGenerateIn,
     DL302StrmGenerateOut,
+    DL302StrmPlatformMigrateJobIn,
+    DL302StrmPlatformMigratePreviewIn,
+    DL302StrmPlatformMigrateRollbackIn,
     DL302SupportedDriverOut,
 )
 from app.services import audit, strm_health
+from app.services.dl302_strm_parts import platform_migrate as strm_platform_migrate
 from app.services.dl302_cas import (
     cancel_dl302_cas_task,
     delete_dl302_cas_task,
@@ -82,9 +86,15 @@ def _require_internal_runtime_token(request: Request) -> None:
         raise unauthorized("DL302_INTERNAL_TOKEN_INVALID", "内部调用凭证无效")
 
 
-def _build_dl302_config_out(db: Session, item) -> DL302ConfigOut:
+def _build_dl302_config_out(
+    db: Session,
+    item,
+    *,
+    strm_rebuild_job_id: str | None = None,
+) -> DL302ConfigOut:
     payload = load_dl302_config(item)
     payload["strm_summary"] = get_dl302_strm_summary(db, mode=str(payload.get("strm_mode") or "auto"))
+    payload["strm_rebuild_job_id"] = strm_rebuild_job_id
     return DL302ConfigOut(**payload)
 
 
@@ -156,21 +166,23 @@ def patch_dl302_config(
             cas_root_change.get("queued_account_ids"),
             cas_root_change.get("skipped_account_ids"),
         )
+    rebuild_job_id: str | None = None
     if bool(config.get("strm_enabled")):
+        strm_content_keys = (
+            "strm_enabled",
+            "strm_mode",
+            "strm_layout",
+            "strm_root_dir",
+            "strm_prefix_url",
+            "strm_include_cas_root_dir",
+            "strm_embed_fid_anchor",
+            "strm_source_priority",
+            "cas_root_dir",
+            "dl2_url_token",
+        )
         strm_config_changed = any(
-            key in payload.model_fields_set
-            for key in {
-                "strm_enabled",
-                "strm_mode",
-                "strm_layout",
-                "strm_root_dir",
-                "strm_prefix_url",
-                "strm_include_cas_root_dir",
-                "strm_embed_fid_anchor",
-                "strm_source_priority",
-                "cas_root_dir",
-                "dl2_url_token",
-            }
+            (key in payload.model_fields_set) and (previous_config.get(key) != config.get(key))
+            for key in strm_content_keys
         )
         if strm_config_changed:
             if (
@@ -181,10 +193,10 @@ def patch_dl302_config(
                     root_dir=str(previous_config.get("strm_root_dir") or "/strm"),
                     mode=str(previous_config.get("strm_mode") or "auto"),
                 )
-            # v2.46.1 / v2.50.0 (M-08): 仅当 STRM 核心配置项真实变动时触发后台重建，避免切开关/改无关项误重建全库
+            # v2.46.1 / v2.50.0 (M-08) / v2.52.0: 仅当 STRM 内容核心配置真实变更时触发带进度条的 0-API 后台重写作业
             import os as _os
             from app.core.settings import settings as _app_settings
-            from app.services.dl302_strm import schedule_async_strm_rebuild
+            from app.services.dl302_strm_parts.jobs import submit_strm_rebuild_job
 
             if _app_settings.environment == "test" or _os.environ.get("PYTEST_CURRENT_TEST"):
                 result = rebuild_dl302_strm(
@@ -198,8 +210,12 @@ def patch_dl302_config(
                 if not bool(result.get("ok")):
                     logger.warning("dl302 strm rebuild skipped after config update: %s", result.get("message"))
             else:
-                schedule_async_strm_rebuild(trigger="config_update", persist_prefix_if_empty=True)
-    return _build_dl302_config_out(db, item)
+                rebuild_job_id = submit_strm_rebuild_job(
+                    db,
+                    trigger="config_update",
+                    persist_prefix_if_empty=True,
+                )
+    return _build_dl302_config_out(db, item, strm_rebuild_job_id=rebuild_job_id)
 
 
 @router.post("/strm/generate", response_model=DL302StrmGenerateOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -356,8 +372,9 @@ def get_dl302_strm_preview(
     view: str = Query(default="disk", pattern="^(disk|planned)$"),
     q: str = Query(default="", max_length=256),
     limit: int = Query(default=100, ge=10, le=500),
+    accounts_only: bool = Query(default=False),
 ):
-    """P0-2: 只读预览 STRM 目录树（磁盘实有逐层 O(当前层) / 缓存预期 Dry-Run 双视图），DB 阶段按需短会话即释放。"""
+    """P0-2 / v2.56.1: 只读预览 STRM 目录树或仅返回各网盘目录缓存状态（accounts_only=true 毫秒返回不触发全库差异扫描）。"""
     from app.core.errors import ApiError, bad_request
 
     try:
@@ -368,6 +385,7 @@ def get_dl302_strm_preview(
             view=view,
             q=q,
             limit=limit,
+            accounts_only=accounts_only,
         )
     except ValueError as exc:
         raise bad_request("STRM_ROOT_OUT_OF_BOUNDS", str(exc)) from exc
@@ -427,6 +445,134 @@ def post_dl302_strm_rewrite_prefix(
         user_agent=request.headers.get("user-agent"),
         success=bool(res.get("ok")),
         detail=f"dry_run={payload.dry_run} changed={res.get('changed', 0)}",
+    )
+    db.commit()
+    return res
+
+
+@router.get("/strm/migrate/browse-dirs", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_dl302_strm_migrate_browse_dirs(
+    path: str | None = Query(default=None, max_length=1024),
+):
+    """只读浏览允许根（/strm、/media、/downloads）内的目录，供跨平台迁移选择源/目标路径（无长 DB 会话）。"""
+    return strm_platform_migrate.browse_migration_dirs(None, raw_path=path)
+
+
+@router.post("/strm/migrate/preview", dependencies=[Depends(require_permissions(TASK_READ))])
+def post_dl302_strm_migrate_preview(
+    request: Request,
+    payload: DL302StrmPlatformMigratePreviewIn,
+):
+    """跨平台 STRM 原地改写或本地 NFO/海报导入预演（Dry-Run，零写盘、零删文件，短会话读缓存后立即释放）。"""
+    return strm_platform_migrate.preview_platform_strm_migration(
+        None,
+        request=request,
+        mode=payload.mode,
+        source_dir=payload.source_dir,
+        target_dir=payload.target_dir,
+        account_ids=payload.account_ids,
+        strip_prefix=payload.strip_prefix,
+        prepend_prefix=payload.prepend_prefix,
+        only_matched_strm_dirs=bool(payload.only_matched_strm_dirs),
+        overwrite_existing=bool(payload.overwrite_existing),
+        transfer_mode=payload.transfer_mode,
+        auto_queue_missing_nfo=bool(payload.auto_queue_missing_nfo),
+        prune_orphan_strm=bool(payload.prune_orphan_strm),
+    )
+
+
+@router.post("/strm/migrate/jobs", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_dl302_strm_migrate_job(
+    request: Request,
+    payload: DL302StrmPlatformMigrateJobIn,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """提交后台异步跨平台 STRM 原地改写（保 NFO/海报）或只读本地元数据导入任务。"""
+    res = strm_platform_migrate.submit_platform_strm_migrate_job(
+        db,
+        request=request,
+        mode=payload.mode,
+        source_dir=payload.source_dir,
+        target_dir=payload.target_dir,
+        account_ids=payload.account_ids,
+        strip_prefix=payload.strip_prefix,
+        prepend_prefix=payload.prepend_prefix,
+        only_matched_strm_dirs=bool(payload.only_matched_strm_dirs),
+        overwrite_existing=bool(payload.overwrite_existing),
+        transfer_mode=payload.transfer_mode,
+        backup=bool(payload.backup),
+        auto_queue_missing_nfo=bool(payload.auto_queue_missing_nfo),
+        prune_orphan_strm=bool(payload.prune_orphan_strm),
+    )
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action="dl302.strm.platform_migrate.start",
+        target_type="dl302_setting",
+        target_id=str(res.get("job_id") or "strm_migrate"),
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok")),
+        detail=f"mode={payload.mode} src={payload.source_dir or '-'} dst={payload.target_dir or '-'}",
+    )
+    db.commit()
+    return res
+
+
+@router.get("/strm/migrate/jobs/active", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_dl302_strm_migrate_active_job():
+    """查询当前活动或最近一次跨平台迁移作业进度及可回滚 ZIP 备份列表。"""
+    return strm_platform_migrate.get_active_platform_migrate_job()
+
+
+@router.post("/strm/migrate/jobs/{job_id}/pause", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_dl302_strm_migrate_pause(
+    request: Request,
+    job_id: str,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """安全暂停运行中的跨平台 STRM/元数据迁移任务。"""
+    res = strm_platform_migrate.pause_platform_migrate_job(job_id)
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action="dl302.strm.platform_migrate.pause",
+        target_type="dl302_setting",
+        target_id=str(job_id),
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok")),
+        detail=str(res.get("message") or "")[:200],
+    )
+    db.commit()
+    return res
+
+
+@router.post("/strm/migrate/rollback", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_dl302_strm_migrate_rollback(
+    request: Request,
+    payload: DL302StrmPlatformMigrateRollbackIn,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """从跨平台原地改写自动生成的 ZIP 备份原子还原旧 `.strm` 文件。"""
+    res = strm_platform_migrate.rollback_platform_strm_migration(
+        db,
+        backup_filename=payload.backup_filename,
+        target_dir=payload.target_dir,
+    )
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action="dl302.strm.platform_migrate.rollback",
+        target_type="dl302_setting",
+        target_id=str(payload.backup_filename),
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok")),
+        detail=f"restored={res.get('restored', 0)} target={res.get('target_dir', '')}",
     )
     db.commit()
     return res
@@ -1091,6 +1237,9 @@ class StrmBackfillNfoIn(BaseModel):
     mode: str = Field(default="missing_only", pattern="^(missing_only|overwrite)$")
     download_images: bool = True
     download_episode_thumbs: bool = False
+    async_mode: bool = False
+    concurrency: int = Field(default=3, ge=1, le=6)
+    tmdb_qps: float = Field(default=5.0, ge=0.5, le=12.0)
 
 
 @router.post("/strm/backfill-nfo", dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -1100,17 +1249,31 @@ def post_dl302_strm_backfill_nfo(
     current: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """R2-90: 扫描本地 STRM 库并补齐缺失的 movie.nfo / tvshow.nfo / poster.jpg / fanart.jpg。"""
+    """R2-90 / v2.52.0: 扫描本地 STRM 库并补齐缺失的 movie.nfo / tvshow.nfo / poster.jpg / fanart.jpg（支持异步后台进度与限速并发）。"""
     from app.services.media_post.nfo import backfill_strm_nfo_and_artwork
+    from app.services.strm_scrape import scraper
 
     body = payload or StrmBackfillNfoIn()
-    res = backfill_strm_nfo_and_artwork(
-        db,
-        dir_prefix=body.dir_prefix,
-        mode=body.mode,
-        download_images=body.download_images,
-        download_episode_thumbs=body.download_episode_thumbs,
-    )
+    if body.async_mode:
+        res = scraper.submit_scrape_job(
+            dir_prefix=body.dir_prefix,
+            mode=body.mode,
+            download_images=body.download_images,
+            download_episode_thumbs=body.download_episode_thumbs,
+            auto_refresh_index=True,
+            concurrency=body.concurrency,
+            tmdb_qps=body.tmdb_qps,
+        )
+    else:
+        res = backfill_strm_nfo_and_artwork(
+            db,
+            dir_prefix=body.dir_prefix,
+            mode=body.mode,
+            download_images=body.download_images,
+            download_episode_thumbs=body.download_episode_thumbs,
+            concurrency=body.concurrency,
+            tmdb_qps=body.tmdb_qps,
+        )
     audit.write_audit_log(
         db,
         actor_user_id=current.user.id,
@@ -1287,14 +1450,24 @@ class DL302SidecarMirrorRunIn(BaseModel):
     dry_run: bool = False
     max_files: int = Field(default=200, ge=1, le=2000)
     sync: bool = False
+    categories: list[str] | None = None
+    overwrite_existing: bool = False
 
 
 @router.get("/strm/mirror-sidecars/status", dependencies=[Depends(require_permissions(TASK_READ))])
 def get_dl302_strm_mirror_sidecars_status() -> dict[str, object]:
-    """v2.50.0 (B-08/UX-01): 查询伴随元数据镜像后台实时进度与最近执行结果。"""
+    """v2.52.1: 查询伴随元数据镜像后台实时进度（含百分比/ETA/当前文件）与最近执行结果。"""
     from app.services.dl302_strm_parts.sidecar_mirror import get_sidecar_mirror_status
 
     return get_sidecar_mirror_status()
+
+
+@router.post("/strm/mirror-sidecars/stop", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_dl302_strm_mirror_sidecars_stop() -> dict[str, object]:
+    """v2.52.1: 协作式安全停止后台正在执行的伴随元数据镜像任务。"""
+    from app.services.dl302_strm_parts.sidecar_mirror import stop_sidecar_mirror
+
+    return stop_sidecar_mirror()
 
 
 @router.post("/strm/mirror-sidecars", dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -1303,7 +1476,7 @@ def post_dl302_strm_mirror_sidecars(
     payload: DL302SidecarMirrorRunIn | None = Body(default=None),
     current: CurrentUser = Depends(get_current_user),
 ) -> dict[str, object]:
-    """v2.50.0 (B-08): 触发 STRM 伴随元数据镜像（dry_run 短会话立即返回；实拉默认后台单飞异步防 50s 超时）。"""
+    """v2.52.1: 触发 STRM 伴随元数据镜像（支持类型筛选与本地非空文件保护；实拉默认后台直连限速异步）。"""
     from app.services.dl302_strm_parts.sidecar_mirror import run_sidecar_mirror_for_api
 
     body = payload or DL302SidecarMirrorRunIn()
@@ -1312,7 +1485,68 @@ def post_dl302_strm_mirror_sidecars(
         dry_run=bool(body.dry_run),
         max_files=int(body.max_files or 200),
         sync=bool(body.sync),
+        categories=body.categories,
+        overwrite_existing=bool(body.overwrite_existing),
         actor_user_id=current.user.id,
         ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
     )
+
+
+class DL302StrmDeleteSyncQuickEnableIn(BaseModel):
+    enable_115_realtime: bool = True
+    enable_115_delete_sync: bool = True
+    interval_seconds: int = Field(default=30, ge=15, le=120)
+    enable_auto_refresh_media: bool = True
+    account_ids: list[int] | None = None
+
+
+@router.get("/strm/delete-sync/status", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_dl302_strm_delete_sync_status(db: Session = Depends(get_db)) -> dict[str, object]:
+    """v2.55.0: 查询全栈「删源即时联动」就绪态（站内 0 秒直推 + 115 实时守护 + Emby/Jellyfin 局部刷新）。"""
+    from app.services.dl302_strm_parts.delete_sync import get_strm_delete_sync_status
+
+    return get_strm_delete_sync_status(db)
+
+
+@router.post(
+    "/strm/delete-sync/quick-enable",
+    dependencies=[Depends(require_permissions(TASK_WRITE, DRIVE_ACCOUNT_WRITE))],
+)
+def post_dl302_strm_delete_sync_quick_enable(
+    request: Request,
+    payload: DL302StrmDeleteSyncQuickEnableIn | None = Body(default=None),
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    """v2.55.0: 一键开启/配置「删源即时联动」（115 实时守护 + 删除同步清理 STRM/空作品目录 + Emby 局部刷新）。"""
+    from app.services.dl302_strm_parts.delete_sync import quick_enable_strm_delete_sync
+    from app.services.lsdir_engine.life_115_daemon import life_115_realtime_daemon
+
+    body = payload or DL302StrmDeleteSyncQuickEnableIn()
+    res = quick_enable_strm_delete_sync(
+        db,
+        enable_115_realtime=bool(body.enable_115_realtime),
+        enable_115_delete_sync=bool(body.enable_115_delete_sync),
+        interval_seconds=int(body.interval_seconds or 30),
+        enable_auto_refresh_media=bool(body.enable_auto_refresh_media),
+        account_ids=body.account_ids,
+        defer_wake=True,
+    )
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action="dl302.strm.delete_sync.quick_enable",
+        target_type="dl302_setting",
+        target_id="global",
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=bool(res.get("ok")),
+        detail=str(res.get("message") or "")[:200],
+    )
+    db.commit()
+    try:
+        life_115_realtime_daemon.notify_config_changed()
+    except Exception as wake_exc:
+        logger.debug("wake 115 realtime daemon after route commit skipped: %s", wake_exc)
+    return res

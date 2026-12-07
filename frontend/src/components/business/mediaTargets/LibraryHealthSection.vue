@@ -267,7 +267,7 @@ onMounted(() => {
         <label
           v-if="canWrite"
           class="inline-flex cursor-pointer select-none items-center gap-1.5 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/35 px-2.5 py-1.5 text-xs text-[hsl(var(--foreground))]"
-          title="默认关闭：完整侧车直接跳过，缺码率侧车按字段合并补全；开启后强制用 Emby 最新数据覆写全部已匹配侧车"
+          title="默认关闭：已完整的配套信息文件直接跳过，缺失码率的文件按字段补全；开启后强制用 Emby 最新数据覆盖全部匹配文件"
         >
           <input
             v-model="overwriteMediainfo"
@@ -281,7 +281,7 @@ onMounted(() => {
           variant="outline"
           size="sm"
           :disabled="!canWrite || syncingMediainfo || previewingMediainfo || probingMediainfo || scanning"
-          title="只读预演（dry_run）：统计预计新建、按字段补全与覆盖数量，不落盘、不触发 Emby 探测"
+          title="只读预演：统计预计新建、按字段补全与覆盖数量，不落盘、不触发 Emby 探测"
           @click="handleSyncMediainfo(false, true)"
         >
           <Loader2 v-if="previewingMediainfo" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
@@ -292,7 +292,7 @@ onMounted(() => {
           variant="outline"
           size="sm"
           :disabled="!canWrite || syncingMediainfo || previewingMediainfo || probingMediainfo || scanning"
-          title="从已启用的 Emby 媒体库同步分辨率、码率与内嵌字幕信息并写入 *-mediainfo.json（默认零网盘请求，已有不完整侧车自动按字段补全）"
+          title="从已启用的 Emby 媒体库同步分辨率、码率与内嵌字幕信息并写入本地 MediaInfo 文件（默认零网盘请求，缺失字段自动补全）"
           @click="handleSyncMediainfo(false, false)"
         >
           <Loader2 v-if="syncingMediainfo" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
@@ -340,8 +340,8 @@ onMounted(() => {
             <span>预计新建：{{ lastMediainfoSync.would_create ?? 0 }}</span>
             <span>预计按字段补全：{{ lastMediainfoSync.would_merge ?? 0 }}</span>
             <span>预计覆盖：{{ lastMediainfoSync.would_overwrite ?? 0 }}</span>
-            <span>跳过完整侧车：{{ lastMediainfoSync.skipped_existing }}</span>
-            <span>不完整侧车：{{ lastMediainfoSync.incomplete_existing ?? 0 }}</span>
+            <span>跳过已完整配套：{{ lastMediainfoSync.skipped_existing }}</span>
+            <span>缺失字段待补全：{{ lastMediainfoSync.incomplete_existing ?? 0 }}</span>
           </div>
           <div
             v-if="lastMediainfoSync.ok && (lastMediainfoSync.unprobed_in_emby > 0 || (lastMediainfoSync.incomplete_existing ?? 0) > 0)"

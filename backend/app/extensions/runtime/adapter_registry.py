@@ -29,6 +29,8 @@ class AdapterRegistry:
                 "config_format": "raw",
                 "default_config": {"cookie": ""},
                 "config_fields": [],
+                "supports_sign_in": False,
+                "sign_in_note": "",
             }
         return {
             "code": drive_type,
@@ -51,13 +53,22 @@ class AdapterRegistry:
         "lsdir_cache_path",
         "static_lsdir_cache_path",
         "strm_scan_path",
+        "strm_output_subdir",
         "302_path",
         "302Path",
+        "cas_root_dir",
         "family_id",
+        "familyId",
+        "scan_concurrency",
+        "scan_rps",
         "recycle_password",
         "default_transfer_dir",
         "default_library_root",
         "dl2_weight",
+        "proxy_url",
+        "dl2_max_qps",
+        "dl2_daily_redirect_limit",
+        "account_group",
     }
     _ALT_CREDENTIAL_KEYS = (
         "refresh_token",
@@ -179,7 +190,7 @@ class AdapterRegistry:
         if meta.get("config_format") == "kv":
             parts: list[str] = []
             for key, value in payload.items():
-                if key in {"default_transfer_dir", "default_library_root", "dl2_weight"}:
+                if key in cls._NON_CREDENTIAL_CONFIG_KEYS:
                     continue
                 if not cls._keep_value(value):
                     continue

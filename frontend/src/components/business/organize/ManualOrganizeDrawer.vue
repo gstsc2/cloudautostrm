@@ -103,7 +103,7 @@ function resolveQuickFix(msg: string): { fixLabel?: string; fixPath?: string } {
     return { fixLabel: '去重新登录网盘', fixPath: '/drives' }
   }
   if (/STRM|strm/i.test(s)) {
-    return { fixLabel: '去检查 STRM 设置', fixPath: '/dl302' }
+    return { fixLabel: '去检查 STRM 设置', fixPath: '/drives/strm' }
   }
   return {}
 }
@@ -1103,7 +1103,7 @@ onBeforeUnmount(() => {
               <div v-if="previewResult" class="organize-glass-inset rounded-2xl overflow-hidden">
                 <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border)/0.5)] bg-[hsl(var(--muted)/0.38)] px-3.5 py-2 text-xs">
                   <div class="flex flex-wrap items-center gap-2">
-                    <span class="font-semibold">Dry-Run 预览计划（{{ previewResult.total }} 个视频）</span>
+                    <span class="font-semibold">整理预览计划（{{ previewResult.total }} 个视频）</span>
                     <span v-if="previewResult.expanded_dir_count" class="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-700 dark:text-sky-300">
                       已展开 {{ previewResult.expanded_dir_count }} 个目录
                     </span>

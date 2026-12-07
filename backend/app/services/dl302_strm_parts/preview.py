@@ -165,14 +165,76 @@ def _scan_disk_strm_index(root: Path) -> tuple[dict[str, dict[str, Any]], bool]:
 
 
 _ACCOUNT_MEDIA_COUNT_TTL_SEC = 60.0
+_ACCOUNT_MEDIA_COUNT_STALE_REFRESHING_TTL_SEC = 300.0
+_ACCOUNT_MEDIA_COUNT_STABLE_TTL_SEC = 300.0
 _account_media_count_lock = threading.Lock()
-# key: (account_id, cache_total, last_scanned_iso, sources_sig) -> (monotonic_ts, media_count)
-_account_media_count_cache: dict[tuple[int, int, str, tuple[tuple[str, tuple[str, ...]], ...]], tuple[float, int]] = {}
+# v2.55.0 / M-17: 以稳定的 (account_id, sources_sig) 为键，显式标记 is_approx（近似计数绝不在扫盘结束后充当精确缓存）
+# value: (monotonic_ts, media_count, snap_cache_total, snap_last_scanned_iso, is_approx)
+_account_media_count_cache: dict[
+    tuple[int, tuple[tuple[str, tuple[str, ...]], ...]],
+    tuple[float, int, int, str, bool],
+] = {}
+_account_media_count_inflight: dict[
+    tuple[int, tuple[tuple[str, tuple[str, ...]], ...]],
+    threading.Event,
+] = {}
+
+
+def invalidate_account_media_count_cache(account_id: int | None = None) -> None:
+    """M-17: 扫盘或缓存变更完成后主动按账号（或全局）失效媒体计数缓存。"""
+    with _account_media_count_lock:
+        if account_id is None:
+            _account_media_count_cache.clear()
+            return
+        aid = int(account_id)
+        for key in [k for k in _account_media_count_cache if k[0] == aid]:
+            _account_media_count_cache.pop(key, None)
 
 
 def _invalidate_account_media_count_cache() -> None:
-    with _account_media_count_lock:
-        _account_media_count_cache.clear()
+    invalidate_account_media_count_cache(None)
+
+
+def _fast_sql_file_count_for_sources(db: Session, *, account_id: int, sources: list[Any]) -> int:
+    """扫盘进行中且尚无历史媒体计数快照时的轻量 SQL 索引计数兜底，避免持 DB 游标全表扫描数十分钟。"""
+    from app.services.drive_account_lsdir_cache import _escape_like
+
+    norm_bases = sorted(
+        {_facade()._normalize_posix_dir(src.scan_base_path) for src in sources},
+        key=lambda p: (len(p), p),
+    )
+    if not norm_bases:
+        return 0
+    if "/" in norm_bases:
+        return int(
+            db.execute(
+                select(func.count(DriveAccountLsdirCache.id)).where(
+                    DriveAccountLsdirCache.account_id == int(account_id),
+                    DriveAccountLsdirCache.is_dir.is_(False),
+                )
+            ).scalar()
+            or 0
+        )
+    # 去除父子重叠前缀避免重复累加
+    dedup_bases: list[str] = []
+    for base in norm_bases:
+        if any(base == prev or base.startswith(prev + "/") for prev in dedup_bases):
+            continue
+        dedup_bases.append(base)
+    total = 0
+    for base in dedup_bases:
+        esc = _escape_like(base)
+        total += int(
+            db.execute(
+                select(func.count(DriveAccountLsdirCache.id)).where(
+                    DriveAccountLsdirCache.account_id == int(account_id),
+                    DriveAccountLsdirCache.is_dir.is_(False),
+                    DriveAccountLsdirCache.full_path.like(f"{esc}/%", escape="\\"),
+                )
+            ).scalar()
+            or 0
+        )
+    return total
 
 
 def _count_account_cached_media_fast(
@@ -182,10 +244,11 @@ def _count_account_cached_media_fast(
     sources: list[Any],
     cache_total: int,
     last_scanned: Any,
+    is_refreshing: bool = False,
 ) -> int:
-    """PB 级大库账号可生成媒体计数：
-    1. 结合 (account_id, cache_total, last_scanned, sources_sig) 做 60s 进程内缓存，日常预览/轮询 0ms 命中；
-    2. 缓存未命中时走主键游标投影分页（仅取 id, full_path），单 source 真正 O(1) 内存，且 100% 精准过滤后缀与 staging 目录。
+    """PB 级大库账号可生成媒体计数（v2.55.0 防扫盘穿透 + Single-Flight 加固）：
+    1. 以稳定键 (account_id, sources_sig) 缓存，扫盘进行中优先复用最近 300s 快照，首次无快照走轻量 SQL 索引计数，彻底消除扫盘期预览耗时十余分钟与 QueuePool 耗尽；
+    2. 非扫盘稳态下：若 cache_total/last_scanned 未变则 300s 内直接复用，变化后 60s TTL 节流 + 单账号 Single-Flight 防并发重复游标扫库。
     """
     if not sources or cache_total <= 0:
         return 0
@@ -196,53 +259,105 @@ def _count_account_cached_media_fast(
         )
         for src in sources
     )
-    cache_key = (int(account_id), int(cache_total), str(_iso_dt(last_scanned) or ""), sources_sig)
+    cache_key = (int(account_id), sources_sig)
+    last_scanned_iso = str(_iso_dt(last_scanned) or "")
     now_mono = time.monotonic()
+
+    wait_ev: threading.Event | None = None
+    own_ev: threading.Event | None = None
+    need_approx_sql = False
     with _account_media_count_lock:
         hit = _account_media_count_cache.get(cache_key)
-        if hit is not None and (now_mono - hit[0]) < _ACCOUNT_MEDIA_COUNT_TTL_SEC:
-            return hit[1]
+        if hit is not None:
+            hit_ts, hit_count, hit_total, hit_scanned, hit_is_approx = hit
+            age = now_mono - hit_ts
+            if is_refreshing and age < _ACCOUNT_MEDIA_COUNT_STALE_REFRESHING_TTL_SEC:
+                return hit_count
+            if not is_refreshing and not hit_is_approx:
+                if hit_total == int(cache_total) and hit_scanned == last_scanned_iso and age < _ACCOUNT_MEDIA_COUNT_STABLE_TTL_SEC:
+                    return hit_count
+                if age < _ACCOUNT_MEDIA_COUNT_TTL_SEC:
+                    return hit_count
+        if is_refreshing:
+            # M-17: 先释放全局互斥锁再执行 SQL 近似计数，杜绝扫盘期慢 SQL 锁死全部账号预览请求
+            need_approx_sql = True
+        else:
+            existing_ev = _account_media_count_inflight.get(cache_key)
+            if existing_ev is not None:
+                wait_ev = existing_ev
+            else:
+                own_ev = threading.Event()
+                _account_media_count_inflight[cache_key] = own_ev
 
-    # P2-2 (M-21): 单/多 source 统一走 O(1) 内存计数——重叠前缀通过比对前序 source 范围去重，杜绝 PB 级 set OOM
-    norm_sources = [
-        (
-            _facade()._normalize_posix_dir(src.scan_base_path),
-            set(src.allowed_exts) if src.allowed_exts else None,
-            src,
-        )
-        for src in sources
-    ]
-    count = 0
-    for idx, (_base_path, _exts, src) in enumerate(norm_sources):
-        prev_sources = norm_sources[:idx]
-        for fp in _facade().iter_cached_media_items_batched(
-            db,
-            account_id,
-            src.scan_base_path,
-            allowed_exts=src.allowed_exts,
-        ):
-            if _facade().is_staging_path(fp):
-                continue
-            if prev_sources:
-                norm_fp = _facade()._normalize_posix_dir(fp)
-                fp_ext = Path(norm_fp).suffix.lower()
-                already_counted = False
-                for p_base, p_exts, _ in prev_sources:
-                    in_base = (p_base == "/") or (norm_fp == p_base) or norm_fp.startswith(p_base + "/")
-                    if not in_base:
-                        continue
-                    if p_exts is None or fp_ext in p_exts:
-                        already_counted = True
-                        break
-                if already_counted:
+    if need_approx_sql:
+        approx = _fast_sql_file_count_for_sources(db, account_id=int(account_id), sources=sources)
+        with _account_media_count_lock:
+            if len(_account_media_count_cache) >= 256:
+                _account_media_count_cache.clear()
+            _account_media_count_cache[cache_key] = (
+                time.monotonic() - (_ACCOUNT_MEDIA_COUNT_TTL_SEC - 15.0),
+                approx,
+                int(cache_total),
+                last_scanned_iso,
+                True,
+            )
+        return approx
+
+    if wait_ev is not None:
+        wait_ev.wait(timeout=5.0)
+        with _account_media_count_lock:
+            hit = _account_media_count_cache.get(cache_key)
+            if hit is not None and not hit[4]:
+                return hit[1]
+        return _fast_sql_file_count_for_sources(db, account_id=int(account_id), sources=sources)
+
+    try:
+        # P2-2 (M-21): 单/多 source 统一走 O(1) 内存计数——重叠前缀通过比对前序 source 范围去重，杜绝 PB 级 set OOM
+        norm_sources = [
+            (
+                _facade()._normalize_posix_dir(src.scan_base_path),
+                set(src.allowed_exts) if src.allowed_exts else None,
+                src,
+            )
+            for src in sources
+        ]
+        count = 0
+        for idx, (_base_path, _exts, src) in enumerate(norm_sources):
+            prev_sources = norm_sources[:idx]
+            for fp in _facade().iter_cached_media_items_batched(
+                db,
+                account_id,
+                src.scan_base_path,
+                allowed_exts=src.allowed_exts,
+            ):
+                if _facade().is_staging_path(fp):
                     continue
-            count += 1
+                if prev_sources:
+                    norm_fp = _facade()._normalize_posix_dir(fp)
+                    fp_ext = Path(norm_fp).suffix.lower()
+                    already_counted = False
+                    for p_base, p_exts, _ in prev_sources:
+                        in_base = (p_base == "/") or (norm_fp == p_base) or norm_fp.startswith(p_base + "/")
+                        if not in_base:
+                            continue
+                        if p_exts is None or fp_ext in p_exts:
+                            already_counted = True
+                            break
+                    if already_counted:
+                        continue
+                count += 1
 
-    with _account_media_count_lock:
-        if len(_account_media_count_cache) >= 256:
-            _account_media_count_cache.clear()
-        _account_media_count_cache[cache_key] = (time.monotonic(), count)
-    return count
+        with _account_media_count_lock:
+            if len(_account_media_count_cache) >= 256:
+                _account_media_count_cache.clear()
+            _account_media_count_cache[cache_key] = (time.monotonic(), count, int(cache_total), last_scanned_iso, False)
+        return count
+    finally:
+        if own_ev is not None:
+            with _account_media_count_lock:
+                if _account_media_count_inflight.get(cache_key) is own_ev:
+                    _account_media_count_inflight.pop(cache_key, None)
+            own_ev.set()
 
 
 def _collect_accounts_cache_diagnostics(
@@ -283,17 +398,18 @@ def _collect_accounts_cache_diagnostics(
         sources = _facade().list_account_strm_sources(config, account) if supported else []
         cache_total, last_scanned = agg_map.get(acc_id, (0, None))
 
+        rstate = refresh_status.get_status(acc_id) or {}
+        r_status = str(rstate.get("status") or "idle")
+        r_err = str(rstate.get("last_error") or "").strip() or None
+
         cache_media_count = _count_account_cached_media_fast(
             db,
             account_id=acc_id,
             sources=sources,
             cache_total=cache_total,
             last_scanned=last_scanned,
+            is_refreshing=(r_status in {"queued", "running"}),
         )
-
-        rstate = refresh_status.get_status(acc_id) or {}
-        r_status = str(rstate.get("status") or "idle")
-        r_err = str(rstate.get("last_error") or "").strip() or None
 
         if not supported:
             status = "unsupported_cookie"
@@ -547,10 +663,12 @@ def preview_strm_directory(
     view: str = "disk",
     q: str = "",
     limit: int = 100,
+    accounts_only: bool = False,
 ) -> dict[str, Any]:
     """只读预览 STRM 目录结构（支持磁盘实有逐层 / 缓存预期 Dry-Run 双视图）与各账号目录缓存刷新诊断。
 
     - db 为 None 时（HTTP 路由）内部开短会话并在磁盘遍历前归还连接池；
+    - accounts_only=True（v2.56.1 方案 A）：仅返回配置快照与各网盘目录缓存状态，跳过磁盘遍历与后台全库差异统计，毫秒返回；
     - 默认磁盘视图且无关键字：仅扫描当前 dir_path 单层（O(当前层条目)），整库差异统计走后台单飞缓存；
     - 缓存预期视图 / 关键字搜索：由信号量限流最多 1 并发（其余抛 PreviewBusyError）。
     """
@@ -564,13 +682,14 @@ def preview_strm_directory(
 
         db = SessionLocal()
     try:
-        if eff_view == "disk" and not keyword:
+        if accounts_only or (eff_view == "disk" and not keyword):
             return _preview_strm_directory_light(
                 db,
                 request=request,
                 rel_dir=rel_dir,
                 limit=limit,
                 release_db=own_session,
+                accounts_only=bool(accounts_only),
             )
         if not _preview_heavy_sem.acquire(timeout=_PREVIEW_HEAVY_WAIT_SEC):
             raise PreviewBusyError("STRM 全量预览正在计算中，请稍后再试（或返回默认的磁盘视图逐层浏览）")
@@ -598,6 +717,7 @@ def _preview_strm_directory_light(
     rel_dir: str,
     limit: int,
     release_db: bool,
+    accounts_only: bool = False,
 ) -> dict[str, Any]:
     """默认磁盘视图：短会话读配置与账号缓存诊断，随后立即释放连接，仅列举当前一层目录。"""
     from app.core.net_safety import is_path_within, validate_strm_root_path
@@ -635,7 +755,7 @@ def _preview_strm_directory_light(
     total_files_in_dir = 0
     truncated = False
 
-    if root.exists() and root.is_dir():
+    if not accounts_only and root.exists() and root.is_dir():
         resolved_root = root.resolve()
         target_dir = (resolved_root / rel_dir).resolve() if rel_dir else resolved_root
         if rel_dir and not is_path_within(target_dir, resolved_root, strict_child=True):
@@ -747,7 +867,10 @@ def _preview_strm_directory_light(
                         }
                     )
 
-    cached_summary, computing = _get_preview_diff_summary(derived_prefix, spawn_bg=release_db)
+    if accounts_only:
+        cached_summary, computing = _get_preview_diff_summary(derived_prefix, spawn_bg=False)
+    else:
+        cached_summary, computing = _get_preview_diff_summary(derived_prefix, spawn_bg=release_db)
     if cached_summary is not None:
         diff_summary = {**cached_summary, "computed": True, "computing": computing}
     else:

@@ -351,6 +351,15 @@ let startClientY = 0
 let startX = 0
 let startY = 0
 let movedEnough = false
+let longPressTimer: number | null = null
+let longPressTriggered = false
+
+function clearLongPressTimer() {
+  if (longPressTimer !== null) {
+    window.clearTimeout(longPressTimer)
+    longPressTimer = null
+  }
+}
 
 function clampPos(x: number, y: number): { x: number; y: number } {
   const bottomGuard = isMobileViewport.value ? 86 : EDGE_PADDING
@@ -423,7 +432,21 @@ function onPointerDown(e: PointerEvent) {
   startX = pos.x
   startY = pos.y
   movedEnough = false
+  longPressTriggered = false
   dragging.value = true
+  clearLongPressTimer()
+  // 手机/触屏端支持长按看板娘直接打开「形象与大小」弹窗（零遮挡按键，移动即自动取消）
+  if (e.pointerType === 'touch') {
+    longPressTimer = window.setTimeout(() => {
+      longPressTimer = null
+      if (!movedEnough && dragging.value) {
+        longPressTriggered = true
+        dragging.value = false
+        pointerId = null
+        openMascotCustomizer()
+      }
+    }, 550)
+  }
   try {
     el?.setPointerCapture(e.pointerId)
   } catch {
@@ -437,6 +460,7 @@ function onPointerMove(e: PointerEvent) {
   const dy = e.clientY - startClientY
   if (!movedEnough && Math.hypot(dx, dy) >= DRAG_THRESHOLD_PX) {
     movedEnough = true
+    clearLongPressTimer()
   }
   if (movedEnough) {
     const clamped = clampPos(startX + dx, startY + dy)
@@ -446,6 +470,11 @@ function onPointerMove(e: PointerEvent) {
 }
 
 function onPointerUp(e: PointerEvent) {
+  clearLongPressTimer()
+  if (longPressTriggered) {
+    longPressTriggered = false
+    return
+  }
   if (!dragging.value || pointerId !== e.pointerId) return
   const el = e.currentTarget as HTMLElement | null
   try {
@@ -490,6 +519,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  clearLongPressTimer()
   if (syncTimer !== null) {
     window.clearTimeout(syncTimer)
     syncTimer = null
@@ -537,10 +567,10 @@ onBeforeUnmount(() => {
         />
       </div>
 
-      <!-- 悬停浮现迷你换肤/大小按钮（触屏端轻显，避免移动端无法悬停或右键） -->
+      <!-- 桌面端悬停浮现迷你换肤/大小按钮（手机端隐藏避免遮挡小立绘；手机端可长按看板娘或在 AI 悬浮窗顶栏点「形象」调节） -->
       <button
         type="button"
-        class="mascot-tune-btn absolute -top-1 -right-1 z-20 flex h-7 w-7 sm:h-6 sm:w-6 items-center justify-center rounded-full border opacity-85 sm:opacity-0 shadow-sm backdrop-blur-md transition-all duration-150 group-hover:opacity-100 focus:opacity-100"
+        class="mascot-tune-btn hidden sm:flex absolute -top-2 -right-3 z-20 h-6 w-6 items-center justify-center rounded-full border opacity-0 shadow-sm backdrop-blur-md transition-all duration-150 group-hover:opacity-100 focus:opacity-100"
         title="更换看板娘形象与调节大小（也可右键小人）"
         aria-label="更换看板娘形象与调节大小"
         @pointerdown.stop

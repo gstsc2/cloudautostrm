@@ -1,15 +1,19 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { SettingCard } from '@/components/ui/setting-card'
 import { Save, Loader2, RefreshCw, FolderTree } from 'lucide-vue-next'
 import { useToast } from '@/composables/useToast'
+import { TASK_WRITE } from '@/constants/permissions'
+import { useAuthStore } from '@/stores/auth'
 import { useOpenListConfigQuery } from '@/hooks/queries/settings'
 import { usePatchOpenListConfigMutation } from '@/hooks/mutations/settings'
 
 const { toast } = useToast()
+const auth = useAuthStore()
+const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 
 const { data: olData, isLoading, isFetching, refetch } = useOpenListConfigQuery()
 const mutation = usePatchOpenListConfigMutation()
@@ -37,6 +41,7 @@ async function handleRefresh() {
 }
 
 function save() {
+  if (!canWrite.value) return
   const payload: any = { url: form.url.trim() || null }
   const token = form.tokenInput.trim()
   if (token) payload.token = token
@@ -75,7 +80,7 @@ function save() {
       </template>
 
       <template #footer>
-        <Button :disabled="mutation.isPending.value" @click="save">
+        <Button :disabled="!canWrite || mutation.isPending.value" @click="save">
           <Loader2 v-if="mutation.isPending.value" class="mr-2 h-4 w-4 animate-spin" />
           <Save v-else class="mr-2 h-4 w-4" />
           保存 OpenList 配置

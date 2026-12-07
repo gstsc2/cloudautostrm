@@ -1,39 +1,26 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { computed, onMounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SettingCard } from '@/components/ui/setting-card'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
-import { Save, Loader2, RefreshCw, Search, CalendarCheck, KeyRound } from 'lucide-vue-next'
+import { Save, Loader2, RefreshCw, Search, CalendarCheck } from 'lucide-vue-next'
 import HdhiveAccountSection from '@/components/business/settings/system/HdhiveAccountSection.vue'
 import { useToast } from '@/composables/useToast'
+import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
+import { useAuthStore } from '@/stores/auth'
 import { useResourceSearchSourcesQuery } from '@/hooks/queries/settings'
 import { usePatchResourceSearchSourceMutation } from '@/hooks/mutations/settings'
 import { checkinJuyingSource, checkinRe0Source, testTgUserSearch, type TgUserSearchTestResult } from '@/api/resourceSearch'
 import { fetchResourceSearchHealth, type ResourceSearchHealthItem } from '@/api/opsCenter'
 import type { ResourceSearchSourceKey } from '@/types/resourceSearch'
 
-const route = useRoute()
 const router = useRouter()
+const auth = useAuthStore()
+const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
+const canRun = computed(() => auth.permissions.includes(TASK_RUN))
 const { toast } = useToast()
-
-const activeSubTab = ref<'sources' | 'hdhive'>(String(route.query.sub || '') === 'hdhive' ? 'hdhive' : 'sources')
-watch(
-  () => route.query.sub,
-  (val) => {
-    if (String(val || '') === 'hdhive') activeSubTab.value = 'hdhive'
-    else if (String(val || '') === 'sources') activeSubTab.value = 'sources'
-  },
-)
-
-function selectSubTab(next: 'sources' | 'hdhive') {
-  activeSubTab.value = next
-  void router.replace({
-    path: route.path,
-    query: { ...route.query, section: 'resource_search', sub: next === 'hdhive' ? 'hdhive' : undefined },
-  })
-}
 
 const { data: rsData, isLoading, isFetching, refetch } = useResourceSearchSourcesQuery()
 const mutation = usePatchResourceSearchSourceMutation()
@@ -392,28 +379,7 @@ async function handleRe0Checkin() {
         <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">统一管理盘搜源、聚影 / RE0 搜索站点与 HDHive 多账号签到</p>
       </div>
       <div class="flex items-center gap-2">
-        <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
-          <button
-            type="button"
-            class="inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium transition cursor-pointer"
-            :class="activeSubTab === 'sources' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-            @click="selectSubTab('sources')"
-          >
-            <Search class="h-3 w-3" />
-            搜索源配置
-          </button>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium transition cursor-pointer"
-            :class="activeSubTab === 'hdhive' ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-            @click="selectSubTab('hdhive')"
-          >
-            <KeyRound class="h-3 w-3" />
-            HDHive 账号
-          </button>
-        </div>
         <Button
-          v-if="activeSubTab === 'sources'"
           variant="outline"
           size="sm"
           title="强制试探恢复搜索源状态"
@@ -424,7 +390,6 @@ async function handleRe0Checkin() {
           探活
         </Button>
         <Button
-          v-if="activeSubTab === 'sources'"
           variant="outline"
           size="sm"
           title="刷新资源搜索配置"
@@ -436,9 +401,7 @@ async function handleRe0Checkin() {
       </div>
     </div>
 
-    <HdhiveAccountSection v-if="activeSubTab === 'hdhive'" />
-
-    <div v-else-if="isLoading" class="flex items-center gap-2 text-sm text-[hsl(var(--muted-foreground))]">
+    <div v-if="isLoading" class="flex items-center gap-2 text-sm text-[hsl(var(--muted-foreground))]">
       <Loader2 class="h-4 w-4 animate-spin" /> 加载中...
     </div>
 
@@ -487,7 +450,7 @@ async function handleRe0Checkin() {
           </div>
         </div>
         <template #footer>
-          <Button size="sm" :disabled="mutation.isPending.value" @click="saveSource('net')">
+          <Button size="sm" :disabled="!canWrite || mutation.isPending.value" @click="saveSource('net')">
             <Save class="mr-1.5 h-3.5 w-3.5" /> 保存
           </Button>
         </template>
@@ -555,7 +518,7 @@ async function handleRe0Checkin() {
           </div>
         </div>
         <template #footer>
-          <Button size="sm" :disabled="mutation.isPending.value" @click="saveSource('cloudsaver')">
+          <Button size="sm" :disabled="!canWrite || mutation.isPending.value" @click="saveSource('cloudsaver')">
             <Save class="mr-1.5 h-3.5 w-3.5" /> 保存
           </Button>
         </template>
@@ -682,13 +645,13 @@ async function handleRe0Checkin() {
         </div>
         <template #footer>
           <div class="flex flex-wrap items-center gap-2">
-            <Button size="sm" :disabled="mutation.isPending.value" @click="saveSource('juying')">
+            <Button size="sm" :disabled="!canWrite || mutation.isPending.value" @click="saveSource('juying')">
               <Save class="mr-1.5 h-3.5 w-3.5" /> 保存
             </Button>
             <Button
               size="sm"
               variant="outline"
-              :disabled="checkingInJuying || !form.juying.tokenConfigured"
+              :disabled="!canRun || checkingInJuying || !form.juying.tokenConfigured"
               @click="handleJuyingCheckin"
             >
               <Loader2 v-if="checkingInJuying" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
@@ -816,20 +779,20 @@ async function handleRe0Checkin() {
           <div class="flex items-center gap-4">
             <label class="flex cursor-pointer items-center gap-1.5 text-[hsl(var(--muted-foreground))]">
               <input v-model="form.re0.checkin_is_gambler" type="checkbox" class="rounded" :disabled="!form.re0.enabled" />
-              赌狗签到
+              随机高倍率签到（有风险）
             </label>
             <ToggleSwitch v-model="form.re0.checkin_enabled" :disabled="!form.re0.enabled" />
           </div>
         </div>
         <template #footer>
           <div class="flex flex-wrap items-center gap-2">
-            <Button size="sm" :disabled="mutation.isPending.value" @click="saveSource('re0')">
+            <Button size="sm" :disabled="!canWrite || mutation.isPending.value" @click="saveSource('re0')">
               <Save class="mr-1.5 h-3.5 w-3.5" /> 保存
             </Button>
             <Button
               size="sm"
               variant="outline"
-              :disabled="checkingInRe0 || !form.re0.tokenConfigured"
+              :disabled="!canRun || checkingInRe0 || !form.re0.tokenConfigured"
               @click="handleRe0Checkin"
             >
               <Loader2 v-if="checkingInRe0" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
@@ -888,7 +851,7 @@ async function handleRe0Checkin() {
           </div>
         </div>
         <template #footer>
-          <Button size="sm" :disabled="mutation.isPending.value" @click="saveSource('pansou')">
+          <Button size="sm" :disabled="!canWrite || mutation.isPending.value" @click="saveSource('pansou')">
             <Save class="mr-1.5 h-3.5 w-3.5" /> 保存
           </Button>
         </template>
@@ -896,8 +859,8 @@ async function handleRe0Checkin() {
 
       <!-- v2.48.0 / v2.50.0 (UX-08): Telegram 个人账号频道搜索源 -->
       <SettingCard
-        title="Telegram 频道（已绑定个人号 · tg_user）"
-        description="复用已绑定的 TG 个人账号（MTProto）按关键词实时检索群组/频道中的网盘分享与磁力链接，新建追剧与自动搜源通用（自动排除 1对1 私聊）"
+        title="Telegram 个人号频道搜索"
+        description="复用已绑定的 Telegram 个人账号按关键词实时检索群组/频道中的网盘分享与磁力链接，新建追剧与自动搜源通用（自动排除一对一私聊）"
       >
         <template #actions>
           <div class="flex items-center gap-2">
@@ -921,7 +884,7 @@ async function handleRe0Checkin() {
         >
           <span>
             <template v-if="form.tg_user.configured">
-              已检测到绑定的 Telegram 个人账号会话（已选 {{ form.tg_user.monitoredChatsCount }} 个监控频道 · {{ form.tg_user.monitorConnected ? '监听在线，自动复用同一连接防踢号' : '按需单飞短连接' }}）
+              已检测到绑定的 Telegram 个人账号会话（已选 {{ form.tg_user.monitoredChatsCount }} 个监控频道 · {{ form.tg_user.monitorConnected ? '监听在线，自动复用同一连接防踢号' : '按需短连接（单连接防风控）' }}）
             </template>
             <template v-else>
               尚未绑定 Telegram 个人账号，请先完成登录后再开启
@@ -930,7 +893,7 @@ async function handleRe0Checkin() {
           <button
             type="button"
             class="font-semibold underline underline-offset-2 hover:opacity-80 cursor-pointer"
-            @click="router.push('/settings?section=notifications&channel=telegram#tg-user-monitor')"
+            @click="router.push('/settings?section=notifications&channel=telegram&tab=monitor#tg-user-monitor')"
           >
             前往 TG 绑定 →
           </button>
@@ -943,7 +906,7 @@ async function handleRe0Checkin() {
           <button
             type="button"
             class="shrink-0 font-semibold underline underline-offset-2 hover:opacity-80 cursor-pointer"
-            @click="router.push('/settings?section=notifications&channel=telegram#tg-user-monitor')"
+            @click="router.push('/settings?section=notifications&channel=telegram&tab=monitor#tg-user-monitor')"
           >
             去勾选频道 →
           </button>
@@ -982,7 +945,7 @@ async function handleRe0Checkin() {
               size="sm"
               variant="outline"
               class="h-8 shrink-0 text-xs"
-              :disabled="tgTesting || !tgTestKeyword.trim()"
+              :disabled="!canRun || tgTesting || !tgTestKeyword.trim()"
               @click="handleTestTgUserSearch"
             >
               <Loader2 v-if="tgTesting" class="mr-1 h-3.5 w-3.5 animate-spin" />
@@ -994,7 +957,7 @@ async function handleRe0Checkin() {
             <div class="flex flex-wrap items-center gap-2 font-medium" :class="tgTestResult.ok ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-600 dark:text-rose-300'">
               <span>{{ tgTestResult.ok ? `命中 ${tgTestResult.count} 条` : (tgTestResult.error || '测试失败') }}</span>
               <span class="text-[hsl(var(--muted-foreground))]">
-                检索频道 {{ tgTestResult.searched_chats }}{{ tgTestResult.truncated_chats ? `（另有 ${tgTestResult.truncated_chats} 个超出上限未扫）` : '' }} · {{ tgTestResult.reused_session ? '复用在线连接' : '单飞短连' }} · {{ tgTestResult.latency_ms }}ms
+                检索频道 {{ tgTestResult.searched_chats }}{{ tgTestResult.truncated_chats ? `（另有 ${tgTestResult.truncated_chats} 个超出上限未扫）` : '' }} · {{ tgTestResult.reused_session ? '复用在线连接' : '按需短连接' }} · {{ tgTestResult.latency_ms }}ms
               </span>
             </div>
             <div v-for="(it, idx) in (tgTestResult.items || []).slice(0, 5)" :key="idx" class="truncate text-[hsl(var(--foreground))]/85">
@@ -1033,11 +996,16 @@ async function handleRe0Checkin() {
           </div>
         </div>
         <template #footer>
-          <Button size="sm" :disabled="mutation.isPending.value" @click="saveSource('tg_user')">
+          <Button size="sm" :disabled="!canWrite || mutation.isPending.value" @click="saveSource('tg_user')">
             <Save class="mr-1.5 h-3.5 w-3.5" /> 保存
           </Button>
         </template>
       </SettingCard>
+    </div>
+
+    <!-- HDHive 多账号与签到直接平铺在下方（消除三层嵌套 Tab） -->
+    <div id="hdhive-accounts">
+      <HdhiveAccountSection />
     </div>
   </div>
 </template>

@@ -292,9 +292,10 @@ class PriorityDrivePacer:
         with self._lock:
             now = time.monotonic()
             if priority == PRIORITY_PLAYBACK:
-                # 播放高优车道：仅防瞬时同毫秒尖峰（默认 <=80ms），不给后台扫盘让路
-                gap = max(0.02, min(0.15, float(min_interval_override or 0.05)))
-                target = max(now, self._next_hi_slot)
+                # v2.54.0: 播放高优车道保底防瞬时毫秒尖峰，同时尊重活跃 429 冷却（封顶 2s 防长堵，配合路由器切备号）
+                gap = max(0.05, min(0.25, float(min_interval_override or 0.08)))
+                cool_floor = min(self._cooldown_until, now + 2.0) if self._cooldown_until > now else now
+                target = max(now, self._next_hi_slot, cool_floor)
                 self._next_hi_slot = target + gap
                 # 同时将后台下一槽位轻微延后，给播放让道
                 if self._next_bg_slot < target + gap:
@@ -575,6 +576,10 @@ class PlaybackProbeShield:
         self._max_conc = max(1, int(max_concurrent_per_drive))
         self._probe_rps = max(0.2, float(probe_rps))
         self._throttled_count = 0
+
+    def is_probe_ua(self, user_agent: str | None) -> bool:
+        """委托模块级探针 UA 识别函数，兼容实例级调用。"""
+        return is_media_scanner_probe_ua(user_agent)
 
     @contextmanager
     def guard_if_probe(self, *, drive_key: str, user_agent: str | None) -> Iterator[bool]:

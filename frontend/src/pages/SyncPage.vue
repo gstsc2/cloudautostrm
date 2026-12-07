@@ -41,12 +41,18 @@ import CreateSyncSheet from '@/components/business/sync/CreateSyncSheet.vue'
 import SyncLogDialog from '@/components/business/sync/SyncLogDialog.vue'
 import OpenListSection from '@/components/business/settings/system/OpenListSection.vue'
 import { extractErrorMessage } from '@/lib/driveAuth'
+import { SYNC_RUN, SYNC_WRITE, TASK_READ } from '@/constants/permissions'
+import { useAuthStore } from '@/stores/auth'
 
 const route = useRoute()
 const router = useRouter()
+const auth = useAuthStore()
+const canWriteSync = computed(() => auth.permissions.includes(SYNC_WRITE))
+const canRunSync = computed(() => auth.permissions.includes(SYNC_RUN))
+const canReadTask = computed(() => auth.permissions.includes(TASK_READ))
 const { toast } = useToast()
 const { data: tasks, isLoading, refetch: refetchTasks } = useSyncTasksQuery()
-const { data: openlistCfg, refetch: refetchOpenListCfg } = useOpenListConfigQuery()
+const { data: openlistCfg, refetch: refetchOpenListCfg } = useOpenListConfigQuery(() => canReadTask.value)
 const deleteMutation = useDeleteSyncTaskMutation()
 const updateMutation = useUpdateSyncTaskMutation()
 const cancelMutation = useCancelSyncExecutionMutation()
@@ -62,7 +68,7 @@ const openlistConfigured = computed(() => Boolean(openlistCfg.value?.url?.trim()
 watch(
   () => route.query.openlist,
   (val) => {
-    if (String(val || '') === '1') {
+    if (String(val || '') === '1' && canReadTask.value) {
       openlistModalOpen.value = true
       const nextQuery = { ...route.query }
       delete nextQuery.openlist
@@ -319,6 +325,7 @@ function execStatusClass(status: string): string {
       <template #actions>
         <div class="flex items-center gap-2">
           <Button
+            v-if="canReadTask"
             variant="outline"
             size="sm"
             class="gap-1.5"
@@ -333,7 +340,7 @@ function execStatusClass(status: string): string {
               :title="openlistConfigured ? '已配置 OpenList 地址' : '未配置 OpenList'"
             />
           </Button>
-          <Button size="sm" @click="openCreateSheet">
+          <Button v-if="canWriteSync" size="sm" @click="openCreateSheet">
             <Plus class="mr-1.5 h-4 w-4" />
             新建同步任务
           </Button>
@@ -460,7 +467,7 @@ function execStatusClass(status: string): string {
       <p class="mt-1 text-sm text-[hsl(var(--muted-foreground))]">
         创建同步任务来在本地与网盘之间同步文件
       </p>
-      <Button class="mt-4" @click="openCreateSheet">
+      <Button v-if="canWriteSync" class="mt-4" @click="openCreateSheet">
         <Plus class="mr-1.5 h-4 w-4" />
         创建第一个任务
       </Button>
@@ -474,6 +481,8 @@ function execStatusClass(status: string): string {
         :task="task"
         :selected="selectedTaskId === task.id"
         :running="runningTaskIds.has(task.id)"
+        :can-write="canWriteSync"
+        :can-run="canRunSync"
         @select="handleSelect"
         @run="handleRun"
         @stop="handleStop"

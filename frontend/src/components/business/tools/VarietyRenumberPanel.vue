@@ -12,9 +12,10 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useLongJob } from '@/composables/useLongJob'
 import { useToast } from '@/composables/useToast'
-import { TASK_WRITE } from '@/constants/permissions'
+import { DRIVE_ACCOUNT_READ, TASK_WRITE } from '@/constants/permissions'
 import { useDriveAccountsQuery } from '@/hooks/queries/extensions'
 import { extractErrorMessage } from '@/lib/driveAuth'
+import { hasPermission } from '@/lib/permission'
 import { useAuthStore } from '@/stores/auth'
 import type {
   RenumberJobStatus,
@@ -25,9 +26,9 @@ import type {
 } from '@/types/monitorOrganize'
 
 const auth = useAuthStore()
-const canWrite = computed(() => auth.permissions.length === 0 || auth.permissions.includes(TASK_WRITE))
+const canWrite = computed(() => hasPermission(TASK_WRITE, auth.permissions))
 const { toast } = useToast()
-const { data: accountsData } = useDriveAccountsQuery()
+const { data: accountsData } = useDriveAccountsQuery(() => hasPermission(DRIVE_ACCOUNT_READ, auth.permissions))
 const accounts = computed(() => (accountsData.value || []).filter((a) => a.enabled))
 
 const form = reactive({
@@ -106,6 +107,9 @@ const liveStats = reactive({
 const confirmApplyOpen = ref(false)
 const remoteRunning = ref(false)
 let statePollTimer: ReturnType<typeof setInterval> | null = null
+let statePollInFlight = false
+let statePollAbort: AbortController | null = null
+let componentDisposed = false
 
 async function pollRenumberAdapter(jobId: string) {
   const j: RenumberJobStatus = await fetchRenumberJob(jobId)
@@ -181,8 +185,13 @@ const activeJob = computed(() => (applyJob.running.value ? applyJob : previewJob
 const isBusy = computed(() => previewJob.running.value || applyJob.running.value || remoteRunning.value)
 
 async function refreshState() {
+  if (componentDisposed || statePollInFlight) return
+  statePollInFlight = true
+  const controller = new AbortController()
+  statePollAbort = controller
   try {
-    const st = await fetchRenumberState()
+    const st = await fetchRenumberState(controller.signal)
+    if (componentDisposed) return
     remoteRunning.value = Boolean(st?.running)
     const jobs = Array.isArray(st?.active_jobs) ? st.active_jobs : []
     for (const j of jobs) {
@@ -201,7 +210,10 @@ async function refreshState() {
       }
     }
   } catch {
-    // 忽略瞬时轮询抖动
+    // 忽略瞬时轮询抖动或卸载中止
+  } finally {
+    if (statePollAbort === controller) statePollAbort = null
+    statePollInFlight = false
   }
 }
 
@@ -283,9 +295,14 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  componentDisposed = true
   if (statePollTimer !== null) {
     clearInterval(statePollTimer)
     statePollTimer = null
+  }
+  if (statePollAbort) {
+    statePollAbort.abort()
+    statePollAbort = null
   }
 })
 </script>

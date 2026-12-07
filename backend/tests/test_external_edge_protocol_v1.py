@@ -256,10 +256,11 @@ def test_alembic_edge_migration_idempotent_and_metadata_zero_diff(tmp_path: Path
         assert proc.returncode == 0, f"alembic {args} failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
         return proc.stdout
 
-    # 1) 单一 Alembic head
+    # 1) 单一 Alembic head（且迁移历史包含 20261207_edge_gateway_v11）
     heads_out = _run_alembic("heads").strip().splitlines()
     assert len(heads_out) == 1, heads_out
-    assert "20261206_edge_gateway_nodes" in heads_out[0]
+    history_out = _run_alembic("history")
+    assert "20261207_edge_gateway_v11" in history_out
 
     # 2) upgrade -> 幂等二次 upgrade
     _run_alembic("upgrade", "head")
@@ -286,19 +287,41 @@ with engine.connect() as conn:
         "id", "node_id", "name", "secret_encrypted", "scope",
         "invalidate_webhook_url", "allowed_cidrs", "enabled",
         "last_seen_at", "last_ip", "created_at", "updated_at",
+        "group_name", "admin_url", "allowed_drives", "max_resolve_qps",
+        "prev_secret_encrypted", "prev_secret_expires_at",
+        "last_heartbeat_at", "last_heartbeat_meta_json",
+        "last_webhook_at", "last_webhook_status", "last_webhook_latency_ms",
+        "last_webhook_error", "consecutive_webhook_failures", "offline_alerted_at",
     }
     assert expected_cols.issubset(cols.keys()), cols.keys()
     assert cols["secret_encrypted"]["default"] is None
+    assert cols["prev_secret_encrypted"]["default"] is None
+    assert cols["last_heartbeat_meta_json"]["default"] is None
     assert cols["node_id"]["type"].length <= 512
+    assert cols["group_name"]["type"].length <= 512
     idxs = insp.get_indexes("edge_gateway_nodes")
     assert any(ix["name"] == "ix_edge_gateway_nodes_node_id" and ix["unique"] for ix in idxs), idxs
+    assert any(ix["name"] == "ix_edge_gateway_nodes_group_name" for ix in idxs), idxs
     uqs = insp.get_unique_constraints("edge_gateway_nodes")
     assert not any(uq.get("column_names") == ["node_id"] for uq in uqs), uqs
 """
     )
 
-    # 4) downgrade -1（并再次幂等 downgrade 至相同旧版本），随后再次 upgrade head 并验证零差异
-    _run_alembic("downgrade", "-1")
+    # 4) downgrade 至 20261206_edge_gateway_nodes（回退 v1.1 列保留主表）-> downgrade 至 monitor_source_mode（删表）-> 再 upgrade head 并验证零差异
+    _run_alembic("downgrade", "20261206_edge_gateway_nodes")
+    _run_py(
+        """
+import sqlalchemy as sa
+from app.db.runtime import engine
+with engine.connect() as conn:
+    insp = sa.inspect(conn)
+    assert "edge_gateway_nodes" in set(insp.get_table_names())
+    col_names = {c["name"] for c in insp.get_columns("edge_gateway_nodes")}
+    assert "last_heartbeat_at" not in col_names
+    assert "group_name" not in col_names
+"""
+    )
+    _run_alembic("downgrade", "20261206_monitor_source_mode")
     _run_py(
         """
 import sqlalchemy as sa
@@ -307,7 +330,6 @@ with engine.connect() as conn:
     assert "edge_gateway_nodes" not in set(sa.inspect(conn).get_table_names())
 """
     )
-    _run_alembic("downgrade", "20261206_monitor_source_mode")
     _run_alembic("upgrade", "head")
     _run_py(
         """
@@ -1583,24 +1605,37 @@ def test_backup_scrub_clears_edge_node_secrets(tmp_path: Path):
                 node_id TEXT NOT NULL,
                 name TEXT NOT NULL,
                 secret_encrypted TEXT NOT NULL,
+                prev_secret_encrypted TEXT,
+                prev_secret_expires_at TEXT,
                 scope TEXT NOT NULL
             )
             """
         )
         conn.execute(
-            "INSERT INTO edge_gateway_nodes (node_id, name, secret_encrypted, scope) VALUES (?, ?, ?, ?)",
-            ("edge_1234567890abcdef12345678", "gw-backup", "enc:v1:SENSITIVE_CIPHERTEXT", "stream_headers"),
+            "INSERT INTO edge_gateway_nodes (node_id, name, secret_encrypted, prev_secret_encrypted, prev_secret_expires_at, scope) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "edge_1234567890abcdef12345678",
+                "gw-backup",
+                "enc:v1:SENSITIVE_CIPHERTEXT",
+                "enc:v1:PREV_CIPHERTEXT",
+                "2026-12-07T00:00:00Z",
+                "stream_headers",
+            ),
         )
         conn.commit()
 
         _scrub_sqlite_snapshot_secrets(conn)
 
-        row = conn.execute("SELECT node_id, name, secret_encrypted, scope FROM edge_gateway_nodes").fetchone()
+        row = conn.execute(
+            "SELECT node_id, name, secret_encrypted, prev_secret_encrypted, prev_secret_expires_at, scope FROM edge_gateway_nodes"
+        ).fetchone()
         assert row is not None
         assert row[0] == "edge_1234567890abcdef12345678"
         assert row[1] == "gw-backup"
         assert row[2] == ""
-        assert row[3] == "stream_headers"
+        assert row[3] is None
+        assert row[4] is None
+        assert row[5] == "stream_headers"
     finally:
         conn.close()
 
@@ -1685,3 +1720,411 @@ def test_edge_ping_handshake_and_dual_process_telemetry_merge(isolated_env):
     assert merged["last_resolve_at"] == "2026-12-06T15:06:00Z"
     assert merged["active_pair_codes"] == 1
     assert merged["nonce_cache_size"] == 7
+
+
+# ---------------------------------------------------------------------------
+# 11. edge-v1.1: 心跳遥测、Webhook ping 探活、一键全节点清缓存与 admin_url 校验
+# ---------------------------------------------------------------------------
+def test_edge_v11_heartbeat_webhook_ping_invalidate_all_and_admin_url(isolated_env):
+    from datetime import timedelta
+    from app.models.edge_gateway_node import EdgeGatewayNode
+    from app.services import edge_gateway
+
+    edge_gateway.reset_edge_gateway_state()
+
+    # 1) admin_url 校验拦截 javascript: 与空白
+    bad_admin = isolated_env.client.post(
+        "/api/dl2/edge/nodes",
+        json={"name": "bad-admin", "admin_url": "javascript:alert(1)"},
+    )
+    assert bad_admin.status_code == 400
+    assert bad_admin.json()["code"] == "EDGE_INVALID_ADMIN_URL"
+
+    # 2) 创建含 group_name / admin_url 的节点，初始在线状态为 never_connected
+    create_resp = isolated_env.client.post(
+        "/api/dl2/edge/nodes",
+        json={
+            "name": "hk-edge-01",
+            "scope": "redirect_only",
+            "group_name": "香港 BGP",
+            "admin_url": "https://edge-hk.example.com:8098/",
+        },
+    )
+    assert create_resp.status_code == 200, create_resp.text
+    node_data = create_resp.json()
+    node_id = node_data["node_id"]
+    node_secret = node_data["node_secret"]
+    assert node_data["online_status"] == "never_connected"
+    assert node_data["group_name"] == "香港 BGP"
+    assert node_data["admin_url"] == "https://edge-hk.example.com:8098"
+
+    # 未配置 Webhook 时探测必须返回 400 EDGE_WEBHOOK_NOT_CONFIGURED
+    no_wh = isolated_env.client.post(f"/api/dl2/edge/nodes/{node_id}/test-webhook")
+    assert no_wh.status_code == 400
+    assert no_wh.json()["code"] == "EDGE_WEBHOOK_NOT_CONFIGURED"
+
+    # 3) 发送 HMAC 签名心跳 POST /api/dl2/edge/heartbeat
+    hb_body = json.dumps(
+        {
+            "agent_version": "1.1.0",
+            "active_sessions": 12,
+            "active_302_sessions": 9,
+            "active_proxy_sessions": 3,
+            "proxy_mbps": 48.25,
+            "redirect_estimated_mbps": 180.5,
+            "l1_hit_rate": 0.875,
+            "l2_hit_rate": 0.625,
+            "failovers_total": 1,
+            "uptime_sec": 3600,
+            "unknown_future_field": "ignored",
+        }
+    ).encode("utf-8")
+    hb_headers = _sign_edge_request(
+        node_id=node_id,
+        node_secret=node_secret,
+        method="POST",
+        url_path="/api/dl2/edge/heartbeat",
+        raw_body=hb_body,
+    )
+    hb_resp = isolated_env.client.post("/api/dl2/edge/heartbeat", content=hb_body, headers=hb_headers)
+    assert hb_resp.status_code == 200, hb_resp.text
+    hb_json = hb_resp.json()
+    assert hb_json["ok"] is True
+    assert hb_json["protocol"] == "edge-v1.1"
+    assert hb_json["node_id"] == node_id
+    assert hb_json["node_enabled"] is True
+    assert hb_json["key_rotation_grace_active"] is False
+
+    # 重放同一心跳 Nonce 返回 401
+    hb_replay = isolated_env.client.post("/api/dl2/edge/heartbeat", content=hb_body, headers=hb_headers)
+    assert hb_replay.status_code == 401
+
+    # 节点详情实时呈现 online 与 heartbeat_meta
+    detail = isolated_env.client.get(f"/api/dl2/edge/nodes/{node_id}").json()
+    assert detail["online_status"] == "online"
+    assert detail["last_heartbeat_at"] is not None
+    assert detail["heartbeat_meta"]["agent_version"] == "1.1.0"
+    assert detail["heartbeat_meta"]["active_sessions"] == 12
+    assert detail["heartbeat_meta"]["proxy_mbps"] == 48.25
+    assert "unknown_future_field" not in detail["heartbeat_meta"]
+    assert edge_gateway.snapshot_edge_gateway_telemetry()["heartbeats_total"] == 1
+
+    # 将 last_heartbeat_at 拨回 5 分钟前 -> 必须判定为 offline
+    with isolated_env.SessionLocal() as sdb:
+        row = sdb.scalar(select(EdgeGatewayNode).where(EdgeGatewayNode.node_id == node_id))
+        assert row is not None
+        stale = datetime.now(timezone.utc) - timedelta(seconds=300)
+        row.last_heartbeat_at = stale
+        row.last_seen_at = stale
+        sdb.commit()
+    stale_detail = isolated_env.client.get(f"/api/dl2/edge/nodes/{node_id}").json()
+    assert stale_detail["online_status"] == "offline"
+
+    # 4) 配置 Webhook 后测试 /test-webhook（校验 event="ping" 与签名）及 /invalidate-all（验证瞬断 502 重试一次后成功）
+    with patch.object(edge_gateway, "validate_outbound_url", side_effect=lambda u: u):
+        patch_resp = isolated_env.client.patch(
+            f"/api/dl2/edge/nodes/{node_id}",
+            json={"invalidate_webhook_url": "https://edge-hk.example.com:8098/api/edge/invalidate"},
+        )
+        assert patch_resp.status_code == 200, patch_resp.text
+        # PATCH 不得破坏未触碰的 group_name 与 admin_url
+        assert patch_resp.json()["group_name"] == "香港 BGP"
+        assert patch_resp.json()["admin_url"] == "https://edge-hk.example.com:8098"
+
+        ping_calls: list[dict] = []
+
+        def _fake_post_ping(self, url, data=None, headers=None, **kwargs):
+            ping_calls.append({"url": url, "body": json.loads(data.decode("utf-8")), "headers": dict(headers or {})})
+            assert _verify_edge_hmac(
+                node_secret=node_secret,
+                method="POST",
+                url_path="/api/edge/invalidate",
+                ts_str=headers["X-Edge-Ts"],
+                nonce=headers["X-Edge-Nonce"],
+                raw_body=data,
+                provided_sig=headers["X-Edge-Sig"],
+            )
+            r = MagicMock()
+            r.status_code = 200
+            r.headers = CaseInsensitiveDict()
+            r.text = json.dumps({"ok": True, "pong": True, "evicted": 0})
+            r.iter_content = lambda chunk_size=4096, _raw=r.text.encode("utf-8"): [_raw]
+            return r
+
+        with patch("requests.Session.post", new=_fake_post_ping):
+            test_wh = isolated_env.client.post(f"/api/dl2/edge/nodes/{node_id}/test-webhook")
+            assert test_wh.status_code == 200, test_wh.text
+            t_body = test_wh.json()
+            assert t_body["ok"] is True
+            assert t_body["http_status"] == 200
+            assert t_body["pong"] is True
+            assert t_body["evicted"] == 0
+            assert len(ping_calls) == 1
+            assert ping_calls[0]["body"]["event"] == "ping"
+            assert ping_calls[0]["body"]["clear_all"] is False
+
+        # 核对单节点 Webhook 回执落库
+        after_ping = isolated_env.client.get(f"/api/dl2/edge/nodes/{node_id}").json()
+        assert after_ping["last_webhook_status"] == "ok"
+        assert after_ping["consecutive_webhook_failures"] == 0
+
+        # /invalidate-all 模拟首次 502、第二次重试 200 成功
+        attempt_counter = {"n": 0}
+
+        def _fake_post_retry(self, url, data=None, headers=None, **kwargs):
+            attempt_counter["n"] += 1
+            r = MagicMock()
+            r.headers = CaseInsensitiveDict()
+            if attempt_counter["n"] == 1:
+                r.status_code = 502
+                r.text = "bad gateway"
+            else:
+                r.status_code = 200
+                r.text = json.dumps({"ok": True, "evicted": 7})
+            r.iter_content = lambda chunk_size=4096, _raw=r.text.encode("utf-8"): [_raw]
+            return r
+
+        with (
+            patch("requests.Session.post", new=_fake_post_retry),
+            patch.object(edge_gateway.time, "sleep", return_value=None),
+        ):
+            inv_resp = isolated_env.client.post(
+                "/api/dl2/edge/invalidate-all",
+                json={"group_name": "香港 BGP", "clear_all": True},
+            )
+            assert inv_resp.status_code == 200, inv_resp.text
+            inv_body = inv_resp.json()
+            assert inv_body["ok"] is True
+            assert inv_body["sent"] == 1
+            assert inv_body["failed"] == 0
+            assert attempt_counter["n"] == 2
+            assert inv_body["results"][0]["evicted"] == 7
+
+
+# ---------------------------------------------------------------------------
+# 12. Phase 2: 网盘白名单、单节点 QPS 令牌桶限流、双密钥宽限轮换、批量启停与离线/Webhook 告警
+# ---------------------------------------------------------------------------
+def test_edge_v11_phase2_guardrails_grace_rotation_batch_and_alerts(isolated_env):
+    from datetime import timedelta
+    from app.models.edge_gateway_node import EdgeGatewayNode
+    from app.services import edge_gateway
+
+    edge_gateway.reset_edge_gateway_state()
+    _seed_189_media(isolated_env.SessionLocal, media_path="/Movies/Phase2.mkv", size=8192)
+
+    # 1) 非法 allowed_drives 返回 400 EDGE_INVALID_ALLOWED_DRIVES
+    bad_drive = isolated_env.client.post(
+        "/api/dl2/edge/nodes",
+        json={"name": "bad-drive-node", "allowed_drives": "189,unknown_cloud"},
+    )
+    assert bad_drive.status_code == 400
+    assert bad_drive.json()["code"] == "EDGE_INVALID_ALLOWED_DRIVES"
+
+    # 2) 创建带 allowed_drives="189" 与 max_resolve_qps=2 的节点
+    create_resp = isolated_env.client.post(
+        "/api/dl2/edge/nodes",
+        json={
+            "name": "fleet-hk-01",
+            "scope": "redirect_only",
+            "group_name": "香港 BGP",
+            "allowed_drives": "189",
+            "max_resolve_qps": 2,
+        },
+    )
+    assert create_resp.status_code == 200, create_resp.text
+    created = create_resp.json()
+    node_id = created["node_id"]
+    old_secret = created["node_secret"]
+    assert created["allowed_drives"] == "189"
+    assert created["max_resolve_qps"] == 2
+
+    fake_189 = MagicMock()
+    fake_189.get_download_url_by_fid.return_value = "https://cdn.example.invalid/phase2.mkv"
+
+    with patch.object(AdapterFactory, "create_adapter", return_value=fake_189):
+        # 2a) 非白名单网盘返回 403 EDGE_DRIVE_FORBIDDEN
+        body_115 = json.dumps({"drive": "115", "path": "/Movies/Phase2.mkv"}).encode("utf-8")
+        hdr_115 = _sign_edge_request(
+            node_id=node_id,
+            node_secret=old_secret,
+            method="POST",
+            url_path="/api/dl2/edge/resolve",
+            raw_body=body_115,
+        )
+        r_forbid = isolated_env.client.post("/api/dl2/edge/resolve", content=body_115, headers=hdr_115)
+        assert r_forbid.status_code == 403
+        assert r_forbid.json()["code"] == "EDGE_DRIVE_FORBIDDEN"
+
+        # 2b) 白名单内网盘连续调用（冻结 monotonic 时钟消除 CI 耗时抖动）：前 2 次 200，第 3 次撞 max_resolve_qps=2 返回 429 EDGE_RATE_LIMITED
+        body_189 = json.dumps({"drive": "189", "path": "/Movies/Phase2.mkv"}).encode("utf-8")
+        codes = []
+        with patch.object(edge_gateway.time, "monotonic", return_value=5000.0):
+            for _ in range(3):
+                hdr = _sign_edge_request(
+                    node_id=node_id,
+                    node_secret=old_secret,
+                    method="POST",
+                    url_path="/api/dl2/edge/resolve",
+                    raw_body=body_189,
+                )
+                rr = isolated_env.client.post("/api/dl2/edge/resolve", content=body_189, headers=hdr)
+                codes.append((rr.status_code, rr.json().get("code")))
+        assert codes[0][0] == 200 and codes[1][0] == 200, codes
+        assert codes[2] == (429, "EDGE_RATE_LIMITED"), codes
+        assert edge_gateway.snapshot_edge_gateway_telemetry()["rate_limited_total"] >= 1
+
+        # 2c) __ping__ 探活不受白名单与 QPS 限流阻断
+        body_ping = json.dumps({"drive": "__ping__", "path": "/__handshake__"}).encode("utf-8")
+        hdr_ping = _sign_edge_request(
+            node_id=node_id,
+            node_secret=old_secret,
+            method="POST",
+            url_path="/api/dl2/edge/resolve",
+            raw_body=body_ping,
+        )
+        r_ping = isolated_env.client.post("/api/dl2/edge/resolve", content=body_ping, headers=hdr_ping)
+        assert r_ping.status_code == 200 and r_ping.json()["pong"] is True
+
+    # 3) 双密钥宽限期无感轮换（grace_seconds=300）
+    rot_resp = isolated_env.client.post(
+        f"/api/dl2/edge/nodes/{node_id}/rotate-secret",
+        json={"grace_seconds": 300},
+    )
+    assert rot_resp.status_code == 200, rot_resp.text
+    rot = rot_resp.json()
+    new_secret = rot["node_secret"]
+    assert new_secret != old_secret
+    assert rot["grace_seconds"] == 300
+    assert rot["prev_secret_expires_at"] is not None
+
+    # 宽限期内：旧密钥与新密钥均可通过 HMAC 鉴权，且心跳绝不泄露明文新密钥
+    hb_body = json.dumps({"agent_version": "1.1.0", "active_sessions": 3}).encode("utf-8")
+    hdr_old_hb = _sign_edge_request(
+        node_id=node_id,
+        node_secret=old_secret,
+        method="POST",
+        url_path="/api/dl2/edge/heartbeat",
+        raw_body=hb_body,
+    )
+    r_old_hb = isolated_env.client.post("/api/dl2/edge/heartbeat", content=hb_body, headers=hdr_old_hb)
+    assert r_old_hb.status_code == 200, r_old_hb.text
+    assert r_old_hb.json()["key_rotation_grace_active"] is True
+    assert new_secret not in r_old_hb.text
+
+    hdr_new_hb = _sign_edge_request(
+        node_id=node_id,
+        node_secret=new_secret,
+        method="POST",
+        url_path="/api/dl2/edge/heartbeat",
+        raw_body=hb_body,
+    )
+    r_new_hb = isolated_env.client.post("/api/dl2/edge/heartbeat", content=hb_body, headers=hdr_new_hb)
+    assert r_new_hb.status_code == 200, r_new_hb.text
+
+    # 将宽限期拨至已过期 -> 旧密钥立即 401，新密钥鉴权成功并自动清理 prev_secret_encrypted
+    with isolated_env.SessionLocal() as sdb:
+        row = sdb.scalar(select(EdgeGatewayNode).where(EdgeGatewayNode.node_id == node_id))
+        assert row is not None
+        row.prev_secret_expires_at = datetime.now(timezone.utc) - timedelta(seconds=10)
+        sdb.commit()
+
+    hdr_expired_old = _sign_edge_request(
+        node_id=node_id,
+        node_secret=old_secret,
+        method="POST",
+        url_path="/api/dl2/edge/heartbeat",
+        raw_body=hb_body,
+    )
+    assert isolated_env.client.post("/api/dl2/edge/heartbeat", content=hb_body, headers=hdr_expired_old).status_code == 401
+
+    hdr_clean_new = _sign_edge_request(
+        node_id=node_id,
+        node_secret=new_secret,
+        method="POST",
+        url_path="/api/dl2/edge/heartbeat",
+        raw_body=hb_body,
+    )
+    r_clean = isolated_env.client.post("/api/dl2/edge/heartbeat", content=hb_body, headers=hdr_clean_new)
+    assert r_clean.status_code == 200
+    assert r_clean.json()["key_rotation_grace_active"] is False
+    with isolated_env.SessionLocal() as sdb:
+        row = sdb.scalar(select(EdgeGatewayNode).where(EdgeGatewayNode.node_id == node_id))
+        assert row is not None and row.prev_secret_encrypted is None and row.prev_secret_expires_at is None
+
+    # 4) 批量启停 POST /api/dl2/edge/nodes/batch-toggle
+    n2 = _create_node_via_api(isolated_env.client, name="fleet-hk-02")
+    bt_off = isolated_env.client.post(
+        "/api/dl2/edge/nodes/batch-toggle",
+        json={"node_ids": [node_id, n2["node_id"]], "enabled": False},
+    )
+    assert bt_off.status_code == 200 and bt_off.json()["updated"] == 2
+    bt_on = isolated_env.client.post(
+        "/api/dl2/edge/nodes/batch-toggle",
+        json={"node_ids": [node_id, n2["node_id"]], "enabled": True},
+    )
+    assert bt_on.status_code == 200 and bt_on.json()["updated"] == 2
+
+    # 5) 离线去重告警 + 心跳恢复通知 + 连续 3 次 Webhook 失败告警与恢复通知
+    dispatched_alerts: list[dict] = []
+
+    def _capture_alert(*, event_key: str, title: str, reason: str, bind=None):
+        dispatched_alerts.append({"event_key": event_key, "title": title, "reason": reason})
+
+    with patch.object(edge_gateway, "_dispatch_edge_alert_async", side_effect=_capture_alert):
+        # 模拟节点超过 180s 无心跳
+        with isolated_env.SessionLocal() as sdb:
+            row = sdb.scalar(select(EdgeGatewayNode).where(EdgeGatewayNode.node_id == node_id))
+            assert row is not None
+            row.last_heartbeat_at = datetime.now(timezone.utc) - timedelta(seconds=240)
+            row.offline_alerted_at = None
+            sdb.commit()
+
+        with isolated_env.SessionLocal() as sdb:
+            res1 = edge_gateway.check_edge_nodes_offline_alerts(db=sdb)
+            res2 = edge_gateway.check_edge_nodes_offline_alerts(db=sdb)
+        assert res1["checked_alerted"] == 1
+        assert res2["checked_alerted"] == 0
+        assert len(dispatched_alerts) == 1
+        assert dispatched_alerts[0]["event_key"] == "edge_node_offline"
+        assert "离线" in dispatched_alerts[0]["title"]
+
+        # 收到新心跳 -> 触发恢复在线通知
+        hdr_rec = _sign_edge_request(
+            node_id=node_id,
+            node_secret=new_secret,
+            method="POST",
+            url_path="/api/dl2/edge/heartbeat",
+            raw_body=hb_body,
+        )
+        assert isolated_env.client.post("/api/dl2/edge/heartbeat", content=hb_body, headers=hdr_rec).status_code == 200
+        assert len(dispatched_alerts) == 2
+        assert "恢复在线" in dispatched_alerts[1]["title"]
+
+        # 连续 3 次 Webhook 失败 -> 第 3 次触发告警；随后 1 次成功 -> 触发恢复通知
+        with patch.object(edge_gateway, "validate_outbound_url", side_effect=lambda u: u):
+            isolated_env.client.patch(
+                f"/api/dl2/edge/nodes/{node_id}",
+                json={"invalidate_webhook_url": "https://edge-alert.example.com:8098/api/edge/invalidate"},
+            )
+            fail_resp = MagicMock()
+            fail_resp.status_code = 502
+            fail_resp.headers = CaseInsensitiveDict()
+            fail_resp.text = "down"
+            fail_resp.iter_content = lambda chunk_size=4096: [b"down"]
+            with patch("requests.Session.post", return_value=fail_resp):
+                for _ in range(3):
+                    r_tw = isolated_env.client.post(f"/api/dl2/edge/nodes/{node_id}/test-webhook")
+                    assert r_tw.status_code == 200 and r_tw.json()["ok"] is False
+            wh_fails = [a for a in dispatched_alerts if a["event_key"] == "edge_webhook_failed"]
+            assert len(wh_fails) == 1 and "连续失败 3 次" in wh_fails[0]["title"]
+
+            ok_resp = MagicMock()
+            ok_resp.status_code = 200
+            ok_resp.headers = CaseInsensitiveDict()
+            ok_resp.text = json.dumps({"ok": True, "pong": True, "evicted": 0})
+            ok_resp.iter_content = lambda chunk_size=4096, _raw=ok_resp.text.encode("utf-8"): [_raw]
+            with patch("requests.Session.post", return_value=ok_resp):
+                r_tw_ok = isolated_env.client.post(f"/api/dl2/edge/nodes/{node_id}/test-webhook")
+                assert r_tw_ok.status_code == 200 and r_tw_ok.json()["ok"] is True
+            wh_alerts = [a for a in dispatched_alerts if a["event_key"] == "edge_webhook_failed"]
+            assert len(wh_alerts) == 2 and "恢复正常" in wh_alerts[1]["title"]

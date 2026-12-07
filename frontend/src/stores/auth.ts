@@ -8,9 +8,11 @@ import type { LoginResponse, MeResponse } from '@/types/auth'
 function filterRoutesByPermissions(routes: RouteRecordRaw[], permissions: string[]): RouteRecordRaw[] {
   return routes
     .filter((route) => {
-      const routePerms = route.meta?.permissions
-      if (!routePerms?.length) return true
-      return routePerms.every((p) => permissions.includes(p))
+      const singlePerm = route.meta?.permission as string | undefined
+      if (singlePerm && !permissions.includes(singlePerm)) return false
+      const routePerms = route.meta?.permissions as string[] | undefined
+      if (routePerms?.length && !routePerms.every((p) => permissions.includes(p))) return false
+      return true
     })
     .map((route) => {
       const nextRoute: RouteRecordRaw = { ...route }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { BellRing, Loader2, Send } from 'lucide-vue-next'
 import {
   fetchPushSubscriptions,
@@ -11,8 +11,13 @@ import {
 import { Button } from '@/components/ui/button'
 import { SettingCard } from '@/components/ui/setting-card'
 import { useToast } from '@/composables/useToast'
+import { NOTIFY_WRITE } from '@/constants/permissions'
+import { hasPermission } from '@/lib/permission'
+import { useAuthStore } from '@/stores/auth'
 
 const { toast } = useToast()
+const auth = useAuthStore()
+const canWriteNotify = computed(() => hasPermission(NOTIFY_WRITE, auth.permissions))
 const supported = ref(false)
 const subscribed = ref(false)
 const enabledCount = ref(0)
@@ -53,6 +58,7 @@ async function refreshState() {
 }
 
 async function handleToggle() {
+  if (!canWriteNotify.value) return
   if (!supported.value) {
     toast.error('当前浏览器或非 HTTPS 环境不支持 Web Push')
     return
@@ -101,6 +107,7 @@ async function handleToggle() {
 }
 
 async function handleTest() {
+  if (!canWriteNotify.value) return
   testing.value = true
   try {
     const res = await sendTestWebPush()
@@ -124,7 +131,7 @@ onMounted(() => void refreshState())
 
 <template>
   <SettingCard
-    title="浏览器 Web Push 推送（T9）"
+    title="浏览器桌面推送通知"
     description="基于 PWA Service Worker + VAPID 协议，无需第三方 IM 即可在桌面/移动端浏览器接收系统通知，自动遵循夜间静默与聚合策略"
     :icon="BellRing"
   >
@@ -142,11 +149,11 @@ onMounted(() => void refreshState())
       </div>
 
       <div class="flex items-center gap-2">
-        <Button size="sm" :disabled="!supported || busy" @click="handleToggle">
+        <Button size="sm" :disabled="!canWriteNotify || !supported || busy" @click="handleToggle">
           <Loader2 v-if="busy" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
           {{ subscribed ? '关闭浏览器推送' : '开启浏览器推送' }}
         </Button>
-        <Button size="sm" variant="outline" :disabled="testing || enabledCount === 0" @click="handleTest">
+        <Button size="sm" variant="outline" :disabled="!canWriteNotify || testing || enabledCount === 0" @click="handleTest">
           <Send class="mr-1.5 h-3.5 w-3.5" />
           测试推送
         </Button>

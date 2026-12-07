@@ -146,14 +146,61 @@ def _match_one(
     return brief
 
 
-def enrich_douban_items(db: Session, *, main_category: str, items: list[dict[str, Any]]) -> tuple[bool, list[dict[str, Any]]]:
-    setting = get_or_create_tmdb_setting(db)
-    cfg = get_tmdb_runtime_config(setting)
-    api_key = str(cfg.get("api_key") or "").strip()
+def _load_tmdb_cfg_short(db: Session | None) -> tuple[str, str]:
+    """P1-R1: 复用调用方会话或独立短会话读取 TMDB 配置，绝不对调用方事务执行 rollback()。"""
+    if db is not None:
+        setting = get_or_create_tmdb_setting(db)
+        cfg = get_tmdb_runtime_config(setting)
+        return str(cfg.get("api_key") or "").strip(), str(cfg.get("language") or "zh-CN")
+    from app.db.session import SessionLocal
+
+    with SessionLocal() as sdb:
+        setting = get_or_create_tmdb_setting(sdb)
+        cfg = get_tmdb_runtime_config(setting)
+        return str(cfg.get("api_key") or "").strip(), str(cfg.get("language") or "zh-CN")
+
+
+def is_tmdb_configured_short_session() -> bool:
+    """P1-R1: 独立短会话读取 TMDB 是否已配置，避免路由在远程 HTTP 期间占持 DB 连接。"""
+    api_key, _lang = _load_tmdb_cfg_short(None)
+    return bool(api_key)
+
+
+def _read_cached_search_short(
+    db: Session | None, *, language: str, media_type: str, query: str, year: str | None
+) -> list[dict[str, Any]] | None:
+    if db is not None:
+        return get_cached_search(db, language=language, media_type=media_type, query=query, year=year)
+    from app.db.session import SessionLocal
+
+    with SessionLocal() as sdb:
+        return get_cached_search(sdb, language=language, media_type=media_type, query=query, year=year)
+
+
+def _write_cached_search_short(
+    db: Session | None,
+    *,
+    language: str,
+    media_type: str,
+    query: str,
+    year: str | None,
+    results: list[dict[str, Any]],
+) -> None:
+    if db is not None:
+        put_cached_search(db, language=language, media_type=media_type, query=query, year=year, results=results)
+        return
+    from app.db.session import SessionLocal
+
+    with SessionLocal() as wdb:
+        put_cached_search(wdb, language=language, media_type=media_type, query=query, year=year, results=results)
+        wdb.commit()
+
+
+def enrich_douban_items(db: Session | None, *, main_category: str, items: list[dict[str, Any]]) -> tuple[bool, list[dict[str, Any]]]:
+    api_key, language = _load_tmdb_cfg_short(db)
     if not api_key:
         return False, [{**x, "tmdb": None} for x in items]
 
-    language = str(cfg.get("language") or "zh-CN")
     client = _new_tmdb_client(api_key, language=language)
     media_type = _get_media_type(main_category)
 
@@ -190,20 +237,17 @@ def enrich_douban_items(db: Session, *, main_category: str, items: list[dict[str
 
 
 def tmdb_search(
-    db: Session, *, q: str, search_type: str = "multi", page: int = 1, year: str | None = None
+    db: Session | None, *, q: str, search_type: str = "multi", page: int = 1, year: str | None = None
 ) -> tuple[bool, list[dict[str, Any]], int, int, int]:
-    setting = get_or_create_tmdb_setting(db)
-    cfg = get_tmdb_runtime_config(setting)
-    api_key = str(cfg.get("api_key") or "").strip()
+    api_key, language = _load_tmdb_cfg_short(db)
     if not api_key:
         return False, [], 1, 0, 0
-    language = str(cfg.get("language") or "zh-CN")
     st = str(search_type or "multi").strip().lower()
 
     # 第 1 页优先命中数据库 tmdb_search_cache，避免重复扫描高频打 TMDB API
     if int(page) == 1:
         try:
-            cached_results = get_cached_search(db, language=language, media_type=st, query=q, year=year)
+            cached_results = _read_cached_search_short(db, language=language, media_type=st, query=q, year=year)
             if cached_results is not None:
                 return True, cached_results, 1, 1 if cached_results else 0, len(cached_results)
         except Exception as exc:
@@ -228,7 +272,7 @@ def tmdb_search(
         out = [_to_tmdb_brief(x, media_type="movie") for x in results]
         if int(page) == 1:
             try:
-                put_cached_search(db, language=language, media_type=st, query=q, year=year, results=out)
+                _write_cached_search_short(db, language=language, media_type=st, query=q, year=year, results=out)
             except Exception as exc:
                 logger.debug("tmdb_search_cache write(movie) skipped query=%s: %s", q, exc)
         return True, out, int(raw.get("page") or page), int(raw.get("total_pages") or 0), int(raw.get("total_results") or 0)
@@ -248,7 +292,7 @@ def tmdb_search(
         out = [_to_tmdb_brief(x, media_type="tv") for x in results]
         if int(page) == 1:
             try:
-                put_cached_search(db, language=language, media_type=st, query=q, year=year, results=out)
+                _write_cached_search_short(db, language=language, media_type=st, query=q, year=year, results=out)
             except Exception as exc:
                 logger.debug("tmdb_search_cache write(tv) skipped query=%s: %s", q, exc)
         return True, out, int(raw.get("page") or page), int(raw.get("total_pages") or 0), int(raw.get("total_results") or 0)
@@ -273,14 +317,14 @@ def tmdb_search(
         out.append(_to_tmdb_brief(item, media_type=t))  # type: ignore[arg-type]
     if int(page) == 1:
         try:
-            put_cached_search(db, language=language, media_type=st, query=q, year=year, results=out)
+            _write_cached_search_short(db, language=language, media_type=st, query=q, year=year, results=out)
         except Exception as exc:
             logger.debug("tmdb_search_cache write(multi) skipped query=%s: %s", q, exc)
     return True, out, int(raw.get("page") or page), int(raw.get("total_pages") or 0), int(raw.get("total_results") or 0)
 
 
 def tmdb_discover(
-    db: Session,
+    db: Session | None,
     *,
     media_type: str = "movie",
     kind: str = "popular",
@@ -293,12 +337,9 @@ def tmdb_discover(
     min_vote: float | None = None,
 ) -> tuple[bool, list[dict[str, Any]], int, int, int, dict[str, Any]]:
     """F-064c-1 / F-064c-2: 返回 TMDB 榜单（含筛选器），缓存键包含全部筛选参数防串页。"""
-    setting = get_or_create_tmdb_setting(db)
-    cfg = get_tmdb_runtime_config(setting)
-    api_key = str(cfg.get("api_key") or "").strip()
+    api_key, language = _load_tmdb_cfg_short(db)
     if not api_key:
         return False, [], 1, 0, 0, {"ignored": []}
-    language = str(cfg.get("language") or "zh-CN")
     mt: MediaType = "tv" if str(media_type or "").strip().lower() == "tv" else "movie"
     k = str(kind or "popular").strip().lower()
     if k not in ("popular", "top_rated", "upcoming"):

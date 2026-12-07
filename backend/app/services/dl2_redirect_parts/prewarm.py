@@ -100,11 +100,21 @@ def prewarm_dl2_targets_sync(
     def _warm_one(item: tuple[str, str]) -> None:
         nonlocal warmed
         drive_key, raw_path = item
+        bind_obj: Any = None
         db = db_session_factory()
         try:
+            bind_obj = db.get_bind()
+        finally:
+            try:
+                db.close()
+            except Exception as close_exc:
+                logger.debug("dl2 预热关闭探针会话失败: %s", close_exc)
+        try:
             from app.services import dl2_redirect as _dl2
-            _, state, _, _ = _dl2.resolve_for_redirect(
-                db,
+
+            # M-10: 通过 resolve_for_redirect_in_fresh_session 短会话解耦，严禁预热线程持 DB 会话跨云端 HTTP
+            _, state, _, _ = _dl2.resolve_for_redirect_in_fresh_session(
+                bind_obj,
                 drive_key,
                 raw_path,
                 nocache=False,
@@ -116,11 +126,6 @@ def prewarm_dl2_targets_sync(
                     warmed += 1
         except Exception as exc:
             logger.debug("dl2 预热跳过 drive=%s path=%s err=%s", drive_key, raw_path[:120], _format_exc(exc))
-        finally:
-            try:
-                db.close()
-            except Exception as close_exc:
-                logger.debug("dl2 预热关闭会话失败: %s", close_exc)
 
     workers = max(1, min(int(max_workers or 2), 2))
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="dl2-prewarm") as pool:
@@ -249,12 +254,14 @@ def find_next_episode_path(db: Session, *, account_id: int, drive_key: str, clea
     parent_dir = matched_full.rsplit("/", 1)[0]
     if not parent_dir:
         return None
-    prefix_like = f"{parent_dir}/%"
+    from app.services.drive_account_lsdir_cache import _escape_like
+
+    prefix_like = f"{_escape_like(parent_dir)}/%"
     sibling_rows = db.execute(
         select(DriveAccountLsdirCache.full_path).where(
             DriveAccountLsdirCache.account_id == int(account_id),
             DriveAccountLsdirCache.is_dir.is_(False),
-            DriveAccountLsdirCache.full_path.like(prefix_like),
+            DriveAccountLsdirCache.full_path.like(prefix_like, escape="\\"),
         )
     ).scalars().all()
     direct_videos: list[str] = []
@@ -308,16 +315,30 @@ def schedule_next_episode_prewarm(
                 _NEXT_EP_RECENT.pop(k, None)
 
     def _worker() -> None:
-        from app.db.session import SessionLocal
+        from app.db.session import SessionLocal, engine as db_engine
 
+        nxt_path: str | None = None
+        bind_obj: Any = db_engine
         db = SessionLocal()
         try:
+            bind_obj = db.get_bind() or db_engine
             nxt_path = find_next_episode_path(db, account_id=account_id, drive_key=drive_key, clean_path=clean_path)
-            if not nxt_path:
-                return
+        except Exception as exc:
+            logger.debug("dl2 下一集查找跳过 drive=%s cur=%s err=%s", drive_key, clean_path[:80], _format_exc(exc))
+            return
+        finally:
+            try:
+                db.close()
+            except Exception as close_exc:
+                logger.debug("dl2 下一集预热关闭会话失败: %s", close_exc)
+        if not nxt_path:
+            return
+        try:
             from app.services import dl2_redirect as _dl2
-            _dl2.resolve_for_redirect(
-                db,
+
+            # M-10: 查找完下一集即刻释放 DB 连接，再用短会话解耦解析直链
+            _dl2.resolve_for_redirect_in_fresh_session(
+                bind_obj,
                 drive_key,
                 nxt_path,
                 user_agent=user_agent,
@@ -329,11 +350,6 @@ def schedule_next_episode_prewarm(
             logger.debug("dl2 下一集自动预热成功 drive=%s cur=%s next=%s", drive_key, clean_path[:80], nxt_path[:80])
         except Exception as exc:
             logger.debug("dl2 下一集自动预热跳过 drive=%s cur=%s err=%s", drive_key, clean_path[:80], _format_exc(exc))
-        finally:
-            try:
-                db.close()
-            except Exception as close_exc:
-                logger.debug("dl2 下一集预热关闭会话失败: %s", close_exc)
 
     from app.services.background_jobs import background_job_manager
 

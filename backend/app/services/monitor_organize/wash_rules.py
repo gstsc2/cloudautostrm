@@ -100,7 +100,7 @@ def _normalize_order(raw: Any, valid: tuple[str, ...]) -> list[str]:
 def _safe_nonneg_int(raw: Any, *, cap: int = 1024 * 1024) -> int:
     try:
         val = int(float(raw or 0))
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         logger.debug("wash_rules ignore non-int size value raw=%r err=%s", raw, exc)
         return 0
     return max(0, min(cap, val))

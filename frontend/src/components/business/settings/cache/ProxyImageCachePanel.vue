@@ -3,11 +3,17 @@ import { computed, ref } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { RefreshCw, Eraser, Trash2, Loader2 } from 'lucide-vue-next'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
+import { TASK_WRITE } from '@/constants/permissions'
+import { useAuthStore } from '@/stores/auth'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { clearProxyImageCache, fetchProxyImageCacheStats, purgeProxyImageCache } from '@/api/proxyImageCache'
 
 const { toast } = useToast()
+const { confirm: confirmDialog } = useConfirmDialog()
+const auth = useAuthStore()
+const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const queryClient = useQueryClient()
 
 const { data: stats, isLoading, isFetching, refetch } = useQuery({
@@ -50,7 +56,13 @@ async function handlePurge() {
 }
 
 async function handleClear() {
-  if (!confirm('确认清空代理图片缓存目录？此操作不可恢复。')) return
+  const ok = await confirmDialog({
+    title: '确认清空代理图片缓存目录？',
+    description: '将清空本地已缓存的海报与剧照图片，后续访问会自动重新拉取。',
+    confirmText: '确认清空',
+    variant: 'destructive',
+  })
+  if (!ok) return
   clearing.value = true
   try {
     const out = await clearProxyImageCache()
@@ -127,7 +139,7 @@ const rows = computed(() => {
       </div>
 
       <!-- Actions -->
-      <div class="flex flex-wrap justify-end gap-2">
+      <div v-if="canWrite" class="flex flex-wrap justify-end gap-2">
         <Button variant="outline" size="sm" :disabled="purging" @click="handlePurge">
           <Loader2 v-if="purging" class="mr-1 h-3.5 w-3.5 animate-spin" />
           <Eraser v-else class="mr-1 h-3.5 w-3.5" />

@@ -22,6 +22,8 @@ import {
   type PluginMarketSource,
 } from '@/api/extensions'
 import { useToast } from '@/composables/useToast'
+import { PLUGIN_WRITE } from '@/constants/permissions'
+import { useAuthStore } from '@/stores/auth'
 import { PLUGIN_CATEGORIES, type PluginTriggerType } from '@/types/extensions'
 
 const props = defineProps<{
@@ -38,6 +40,8 @@ const emit = defineEmits<{
 }>()
 
 const { toast } = useToast()
+const auth = useAuthStore()
+const canWritePlugin = computed(() => auth.permissions.includes(PLUGIN_WRITE))
 
 const MARKET_TRIGGER_LABELS: Record<PluginTriggerType, { label: string; cls: string }> = {
   cas: { label: '追剧转存', cls: 'bg-sky-500/12 text-sky-700 dark:text-sky-300' },
@@ -236,7 +240,7 @@ async function handleAIGenerate() {
     aiResult.value = res
     aiEditableCode.value = res.code
     if (res.ok) {
-      toast.success(res.repaired ? 'AI 已自动修复并通过 AST 安全审计与沙箱干跑' : '生成完成，已通过 AST 安全审计与沙箱干跑')
+      toast.success(res.repaired ? 'AI 已自动修复并通过安全检查与试运行验证' : '生成完成，已通过安全检查与试运行验证')
     } else {
       toast.info('代码已生成但未完全通过校验，可查看下方原因或手动微调')
     }
@@ -258,7 +262,7 @@ async function handleInstallAICode() {
       overwrite: true,
     })
     toast.success(`AI 插件 ${res.plugin_key} 已安装（默认禁用）`, {
-      description: '已通过 5 层 AST 审计与加载测试，请配置参数后手动启用。',
+      description: '已通过静态代码安全检查与加载测试，请配置参数后手动启用。',
     })
     emit('update:aiModalOpen', false)
     emit('installed')
@@ -392,7 +396,7 @@ async function handleInstallAICode() {
             <div class="flex flex-wrap gap-1">
               <span v-for="t in item.tags" :key="t" class="text-[10px] text-[hsl(var(--muted-foreground))]">#{{ t }}</span>
             </div>
-            <Button size="sm" class="h-7 text-xs" @click="openInstallPreview(item)">
+            <Button v-if="canWritePlugin" size="sm" class="h-7 text-xs" @click="openInstallPreview(item)">
               <Download class="mr-1 h-3.5 w-3.5" />
               {{ item.has_update ? '审计并更新' : item.installed ? '重装/查看' : '审计并安装' }}
             </Button>
@@ -419,7 +423,7 @@ async function handleInstallAICode() {
         <div class="flex-1 space-y-3 overflow-y-auto p-5 text-xs">
           <div v-if="previewLoading" class="flex items-center justify-center py-10 text-[hsl(var(--muted-foreground))]">
             <Loader2 class="mr-2 h-4 w-4 animate-spin" />
-            正在拉取源码并执行 5 层 AST 安全扫描...
+            正在拉取源码并执行静态代码安全检查...
           </div>
           <template v-else-if="previewResult">
             <div
@@ -429,7 +433,7 @@ async function handleInstallAICode() {
               <div class="flex items-center gap-1.5 font-semibold">
                 <CheckCircle2 v-if="previewResult.inspect.ok" class="h-4 w-4 text-emerald-600" />
                 <ShieldAlert v-else class="h-4 w-4 text-red-500" />
-                <span>{{ previewResult.inspect.ok ? 'AST 安全审计通过（无高危系统调用）' : 'AST 安全审计未通过' }}</span>
+                <span>{{ previewResult.inspect.ok ? '静态安全检查通过（无高危系统调用）' : '静态安全检查未通过' }}</span>
               </div>
               <div class="flex flex-wrap gap-2 text-[11px] text-[hsl(var(--muted-foreground))]">
                 <span>类名：<code>{{ previewResult.inspect.class_name || '-' }}</code></span>
@@ -503,13 +507,13 @@ async function handleInstallAICode() {
               <Input v-model="src.proxy_prefix" placeholder="国内加速代理前缀（可选，如 https://gh-proxy.com）" class="h-8 text-xs" />
             </div>
           </div>
-          <Button variant="outline" size="sm" @click="addEmptySource">
+          <Button v-if="canWritePlugin" variant="outline" size="sm" @click="addEmptySource">
             <Plus class="mr-1 h-3.5 w-3.5" /> 添加 GitHub 插件源
           </Button>
         </div>
         <div class="flex items-center justify-end gap-2 border-t border-[hsl(var(--border))] px-5 py-3">
           <Button variant="outline" size="sm" @click="emit('update:sourcesModalOpen', false)">取消</Button>
-          <Button size="sm" :disabled="sourcesSaving" @click="handleSaveSources">
+          <Button size="sm" :disabled="!canWritePlugin || sourcesSaving" @click="handleSaveSources">
             <Loader2 v-if="sourcesSaving" class="mr-1 h-3.5 w-3.5 animate-spin" />
             保存插件源
           </Button>
@@ -574,10 +578,10 @@ async function handleInstallAICode() {
           </div>
 
           <div class="flex justify-end">
-            <Button size="sm" :disabled="aiGenerating || aiPrompt.trim().length < 4" @click="handleAIGenerate">
+            <Button size="sm" :disabled="!canWritePlugin || aiGenerating || aiPrompt.trim().length < 4" @click="handleAIGenerate">
               <Loader2 v-if="aiGenerating" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
               <Sparkles v-else class="mr-1.5 h-3.5 w-3.5" />
-              {{ aiGenerating ? '正在生成并执行 AST + 沙箱干跑...' : '生成并自动安全验证' }}
+              {{ aiGenerating ? '正在生成并执行安全检查与试运行...' : '生成并自动安全验证' }}
             </Button>
           </div>
 
@@ -590,7 +594,7 @@ async function handleInstallAICode() {
                 <div class="flex items-center gap-1.5 font-semibold">
                   <CheckCircle2 v-if="aiResult.ok" class="h-4 w-4 text-emerald-600" />
                   <ShieldAlert v-else class="h-4 w-4 text-amber-600" />
-                  <span>{{ aiResult.ok ? 'AST 审计 + 沙箱实例化干跑全部通过' : '生成完成，存在待修正告警' }}</span>
+                  <span>{{ aiResult.ok ? '安全检查与沙箱试运行全部通过' : '生成完成，存在待修正告警' }}</span>
                   <Badge v-if="aiResult.repaired" variant="secondary" class="text-[10px]">已自动自修复 1 轮</Badge>
                 </div>
                 <span class="font-mono text-[11px] text-[hsl(var(--muted-foreground))]">{{ aiResult.filename }}</span>
@@ -615,7 +619,7 @@ async function handleInstallAICode() {
           <Button
             v-if="aiResult"
             size="sm"
-            :disabled="aiInstalling || !aiEditableCode.trim()"
+            :disabled="!canWritePlugin || aiInstalling || !aiEditableCode.trim()"
             @click="handleInstallAICode"
           >
             <Loader2 v-if="aiInstalling" class="mr-1 h-3.5 w-3.5 animate-spin" />

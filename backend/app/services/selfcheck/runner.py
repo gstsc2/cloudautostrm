@@ -253,7 +253,9 @@ def _execute_selfcheck(
                 },
             )
 
-            def _invoke(fn=runner_fn, r=rem):
+            def _invoke(fn=runner_fn, r=rem, name=step_name):
+                if name == "data.strm_prefix":
+                    return sc_checks.check_data_strm(None)
                 with SessionLocal() as s:
                     return fn(s, r)
 

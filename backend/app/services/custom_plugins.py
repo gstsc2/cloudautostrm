@@ -135,6 +135,26 @@ _FORBIDDEN_DUNDER_ATTRS = frozenset({
     "__code__",
     "__loader__",
 })
+# B-12: 封禁非 dunder 栈帧/生成器/协程/追踪/代码对象逃逸属性与高危日志写盘处理器
+_FORBIDDEN_FRAME_ATTR_PREFIXES: tuple[str, ...] = ("gi_", "cr_", "ag_", "f_", "tb_", "co_")
+_FORBIDDEN_SUBMODULE_IMPORTS: frozenset[str] = frozenset({"logging.handlers", "logging.config"})
+_FORBIDDEN_LOGGING_SYMBOLS: frozenset[str] = frozenset({
+    "FileHandler",
+    "RotatingFileHandler",
+    "TimedRotatingFileHandler",
+    "WatchedFileHandler",
+    "SysLogHandler",
+    "HTTPHandler",
+    "SocketHandler",
+    "DatagramHandler",
+    "SMTPHandler",
+    "NTEventLogHandler",
+    "basicConfig",
+    "fileConfig",
+    "dictConfig",
+    "listen",
+})
+_FORBIDDEN_IMPORT_SYMBOLS: frozenset[str] = frozenset({"Formatter"}) | _FORBIDDEN_LOGGING_SYMBOLS | _FORBIDDEN_NAMES
 
 # 运行时防护：有界线程池 + 滑动窗口频控 + 连续失败自动熔断 + 上传频控
 _CUSTOM_EXEC_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="custom-plugin")
@@ -360,7 +380,10 @@ def run_custom_plugin_safely(
         future.cancel()
         err_msg = f"执行 {hook_name} 超过 {eff_timeout:.0f}s 超时上限，已中止等待"
     except Exception as exc:
-        err_msg = f"执行 {hook_name} 异常：{type(exc).__name__}: {exc}"
+        from app.core.net_safety import mask_secrets, scrub_sensitive_text
+
+        safe_err = mask_secrets(scrub_sensitive_text(str(exc), max_len=240))
+        err_msg = f"执行 {hook_name} 异常：{type(exc).__name__}: {safe_err}"
 
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     tripped = False
@@ -477,6 +500,11 @@ def load_custom_plugin_module(kind: PluginKind, module_name: str, file_path: Pat
     if spec is None or spec.loader is None:
         raise ImportError(f"无法为自定义插件构建模块加载器：{file_path.name}")
     module = importlib.util.module_from_spec(spec)
+    from app.core.net_safety import mask_secrets, safe_http_request
+
+    # B-12: 向自定义插件模块注入安全出网与日志脱敏原语
+    setattr(module, "safe_http_request", safe_http_request)
+    setattr(module, "mask_secrets", mask_secrets)
     sys.modules[sys_name] = module
     try:
         spec.loader.exec_module(module)
@@ -534,7 +562,7 @@ def _scan_ast_security(tree: ast.AST) -> list[str]:
                 root = full_name.split(".", 1)[0]
                 as_name = alias.asname or root
                 alias_to_mod[as_name] = root
-                if root in _FORBIDDEN_IMPORTS:
+                if root in _FORBIDDEN_IMPORTS or full_name in _FORBIDDEN_SUBMODULE_IMPORTS:
                     violations.append(f"第 {node.lineno} 行：禁止导入高危或内部模块 `{full_name}`")
                 elif root not in _ALLOWED_IMPORTS and full_name not in _ALLOWED_SUBMODULE_IMPORTS:
                     violations.append(
@@ -546,7 +574,7 @@ def _scan_ast_security(tree: ast.AST) -> list[str]:
                 continue
             full_mod = str(node.module or "").strip()
             root = full_mod.split(".", 1)[0]
-            if root in _FORBIDDEN_IMPORTS:
+            if root in _FORBIDDEN_IMPORTS or full_mod in _FORBIDDEN_SUBMODULE_IMPORTS:
                 violations.append(f"第 {node.lineno} 行：禁止从高危或内部模块 `{full_mod}` 导入")
             elif root not in _ALLOWED_IMPORTS and full_mod not in _ALLOWED_SUBMODULE_IMPORTS:
                 # 允许 `from urllib import parse`，禁止 `from urllib import request`
@@ -555,19 +583,30 @@ def _scan_ast_security(tree: ast.AST) -> list[str]:
                         f"第 {node.lineno} 行：模块 `{full_mod}` 不在安全允许导入白名单内"
                     )
             for alias in node.names:
-                if alias.name == "*":
+                orig_name = str(alias.name or "").strip()
+                if orig_name == "*":
                     violations.append(f"第 {node.lineno} 行：禁止使用 `from {full_mod} import *`")
-                if root in _FORBIDDEN_ATTR_CALLS and alias.name in _FORBIDDEN_ATTR_CALLS[root]:
-                    violations.append(f"第 {node.lineno} 行：禁止导入高危函数 `{root}.{alias.name}`")
+                if orig_name in _FORBIDDEN_IMPORT_SYMBOLS:
+                    violations.append(f"第 {node.lineno} 行：禁止从 `{full_mod}` 导入高危符号 `{orig_name}`")
+                if root == "logging" and orig_name in ("handlers", "config"):
+                    violations.append(f"第 {node.lineno} 行：禁止从 `logging` 导入高危子模块 `{orig_name}`")
+                if root in _FORBIDDEN_ATTR_CALLS and orig_name in _FORBIDDEN_ATTR_CALLS[root]:
+                    violations.append(f"第 {node.lineno} 行：禁止导入高危函数 `{root}.{orig_name}`")
         elif isinstance(node, ast.Attribute):
             if (node.attr.startswith("__") and node.attr.endswith("__")) or node.attr in _FORBIDDEN_DUNDER_ATTRS:
                 violations.append(f"第 {node.lineno} 行：禁止访问双下划线内部属性 `{node.attr}`")
+            elif any(node.attr.startswith(pfx) for pfx in _FORBIDDEN_FRAME_ATTR_PREFIXES):
+                violations.append(f"第 {node.lineno} 行：禁止访问栈帧/生成器/协程/代码对象属性 `{node.attr}`")
             elif node.attr in {"os", "sys", "shutil", "subprocess", "modules", "builtins", "importlib", "popen", "system"}:
                 violations.append(f"第 {node.lineno} 行：禁止通过模块间接属性访问高危模块/成员 `{node.attr}`")
             elif node.attr in {"format", "format_map"}:
                 violations.append(f"第 {node.lineno} 行：禁止调用 `{node.attr}()` 格式化属性遍历，请改用 f-string")
+            elif node.attr == "Formatter" or node.attr in _FORBIDDEN_LOGGING_SYMBOLS:
+                violations.append(f"第 {node.lineno} 行：禁止访问高危格式化器或日志处理器 `{node.attr}`")
+            elif isinstance(node.value, ast.Name) and alias_to_mod.get(node.value.id, node.value.id) == "logging" and node.attr in {"handlers", "config"}:
+                violations.append(f"第 {node.lineno} 行：禁止访问 `logging.{node.attr}`")
         elif isinstance(node, ast.Name):
-            if node.id in _FORBIDDEN_NAMES or node.id == "Formatter":
+            if node.id in _FORBIDDEN_NAMES or node.id == "Formatter" or node.id in _FORBIDDEN_LOGGING_SYMBOLS:
                 violations.append(f"第 {node.lineno} 行：禁止引用危险内建或反射标识符 `{node.id}`")
         elif isinstance(node, ast.While):
             if _is_infinite_while_test(node.test):
@@ -862,8 +901,11 @@ def dry_run_custom_plugin(
             "error": msg,
         }
     except Exception as exc:
+        from app.core.net_safety import mask_secrets, scrub_sensitive_text
+
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
-        msg = f"干跑失败：{type(exc).__name__}: {exc}"
+        safe_err = mask_secrets(scrub_sensitive_text(str(exc), max_len=240))
+        msg = f"干跑失败：{type(exc).__name__}: {safe_err}"
         _append_exec_history(row.plugin_key, hook="dry_run", ok=False, duration_ms=elapsed_ms, message=msg)
         return {
             "ok": False,

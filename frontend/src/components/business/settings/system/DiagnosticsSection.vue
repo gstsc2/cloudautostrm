@@ -7,6 +7,7 @@ import {
   Layers,
   Loader2,
   Lock,
+  Network,
   RefreshCw,
   ShieldAlert,
   Stethoscope,
@@ -34,12 +35,19 @@ import {
   type DiagnosticStatus,
 } from '@/api/diagnostics'
 import { useToast } from '@/composables/useToast'
+import { AUDIT_READ, USER_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatBytes } from '@/lib/capacity'
+import { useAuthStore } from '@/stores/auth'
 
 const { toast } = useToast()
+const auth = useAuthStore()
+const canReadAudit = computed(() => auth.permissions.includes(AUDIT_READ))
+const canWriteUser = computed(() => auth.permissions.includes(USER_WRITE))
 
 const loading = ref(true)
+const refreshing = ref(false)
+const lastUpdatedAt = ref('')
 const toggling = ref(false)
 const downloading = ref(false)
 const clearing = ref(false)
@@ -60,6 +68,7 @@ const bgJobs = computed(() => status.value?.background_jobs ?? null)
 const postIngest = computed(() => status.value?.post_ingest ?? null)
 const outboundProbes = computed(() => status.value?.outbound_probes ?? null)
 const dl2Playback = computed(() => status.value?.dl2_playback ?? null)
+const edgeGateway = computed(() => status.value?.edge_gateway ?? null)
 
 const bgNamespaceEntries = computed(() => {
   const nsMap = bgJobs.value?.namespaces ?? {}
@@ -95,19 +104,41 @@ const openCircuitCount = computed(
     ).length,
 )
 
-async function loadStatus() {
+function formatClockNow(): string {
+  const d = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+async function loadStatus(manual = false) {
+  if (!canReadAudit.value) {
+    loading.value = false
+    return
+  }
+  if (refreshing.value) return
+  refreshing.value = true
   loading.value = true
+  const startedAt = Date.now()
   try {
     status.value = await fetchDiagnosticStatus()
+    lastUpdatedAt.value = formatClockNow()
+    if (manual) {
+      const waitMs = Math.max(0, 320 - (Date.now() - startedAt))
+      if (waitMs > 0) {
+        await new Promise((resolve) => window.setTimeout(resolve, waitMs))
+      }
+      toast.success(`诊断状态已刷新（${lastUpdatedAt.value}）`)
+    }
   } catch (err) {
     toast.error(extractErrorMessage(err, '获取诊断状态失败'))
   } finally {
     loading.value = false
+    refreshing.value = false
   }
 }
 
 async function handleToggle(nextVal: boolean) {
-  if (toggling.value) return
+  if (!canWriteUser.value || toggling.value) return
   toggling.value = true
   try {
     status.value = await updateDiagnosticMode(nextVal)
@@ -121,7 +152,7 @@ async function handleToggle(nextVal: boolean) {
 }
 
 async function handleDownloadBundle() {
-  if (downloading.value) return
+  if (!canWriteUser.value || downloading.value) return
   downloading.value = true
   try {
     const { blob, filename } = await downloadDiagnosticBundle()
@@ -143,7 +174,7 @@ async function handleDownloadBundle() {
 }
 
 async function handleConfirmClear() {
-  if (clearing.value) return
+  if (!canWriteUser.value || clearing.value) return
   clearing.value = true
   try {
     const res = await clearDiagnosticLogs()
@@ -171,10 +202,15 @@ onMounted(() => {
       :icon="Stethoscope"
     >
       <template #actions>
-        <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" :disabled="loading" @click="loadStatus">
-          <RefreshCw class="mr-1 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
-          刷新
-        </Button>
+        <div class="flex items-center gap-2">
+          <span v-if="lastUpdatedAt" class="hidden text-[11px] font-mono text-[hsl(var(--muted-foreground))] sm:inline">
+            更新于 {{ lastUpdatedAt }}
+          </span>
+          <Button variant="ghost" size="sm" class="h-7 px-2 text-xs cursor-pointer" :disabled="refreshing" @click="loadStatus(true)">
+            <RefreshCw class="mr-1 h-3.5 w-3.5" :class="refreshing ? 'animate-spin' : ''" />
+            {{ refreshing ? '刷新中...' : '刷新全部诊断' }}
+          </Button>
+        </div>
       </template>
 
       <div class="space-y-4">
@@ -182,7 +218,7 @@ onMounted(() => {
           <div class="flex items-center gap-3">
             <ToggleSwitch
               :model-value="Boolean(status?.enabled)"
-              :disabled="loading || toggling"
+              :disabled="!canWriteUser || loading || toggling"
               @update:model-value="handleToggle"
             />
             <div class="flex items-center gap-2">
@@ -234,17 +270,13 @@ onMounted(() => {
     <!-- 卡片 2：实时账号/目录写协调锁 -->
     <SettingCard
       title="实时写入协调锁"
-      description="实时查看当前正持有云盘/本地目录写锁的后台任务，排查偶发 409 ACCOUNT_WRITE_BUSY 时可快速定位占锁来源与目录。"
+      description="实时查看当前正在写入云盘或本地目录的后台任务，排查并发写入冲突时可快速定位占用来源与目录。"
       :icon="Lock"
     >
       <template #actions>
         <Badge :variant="activeWrites.length > 0 ? 'default' : 'outline'" class="text-[10px]">
           {{ activeWrites.length > 0 ? `${activeWrites.length} 项写入中` : '空闲' }}
         </Badge>
-        <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" :disabled="loading" @click="loadStatus">
-          <RefreshCw class="mr-1 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
-          刷新
-        </Button>
       </template>
 
       <div v-if="activeWrites.length > 0" class="space-y-2">
@@ -289,23 +321,17 @@ onMounted(() => {
     <!-- 卡片 2.5：P1 后台异步作业与后处理队列 -->
     <SettingCard
       title="后台异步作业与后处理队列"
-      description="统一监控 BackgroundJobManager 全局作业池、分域命名空间并发配额、轻任务短池与 PostIngest 6 阶段防抖聚合管线。"
+      description="统一查看全局后台任务池、各模块并发占用与入库后处理流水线（STRM / 字幕 / NFO / 刷库）的实时运行状态。"
       :icon="Layers"
     >
       <template #actions>
-        <div class="flex items-center gap-1.5">
-          <Badge :variant="(bgJobs?.active_total ?? 0) > 0 ? 'default' : 'outline'" class="text-[10px]">
-            {{
-              (bgJobs?.active_total ?? 0) > 0
-                ? `运行 ${bgJobs?.running_total ?? 0} · 排队 ${bgJobs?.queued_total ?? 0}`
-                : '队列空闲'
-            }}
-          </Badge>
-          <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" :disabled="loading" @click="loadStatus">
-            <RefreshCw class="mr-1 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
-            刷新
-          </Button>
-        </div>
+        <Badge :variant="(bgJobs?.active_total ?? 0) > 0 ? 'default' : 'outline'" class="text-[10px]">
+          {{
+            (bgJobs?.active_total ?? 0) > 0
+              ? `运行 ${bgJobs?.running_total ?? 0} · 排队 ${bgJobs?.queued_total ?? 0}`
+              : '队列空闲'
+          }}
+        </Badge>
       </template>
 
       <div class="space-y-3 text-xs">
@@ -365,7 +391,7 @@ onMounted(() => {
 
         <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.22)] px-3.5 py-2.5 space-y-1.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <span class="font-medium text-[hsl(var(--foreground))]">PostIngest 入库后处理管线（6 阶段 DAG）</span>
+            <span class="font-medium text-[hsl(var(--foreground))]">入库后处理流水线（6 阶段自动防抖）</span>
             <Badge
               :variant="postIngest?.running_stage ? 'default' : 'outline'"
               class="text-[10px] font-mono"
@@ -394,28 +420,22 @@ onMounted(() => {
     <!-- 卡片 2.6：P2 外部探测与熔断冷却 -->
     <SettingCard
       title="外部探测与熔断冷却"
-      description="统一展示 OutboundProbeCoordinator 跨模块 Single-Flight 合并命中、分域并发限流与各外部源熔断冷却状态。"
+      description="统一展示外部搜源/TMDB 请求的同参合并去重命中、分域并发限流与各外部源熔断冷却状态。"
       :icon="ShieldAlert"
     >
       <template #actions>
-        <div class="flex items-center gap-1.5">
-          <Badge
-            :variant="openCircuitCount > 0 ? 'destructive' : 'outline'"
-            class="text-[10px]"
-          >
-            {{ openCircuitCount > 0 ? `${openCircuitCount} 源熔断冷却中` : '全部通道正常' }}
-          </Badge>
-          <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" :disabled="loading" @click="loadStatus">
-            <RefreshCw class="mr-1 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
-            刷新
-          </Button>
-        </div>
+        <Badge
+          :variant="openCircuitCount > 0 ? 'destructive' : 'outline'"
+          class="text-[10px]"
+        >
+          {{ openCircuitCount > 0 ? `${openCircuitCount} 源熔断冷却中` : '全部通道正常' }}
+        </Badge>
       </template>
 
       <div class="space-y-3 text-xs">
         <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
           <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
-            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">Single-Flight 命中</div>
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">同请求去重命中</div>
             <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
               {{ outboundProbes?.single_flight_hits ?? 0 }}
             </div>
@@ -568,6 +588,77 @@ onMounted(() => {
       </div>
     </SettingCard>
 
+    <!-- 卡片 2.9：外部边缘网关实时遥测（支持双进程 :8000 / :8001 自动聚合） -->
+    <SettingCard
+      v-if="edgeGateway"
+      title="外部边缘网关运行时遥测"
+      description="实时汇总外部边缘节点的直链解析、心跳上报、签名鉴权拦截、防重放缓存与失效通知投递统计。"
+      :icon="Network"
+    >
+      <template #actions>
+        <Badge
+          :variant="(edgeGateway.webhooks_failed ?? 0) > 0 || (edgeGateway.auth_failures ?? 0) > 0 ? 'destructive' : 'outline'"
+          class="text-[10px] font-mono"
+        >
+          {{
+            (edgeGateway.resolves_total ?? 0) + (edgeGateway.heartbeats_total ?? 0) + (edgeGateway.webhooks_sent ?? 0) > 0
+              ? '已接入流量'
+              : '待接入'
+          }}
+        </Badge>
+      </template>
+
+      <div class="space-y-2.5 text-xs">
+        <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">直链解析 / 失败 / 限流</div>
+            <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
+              {{ edgeGateway.resolves_total ?? 0 }} /
+              <span :class="(edgeGateway.resolves_failed ?? 0) > 0 ? 'text-rose-600 dark:text-rose-400' : ''">
+                {{ edgeGateway.resolves_failed ?? 0 }}
+              </span>
+              <span
+                v-if="(edgeGateway.rate_limited_total ?? 0) > 0"
+                class="text-amber-600 dark:text-amber-400"
+              >
+                / {{ edgeGateway.rate_limited_total }}
+              </span>
+            </div>
+          </div>
+          <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">心跳上报 / 鉴权拦截</div>
+            <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
+              {{ edgeGateway.heartbeats_total ?? 0 }} /
+              <span :class="(edgeGateway.auth_failures ?? 0) > 0 ? 'text-amber-600 dark:text-amber-400' : ''">
+                {{ edgeGateway.auth_failures ?? 0 }}
+              </span>
+            </div>
+          </div>
+          <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">Webhook 成功 / 失败</div>
+            <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
+              {{ edgeGateway.webhooks_sent ?? 0 }} /
+              <span :class="(edgeGateway.webhooks_failed ?? 0) > 0 ? 'text-rose-600 dark:text-rose-400' : ''">
+                {{ edgeGateway.webhooks_failed ?? 0 }}
+              </span>
+            </div>
+          </div>
+          <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">防重放缓存 / 活跃配对码</div>
+            <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
+              {{ edgeGateway.nonce_cache_size ?? 0 }} / {{ edgeGateway.active_pair_codes ?? 0 }}
+            </div>
+          </div>
+        </div>
+        <div
+          v-if="edgeGateway.last_webhook_error"
+          class="rounded-xl border border-rose-500/35 bg-rose-500/8 px-3 py-2 text-[11px] text-rose-600 dark:text-rose-400"
+        >
+          最近 Webhook 失败摘要：{{ edgeGateway.last_webhook_error }}
+        </div>
+      </div>
+    </SettingCard>
+
     <!-- 卡片 3：一键收集并下载诊断包 -->
     <SettingCard
       title="一键收集并下载诊断包"
@@ -585,7 +676,7 @@ onMounted(() => {
           <Button
             type="button"
             size="sm"
-            :disabled="downloading"
+            :disabled="!canWriteUser || downloading"
             @click="handleDownloadBundle"
           >
             <Loader2 v-if="downloading" class="mr-1.5 h-4 w-4 animate-spin" />
@@ -597,7 +688,7 @@ onMounted(() => {
             variant="outline"
             size="sm"
             class="text-rose-600 hover:bg-rose-500/10 hover:text-rose-600 dark:text-rose-400"
-            :disabled="clearing || !(status?.collected_files)"
+            :disabled="!canWriteUser || clearing || !(status?.collected_files)"
             @click="confirmClearOpen = true"
           >
             <Loader2 v-if="clearing" class="mr-1.5 h-4 w-4 animate-spin" />

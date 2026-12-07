@@ -50,7 +50,7 @@ const confirm = useConfirm()
 const KIND_META: Record<string, { label: string; pill: string }> = {
   emby: { label: 'Emby / Jellyfin', pill: 'pill--accent' },
   plex: { label: 'Plex', pill: 'pill--warning' },
-  fnv: { label: 'fnv', pill: 'pill--teal' },
+  fnv: { label: '飞牛影视', pill: 'pill--teal' },
 }
 
 const targets = ref<MediaTargetItem[]>([])
@@ -245,16 +245,16 @@ onMounted(loadTargets)
         </p>
       </div>
       <div v-else class="overflow-x-auto">
-        <table class="mp-table-lg w-full text-sm">
-          <thead class="bg-[hsl(var(--muted))]/60 text-xs uppercase tracking-wide text-[hsl(var(--muted-foreground))]">
+        <table class="mp-table w-full text-xs">
+          <thead class="bg-[hsl(var(--muted))]/60 text-[11px] uppercase tracking-wide text-[hsl(var(--muted-foreground))]">
             <tr>
-              <th class="px-3 py-2.5 text-left font-medium">名称</th>
-              <th class="px-3 py-2.5 text-left font-medium">类型</th>
-              <th class="px-3 py-2.5 text-left font-medium">地址</th>
-              <th class="px-3 py-2.5 text-left font-medium">库 / 路径</th>
-              <th class="px-3 py-2.5 text-left font-medium">启用</th>
-              <th class="px-3 py-2.5 text-left font-medium">最近测试</th>
-              <th class="px-3 py-2.5 text-right font-medium">操作</th>
+              <th class="px-2.5 py-2 text-left font-medium">名称</th>
+              <th class="px-2.5 py-2 text-left font-medium">类型</th>
+              <th class="px-2.5 py-2 text-left font-medium">地址</th>
+              <th class="px-2.5 py-2 text-left font-medium">库 / 路径</th>
+              <th class="px-2.5 py-2 text-left font-medium">启用</th>
+              <th class="px-2.5 py-2 text-left font-medium">最近测试</th>
+              <th class="px-2.5 py-2 text-right font-medium">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -263,18 +263,18 @@ onMounted(loadTargets)
               :key="row.id"
               class="border-t border-[hsl(var(--border))] transition-colors hover:bg-[hsl(var(--muted))]/30"
             >
-              <td class="max-w-[200px] truncate px-3 py-2.5 font-medium" :title="row.name">{{ row.name }}</td>
-              <td class="px-3 py-2.5">
+              <td class="max-w-[140px] truncate px-2.5 py-2 font-medium" :title="row.name">{{ row.name }}</td>
+              <td class="whitespace-nowrap px-2.5 py-2">
                 <span class="pill" :class="kindMeta(row.kind).pill">{{ kindMeta(row.kind).label }}</span>
               </td>
               <td
-                class="max-w-[240px] truncate px-3 py-2.5 font-mono text-xs text-[hsl(var(--muted-foreground))]"
+                class="max-w-[165px] truncate px-2.5 py-2 font-mono text-[11px] text-[hsl(var(--muted-foreground))]"
                 :title="row.url"
               >
                 {{ row.url }}
               </td>
               <td
-                class="max-w-[220px] truncate px-3 py-2.5 font-mono text-xs text-[hsl(var(--muted-foreground))]"
+                class="max-w-[145px] truncate px-2.5 py-2 font-mono text-[11px] text-[hsl(var(--muted-foreground))]"
                 :title="row.library_id_or_path || ''"
               >
                 {{ row.library_id_or_path || '—' }}
@@ -282,62 +282,64 @@ onMounted(loadTargets)
                   （前缀 {{ row.path_prefix }}）
                 </span>
               </td>
-              <td class="px-3 py-2.5">
+              <td class="px-2.5 py-2">
                 <ToggleSwitch
                   :model-value="row.enabled"
                   :disabled="!canWrite || acting[row.id] === 'toggle'"
                   @update:model-value="(value: boolean) => handleToggle(row, value)"
                 />
               </td>
-              <td class="px-3 py-2.5">
-                <div class="text-xs">{{ formatTime(row.last_test_at) }}</div>
+              <td class="whitespace-nowrap px-2.5 py-2">
+                <div class="text-[11px]">{{ formatTime(row.last_test_at) }}</div>
                 <span
-                  class="pill mt-1"
+                  class="pill mt-0.5"
                   :class="row.last_test_ok === true ? 'pill--success' : row.last_test_ok === false ? 'pill--danger' : 'pill--muted'"
                 >
                   {{ row.last_test_ok === true ? '成功' : row.last_test_ok === false ? '失败' : '未测试' }}
                 </span>
-                <span v-if="row.last_error" class="pill pill--danger mt-1 ml-1" :title="row.last_error">
+                <span v-if="row.last_error" class="pill pill--danger mt-0.5 ml-1" :title="row.last_error">
                   <CircleAlert class="h-3 w-3" />
-                  最后错误
+                  错误
                 </span>
               </td>
-              <td class="px-3 py-2.5">
-                <div class="flex items-center justify-end gap-1">
+              <td class="whitespace-nowrap px-2.5 py-2">
+                <div class="flex items-center justify-end gap-0.5">
                   <Button
                     variant="ghost"
                     size="sm"
+                    class="h-7 px-2 text-xs"
                     :disabled="!canWrite || Boolean(acting[row.id])"
                     @click="handleTest(row)"
                   >
-                    <FlaskConical class="mr-1 h-3.5 w-3.5" />
+                    <FlaskConical class="mr-0.5 h-3 w-3" />
                     {{ acting[row.id] === 'test' ? '测试中…' : '测试' }}
                   </Button>
                   <Button
                     variant="ghost"
                     size="sm"
+                    class="h-7 px-2 text-xs"
                     :disabled="!canWrite || Boolean(acting[row.id])"
                     @click="handleRefresh(row)"
                   >
-                    <RefreshCw class="mr-1 h-3.5 w-3.5" :class="acting[row.id] === 'refresh' ? 'animate-spin' : ''" />
+                    <RefreshCw class="mr-0.5 h-3 w-3" :class="acting[row.id] === 'refresh' ? 'animate-spin' : ''" />
                     刷新
                   </Button>
-                  <Button variant="ghost" size="sm" @click="openLogs(row)">
-                    <ScrollText class="mr-1 h-3.5 w-3.5" />
+                  <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" @click="openLogs(row)">
+                    <ScrollText class="mr-0.5 h-3 w-3" />
                     日志
                   </Button>
-                  <Button variant="ghost" size="sm" :disabled="!canWrite" @click="openDialog(row)">
-                    <Pencil class="mr-1 h-3.5 w-3.5" />
+                  <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" :disabled="!canWrite" @click="openDialog(row)">
+                    <Pencil class="mr-0.5 h-3 w-3" />
                     编辑
                   </Button>
                   <Button
                     variant="ghost"
                     size="sm"
-                    class="text-[hsl(var(--destructive))]"
+                    class="h-7 px-2 text-xs text-[hsl(var(--destructive))]"
                     :disabled="!canWrite"
                     @click="handleDelete(row)"
                   >
-                    <Trash2 class="mr-1 h-3.5 w-3.5" />
+                    <Trash2 class="mr-0.5 h-3 w-3" />
                     删除
                   </Button>
                 </div>

@@ -22,11 +22,15 @@ import {
 import { fetchGlobalIdentifyWords, testIdentify, updateGlobalIdentifyWords } from '@/api/monitorOrganize'
 import { searchTMDB } from '@/api/media'
 import { useToast } from '@/composables/useToast'
+import { TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
+import { useAuthStore } from '@/stores/auth'
 import type { TMDBBrief } from '@/types/media'
 import type { GlobalIdentifyWordRule, GlobalIdentifyWordRuleType, IdentifyTestResult } from '@/types/monitorOrganize'
 
 const { toast } = useToast()
+const auth = useAuthStore()
+const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 
 const loading = ref(false)
 const saving = ref(false)
@@ -343,7 +347,7 @@ onMounted(() => void loadRules())
             <RefreshCw class="h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
             刷新
           </Button>
-          <Button size="sm" class="h-8 gap-1 text-xs" :disabled="saving" @click="handleSave">
+          <Button size="sm" class="h-8 gap-1 text-xs" :disabled="!canWrite || saving" @click="handleSave">
             <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
             <Save v-else class="h-3.5 w-3.5" />
             保存规则
@@ -353,7 +357,7 @@ onMounted(() => void loadRules())
 
       <!-- 快捷模板 + 可折叠语法速查 -->
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex flex-wrap items-center gap-1.5">
+        <div v-if="canWrite" class="flex flex-wrap items-center gap-1.5">
           <span class="text-xs text-[hsl(var(--muted-foreground))]">一键新增：</span>
           <Button variant="outline" size="sm" class="h-7 text-xs" @click="addRule({ rule_type: 'ignore' })">
             <Plus class="mr-1 h-3 w-3" /> 屏蔽广告词

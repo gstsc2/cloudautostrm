@@ -12,6 +12,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.net_safety import is_secret_key
 from app.models.plugin_config import PluginConfig
 from app.models.plugin_definition import PluginDefinition
 from app.services.custom_plugins import (
@@ -236,8 +237,7 @@ class PluginLoader:
 
     @staticmethod
     def _is_secret_field(key: str) -> bool:
-        key_lower = str(key).lower()
-        return any(token in key_lower for token in ('cookie', 'token', 'password', 'secret'))
+        return is_secret_key(key)
 
 
 def sync_plugin_definitions(db: Session) -> list[PluginDefinition]:

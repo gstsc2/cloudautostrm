@@ -32,9 +32,11 @@ import ThoroughDeleteDialog, { type ThoroughDeleteTarget } from '@/components/bu
 import { fetchOrganizeRecords } from '@/api/organizeHub'
 import { useAgentDrawer } from '@/composables/useAgentDrawer'
 import { useToast } from '@/composables/useToast'
+import { TASK_WRITE } from '@/constants/permissions'
 import { formatBytes } from '@/lib/capacity'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatTime } from '@/lib/monitorOrganize'
+import { useAuthStore } from '@/stores/auth'
 import type {
   OrganizeRecordItem,
   OrganizeRecordsCounts,
@@ -43,6 +45,8 @@ import type {
 
 const route = useRoute()
 const router = useRouter()
+const auth = useAuthStore()
+const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const { toast } = useToast()
 const { openDrawer: openAgentDrawer } = useAgentDrawer()
 
@@ -579,7 +583,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <div class="flex shrink-0 items-center gap-1.5">
+            <div v-if="canWrite" class="flex shrink-0 items-center gap-1.5">
               <Button variant="outline" size="sm" class="h-7.5 rounded-xl px-2.5 text-xs" @click="openBatchManualOrganize(w.sample_items)">
                 <Wand2 class="mr-1 h-3 w-3" />
                 整部重整
@@ -741,6 +745,7 @@ onBeforeUnmount(() => {
                     <span>AI</span>
                   </button>
                   <button
+                    v-if="canWrite"
                     type="button"
                     class="inline-flex h-7 items-center gap-1 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 text-[11px] font-medium text-[hsl(var(--foreground)/0.9)] transition hover:border-[hsl(var(--foreground)/0.3)] hover:bg-[hsl(var(--accent))] cursor-pointer"
                     @click="openManualOrganizeForRecord(rec)"
@@ -749,6 +754,7 @@ onBeforeUnmount(() => {
                     <span>重整</span>
                   </button>
                   <button
+                    v-if="canWrite"
                     type="button"
                     class="inline-flex h-7 items-center gap-1 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 text-[11px] font-medium text-rose-500 transition hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-600 cursor-pointer"
                     @click="openDeleteForIds([rec.record_id], rec.title)"
@@ -775,11 +781,11 @@ onBeforeUnmount(() => {
                       <Sparkles class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
                       AI 助手整理
                     </button>
-                    <button type="button" class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-[hsl(var(--accent))]" @click="openManualOrganizeForRecord(rec)">
+                    <button v-if="canWrite" type="button" class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-[hsl(var(--accent))]" @click="openManualOrganizeForRecord(rec)">
                       <Wand2 class="h-3.5 w-3.5" />
                       重新整理
                     </button>
-                    <button type="button" class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-rose-500 hover:bg-rose-500/10" @click="openDeleteForIds([rec.record_id], rec.title)">
+                    <button v-if="canWrite" type="button" class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-rose-500 hover:bg-rose-500/10" @click="openDeleteForIds([rec.record_id], rec.title)">
                       <Trash2 class="h-3.5 w-3.5" />
                       删除 / 防复活
                     </button>
@@ -873,7 +879,7 @@ onBeforeUnmount(() => {
 
     <!-- 底部悬浮批量操作栏 -->
     <div
-      v-if="selectedIds.length > 0"
+      v-if="canWrite && selectedIds.length > 0"
       class="fixed bottom-20 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-[hsl(var(--primary)/0.45)] bg-[hsl(var(--card)/0.95)] px-4 py-2 shadow-xl backdrop-blur-md md:bottom-6"
     >
       <span class="text-xs font-semibold text-[hsl(var(--foreground))]">已选 {{ selectedIds.length }} 项</span>

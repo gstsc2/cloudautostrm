@@ -21,7 +21,7 @@ const router = useRouter()
 function resolveSub(): EngineTab {
   const s = String(route.query.sub || route.query.section || '').toLowerCase()
   if (s === 'ai') return 'ai'
-  if (s === 'search' || s === 'resource_search') return 'search'
+  if (s === 'search' || s === 'resource_search' || s === 'hdhive') return 'search'
   return 'tmdb'
 }
 
@@ -33,6 +33,8 @@ watch(
     const s = String(route.query.sub || '').toLowerCase()
     if (s === 'tmdb' || s === 'ai' || s === 'search') {
       activeSub.value = s
+    } else if (s === 'hdhive') {
+      activeSub.value = 'search'
     } else if (route.query.section === 'ai') {
       activeSub.value = 'ai'
     } else if (route.query.section === 'resource_search') {
@@ -54,7 +56,7 @@ function selectSub(tab: EngineTab) {
     <div>
       <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">TMDB、搜源与 AI</h2>
       <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-        统一管理 TMDB 元数据与重命名模板、大模型兜底识别/看图识片，以及网盘资源搜索源（聚影 / RE0 / 盘搜 / TG / HDHive）
+        统一管理 TMDB 元数据参数、大模型兜底识别/看图识片，以及网盘资源搜索源（聚影 / RE0 / 盘搜 / TG / HDHive）
       </p>
     </div>
 

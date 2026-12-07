@@ -153,10 +153,18 @@ AUDIT_ACTIONS: dict[str, tuple[str, str]] = {
     "diagnostics.clear_logs": ("system_settings", "清理诊断日志"),
     # 外部边缘网关
     "dl2.edge.pair": ("dl302", "生成边缘网关配对码"),
+    "dl2.edge.register": ("dl302", "边缘网关配对注册"),
     "dl2.edge.create": ("dl302", "创建边缘网关节点"),
     "dl2.edge.update": ("dl302", "更新边缘网关节点"),
     "dl2.edge.rotate_secret": ("dl302", "轮换边缘网关密钥"),
     "dl2.edge.delete": ("dl302", "吊销边缘网关节点"),
+    "dl2.edge.test_webhook": ("dl302", "探测边缘节点 Webhook"),
+    "dl2.edge.invalidate_all": ("dl302", "推送边缘节点清缓存"),
+    "dl2.edge.batch_toggle": ("dl302", "批量启停边缘网关节点"),
+    # 跨平台 STRM 与本地元数据迁移
+    "dl302.strm.platform_migrate.start": ("dl302", "启动跨平台 STRM/元数据迁移"),
+    "dl302.strm.platform_migrate.pause": ("dl302", "暂停跨平台 STRM/元数据迁移"),
+    "dl302.strm.platform_migrate.rollback": ("dl302", "回滚跨平台 STRM 改写备份"),
 }
 
 

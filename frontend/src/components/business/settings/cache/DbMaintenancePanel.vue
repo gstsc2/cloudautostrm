@@ -167,7 +167,7 @@ onMounted(() => {
       <template #footer>
         <Button size="sm" variant="outline" :disabled="!canWrite || cleaning" @click="handleCleanup(true)">
           <RefreshCw v-if="cleaning" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
-          预览可清理条数（Dry-Run）
+          预览可清理条数（不删除）
         </Button>
         <Button size="sm" variant="destructive" :disabled="!canWrite || cleaning" @click="handleCleanup(false)">
           <Trash2 class="mr-1.5 h-3.5 w-3.5" />
