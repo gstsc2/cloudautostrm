@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.57.2"
+    "version": "v2.57.3"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -1017,6 +1017,197 @@
             "OAuth2PasswordBearer": []
           }
         ]
+      }
+    },
+    "/api/dl302/strm/migrate/preview/jobs": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Strm Migrate Preview Job",
+        "description": "提交后台异步预演分析任务（Dry-Run，零写盘、无长 DB 会话，支持实时进度轮询与页面刷新续传）。",
+        "operationId": "post_dl302_strm_migrate_preview_job_api_dl302_strm_migrate_preview_jobs_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DL302StrmPlatformMigratePreviewIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl302/strm/migrate/preview/jobs/active": {
+      "get": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Get Dl302 Strm Migrate Active Preview Job",
+        "description": "查询当前运行中或最近一次预演任务快照（用于页面刷新自动恢复实时进度条或最近一次预演结果）。",
+        "operationId": "get_dl302_strm_migrate_active_preview_job_api_dl302_strm_migrate_preview_jobs_active_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 32
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Mode"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl302/strm/migrate/preview/jobs/{job_id}": {
+      "get": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Get Dl302 Strm Migrate Preview Job",
+        "description": "按 job_id 查询异步预演任务实时进度与最终分析结果。",
+        "operationId": "get_dl302_strm_migrate_preview_job_api_dl302_strm_migrate_preview_jobs__job_id__get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl302/strm/migrate/preview/jobs/{job_id}/cancel": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Strm Migrate Preview Cancel",
+        "description": "取消正在运行的跨平台迁移异步预演分析任务。",
+        "operationId": "post_dl302_strm_migrate_preview_cancel_api_dl302_strm_migrate_preview_jobs__job_id__cancel_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/dl302/strm/migrate/jobs": {
@@ -30716,7 +30907,7 @@
           "strm_embed_fid_anchor": {
             "type": "boolean",
             "title": "Strm Embed Fid Anchor",
-            "default": false
+            "default": true
           },
           "strm_mirror_sidecars": {
             "type": "boolean",

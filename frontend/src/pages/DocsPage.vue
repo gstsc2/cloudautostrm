@@ -1207,7 +1207,7 @@ ports:
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
                   <td class="px-3 py-2 font-medium">播放直链极速秒开（内嵌防伪文件 ID）</td>
-                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">仅「独立」模式可用（<strong>默认关闭，独立模式强烈建议开启</strong>）。开启后在 .strm 直链尾部写入 HMAC-SHA256 防篡改文件编号 <code class="rounded bg-[hsl(var(--muted))] px-1">?fid=&amp;pc=&amp;aid=&amp;sz=&amp;sig=</code>，115 网盘可省掉 50% 起播 API 降风控，万级/PB 级大库验签后 0 查表秒播；网盘移动文件导致编号失效时自动安全回退路径查找不报 404（百度网盘自动跳过）。</td>
+                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">「按账号分目录 / 扁平合并」独立模式<strong>默认内置开启（无需手动配置，新老用户统一生效）</strong>。系统自动在 ID 型网盘的 .strm 直链尾部写入 HMAC-SHA256 防篡改文件编号 <code class="rounded bg-[hsl(var(--muted))] px-1">?fid=&amp;pc=&amp;aid=&amp;sz=&amp;sig=</code>，115 网盘省掉 50% 起播 API 降风控，万级/PB 级大库验签后 0 查表秒播；网盘移动文件后自动安全回退路径查找不报 404（百度/本地/CAS/跨盘自动模式自动跳过；如需应急关闭可配置环境变量 <code class="rounded bg-[hsl(var(--muted))] px-1">STRM_EMBED_FID_ANCHOR=0</code>）。</td>
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
                   <td class="px-3 py-2 font-medium">伴随字幕/NFO 镜像 &amp; 局部刷库</td>

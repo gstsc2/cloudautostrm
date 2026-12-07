@@ -1150,8 +1150,8 @@ def test_lsdir_scan_four_protections_and_strm_no_prune(db_session, tmp_path, mon
     from app.services import dl302_settings, dl302_strm, drive_account_lsdir_scan as scan_mod
     from app.services import drive_account_lsdir_static_state as state_mod
 
-    # 1) 分盘默认速率 Profile & 全局扫盘并发闸门（v2.46.1 升级为每盘独立 Profile：115=1.2, cloud189=3.0）
-    assert scan_mod._resolve_initial_scan_rps("115") == 1.2
+    # 1) 分盘默认速率 Profile & 全局扫盘并发闸门（v2.53.0 均衡调优 115=1.0, cloud189=3.0）
+    assert scan_mod._resolve_initial_scan_rps("115") == 1.0
     assert scan_mod._resolve_initial_scan_rps("cloud189") == 3.0
 
     monkeypatch.setattr(settings, "drive_account_lsdir_scan_max_concurrency", 1)

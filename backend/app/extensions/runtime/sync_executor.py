@@ -895,6 +895,17 @@ class SyncExecutor:
                     log.section("插件异常")
                     log.line(str(e).strip() or type(e).__name__)
 
+            # 同步落盘后汇入 PostIngestPipeline（本地目标补 NFO + 媒体库刷库；OpenList 目标触发媒体库局部刷库）
+            try:
+                self._trigger_post_sync_ingest(
+                    target=target,
+                    actions=actions,
+                    stats=stats,
+                    log=log,
+                )
+            except Exception as ingest_exc:
+                log.line(f"WARN: 后置入库联动触发失败 err={str(ingest_exc).strip() or type(ingest_exc).__name__}")
+
             execution.status = "success"
             execution.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
             execution.stage = log.stage
@@ -955,6 +966,87 @@ class SyncExecutor:
             with SessionLocal() as ndb:
                 send_sync_execution_notification(ndb, ndb.get(SyncTask, task_id), ndb.get(SyncExecution, int(execution.id)))
             raise
+
+    def _trigger_post_sync_ingest(
+        self,
+        *,
+        target: Endpoint,
+        actions: list[dict[str, Any]],
+        stats: dict[str, Any],
+        log: ExecutionLog,
+        allow_in_pytest: bool = False,
+    ) -> dict[str, Any]:
+        """本地 / OpenList 同步完成后，若有新增或删除文件，汇入 PostIngestPipeline 触发 NFO/媒体库刷库。"""
+        copied_files = int((stats or {}).get("copied_files") or 0)
+        deleted_files = int((stats or {}).get("deleted_files") or 0)
+        if copied_files <= 0 and deleted_files <= 0:
+            return {"ok": True, "queued": False, "reason": "no_changes"}
+
+        base = str(target.path or "").strip().replace("\\", "/").rstrip("/") or "/"
+        changed_paths: list[str] = []
+        removed_paths: list[str] = []
+        seen_changed: set[str] = set()
+        seen_removed: set[str] = set()
+        for act in actions or []:
+            if not isinstance(act, dict):
+                continue
+            dst_ep = act.get("dst")
+            if dst_ep is not None and (
+                getattr(dst_ep, "type", None) != target.type
+                or str(getattr(dst_ep, "path", "") or "").strip() != str(target.path or "").strip()
+            ):
+                continue
+            rel = str(act.get("dst_rel") or "").strip().replace("\\", "/").lstrip("/")
+            full_p = f"{base}/{rel}" if (rel and base != "/") else (f"/{rel}" if rel else base)
+            kind = str(act.get("kind") or "").strip().lower()
+            if kind == "delete":
+                if full_p not in seen_removed:
+                    seen_removed.add(full_p)
+                    removed_paths.append(full_p)
+            else:
+                if full_p not in seen_changed:
+                    seen_changed.add(full_p)
+                    changed_paths.append(full_p)
+
+        if not changed_paths and copied_files > 0:
+            changed_paths.append(base)
+        if not removed_paths and deleted_files > 0:
+            removed_paths.append(base)
+
+        if os.getenv("PYTEST_CURRENT_TEST") and not allow_in_pytest:
+            return {"ok": True, "queued": False, "reason": "pytest_skipped"}
+
+        try:
+            from app.services.post_ingest_pipeline import PostIngestRequest, post_ingest_pipeline
+
+            is_local = str(target.type or "").strip().lower() == "local"
+            enq = post_ingest_pipeline.enqueue(
+                PostIngestRequest(
+                    account_id=0,
+                    storage_kind="local",
+                    changed_paths=changed_paths[:500],
+                    removed_paths=removed_paths[:500],
+                    trigger="sync_executor_local" if is_local else "sync_executor_openlist",
+                    want_strm=False,
+                    want_sidecar=False,
+                    want_nfo=bool(is_local and changed_paths),
+                    want_media_refresh=True,
+                    want_cas=False,
+                    want_prewarm=False,
+                )
+            )
+            if isinstance(enq, dict) and enq.get("queued"):
+                log.line(
+                    f"后置入库联动: 已入队媒体库刷新 (target={target.type}, changed={len(changed_paths)}, removed={len(removed_paths)})"
+                )
+            else:
+                reason = str((enq or {}).get("reason") or (enq or {}).get("error") or "skipped")
+                log.line(f"后置入库联动: 未入队 ({reason})")
+            return enq if isinstance(enq, dict) else {"ok": False, "queued": False}
+        except Exception as exc:
+            log.line(f"后置入库联动: 入队失败（不影响同步结果） err={exc}")
+            logger.debug("sync_executor local/openlist post_ingest enqueue failed err=%s", exc)
+            return {"ok": False, "queued": False, "error": str(exc)[:200]}
 
     def _load_strategy(self, task: SyncTask, *, override: dict[str, Any] | None) -> Strategy:
         base: dict[str, Any] = {}

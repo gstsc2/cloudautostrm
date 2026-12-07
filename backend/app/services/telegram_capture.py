@@ -142,6 +142,9 @@ def list_capture_history(db: Session, *, limit: int = 100) -> list[dict[str, Any
     return items[: max(1, min(200, int(limit or 100)))]
 
 
+_TITLE_LABEL_PREFIX_RE = re.compile(r"^(?:名称|片名|剧名|资源名称|资源名|标题|分享)\s*[:：]\s*")
+
+
 def _infer_title_from_text(text: str, url: str) -> str:
     if url.lower().startswith("magnet:?"):
         dn_m = re.search(r"[?&]dn=([^&]+)", url)
@@ -151,6 +154,7 @@ def _infer_title_from_text(text: str, url: str) -> str:
                 return decoded[:160]
     for line in str(text or "").splitlines():
         clean = re.sub(r"https?://\S+|magnet:\?\S+", "", line).strip(" -|•·#[]【】()")
+        clean = _TITLE_LABEL_PREFIX_RE.sub("", clean).strip(" -|•·#[]【】()")
         if len(clean) >= 2:
             return clean[:120]
     return "Telegram 捕获资源"
@@ -417,7 +421,7 @@ def _dispatch_single_link(
         task = create_task(
             db,
             task_type="drama",
-            taskname=f"[TG] {title}"[:240],
+            taskname=title[:240],
             shareurl=url,
             savepath=str(cfg.get("share_savepath") or "/转存目录"),
             account_name=acc.name,

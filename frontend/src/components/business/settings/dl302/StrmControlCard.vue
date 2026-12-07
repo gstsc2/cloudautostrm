@@ -6,7 +6,6 @@ import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import {
   ArrowRight,
   BookOpen,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -132,9 +131,65 @@ function alignAll115DeleteSync() {
   deleteSyncForceApply.value = true
 }
 
-const configModeSummary = computed(() => {
-  if (form.strm_mode !== 'independent') return '自动模式'
-  return form.strm_layout === 'flat' ? '独立 · 扁平目录' : '独立 · 含账号目录'
+type StrmStrategyKey = 'account' | 'flat' | 'auto'
+
+const STRM_STRATEGY_OPTIONS: Array<{ key: StrmStrategyKey; label: string; shortLabel: string }> = [
+  { key: 'account', label: '按账号分目录（推荐）', shortLabel: '按账号分目录' },
+  { key: 'flat', label: '扁平合并', shortLabel: '扁平合并' },
+  { key: 'auto', label: '跨盘自动', shortLabel: '跨盘自动' },
+]
+
+const strmStrategy = computed<StrmStrategyKey>(() => {
+  if (form.strm_mode !== 'independent') return 'auto'
+  return form.strm_layout === 'flat' ? 'flat' : 'account'
+})
+
+const savedStrmStrategy = computed<StrmStrategyKey>(() => {
+  if (savedStrmSnapshot.strm_mode !== 'independent') return 'auto'
+  return savedStrmSnapshot.strm_layout === 'flat' ? 'flat' : 'account'
+})
+
+const isStrategyDirty = computed(() => strmStrategy.value !== savedStrmStrategy.value)
+
+function selectStrmStrategy(next: StrmStrategyKey) {
+  if (!canWrite.value || !configLoaded.value || savingAll.value || savingStrm.value) return
+  if (next === 'auto') {
+    form.strm_mode = 'auto'
+    if (savedStrmSnapshot.strm_mode === 'auto') {
+      form.strm_layout = savedStrmSnapshot.strm_layout
+    }
+  } else {
+    form.strm_mode = 'independent'
+    form.strm_layout = next
+  }
+}
+
+function cancelStrategyDraft() {
+  form.strm_mode = savedStrmSnapshot.strm_mode
+  form.strm_layout = savedStrmSnapshot.strm_layout
+}
+
+const strategyMeta = computed(() => {
+  const rootDir = (form.strm_root_dir.trim() || '/strm').replace(/\/+$/, '') || '/strm'
+  if (strmStrategy.value === 'account') {
+    return {
+      label: '按账号分目录',
+      path: `${rootDir}/账号名/电影/片名.strm`,
+      note: '多盘分目录互不覆盖，Emby 可切多版本，默认内置直链极速秒开',
+    }
+  }
+  if (strmStrategy.value === 'flat') {
+    return {
+      label: '扁平合并',
+      path: `${rootDir}/电影/片名.strm`,
+      note: '多盘同名合并只留主力盘，目录简洁，默认内置直链极速秒开',
+    }
+  }
+  return {
+    label: '跨盘自动',
+    path: `${rootDir}/电影/片名.strm`,
+    note: '走 /dl/ 自动选盘（兼容旧版，不带文件 ID 锚点）',
+  }
 })
 
 const effectiveMediaServerCount = computed(() => {
@@ -149,15 +204,14 @@ const isStrmRewriteDirty = computed(() => {
   const savedRoot = savedStrmSnapshot.strm_root_dir.trim() || '/strm'
   const normPrefix = form.strm_prefix_url.trim()
   const savedPrefix = savedStrmSnapshot.strm_prefix_url.trim()
-  const effEmbed = form.strm_mode === 'independent' ? Boolean(form.strm_embed_fid_anchor) : false
-  const savedEmbed = savedStrmSnapshot.strm_mode === 'independent' ? Boolean(savedStrmSnapshot.strm_embed_fid_anchor) : false
+  const layoutChanged =
+    form.strm_mode === 'independent' && form.strm_layout !== savedStrmSnapshot.strm_layout
   return (
     form.strm_mode !== savedStrmSnapshot.strm_mode
-    || form.strm_layout !== savedStrmSnapshot.strm_layout
+    || layoutChanged
     || normRoot !== savedRoot
     || normPrefix !== savedPrefix
     || Boolean(form.strm_include_cas_root_dir) !== Boolean(savedStrmSnapshot.strm_include_cas_root_dir)
-    || effEmbed !== savedEmbed
     || form.strm_source_priority !== savedStrmSnapshot.strm_source_priority
   )
 })
@@ -190,10 +244,9 @@ const saveButtonLabel = computed(() => {
 })
 
 const advancedSummaryLabel = computed(() => {
-  const modeText = form.strm_mode === 'independent' ? '独立模式' : '自动模式'
   const prioText = form.strm_source_priority === 'cas_first' ? 'CAS 优先' : '视频优先'
   const casText = form.strm_include_cas_root_dir ? 'CAS 开' : 'CAS 关'
-  return `${modeText} · ${prioText} · ${casText}`
+  return `${prioText} · ${casText}`
 })
 
 const prefixDisplayShort = computed(() => {
@@ -276,13 +329,13 @@ function goMediaTargets() {
     class="rounded-2xl border bg-[hsl(var(--card))] shadow-2xs overflow-hidden transition-colors"
     :class="!strmSummary.enabled ? 'border-amber-500/45' : 'border-[hsl(var(--border))]'"
   >
-    <!-- 折叠态行 1：常驻 STRM 总开关 + 核心摘要 + 展开/收起 -->
+    <!-- 行 1：常驻 STRM 总开关 + 精简状态胶囊 + 展开/收起 -->
     <div
-      class="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+      class="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3"
       :class="!strmSummary.enabled ? 'bg-amber-500/[0.06]' : ''"
     >
-      <div class="flex flex-wrap items-center gap-2.5 text-xs min-w-0">
-        <div class="inline-flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-1.5 text-xs min-w-0">
+        <div class="inline-flex items-center gap-2 mr-1">
           <ToggleSwitch
             :model-value="Boolean(form.strm_enabled)"
             :disabled="!canWrite || !configLoaded || savingStrm || savingAll"
@@ -301,17 +354,71 @@ function goMediaTargets() {
           </span>
         </div>
 
-        <span class="rounded-full bg-[hsl(var(--muted))] px-2.5 py-0.5 font-medium text-[hsl(var(--foreground))]">
-          {{ configModeSummary }}
-        </span>
-        <span class="rounded-full bg-[hsl(var(--muted)/0.7)] px-2.5 py-0.5 text-[hsl(var(--muted-foreground))] tabular-nums">
+        <span class="rounded-full bg-[hsl(var(--muted)/0.75)] px-2 py-0.5 text-[11px] text-[hsl(var(--muted-foreground))] tabular-nums">
           账号 <strong class="text-[hsl(var(--foreground))]">{{ strmSummary.path_ready_account_count }}</strong>/{{ strmSummary.source_account_count }}
         </span>
-        <span class="rounded-full bg-[hsl(var(--muted)/0.7)] px-2.5 py-0.5 text-[hsl(var(--muted-foreground))] tabular-nums">
-          已生成 <strong class="text-[hsl(var(--foreground))]">{{ strmSummary.generated_file_count }}</strong> 个 .strm
+        <span class="rounded-full bg-[hsl(var(--muted)/0.75)] px-2 py-0.5 text-[11px] text-[hsl(var(--muted-foreground))] tabular-nums">
+          <strong class="text-[hsl(var(--foreground))]">{{ strmSummary.generated_file_count }}</strong> 个 .strm
         </span>
+
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] transition hover:opacity-85 cursor-pointer"
+          :class="
+            form.strm_auto_refresh_media
+              ? effectiveMediaServerCount > 0
+                ? 'bg-violet-500/12 text-violet-700 dark:text-violet-300 font-medium'
+                : 'bg-amber-500/12 text-amber-700 dark:text-amber-300 font-medium'
+              : 'bg-[hsl(var(--muted)/0.75)] text-[hsl(var(--muted-foreground))]'
+          "
+          title="点击展开修改媒体库局部刷新设置"
+          @click="expandCard"
+        >
+          <span>
+            Emby 刷新：{{
+              form.strm_auto_refresh_media
+                ? effectiveMediaServerCount > 0
+                  ? `${effectiveMediaServerCount}台`
+                  : '待配库'
+                : '关'
+            }}
+          </span>
+        </button>
+
+        <button
+          v-if="has115Accounts && deleteSyncStatus"
+          type="button"
+          class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] transition hover:opacity-85 cursor-pointer tabular-nums"
+          :class="
+            deleteSyncStatus.cloud115_ready >= deleteSyncStatus.cloud115_total
+              ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-medium'
+              : deleteSyncStatus.cloud115_ready > 0
+                ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300 font-medium'
+                : 'bg-[hsl(var(--muted)/0.75)] text-[hsl(var(--muted-foreground))]'
+          "
+          title="点击展开配置 115 外部实时删源"
+          @click="expandCard"
+        >
+          <Trash2 class="h-3 w-3 shrink-0" />
+          <span>115删源 {{ deleteSyncStatus.cloud115_ready }}/{{ deleteSyncStatus.cloud115_total }}</span>
+        </button>
+
+        <button
+          type="button"
+          class="hidden xl:inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[10.5px] transition hover:opacity-85 cursor-pointer max-w-[220px]"
+          :class="
+            strmSummary.prefix_ready
+              ? 'bg-[hsl(var(--muted)/0.75)] text-[hsl(var(--muted-foreground))]'
+              : 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
+          "
+          :title="`${form.strm_prefix_url || '未设置前缀'} → ${form.strm_root_dir || '/strm'}`"
+          @click="expandCard"
+        >
+          <span class="truncate">{{ prefixDisplayShort }} → {{ form.strm_root_dir || '/strm' }}</span>
+        </button>
+
         <span
-          v-if="hasAnyUnsavedChanges"
+          v-if="hasAnyUnsavedChanges && expanded"
           class="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-amber-700 dark:text-amber-300"
         >
           有未保存修改
@@ -331,134 +438,77 @@ function goMediaTargets() {
       </Button>
     </div>
 
-    <!-- 折叠态行 2：只读状态胶囊条（点击任意胶囊展开配置） -->
+    <!-- 行 2：首屏常驻「STRM 生成方式」3 选 1 + 实时路径示例 + 收起态防手滑内联确认条 -->
     <div
-      class="flex flex-wrap items-center gap-1.5 border-t border-[hsl(var(--border)/0.65)] bg-[hsl(var(--muted)/0.16)] px-4 py-2 text-[11px]"
+      class="border-t border-[hsl(var(--border)/0.65)] bg-[hsl(var(--muted)/0.16)] px-4 py-2.5 space-y-2 text-xs"
     >
-      <button
-        type="button"
-        class="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 transition hover:opacity-85 cursor-pointer"
-        :class="
-          form.strm_mode === 'independent' && form.strm_embed_fid_anchor
-            ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300 font-medium'
-            : 'bg-[hsl(var(--muted)/0.8)] text-[hsl(var(--muted-foreground))]'
-        "
-        title="点击展开修改配置"
-        @click="expandCard"
-      >
-        <span>极速秒开：{{ form.strm_mode === 'independent' && form.strm_embed_fid_anchor ? '已开' : '未开' }}</span>
-      </button>
+      <div class="flex flex-wrap items-center justify-between gap-2.5">
+        <div class="flex flex-wrap items-center gap-2 min-w-0">
+          <span class="font-medium text-[hsl(var(--foreground))] shrink-0">生成方式</span>
+          <div class="mp-tabs inline-flex max-w-full">
+            <button
+              v-for="opt in STRM_STRATEGY_OPTIONS"
+              :key="opt.key"
+              type="button"
+              class="mp-tab px-2.5 py-1 text-[11.5px] whitespace-nowrap"
+              :class="strmStrategy === opt.key ? 'mp-tab--active' : ''"
+              :disabled="!canWrite || !configLoaded || savingAll || savingStrm"
+              @click="selectStrmStrategy(opt.key)"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+        </div>
 
-      <button
-        type="button"
-        class="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 transition hover:opacity-85 cursor-pointer"
-        :class="
-          form.strm_auto_refresh_media
-            ? effectiveMediaServerCount > 0
-              ? 'bg-violet-500/12 text-violet-700 dark:text-violet-300 font-medium'
-              : 'bg-amber-500/12 text-amber-700 dark:text-amber-300 font-medium'
-            : 'bg-[hsl(var(--muted)/0.8)] text-[hsl(var(--muted-foreground))]'
-        "
-        title="点击展开修改配置"
-        @click="expandCard"
+        <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-[hsl(var(--muted-foreground))] min-w-0">
+          <code class="rounded-md bg-[hsl(var(--background)/0.75)] px-2 py-0.5 font-mono text-[10.5px] text-[hsl(var(--foreground))] border border-[hsl(var(--border)/0.65)] truncate max-w-full">
+            {{ strategyMeta.path }}
+          </code>
+          <span class="truncate">{{ strategyMeta.note }}</span>
+        </div>
+      </div>
+
+      <!-- 收起态切换方式时的防误触内联确认条（展开态直接复用底栏保存按钮，不重复） -->
+      <div
+        v-if="!expanded && isStrategyDirty"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-200"
       >
         <span>
-          Emby 局部刷新：{{
-            form.strm_auto_refresh_media
-              ? effectiveMediaServerCount > 0
-                ? `已开（${effectiveMediaServerCount} 台）`
-                : '已开（待配媒体库）'
-              : '未开'
-          }}
+          已切换生成方式为 <strong>{{ strategyMeta.label }}</strong>，确认后将{{ willTriggerRewriteOnSave ? '保存并在后台 0-API 重写存量 .strm' : '保存配置' }}。
         </span>
-      </button>
-
-      <button
-        type="button"
-        class="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 transition hover:opacity-85 cursor-pointer"
-        :class="
-          strmSummary.enabled
-            ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-            : 'bg-[hsl(var(--muted)/0.8)] text-[hsl(var(--muted-foreground))]'
-        "
-        title="点击展开查看删源联动"
-        @click="expandCard"
-      >
-        <CheckCircle2 v-if="strmSummary.enabled" class="h-3 w-3 shrink-0" />
-        <span>站内删源 0 秒</span>
-      </button>
-
-      <button
-        v-if="has115Accounts && deleteSyncStatus"
-        type="button"
-        class="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 transition hover:opacity-85 cursor-pointer tabular-nums"
-        :class="
-          deleteSyncStatus.cloud115_ready >= deleteSyncStatus.cloud115_total
-            ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-medium'
-            : deleteSyncStatus.cloud115_ready > 0
-              ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300 font-medium'
-              : 'bg-[hsl(var(--muted)/0.8)] text-[hsl(var(--muted-foreground))]'
-        "
-        title="点击展开配置 115 外部实时删源"
-        @click="expandCard"
-      >
-        <Trash2 class="h-3 w-3 shrink-0" />
-        <span>115 实时删源 {{ deleteSyncStatus.cloud115_ready }}/{{ deleteSyncStatus.cloud115_total }}</span>
-      </button>
-
-      <button
-        type="button"
-        class="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-[10.5px] transition hover:opacity-85 cursor-pointer max-w-full"
-        :class="
-          strmSummary.prefix_ready
-            ? 'bg-[hsl(var(--muted)/0.8)] text-[hsl(var(--muted-foreground))]'
-            : 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
-        "
-        :title="`${form.strm_prefix_url || '未设置前缀'} → ${form.strm_root_dir || '/strm'}`"
-        @click="expandCard"
-      >
-        <span class="truncate">{{ prefixDisplayShort }} → {{ form.strm_root_dir || '/strm' }}</span>
-      </button>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <Button
+            size="sm"
+            class="h-7 px-2.5 text-[11px]"
+            :disabled="!canWrite || !configLoaded || savingAll || savingStrm"
+            @click="handleSaveAll"
+          >
+            <Save class="mr-1 h-3 w-3" />
+            {{ savingAll || savingStrm ? '保存中...' : (willTriggerRewriteOnSave ? '应用并重写 .strm' : '应用修改') }}
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            class="h-7 px-2 text-[11px]"
+            :disabled="savingAll || savingStrm"
+            @click="cancelStrategyDraft"
+          >
+            取消
+          </Button>
+        </div>
+      </div>
     </div>
 
-    <!-- 展开态主体：核心 6 项常显 + 低频 3 项内联折叠 + 统一保存底栏 -->
+    <!-- 展开态主体：核心开关 + 路径与前缀 + 低频 CAS 折叠 + 统一保存底栏 -->
     <div v-if="expanded" class="border-t border-[hsl(var(--border))] px-4 py-4 space-y-3.5 text-xs">
       <div
         v-if="!strmSummary.enabled"
         class="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
       >
-        首次使用请先确认下方「目录结构」「STRM 生成目录」与「前缀 URL」，然后打开顶部总开关（开启后扫盘与入库才会自动生成 .strm；缺少源路径账号：{{ strmSummary.path_missing_account_count }}）。
+        首次使用请先确认上方「生成方式」及下方「STRM 生成目录」「前缀 URL」，然后打开顶部总开关（开启后扫盘与入库才会自动生成 .strm；缺少源路径账号：{{ strmSummary.path_missing_account_count }}）。
       </div>
 
-      <!-- 核心开关 1：极速秒开 -->
-      <div
-        class="flex items-start justify-between gap-4 rounded-xl bg-[hsl(var(--muted)/0.38)] p-3"
-        :class="form.strm_mode !== 'independent' ? 'opacity-65' : ''"
-      >
-        <div class="min-w-0">
-          <div class="flex flex-wrap items-center gap-1.5 text-[13px] font-medium text-[hsl(var(--foreground))]">
-            <span>播放直链极速秒开（内嵌防伪文件 ID）</span>
-            <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-              独立模式推荐开启
-            </span>
-            <span
-              v-if="form.strm_mode !== 'independent'"
-              class="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300"
-            >
-              需先切独立模式
-            </span>
-          </div>
-          <p class="mt-1 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-            在 .strm 末尾写入防伪签名文件编号（<code>?fid=&amp;pc=&amp;sig=</code>），115 省 50% 起播 API、万级库 0 查库秒开；网盘移动文件后自动按路径兜底找回。
-          </p>
-        </div>
-        <ToggleSwitch
-          v-model="form.strm_embed_fid_anchor"
-          :disabled="!canWrite || form.strm_mode !== 'independent'"
-        />
-      </div>
-
-      <!-- 核心开关 2：Emby / Jellyfin 局部刷新（全站单一真相来源） -->
+      <!-- 核心开关 1：Emby / Jellyfin 局部刷新（全站单一真相来源） -->
       <div class="space-y-2 rounded-xl bg-[hsl(var(--muted)/0.38)] p-3">
         <div class="flex items-start justify-between gap-4">
           <div class="min-w-0">
@@ -572,35 +622,8 @@ function goMediaTargets() {
         </div>
       </div>
 
-      <!-- 核心配置 4 / 5 / 6：目录结构 + STRM 生成目录 + 前缀 URL -->
-      <div class="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
-        <div>
-          <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">目录结构（独立模式）</label>
-          <div class="mp-tabs flex w-full">
-            <button
-              type="button"
-              class="mp-tab flex-1 justify-center py-1.5 text-xs"
-              :class="form.strm_layout === 'account' ? 'mp-tab--active' : ''"
-              :disabled="!canWrite || form.strm_mode !== 'independent'"
-              @click="form.strm_layout = 'account'"
-            >
-              含账号目录
-            </button>
-            <button
-              type="button"
-              class="mp-tab flex-1 justify-center py-1.5 text-xs"
-              :class="form.strm_layout === 'flat' ? 'mp-tab--active' : ''"
-              :disabled="!canWrite || form.strm_mode !== 'independent'"
-              @click="form.strm_layout = 'flat'"
-            >
-              扁平目录
-            </button>
-          </div>
-          <p class="mt-1 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-            含账号拆 <code>/strm/115/...</code> 便于 Emby 切版本；扁平合并同名只留主力盘。
-          </p>
-        </div>
-
+      <!-- 核心路径与前缀：STRM 生成目录 + 前缀 URL -->
+      <div class="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
         <div>
           <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">STRM 生成目录</label>
           <Input v-model="form.strm_root_dir" placeholder="/strm" class="h-9 text-xs" :disabled="!canWrite" />
@@ -618,7 +641,7 @@ function goMediaTargets() {
         </div>
       </div>
 
-      <!-- 低频 3 项内联折叠：高级选项（生成模式 / CAS 灾备 / 源优先级） -->
+      <!-- 低频折叠：高级选项（CAS 灾备与源优先级） -->
       <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.16)] overflow-hidden">
         <button
           type="button"
@@ -626,7 +649,7 @@ function goMediaTargets() {
           @click="advancedOpen = !advancedOpen"
         >
           <div class="flex flex-wrap items-center gap-2">
-            <span class="font-medium text-[hsl(var(--foreground))]">高级选项（生成模式 / CAS 灾备）</span>
+            <span class="font-medium text-[hsl(var(--foreground))]">高级选项（CAS 灾备与源优先级）</span>
             <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10.5px] text-[hsl(var(--muted-foreground))]">
               {{ advancedSummaryLabel }}
             </span>
@@ -636,60 +659,31 @@ function goMediaTargets() {
         </button>
 
         <div v-if="advancedOpen" class="border-t border-[hsl(var(--border)/0.65)] px-3 py-3 space-y-3">
-          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div>
-              <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">生成模式</label>
-              <div class="mp-tabs flex w-full">
-                <button
-                  type="button"
-                  class="mp-tab flex-1 justify-center py-1.5 text-xs"
-                  :class="form.strm_mode === 'auto' ? 'mp-tab--active' : ''"
-                  :disabled="!canWrite"
-                  @click="form.strm_mode = 'auto'"
-                >
-                  自动
-                </button>
-                <button
-                  type="button"
-                  class="mp-tab flex-1 justify-center py-1.5 text-xs"
-                  :class="form.strm_mode === 'independent' ? 'mp-tab--active' : ''"
-                  :disabled="!canWrite"
-                  @click="form.strm_mode = 'independent'"
-                >
-                  独立（推荐）
-                </button>
-              </div>
-              <p class="mt-1 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-                「独立」独立维护整个 <code>/strm</code> 并支持多账号目录结构与秒开文件 ID；「自动」仅在入库时附带生成单条 .strm。
-              </p>
+          <div>
+            <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">源优先级</label>
+            <div class="mp-tabs inline-flex w-full sm:max-w-xs">
+              <button
+                type="button"
+                class="mp-tab flex-1 justify-center py-1.5 text-xs"
+                :class="form.strm_source_priority === 'video_first' ? 'mp-tab--active' : ''"
+                :disabled="!canWrite"
+                @click="form.strm_source_priority = 'video_first'"
+              >
+                视频优先
+              </button>
+              <button
+                type="button"
+                class="mp-tab flex-1 justify-center py-1.5 text-xs"
+                :class="form.strm_source_priority === 'cas_first' ? 'mp-tab--active' : ''"
+                :disabled="!canWrite"
+                @click="form.strm_source_priority = 'cas_first'"
+              >
+                CAS 优先
+              </button>
             </div>
-
-            <div>
-              <label class="mb-1.5 block text-xs font-medium text-[hsl(var(--foreground))]">源优先级</label>
-              <div class="mp-tabs flex w-full">
-                <button
-                  type="button"
-                  class="mp-tab flex-1 justify-center py-1.5 text-xs"
-                  :class="form.strm_source_priority === 'video_first' ? 'mp-tab--active' : ''"
-                  :disabled="!canWrite"
-                  @click="form.strm_source_priority = 'video_first'"
-                >
-                  视频优先
-                </button>
-                <button
-                  type="button"
-                  class="mp-tab flex-1 justify-center py-1.5 text-xs"
-                  :class="form.strm_source_priority === 'cas_first' ? 'mp-tab--active' : ''"
-                  :disabled="!canWrite"
-                  @click="form.strm_source_priority = 'cas_first'"
-                >
-                  CAS 优先
-                </button>
-              </div>
-              <p class="mt-1 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-                同路径同时存在普通视频与 <code>.cas</code> 灾备清单时优先使用的播放源。
-              </p>
-            </div>
+            <p class="mt-1 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+              同路径同时存在普通视频与 <code>.cas</code> 灾备清单时优先使用的播放源。
+            </p>
           </div>
 
           <div class="flex items-start justify-between gap-4 rounded-xl bg-[hsl(var(--background)/0.6)] p-2.5">

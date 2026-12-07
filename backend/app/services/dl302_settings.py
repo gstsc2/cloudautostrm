@@ -4,6 +4,7 @@ import ast
 import ipaddress
 import json
 import logging
+import os
 import re
 import secrets
 from pathlib import PurePosixPath
@@ -33,6 +34,16 @@ DL302_STRM_ROOT_DIR_KEY = "StrmRootDir"
 DL302_STRM_PREFIX_URL_KEY = "StrmPrefixURL"
 DL302_STRM_INCLUDE_CAS_ROOT_KEY = "StrmIncludeCASRootDir"
 DL302_STRM_EMBED_FID_ANCHOR_KEY = "StrmEmbedFidAnchor"
+
+
+def resolve_effective_strm_embed_fid_anchor() -> bool:
+    """独立模式内建默认开启防伪文件 ID 极速秒开锚点（新老用户统一生效，忽略旧版自动落库的 false）；
+    仅在显式配置环境变量 STRM_EMBED_FID_ANCHOR=0/false/no/off 时应急关闭。
+    """
+    raw = str(os.getenv("STRM_EMBED_FID_ANCHOR", "") or "").strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    return True
 DL302_STRM_MIRROR_SIDECARS_KEY = "StrmMirrorSidecars"
 DL302_STRM_SIDECAR_CATEGORIES_KEY = "StrmSidecarCategories"
 DL302_STRM_SIDECAR_MAX_FILES_KEY = "StrmSidecarMaxFiles"
@@ -190,8 +201,8 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
     strm_prefix_url = normalize_prefix_url(payload.get(DL302_STRM_PREFIX_URL_KEY))
     strm_include_cas_root_raw = str(payload.get(DL302_STRM_INCLUDE_CAS_ROOT_KEY, "") or "").strip().lower()
     strm_include_cas_root = strm_include_cas_root_raw in {"1", "true", "yes", "on"}
-    strm_embed_fid_anchor_raw = str(payload.get(DL302_STRM_EMBED_FID_ANCHOR_KEY, "") or "").strip().lower()
-    strm_embed_fid_anchor = strm_embed_fid_anchor_raw in {"1", "true", "yes", "on"}
+    # 独立模式默认内建开启防伪文件 ID 秒开锚点（忽略旧版自动落库的 StrmEmbedFidAnchor=false，仅由环境变量 STRM_EMBED_FID_ANCHOR=0 应急关闭）
+    strm_embed_fid_anchor = resolve_effective_strm_embed_fid_anchor()
     strm_mirror_sidecars_raw = str(payload.get(DL302_STRM_MIRROR_SIDECARS_KEY, "") or "").strip().lower()
     strm_mirror_sidecars = strm_mirror_sidecars_raw in {"1", "true", "yes", "on"}
     strm_sidecar_categories = parse_strm_sidecar_categories(payload.get(DL302_STRM_SIDECAR_CATEGORIES_KEY))

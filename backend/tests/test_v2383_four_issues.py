@@ -120,7 +120,7 @@ def test_issue2_quark_tv_api_download_302_and_web_fallback(db_session, monkeypat
     # 1) TV API 首次返回 token 过期，自动刷新一次后返回高速真 302 直链（mode=redirect）
     tv_calls = {"n": 0}
 
-    def _fake_tv_req(cls, method, pathname, *, device_id, params=None, json_body=None, access_token=""):
+    def _fake_tv_req(cls, method, pathname, *, device_id, params=None, json_body=None, access_token="", **_kw):
         tv_calls["n"] += 1
         assert method == "GET" and pathname == "/file"
         assert params == {"method": "download", "fid": "fid_tv_001"}
@@ -140,7 +140,7 @@ def test_issue2_quark_tv_api_download_302_and_web_fallback(db_session, monkeypat
     monkeypatch.setattr(
         QuarkAdapter,
         "_tv_exchange_token",
-        classmethod(lambda cls, *, device_id, value, is_refresh: {"access_token": "at_fresh_999", "refresh_token": "rt_fresh"}),
+        classmethod(lambda cls, *, device_id, value, is_refresh, **_kw: {"access_token": "at_fresh_999", "refresh_token": "rt_fresh"}),
     )
 
     info = ad.get_download_info_by_fid("fid_tv_001")
@@ -197,7 +197,7 @@ def test_issue3_quark_wan_streaming_quality_and_dl2_url_token(db_session, tmp_pa
         QuarkAdapter,
         "_tv_api_request",
         classmethod(
-            lambda cls, method, pathname, *, device_id, params=None, json_body=None, access_token="": {
+            lambda cls, method, pathname, *, device_id, params=None, json_body=None, access_token="", **_kw: {
                 "errno": 0,
                 "data": {
                     "video_info": [
@@ -283,7 +283,8 @@ def test_issue3_quark_wan_streaming_quality_and_dl2_url_token(db_session, tmp_pa
     )
     rebuild_dl302_strm(db_session, trigger="test_tok", persist_prefix_if_empty=False)
     written = (strm_root / "测试.strm").read_text(encoding="utf-8").strip()
-    assert written.endswith("?token=tok_secure_2026")
+    assert "?token=tok_secure_2026" in written
+    assert "&fid=fid_s1&" in written and "&sig=" in written
 
     # 挂接精简 FastAPI 测试 /dl/quark 路由鉴权 + 外网多码率 307 + HEAD m3u8 MIME
     app = FastAPI()

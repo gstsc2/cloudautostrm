@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import logging
@@ -26,7 +26,8 @@ import re
 import shutil
 import threading
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterable, Iterator
+import unicodedata
 from urllib.parse import parse_qs, unquote, urlsplit
 import uuid
 import zipfile
@@ -50,12 +51,29 @@ _BACKUP_META_MEMBER = "_migrate_meta.json"
 _BATCH_SIZE = 5000
 _MAX_BROWSE_CHILDREN = 500
 _MAX_RETAINED_JOBS = 12
+_MAX_RETAINED_PREVIEW_JOBS = 8
 _SAMPLE_ALIGN_LIMIT = 300
+_ALIGN_META_SAMPLE_LIMIT = 1200
 _MAX_PREVIEW_SAMPLES = 15
 _MAX_UNMATCHED_SAMPLES = 20
+_MAX_UNMATCHED_PREFIXES = 8
 
 _METADATA_IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".tbn"})
 _METADATA_SUBTITLE_EXTS = frozenset({".ass", ".ssa", ".srt", ".vtt", ".sub", ".idx", ".sup", ".lrc"})
+_METADATA_COMPANION_SUBDIRS = frozenset(
+    {
+        "extrafanart",
+        "extrathumbs",
+        "metadata",
+        ".actors",
+        "actors",
+        "backdrops",
+        "trailers",
+        "theme-music",
+        "trickplay",
+    }
+)
+_SKIP_DIR_NAMES = frozenset({".trash", "@eaDir", "#recycle"})
 _VIDEO_SKIP_EXTS = frozenset(
     {
         ".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".iso", ".mov", ".wmv",
@@ -70,6 +88,51 @@ _MIGRATE_JOBS_LOCK = threading.Lock()
 _MIGRATE_JOBS: dict[str, dict[str, Any]] = {}
 _MIGRATE_CANCEL_EVENTS: dict[str, threading.Event] = {}
 
+_PREVIEW_JOBS_LOCK = threading.Lock()
+_PREVIEW_JOBS: dict[str, dict[str, Any]] = {}
+_PREVIEW_CANCEL_EVENTS: dict[str, threading.Event] = {}
+
+
+class _PreviewCancelledError(Exception):
+    """预演任务在用户主动取消或被新预演替代时抛出的内部中断信号。"""
+
+
+def _norm_dir_key(rel_posix: str) -> str:
+    """将相对目录/文件名统一做 Unicode NFC 规范化并转小写（消除 macOS/Linux NFD/NFC 差异）。"""
+    return unicodedata.normalize("NFC", str(rel_posix or "").replace("\\", "/").strip("/")).lower()
+
+
+def _validate_safe_mapped_rel(mapped_rel: str) -> bool:
+    """零系统调用校验映射后的相对路径是否安全（禁止绝对路径、..、空字节、盘符前缀）。"""
+    raw = str(mapped_rel or "")
+    if not raw or "\x00" in raw or "\\" in raw or raw.startswith("/"):
+        return False
+    parts = raw.split("/")
+    for idx, seg in enumerate(parts):
+        if not seg or seg in {".", ".."}:
+            return False
+        if idx == 0 and ":" in seg:
+            return False
+    return True
+
+
+def _resolve_rel_to_strm_root(target_path: Path, eff_strm_root: Path) -> str | None:
+    """判断 target_path 是否位于 eff_strm_root 内：相等返回 ''，子目录返回相对 POSIX 前缀，外部返回 None。"""
+    t_res = target_path.resolve()
+    r_res = eff_strm_root.resolve()
+    if t_res == r_res:
+        return ""
+    if is_path_within(t_res, r_res, strict_child=True):
+        return t_res.relative_to(r_res).as_posix().strip("/")
+    return None
+
+
+def _join_root_rel(rel_prefix: str, rel_path: str) -> str:
+    clean = str(rel_path or "").replace("\\", "/").strip("/")
+    if not rel_prefix:
+        return clean
+    return f"{rel_prefix}/{clean}" if clean else rel_prefix
+
 
 def _facade():
     from app.services import dl302_strm
@@ -83,7 +146,7 @@ def _now_utc_z() -> str:
 
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    tmp = path.with_name(f".migtmp.{uuid.uuid4().hex[:12]}")
     try:
         with open(tmp, "w", encoding="utf-8", newline="") as fh:
             fh.write(text)
@@ -99,7 +162,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 def _atomic_write_bytes(path: Path, raw: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    tmp = path.with_name(f".migtmp.{uuid.uuid4().hex[:12]}")
     try:
         tmp.write_bytes(raw)
         os.replace(tmp, path)
@@ -114,7 +177,7 @@ def _atomic_write_bytes(path: Path, raw: bytes) -> None:
 
 def _atomic_copy_file(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    tmp = dst.with_name(f".migtmp.{uuid.uuid4().hex[:12]}")
     try:
         shutil.copy2(src, tmp)
         os.replace(tmp, dst)
@@ -604,37 +667,70 @@ def _render_target_url(
     return url
 
 
-def _iter_disk_strm_files(root: Path) -> Iterator[tuple[Path, str]]:
-    """安全迭代目标目录下全部真实 `.strm` 文件（跳过 `.trash` 与符号链接逃逸）。"""
+def _iter_disk_strm_files(
+    root: Path,
+    *,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_ev: threading.Event | None = None,
+) -> Iterator[tuple[Path, str]]:
+    """高速安全迭代目标目录下全部真实 `.strm` 文件（单趟 DirEntry，仅目录级防符号链接逃逸，零单文件 resolve）。"""
     resolved_root = root.resolve()
-    stack = [resolved_root]
+    stack: list[tuple[Path, str]] = [(resolved_root, "")]
+    scanned_dirs = 0
+    scanned_strm = 0
+    last_emit = time.monotonic()
+
     while stack:
-        cur = stack.pop()
+        if cancel_ev is not None and cancel_ev.is_set():
+            raise _PreviewCancelledError()
+        cur_dir, cur_rel = stack.pop()
+        scanned_dirs += 1
+        subdirs: list[tuple[Path, str]] = []
         try:
-            with os.scandir(cur) as it:
-                entries = sorted(it, key=lambda e: e.name)
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if name in _SKIP_DIR_NAMES or name.startswith(".dl302_strm_"):
+                        continue
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            sub_path = Path(entry.path)
+                            sub_res = sub_path.resolve()
+                            if is_path_within(sub_res, resolved_root, strict_child=True):
+                                sub_rel = f"{cur_rel}/{name}" if cur_rel else name
+                                subdirs.append((sub_res, sub_rel))
+                            continue
+                        if not name.lower().endswith(".strm"):
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                    except OSError as exc:
+                        logger.debug("scandir entry skipped path=%s err=%s", entry.path, exc)
+                        continue
+                    rel_posix = f"{cur_rel}/{name}" if cur_rel else name
+                    scanned_strm += 1
+                    yield Path(entry.path), rel_posix
+                    if cancel_ev is not None and (scanned_strm & 255) == 0 and cancel_ev.is_set():
+                        raise _PreviewCancelledError()
+                    if progress_cb is not None and (
+                        (scanned_strm % 500 == 0) or (time.monotonic() - last_emit >= 0.25)
+                    ):
+                        last_emit = time.monotonic()
+                        progress_cb(scanned_dirs, scanned_strm)
         except OSError as exc:
-            logger.debug("scandir skipped cur=%s err=%s", cur, exc)
+            logger.debug("scandir skipped cur=%s err=%s", cur_dir, exc)
             continue
-        subdirs: list[Path] = []
-        for entry in entries:
-            if entry.name in {".trash", "@eaDir", "#recycle"} or entry.name.startswith(".dl302_strm_"):
-                continue
-            if entry.is_symlink():
-                continue
-            p = Path(entry.path)
-            if entry.is_dir(follow_symlinks=False):
-                subdirs.append(p)
-            elif entry.is_file(follow_symlinks=False) and entry.name.lower().endswith(".strm"):
-                try:
-                    resolved = p.resolve()
-                except OSError as exc:
-                    logger.debug("resolve strm failed path=%s err=%s", p, exc)
-                    continue
-                if is_path_within(resolved, resolved_root, strict_child=True):
-                    yield resolved, resolved.relative_to(resolved_root).as_posix()
         for sd in reversed(subdirs):
             stack.append(sd)
+        if progress_cb is not None and (
+            (scanned_dirs % 200 == 0) or (time.monotonic() - last_emit >= 0.25)
+        ):
+            last_emit = time.monotonic()
+            progress_cb(scanned_dirs, scanned_strm)
+    if progress_cb is not None:
+        progress_cb(scanned_dirs, scanned_strm)
 
 
 def _detect_best_strm_alignment(
@@ -782,14 +878,13 @@ def _match_single_strm(
     return "unmatched", None
 
 
-def _is_importable_metadata_file(path: Path) -> bool:
-    if not path.is_file() or path.is_symlink():
-        return False
-    name = path.name
+def _is_importable_metadata_name(name: str) -> bool:
+    """纯字符串过滤可导入的本地元数据文件名（0 系统调用）。"""
     if not name or name.startswith(".") or name.startswith(".dl302_strm_"):
         return False
     low = name.lower()
-    ext = path.suffix.lower()
+    dot_idx = low.rfind(".")
+    ext = low[dot_idx:] if dot_idx > 0 else ""
     if ext in _VIDEO_SKIP_EXTS:
         return False
     if ext == ".nfo" or ext in _METADATA_IMAGE_EXTS or ext in _METADATA_SUBTITLE_EXTS:
@@ -799,27 +894,186 @@ def _is_importable_metadata_file(path: Path) -> bool:
     return False
 
 
+def _is_importable_metadata_file(path: Path) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    return _is_importable_metadata_name(path.name)
+
+
 _SEASON_SUBDIR_RE = re.compile(
     r"^(?:season\s*\d+|s\d{1,2}|specials|第\s*\d+\s*季|特别篇|番外篇?)$",
     re.IGNORECASE,
 )
 
 
+def _is_season_subdir_name(name: str) -> bool:
+    clean = str(name or "").strip()
+    if not clean:
+        return False
+    if _SEASON_SUBDIR_RE.match(clean):
+        return True
+    from app.services.strm_scrape.batch_engine import is_season_dir_name
+
+    return bool(is_season_dir_name(clean))
+
+
+@dataclass
+class _TargetStrmSnapshot:
+    """目标 STRM 目录单趟扫描快照：同时服务于目录对齐、剧集父目录放行、已有文件判重与缺失 NFO 计算。"""
+
+    direct_strm_dirs: dict[str, str] = field(default_factory=dict)
+    show_parent_dirs: set[str] = field(default_factory=set)
+    dir_rel_by_key: dict[str, str] = field(default_factory=dict)
+    existing_files_by_dir: dict[str, set[str]] = field(default_factory=dict)
+    strm_rels_by_dir: dict[str, list[str]] = field(default_factory=dict)
+    dirs_with_nfo: set[str] = field(default_factory=set)
+    dirs_with_tvshow_nfo: set[str] = field(default_factory=set)
+    strm_count: int = 0
+    scanned_dirs: int = 0
+
+
+def _scan_target_strm_tree(
+    root: Path,
+    *,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_ev: threading.Event | None = None,
+) -> _TargetStrmSnapshot:
+    """单趟高速扫描目标 STRM 目录树（零单文件 resolve / stat，单趟产出全量目录与文件快照）。"""
+    from app.services.strm_scrape.batch_engine import is_season_dir_name
+
+    resolved_root = root.resolve()
+    snap = _TargetStrmSnapshot()
+    stack: list[tuple[Path, str]] = [(resolved_root, "")]
+    last_emit = time.monotonic()
+
+    while stack:
+        if cancel_ev is not None and cancel_ev.is_set():
+            raise _PreviewCancelledError()
+        cur_dir, cur_rel = stack.pop()
+        snap.scanned_dirs += 1
+        dir_key = _norm_dir_key(cur_rel)
+        if dir_key not in snap.dir_rel_by_key:
+            snap.dir_rel_by_key[dir_key] = cur_rel
+
+        existing_names: set[str] | None = None
+        dir_strm_rels: list[str] | None = None
+        has_nfo = False
+        has_tvshow_nfo = False
+        subdirs: list[tuple[Path, str]] = []
+
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    name_low = name.lower()
+                    if name in _SKIP_DIR_NAMES or name.startswith(".dl302_strm_"):
+                        continue
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if name.startswith(".") and name_low != ".actors":
+                                continue
+                            sub_res = Path(entry.path).resolve()
+                            if is_path_within(sub_res, resolved_root, strict_child=True):
+                                sub_rel = f"{cur_rel}/{name}" if cur_rel else name
+                                subdirs.append((sub_res, sub_rel))
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                    except OSError as exc:
+                        logger.debug("target scandir entry skipped path=%s err=%s", entry.path, exc)
+                        continue
+
+                    if existing_names is None:
+                        existing_names = set()
+                    existing_names.add(_norm_dir_key(name))
+
+                    if name_low.endswith(".strm"):
+                        rel_posix = f"{cur_rel}/{name}" if cur_rel else name
+                        if dir_strm_rels is None:
+                            dir_strm_rels = []
+                        dir_strm_rels.append(rel_posix)
+                        snap.strm_count += 1
+                    elif name_low.endswith(".nfo"):
+                        has_nfo = True
+                        if name_low == "tvshow.nfo":
+                            has_tvshow_nfo = True
+        except OSError as exc:
+            logger.debug("target scandir skipped cur=%s err=%s", cur_dir, exc)
+            continue
+
+        if existing_names:
+            snap.existing_files_by_dir[dir_key] = existing_names
+        if has_nfo:
+            snap.dirs_with_nfo.add(dir_key)
+        if has_tvshow_nfo:
+            snap.dirs_with_tvshow_nfo.add(dir_key)
+        if dir_strm_rels:
+            if dir_key not in snap.direct_strm_dirs:
+                snap.direct_strm_dirs[dir_key] = cur_rel
+            snap.strm_rels_by_dir[dir_key] = dir_strm_rels
+            if cur_rel:
+                leaf = cur_rel.rsplit("/", 1)[-1].strip()
+                if _SEASON_SUBDIR_RE.match(leaf) or is_season_dir_name(leaf):
+                    grand = posixpath_dirname(cur_rel)
+                    if grand:
+                        snap.show_parent_dirs.add(_norm_dir_key(grand))
+
+        for sd in reversed(subdirs):
+            stack.append(sd)
+
+        if progress_cb is not None and (
+            (snap.scanned_dirs % 200 == 0) or (time.monotonic() - last_emit >= 0.25)
+        ):
+            last_emit = time.monotonic()
+            progress_cb(snap.scanned_dirs, snap.strm_count)
+
+    if progress_cb is not None:
+        progress_cb(snap.scanned_dirs, snap.strm_count)
+    return snap
+
+
 def _collect_strm_parent_dirs(root: Path) -> set[str]:
-    """收集目标目录内包含至少一个 .strm 文件的相对目录集合（小写键）；
-    M-21: 若直接父目录为季子目录（Season 01 / Specials / 第1季），自动纳入其上一级剧集根目录以保留 tvshow.nfo 与海报。
-    """
-    dirs: set[str] = set()
-    for _fp, rel in _iter_disk_strm_files(root):
-        parent = posixpath_dirname(rel)
-        dirs.add(parent.lower())
-        if parent:
-            leaf = parent.rsplit("/", 1)[-1].strip()
-            if _SEASON_SUBDIR_RE.match(leaf):
-                grand = posixpath_dirname(parent)
-                if grand:
-                    dirs.add(grand.lower())
-    return dirs
+    """收集目标目录内包含至少一个 .strm 文件的相对目录集合（NFC 小写键）及其季目录的直接剧集父目录。"""
+    snap = _scan_target_strm_tree(root)
+    return set(snap.direct_strm_dirs.keys()) | snap.show_parent_dirs
+
+
+def _is_allowed_metadata_target_dir(
+    dst_parent_key: str,
+    direct_dirs: set[str] | dict[str, str],
+    show_parents: set[str],
+) -> tuple[bool, str]:
+    """判断映射后的目标父目录是否命中允许的 STRM 作品目录体系（direct / show_parent / companion_subdir）。"""
+    if dst_parent_key in direct_dirs:
+        return True, "direct"
+    if dst_parent_key and dst_parent_key in show_parents:
+        return True, "show_parent"
+    if dst_parent_key:
+        parent_key, _, leaf = dst_parent_key.rpartition("/")
+        if leaf in _METADATA_COMPANION_SUBDIRS:
+            if parent_key in direct_dirs or (parent_key and parent_key in show_parents):
+                return True, "companion_subdir"
+    return False, "unmatched"
+
+
+def _resolve_canonical_target_rel(mapped_rel: str, dir_rel_by_key: dict[str, str]) -> str:
+    """在区分大小写的 Linux 盘上，将映射目录对齐到目标已存在的实际大小写目录路径，防止裂出重复目录。"""
+    parent_rel, sep, fname = mapped_rel.rpartition("/")
+    if not sep or not parent_rel:
+        return mapped_rel
+    parent_key = _norm_dir_key(parent_rel)
+    canonical_parent = dir_rel_by_key.get(parent_key)
+    if canonical_parent is not None:
+        return f"{canonical_parent}/{fname}" if canonical_parent else fname
+    grand_rel, g_sep, leaf = parent_rel.rpartition("/")
+    if g_sep and grand_rel and leaf.lower() in _METADATA_COMPANION_SUBDIRS:
+        canonical_grand = dir_rel_by_key.get(_norm_dir_key(grand_rel))
+        if canonical_grand is not None:
+            prefix = f"{canonical_grand}/{leaf}" if canonical_grand else leaf
+            return f"{prefix}/{fname}"
+    return mapped_rel
 
 
 def posixpath_dirname(rel_posix: str) -> str:
@@ -828,37 +1082,112 @@ def posixpath_dirname(rel_posix: str) -> str:
     return parent
 
 
-def _iter_importable_metadata_files(src_root: Path) -> Iterator[tuple[Path, str, int]]:
+def _iter_importable_metadata_files_fast(
+    src_root: Path,
+    *,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_ev: threading.Event | None = None,
+) -> Iterator[tuple[Path, str, int]]:
+    """单趟高速遍历源目录可导入元数据文件（允许 `.actors`；先纯字符串过滤后缀再单次 stat；零单文件 resolve）。"""
     resolved_root = src_root.resolve()
-    stack = [resolved_root]
+    stack: list[tuple[Path, str]] = [(resolved_root, "")]
+    scanned_dirs = 0
+    scanned_files = 0
+    last_emit = time.monotonic()
+
     while stack:
-        cur = stack.pop()
+        if cancel_ev is not None and cancel_ev.is_set():
+            raise _PreviewCancelledError()
+        cur_dir, cur_rel = stack.pop()
+        scanned_dirs += 1
+        subdirs: list[tuple[Path, str]] = []
         try:
-            with os.scandir(cur) as it:
-                entries = sorted(it, key=lambda e: e.name)
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    name_low = name.lower()
+                    if name in _SKIP_DIR_NAMES or name.startswith(".dl302_strm_"):
+                        continue
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if name.startswith(".") and name_low != ".actors":
+                                continue
+                            sub_res = Path(entry.path).resolve()
+                            if is_path_within(sub_res, resolved_root, strict_child=True):
+                                sub_rel = f"{cur_rel}/{name}" if cur_rel else name
+                                subdirs.append((sub_res, sub_rel))
+                            continue
+                        if not _is_importable_metadata_name(name):
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError as exc:
+                        logger.debug("metadata entry skipped path=%s err=%s", entry.path, exc)
+                        continue
+                    rel_posix = f"{cur_rel}/{name}" if cur_rel else name
+                    scanned_files += 1
+                    yield Path(entry.path), rel_posix, int(st.st_size or 0)
+                    if cancel_ev is not None and (scanned_files & 255) == 0 and cancel_ev.is_set():
+                        raise _PreviewCancelledError()
+                    if progress_cb is not None and (
+                        (scanned_files % 500 == 0) or (time.monotonic() - last_emit >= 0.25)
+                    ):
+                        last_emit = time.monotonic()
+                        progress_cb(scanned_dirs, scanned_files)
         except OSError as exc:
-            logger.debug("metadata scandir skipped cur=%s err=%s", cur, exc)
+            logger.debug("metadata scandir skipped cur=%s err=%s", cur_dir, exc)
             continue
-        subdirs: list[Path] = []
-        for entry in entries:
-            if entry.name in {".trash", "@eaDir", "#recycle"} or entry.name.startswith("."):
-                continue
-            if entry.is_symlink():
-                continue
-            p = Path(entry.path)
-            if entry.is_dir(follow_symlinks=False):
-                subdirs.append(p)
-            elif entry.is_file(follow_symlinks=False) and _is_importable_metadata_file(p):
-                try:
-                    resolved = p.resolve()
-                    st = resolved.stat()
-                except OSError as exc:
-                    logger.debug("metadata stat failed path=%s err=%s", p, exc)
-                    continue
-                if is_path_within(resolved, resolved_root, strict_child=True):
-                    yield resolved, resolved.relative_to(resolved_root).as_posix(), int(st.st_size or 0)
         for sd in reversed(subdirs):
             stack.append(sd)
+        if progress_cb is not None and (
+            (scanned_dirs % 200 == 0) or (time.monotonic() - last_emit >= 0.25)
+        ):
+            last_emit = time.monotonic()
+            progress_cb(scanned_dirs, scanned_files)
+    if progress_cb is not None:
+        progress_cb(scanned_dirs, scanned_files)
+
+
+def _iter_importable_metadata_files(src_root: Path) -> Iterator[tuple[Path, str, int]]:
+    return _iter_importable_metadata_files_fast(src_root)
+
+
+def _stratified_sample_dirs(
+    all_dirs: Iterable[str],
+    *,
+    limit: int = _ALIGN_META_SAMPLE_LIMIT,
+) -> list[str]:
+    """按一级目录分层均匀抽样唯一目录，彻底消除字母序前 300 个目录的抽样偏倚。"""
+    buckets: dict[str, list[str]] = {}
+    seen: set[str] = set()
+    for raw_dir in all_dirs:
+        key = _norm_dir_key(raw_dir)
+        if key in seen:
+            continue
+        seen.add(key)
+        top = key.split("/", 1)[0] if key else ""
+        buckets.setdefault(top, []).append(raw_dir)
+
+    if not buckets:
+        return []
+    sampled: list[str] = []
+    bucket_lists = list(buckets.values())
+    idx = 0
+    while len(sampled) < limit:
+        added_any = False
+        for items in bucket_lists:
+            if idx < len(items):
+                sampled.append(items[idx])
+                added_any = True
+                if len(sampled) >= limit:
+                    break
+        if not added_any:
+            break
+        idx += 1
+    return sampled
 
 
 def _detect_best_metadata_dir_alignment(
@@ -869,6 +1198,7 @@ def _detect_best_metadata_dir_alignment(
     source_name: str,
     explicit_strip: str | None = None,
     explicit_prepend: str | None = None,
+    target_orig_dirs: Iterable[str] | None = None,
 ) -> tuple[str, str]:
     strip_override = _normalize_prefix_seg(explicit_strip) if explicit_strip is not None and str(explicit_strip).strip() else None
     prepend_override = _normalize_prefix_seg(explicit_prepend) if explicit_prepend is not None and str(explicit_prepend).strip() else None
@@ -878,48 +1208,93 @@ def _detect_best_metadata_dir_alignment(
     if not target_strm_dirs_lower:
         return "", ""
 
+    target_keys = {_norm_dir_key(d) for d in target_strm_dirs_lower}
+
     strip_cands: list[str] = [""]
-    top_src: Counter[str] = Counter()
+    strip_seen: set[str] = {""}
+    top1_src: Counter[str] = Counter()
+    top2_src: Counter[str] = Counter()
     for d in sample_src_dirs:
-        parts = [p for p in d.split("/") if p]
+        parts = [p for p in str(d or "").replace("\\", "/").strip("/").split("/") if p]
         if len(parts) >= 2:
-            top_src[f"{parts[0]}/"] += 1
-    for pref, _ in top_src.most_common(4):
-        if pref not in strip_cands:
+            top1_src[f"{parts[0]}/"] += 1
+        if len(parts) >= 3:
+            top2_src[f"{parts[0]}/{parts[1]}/"] += 1
+    for pref, _ in top1_src.most_common(6) + top2_src.most_common(6):
+        pk = _norm_dir_key(pref)
+        if pk not in strip_seen:
+            strip_seen.add(pk)
             strip_cands.append(pref)
 
     prepend_cands: list[str] = [""]
+    prepend_seen: set[str] = {""}
+
+    def _add_prepend(cand: str) -> None:
+        ck = _norm_dir_key(cand)
+        if ck and ck not in prepend_seen:
+            prepend_seen.add(ck)
+            prepend_cands.append(cand)
+
     if source_name:
-        prepend_cands.append(f"{source_name}/")
+        _add_prepend(f"{source_name}/")
     try:
         with os.scandir(target_root) as it:
+            top_count = 0
             for e in it:
                 if not e.name.startswith(".") and e.is_dir(follow_symlinks=False):
-                    cand = f"{e.name}/"
-                    if cand not in prepend_cands:
-                        prepend_cands.append(cand)
+                    _add_prepend(f"{e.name}/")
+                    top_count += 1
+                    if top_count >= 16:
+                        break
     except OSError as exc:
         logger.debug("scan target top dirs skipped root=%s err=%s", target_root, exc)
 
+    if target_orig_dirs is not None:
+        top1_dst: Counter[str] = Counter()
+        top2_dst: Counter[str] = Counter()
+        for td in target_orig_dirs:
+            parts = [p for p in str(td or "").replace("\\", "/").strip("/").split("/") if p]
+            if len(parts) >= 2:
+                top1_dst[f"{parts[0]}/"] += 1
+            if len(parts) >= 3:
+                top2_dst[f"{parts[0]}/{parts[1]}/"] += 1
+        for pref, _ in top1_dst.most_common(6) + top2_dst.most_common(6):
+            _add_prepend(pref)
+
+    sample_norm_parts = [
+        [seg for seg in _norm_dir_key(d).split("/") if seg]
+        for d in sample_src_dirs
+    ]
+    strip_parsed = [(s_val, [seg for seg in _norm_dir_key(s_val).split("/") if seg]) for s_val in strip_cands]
+    prepend_parsed = [(p_val, _norm_dir_key(p_val)) for p_val in prepend_cands]
+
     best_score = -1
     best_pair = ("", "")
-    for s_val in strip_cands:
-        s_low = s_val.lower()
-        for p_val in prepend_cands:
-            p_low = p_val.lower()
+    for s_val, s_segs in strip_parsed:
+        s_len = len(s_segs)
+        # 预过滤可剥离的样本目录，加速内层循环
+        stripped_samples: list[str] = []
+        for d_segs in sample_norm_parts:
+            if s_len:
+                if len(d_segs) < s_len or d_segs[:s_len] != s_segs:
+                    continue
+                stripped_samples.append("/".join(d_segs[s_len:]))
+            else:
+                stripped_samples.append("/".join(d_segs))
+        if not stripped_samples:
+            continue
+
+        for p_val, p_key in prepend_parsed:
             hits = 0
-            for d in sample_src_dirs:
-                dl = d.lower()
-                if s_low:
-                    if not dl.startswith(s_low):
-                        continue
-                    dl = dl[len(s_low) :]
-                cand = f"{p_low}{dl}".strip("/")
-                if cand in target_strm_dirs_lower:
+            for rem in stripped_samples:
+                cand = f"{p_key}/{rem}" if (p_key and rem) else (p_key or rem)
+                if cand in target_keys:
                     hits += 1
-            tie_bonus = (0 if s_val else 2) + (0 if p_val else 1)
-            score = hits * 10 + tie_bonus
-            if hits > 0 and score > best_score:
+            if hits <= 0:
+                continue
+            depth_penalty = s_len * 2 + (p_key.count("/") + 1 if p_key else 0)
+            score = hits * 100 - depth_penalty
+            if score > best_score:
                 best_score = score
                 best_pair = (s_val, p_val)
     return best_pair
@@ -927,11 +1302,29 @@ def _detect_best_metadata_dir_alignment(
 
 def _map_rel_path(rel_posix: str, strip_prefix: str, prepend_prefix: str) -> str:
     clean = str(rel_posix or "").replace("\\", "/").strip("/")
-    if strip_prefix and clean.lower().startswith(strip_prefix.lower()):
-        clean = clean[len(strip_prefix) :].lstrip("/")
+    if strip_prefix:
+        strip_segs = [s for s in strip_prefix.replace("\\", "/").strip("/").split("/") if s]
+        rel_segs = [s for s in clean.split("/") if s]
+        if (
+            strip_segs
+            and len(rel_segs) >= len(strip_segs)
+            and all(_norm_dir_key(rel_segs[i]) == _norm_dir_key(strip_segs[i]) for i in range(len(strip_segs)))
+        ):
+            clean = "/".join(rel_segs[len(strip_segs) :])
     if prepend_prefix:
-        clean = f"{prepend_prefix.rstrip('/')}/{clean}" if clean else prepend_prefix.rstrip("/")
+        pref = prepend_prefix.replace("\\", "/").strip("/")
+        clean = f"{pref}/{clean}" if clean else pref
     return clean
+
+
+def _extract_unmatched_prefix_bucket(src_dir: str) -> str:
+    """将未命中源目录按 1~2 级分类目录聚合成可操作的跳过分布桶。"""
+    parts = [p for p in str(src_dir or "").replace("\\", "/").strip("/").split("/") if p]
+    if len(parts) >= 3:
+        return f"{parts[0]}/{parts[1]}/"
+    if len(parts) >= 1:
+        return f"{parts[0]}/"
+    return "(根目录)"
 
 
 def list_platform_migrate_backups(limit: int = 8) -> list[dict[str, Any]]:
@@ -1073,15 +1466,34 @@ def _check_orphan_prune_guard(
     return True, ""
 
 
-def _dir_has_nfo_file(dir_path: Path) -> bool:
-    try:
-        with os.scandir(dir_path) as it:
-            for e in it:
-                if e.name.lower().endswith(".nfo") and e.is_file(follow_symlinks=False):
-                    return True
-    except OSError as exc:
-        logger.debug("check dir nfo skipped dir=%s err=%s", dir_path, exc)
-    return False
+def _compute_missing_nfo_from_snapshot(
+    snapshot: _TargetStrmSnapshot,
+    *,
+    planned_import_nfo_dirs_key: set[str] | None = None,
+    excluded_strm_rels: set[str] | None = None,
+) -> tuple[int, list[str]]:
+    """纯内存核算目标快照内仍缺 .nfo 的作品目录（0 额外磁盘遍历，自动识别季父目录 tvshow.nfo 及待导入 NFO）。"""
+    from app.services.strm_scrape.batch_engine import is_season_dir_name
+
+    excluded = {str(r).strip("/") for r in (excluded_strm_rels or set())}
+    planned_nfo = {_norm_dir_key(d) for d in (planned_import_nfo_dirs_key or set())}
+    missing_dirs: list[str] = []
+
+    for dir_key, orig_rel in sorted(snapshot.direct_strm_dirs.items()):
+        if excluded:
+            dir_strms = snapshot.strm_rels_by_dir.get(dir_key) or []
+            if not any(r.strip("/") not in excluded for r in dir_strms):
+                continue
+        if dir_key in planned_nfo or dir_key in snapshot.dirs_with_nfo:
+            continue
+        last_seg = orig_rel.rsplit("/", 1)[-1] if orig_rel else ""
+        if orig_rel and (_SEASON_SUBDIR_RE.match(last_seg) or is_season_dir_name(last_seg)):
+            parent_rel = posixpath_dirname(orig_rel)
+            parent_key = _norm_dir_key(parent_rel)
+            if parent_key in planned_nfo or parent_key in snapshot.dirs_with_tvshow_nfo:
+                continue
+        missing_dirs.append(orig_rel or "(根目录)")
+    return len(missing_dirs), missing_dirs[:15]
 
 
 def _collect_missing_nfo_strm_dirs(
@@ -1089,54 +1501,15 @@ def _collect_missing_nfo_strm_dirs(
     *,
     planned_import_nfo_dirs_lower: set[str] | None = None,
     excluded_strm_rels: set[str] | None = None,
+    snapshot: _TargetStrmSnapshot | None = None,
 ) -> tuple[int, list[str]]:
-    """v2.55.0: 统计目标 STRM 目录下仍缺少 .nfo 的作品目录数与样本（自动识别 Season 父目录 tvshow.nfo 及即将导入的 NFO）。"""
-    from app.services.strm_scrape.batch_engine import is_season_dir_name
-
-    resolved_root = target_root.resolve()
-    excluded = {str(r).strip("/") for r in (excluded_strm_rels or set())}
-    planned_nfo = planned_import_nfo_dirs_lower or set()
-
-    # 收集所有尚存 .strm 的父目录（按小写去重保留原始相对路径）
-    strm_dirs: dict[str, str] = {}
-    for _fp, rel in _iter_disk_strm_files(resolved_root):
-        if rel.strip("/") in excluded:
-            continue
-        pdir = posixpath_dirname(rel)
-        key = pdir.lower()
-        if key not in strm_dirs:
-            strm_dirs[key] = pdir
-
-    missing_dirs: list[str] = []
-    dir_nfo_cache: dict[Path, bool] = {}
-
-    def _has_nfo_cached(p: Path) -> bool:
-        val = dir_nfo_cache.get(p)
-        if val is None:
-            val = _dir_has_nfo_file(p)
-            dir_nfo_cache[p] = val
-        return val
-
-    for low_key, orig_rel in sorted(strm_dirs.items()):
-        if low_key in planned_nfo:
-            continue
-        dir_abs = (resolved_root / Path(orig_rel)).resolve() if orig_rel else resolved_root
-        if orig_rel and not is_path_within(dir_abs, resolved_root, strict_child=True):
-            continue
-        if _has_nfo_cached(dir_abs):
-            continue
-        # 若是季目录（如 Show/Season 01），同时检查上级剧集目录是否已有或将导入 tvshow.nfo
-        last_seg = orig_rel.rsplit("/", 1)[-1] if orig_rel else ""
-        if orig_rel and is_season_dir_name(last_seg):
-            parent_rel = posixpath_dirname(orig_rel)
-            if parent_rel.lower() in planned_nfo:
-                continue
-            parent_abs = (resolved_root / Path(parent_rel)).resolve() if parent_rel else resolved_root
-            if parent_abs != resolved_root and is_path_within(parent_abs, resolved_root, strict_child=True):
-                if (parent_abs / "tvshow.nfo").is_file():
-                    continue
-        missing_dirs.append(orig_rel or "(根目录)")
-    return len(missing_dirs), missing_dirs[:15]
+    """v2.55.0: 统计目标 STRM 目录下仍缺少 .nfo 的作品目录数与样本（复用单趟快照免重复遍历）。"""
+    snap = snapshot if snapshot is not None else _scan_target_strm_tree(target_root)
+    return _compute_missing_nfo_from_snapshot(
+        snap,
+        planned_import_nfo_dirs_key=planned_import_nfo_dirs_lower,
+        excluded_strm_rels=excluded_strm_rels,
+    )
 
 
 def _estimate_orphan_empty_dirs(
@@ -1331,14 +1704,18 @@ def _prune_orphan_strms_with_backup(
                 break
             cur_dir = cur_dir.parent
 
-    if pruned_orphans > 0 and target_path == eff_strm_root:
+    rel_prefix = _resolve_rel_to_strm_root(target_path, eff_strm_root)
+    if pruned_orphans > 0 and rel_prefix is not None:
+        eff_root_resolved = eff_strm_root.resolve()
+        root_removed_rels = [_join_root_rel(rel_prefix, rel_k) for rel_k in removed_rels]
+        root_removed_dirs = sorted({_join_root_rel(rel_prefix, d) for d in removed_dirs if _join_root_rel(rel_prefix, d)})
         try:
             with _INCREMENTAL_MANIFEST_LOCK:
-                manifest_path = target_path / f"{strm._MANIFEST_PREFIX}{eff_mode}.json"
-                hashes_path = target_path / f"{strm._HASHES_PREFIX}{eff_mode}.json"
+                manifest_path = eff_root_resolved / f"{strm._MANIFEST_PREFIX}{eff_mode}.json"
+                hashes_path = eff_root_resolved / f"{strm._HASHES_PREFIX}{eff_mode}.json"
                 existing_manifest = set(strm._load_manifest(manifest_path))
                 existing_hashes = strm._load_hashes_manifest(hashes_path)
-                for rel_k in removed_rels:
+                for rel_k in root_removed_rels:
                     existing_manifest.discard(rel_k)
                     existing_hashes.pop(rel_k, None)
                 _atomic_write_text(manifest_path, json.dumps(sorted(existing_manifest), ensure_ascii=False, separators=(",", ":")))
@@ -1351,14 +1728,14 @@ def _prune_orphan_strms_with_backup(
             from app.models.strm_scrape import StrmScrapeItem
 
             with SessionLocal() as sdb:
-                for start_idx in range(0, len(removed_rels), 300):
-                    chunk = removed_rels[start_idx : start_idx + 300]
+                for start_idx in range(0, len(root_removed_rels), 300):
+                    chunk = root_removed_rels[start_idx : start_idx + 300]
                     sdb.execute(sa_delete(StrmScrapeItem).where(StrmScrapeItem.rel_path.in_(chunk)))
                 sdb.commit()
         except Exception as exc:
             logger.debug("孤儿清理同步删除 StrmScrapeItem 跳过: %s", exc)
         strm.invalidate_strm_prefix_audit_cache()
-        if removed_dirs:
+        if root_removed_dirs:
             try:
                 from app.services.dl302_strm_parts.media_refresh import schedule_async_dirty_dir_media_refresh
 
@@ -1366,9 +1743,9 @@ def _prune_orphan_strms_with_backup(
                     mcfg = strm.load_effective_strm_config(mdb)
                 if bool(mcfg.get("strm_auto_refresh_media")):
                     schedule_async_dirty_dir_media_refresh(
-                        root_dir=str(target_path),
+                        root_dir=str(eff_root_resolved),
                         changed_dirs=[],
-                        removed_dirs=sorted(removed_dirs),
+                        removed_dirs=root_removed_dirs,
                         trigger=trigger,
                     )
             except Exception as exc:
@@ -1383,18 +1760,21 @@ def _prune_orphan_strms_with_backup(
 
 
 def _queue_missing_nfo_tmdb_backfill(*, target_path: Path, eff_strm_root: Path) -> dict[str, Any]:
-    """v2.55.0: 迁移结束后将仍缺 NFO 的作品自动排队到 TMDB 后台异步刮削（missing_only=True，绝不覆盖已有 NFO）。"""
-    if target_path != eff_strm_root:
+    """迁移结束后将仍缺 NFO 的作品自动排队到 TMDB 后台异步刮削（支持 STRM 根目录及其任意子目录，如 /strm/115）。"""
+    rel_prefix = _resolve_rel_to_strm_root(target_path, eff_strm_root)
+    if rel_prefix is None:
         return {
             "queued": False,
             "job_id": None,
-            "message": "目标目录不是当前生效的 STRM 根目录，跳过自动排队 TMDB 补全",
+            "dir_prefix": "",
+            "message": f"目标目录不在当前生效的 STRM 根目录（{eff_strm_root.resolve().as_posix()}）内，跳过自动排队 TMDB 补全",
         }
     with SessionLocal() as tdb:
         if not _is_tmdb_configured_for_backfill(tdb):
             return {
                 "queued": False,
                 "job_id": None,
+                "dir_prefix": rel_prefix,
                 "message": "未配置 TMDB API Key，已跳过自动排队补全（配置后可在「NFO 与海报刮削」一键补齐）",
             }
     try:
@@ -1402,23 +1782,200 @@ def _queue_missing_nfo_tmdb_backfill(*, target_path: Path, eff_strm_root: Path) 
 
         res = strm_scraper.submit_scrape_job(
             mode="missing_only",
+            dir_prefix=(rel_prefix or None),
             download_images=True,
             download_episode_thumbs=False,
             auto_refresh_index=True,
         )
+        default_msg = (
+            f"已自动排队 TMDB 后台补全缺失 NFO（仅范围：{rel_prefix}）"
+            if rel_prefix
+            else "已自动排队 TMDB 后台补全缺失 NFO"
+        )
         return {
             "queued": bool(res.get("ok")),
             "job_id": res.get("job_id"),
+            "dir_prefix": rel_prefix,
             "reused": bool(res.get("reused")),
-            "message": str(res.get("message") or "已自动排队 TMDB 后台补全缺失 NFO"),
+            "message": str(res.get("message") or default_msg),
         }
     except Exception as exc:
         logger.warning("迁移后自动排队 TMDB 补全缺失 NFO 失败: %s", exc)
         return {
             "queued": False,
             "job_id": None,
+            "dir_prefix": rel_prefix,
             "message": f"自动排队 TMDB 补全失败：{exc}",
         }
+
+
+def _plan_import_metadata_items(
+    *,
+    all_meta: list[tuple[Path, str, int]],
+    target_snap: _TargetStrmSnapshot,
+    best_strip: str,
+    best_prepend: str,
+    only_matched_strm_dirs: bool,
+    overwrite_existing: bool,
+    effective_action: str,
+    collect_plan_paths: bool = False,
+    dst_root: Path | None = None,
+    cancel_ev: threading.Event | None = None,
+) -> dict[str, Any]:
+    """统一执行模式 2 元数据过滤、剧集父目录/附属子目录命中、已有文件 O(1) 判重与未命中目录归因。"""
+    direct_dirs = target_snap.direct_strm_dirs
+    show_parents = target_snap.show_parent_dirs
+    has_any_target_strm = bool(direct_dirs)
+
+    counts: dict[str, int] = {
+        "scanned": len(all_meta),
+        "will_import": 0,
+        "nfo_count": 0,
+        "image_count": 0,
+        "subtitle_count": 0,
+        "other_meta_count": 0,
+        "show_parent_matched_count": 0,
+        "companion_subdir_matched_count": 0,
+        "skipped_existing": 0,
+        "skipped_unmatched_dir": 0,
+        "total_bytes": 0,
+        "missing_nfo_dirs": 0,
+        "orphan_strm_count": 0,
+        "orphan_empty_dirs_count": 0,
+    }
+    samples: list[dict[str, Any]] = []
+    planned_nfo_dirs_key: set[str] = set()
+    plan_items: list[tuple[Path, str, int]] = []
+    unmatched_prefix_counts: Counter[str] = Counter()
+    unmatched_prefix_sample_dir: dict[str, str] = {}
+    unmatched_dir_samples: list[dict[str, str]] = []
+    unmatched_dir_seen: set[str] = set()
+    # 缓存目标父目录的边界校验结果（零重复 resolve，每目录仅校验一次）
+    validated_dst_parents: dict[str, bool] = {}
+
+    for idx_i, (src_fp, rel, fsize) in enumerate(all_meta):
+        if cancel_ev is not None and (idx_i & 1023) == 0 and cancel_ev.is_set():
+            raise _PreviewCancelledError()
+
+        mapped_rel = _map_rel_path(rel, best_strip, best_prepend)
+        if not _validate_safe_mapped_rel(mapped_rel):
+            counts["skipped_unmatched_dir"] += 1
+            continue
+
+        mapped_parent = posixpath_dirname(mapped_rel)
+        dst_parent_key = _norm_dir_key(mapped_parent)
+        match_kind = "all"
+
+        if only_matched_strm_dirs:
+            if not has_any_target_strm:
+                allowed = False
+                match_kind = "unmatched"
+            else:
+                allowed, match_kind = _is_allowed_metadata_target_dir(
+                    dst_parent_key,
+                    direct_dirs,
+                    show_parents,
+                )
+            if not allowed:
+                counts["skipped_unmatched_dir"] += 1
+                src_dir = posixpath_dirname(rel)
+                bucket = _extract_unmatched_prefix_bucket(src_dir)
+                unmatched_prefix_counts[bucket] += 1
+                if bucket not in unmatched_prefix_sample_dir:
+                    unmatched_prefix_sample_dir[bucket] = src_dir or "(根目录)"
+                src_dir_key = _norm_dir_key(src_dir)
+                if len(unmatched_dir_samples) < _MAX_UNMATCHED_SAMPLES and src_dir_key not in unmatched_dir_seen:
+                    unmatched_dir_seen.add(src_dir_key)
+                    unmatched_dir_samples.append(
+                        {
+                            "source_dir": src_dir or "(根目录)",
+                            "mapped_dir": mapped_parent or "(根目录)",
+                            "sample_file": rel.rsplit("/", 1)[-1],
+                        }
+                    )
+                continue
+
+        canonical_rel = _resolve_canonical_target_rel(mapped_rel, target_snap.dir_rel_by_key)
+        canonical_parent = posixpath_dirname(canonical_rel)
+        canonical_parent_key = _norm_dir_key(canonical_parent)
+
+        if dst_root is not None:
+            parent_ok = validated_dst_parents.get(canonical_parent_key)
+            if parent_ok is None:
+                try:
+                    p_abs = (dst_root / Path(canonical_parent)).resolve() if canonical_parent else dst_root
+                    parent_ok = (p_abs == dst_root) or is_path_within(p_abs, dst_root, strict_child=True)
+                except OSError:
+                    parent_ok = False
+                validated_dst_parents[canonical_parent_key] = parent_ok
+            if not parent_ok:
+                counts["skipped_unmatched_dir"] += 1
+                continue
+
+        fname = canonical_rel.rsplit("/", 1)[-1]
+        if not overwrite_existing:
+            existing_set = target_snap.existing_files_by_dir.get(canonical_parent_key)
+            if existing_set and _norm_dir_key(fname) in existing_set:
+                counts["skipped_existing"] += 1
+                continue
+
+        counts["will_import"] += 1
+        counts["total_bytes"] += fsize
+        if match_kind == "show_parent":
+            counts["show_parent_matched_count"] += 1
+        elif match_kind == "companion_subdir":
+            counts["companion_subdir_matched_count"] += 1
+
+        low_name = fname.lower()
+        dot_idx = low_name.rfind(".")
+        ext = low_name[dot_idx:] if dot_idx > 0 else ""
+        if ext == ".nfo":
+            counts["nfo_count"] += 1
+            planned_nfo_dirs_key.add(canonical_parent_key)
+        elif ext in _METADATA_IMAGE_EXTS:
+            counts["image_count"] += 1
+        elif ext in _METADATA_SUBTITLE_EXTS:
+            counts["subtitle_count"] += 1
+        else:
+            counts["other_meta_count"] += 1
+
+        if collect_plan_paths:
+            plan_items.append((src_fp, canonical_rel, fsize))
+
+        if len(samples) < _MAX_PREVIEW_SAMPLES:
+            samples.append(
+                {
+                    "source_rel": rel,
+                    "target_rel": canonical_rel,
+                    "size_bytes": fsize,
+                    "action": effective_action,
+                    "match_kind": match_kind,
+                }
+            )
+
+    unmatched_top_prefixes = [
+        {
+            "prefix": pref,
+            "count": int(cnt),
+            "sample_dir": unmatched_prefix_sample_dir.get(pref, ""),
+        }
+        for pref, cnt in unmatched_prefix_counts.most_common(_MAX_UNMATCHED_PREFIXES)
+    ]
+
+    return {
+        "counts": counts,
+        "samples": samples,
+        "planned_nfo_dirs_key": planned_nfo_dirs_key,
+        "plan_items": plan_items,
+        "unmatched_top_prefixes": unmatched_top_prefixes,
+        "unmatched_dir_samples": unmatched_dir_samples,
+    }
+
+
+def _smooth_stage_percent(base: int, span: int, count: int, half_point: float) -> int:
+    if count <= 0:
+        return base
+    return min(base + span, base + int(span * (1.0 - 1.0 / (1.0 + (count / max(1.0, half_point))))))
 
 
 def preview_platform_strm_migration(
@@ -1436,22 +1993,30 @@ def preview_platform_strm_migration(
     transfer_mode: str = "auto",
     auto_queue_missing_nfo: bool = True,
     prune_orphan_strm: bool = False,
+    preloaded_prefix_url: str | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_ev: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """预演分析（Dry-Run，零写盘、零删文件，短会话读缓存后立即释放 DB 连接再执行磁盘遍历）。"""
+    """预演分析（Dry-Run，零写盘、零删文件，短会话读缓存后立即释放 DB 连接再执行高速单趟磁盘扫描）。"""
     strm = _facade()
+
+    def _emit_progress(**payload: Any) -> None:
+        if progress_cb is not None:
+            progress_cb(payload)
 
     def _load_db_inputs(
         sdb: Session,
     ) -> tuple[dict[str, Any], str, _CacheMatchIndex | None, bool, tuple[bool, str]]:
         loaded_cfg = strm.load_effective_strm_config(sdb)
-        loaded_prefix = ""
+        loaded_prefix = str(preloaded_prefix_url or "").strip()
         loaded_idx: _CacheMatchIndex | None = None
         need_cache = (mode == "rewrite_strm") or bool(prune_orphan_strm)
         if need_cache:
-            loaded_prefix = (
-                strm.ensure_strm_prefix_url(sdb, request, persist_if_empty=False)
-                or str(loaded_cfg.get("strm_prefix_url") or "").strip()
-            )
+            if not loaded_prefix:
+                loaded_prefix = (
+                    strm.ensure_strm_prefix_url(sdb, request, persist_if_empty=False)
+                    or str(loaded_cfg.get("strm_prefix_url") or "").strip()
+                )
             eff_m = strm._normalize_strm_mode(loaded_cfg.get("strm_mode"))
             loaded_idx = _build_cache_match_index(sdb, loaded_cfg, account_ids=account_ids, mode=eff_m)
         tmdb_ok = _is_tmdb_configured_for_backfill(sdb)
@@ -1468,6 +2033,7 @@ def preview_platform_strm_migration(
         with SessionLocal() as short_db:
             cfg, loaded_prefix, loaded_idx, tmdb_configured, (prune_allowed, prune_guard_reason) = _load_db_inputs(short_db)
     eff_strm_root = str(cfg.get("strm_root_dir") or "/strm").strip() or "/strm"
+    eff_strm_root_path = Path(eff_strm_root).resolve()
 
     if mode == "rewrite_strm":
         target_path = _validate_allowed_dir(target_dir or eff_strm_root, field_name="目标 STRM 目录", must_exist=True)
@@ -1478,13 +2044,33 @@ def preview_platform_strm_migration(
         eff_mode = strm._normalize_strm_mode(cfg.get("strm_mode"))
         dl2_drives = cfg.get("dl2_strm_drives")
         url_token = str(cfg.get("dl2_url_token") or "").strip() or None
-        embed_anchor = bool(cfg.get("strm_embed_fid_anchor", False)) and eff_mode == "independent"
+        embed_anchor = bool(cfg.get("strm_embed_fid_anchor", True)) and eff_mode == "independent"
 
         cache_idx = loaded_idx if loaded_idx is not None else _CacheMatchIndex()
+        backfill_rel_prefix = _resolve_rel_to_strm_root(target_path, eff_strm_root_path)
+        tmdb_backfill_eligible = backfill_rel_prefix is not None
+
+        _emit_progress(
+            stage="scanning_target",
+            stage_index=1,
+            percent=8,
+            message="阶段 1/3：正在高速扫描目标目录 .strm 文件...",
+        )
 
         disk_entries: list[tuple[Path, str, str]] = []
         source_dist: Counter[str] = Counter()
-        for fp, rel in _iter_disk_strm_files(target_path):
+
+        def _on_rewrite_scan(s_dirs: int, s_strm: int) -> None:
+            _emit_progress(
+                stage="scanning_target",
+                stage_index=1,
+                percent=_smooth_stage_percent(8, 46, s_strm, 6000.0),
+                scanned_target_dirs=s_dirs,
+                scanned_target_strm=s_strm,
+                message=f"阶段 1/3：已扫描 {s_dirs} 个目录，发现 {s_strm} 个 .strm 文件...",
+            )
+
+        for fp, rel in _iter_disk_strm_files(target_path, progress_cb=_on_rewrite_scan, cancel_ev=cancel_ev):
             try:
                 with open(fp, "r", encoding="utf-8", errors="replace") as fh:
                     first_line = fh.readline().rstrip("\r\n").strip()
@@ -1493,6 +2079,18 @@ def preview_platform_strm_migration(
                 first_line = ""
             disk_entries.append((fp, rel, first_line))
             source_dist[classify_strm_source_url(first_line, prefix_url)] += 1
+
+        if cancel_ev is not None and cancel_ev.is_set():
+            raise _PreviewCancelledError()
+
+        _emit_progress(
+            stage="scanning_source",
+            stage_index=2,
+            percent=60,
+            scanned_target_strm=len(disk_entries),
+            scanned_source_files=len(disk_entries),
+            message=f"阶段 2/3：正在对齐 {len(disk_entries)} 个 .strm 与本地网盘目录缓存...",
+        )
 
         sample_rels = [rel for _, rel, _ in disk_entries[:_SAMPLE_ALIGN_LIMIT]]
         best_strip, best_prepend, align_field = _detect_best_strm_alignment(
@@ -1516,7 +2114,9 @@ def preview_platform_strm_migration(
         samples: list[dict[str, str]] = []
         unmatched_samples: list[dict[str, str]] = []
 
-        for _fp, rel, first_line in disk_entries:
+        for idx_i, (_fp, rel, first_line) in enumerate(disk_entries):
+            if cancel_ev is not None and (idx_i & 511) == 0 and cancel_ev.is_set():
+                raise _PreviewCancelledError()
             strategy, ref = _match_single_strm(
                 rel,
                 first_line,
@@ -1553,6 +2153,13 @@ def preview_platform_strm_migration(
                             "account": ref.account_name,
                         }
                     )
+
+        _emit_progress(
+            stage="analyzing",
+            stage_index=3,
+            percent=86,
+            message="阶段 3/3：正在核算孤儿 .strm 与缺失 NFO 作品目录...",
+        )
 
         detected_sources = [
             {"key": k, "label": _SOURCE_PLATFORM_LABELS.get(k, k), "count": int(v)}
@@ -1595,11 +2202,15 @@ def preview_platform_strm_migration(
 
         extra_hints: list[str] = []
         if auto_queue_missing_nfo and missing_nfo_count > 0:
-            extra_hints.append(
-                f"将自动排队 TMDB 补全 {missing_nfo_count} 个缺 NFO 作品目录"
-                if tmdb_configured
-                else f"发现 {missing_nfo_count} 个缺 NFO 作品目录（配置 TMDB API Key 后可自动补全）"
-            )
+            if not tmdb_backfill_eligible:
+                extra_hints.append(
+                    f"发现 {missing_nfo_count} 个缺 NFO 目录（当前目录不在生效 STRM 根目录 {eff_strm_root_path.as_posix()} 内，执行后不会自动排队 TMDB 补全）"
+                )
+            elif tmdb_configured:
+                scope_tip = f"（仅范围：{backfill_rel_prefix}）" if backfill_rel_prefix else ""
+                extra_hints.append(f"将自动排队 TMDB 补全 {missing_nfo_count} 个缺 NFO 作品目录{scope_tip}")
+            else:
+                extra_hints.append(f"发现 {missing_nfo_count} 个缺 NFO 作品目录（配置 TMDB API Key 后可自动补全）")
         if prune_orphan_strm and prune_allowed and len(orphan_rels) > 0:
             extra_hints.append(f"将备份并清理 {len(orphan_rels)} 个失联孤儿 .strm（含 {orphan_empty_dirs_count} 个空作品目录）")
 
@@ -1611,6 +2222,8 @@ def preview_platform_strm_migration(
             "warning": warning,
             "cache_media_total": cache_idx.total_media_items,
             "tmdb_configured": tmdb_configured,
+            "tmdb_backfill_eligible": tmdb_backfill_eligible,
+            "tmdb_backfill_dir_prefix": backfill_rel_prefix or "",
             "orphan_prune_allowed": bool(prune_orphan_strm and prune_allowed),
             "orphan_prune_guard_reason": prune_guard_reason if prune_orphan_strm else "",
             "alignment": {
@@ -1646,12 +2259,67 @@ def preview_platform_strm_migration(
         except OSError as exc:
             logger.debug("stat st_dev compare skipped err=%s", exc)
 
-        target_strm_dirs_lower = _collect_strm_parent_dirs(dst_path) if only_matched_strm_dirs else set()
-        # 若不过滤也仍收集少量用于自动探测对齐
-        align_target_dirs = target_strm_dirs_lower if only_matched_strm_dirs else _collect_strm_parent_dirs(dst_path)
+        backfill_rel_prefix = _resolve_rel_to_strm_root(dst_path, eff_strm_root_path)
+        tmdb_backfill_eligible = backfill_rel_prefix is not None
 
-        all_meta = list(_iter_importable_metadata_files(src_path))
-        sample_src_dirs = list(dict.fromkeys(posixpath_dirname(rel) for _, rel, _ in all_meta))[:_SAMPLE_ALIGN_LIMIT]
+        _emit_progress(
+            stage="scanning_target",
+            stage_index=1,
+            percent=5,
+            message=f"阶段 1/3：正在单趟扫描目标 STRM 目录（{dst_path.as_posix()}）...",
+        )
+
+        def _on_target_scan(t_dirs: int, t_strm: int) -> None:
+            _emit_progress(
+                stage="scanning_target",
+                stage_index=1,
+                percent=_smooth_stage_percent(5, 30, t_dirs, 800.0),
+                scanned_target_dirs=t_dirs,
+                scanned_target_strm=t_strm,
+                message=f"阶段 1/3：已扫描目标 {t_dirs} 个目录，定位 {t_strm} 个 .strm 文件...",
+            )
+
+        target_snap = _scan_target_strm_tree(dst_path, progress_cb=_on_target_scan, cancel_ev=cancel_ev)
+        align_target_dirs = set(target_snap.direct_strm_dirs.keys()) | target_snap.show_parent_dirs
+
+        _emit_progress(
+            stage="scanning_source",
+            stage_index=2,
+            percent=38,
+            scanned_target_dirs=target_snap.scanned_dirs,
+            scanned_target_strm=target_snap.strm_count,
+            message=f"阶段 2/3：正在扫描旧平台源目录（{src_path.as_posix()}）中的 NFO/海报/字幕...",
+        )
+
+        def _on_source_scan(s_dirs: int, s_files: int) -> None:
+            _emit_progress(
+                stage="scanning_source",
+                stage_index=2,
+                percent=_smooth_stage_percent(38, 42, s_files, 15000.0),
+                scanned_source_dirs=s_dirs,
+                scanned_source_files=s_files,
+                message=f"阶段 2/3：已扫描源目录 {s_dirs} 个文件夹，发现 {s_files} 个可导入元数据文件...",
+            )
+
+        all_meta = list(
+            _iter_importable_metadata_files_fast(src_path, progress_cb=_on_source_scan, cancel_ev=cancel_ev)
+        )
+
+        if cancel_ev is not None and cancel_ev.is_set():
+            raise _PreviewCancelledError()
+
+        _emit_progress(
+            stage="analyzing",
+            stage_index=3,
+            percent=84,
+            scanned_source_files=len(all_meta),
+            message=f"阶段 3/3：正在对 {len(all_meta)} 个元数据文件计算 0/1/2 级目录对齐与跳过归因...",
+        )
+
+        sample_src_dirs = _stratified_sample_dirs(
+            (posixpath_dirname(rel) for _, rel, _ in all_meta),
+            limit=_ALIGN_META_SAMPLE_LIMIT,
+        )
         best_strip, best_prepend = _detect_best_metadata_dir_alignment(
             sample_src_dirs,
             align_target_dirs,
@@ -1659,62 +2327,34 @@ def preview_platform_strm_migration(
             source_name=src_path.name,
             explicit_strip=strip_prefix,
             explicit_prepend=prepend_prefix,
+            target_orig_dirs=target_snap.direct_strm_dirs.values(),
         )
 
-        counts = {
-            "scanned": len(all_meta),
-            "will_import": 0,
-            "nfo_count": 0,
-            "image_count": 0,
-            "subtitle_count": 0,
-            "other_meta_count": 0,
-            "skipped_existing": 0,
-            "skipped_unmatched_dir": 0,
-            "total_bytes": 0,
-            "missing_nfo_dirs": 0,
-            "orphan_strm_count": 0,
-            "orphan_empty_dirs_count": 0,
-        }
-        samples: list[dict[str, Any]] = []
-        planned_nfo_dirs_lower: set[str] = set()
         effective_action = "hardlink" if (transfer_mode == "auto" and same_fs) else "copy"
+        planned = _plan_import_metadata_items(
+            all_meta=all_meta,
+            target_snap=target_snap,
+            best_strip=best_strip,
+            best_prepend=best_prepend,
+            only_matched_strm_dirs=only_matched_strm_dirs,
+            overwrite_existing=overwrite_existing,
+            effective_action=effective_action,
+            collect_plan_paths=False,
+            dst_root=dst_path,
+            cancel_ev=cancel_ev,
+        )
+        counts = planned["counts"]
+        samples = planned["samples"]
+        planned_nfo_dirs_key = planned["planned_nfo_dirs_key"]
+        unmatched_top_prefixes = planned["unmatched_top_prefixes"]
+        unmatched_dir_samples = planned["unmatched_dir_samples"]
 
-        for src_fp, rel, fsize in all_meta:
-            mapped_rel = _map_rel_path(rel, best_strip, best_prepend)
-            if not mapped_rel:
-                continue
-            dst_parent_lower = posixpath_dirname(mapped_rel).lower()
-            # M-21: 目标目录尚无 .strm 且勾选 only_matched_strm_dirs=True 时必须严格拦截跳过，绝不退化为全量导入
-            if only_matched_strm_dirs and (not align_target_dirs or dst_parent_lower not in align_target_dirs):
-                counts["skipped_unmatched_dir"] += 1
-                continue
-            dst_fp = (dst_path / Path(mapped_rel)).resolve()
-            if not is_path_within(dst_fp, dst_path, strict_child=True):
-                continue
-            if not overwrite_existing and dst_fp.exists():
-                counts["skipped_existing"] += 1
-                continue
-            counts["will_import"] += 1
-            counts["total_bytes"] += fsize
-            ext = src_fp.suffix.lower()
-            if ext == ".nfo":
-                counts["nfo_count"] += 1
-                planned_nfo_dirs_lower.add(dst_parent_lower)
-            elif ext in _METADATA_IMAGE_EXTS:
-                counts["image_count"] += 1
-            elif ext in _METADATA_SUBTITLE_EXTS:
-                counts["subtitle_count"] += 1
-            else:
-                counts["other_meta_count"] += 1
-            if len(samples) < _MAX_PREVIEW_SAMPLES:
-                samples.append(
-                    {
-                        "source_rel": rel,
-                        "target_rel": mapped_rel,
-                        "size_bytes": fsize,
-                        "action": effective_action,
-                    }
-                )
+        _emit_progress(
+            stage="analyzing",
+            stage_index=3,
+            percent=94,
+            message="阶段 3/3：正在核算孤儿 .strm 与导入后缺失 NFO 目录...",
+        )
 
         orphan_rels: set[str] = set()
         orphan_samples: list[str] = []
@@ -1731,9 +2371,9 @@ def preview_platform_strm_migration(
         counts["orphan_empty_dirs_count"] = orphan_empty_dirs_count
 
         missing_nfo_count, missing_nfo_samples = (
-            _collect_missing_nfo_strm_dirs(
-                dst_path,
-                planned_import_nfo_dirs_lower=planned_nfo_dirs_lower,
+            _compute_missing_nfo_from_snapshot(
+                target_snap,
+                planned_import_nfo_dirs_key=planned_nfo_dirs_key,
                 excluded_strm_rels=orphan_rels,
             )
             if auto_queue_missing_nfo
@@ -1744,20 +2384,30 @@ def preview_platform_strm_migration(
         warning = ""
         if not dst_writable:
             warning = f"目标 STRM 目录 {dst_path.as_posix()} 不可写，请检查容器挂载权限。"
-        elif only_matched_strm_dirs and not align_target_dirs:
+        elif only_matched_strm_dirs and not target_snap.direct_strm_dirs:
             warning = f"目标目录 {dst_path.as_posix()} 中尚未检测到 .strm 文件，请先完成一次 STRM 同步，或取消勾选「仅导入目标已有 .strm 的作品目录」。"
         elif prune_orphan_strm and not prune_allowed and prune_guard_reason:
             warning = prune_guard_reason
 
         extra_hints = []
         if auto_queue_missing_nfo and missing_nfo_count > 0:
-            extra_hints.append(
-                f"导入后将自动排队 TMDB 补全 {missing_nfo_count} 个缺 NFO 作品目录"
-                if tmdb_configured
-                else f"导入后仍有 {missing_nfo_count} 个缺 NFO 作品目录（配置 TMDB 后可自动补全）"
-            )
+            if not tmdb_backfill_eligible:
+                extra_hints.append(
+                    f"导入后仍有 {missing_nfo_count} 个缺 NFO 目录（目标不在当前 STRM 根目录 {eff_strm_root_path.as_posix()} 内，执行后不会自动排队 TMDB 补全）"
+                )
+            elif tmdb_configured:
+                scope_tip = f"（仅范围：{backfill_rel_prefix}）" if backfill_rel_prefix else ""
+                extra_hints.append(f"导入后将自动排队 TMDB 补全 {missing_nfo_count} 个缺 NFO 作品目录{scope_tip}")
+            else:
+                extra_hints.append(f"导入后仍有 {missing_nfo_count} 个缺 NFO 作品目录（配置 TMDB 后可自动补全）")
         if prune_orphan_strm and prune_allowed and len(orphan_rels) > 0:
             extra_hints.append(f"将备份并清理目标目录 {len(orphan_rels)} 个失联孤儿 .strm（含 {orphan_empty_dirs_count} 个空目录）")
+
+        tv_companion_note = ""
+        if counts["show_parent_matched_count"] or counts["companion_subdir_matched_count"]:
+            tv_companion_note = (
+                f"，含剧集父目录 {counts['show_parent_matched_count']} / 附属子目录 {counts['companion_subdir_matched_count']}"
+            )
 
         return {
             "ok": True,
@@ -1768,6 +2418,8 @@ def preview_platform_strm_migration(
             "same_filesystem": same_fs,
             "effective_action": effective_action,
             "tmdb_configured": tmdb_configured,
+            "tmdb_backfill_eligible": tmdb_backfill_eligible,
+            "tmdb_backfill_dir_prefix": backfill_rel_prefix or "",
             "orphan_prune_allowed": bool(prune_orphan_strm and prune_allowed),
             "orphan_prune_guard_reason": prune_guard_reason if prune_orphan_strm else "",
             "warning": warning,
@@ -1775,21 +2427,378 @@ def preview_platform_strm_migration(
                 "strip_prefix": best_strip,
                 "prepend_prefix": best_prepend,
             },
-            "target_strm_dir_count": len(align_target_dirs),
+            "target_strm_dir_count": len(target_snap.direct_strm_dirs),
             "counts": counts,
             "samples": samples,
+            "unmatched_top_prefixes": unmatched_top_prefixes,
+            "unmatched_dir_samples": unmatched_dir_samples,
             "missing_nfo_samples": missing_nfo_samples,
             "orphan_samples": orphan_samples,
             "message": (
                 f"发现 {counts['scanned']} 个本地元数据文件：待导入 {counts['will_import']} 个"
-                f"（NFO {counts['nfo_count']} / 图片 {counts['image_count']} / 字幕 {counts['subtitle_count']}），"
-                f"跳过已存在 {counts['skipped_existing']} 个、跳过无对应 STRM 目录 {counts['skipped_unmatched_dir']} 个"
+                f"（NFO {counts['nfo_count']} / 图片 {counts['image_count']} / 字幕 {counts['subtitle_count']}{tv_companion_note}），"
+                f"跳过已存在 {counts['skipped_existing']} 个、无对应 STRM 目录 {counts['skipped_unmatched_dir']} 个"
                 f"（方式：{'同卷零空间硬链接' if effective_action == 'hardlink' else '跨卷差量复制'}，源目录严格只读）"
                 + (f"；{'，'.join(extra_hints)}" if extra_hints else "")
             ),
         }
 
     raise bad_request("STRM_MIGRATE_DIR_INVALID", f"不支持的迁移模式：{mode}")
+
+
+def _public_preview_job(job: dict[str, Any]) -> dict[str, Any]:
+    out = {k: v for k, v in job.items() if not k.startswith("_")}
+    started = float(job.get("_started_mono") or 0.0)
+    finished = float(job.get("_finished_mono") or 0.0)
+    if started > 0:
+        elapsed = max(0.0, (finished if finished > 0 else time.monotonic()) - started)
+        out["elapsed_sec"] = round(elapsed, 1)
+    else:
+        out["elapsed_sec"] = 0.0
+    return out
+
+
+def _update_preview_job(job_id: str, **updates: Any) -> None:
+    with _PREVIEW_JOBS_LOCK:
+        job = _PREVIEW_JOBS.get(job_id)
+        if not job:
+            return
+        job.update(updates)
+        job["updated_at"] = _now_utc_z()
+        if updates.get("finished") and not job.get("_finished_mono"):
+            job["_finished_mono"] = time.monotonic()
+
+
+def _prune_old_preview_jobs_locked() -> None:
+    if len(_PREVIEW_JOBS) <= _MAX_RETAINED_PREVIEW_JOBS:
+        return
+    finished = [
+        (jid, float(item.get("_started_mono") or 0.0))
+        for jid, item in _PREVIEW_JOBS.items()
+        if item.get("finished")
+    ]
+    finished.sort(key=lambda pair: pair[1])
+    for jid, _ in finished[: max(0, len(_PREVIEW_JOBS) - _MAX_RETAINED_PREVIEW_JOBS)]:
+        _PREVIEW_JOBS.pop(jid, None)
+        _PREVIEW_CANCEL_EVENTS.pop(jid, None)
+
+
+def submit_platform_strm_preview_job(
+    db: Session | None = None,
+    *,
+    request: Request | None = None,
+    mode: str,
+    source_dir: str | None = None,
+    target_dir: str | None = None,
+    account_ids: list[int] | None = None,
+    strip_prefix: str | None = None,
+    prepend_prefix: str | None = None,
+    only_matched_strm_dirs: bool = True,
+    overwrite_existing: bool = False,
+    transfer_mode: str = "auto",
+    auto_queue_missing_nfo: bool = True,
+    prune_orphan_strm: bool = False,
+) -> dict[str, Any]:
+    """提交后台异步预演分析任务（统一归口 BackgroundJobManager，支持实时进度轮询、取消与刷新页自动续传）。"""
+    strm = _facade()
+
+    def _read_cfg_and_prefix(sdb: Session) -> tuple[dict[str, Any], str]:
+        loaded_cfg = strm.load_effective_strm_config(sdb)
+        loaded_prefix = ""
+        if mode == "rewrite_strm":
+            loaded_prefix = (
+                strm.ensure_strm_prefix_url(sdb, request, persist_if_empty=False)
+                or str(loaded_cfg.get("strm_prefix_url") or "").strip()
+            )
+        return loaded_cfg, loaded_prefix
+
+    if db is not None:
+        cfg, prefix_url = _read_cfg_and_prefix(db)
+    else:
+        with SessionLocal() as short_db:
+            cfg, prefix_url = _read_cfg_and_prefix(short_db)
+    eff_strm_root = str(cfg.get("strm_root_dir") or "/strm").strip() or "/strm"
+
+    if mode == "rewrite_strm":
+        target_path = _validate_allowed_dir(target_dir or eff_strm_root, field_name="目标 STRM 目录", must_exist=True)
+        if not prefix_url:
+            raise bad_request("STRM_PREFIX_INVALID", "请先在「STRM 开关与配置」中设置有效的 STRM 前缀 URL")
+        src_str = ""
+        dst_str = target_path.as_posix()
+    elif mode == "import_metadata":
+        src_path = _validate_allowed_dir(source_dir, field_name="旧平台源目录", must_exist=True)
+        dst_path = _validate_allowed_dir(target_dir or eff_strm_root, field_name="目标 STRM 目录", must_exist=True)
+        if src_path == dst_path or is_path_within(src_path, dst_path) or is_path_within(dst_path, src_path):
+            raise bad_request("STRM_MIGRATE_DIR_OVERLAP", "旧平台源目录与目标 STRM 目录不能相同或相互嵌套")
+        src_str = src_path.as_posix()
+        dst_str = dst_path.as_posix()
+        prefix_url = ""
+    else:
+        raise bad_request("STRM_MIGRATE_DIR_INVALID", f"不支持的迁移模式：{mode}")
+
+    norm_acc_ids = sorted(int(x) for x in (account_ids or []))
+    public_params = {
+        "mode": mode,
+        "source_dir": src_str,
+        "target_dir": dst_str,
+        "account_ids": norm_acc_ids,
+        "strip_prefix": str(strip_prefix or "").strip(),
+        "prepend_prefix": str(prepend_prefix or "").strip(),
+        "only_matched_strm_dirs": bool(only_matched_strm_dirs),
+        "overwrite_existing": bool(overwrite_existing),
+        "transfer_mode": str(transfer_mode or "auto"),
+        "auto_queue_missing_nfo": bool(auto_queue_missing_nfo),
+        "prune_orphan_strm": bool(prune_orphan_strm),
+    }
+    params_sig = json.dumps(public_params, sort_keys=True, ensure_ascii=False)
+    superseded_ids: list[str] = []
+
+    with _PREVIEW_JOBS_LOCK:
+        for existing in _PREVIEW_JOBS.values():
+            if existing.get("finished"):
+                continue
+            if existing.get("_params_sig") == params_sig:
+                return {
+                    "ok": True,
+                    "reused": True,
+                    "job_id": existing["job_id"],
+                    "job": _public_preview_job(existing),
+                    "message": "相同参数的预演分析正在进行中，已自动接续进度",
+                }
+            # 参数已变更：平滑取消旧预演，排队新预演
+            old_id = str(existing["job_id"])
+            old_ev = _PREVIEW_CANCEL_EVENTS.get(old_id)
+            if old_ev is not None:
+                old_ev.set()
+            existing["cancel_requested"] = True
+            existing["message"] = "已发起新预演参数，正在取消旧预演..."
+            existing["updated_at"] = _now_utc_z()
+            superseded_ids.append(old_id)
+
+        job_id = uuid.uuid4().hex
+        cancel_ev = threading.Event()
+        now_iso = _now_utc_z()
+        job_state: dict[str, Any] = {
+            "job_id": job_id,
+            "mode": mode,
+            "status": "queued",
+            "stage": "queued",
+            "stage_index": 0,
+            "stage_total": 3,
+            "percent": 2,
+            "finished": False,
+            "cancelled": False,
+            "cancel_requested": False,
+            "scanned_target_dirs": 0,
+            "scanned_target_strm": 0,
+            "scanned_source_dirs": 0,
+            "scanned_source_files": 0,
+            "message": "预演分析已提交，准备开始扫描...",
+            "error": None,
+            "result": None,
+            "params": public_params,
+            "created_at": now_iso,
+            "updated_at": now_iso,
+            "_started_mono": time.monotonic(),
+            "_finished_mono": 0.0,
+            "_params_sig": params_sig,
+        }
+        _PREVIEW_JOBS[job_id] = job_state
+        _PREVIEW_CANCEL_EVENTS[job_id] = cancel_ev
+        _prune_old_preview_jobs_locked()
+        snap = _public_preview_job(job_state)
+
+    for old_id in superseded_ids:
+        background_job_manager.cancel("strm_platform_preview", old_id, message="已被新预演请求替代")
+
+    worker_params = dict(public_params)
+    worker_params["prefix_url"] = prefix_url
+
+    def _on_queued_cancel() -> None:
+        cancel_ev.set()
+        with _PREVIEW_JOBS_LOCK:
+            cur = _PREVIEW_JOBS.get(job_id)
+            if cur is not None and not cur.get("finished"):
+                cur["status"] = "cancelled"
+                cur["stage"] = "cancelled"
+                cur["cancelled"] = True
+                cur["cancel_requested"] = True
+                cur["finished"] = True
+                cur["message"] = "预演任务在排队阶段已取消"
+                cur["updated_at"] = _now_utc_z()
+                cur["_finished_mono"] = time.monotonic()
+            _PREVIEW_CANCEL_EVENTS.pop(job_id, None)
+
+    try:
+        background_job_manager.submit(
+            "strm_platform_preview",
+            lambda ctx: _run_platform_preview_job(job_id, worker_params, cancel_ev, ctx),
+            name="跨平台 STRM 匹配预演" if mode == "rewrite_strm" else "旧平台元数据目录对齐预演",
+            max_concurrency=1,
+            stoppable=True,
+            job_id=job_id,
+            cancel_event=cancel_ev,
+            on_cancel=_on_queued_cancel,
+        )
+    except Exception as exc:
+        with _PREVIEW_JOBS_LOCK:
+            cur = _PREVIEW_JOBS.get(job_id)
+            if cur is not None:
+                cur["status"] = "failed"
+                cur["stage"] = "failed"
+                cur["finished"] = True
+                cur["error"] = str(exc)[:400]
+                cur["message"] = f"预演任务提交失败：{exc}"
+                cur["updated_at"] = _now_utc_z()
+                cur["_finished_mono"] = time.monotonic()
+            _PREVIEW_CANCEL_EVENTS.pop(job_id, None)
+        raise
+
+    return {"ok": True, "reused": False, "job_id": job_id, "job": snap, "message": "预演任务已启动"}
+
+
+def _run_platform_preview_job(
+    job_id: str,
+    params: dict[str, Any],
+    cancel_ev: threading.Event,
+    ctx: JobContext,
+) -> dict[str, Any]:
+    def _on_progress(update: dict[str, Any]) -> None:
+        if cancel_ev.is_set() or ctx.cancelled:
+            raise _PreviewCancelledError()
+        _update_preview_job(job_id, status="running", **update)
+        ctx.update(
+            stage=str(update.get("stage") or "running"),
+            message=str(update.get("message") or ""),
+        )
+
+    try:
+        if cancel_ev.is_set() or ctx.cancelled:
+            raise _PreviewCancelledError()
+        _update_preview_job(job_id, status="running", stage="scanning_target", stage_index=1, percent=4)
+        res = preview_platform_strm_migration(
+            None,
+            mode=str(params["mode"]),
+            source_dir=params.get("source_dir") or None,
+            target_dir=params.get("target_dir") or None,
+            account_ids=params.get("account_ids") or None,
+            strip_prefix=params.get("strip_prefix") or None,
+            prepend_prefix=params.get("prepend_prefix") or None,
+            only_matched_strm_dirs=bool(params.get("only_matched_strm_dirs", True)),
+            overwrite_existing=bool(params.get("overwrite_existing", False)),
+            transfer_mode=str(params.get("transfer_mode") or "auto"),
+            auto_queue_missing_nfo=bool(params.get("auto_queue_missing_nfo", True)),
+            prune_orphan_strm=bool(params.get("prune_orphan_strm", False)),
+            preloaded_prefix_url=params.get("prefix_url") or None,
+            progress_cb=_on_progress,
+            cancel_ev=cancel_ev,
+        )
+        if cancel_ev.is_set() or ctx.cancelled:
+            raise _PreviewCancelledError()
+        _update_preview_job(
+            job_id,
+            status="completed",
+            stage="completed",
+            stage_index=3,
+            percent=100,
+            finished=True,
+            cancelled=False,
+            result=res,
+            message=str(res.get("message") or "预演分析完成"),
+        )
+        return {"ok": True, "job_id": job_id}
+    except _PreviewCancelledError:
+        _update_preview_job(
+            job_id,
+            status="cancelled",
+            stage="cancelled",
+            finished=True,
+            cancelled=True,
+            cancel_requested=True,
+            message="已取消预演分析",
+        )
+        return {"ok": True, "job_id": job_id, "cancelled": True}
+    except Exception as exc:
+        logger.warning("跨平台迁移异步预演失败 job_id=%s err=%s", job_id, exc)
+        _update_preview_job(
+            job_id,
+            status="failed",
+            stage="failed",
+            finished=True,
+            error=str(exc)[:400],
+            message=f"预演分析失败：{exc}",
+        )
+        return {"ok": False, "job_id": job_id, "error": str(exc)[:400]}
+    finally:
+        with _PREVIEW_JOBS_LOCK:
+            _PREVIEW_CANCEL_EVENTS.pop(job_id, None)
+
+
+def get_platform_strm_preview_job(job_id: str) -> dict[str, Any]:
+    with _PREVIEW_JOBS_LOCK:
+        job = _PREVIEW_JOBS.get(job_id)
+        if not job:
+            raise not_found("STRM_MIGRATE_PREVIEW_JOB_NOT_FOUND", "未找到指定的跨平台迁移预演任务")
+        snap = _public_preview_job(job)
+    return {"ok": True, "job": snap}
+
+
+def get_active_platform_strm_preview_job(mode: str | None = None) -> dict[str, Any]:
+    """查询当前运行中或最近一次预演任务（支持页面中途刷新自动接续进度条，以及完成后刷新恢复预演结果）。"""
+    clean_mode = str(mode or "").strip() or None
+    with _PREVIEW_JOBS_LOCK:
+        running = None
+        latest = None
+        latest_ts = -1.0
+        latest_by_mode: dict[str, dict[str, Any] | None] = {
+            "rewrite_strm": None,
+            "import_metadata": None,
+        }
+        latest_mode_ts: dict[str, float] = {"rewrite_strm": -1.0, "import_metadata": -1.0}
+
+        for item in _PREVIEW_JOBS.values():
+            item_mode = str(item.get("mode") or "")
+            ts = float(item.get("_started_mono") or 0.0)
+            if item_mode in latest_by_mode and item.get("status") == "completed" and item.get("result"):
+                if ts >= latest_mode_ts[item_mode]:
+                    latest_mode_ts[item_mode] = ts
+                    latest_by_mode[item_mode] = _public_preview_job(item)
+
+            if clean_mode and item_mode != clean_mode:
+                continue
+            if not item.get("finished"):
+                running = _public_preview_job(item)
+            elif ts >= latest_ts:
+                latest_ts = ts
+                latest = _public_preview_job(item)
+
+    return {
+        "ok": True,
+        "job": running or latest,
+        "latest_by_mode": latest_by_mode,
+    }
+
+
+def cancel_platform_strm_preview_job(job_id: str) -> dict[str, Any]:
+    with _PREVIEW_JOBS_LOCK:
+        job = _PREVIEW_JOBS.get(job_id)
+        if not job:
+            raise not_found("STRM_MIGRATE_PREVIEW_JOB_NOT_FOUND", "未找到指定的跨平台迁移预演任务")
+        if job.get("finished"):
+            return {"ok": True, "job": _public_preview_job(job), "message": "预演任务已结束"}
+        ev = _PREVIEW_CANCEL_EVENTS.get(job_id)
+        if ev is not None:
+            ev.set()
+        job["cancel_requested"] = True
+        job["message"] = "正在取消预演分析..."
+        job["updated_at"] = _now_utc_z()
+        snap = _public_preview_job(job)
+    background_job_manager.cancel(
+        "strm_platform_preview",
+        job_id,
+        message="用户主动取消预演分析",
+    )
+    return {"ok": True, "job": snap, "message": "已请求取消预演分析"}
 
 
 def _public_job(job: dict[str, Any]) -> dict[str, Any]:
@@ -1959,6 +2968,11 @@ def submit_platform_strm_migrate_job(
             "copied": 0,
             "hardlinked": 0,
             "skipped": 0,
+            "skipped_existing": 0,
+            "skipped_unmatched_dir": 0,
+            "show_parent_matched_count": 0,
+            "companion_subdir_matched_count": 0,
+            "unmatched_top_prefixes": [],
             "ambiguous": 0,
             "unmatched": 0,
             "failed": 0,
@@ -2102,7 +3116,7 @@ def _execute_rewrite_strm_job(
         eff_mode = strm._normalize_strm_mode(cfg.get("strm_mode"))
         dl2_drives = cfg.get("dl2_strm_drives")
         url_token = str(cfg.get("dl2_url_token") or "").strip() or None
-        embed_anchor = bool(cfg.get("strm_embed_fid_anchor", False)) and eff_mode == "independent"
+        embed_anchor = bool(cfg.get("strm_embed_fid_anchor", True)) and eff_mode == "independent"
         eff_strm_root = Path(str(cfg.get("strm_root_dir") or "/strm").strip() or "/strm").resolve()
         cache_idx = _build_cache_match_index(
             rdb,
@@ -2238,20 +3252,22 @@ def _execute_rewrite_strm_job(
             )
             ctx.update(stage="rewriting", message=f"{idx_i}/{total_to_write}", done=idx_i, total=total_to_write)
 
-    # 若改写的是当前 strm_root_dir，持 _INCREMENTAL_MANIFEST_LOCK 合并更新 Manifest/Hashes 并刷新审计缓存
-    if rewritten > 0 and target_path == eff_strm_root:
+    # 若改写的是当前 strm_root_dir 或其子目录（如 /strm/115），持 _INCREMENTAL_MANIFEST_LOCK 合并更新根 Manifest/Hashes 并刷新审计缓存
+    rewrite_rel_prefix = _resolve_rel_to_strm_root(target_path, eff_strm_root)
+    if rewritten > 0 and rewrite_rel_prefix is not None:
         try:
             from app.services.dl302_strm_parts.incremental_ops import _INCREMENTAL_MANIFEST_LOCK
 
             with _INCREMENTAL_MANIFEST_LOCK:
-                manifest_path = target_path / f"{strm._MANIFEST_PREFIX}{eff_mode}.json"
-                hashes_path = target_path / f"{strm._HASHES_PREFIX}{eff_mode}.json"
+                manifest_path = eff_strm_root / f"{strm._MANIFEST_PREFIX}{eff_mode}.json"
+                hashes_path = eff_strm_root / f"{strm._HASHES_PREFIX}{eff_mode}.json"
                 existing_manifest = set(strm._load_manifest(manifest_path))
                 existing_hashes = strm._load_hashes_manifest(hashes_path)
-                existing_manifest.update(rewritten_map.keys())
                 for rel_k, content_v in rewritten_map.items():
+                    root_rel_k = _join_root_rel(rewrite_rel_prefix, rel_k)
+                    existing_manifest.add(root_rel_k)
                     first_u = str(content_v or "").splitlines()[0].strip() if content_v else ""
-                    existing_hashes[rel_k] = strm._hash_strm_url(first_u)
+                    existing_hashes[root_rel_k] = strm._hash_strm_url(first_u)
                 _atomic_write_text(manifest_path, json.dumps(sorted(existing_manifest), ensure_ascii=False, separators=(",", ":")))
                 _atomic_write_text(hashes_path, json.dumps(existing_hashes, ensure_ascii=False, separators=(",", ":")))
         except Exception as exc:
@@ -2380,16 +3396,20 @@ def _execute_import_metadata_job(
     overwrite = bool(params.get("overwrite_existing", False))
     transfer_mode = str(params.get("transfer_mode") or "auto")
 
-    _update_job(job_id, status="running", stage="scanning", message="正在扫描源目录本地 NFO/海报/字幕并计算目录对齐...")
+    _update_job(job_id, status="running", stage="scanning", message="正在单趟高速扫描目标 STRM 与旧平台源目录并计算对齐...")
     same_fs = False
     try:
         same_fs = os.stat(src_path).st_dev == os.stat(dst_path).st_dev
     except OSError as exc:
         logger.debug("stat st_dev compare skipped err=%s", exc)
 
-    align_target_dirs = _collect_strm_parent_dirs(dst_path)
-    all_meta = list(_iter_importable_metadata_files(src_path))
-    sample_src_dirs = list(dict.fromkeys(posixpath_dirname(rel) for _, rel, _ in all_meta))[:_SAMPLE_ALIGN_LIMIT]
+    target_snap = _scan_target_strm_tree(dst_path)
+    align_target_dirs = set(target_snap.direct_strm_dirs.keys()) | target_snap.show_parent_dirs
+    all_meta = list(_iter_importable_metadata_files_fast(src_path))
+    sample_src_dirs = _stratified_sample_dirs(
+        (posixpath_dirname(rel) for _, rel, _ in all_meta),
+        limit=_ALIGN_META_SAMPLE_LIMIT,
+    )
     best_strip, best_prepend = _detect_best_metadata_dir_alignment(
         sample_src_dirs,
         align_target_dirs,
@@ -2397,26 +3417,33 @@ def _execute_import_metadata_job(
         source_name=src_path.name,
         explicit_strip=params.get("strip_prefix"),
         explicit_prepend=params.get("prepend_prefix"),
+        target_orig_dirs=target_snap.direct_strm_dirs.values(),
     )
 
-    plan: list[tuple[Path, Path, int]] = []
-    skipped = 0
-    for src_fp, rel, fsize in all_meta:
-        mapped_rel = _map_rel_path(rel, best_strip, best_prepend)
-        if not mapped_rel:
-            skipped += 1
-            continue
-        if only_matched and (not align_target_dirs or posixpath_dirname(mapped_rel).lower() not in align_target_dirs):
-            skipped += 1
-            continue
-        dst_fp = (dst_path / Path(mapped_rel)).resolve()
-        if not is_path_within(dst_fp, dst_path, strict_child=True):
-            skipped += 1
-            continue
-        if not overwrite and dst_fp.exists():
-            skipped += 1
-            continue
-        plan.append((src_fp, dst_fp, fsize))
+    effective_action = "hardlink" if (transfer_mode == "auto" and same_fs) else "copy"
+    planned = _plan_import_metadata_items(
+        all_meta=all_meta,
+        target_snap=target_snap,
+        best_strip=best_strip,
+        best_prepend=best_prepend,
+        only_matched_strm_dirs=only_matched,
+        overwrite_existing=overwrite,
+        effective_action=effective_action,
+        collect_plan_paths=True,
+        dst_root=dst_path,
+    )
+    plan_counts = planned["counts"]
+    skipped_existing = int(plan_counts["skipped_existing"])
+    skipped_unmatched_dir = int(plan_counts["skipped_unmatched_dir"])
+    show_parent_matched = int(plan_counts["show_parent_matched_count"])
+    companion_subdir_matched = int(plan_counts["companion_subdir_matched_count"])
+    unmatched_top_prefixes = list(planned["unmatched_top_prefixes"])
+    skipped = skipped_existing + skipped_unmatched_dir
+
+    plan: list[tuple[Path, Path, int]] = [
+        (src_fp, dst_path / Path(canonical_rel), fsize)
+        for src_fp, canonical_rel, fsize in planned["plan_items"]
+    ]
 
     total = len(plan)
     copied = 0
@@ -2429,7 +3456,14 @@ def _execute_import_metadata_job(
         stage="importing",
         total=total,
         skipped=skipped,
-        message=f"正在导入本地元数据（0/{total}，跳过 {skipped}，源目录严格只读）...",
+        skipped_existing=skipped_existing,
+        skipped_unmatched_dir=skipped_unmatched_dir,
+        show_parent_matched_count=show_parent_matched,
+        companion_subdir_matched_count=companion_subdir_matched,
+        unmatched_top_prefixes=unmatched_top_prefixes,
+        message=(
+            f"正在导入本地元数据（0/{total}，已存在跳过 {skipped_existing} / 无对应目录跳过 {skipped_unmatched_dir}，源目录严格只读）..."
+        ),
     )
 
     for idx_i, (src_fp, dst_fp, fsize) in enumerate(plan, start=1):
@@ -2465,6 +3499,8 @@ def _execute_import_metadata_job(
                 copied=copied,
                 hardlinked=hardlinked,
                 skipped=skipped,
+                skipped_existing=skipped_existing,
+                skipped_unmatched_dir=skipped_unmatched_dir,
                 failed=failed,
                 bytes_transferred=bytes_done,
                 message=f"正在导入本地元数据（{idx_i}/{total}：复制 {copied} / 硬链 {hardlinked}）...",
@@ -2509,7 +3545,7 @@ def _execute_import_metadata_job(
             pruned_dirs_cnt = len(prune_res.get("removed_dirs") or [])
             backup_filename = prune_res.get("backup_filename")
 
-    # v2.55.0: 导入完成后自动检测缺失 NFO 并排队 TMDB 后台补全（missing_only=True，跳过已有）
+    # v2.55.0: 导入完成后自动检测缺失 NFO 并排队 TMDB 后台补全（missing_only=True，跳过已有；支持 /strm 子目录）
     missing_nfo_dirs = 0
     tmdb_backfill_queued = False
     tmdb_backfill_job_id: str | None = None
@@ -2530,9 +3566,10 @@ def _execute_import_metadata_job(
         extra_parts.append(f"已自动排队 TMDB 补全 {missing_nfo_dirs} 个缺 NFO 作品")
     elif missing_nfo_dirs > 0 and tmdb_backfill_message:
         extra_parts.append(f"尚缺 {missing_nfo_dirs} 个 NFO 目录（{tmdb_backfill_message}）")
+    skip_detail = f"已存在跳过 {skipped_existing} / 无对应目录跳过 {skipped_unmatched_dir}"
     summary = (
         f"{'已安全暂停' if paused else '本地元数据导入完成'}：导入 {copied + hardlinked} 个"
-        f"（硬链 {hardlinked} / 复制 {copied}，跳过 {skipped}，失败 {failed}；源目录零修改）"
+        f"（硬链 {hardlinked} / 复制 {copied}，{skip_detail}，失败 {failed}；源目录零修改）"
         + (f"；{'；'.join(extra_parts)}" if extra_parts else "")
     )
     _update_job(
@@ -2546,6 +3583,11 @@ def _execute_import_metadata_job(
         copied=copied,
         hardlinked=hardlinked,
         skipped=skipped,
+        skipped_existing=skipped_existing,
+        skipped_unmatched_dir=skipped_unmatched_dir,
+        show_parent_matched_count=show_parent_matched,
+        companion_subdir_matched_count=companion_subdir_matched,
+        unmatched_top_prefixes=unmatched_top_prefixes,
         failed=failed,
         bytes_transferred=bytes_done,
         pruned_orphans=pruned_orphans,
@@ -2570,6 +3612,11 @@ def _execute_import_metadata_job(
             "copied": copied,
             "hardlinked": hardlinked,
             "skipped": skipped,
+            "skipped_existing": skipped_existing,
+            "skipped_unmatched_dir": skipped_unmatched_dir,
+            "show_parent_matched_count": show_parent_matched,
+            "companion_subdir_matched_count": companion_subdir_matched,
+            "unmatched_top_prefixes": unmatched_top_prefixes,
             "failed": failed,
             "bytes_transferred": bytes_done,
             "pruned_orphans": pruned_orphans,
@@ -2583,6 +3630,12 @@ def _execute_import_metadata_job(
         "ok": True,
         "copied": copied,
         "hardlinked": hardlinked,
+        "skipped": skipped,
+        "skipped_existing": skipped_existing,
+        "skipped_unmatched_dir": skipped_unmatched_dir,
+        "show_parent_matched_count": show_parent_matched,
+        "companion_subdir_matched_count": companion_subdir_matched,
+        "unmatched_top_prefixes": unmatched_top_prefixes,
         "pruned_orphans": pruned_orphans,
         "missing_nfo_dirs": missing_nfo_dirs,
         "tmdb_backfill_queued": tmdb_backfill_queued,
@@ -2647,22 +3700,24 @@ def rollback_platform_strm_migration(
     except Exception as exc:
         raise bad_request("STRM_MIGRATE_ROLLBACK_FAILED", f"回滚失败：{exc}") from exc
 
-    # M-21: 回滚后同步刷新 Manifest 与 Hashes（持锁原子更新），防止后续全量增量同步误判哈希未变
+    # M-21: 回滚后同步刷新 Manifest 与 Hashes（持锁原子更新，支持 /strm 根及其子目录）
     eff_strm_root = Path(str(cfg.get("strm_root_dir") or "/strm").strip() or "/strm").resolve()
     eff_mode = strm._normalize_strm_mode(cfg.get("strm_mode"))
-    if restored > 0 and target_path == eff_strm_root:
+    rollback_rel_prefix = _resolve_rel_to_strm_root(target_path, eff_strm_root)
+    if restored > 0 and rollback_rel_prefix is not None:
         try:
             from app.services.dl302_strm_parts.incremental_ops import _INCREMENTAL_MANIFEST_LOCK
 
             with _INCREMENTAL_MANIFEST_LOCK:
-                manifest_path = target_path / f"{strm._MANIFEST_PREFIX}{eff_mode}.json"
-                hashes_path = target_path / f"{strm._HASHES_PREFIX}{eff_mode}.json"
+                manifest_path = eff_strm_root / f"{strm._MANIFEST_PREFIX}{eff_mode}.json"
+                hashes_path = eff_strm_root / f"{strm._HASHES_PREFIX}{eff_mode}.json"
                 existing_manifest = set(strm._load_manifest(manifest_path))
                 existing_hashes = strm._load_hashes_manifest(hashes_path)
-                existing_manifest.update(restored_map.keys())
                 for rel_k, content_v in restored_map.items():
+                    root_rel_k = _join_root_rel(rollback_rel_prefix, rel_k)
+                    existing_manifest.add(root_rel_k)
                     first_u = str(content_v or "").splitlines()[0].strip() if content_v else ""
-                    existing_hashes[rel_k] = strm._hash_strm_url(first_u)
+                    existing_hashes[root_rel_k] = strm._hash_strm_url(first_u)
                 _atomic_write_text(manifest_path, json.dumps(sorted(existing_manifest), ensure_ascii=False, separators=(",", ":")))
                 _atomic_write_text(hashes_path, json.dumps(existing_hashes, ensure_ascii=False, separators=(",", ":")))
         except Exception as mf_exc:

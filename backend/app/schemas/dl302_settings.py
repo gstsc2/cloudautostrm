@@ -143,7 +143,7 @@ class DL302ConfigOut(BaseModel):
     strm_root_dir: str = "/strm"
     strm_prefix_url: str | None = None
     strm_include_cas_root_dir: bool = False
-    strm_embed_fid_anchor: bool = False
+    strm_embed_fid_anchor: bool = True
     strm_mirror_sidecars: bool = False
     strm_sidecar_categories: list[Literal["subtitle", "nfo", "artwork"]] = Field(
         default_factory=lambda: ["subtitle", "nfo", "artwork"]

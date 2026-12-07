@@ -30,7 +30,7 @@ def main() -> int:
     )
     schema = app.openapi()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(schema, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(schema, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     print(f"OPENAPI_EXPORTED path={out_path} paths={len(schema.get('paths') or {})}")
     return 0
 

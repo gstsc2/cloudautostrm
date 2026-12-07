@@ -44,7 +44,5 @@ def downgrade() -> None:
         return
 
     columns = {col["name"] for col in inspector.get_columns("sync_task_drama_links")}
-    if "sort_order" not in columns:
-        return
-
-    op.drop_column("sync_task_drama_links", "sort_order")
+    if "sort_order" in columns:
+        op.drop_column("sync_task_drama_links", "sort_order")

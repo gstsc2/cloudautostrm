@@ -53,10 +53,13 @@ def migrate_env(tmp_path: Path, monkeypatch):
 
     monkeypatch.setattr(platform_migrate, "SessionLocal", SessionTesting)
 
-    # 清理模块内作业状态
+    # 清理模块内作业状态（含异步预演任务队列）
     with platform_migrate._MIGRATE_JOBS_LOCK:
         platform_migrate._MIGRATE_JOBS.clear()
         platform_migrate._MIGRATE_CANCEL_EVENTS.clear()
+    with platform_migrate._PREVIEW_JOBS_LOCK:
+        platform_migrate._PREVIEW_JOBS.clear()
+        platform_migrate._PREVIEW_CANCEL_EVENTS.clear()
 
     # 配置 115 账号与 STRM 设置（开启极速秒开签名锚点）
     strm_dir = allowed_root / "strm_root"
@@ -417,3 +420,338 @@ def test_security_guards_path_traversal_overlap_and_zip_slip(migrate_env):
     assert rb.json()["skipped"] == 1
     assert not (allowed_root / "escaped.strm").exists()
     assert (strm_dir / "ok.strm").read_text(encoding="utf-8") == "http://good.invalid/ok"
+
+
+def test_mode2_tv_show_parent_and_companion_subdirs_imported(migrate_env):
+    """电视剧父目录（tvshow.nfo/poster.jpg/season01-poster.jpg）与附属子目录（extrafanart/.actors/metadata）应完整导入，废片与大类根目录垃圾文件严格拦截。"""
+    client: TestClient = migrate_env["client"]
+    allowed_root: Path = migrate_env["allowed_root"]
+    strm_dir: Path = migrate_env["strm_dir"]
+
+    # 目标目录仅在 Season 01 下存在 .strm
+    dst_season = strm_dir / "115" / "剧集" / "三体 (2023)" / "Season 01"
+    dst_season.mkdir(parents=True, exist_ok=True)
+    (dst_season / "三体 S01E01.strm").write_text("http://192.168.9.117:5116/dl2/115/Emby/剧集/三体.mkv\n", encoding="utf-8")
+
+    # 源目录（/media/115）：包含剧集父目录元数据、附属子目录（含 .actors）以及大类根目录垃圾/废片
+    src_root = allowed_root / "media_tv"
+    src_show = src_root / "剧集" / "三体 (2023)"
+    (src_show / "Season 01" / "metadata").mkdir(parents=True, exist_ok=True)
+    (src_show / "extrafanart").mkdir(parents=True, exist_ok=True)
+    (src_show / ".actors").mkdir(parents=True, exist_ok=True)
+    (src_show / "tvshow.nfo").write_bytes(b"<tvshow><title>Three Body</title></tvshow>")
+    (src_show / "poster.jpg").write_bytes(b"SHOW_POSTER")
+    (src_show / "season01-poster.jpg").write_bytes(b"S01_POSTER")
+    (src_show / "extrafanart" / "fanart1.jpg").write_bytes(b"EXTRA_FANART_1")
+    (src_show / ".actors" / "actor1.jpg").write_bytes(b"ACTOR_AVATAR")
+    (src_show / "Season 01" / "三体 S01E01.nfo").write_bytes(b"<episodedetails><title>E01</title></episodedetails>")
+    (src_show / "Season 01" / "metadata" / "ep1-thumb.jpg").write_bytes(b"EP1_THUMB")
+
+    # 必须拦截的大类目录垃圾 & 同级废片目录
+    (src_root / "剧集" / "category_junk.nfo").write_bytes(b"<junk/>")
+    (src_root / "剧集" / "extrafanart").mkdir(parents=True, exist_ok=True)
+    (src_root / "剧集" / "extrafanart" / "bad.jpg").write_bytes(b"CATEGORY_JUNK")
+    (src_root / "剧集" / "已删废剧 (2019)").mkdir(parents=True, exist_ok=True)
+    (src_root / "剧集" / "已删废剧 (2019)" / "tvshow.nfo").write_bytes(b"<tvshow/>")
+
+    prev = client.post(
+        "/api/dl302/strm/migrate/preview",
+        json={
+            "mode": "import_metadata",
+            "source_dir": str(src_root),
+            "target_dir": str(strm_dir / "115"),
+            "only_matched_strm_dirs": True,
+            "overwrite_existing": False,
+        },
+    )
+    assert prev.status_code == 200, prev.text
+    pdata = prev.json()
+    assert pdata["counts"]["will_import"] == 7
+    assert pdata["counts"]["show_parent_matched_count"] == 3  # tvshow.nfo, poster.jpg, season01-poster.jpg
+    assert pdata["counts"]["companion_subdir_matched_count"] == 3  # extrafanart, .actors, Season 01/metadata
+    assert pdata["counts"]["skipped_unmatched_dir"] == 3  # category_junk, 剧集/extrafanart/bad.jpg, 已删废剧/tvshow.nfo
+
+    # 执行导入并核验落地文件
+    sub = client.post(
+        "/api/dl302/strm/migrate/jobs",
+        json={
+            "mode": "import_metadata",
+            "source_dir": str(src_root),
+            "target_dir": str(strm_dir / "115"),
+            "only_matched_strm_dirs": True,
+            "overwrite_existing": False,
+        },
+    )
+    assert sub.status_code == 200, sub.text
+    final_state = _wait_job_done(client)
+    job = final_state["job"]
+    assert job["status"] == "completed"
+    assert job["copied"] + job["hardlinked"] == 7
+    assert job["show_parent_matched_count"] == 3
+    assert job["companion_subdir_matched_count"] == 3
+    assert job["skipped_unmatched_dir"] == 3
+
+    dst_show = strm_dir / "115" / "剧集" / "三体 (2023)"
+    assert (dst_show / "tvshow.nfo").read_bytes() == b"<tvshow><title>Three Body</title></tvshow>"
+    assert (dst_show / "poster.jpg").read_bytes() == b"SHOW_POSTER"
+    assert (dst_show / "season01-poster.jpg").read_bytes() == b"S01_POSTER"
+    assert (dst_show / "extrafanart" / "fanart1.jpg").read_bytes() == b"EXTRA_FANART_1"
+    assert (dst_show / ".actors" / "actor1.jpg").read_bytes() == b"ACTOR_AVATAR"
+    assert (dst_show / "Season 01" / "metadata" / "ep1-thumb.jpg").read_bytes() == b"EP1_THUMB"
+    assert not (strm_dir / "115" / "剧集" / "category_junk.nfo").exists()
+    assert not (strm_dir / "115" / "剧集" / "extrafanart").exists()
+    assert not (strm_dir / "115" / "剧集" / "已删废剧 (2019)").exists()
+
+
+def test_mode2_target_subdir_queues_scoped_tmdb_backfill(migrate_env, monkeypatch):
+    """目标选择 /strm/115 子目录时应放行 TMDB 补全并传 dir_prefix='115'；不在 /strm 根目录内则预演提前预警并拒绝排队。"""
+    client: TestClient = migrate_env["client"]
+    db = migrate_env["db"]
+    allowed_root: Path = migrate_env["allowed_root"]
+    strm_dir: Path = migrate_env["strm_dir"]
+
+    from app.services.dl302_settings import (
+        get_or_create_dl302_setting,
+        parse_dl302_config_kv,
+        serialize_dl302_config_kv,
+    )
+
+    st = get_or_create_dl302_setting(db)
+    kv = parse_dl302_config_kv(st.config_kv)
+    kv["StrmRootDir"] = str(strm_dir)
+    st.config_kv = serialize_dl302_config_kv(kv)
+    db.commit()
+    monkeypatch.setattr(platform_migrate, "_is_tmdb_configured_for_backfill", lambda _db: True)
+
+    queued_calls: list[dict] = []
+
+    def _fake_submit_scrape(**kwargs):
+        queued_calls.append(dict(kwargs))
+        return {"ok": True, "job_id": "scoped-nfo-job-1", "message": "已入队"}
+
+    monkeypatch.setattr("app.services.strm_scrape.scraper.submit_scrape_job", _fake_submit_scrape)
+
+    # /strm/115 下有一个缺 NFO 的电影
+    dst_sub = strm_dir / "115"
+    dst_movie = dst_sub / "电影" / "缺NFO片 (2025)"
+    dst_movie.mkdir(parents=True, exist_ok=True)
+    (dst_movie / "缺NFO片.strm").write_text("http://192.168.9.117:5116/dl2/115/x.mkv\n", encoding="utf-8")
+
+    src_dir = allowed_root / "src_for_subdir"
+    (src_dir / "电影" / "缺NFO片 (2025)").mkdir(parents=True, exist_ok=True)
+    (src_dir / "电影" / "缺NFO片 (2025)" / "poster.jpg").write_bytes(b"POSTER_ONLY")
+
+    prev = client.post(
+        "/api/dl302/strm/migrate/preview",
+        json={
+            "mode": "import_metadata",
+            "source_dir": str(src_dir),
+            "target_dir": str(dst_sub),
+            "auto_queue_missing_nfo": True,
+        },
+    )
+    assert prev.status_code == 200, prev.text
+    pdata = prev.json()
+    assert pdata["tmdb_backfill_eligible"] is True
+    assert pdata["tmdb_backfill_dir_prefix"] == "115"
+    assert pdata["counts"]["missing_nfo_dirs"] == 1
+
+    # 执行导入 -> 自动排队 TMDB 且 dir_prefix="115"
+    sub = client.post(
+        "/api/dl302/strm/migrate/jobs",
+        json={
+            "mode": "import_metadata",
+            "source_dir": str(src_dir),
+            "target_dir": str(dst_sub),
+            "auto_queue_missing_nfo": True,
+        },
+    )
+    assert sub.status_code == 200, sub.text
+    job = _wait_job_done(client)["job"]
+    assert job["tmdb_backfill_queued"] is True
+    assert job["tmdb_backfill_job_id"] == "scoped-nfo-job-1"
+    assert len(queued_calls) == 1
+    assert queued_calls[0]["mode"] == "missing_only"
+    assert queued_calls[0]["dir_prefix"] == "115"
+
+    # 不在 strm_root_dir 下的独立目录 -> 预演提示不可自动补全，直接调用队列函数被拦截
+    outside_dst = allowed_root / "outside_strm"
+    (outside_dst / "电影" / "缺NFO片 (2025)").mkdir(parents=True, exist_ok=True)
+    (outside_dst / "电影" / "缺NFO片 (2025)" / "缺NFO片.strm").write_text("http://x/a.mkv\n", encoding="utf-8")
+
+    prev_out = client.post(
+        "/api/dl302/strm/migrate/preview",
+        json={
+            "mode": "import_metadata",
+            "source_dir": str(src_dir),
+            "target_dir": str(outside_dst),
+            "auto_queue_missing_nfo": True,
+        },
+    )
+    assert prev_out.status_code == 200, prev_out.text
+    assert prev_out.json()["tmdb_backfill_eligible"] is False
+    assert prev_out.json()["tmdb_backfill_dir_prefix"] == ""
+
+    queued_calls.clear()
+    bf_out = platform_migrate._queue_missing_nfo_tmdb_backfill(target_path=outside_dst, eff_strm_root=strm_dir)
+    assert bf_out["queued"] is False
+    assert queued_calls == []
+
+
+def test_mode2_unmatched_top_prefixes_and_samples_and_2level_align(migrate_env):
+    """验证 2 级前缀自动对齐、skipped_existing vs skipped_unmatched_dir 精确拆分以及 Top 未命中前缀与样本输出。"""
+    client: TestClient = migrate_env["client"]
+    allowed_root: Path = migrate_env["allowed_root"]
+    strm_dir: Path = migrate_env["strm_dir"]
+
+    dst_movie = strm_dir / "115" / "电影" / "沙丘 (2021)"
+    dst_movie.mkdir(parents=True, exist_ok=True)
+    (dst_movie / "沙丘.strm").write_text("http://192.168.9.117:5116/dl2/115/d.mkv\n", encoding="utf-8")
+    (dst_movie / "poster.jpg").write_bytes(b"EXIST")
+
+    # 源目录比目标多了 2 级前缀 old_cms/Emby/
+    src_root = allowed_root / "src_2level"
+    src_hit = src_root / "old_cms" / "Emby" / "电影" / "沙丘 (2021)"
+    src_hit.mkdir(parents=True, exist_ok=True)
+    (src_hit / "poster.jpg").write_bytes(b"DUP_POSTER")
+    (src_hit / "movie.nfo").write_bytes(b"<movie/>")
+
+    # 两个不同前缀下的未命中源目录
+    for idx in range(3):
+        d = src_root / "旧归档" / "冷门区" / f"废片{idx}"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "movie.nfo").write_bytes(b"<movie/>")
+    d_other = src_root / "临时目录" / "测试片"
+    d_other.mkdir(parents=True, exist_ok=True)
+    (d_other / "fanart.jpg").write_bytes(b"IMG")
+
+    prev = client.post(
+        "/api/dl302/strm/migrate/preview",
+        json={
+            "mode": "import_metadata",
+            "source_dir": str(src_root),
+            "target_dir": str(strm_dir / "115"),
+            "only_matched_strm_dirs": True,
+            "overwrite_existing": False,
+        },
+    )
+    assert prev.status_code == 200, prev.text
+    pdata = prev.json()
+    assert pdata["alignment"]["strip_prefix"].lower() == "old_cms/emby/"
+    assert pdata["counts"]["will_import"] == 1
+    assert pdata["counts"]["skipped_existing"] == 1
+    assert pdata["counts"]["skipped_unmatched_dir"] == 4
+    top_prefixes = pdata["unmatched_top_prefixes"]
+    assert len(top_prefixes) == 2
+    assert top_prefixes[0]["prefix"] == "旧归档/冷门区/"
+    assert top_prefixes[0]["count"] == 3
+    assert top_prefixes[1]["prefix"] == "临时目录/"
+    assert top_prefixes[1]["count"] == 1
+    assert len(pdata["unmatched_dir_samples"]) == 4
+    assert all("source_dir" in s and "mapped_dir" in s and "sample_file" in s for s in pdata["unmatched_dir_samples"])
+
+
+def test_async_preview_job_lifecycle_active_resume_and_cancel(migrate_env, monkeypatch):
+    """验证异步预演提交/轮询/结果与同步一致、/active 刷新恢复（且不与 {job_id} 路由冲突）及取消中止。"""
+    client: TestClient = migrate_env["client"]
+    allowed_root: Path = migrate_env["allowed_root"]
+    strm_dir: Path = migrate_env["strm_dir"]
+
+    dst_movie = strm_dir / "115" / "电影" / "星际穿越 (2014)"
+    dst_movie.mkdir(parents=True, exist_ok=True)
+    (dst_movie / "星际穿越.strm").write_text("http://192.168.9.117:5116/dl2/115/i.mkv\n", encoding="utf-8")
+
+    src_root = allowed_root / "src_async_preview"
+    (src_root / "电影" / "星际穿越 (2014)").mkdir(parents=True, exist_ok=True)
+    (src_root / "电影" / "星际穿越 (2014)" / "movie.nfo").write_bytes(b"<movie><title>Interstellar</title></movie>")
+    (src_root / "电影" / "星际穿越 (2014)" / "poster.jpg").write_bytes(b"POSTER")
+
+    payload = {
+        "mode": "import_metadata",
+        "source_dir": str(src_root),
+        "target_dir": str(strm_dir / "115"),
+        "only_matched_strm_dirs": True,
+        "overwrite_existing": False,
+    }
+
+    # 1. 同步结果基准
+    sync_res = client.post("/api/dl302/strm/migrate/preview", json=payload)
+    assert sync_res.status_code == 200, sync_res.text
+    sync_data = sync_res.json()
+
+    # 2. 异步提交 + 轮询完成
+    sub = client.post("/api/dl302/strm/migrate/preview/jobs", json=payload)
+    assert sub.status_code == 200, sub.text
+    job_id = sub.json()["job_id"]
+
+    deadline = time.monotonic() + 10.0
+    final_job = None
+    while time.monotonic() < deadline:
+        poll = client.get(f"/api/dl302/strm/migrate/preview/jobs/{job_id}")
+        assert poll.status_code == 200, poll.text
+        final_job = poll.json()["job"]
+        if final_job.get("finished"):
+            break
+        time.sleep(0.05)
+    assert final_job is not None and final_job["status"] == "completed"
+    assert final_job["percent"] == 100
+    assert final_job["result"]["counts"] == sync_data["counts"]
+    assert final_job["params"]["source_dir"] == Path(src_root).resolve().as_posix()
+
+    # 3. 刷新页恢复接口 /preview/jobs/active 必须命中静态路由并返回最近结果
+    active = client.get("/api/dl302/strm/migrate/preview/jobs/active")
+    assert active.status_code == 200, active.text
+    adata = active.json()
+    assert adata["job"]["job_id"] == job_id
+    assert adata["latest_by_mode"]["import_metadata"]["job_id"] == job_id
+    assert adata["latest_by_mode"]["import_metadata"]["result"]["counts"]["will_import"] == 2
+
+    # 4. 不存在的 job_id 规范返回 404 + Error Catalog 码
+    missing = client.get("/api/dl302/strm/migrate/preview/jobs/nonexistent_preview_id")
+    assert missing.status_code == 404
+    assert missing.json()["code"] == "STRM_MIGRATE_PREVIEW_JOB_NOT_FOUND"
+
+    # 5. 运行中取消接口可干净中止预演并落盘 cancelled 状态
+    entered = platform_migrate.threading.Event()
+    orig_scan = platform_migrate._scan_target_strm_tree
+
+    def _gated_scan(root, *, progress_cb=None, cancel_ev=None):
+        entered.set()
+        for _ in range(200):
+            if cancel_ev is not None and cancel_ev.is_set():
+                raise platform_migrate._PreviewCancelledError()
+            time.sleep(0.02)
+        return orig_scan(root, progress_cb=progress_cb, cancel_ev=cancel_ev)
+
+    monkeypatch.setattr(platform_migrate, "_scan_target_strm_tree", _gated_scan)
+
+    sub2 = client.post(
+        "/api/dl302/strm/migrate/preview/jobs",
+        json={**payload, "overwrite_existing": True},
+    )
+    assert sub2.status_code == 200, sub2.text
+    job_id2 = sub2.json()["job_id"]
+    assert entered.wait(timeout=5.0), "preview worker did not enter scan"
+
+    # 中途刷新页：/active 应返回正在运行中的 job_id2
+    mid_active = client.get("/api/dl302/strm/migrate/preview/jobs/active")
+    assert mid_active.status_code == 200
+    assert mid_active.json()["job"]["job_id"] == job_id2
+    assert mid_active.json()["job"]["finished"] is False
+
+    # 取消预演
+    cancel_res = client.post(f"/api/dl302/strm/migrate/preview/jobs/{job_id2}/cancel")
+    assert cancel_res.status_code == 200, cancel_res.text
+
+    deadline = time.monotonic() + 5.0
+    cancelled_job = None
+    while time.monotonic() < deadline:
+        poll2 = client.get(f"/api/dl302/strm/migrate/preview/jobs/{job_id2}")
+        assert poll2.status_code == 200
+        cancelled_job = poll2.json()["job"]
+        if cancelled_job.get("finished"):
+            break
+        time.sleep(0.03)
+    assert cancelled_job is not None
+    assert cancelled_job["status"] == "cancelled"
+    assert cancelled_job["cancelled"] is True

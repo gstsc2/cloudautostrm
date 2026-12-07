@@ -1327,6 +1327,9 @@ def _resolve_single_planned_strm_url(
         select(
             DriveAccountLsdirCache.account_id,
             DriveAccountLsdirCache.full_path,
+            DriveAccountLsdirCache.fid,
+            DriveAccountLsdirCache.pick_code,
+            DriveAccountLsdirCache.size,
         )
         .where(
             DriveAccountLsdirCache.account_id.in_(account_ids),
@@ -1338,24 +1341,27 @@ def _resolve_single_planned_strm_url(
     if not rows:
         return None
 
-    rows_by_acc: dict[int, list[str]] = {}
-    for aid, fpath in rows:
+    rows_by_acc: dict[int, list[tuple[str, str | None, str | None, int]]] = {}
+    for aid, fpath, raw_fid, raw_pc, raw_size in rows:
         if aid is None or not fpath:
             continue
-        rows_by_acc.setdefault(int(aid), []).append(str(fpath))
+        rows_by_acc.setdefault(int(aid), []).append(
+            (str(fpath), str(raw_fid) if raw_fid else None, str(raw_pc) if raw_pc else None, int(raw_size or 0))
+        )
 
     fac = _facade()
     effective_mode = str(config.get("strm_mode") or "auto")
     effective_prefix = prefix_url or "http://<待配置前缀>"
     cas_root_dir = str(config.get("cas_root_dir") or "").strip()
     url_token = str(config.get("dl2_url_token") or "").strip()
+    embed_fid_anchor = bool(config.get("strm_embed_fid_anchor", True))
     layout = str(config.get("strm_layout") or "account")
     dl2_drives = fac._effective_dl2_strm_drives(config.get("dl2_strm_drives"))
 
     for account in accounts:
         aid = int(account.id)
-        cand_paths = rows_by_acc.get(aid)
-        if not cand_paths:
+        cand_rows = rows_by_acc.get(aid)
+        if not cand_rows:
             continue
         output_subdir = fac.extract_dl302_strm_output_subdir(account)
         sources = fac.list_account_strm_sources(config, account, include_staging=False)
@@ -1368,7 +1374,7 @@ def _resolve_single_planned_strm_url(
                 continue
         account_dir = fac._sanitize_path_segment(str(account.name or "").strip() or f"account-{aid}")
         for source in sources:
-            for raw_full_path in cand_paths:
+            for raw_full_path, raw_fid, raw_pc, raw_size in cand_rows:
                 if fac._is_internal_legacy_casx_path(raw_full_path):
                     continue
                 if fac.is_staging_path(raw_full_path):
@@ -1380,7 +1386,8 @@ def _resolve_single_planned_strm_url(
                 output_relative_path = fac._normalize_strm_output_relative_path(relative_path)
                 if not relative_path or not output_relative_path:
                     continue
-                if full_path.lower().endswith(".cas") and not fac._is_cas_file_playable_locally(
+                is_cas = full_path.lower().endswith(".cas")
+                if is_cas and not fac._is_cas_file_playable_locally(
                     full_path, relative_path, cas_root_dir
                 ):
                     continue
@@ -1394,7 +1401,7 @@ def _resolve_single_planned_strm_url(
                     continue
                 url_path = full_path if source.use_full_path_for_url else relative_path
                 if effective_mode == "independent":
-                    return fac._append_dl2_url_token(
+                    planned = fac._append_dl2_url_token(
                         fac.render_account_strm_url(
                             effective_prefix,
                             str(account.drive_type),
@@ -1404,6 +1411,17 @@ def _resolve_single_planned_strm_url(
                         ),
                         url_token,
                     )
+                    if embed_fid_anchor and not is_cas:
+                        planned = fac._append_strm_anchor_params(
+                            planned,
+                            drive_type=str(account.drive_type),
+                            fid=raw_fid,
+                            pick_code=raw_pc,
+                            account_id=aid,
+                            file_size=raw_size,
+                            url_token=url_token,
+                        )
+                    return planned
                 return fac._append_dl2_url_token(
                     fac.render_auto_strm_url(effective_prefix, url_path),
                     url_token,

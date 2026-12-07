@@ -1010,5 +1010,23 @@ def test_v2520_nfo_async_job_pause_and_resume(
     assert p2["scraped"] == 3
 
 
+def test_strm_embed_fid_anchor_builtin_default_and_env_override(iso_db, monkeypatch: pytest.MonkeyPatch):
+    """独立模式极速秒开锚点默认内建开启（忽略老用户库中历史落盘的 false），仅环境变量 STRM_EMBED_FID_ANCHOR=0 可应急关闭。"""
+    from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config, update_dl302_setting
 
+    monkeypatch.delenv("STRM_EMBED_FID_ANCHOR", raising=False)
+    update_dl302_setting(
+        iso_db,
+        payload={
+            "strm_mode": "independent",
+            "strm_embed_fid_anchor": False,
+        },
+    )
+    iso_db.commit()
+    cfg_default = load_dl302_config(get_or_create_dl302_setting(iso_db))
+    assert cfg_default["strm_embed_fid_anchor"] is True
+
+    monkeypatch.setenv("STRM_EMBED_FID_ANCHOR", "0")
+    cfg_disabled = load_dl302_config(get_or_create_dl302_setting(iso_db))
+    assert cfg_disabled["strm_embed_fid_anchor"] is False
 

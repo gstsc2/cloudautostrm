@@ -131,9 +131,15 @@ const driveLabel = computed(() => (props.account?.driveType ? getDriveTypeLabel(
 const accountLabel = computed(() => {
   const acc = props.account
   if (!acc) return '未识别'
-  if (acc.accountName) return acc.isAuto ? `${acc.accountName}(自动)` : acc.accountName
+  if (acc.accountName) {
+    if (acc.isAuto) {
+      return driveLabel.value && acc.accountName === driveLabel.value ? '自动' : `${acc.accountName}(自动)`
+    }
+    return acc.accountName
+  }
   return '未识别'
 })
+const showAccountLabel = computed(() => Boolean(accountLabel.value && (!driveLabel.value || accountLabel.value !== driveLabel.value)))
 
 const preferredAccounts = computed<string[]>(() => {
   const raw = props.task.extra?.preferred_accounts
@@ -216,7 +222,11 @@ const backupCount = computed(() => Math.max(0, (props.task.shareurls || []).filt
         >
           {{ driveLabel }}
         </span>
-        <span class="truncate text-[hsl(var(--foreground)/0.85)]" :title="accountLabel">{{ accountLabel }}</span>
+        <span
+          v-if="showAccountLabel"
+          class="truncate text-[hsl(var(--foreground)/0.85)]"
+          :title="accountLabel"
+        >{{ accountLabel }}</span>
         <span
           v-if="preferredAccounts.length > 1"
           class="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-600 dark:text-sky-400"

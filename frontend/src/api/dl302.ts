@@ -551,6 +551,18 @@ export interface StrmPlatformMigratePayload {
   prune_orphan_strm?: boolean
 }
 
+export interface StrmPlatformMigrateUnmatchedPrefixItem {
+  prefix: string
+  count: number
+  sample_dir: string
+}
+
+export interface StrmPlatformMigrateUnmatchedDirSample {
+  source_dir: string
+  mapped_dir: string
+  sample_file: string
+}
+
 export interface StrmPlatformMigratePreviewResult {
   ok: boolean
   mode: 'rewrite_strm' | 'import_metadata'
@@ -560,6 +572,8 @@ export interface StrmPlatformMigratePreviewResult {
   same_filesystem?: boolean
   effective_action?: 'hardlink' | 'copy'
   tmdb_configured?: boolean
+  tmdb_backfill_eligible?: boolean
+  tmdb_backfill_dir_prefix?: string
   orphan_prune_allowed?: boolean
   orphan_prune_guard_reason?: string
   warning: string
@@ -577,9 +591,56 @@ export interface StrmPlatformMigratePreviewResult {
   counts: Record<string, number>
   samples: Array<Record<string, any>>
   unmatched_samples?: Array<{ path: string; reason: string; old_url: string }>
+  unmatched_top_prefixes?: StrmPlatformMigrateUnmatchedPrefixItem[]
+  unmatched_dir_samples?: StrmPlatformMigrateUnmatchedDirSample[]
   missing_nfo_samples?: string[]
   orphan_samples?: string[]
   message: string
+}
+
+export interface StrmPlatformMigratePreviewJob {
+  job_id: string
+  mode: 'rewrite_strm' | 'import_metadata'
+  status: 'queued' | 'running' | 'completed' | 'cancelled' | 'failed' | string
+  stage: 'queued' | 'scanning_target' | 'scanning_source' | 'analyzing' | 'completed' | 'cancelled' | 'failed' | string
+  stage_index: number
+  stage_total: number
+  percent: number
+  finished: boolean
+  cancelled: boolean
+  cancel_requested: boolean
+  scanned_target_dirs: number
+  scanned_target_strm: number
+  scanned_source_dirs: number
+  scanned_source_files: number
+  elapsed_sec?: number
+  message: string
+  error?: string | null
+  result?: StrmPlatformMigratePreviewResult | null
+  params?: {
+    mode?: 'rewrite_strm' | 'import_metadata'
+    source_dir?: string
+    target_dir?: string
+    account_ids?: number[]
+    strip_prefix?: string
+    prepend_prefix?: string
+    only_matched_strm_dirs?: boolean
+    overwrite_existing?: boolean
+    transfer_mode?: 'auto' | 'copy'
+    auto_queue_missing_nfo?: boolean
+    prune_orphan_strm?: boolean
+  }
+  created_at?: string
+  updated_at?: string
+}
+
+export interface StrmPlatformMigrateActivePreviewResult {
+  ok: boolean
+  job: StrmPlatformMigratePreviewJob | null
+  latest_by_mode?: {
+    rewrite_strm?: StrmPlatformMigratePreviewJob | null
+    import_metadata?: StrmPlatformMigratePreviewJob | null
+  }
 }
 
 export interface StrmPlatformMigrateJob {
@@ -600,6 +661,11 @@ export interface StrmPlatformMigrateJob {
   copied: number
   hardlinked: number
   skipped: number
+  skipped_existing?: number
+  skipped_unmatched_dir?: number
+  show_parent_matched_count?: number
+  companion_subdir_matched_count?: number
+  unmatched_top_prefixes?: StrmPlatformMigrateUnmatchedPrefixItem[]
   ambiguous: number
   unmatched: number
   failed: number
@@ -646,6 +712,47 @@ export async function previewStrmPlatformMigrate(payload: StrmPlatformMigratePay
   const { data } = await http.post<StrmPlatformMigratePreviewResult>('/dl302/strm/migrate/preview', payload, {
     timeout: 120000,
   })
+  return data
+}
+
+export async function submitStrmPlatformMigratePreviewJob(payload: StrmPlatformMigratePayload) {
+  const { data } = await http.post<{
+    ok: boolean
+    reused?: boolean
+    job_id: string
+    job: StrmPlatformMigratePreviewJob
+    message: string
+  }>('/dl302/strm/migrate/preview/jobs', payload)
+  return data
+}
+
+export async function fetchActiveStrmPlatformMigratePreviewJob(
+  mode?: 'rewrite_strm' | 'import_metadata',
+  signal?: AbortSignal,
+) {
+  const { data } = await http.get<StrmPlatformMigrateActivePreviewResult>('/dl302/strm/migrate/preview/jobs/active', {
+    params: mode ? { mode } : {},
+    signal,
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return data
+}
+
+export async function fetchStrmPlatformMigratePreviewJob(jobId: string, signal?: AbortSignal) {
+  const { data } = await http.get<{ ok: boolean; job: StrmPlatformMigratePreviewJob }>(
+    `/dl302/strm/migrate/preview/jobs/${encodeURIComponent(jobId)}`,
+    {
+      signal,
+      headers: { 'X-Silent-Toast': '1' },
+    },
+  )
+  return data
+}
+
+export async function cancelStrmPlatformMigratePreviewJob(jobId: string) {
+  const { data } = await http.post<{ ok: boolean; job: StrmPlatformMigratePreviewJob; message: string }>(
+    `/dl302/strm/migrate/preview/jobs/${encodeURIComponent(jobId)}/cancel`,
+  )
   return data
 }
 

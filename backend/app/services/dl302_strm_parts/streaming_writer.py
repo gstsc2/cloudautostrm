@@ -227,7 +227,7 @@ def iter_strm_entries(
     dl2_drives = config.get("dl2_strm_drives")
     cas_root_dir = str(config.get("cas_root_dir") or "").strip()
     url_token = str(config.get("dl2_url_token") or "").strip()
-    embed_fid_anchor = bool(config.get("strm_embed_fid_anchor"))
+    embed_fid_anchor = bool(config.get("strm_embed_fid_anchor", True))
 
     plans = _snapshot_account_plans(accounts, config, mode=eff_mode, include_staging=include_staging)
     # 仅在跨账号可能产生同名输出键（auto 模式或 independent+flat 布局）时维护紧凑 16B 哈希去重集

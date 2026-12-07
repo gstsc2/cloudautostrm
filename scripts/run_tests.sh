@@ -1,7 +1,11 @@
 #!/usr/bin/env sh
 # =============================================================================
-# cloudautostrm 发布前四道门禁脚本（T1 / T17）
-# 串行执行：0) 独立临时数据目录 + Alembic 建表  1) 后端 pytest  2) F823 静态检查  3) 静默 except 基线  4) 前端类型检查与构建
+# cloudautostrm 发布前门禁脚本（与 GitHub Actions CI 口径对齐）
+# 串行执行：
+#   0) 换行符 LF 与 Shell 语法卫生检查 + 独立临时数据目录 + Alembic 单头校验与建表
+#   1) 后端全量 pytest
+#   2) 5 道后端静态门禁（F823/F821 + error_catalog + cross_module_calls + architecture_bounds + silent except）
+#   3) 前端类型检查与构建（pnpm build）
 # =============================================================================
 set -eu
 
@@ -14,22 +18,42 @@ export SQLITE_PATH="${SQLITE_PATH:-$APP_DATA_DIR/app.db}"
 export XXM_TESTING=1
 mkdir -p "$APP_DATA_DIR"
 
-echo "==> [0/4] Bootstrap isolated test DB (APP_DATA_DIR=$APP_DATA_DIR)"
+echo "==> [0/4] LF line endings, shell syntax & isolated Alembic single-head bootstrap (APP_DATA_DIR=$APP_DATA_DIR)"
+"$PY_BIN" "$ROOT_DIR/backend/scripts/check_line_endings.py" "$ROOT_DIR"
+sh -n \
+  "$ROOT_DIR/docker-entrypoint.sh" \
+  "$ROOT_DIR/migrate-to-mysql.sh" \
+  "$ROOT_DIR/scripts/run_tests.sh" \
+  "$ROOT_DIR/scripts/deploy.sh"
+
+HEADS="$(cd "$ROOT_DIR/backend" && "$PY_BIN" -m alembic heads | sed '/^[[:space:]]*$/d')"
+HEAD_COUNT="$(printf '%s\n' "$HEADS" | wc -l | tr -d ' ')"
+if [ "$HEAD_COUNT" -ne 1 ]; then
+  echo "[FATAL] Expected exactly 1 Alembic head, got $HEAD_COUNT:" >&2
+  printf '%s\n' "$HEADS" >&2
+  exit 1
+fi
+echo "    Alembic single head: $HEADS"
 (cd "$ROOT_DIR/backend" && "$PY_BIN" -m alembic upgrade head)
 
 echo "==> [1/4] Backend pytest"
 (cd "$ROOT_DIR/backend" && "$PY_BIN" -m pytest -q)
 
-echo "==> [2/4] Static check (F823/F821 + datetime + error_catalog + cross_module_calls + architecture_bounds)"
+echo "==> [2/4] Backend 5 static gates (F823 + error_catalog + cross_module_calls + architecture_bounds + swallow)"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_static_f823.py" "$ROOT_DIR/backend/app"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_error_catalog.py" "$ROOT_DIR/backend/app"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_cross_module_calls.py" "$ROOT_DIR/backend/app"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_architecture_bounds.py" "$ROOT_DIR/backend/app"
-
-echo "==> [3/4] Silent except baseline check"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_swallow.py" --baseline
 
-echo "==> [4/4] Frontend type-check & build"
+echo "==> [3/4] Frontend type-check & build"
 pnpm --dir "$ROOT_DIR/frontend" build
+
+echo "==> [4/4] Hygiene reminder"
+if command -v git >/dev/null 2>&1 && [ -d "$ROOT_DIR/.git" ]; then
+  if ! git -C "$ROOT_DIR" diff --quiet -- backend/data/secrets.json 2>/dev/null; then
+    echo "[WARN] backend/data/secrets.json was modified; run: git -C \"$ROOT_DIR\" checkout -- backend/data/secrets.json" >&2
+  fi
+fi
 
 echo "==> ALL GATES PASSED (APP_DATA_DIR=$APP_DATA_DIR)"

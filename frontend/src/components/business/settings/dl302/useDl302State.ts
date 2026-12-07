@@ -602,7 +602,7 @@ export function useDl302State(props: Dl302SectionProps) {
     strm_root_dir: '/strm',
     strm_prefix_url: '',
     strm_include_cas_root_dir: false,
-    strm_embed_fid_anchor: false,
+    strm_embed_fid_anchor: true,
     strm_mirror_sidecars: false,
     strm_auto_refresh_media: false,
     strm_source_priority: 'video_first' as 'video_first' | 'cas_first',
@@ -742,7 +742,6 @@ export function useDl302State(props: Dl302SectionProps) {
   const sidecarMirrorStatus = ref<DL302SidecarMirrorStatus | null>(null)
   const lastSidecarMirrorResult = ref<DL302SidecarMirrorResult | null>(null)
   const enabledEmbyTargetCount = ref<number | null>(null)
-  const savedEmbedFidAnchor = ref<boolean>(false)
   const savedStrmSnapshot = reactive({
     strm_enabled: false,
     strm_mode: 'auto' as 'auto' | 'independent',
@@ -750,7 +749,7 @@ export function useDl302State(props: Dl302SectionProps) {
     strm_root_dir: '/strm',
     strm_prefix_url: '',
     strm_include_cas_root_dir: false,
-    strm_embed_fid_anchor: false,
+    strm_embed_fid_anchor: true,
     strm_auto_refresh_media: false,
     strm_source_priority: 'video_first' as 'video_first' | 'cas_first',
   })
@@ -1048,7 +1047,6 @@ export function useDl302State(props: Dl302SectionProps) {
     form.strm_prefix_url = String(data.strm_prefix_url || '')
     form.strm_include_cas_root_dir = Boolean(data.strm_include_cas_root_dir)
     form.strm_embed_fid_anchor = Boolean(data.strm_embed_fid_anchor)
-    savedEmbedFidAnchor.value = Boolean(data.strm_embed_fid_anchor)
     form.strm_mirror_sidecars = Boolean(data.strm_mirror_sidecars)
     if (Array.isArray(data.strm_sidecar_categories) && data.strm_sidecar_categories.length > 0) {
       const valid = (['subtitle', 'nfo', 'artwork'] as const).filter((c) =>
@@ -1504,7 +1502,6 @@ export function useDl302State(props: Dl302SectionProps) {
         strm_root_dir: form.strm_root_dir.trim() || '/strm',
         strm_prefix_url: form.strm_prefix_url ? form.strm_prefix_url.trim() : null,
         strm_include_cas_root_dir: Boolean(form.strm_include_cas_root_dir),
-        strm_embed_fid_anchor: form.strm_mode === 'independent' ? Boolean(form.strm_embed_fid_anchor) : false,
         strm_mirror_sidecars: Boolean(form.strm_mirror_sidecars),
         strm_sidecar_categories: [...sidecarMirrorCategories.value],
         strm_sidecar_max_files: Math.max(10, Math.min(2000, Math.round(Number(sidecarMirrorMaxFiles.value) || 200))),
@@ -1513,7 +1510,6 @@ export function useDl302State(props: Dl302SectionProps) {
         strm_source_priority: form.strm_source_priority,
       })
       applyConfig(data)
-      savedEmbedFidAnchor.value = Boolean(data.strm_embed_fid_anchor)
       if (data.strm_rebuild_job_id) {
         lastStrmSaveTriggeredRebuild.value = true
         attachStrmRebuildJob(data.strm_rebuild_job_id)
@@ -1612,7 +1608,6 @@ export function useDl302State(props: Dl302SectionProps) {
         strm_root_dir: form.strm_root_dir.trim() || '/strm',
         strm_prefix_url: autoPrefix || null,
         strm_include_cas_root_dir: Boolean(form.strm_include_cas_root_dir),
-        strm_embed_fid_anchor: Boolean(form.strm_embed_fid_anchor),
         strm_mirror_sidecars: Boolean(form.strm_mirror_sidecars),
         strm_sidecar_categories: [...sidecarMirrorCategories.value],
         strm_sidecar_max_files: Math.max(10, Math.min(2000, Math.round(Number(sidecarMirrorMaxFiles.value) || 200))),

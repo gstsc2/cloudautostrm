@@ -1996,6 +1996,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/dl302/strm/migrate/preview/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl302 Strm Migrate Preview Job
+         * @description 提交后台异步预演分析任务（Dry-Run，零写盘、无长 DB 会话，支持实时进度轮询与页面刷新续传）。
+         */
+        post: operations["post_dl302_strm_migrate_preview_job_api_dl302_strm_migrate_preview_jobs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/migrate/preview/jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Dl302 Strm Migrate Preview Job
+         * @description 按 job_id 查询异步预演任务实时进度与最终分析结果。
+         */
+        get: operations["get_dl302_strm_migrate_preview_job_api_dl302_strm_migrate_preview_jobs__job_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/migrate/preview/jobs/{job_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dl302 Strm Migrate Preview Cancel
+         * @description 取消正在运行的跨平台迁移异步预演分析任务。
+         */
+        post: operations["post_dl302_strm_migrate_preview_cancel_api_dl302_strm_migrate_preview_jobs__job_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/dl302/strm/migrate/preview/jobs/active": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Dl302 Strm Migrate Active Preview Job
+         * @description 查询当前运行中或最近一次预演任务快照（用于页面刷新自动恢复实时进度条或最近一次预演结果）。
+         */
+        get: operations["get_dl302_strm_migrate_active_preview_job_api_dl302_strm_migrate_preview_jobs_active_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/dl302/strm/migrate/rollback": {
         parameters: {
             query?: never;
@@ -10895,7 +10975,7 @@ export interface components {
             strm_auto_refresh_media: boolean;
             /**
              * Strm Embed Fid Anchor
-             * @default false
+             * @default true
              */
             strm_embed_fid_anchor: boolean;
             /**
@@ -23364,6 +23444,132 @@ export interface operations {
                 "application/json": components["schemas"]["DL302StrmPlatformMigratePreviewIn"];
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dl302_strm_migrate_preview_job_api_dl302_strm_migrate_preview_jobs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DL302StrmPlatformMigratePreviewIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_dl302_strm_migrate_preview_job_api_dl302_strm_migrate_preview_jobs__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dl302_strm_migrate_preview_cancel_api_dl302_strm_migrate_preview_jobs__job_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_dl302_strm_migrate_active_preview_job_api_dl302_strm_migrate_preview_jobs_active_get: {
+        parameters: {
+            query?: {
+                mode?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {

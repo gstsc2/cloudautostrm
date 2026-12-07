@@ -408,6 +408,11 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
         "任务可能已过期或服务已重启，请刷新页面查看最新状态。",
         retryable=False,
     ),
+    "STRM_MIGRATE_PREVIEW_JOB_NOT_FOUND": _entry(
+        "未找到指定的跨平台迁移预演任务",
+        "该预演任务已过期或服务已重启，请重新点击「预演」按钮发起分析。",
+        retryable=False,
+    ),
     "STRM_MIGRATE_BACKUP_NOT_FOUND": _entry(
         "未找到指定的迁移备份包",
         "请确认备份文件未被手动删除后重试。",

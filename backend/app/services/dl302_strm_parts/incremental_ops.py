@@ -164,7 +164,7 @@ def apply_incremental_strm_ops(
     if layout not in {"account", "flat"}:
         layout = "account"
     url_token = str(config.get("dl2_url_token") or "").strip() or None
-    embed_fid_anchor = bool(config.get("strm_embed_fid_anchor"))
+    embed_fid_anchor = bool(config.get("strm_embed_fid_anchor", True))
     output_subdir = strm.extract_dl302_strm_output_subdir(account)
     account_dir = strm._sanitize_path_segment(str(account.name or "").strip() or f"account-{account.id}")
     root = Path(root_dir).resolve()

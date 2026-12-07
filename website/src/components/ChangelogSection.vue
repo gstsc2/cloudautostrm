@@ -6,6 +6,16 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.57.3',
+    tag: '跨平台迁移 5–10x 异步预演 · STRM 首屏 3 选 1 & 秒开默认开启 · 跨盘同步全链路联动 · 64 位 Linux & MySQL 8.0 CI',
+    title: '跨平台迁移单趟高速异步预演与刷新续传 + 剧集父目录/附属子目录/子目录 TMDB 补全修复 + STRM 生成方式首屏 3 选 1 与极速秒开内建默认开启 + 跨盘同步后置全链路联动 + Priority 1 真实 Linux/MySQL 8.0 4-Job CI（OpenAPI 502 路由 · 吞错 0/0）',
+    highlights: [
+      '跨平台只读导入 5x–10x 提速与异步预演：单趟 os.scandir 快照 + 4 条异步预演进度/续传/取消接口；精准放行季父目录（tvshow.nfo/poster.jpg）与 9 类附属子目录、支持 0/1/2 级剥离对齐并修复 /strm/115 等子目录目标 TMDB 自动补全',
+      'STRM 首屏 3 选 1 极简合并 + 极速秒开锚点内建默认开启：将生成模式与目录结构合二为一常驻首屏（按账号分目录 / 扁平合并 / 跨盘自动），默认内建开启防伪文件 ID 锚点并移除冗余大开关卡',
+      '跨盘同步全链路联动 & TG 去前缀 & 4-Job CI：修复 sync_executor_dl302 静态目录漏刷并接入 PostIngestPipeline；移除 TG 丢链接 [TG] 前缀；上线 64 位 Linux + MySQL 8.0 真实集成测试与 4-Job CI',
+    ],
+  },
+  {
     version: 'v2.57.2',
     tag: '上线前深度审计 P0/P1/P2 全闭环 · MySQL 双库免疫 · 30–50 并发 302 收敛 · 全站 RBAC/防丢收口',
     title: 'v2.57.0 全站上线前深度审计 P0 + P1 + P2 全量整改闭环：安全边界/SSRF/代理隔离、MySQL 双库免疫、30–50 并发 302 与双进程收敛、Edge Protocol v1.1 防 DoS、PB 级 STRM 原子写盘与全量前缀审计及前端全站 RBAC/防丢/轮询/无障碍收口（OpenAPI 498 路由 · 吞错 0/0）',
@@ -782,7 +792,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.57.2）
+                更新记录（最新 v2.57.3）
               </h2>
             </div>
             <button

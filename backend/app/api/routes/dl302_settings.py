@@ -481,6 +481,49 @@ def post_dl302_strm_migrate_preview(
     )
 
 
+@router.post("/strm/migrate/preview/jobs", dependencies=[Depends(require_permissions(TASK_READ))])
+def post_dl302_strm_migrate_preview_job(
+    request: Request,
+    payload: DL302StrmPlatformMigratePreviewIn,
+):
+    """提交后台异步预演分析任务（Dry-Run，零写盘、无长 DB 会话，支持实时进度轮询与页面刷新续传）。"""
+    return strm_platform_migrate.submit_platform_strm_preview_job(
+        None,
+        request=request,
+        mode=payload.mode,
+        source_dir=payload.source_dir,
+        target_dir=payload.target_dir,
+        account_ids=payload.account_ids,
+        strip_prefix=payload.strip_prefix,
+        prepend_prefix=payload.prepend_prefix,
+        only_matched_strm_dirs=bool(payload.only_matched_strm_dirs),
+        overwrite_existing=bool(payload.overwrite_existing),
+        transfer_mode=payload.transfer_mode,
+        auto_queue_missing_nfo=bool(payload.auto_queue_missing_nfo),
+        prune_orphan_strm=bool(payload.prune_orphan_strm),
+    )
+
+
+@router.get("/strm/migrate/preview/jobs/active", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_dl302_strm_migrate_active_preview_job(
+    mode: str | None = Query(default=None, max_length=32),
+):
+    """查询当前运行中或最近一次预演任务快照（用于页面刷新自动恢复实时进度条或最近一次预演结果）。"""
+    return strm_platform_migrate.get_active_platform_strm_preview_job(mode=mode)
+
+
+@router.get("/strm/migrate/preview/jobs/{job_id}", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_dl302_strm_migrate_preview_job(job_id: str):
+    """按 job_id 查询异步预演任务实时进度与最终分析结果。"""
+    return strm_platform_migrate.get_platform_strm_preview_job(job_id)
+
+
+@router.post("/strm/migrate/preview/jobs/{job_id}/cancel", dependencies=[Depends(require_permissions(TASK_READ))])
+def post_dl302_strm_migrate_preview_cancel(job_id: str):
+    """取消正在运行的跨平台迁移异步预演分析任务。"""
+    return strm_platform_migrate.cancel_platform_strm_preview_job(job_id)
+
+
 @router.post("/strm/migrate/jobs", dependencies=[Depends(require_permissions(TASK_WRITE))])
 def post_dl302_strm_migrate_job(
     request: Request,

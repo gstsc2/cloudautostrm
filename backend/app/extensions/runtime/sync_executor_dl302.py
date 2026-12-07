@@ -1181,10 +1181,12 @@ class Dl302SyncExecutor:
             relative_dir_paths=None,
             source=f"sync_executor_dl302.{label}",
             recursive_savepath=recursive,
+            allow_static_path_rescan=True,
             wait_if_busy=True,
             max_wait_seconds=600.0,
             progress_hook=_progress_hook,
             include_cas_root_dir=False,
+            trigger_strm=False,
         )
         log.line(
             f"{label}刷新完成: scanned_dirs={int(getattr(stats, 'scanned_dirs', 0) or 0)} "
@@ -1463,14 +1465,66 @@ class Dl302SyncExecutor:
                 return text
         return f"item-{int(getattr(item, 'id', 0) or 0)}"
 
-    def _trigger_post_sync_lsdir_refresh(self, *, target: Dl302Endpoint, items, log: ExecutionLog) -> None:
-        """同步结束后，对有新增文件的目标目录同步刷新 lsdir 缓存（阻塞直到完成，确保后续任务能识别新文件）。"""
+    def _enqueue_post_sync_ingest(
+        self,
+        *,
+        account_id: int,
+        mutated_paths: list[str],
+        copied_file_paths: list[str],
+        log: ExecutionLog,
+        allow_in_pytest: bool = False,
+    ) -> dict[str, Any]:
+        """将跨盘同步落盘变更统一汇入 PostIngestPipeline（STRM → 伴随 → NFO → Emby/Jellyfin 刷库 → CAS → Prewarm）。"""
+        if os.getenv("PYTEST_CURRENT_TEST") and not allow_in_pytest:
+            return {"ok": True, "queued": False, "reason": "pytest_skipped"}
+        try:
+            from app.services.post_ingest_pipeline import PostIngestRequest, post_ingest_pipeline
+
+            enq = post_ingest_pipeline.enqueue(
+                PostIngestRequest(
+                    account_id=int(account_id),
+                    storage_kind="cloud",
+                    changed_paths=list(mutated_paths or []),
+                    trigger="sync_executor",
+                    want_strm=True,
+                    want_sidecar=True,
+                    want_nfo=True,
+                    want_media_refresh=True,
+                    want_cas=True,
+                    want_prewarm=True,
+                    cas_file_paths=list(copied_file_paths[:500]),
+                )
+            )
+            if isinstance(enq, dict) and enq.get("queued"):
+                log.line(
+                    f"后置入库联动: 已入队 STRM/伴随/NFO/媒体库刷库 (key={enq.get('key') or '-'}, paths={len(mutated_paths)})"
+                )
+            else:
+                reason = str((enq or {}).get("reason") or (enq or {}).get("error") or "skipped")
+                log.line(f"后置入库联动: 未入队 ({reason})")
+            return enq if isinstance(enq, dict) else {"ok": False, "queued": False}
+        except Exception as exc:
+            log.line(f"后置入库联动: 入队失败（不影响同步结果） err={exc}")
+            logger.debug("sync_executor post_ingest enqueue failed account_id=%s err=%s", account_id, exc)
+            return {"ok": False, "queued": False, "error": str(exc)[:200]}
+
+    def _trigger_post_sync_lsdir_refresh(
+        self,
+        *,
+        target: Dl302Endpoint,
+        items,
+        log: ExecutionLog,
+        allow_in_pytest: bool = False,
+    ) -> None:
+        """同步结束后，对有新增文件的目标目录刷新 lsdir 缓存并统一汇入 PostIngestPipeline（STRM/伴随/NFO/媒体库刷库）。"""
         if target.type != "netdisk" or not target.account_id:
             return
         base = "/" + str(target.path or "").strip().strip("/")
         prefix = base.rstrip("/") + "/"
         copied = 0
         relative_dirs: set[str] = set()
+        copied_file_paths: list[str] = []
+        seen_files: set[str] = set()
         for item in items or []:
             if str(getattr(item, "status", "") or "").strip() != "done":
                 continue
@@ -1478,7 +1532,11 @@ class Dl302SyncExecutor:
             dst_path = str(getattr(item, "dst_path", "") or "").strip()
             if not dst_path:
                 continue
-            parent = posixpath.dirname("/" + dst_path.strip("/"))
+            norm_dst = "/" + dst_path.strip("/")
+            if norm_dst != "/" and norm_dst not in seen_files:
+                seen_files.add(norm_dst)
+                copied_file_paths.append(norm_dst)
+            parent = posixpath.dirname(norm_dst)
             if parent == base:
                 # base 目录本身必扫（savepath 非递归列目录），无需重复登记
                 continue
@@ -1490,46 +1548,61 @@ class Dl302SyncExecutor:
         if copied <= 0:
             log.line("ls_dir 缓存刷新: 跳过（本次无新增文件）")
             return
+
+        mutated = [base] + [
+            (f"{base.rstrip('/')}/{rel}" if base != "/" else f"/{rel}")
+            for rel in sorted(relative_dirs)
+        ]
+        refreshed_ok = False
         try:
-            refresh_drive_account_lsdir_paths(
+            stats = refresh_drive_account_lsdir_paths(
                 int(target.account_id),
                 savepath=base,
                 relative_dir_paths=sorted(relative_dirs),
                 source="sync_executor.post_sync_refresh",
+                allow_static_path_rescan=True,
                 wait_if_busy=True,
                 max_wait_seconds=120.0,
                 include_cas_root_dir=False,
+                trigger_strm=False,
             )
+            refreshed_ok = True
             log.line(
                 "ls_dir 缓存刷新: 完成"
-                f" account_id={int(target.account_id)} target={base} copied_files={copied} touched_dirs={len(relative_dirs)}"
+                f" account_id={int(target.account_id)} target={base} copied_files={copied}"
+                f" touched_dirs={len(relative_dirs)} scanned_dirs={int(getattr(stats, 'scanned_dirs', 0) or 0)}"
+                f" cached_items={int(getattr(stats, 'cached_items', 0) or 0)}"
             )
-            # v2.50.0 (M-14): 跨盘同步落盘后经由统一变更协调中枢直推唤醒匹配监控整理源
-            try:
-                from app.services.cache_freshness_coordinator import notify_mutation
-
-                mutated = [base] + [
-                    (f"{base.rstrip('/')}/{rel}" if base != "/" else f"/{rel}")
-                    for rel in sorted(relative_dirs)
-                ]
-                notify_mutation(
-                    {
-                        "id": int(target.account_id),
-                        "name": str(target.account_name or ""),
-                        "drive_type": str(target.drive_type or ""),
-                    },
-                    mutated,
-                    write_through_done=True,
-                    invalidate_adapter_cache=False,
-                    source="sync_executor.post_sync_refresh",
-                    wake_monitor=True,
-                )
-            except Exception as hook_exc:
-                logger.debug("sync_executor unified monitor wakeup skipped err=%s", hook_exc)
         except Exception as exc:
-            log.line(
-                f"ls_dir 缓存刷新: 失败（不影响同步结果） err={exc}"
+            log.line(f"ls_dir 缓存刷新: 失败（将交由后置管线补刷） err={exc}")
+
+        # 统一上报变更协调中枢（失效适配器缓存、未刷成时标记脏目录，并防抖唤醒匹配监控整理源）
+        try:
+            from app.services.cache_freshness_coordinator import notify_mutation
+
+            notify_mutation(
+                {
+                    "id": int(target.account_id),
+                    "name": str(target.account_name or ""),
+                    "drive_type": str(target.drive_type or ""),
+                },
+                mutated,
+                write_through_done=refreshed_ok,
+                invalidate_adapter_cache=True,
+                source="sync_executor.post_sync_refresh",
+                wake_monitor=True,
             )
+        except Exception as hook_exc:
+            logger.debug("sync_executor unified monitor wakeup skipped err=%s", hook_exc)
+
+        # 统一汇入 PostIngestPipeline：串行推进 STRM → Sidecar → NFO → Emby/Jellyfin/飞牛刷库 → CAS → Prewarm
+        self._enqueue_post_sync_ingest(
+            account_id=int(target.account_id),
+            mutated_paths=mutated,
+            copied_file_paths=copied_file_paths,
+            log=log,
+            allow_in_pytest=allow_in_pytest,
+        )
 
     def _run_sync_plugins(
         self,

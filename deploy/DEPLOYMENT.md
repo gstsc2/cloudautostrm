@@ -1,6 +1,6 @@
 # cloudautostrm 容器镜像打包与生产部署工作文档
 
-> 适用版本：**cloudautostrm v2.57.2（v2.57.0 全站上线前深度审计 P0 + P1 + P2 全量整改闭环：安全边界/SSRF/单号代理纵深加固 + MySQL `utf8mb4_0900_ai_ci` 免疫 + 30–50 并发 302 热路径 0-DB/SingleFlight 504 与双进程收敛 + Edge v1.1 防 DoS 与 Nonce 分区 + PB 级 STRM 短随机原子写盘/全量后台前缀审计 + 跨平台迁移/去重/蓝光/NFO 加固 + 前端全站 RBAC/表单防丢/轮询防泄漏/无障碍收口；零新迁移，Alembic Schema Head：`20261207_drive_probe_signin_opt`，OpenAPI 498 路由，吞错基线 `0/0`，5 项架构门禁全 `0`，27 组隔离库回归 `218 passed`，SQLite / MySQL 8.0 双数据库兼容）**  
+> 适用版本：**cloudautostrm v2.57.3（跨平台迁移单趟高速异步预演与刷新续传 + 剧集父目录/9 类附属子目录/子目录 `/strm/115` TMDB 补全修复 + STRM 首屏 3 选 1 与极速秒开内建默认开启 + 跨盘同步后置 `PostIngestPipeline` 联动 + TG 丢链接去 `[TG] ` 前缀 + Priority 1 64 位 Linux & 真实 MySQL 8.0 自动化 CI 门禁；零新迁移，Alembic Schema Head：`20261207_drive_probe_signin_opt`，OpenAPI 502 路由，吞错基线 `0/0`，6 道静态与 LF 门禁全 `0`，PWA `sw.js` `v2.57.3`，SQLite / MySQL 8.0 双数据库兼容）**  
 > 镜像架构：`linux/amd64`、`linux/arm64`（100% 纯 Python FastAPI 控制面 :8000 + 独立播放数据面 :8001 + Nginx 三进程物理隔离，支持 `DUAL_PROCESS_PLAYBACK=0` 退回低内存单进程，内置 `telethon==1.38.1` 与 `watchdog==6.0.0`；支持 `docker build --target test` 跑全量测试）  
 > 提示：配置 `StrmPrefixURL` 时请指向 Nginx `WEB_PORT`（如 `http://<宿主机IP>:5115` 或宿主机映射端口 `5116`）；可选纯 Python 播放器反代 302 插件默认关闭（`REVERSE_PROXY_302_ENABLED=0` 零开销），需对接 Emby/Jellyfin 透明反代时可设 `REVERSE_PROXY_302_ENABLED=1` 并在「反代设置」配置目标。  
 > 时间与发布门禁约定：全站时间**一律 UTC 存储、`Z` 后缀输出、前端统一使用 `parseServerDate()` 解析**；发布前必跑 `sh scripts/run_tests.sh`（自动初始化独立临时 `APP_DATA_DIR` + `alembic upgrade head`，串联 `pytest -q`、`check_static_f823.py`、`check_error_catalog.py`、`check_cross_module_calls.py`、`check_swallow.py --baseline`、`check_architecture_bounds.py` 与 `pnpm build`）。  
@@ -9,7 +9,9 @@
 
 ---
 
-## 0. 最新版本变更摘要（v2.57.2 / v2.57.1 / v2.57.0 / v2.56.1 / v2.56.0 / v2.55.0 / v2.54.0 ...）
+## 0. 最新版本变更摘要（v2.57.3 / v2.57.2 / v2.57.1 / v2.57.0 / v2.56.1 / v2.56.0 / v2.55.0 / v2.54.0 ...）
+
+- **v2.57.3 跨平台只读元数据迁移全面提速与刷新续传 + STRM 极简收口（首屏 3 选 1 + 极速秒开内建默认开启）+ 跨盘同步后置联动 + TG 去前缀 + Priority 1 64 位 Linux & 真实 MySQL 8.0 自动化 CI（零新迁移，Alembic Head `20261207_drive_probe_signin_opt`，OpenAPI 502 路由，吞错基线 `0/0`，6 道静态/LF 门禁全 `0`，PWA `sw.js` `v2.57.3`）**：补齐 64 位 Linux + 真实 MySQL 8.0 GitHub Actions 4-Job CI（`fork-full/.github/workflows/ci.yml`：`backend-linux-sqlite` / `backend-mysql8-real` / `frontend-openapi-drift` / `docker-build-smoke`）、改造 `docker-publish.yml`（仅 `v*` Tag / 手动触发、默认原生 `GITHUB_TOKEN` 推 GHCR、海外官方构建源覆写、保持 `Dockerfile` 默认 `mirrors.tuna.tsinghua.edu.cn` 不变）、新增纯标准库 LF 检查脚本 `check_line_endings.py`、真实 MySQL 8.0 7 场景零 Mock 集成测试（`REQUIRE_MYSQL_INTEGRATION=1`）、64 位 Linux `NAME_MAX=255`/符号链接专项测试（`REQUIRE_LINUX_FS_TESTS=1`）及全内存离线验证脚本 `deploy/scripts/verify-mysql8-isolated.sh`；同步修复跨盘同步目标位于静态目录时未刷缓存及未接入 `PostIngestPipeline`（STRM/伴随/NFO/刷库）的问题，移除 TG 丢链接任务 `[TG] ` 前缀并修复 `TaskListRow.vue` 账号名与盘型重复显示，将 STRM「生成模式 + 目录结构」合并为首屏常驻 3 选 1 分段器与防误触内联确认条，并将「播放直链极速秒开（内嵌防伪文件 ID）」改为独立模式后台默认内建开启（忽略老用户旧库 `false`、彻底移除前端开关与状态胶囊，仅留 `STRM_EMBED_FID_ANCHOR=0` 应急关闭，顺手修复 `preview.py` 单文件预览锚点比对）；重构跨平台只读元数据导入与预演为单趟高速扫描 + `BackgroundJobManager("strm_platform_preview")` 异步 3 阶段实时进度条/取消/页面刷新自动续传（新增 4 条 `/api/dl302/strm/migrate/preview/jobs*` 路由），修复电视剧父目录/9 类附属子目录（含 `.actors`）误跳、升级 0/1/2 级分层对齐与未命中前缀可点击诊断面板，并放行 `/strm/115` 等子目录目标按 `dir_prefix` 自动排队 TMDB 补全与更新根 Manifest。
 
 - **v2.57.2 全站上线前深度审计 P0 + P1 + P2 全量整改闭环（零新迁移，Alembic Head `20261207_drive_probe_signin_opt`，OpenAPI 498 路由，吞错基线 `0/0`，5 道静态门禁全 `0`，27 组隔离库回归 `218 passed, 0 failed`，前端构建 `0` 错误，`Dockerfile` `BUILD_TAG=v2.57.2`，PWA `sw.js` `v2.57.2`）**：
   - **Batch P0 安全边界与单号代理纵深防护**：收紧 `/api/dl2/edge/resolve`、`:8097` 反代与 `dl2_stream_proxy` 鉴权、跨源剥头与手动逐跳 SSRF；新增 `validate_account_proxy_url()` 覆盖单号 CRUD/批量/`AdapterFactory`，统一补齐 `socks*`/空用户名代理脱敏与 `MONITOR_LOCAL_ALLOWED_ROOTS=""` Fail-Closed；修复 `backup_restore` 声明式导入回归；
@@ -1042,6 +1044,9 @@ docker exec cloudautostrm tail -n 20 /app/backend/data/dl302_access.log
 
 # 5. 检查健康接口
 curl -s http://127.0.0.1:5116/api/health
+
+# 6. （可选）离线/NAS 隔离跑 64 位 Linux + 真实 MySQL 8.0 全套迁移与集成验证（纯内存 tmpfs，零挂载线上 data/，跑完自动销毁）
+sh deploy/scripts/verify-mysql8-isolated.sh --context ./fork-full
 ```
 
 ### 6.5 常见问题 FAQ
