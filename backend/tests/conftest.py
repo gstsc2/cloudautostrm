@@ -113,8 +113,72 @@ def db_session():
     try:
         yield db
     finally:
+        try:
+            from app.services.background_jobs import background_job_manager
+
+            background_job_manager.wait_idle(timeout_seconds=5.0, include_ephemeral=True)
+        except Exception:
+            pass
         db.close()
         engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def _reset_global_runtime_state():
+    """防止跨测试文件的进程内单例缓存与临时状态文件互相污染（仅在测试态清理）。"""
+    yield
+    if os.environ.get("XXM_TESTING") != "1":
+        return
+    try:
+        from app.services.background_jobs import background_job_manager
+
+        background_job_manager.wait_idle(timeout_seconds=5.0, include_ephemeral=True)
+    except Exception:
+        pass
+    try:
+        from app.services import edge_gateway
+
+        edge_gateway.reset_edge_gateway_state()
+    except Exception:
+        pass
+    try:
+        from app.services import cache_freshness_coordinator
+
+        cache_freshness_coordinator.reset_coordinator_state()
+    except Exception:
+        pass
+    try:
+        from app.services import dl2_redirect
+
+        dl2_redirect.invalidate_dl2_routing_policy_cache()
+    except Exception:
+        pass
+    try:
+        from app.services import drive_account_lsdir_refresh_status as _ref_st
+
+        with _ref_st._lock:
+            _ref_st._states.clear()
+            _ref_st._recovered = False
+    except Exception:
+        pass
+    try:
+        import shutil
+        from pathlib import Path as _Path
+        from app.core.settings import settings as _settings
+        from app.services.drive_account_lsdir_static_state import (
+            resolve_drive_account_lsdir_refresh_state_dir,
+            resolve_drive_account_lsdir_scan_state_dir,
+        )
+
+        for d in (
+            resolve_drive_account_lsdir_scan_state_dir(),
+            resolve_drive_account_lsdir_refresh_state_dir(),
+            str(_Path(_settings.resolved_app_data_dir) / "cache" / "monitor_organize"),
+        ):
+            if d and os.path.isdir(d):
+                shutil.rmtree(d, ignore_errors=True)
+    except Exception:
+        pass
 
 
 @pytest.fixture()

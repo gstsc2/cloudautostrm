@@ -17,9 +17,10 @@ import os
 import re
 from typing import Any, Callable, Sequence
 
-from app.services.monitor_organize import applier, classify, episode_seq, identify, naming
+from app.services.monitor_organize import applier, classify, episode_seq, identify, naming, tmdb_season_matcher
 
 logger = logging.getLogger(__name__)
+_TMDB_INDEX_MISS = object()
 
 # 分辨率优先级：洗版择优按 2160p > 1080p > 720p > 其它
 _RESOLUTION_RANKS = {"2160p": 4, "1080p": 3, "720p": 2}
@@ -592,12 +593,134 @@ def _build_name_plan_for_entry(
     return plan
 
 
+def _resolve_tmdb_season_for_entry(
+    *,
+    entry: dict[str, Any],
+    state: dict[str, Any],
+    media_type: str | None,
+    category: str,
+    category_dir: str,
+    locked_ov: Any,
+    rec_name: str,
+    parent_rel: str,
+    season_value: int | None,
+    episode_value: int | None,
+    config: OrganizePlanConfig,
+    tmdb_index_cache: dict[int, Any] | None,
+    fetch_override_details: Callable[..., Any] | None,
+) -> tuple[bool, int | None, int | None, str | None, str, bool, str]:
+    """在 `tmdb_season` 模式下为单条待整理文件执行 TMDB 全季（含 Season 0）匹配。
+
+    返回 `(handled, season_value, episode_value, file_override, excluded_reason, needs_confirm, confirm_reason)`。
+    """
+    is_tmdb_season_candidate = (
+        config.variety_episode_mode == episode_seq.VARIETY_EPISODE_MODE_TMDB_SEASON
+        and media_type == "tv"
+        and locked_ov is None
+        and not state.get("is_pack")
+        and (
+            episode_seq.has_variety_slot_signal(state)
+            or bool(state.get("is_variety"))
+            or "综艺" in str(category or "")
+            or "综艺" in str(category_dir or "")
+        )
+    )
+    if not is_tmdb_season_candidate:
+        return False, season_value, episode_value, None, "", False, ""
+
+    tid_key = to_int(state.get("tmdb_id")) or 0
+    show_title = str(state.get("title") or "").strip()
+    idx_obj: Any = None
+    if tmdb_index_cache is not None and tid_key > 0 and tid_key in tmdb_index_cache:
+        cached_idx = tmdb_index_cache[tid_key]
+        if cached_idx is _TMDB_INDEX_MISS:
+            return False, season_value, episode_value, None, "", False, ""
+        idx_obj = cached_idx
+
+    if idx_obj is None:
+        details_obj = entry.get("details")
+        seasons_full = details_obj.get("seasons_full") if isinstance(details_obj, dict) else None
+        if (
+            (not isinstance(seasons_full, list) or not seasons_full)
+            and tid_key > 0
+            and fetch_override_details is not None
+        ):
+            try:
+                full_details = fetch_override_details(media_type="tv", tmdb_id=tid_key)
+            except Exception as exc:
+                logger.debug("tmdb_season lazy detail fetch failed tmdb_id=%s: %s", tid_key, exc)
+                full_details = None
+            if isinstance(full_details, dict):
+                seasons_full = full_details.get("seasons_full")
+                if not show_title:
+                    show_title = str(full_details.get("name") or full_details.get("original_name") or "").strip()
+        if isinstance(seasons_full, list) and seasons_full:
+            idx_obj = tmdb_season_matcher.TmdbEpisodeIndex(seasons_full, show_title=show_title)
+            if tmdb_index_cache is not None and tid_key > 0:
+                tmdb_index_cache[tid_key] = idx_obj
+        else:
+            if tmdb_index_cache is not None and tid_key > 0:
+                tmdb_index_cache[tid_key] = _TMDB_INDEX_MISS
+            return False, season_value, episode_value, None, "", False, ""
+
+    mres = tmdb_season_matcher.match_file_to_tmdb_episode(
+        idx_obj,
+        rec_name,
+        parent_dir=parent_rel,
+    )
+    s00_pad = 3 if idx_obj.max_episode_in_season(0) >= 100 else 2
+    if mres.matched and mres.season is not None and mres.episode is not None and not mres.needs_confirm:
+        if mres.season == 0 and config.variety_extra_policy == episode_seq.VARIETY_EXTRA_POLICY_EXCLUDE:
+            excluded_reason = f"TMDB 命中 Season 0 特别篇（S00E{mres.episode:0{s00_pad}d}），按排除策略跳过"
+            return True, season_value, episode_value, None, excluded_reason, False, ""
+        sv = int(mres.season)
+        ev = int(mres.episode)
+        state["season"] = sv
+        state["episode"] = ev
+        state["needs_confirm"] = False
+        min_w = s00_pad if sv == 0 else 2
+        file_override = tmdb_season_matcher.format_tmdb_season_filename(
+            show_title=show_title or "video",
+            season=sv,
+            episode=ev,
+            air_date=mres.tmdb_air_date or mres.parsed_date,
+            tmdb_title=mres.tmdb_title,
+            quality=mres.quality,
+            ext=ext_of(rec_name) or ".mp4",
+            min_ep_width=min_w,
+        )
+        hit_note = (
+            f"TMDB 全季精准命中 S{sv:02d}E{ev:0{min_w}d}"
+            + (f"《{mres.tmdb_title}》" if mres.tmdb_title else "")
+            + f"（{int(round(mres.confidence * 100))}%）"
+        )
+        state["reason"] = f"{state.get('reason')}；{hit_note}" if state.get("reason") else hit_note
+        return True, sv, ev, file_override, "", False, ""
+
+    state["needs_confirm"] = True
+    sv_out = int(mres.season) if mres.season is not None else season_value
+    ev_out = int(mres.episode) if mres.episode is not None else episode_value
+    if mres.season is not None:
+        state["season"] = sv_out
+    if mres.episode is not None:
+        state["episode"] = ev_out
+    cand_hint = ""
+    if mres.season is not None and mres.episode is not None:
+        cw = s00_pad if mres.season == 0 else 2
+        cand_hint = f"（候选 S{mres.season:02d}E{mres.episode:0{cw}d} {mres.tmdb_title}，置信度 {int(round(mres.confidence * 100))}%）"
+    miss_note = "；".join(mres.reasons) + cand_hint
+    state["reason"] = f"{state.get('reason')}；{miss_note}" if state.get("reason") else miss_note
+    return True, sv_out, ev_out, None, "", True, "TMDB 全季匹配置信度不足或存在相近候选，需人工确认"
+
+
 def _build_single_decision(
     entry: dict[str, Any],
     *,
     config: OrganizePlanConfig,
     seq_map: dict[Any, tuple[int | None, str]],
     used_slots: dict[tuple[str, int], set[int]],
+    tmdb_index_cache: dict[int, Any] | None = None,
+    fetch_override_details: Callable[..., Any] | None = None,
 ) -> PlannedFileDecision:
     record = entry["record"]
     payload = entry["payload"]
@@ -632,21 +755,47 @@ def _build_single_decision(
     part_value = str(state.get("part") or "").strip()
     version_tag_value = str(state.get("version_tag") or "").strip()
 
-    season_value, variety_extra_excluded_reason = resolve_variety_extra_decision(
-        file_name=rec_name,
-        media_type=media_type,
+    (
+        tmdb_season_handled,
+        season_value,
+        episode_value,
+        tmdb_season_file_override,
+        variety_extra_excluded_reason,
+        tmdb_season_needs_confirm,
+        tmdb_season_confirm_reason,
+    ) = _resolve_tmdb_season_for_entry(
+        entry=entry,
         state=state,
+        media_type=media_type,
         category=category,
         category_dir=category_dir,
         locked_ov=locked_ov,
-        variety_extra_policy=config.variety_extra_policy,
-        variety_extra_keywords=config.variety_extra_keywords,
+        rec_name=rec_name,
+        parent_rel=parent_rel,
         season_value=season_value,
+        episode_value=episode_value,
+        config=config,
+        tmdb_index_cache=tmdb_index_cache,
+        fetch_override_details=fetch_override_details,
     )
+
+    if not tmdb_season_handled:
+        season_value, variety_extra_excluded_reason = resolve_variety_extra_decision(
+            file_name=rec_name,
+            media_type=media_type,
+            state=state,
+            category=category,
+            category_dir=category_dir,
+            locked_ov=locked_ov,
+            variety_extra_policy=config.variety_extra_policy,
+            variety_extra_keywords=config.variety_extra_keywords,
+            season_value=season_value,
+        )
 
     # v2.39.11: 电视剧/动漫独立特别篇（OVA/OAD/SP/番外/前传/总集篇/半集）策略（season00 / same_season / exclude）
     if (
-        not variety_extra_excluded_reason
+        not tmdb_season_handled
+        and not variety_extra_excluded_reason
         and locked_ov is None
         and media_type == "tv"
         and bool(state.get("is_special"))
@@ -664,7 +813,7 @@ def _build_single_decision(
             state["season"] = 0
 
     is_slot_episode = False
-    if media_type == "tv" and not state.get("is_pack"):
+    if not tmdb_season_handled and media_type == "tv" and not state.get("is_pack"):
         season_value, episode_value, ep_seq, is_slot_episode = resolve_tv_episode_number(
             entry=entry,
             state=state,
@@ -690,6 +839,12 @@ def _build_single_decision(
         is_slot_episode=is_slot_episode,
         config=config,
     )
+    if plan is not None and tmdb_season_file_override:
+        plan = naming.NamePlan(
+            folder_name=plan.folder_name,
+            season_folder=f"Season {int(season_value):02d}" if season_value is not None else plan.season_folder,
+            file_name=tmdb_season_file_override,
+        )
 
     if locked_ov is not None:
         needs_confirm_flag = (
@@ -700,6 +855,9 @@ def _build_single_decision(
         confirm_reason = "人工覆盖信息不完整" if needs_confirm_flag else ""
     else:
         needs_confirm_flag, confirm_reason = need_confirm(state, media_type)
+        if tmdb_season_needs_confirm:
+            needs_confirm_flag = True
+            confirm_reason = confirm_reason or tmdb_season_confirm_reason or "TMDB 全季匹配置信度不足或存在相近候选，需人工确认"
     if plan is None:
         needs_confirm_flag = True
         confirm_reason = confirm_reason or "无法生成目标路径"
@@ -771,8 +929,9 @@ def plan_prepared_entries(
     *,
     config: OrganizePlanConfig,
     log: list[str] | None = None,
+    fetch_override_details: Callable[..., Any] | None = None,
 ) -> list[PlannedFileDecision]:
-    """纯内存规划核心（零 DB、零网络 I/O）：组级归一 → 集号/槽位分配 → 加更策略 → 目标命名。"""
+    """纯内存规划核心（零 DB 写锁）：组级归一 → 集号/槽位分配 → 加更策略 → 目标命名。"""
     normalize_prepared_groups(prepared, log=log)
 
     seq_map = episode_seq.assign_sequences(
@@ -799,8 +958,16 @@ def plan_prepared_entries(
                 sn0 = to_int((e0.get("state") or {}).get("season")) or 1
                 used_slots.setdefault((str(e0.get("work_key") or ""), sn0), set()).add(persisted_s)
 
+    tmdb_index_cache: dict[int, Any] = {}
     return [
-        _build_single_decision(entry, config=config, seq_map=seq_map, used_slots=used_slots)
+        _build_single_decision(
+            entry,
+            config=config,
+            seq_map=seq_map,
+            used_slots=used_slots,
+            tmdb_index_cache=tmdb_index_cache,
+            fetch_override_details=fetch_override_details,
+        )
         for entry in prepared
     ]
 
@@ -926,6 +1093,7 @@ def _prepare_single_record(
     return {
         "record": record,
         "payload": payload,
+        "details": details,
         "state": state,
         "media_type": media_type,
         "rule_reason": rule_reason,
@@ -983,5 +1151,10 @@ def scan_and_plan(
             )
         )
 
-    decisions = plan_prepared_entries(prepared, config=config, log=stage_logs)
+    decisions = plan_prepared_entries(
+        prepared,
+        config=config,
+        log=stage_logs,
+        fetch_override_details=fetch_override_details,
+    )
     return PlanStageResult(decisions=decisions, stopped=stopped, logs=stage_logs)

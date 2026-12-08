@@ -163,6 +163,14 @@ def test_f152_cloud189_upload_stream_multipart_and_retry(monkeypatch):
         def close(self):
             return None
 
+    import socket as _socket
+    from app.core import net_safety as _net_safety
+
+    monkeypatch.setattr(
+        _net_safety.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))],
+    )
     monkeypatch.setattr(cloud189_upload.time, "sleep", lambda _s: None)
     adapter = SimpleNamespace(_session=FakeSession(), _ensure_login=lambda: None)
     progress_seen: list[tuple[int, int]] = []

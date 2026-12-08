@@ -50,7 +50,7 @@ def test_q1_q4_quark_retry_timeout_and_env_logging(monkeypatch, caplog):
         calls.append({"method": method, "url": url, "timeout": kwargs.get("timeout")})
         raise requests.Timeout("simulated read timeout")
 
-    monkeypatch.setattr(requests, "request", _boom)
+    monkeypatch.setattr(adapter._session, "request", _boom)
 
     with caplog.at_level(logging.INFO):
         with pytest.raises(requests.Timeout):
@@ -87,7 +87,7 @@ def test_q1_q2_quark_error_code_translation_and_retry_rules(monkeypatch):
         cnt_410031 += 1
         return _make_response(200, {"status": 200, "code": 410031, "message": "share canceled"})
 
-    monkeypatch.setattr(requests, "request", _resp_410031)
+    monkeypatch.setattr(adapter._session, "request", _resp_410031)
     r = adapter.get_stoken("aiUB73uAbMNb")
     assert cnt_410031 == 1
     assert r["message"] == "分享已取消或过期"
@@ -102,7 +102,7 @@ def test_q1_q2_quark_error_code_translation_and_retry_rules(monkeypatch):
             return _make_response(200, {"status": 200, "code": 410013, "message": "too fast"})
         return _make_response(200, {"status": 200, "code": 0, "data": {"stoken": "ok_tok"}})
 
-    monkeypatch.setattr(requests, "request", _resp_410013)
+    monkeypatch.setattr(adapter._session, "request", _resp_410013)
     r2 = adapter.get_stoken("ok_id")
     assert cnt_410013 == 3
     assert r2["code"] == 0
@@ -118,7 +118,7 @@ def test_q6_quark_tv_401_auto_refresh_once_then_stop(monkeypatch):
 
     refresh_calls = 0
 
-    def _fake_exchange(*, device_id: str, value: str, is_refresh: bool):
+    def _fake_exchange(*, device_id: str, value: str, is_refresh: bool, **_kw):
         nonlocal refresh_calls
         refresh_calls += 1
         assert is_refresh is True
@@ -135,7 +135,7 @@ def test_q6_quark_tv_401_auto_refresh_once_then_stop(monkeypatch):
             return _make_response(401, {"status": 401, "code": 401, "message": "unauthorized"})
         return _make_response(200, {"status": 200, "code": 0, "data": {"list": []}, "metadata": {"_total": 0}})
 
-    monkeypatch.setattr(requests, "request", _first_401_then_ok)
+    monkeypatch.setattr(adapter._session, "request", _first_401_then_ok)
     res = adapter.ls_dir("0")
     assert res["code"] == 0
     assert refresh_calls == 1
@@ -150,7 +150,7 @@ def test_q6_quark_tv_401_auto_refresh_once_then_stop(monkeypatch):
         req_calls_2 += 1
         return _make_response(401, {"status": 401, "code": 401, "message": "unauthorized"})
 
-    monkeypatch.setattr(requests, "request", _always_401)
+    monkeypatch.setattr(adapter._session, "request", _always_401)
     with pytest.raises(RuntimeError, match="TV 令牌已失效，请重新扫码"):
         adapter.ls_dir("0")
     assert req_calls_2 == 2
@@ -176,7 +176,7 @@ def test_q5_quark_ls_dir_risk_file_parsing_and_plan_log(db_session, monkeypatch)
             },
         )
 
-    monkeypatch.setattr(requests, "request", _ls_with_risk)
+    monkeypatch.setattr(adapter._session, "request", _ls_with_risk)
     ls = adapter.ls_dir("0")
     assert ls["data"]["risk_file_count"] == 2
 

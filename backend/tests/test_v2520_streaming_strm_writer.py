@@ -292,6 +292,10 @@ def test_v2520_streaming_rebuild_empty_cache_protection_and_subset_sync(
     a_orphan = strm_root / "A115" / "Movies" / "OldA.strm"
     a_orphan.parent.mkdir(parents=True, exist_ok=True)
     a_orphan.write_text("http://127.0.0.1:5116/dl2/115/Movies/OldA.mkv", encoding="utf-8")
+    (strm_root / f"{dl302_strm._MANIFEST_PREFIX}independent.json").write_text(
+        json.dumps(["B123/Movies/KeepB.strm", "A115/Movies/OldA.strm"], ensure_ascii=False),
+        encoding="utf-8",
+    )
     iso_db.commit()
 
     # 1. account 布局下流式 rebuild：B123 为空缓存受保护不删，A115 孤儿正常清理
@@ -667,6 +671,7 @@ def test_v2520_patch_dl302_config_only_rebuilds_on_real_strm_value_change(
     strm_root = tmp_path / "strm_patch_diff"
     strm_root.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr("app.services.dl302_settings.validate_strm_root_dir", lambda p: str(p))
+    _seed_account(iso_db, name="115主盘-配置变更", drive_type="115", scan_path="/Emby")
     update_dl302_setting(
         iso_db,
         payload={

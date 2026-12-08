@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 import inspect
+from pathlib import Path
+import sys
 import time
 from typing import Any
 
-from sqlalchemy import select
+import pytest
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import NullPool
 
 from app.api.routes import drive_accounts as drive_accounts_routes
+from app.db import session as db_session_mod
+from app.db.base import Base
 from app.db.session import SessionLocal
 from app.extensions.adapters.cloud115_adapter import Cloud115Adapter
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.monitor_source import MonitorSource
 from app.services import resource_search
+from app.services.background_jobs import background_job_manager
 from app.services.lsdir_engine.delta_115 import (
     PROAPI_405_THRESHOLD,
     check_115_life_health_for_api,
@@ -25,6 +33,25 @@ from app.services.lsdir_engine.delta_115 import (
     sync_115_life_behavior_delta,
 )
 from app.services.monitor_organize.strategy_scanners import try_scan_115_life_event
+
+
+@pytest.fixture(autouse=True)
+def _isolate_v2481_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    eng = create_engine(
+        f"sqlite:///{(tmp_path / 'v2481.db').as_posix()}",
+        connect_args={"check_same_thread": False},
+        poolclass=NullPool,
+        future=True,
+    )
+    Base.metadata.create_all(eng)
+    LocalSess = sessionmaker(bind=eng, autoflush=False, future=True)
+    monkeypatch.setattr(sys.modules[__name__], "SessionLocal", LocalSess)
+    monkeypatch.setattr(db_session_mod, "SessionLocal", LocalSess)
+    try:
+        yield
+    finally:
+        background_job_manager.wait_idle(timeout_seconds=5.0, include_ephemeral=True)
+        eng.dispose()
 
 
 class _FakeResp:

@@ -251,6 +251,17 @@ def test_d42_prune_cleans_orphan_artwork_sidecars_but_keeps_active_show(tmp_path
     (alive_show / "S01E02.strm").write_text("http://127.0.0.1/dl2/189/b2.mkv", encoding="utf-8")
     (alive_show / "poster.jpg").write_bytes(b"keep-poster")
     (alive_show / "tvshow.nfo").write_text("<tvshow/>", encoding="utf-8")
+    (root / f"{dl302_strm._MANIFEST_PREFIX}independent.json").write_text(
+        json.dumps(
+            [
+                "电视剧/旧剧 (2025)/Season 01/S01E01.strm",
+                "电视剧/新剧 (2026)/S01E01.strm",
+                "电视剧/新剧 (2026)/S01E02.strm",
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
 
     stats = dl302_strm._write_strm_files(
         root_dir=str(root),
@@ -2871,8 +2882,18 @@ def test_v23717_guangya_official_download_url_and_code254_message():
 
 def test_v23718_login_background_douban_default_and_custom_validation(db_session, monkeypatch):
     """v2.37.18: 登录页全局背景默认豆瓣热门影视海报（经站内代理 + 缓存），支持自定义 URL 校验与纯色回退。"""
+    import socket as _socket
+    from app.core import net_safety as _net_safety
     from app.services import login_background as bg_svc
 
+    _orig_getaddrinfo = _net_safety.socket.getaddrinfo
+
+    def _mock_getaddrinfo(host, port, *a, **kw):
+        if str(host or "").lower() == "cdn.example.com":
+            return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))]
+        return _orig_getaddrinfo(host, port, *a, **kw)
+
+    monkeypatch.setattr(_net_safety.socket, "getaddrinfo", _mock_getaddrinfo)
     bg_svc.clear_douban_background_cache()
 
     fake_douban = {

@@ -420,7 +420,10 @@ def _collect_accounts_cache_diagnostics(
             status_message = f"正在刷新缓存（已扫 {int(rstate.get('scanned_dirs') or 0)} 目录 / {int(rstate.get('cached_items') or 0)} 项{f' · {cur_p}' if cur_p else ''}）"
         elif not scan_base_paths:
             status = "no_scan_path"
-            status_message = "未配置 STRM 扫描路径或缓存路径"
+            status_message = "未配置默认媒体库 / STRM 目录（仅作 302 播放号，STRM 同步自动跳过）"
+        elif not sources:
+            status = "no_scan_path"
+            status_message = "仅配置了暂存/转存目录（未配置默认媒体库目录，STRM 同步自动跳过）"
         elif r_status == "failed" and cache_media_count == 0:
             status = "refresh_failed"
             status_message = f"上次缓存刷新失败：{r_err or '未知错误'}"

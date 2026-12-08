@@ -194,7 +194,7 @@ def _resolve_tmdb_preview_meta(db: Session, payload: SharePreviewIn) -> _TmdbPre
     v_extra_pol, v_extra_kws = _sys_settings.get_variety_extra_config(db)
     # v2.41.4 Item 4: 消费追剧弹窗单任务覆写的综艺策略，确保预览与真实转存 100% 一致
     ov_mode = str(getattr(payload, "variety_episode_mode", "") or "").strip().lower()
-    if ov_mode in ("per_period", "per_file", "slot"):
+    if ov_mode in ("per_period", "per_file", "slot", "tmdb_season"):
         v_mode = ov_mode
     ov_extra = str(getattr(payload, "variety_extra_policy", "") or "").strip().lower()
     if ov_extra in ("same_season", "season00", "exclude"):

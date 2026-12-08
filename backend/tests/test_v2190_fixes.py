@@ -165,11 +165,11 @@ def test_stage_b_r2128_base_adapter_supports_move_and_189_real_move():
     assert BaseCloudDriveAdapter.supports_move is False
     assert QuarkAdapter.supports_move is True
     assert Cloud189Adapter.supports_move is True
-    assert Pan123Adapter.supports_move is False
+    assert Pan123Adapter.supports_move is True
     assert BaiduAdapter.supports_move is False
     assert AdapterFactory.supports_move("quark") is True
     assert AdapterFactory.supports_move("cloud189") is True
-    assert AdapterFactory.supports_move("123pan") is False
+    assert AdapterFactory.supports_move("123pan") is True
     assert AdapterFactory.supports_move("baidu") is False
 
     baidu = BaiduAdapter(cookie="BDUSS=test", no_login=True)
@@ -217,19 +217,19 @@ def test_stage_b_r2128_base_adapter_supports_move_and_189_real_move():
 def test_stage_b_r2128_create_organize_task_rejects_unsupported_drive(db_session):
     from app.api.routes.monitor_organize import _assert_source_supports_move
 
-    acc_123 = DriveAccount(
-        name="123测试号",
-        drive_type="123pan",
-        cookie="token=abc",
-        config_json=json.dumps({"cookie": "token=abc"}),
+    acc_baidu = DriveAccount(
+        name="百度测试号",
+        drive_type="baidu",
+        cookie="BDUSS=abc",
+        config_json=json.dumps({"cookie": "BDUSS=abc"}),
         enabled=True,
     )
-    db_session.add(acc_123)
+    db_session.add(acc_baidu)
     db_session.flush()
     src = MonitorSource(
-        name="123源",
+        name="百度源",
         source_type="account",
-        account_name="123测试号",
+        account_name="百度测试号",
         dir_path="/下载",
     )
     db_session.add(src)
@@ -322,7 +322,9 @@ def test_stage_c_r2130_diff_reclaim_and_f110_multi_roots(db_session, tmp_path):
     )
     assert any("新剧" in k for k in tree_with_stg.keys())
 
-    # R2-130: 磁盘孤儿 .strm 在 full + prune_orphans=True 时被清理（pruned >= 2）
+    # R2-130: 磁盘孤儿 .strm 在已有 manifest 且 full + prune_orphans=True 时被清理（pruned >= 2）
+    manifest_path = tmp_path / f"{dl302_strm._MANIFEST_PREFIX}independent.json"
+    manifest_path.write_text("[]", encoding="utf-8")
     dead1 = tmp_path / "tmp-del" / "ep01.strm"
     dead2 = tmp_path / "tmp-del" / "ep02.strm"
     dead1.parent.mkdir(parents=True)

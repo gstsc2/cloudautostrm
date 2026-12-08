@@ -62,6 +62,50 @@ _SIDECAR_EXTS: frozenset[str] = frozenset(
         ".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup", ".txt", ".json",
     }
 )
+_REMUX_VIDEO_EXTS: frozenset[str] = frozenset({".mkv", ".mp4", ".ts", ".m2ts"})
+_BDMV_PROTECTED_SEGMENTS: frozenset[str] = frozenset({"bdmv", "certificate"})
+_MIN_EXEC_ISO_BYTES = 50 * 1024 * 1024  # 50 MiB（与扫描下限 min_iso_size_mb ge=50 一致）
+_MIN_EXEC_REMUX_VIDEO_BYTES = 1 * 1024 * 1024 * 1024  # 1 GiB（与扫描下限 min_video_size_gb ge=1 一致）
+_SPLIT_SUBTITLE_EXTS: frozenset[str] = frozenset({".srt", ".ass", ".ssa", ".vtt", ".sup", ".sub", ".idx"})
+_SPLIT_SIDECAR_EXTS: frozenset[str] = _SPLIT_SUBTITLE_EXTS | frozenset({".nfo"})
+_GENERIC_SHARED_SIDECAR_NAMES: frozenset[str] = frozenset(
+    {"movie.nfo", "tvshow.nfo", "poster.jpg", "poster.png", "fanart.jpg", "fanart.png", "folder.jpg", "backdrop.jpg", "clearlogo.png"}
+)
+_SUB_VERSION_NOISE_RE = re.compile(
+    r"^(?:1080p|2160p|720p|480p|4k|8k|uhd|web[-_]?dl|webrip|bluray|blu[-_]?ray|remux|bdremux|"
+    r"hdr\d*|dv|dovi|hdtv|hdrip|dvdrip|x264|x265|h264|h265|hevc|avc|10bit|8bit|aac|dts|atmos|truehd|ddp|ac3|"
+    r"原盘|国配|高码|重制|加长|导剪|directors?|extended|unrated|imax)$",
+    re.IGNORECASE,
+)
+_SUB_LANG_TAG_RE = re.compile(
+    r"^(?:"
+    r"zh|chi|chs|cht|zho|cmn|yue|sc|tc|gb|big5|cn|tw|hk|"
+    r"en|eng|ja|jp|jpn|ko|kor|fr|fre|fra|de|ger|deu|es|spa|ru|rus|it|ita|pt|por|"
+    r"ar|ara|th|tha|vi|vie|id|ind|ms|msa|nl|nld|pl|pol|tr|tur|uk|ukr|hi|und|"
+    r"(?:zh|en|pt|es|fr)[-_](?:cn|tw|hk|hans|hant|us|gb|br|mx|ca)|"
+    r"(?:chs|cht|sc|tc|zh|chi)[&_+-](?:en|eng|jp|jpn|chs|cht)|"
+    r"default|forced|sdh|cc|sub|subs|commentary|track\d{1,2}|\d{1,2}|"
+    r"(?:简体?|繁体?|中文?|中字|英[文语]?|日[文语]?|韩[文语]?|双[语字]|特效|外挂|官方|官译|内封|精校|字幕|国语|粤语|评论|默认|强制)+"
+    r")$",
+    re.IGNORECASE,
+)
+DEFAULT_REMUX_VIDEO_KEYWORDS = "Remux,BDRemux,BluRay,Blu-Ray,UHD,蓝光原盘,4K原盘,原盘"
+_TV_PATH_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        "电视剧", "剧集", "综艺", "动漫", "国漫", "日番", "韩剧", "美剧", "欧美剧",
+        "国产剧", "港台剧", "日剧", "英剧", "tv", "shows", "series", "anime", "tvshows", "tv shows", "drama",
+    }
+)
+_TV_SEASON_SEG_RE = re.compile(r"^(?:season\s*\d+|s\d{1,2}|第\s*\d+\s*季|specials)$", re.IGNORECASE)
+_TV_EPISODE_NAME_RE = re.compile(
+    r"(?:^|[\s._\-\[\(（【])(?:s\d{1,2}e\d{1,3}|e\d{2,3}|ep\d{1,3}|\d{1,2}x\d{2}|season[\s._-]?\d+)(?:$|[\s._\-\]\)）】])|第\s*\d+\s*[集话期]",
+    re.IGNORECASE,
+)
+_WEB_RIP_NOISE_RE = re.compile(
+    r"(?:^|[\s._\-\[\(（【])(?:web[\s._-]?dl|webrip|hdtv|hdrip|dvdrip|cam|tc|tsrip)(?:$|[\s._\-\]\)）】])",
+    re.IGNORECASE,
+)
+_STRONG_DISC_RE = re.compile(r"remux|bdremux|原盘", re.IGNORECASE)
 _DISC_SUBDIR_RE = re.compile(
     r"^(?:disc|disk|cd|bd|part|vol|volume)[\s._-]*\d+$|^第?\s*\d+\s*[碟盘]$",
     re.IGNORECASE,
@@ -151,6 +195,143 @@ def _is_excluded_path(path: str) -> bool:
 
 def _is_disc_subdir_name(name: str) -> bool:
     return bool(_DISC_SUBDIR_RE.match(str(name or "").strip()))
+
+
+def _parse_video_keywords(raw: str | None) -> list[str]:
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in re.split(r"[,，;；、\n\r]+", text):
+        kw = part.strip()
+        low = kw.lower()
+        if kw and low not in seen:
+            seen.add(low)
+            out.append(kw)
+    return out
+
+
+def _is_tv_episode_path_or_name(full_path: str, file_name: str) -> bool:
+    """只针对电影：过滤剧集目录与含季集编号的文件名。"""
+    norm = _norm_cloud_path(full_path)
+    parent = _norm_cloud_path(posixpath.dirname(norm) or "/")
+    for seg in parent.strip("/").split("/"):
+        seg_clean = seg.strip()
+        if not seg_clean:
+            continue
+        if seg_clean.lower() in _TV_PATH_DIR_NAMES or _TV_SEASON_SEG_RE.match(seg_clean):
+            return True
+    return bool(_TV_EPISODE_NAME_RE.search(str(file_name or "")))
+
+
+def _is_inside_bdmv_tree(full_path: str) -> bool:
+    """B-01: 严禁拆散 BDMV/CERTIFICATE 原盘内部任意文件或子目录（如 .../BDMV/STREAM/00001.m2ts）。"""
+    norm = _norm_cloud_path(full_path)
+    parts = [p.strip().lower() for p in norm.strip("/").split("/") if p.strip()]
+    return any(seg in _BDMV_PROTECTED_SEGMENTS for seg in parts)
+
+
+def _match_remux_movie_video(
+    full_path: str,
+    file_name: str,
+    size_bytes: int,
+    *,
+    min_bytes: int,
+    keywords: list[str],
+) -> tuple[bool, str]:
+    if _is_inside_bdmv_tree(full_path):
+        return False, ""
+    ext = posixpath.splitext(str(file_name or "").strip().lower())[1]
+    if ext not in _REMUX_VIDEO_EXTS:
+        return False, ""
+    if int(size_bytes or 0) < min_bytes:
+        return False, ""
+    if _is_tv_episode_path_or_name(full_path, file_name):
+        return False, ""
+    if not keywords:
+        return True, f">={round(min_bytes / (1024 ** 3), 1)}GB"
+    fname_low = str(file_name or "").strip().lower()
+    for kw in keywords:
+        kw_low = kw.lower()
+        if kw_low not in fname_low:
+            continue
+        # 避免 2160p.UHD.WEB-DL 误命中 UHD/BluRay（除非文件名含 Remux/原盘 或用户显式指定该词）
+        if (
+            _WEB_RIP_NOISE_RE.search(fname_low)
+            and not _STRONG_DISC_RE.search(fname_low)
+            and kw_low not in {"web-dl", "webdl", "webrip", "hdtv"}
+        ):
+            continue
+        return True, kw
+    return False, ""
+
+
+def _is_valid_subtitle_suffix(suffix: str) -> bool:
+    tokens = [tok.strip() for tok in suffix.split(".") if tok.strip()]
+    if not tokens or len(tokens) > 4:
+        return False
+    for tok in tokens:
+        if _SUB_VERSION_NOISE_RE.match(tok):
+            return False
+        if not _SUB_LANG_TAG_RE.match(tok):
+            return False
+    return True
+
+
+def _is_matching_sidecar_for_video(
+    video_name: str,
+    sidecar_name: str,
+    *,
+    sibling_video_names: list[str] | tuple[str, ...] | set[str] = (),
+) -> bool:
+    """M-01: 仅匹配目标电影专属外挂字幕或精确同名 .nfo；绝不碰图片/海报（含 <片名>-poster.jpg）或兄弟版本字幕。"""
+    vid_low = str(video_name or "").strip().lower()
+    stem = posixpath.splitext(vid_low)[0].strip()
+    sc = str(sidecar_name or "").strip().lower()
+    if len(stem) < 2 or not sc or sc == vid_low:
+        return False
+    if sc in _GENERIC_SHARED_SIDECAR_NAMES:
+        return False
+    sc_stem, sc_ext = posixpath.splitext(sc)
+    if sc_ext not in _SPLIT_SIDECAR_EXTS:
+        return False
+    # .nfo 仅允许完全同名 <video_stem>.nfo
+    if sc_ext == ".nfo":
+        return sc_stem == stem
+    # 外挂字幕：完全同名 <stem>.<ext> 或 <stem>.<语言/轨道标签>.<ext>（严禁 '-' 匹配，严禁跨版本偷兄弟字幕）
+    if sc_stem == stem:
+        return True
+    if not sc_stem.startswith(f"{stem}."):
+        return False
+    for sib in sibling_video_names:
+        sib_stem = posixpath.splitext(str(sib or "").strip().lower())[0].strip()
+        if not sib_stem or sib_stem == stem or len(sib_stem) <= len(stem):
+            continue
+        if sc_stem == sib_stem or sc_stem.startswith(f"{sib_stem}."):
+            return False
+    suffix = sc_stem[len(stem) + 1 :]
+    return _is_valid_subtitle_suffix(suffix)
+
+
+def _resolve_split_dest_parent(
+    eff_target: str,
+    *,
+    parent_dir: str,
+    parent_name: str,
+    file_name: str,
+    scan_root: str,
+) -> str:
+    """多版本电影目录分离时保留原作品文件夹名（如 终结者 (2026)）；大类散落文件按去扩展名建文件夹。"""
+    clean_pdir_name = str(parent_name or posixpath.basename(parent_dir)).strip()
+    if (
+        clean_pdir_name
+        and not _is_protected_or_category_dir(parent_dir, scan_root=scan_root)
+        and not _is_generic_category_dir_name(clean_pdir_name)
+    ):
+        return f"{eff_target}/{clean_pdir_name}"
+    stem = posixpath.splitext(str(file_name or "").strip())[0].strip() or str(file_name or "").strip()
+    return f"{eff_target}/{stem}"
 
 
 def _extract_title_match_tokens(raw: str) -> tuple[str, set[str]]:
@@ -352,17 +533,25 @@ def scan_bluray_discs(
     target_dir: str = "/媒体库/蓝光原盘",
     include_bdmv: bool = True,
     include_iso: bool = True,
+    include_remux_video: bool = True,
     min_iso_size_mb: int = 1024,
+    min_video_size_gb: int = 20,
+    video_keywords: str | None = DEFAULT_REMUX_VIDEO_KEYWORDS,
+    move_matching_sidecars: bool = True,
     limit: int = 300,
 ) -> dict[str, Any]:
-    """只读零网盘 API 扫描混在普通电影目录中的蓝光原盘（BDMV 目录 + .iso 镜像）并预览目标路径与冲突。"""
+    """只读零网盘 API 扫描混在普通电影目录中的蓝光原盘（BDMV 目录 / .iso 镜像 / 封装版 4K 蓝光原盘电影 .mkv/.mp4）并预览目标路径与冲突。"""
     eff_target = _validate_target_dir(target_dir)
     eff_source_root = _norm_cloud_path(source_root) if str(source_root or "").strip() else "/"
     eff_min_iso_bytes = max(50, int(min_iso_size_mb or 1024)) * 1024 * 1024
+    eff_min_video_gb = max(1, min(500, int(min_video_size_gb or 20)))
+    eff_min_video_bytes = eff_min_video_gb * 1024 * 1024 * 1024
+    raw_kw_str = DEFAULT_REMUX_VIDEO_KEYWORDS if video_keywords is None else str(video_keywords).strip()
+    parsed_keywords = _parse_video_keywords(raw_kw_str)
     eff_limit = max(1, min(1000, int(limit or 300)))
 
-    if not include_bdmv and not include_iso:
-        raise bad_request("VALIDATION_ERROR", "请至少勾选一种原盘类型（BDMV 文件夹原盘 或 .iso 蓝光镜像）")
+    if not include_bdmv and not include_iso and not include_remux_video:
+        raise bad_request("VALIDATION_ERROR", "请至少勾选一种原盘类型（BDMV 文件夹、.iso 镜像 或 4K/蓝光封装电影 .mkv/.mp4）")
 
     stmt_acc = select(DriveAccount).where(DriveAccount.enabled.is_(True)).order_by(DriveAccount.priority.asc(), DriveAccount.id.asc())
     if account_id is not None and int(account_id) > 0:
@@ -376,6 +565,7 @@ def scan_bluray_discs(
     skipped_unsafe_root = 0
     total_bdmv = 0
     total_iso = 0
+    total_remux_video = 0
     total_bytes = 0
 
     for acc in accounts:
@@ -449,11 +639,14 @@ def scan_bluray_discs(
                     },
                 )
 
-        # 2) 单遍游标扫描：汇总 BDMV 子树体积 + 发现 .iso + 统计各父目录视频/子项/杂文件数（用于判定 ISO 是否独占作品目录）
+        # 2) 单遍游标扫描：汇总 BDMV 子树体积 + 发现 .iso 与封装版蓝光电影 + 统计各父目录视频/子项/伴随文件（用于判定是否独占作品目录）
         iso_candidates: list[dict[str, Any]] = []
+        remux_candidates: list[dict[str, Any]] = []
         dir_video_count: dict[str, int] = defaultdict(int)
+        dir_video_names: dict[str, list[str]] = defaultdict(list)
         dir_other_file_count: dict[str, int] = defaultdict(int)
         dir_sub_count: dict[str, int] = defaultdict(int)
+        dir_sidecars: dict[str, list[str]] = defaultdict(list)
         dir_row_by_path: dict[str, tuple[int, str, str]] = {}
 
         like_src = f"{_escape_like(eff_source_root)}/%" if eff_source_root != "/" else None
@@ -510,13 +703,16 @@ def scan_bluray_discs(
                         if nxt == cur_anc:
                             break
                         cur_anc = nxt
-                if matched_bdmv:
+                if matched_bdmv or _is_inside_bdmv_tree(fp):
                     continue
 
                 ext = posixpath.splitext(fname)[1].lower()
                 if ext in _VIDEO_EXTS:
                     dir_video_count[pdir] += 1
-                elif ext not in _SIDECAR_EXTS:
+                    dir_video_names[pdir].append(fname)
+                elif ext in _SIDECAR_EXTS:
+                    dir_sidecars[pdir].append(fname)
+                else:
                     dir_other_file_count[pdir] += 1
 
                 if include_iso and ext == ".iso" and sz >= eff_min_iso_bytes and not _is_excluded_path(fp):
@@ -533,12 +729,38 @@ def scan_bluray_discs(
                             "size_bytes": sz,
                         }
                     )
+                elif include_remux_video and not _is_excluded_path(fp):
+                    matched_remux, matched_kw = _match_remux_movie_video(
+                        fp,
+                        fname,
+                        sz,
+                        min_bytes=eff_min_video_bytes,
+                        keywords=parsed_keywords,
+                    )
+                    if matched_remux:
+                        if _is_same_or_under(fp, eff_target):
+                            skipped_already_in_target += 1
+                            continue
+                        remux_candidates.append(
+                            {
+                                "id": int(rid),
+                                "fid": str(fid or ""),
+                                "full_path": fp,
+                                "parent_dir": pdir,
+                                "name": fname,
+                                "size_bytes": sz,
+                                "matched_keyword": matched_kw,
+                            }
+                        )
 
-        # 若某些目录行本身在 source_root 之外（如 source_root 正好是其父），补查 BDMV/ISO 父目录 fid
+        # 若某些目录行本身在 source_root 之外（如 source_root 正好是其父），补查 BDMV/ISO/封装电影父目录 fid
         missing_dir_paths = [p for p in bdmv_roots if p not in dir_row_by_path]
         for iso in iso_candidates:
             if iso["parent_dir"] not in dir_row_by_path:
                 missing_dir_paths.append(iso["parent_dir"])
+        for rv in remux_candidates:
+            if rv["parent_dir"] not in dir_row_by_path:
+                missing_dir_paths.append(rv["parent_dir"])
         if missing_dir_paths:
             uniq_miss = list(dict.fromkeys(missing_dir_paths))
             for i in range(0, len(uniq_miss), 300):
@@ -667,10 +889,114 @@ def scan_bluray_discs(
                         "title": stem,
                         "size_bytes": int(iso["size_bytes"]),
                         "file_count": 1,
+                        "matching_sidecar_count": 0,
+                        "matched_keyword": ".iso",
                         "has_certificate": False,
                         "has_m2ts": False,
                         "conflict": has_conflict,
                         "conflict_note": "目标蓝光目录已存在同名作品目录（执行时检查重名跳过）" if has_conflict else "",
+                    }
+                )
+
+        # 5) 组装封装版 4K/蓝光原盘电影（.mkv/.mp4/.ts/.m2ts）迁移项（只针对电影；多版本目录自动分离保留原作品名）
+        claimed_remux_dirs: set[str] = set()
+        for rv in sorted(remux_candidates, key=lambda x: (-int(x["size_bytes"]), str(x["full_path"]))):
+            pdir = rv["parent_dir"]
+            if pdir in bdmv_roots or pdir in claimed_iso_dirs:
+                continue
+            pdir_meta = dir_row_by_path.get(pdir)
+            pdir_name = pdir_meta[2] if pdir_meta else posixpath.basename(pdir)
+            is_solo_work_dir = (
+                pdir_meta is not None
+                and not _is_protected_or_category_dir(pdir, scan_root=eff_source_root)
+                and dir_video_count.get(pdir, 0) == 1
+                and dir_sub_count.get(pdir, 0) == 0
+                and dir_other_file_count.get(pdir, 0) == 0
+                and _dir_name_matches_iso_stem(pdir_name, rv["name"])
+                and pdir not in claimed_remux_dirs
+            )
+            total_remux_video += 1
+            total_bytes += int(rv["size_bytes"])
+            if is_solo_work_dir:
+                claimed_remux_dirs.add(pdir)
+                dir_row_id, dir_fid, dir_name = dir_row_by_path[pdir]
+                dest_path = f"{eff_target}/{dir_name}"
+                has_conflict = dir_name.lower() in existing_in_target_lower
+                items_out.append(
+                    {
+                        "item_key": f"{acc_id}:remux_dir:{pdir}",
+                        "account_id": acc_id,
+                        "account_name": acc_name,
+                        "drive_type": drive_type,
+                        "supports_move": supports_move,
+                        "kind": "remux_dir",
+                        "kind_label": f"4K/蓝光封装电影目录（{rv['matched_keyword']}）",
+                        "move_unit": "dir",
+                        "move_unit_label": "整目录原子移动（独占作品目录，含同目录 NFO/海报/字幕）",
+                        "row_id": dir_row_id,
+                        "source_fid": dir_fid,
+                        "source_path": pdir,
+                        "dest_parent_dir": eff_target,
+                        "dest_path": dest_path,
+                        "title": dir_name,
+                        "size_bytes": int(rv["size_bytes"]),
+                        "file_count": 1 + len(dir_sidecars.get(pdir) or ()),
+                        "matching_sidecar_count": 0,
+                        "matched_keyword": str(rv["matched_keyword"]),
+                        "has_certificate": False,
+                        "has_m2ts": False,
+                        "conflict": has_conflict,
+                        "conflict_note": "目标蓝光目录已存在同名文件夹（执行时默认跳过）" if has_conflict else "",
+                    }
+                )
+            else:
+                # 多版本混放目录（如 终结者 (2026)/ 下含 1080P + 4K + 原盘.mkv）：保留原作品目录名，仅分离移走该原盘视频（及可选同名外挂字幕）
+                dest_parent = _resolve_split_dest_parent(
+                    eff_target,
+                    parent_dir=pdir,
+                    parent_name=pdir_name,
+                    file_name=rv["name"],
+                    scan_root=eff_source_root,
+                )
+                dest_folder_name = posixpath.basename(dest_parent)
+                dest_path = f"{dest_parent}/{rv['name']}"
+                sib_videos = dir_video_names.get(pdir) or ()
+                matching_sc = [
+                    sc_nm
+                    for sc_nm in (dir_sidecars.get(pdir) or ())
+                    if _is_matching_sidecar_for_video(rv["name"], sc_nm, sibling_video_names=sib_videos)
+                ]
+                sc_note = (
+                    f"，并顺带移走 {len(matching_sc)} 个专属同前缀字幕/.nfo"
+                    if (move_matching_sidecars and matching_sc)
+                    else ""
+                )
+                has_conflict = dest_folder_name.lower() in existing_in_target_lower
+                items_out.append(
+                    {
+                        "item_key": f"{acc_id}:remux_file:{rv['full_path']}",
+                        "account_id": acc_id,
+                        "account_name": acc_name,
+                        "drive_type": drive_type,
+                        "supports_move": supports_move,
+                        "kind": "remux_file",
+                        "kind_label": f"4K/蓝光封装电影分离（{rv['matched_keyword']}）",
+                        "move_unit": "file",
+                        "move_unit_label": f"保留作品目录仅分离该版本（不动同目录 1080P/普通 4K{sc_note}）",
+                        "row_id": int(rv["id"]),
+                        "source_fid": str(rv["fid"]),
+                        "source_path": rv["full_path"],
+                        "dest_parent_dir": dest_parent,
+                        "dest_path": dest_path,
+                        "title": dest_folder_name,
+                        "size_bytes": int(rv["size_bytes"]),
+                        "file_count": 1 + (len(matching_sc) if move_matching_sidecars else 0),
+                        "matching_sidecar_count": len(matching_sc),
+                        "matched_keyword": str(rv["matched_keyword"]),
+                        "has_certificate": False,
+                        "has_m2ts": False,
+                        "conflict": has_conflict,
+                        "conflict_note": "目标蓝光目录已存在同名作品目录（执行时仅跳过同名文件，可合并入同片目录）" if has_conflict else "",
                     }
                 )
 
@@ -687,12 +1013,17 @@ def scan_bluray_discs(
         "target_dir": eff_target,
         "include_bdmv": bool(include_bdmv),
         "include_iso": bool(include_iso),
+        "include_remux_video": bool(include_remux_video),
         "min_iso_size_mb": max(50, int(min_iso_size_mb or 1024)),
+        "min_video_size_gb": eff_min_video_gb,
+        "video_keywords": raw_kw_str,
+        "move_matching_sidecars": bool(move_matching_sidecars),
         "total_found": total_found,
         "returned_count": len(returned_items),
         "truncated": truncated,
         "bdmv_count": total_bdmv,
         "iso_count": total_iso,
+        "remux_video_count": total_remux_video,
         "movable_count": movable_count,
         "unsupported_count": unsupported_count,
         "skipped_already_in_target": skipped_already_in_target,
@@ -700,8 +1031,8 @@ def scan_bluray_discs(
         "total_bytes": total_bytes,
         "items": returned_items,
         "message": (
-            f"发现 {total_found} 部混放蓝光原盘（BDMV {total_bdmv} / ISO {total_iso}，总计 {round(total_bytes / (1024 ** 3), 2)} GB"
-            f"；已位于目标目录跳过 {skipped_already_in_target}）"
+            f"发现 {total_found} 部混放蓝光原盘（BDMV {total_bdmv} / ISO {total_iso} / 封装电影 {total_remux_video}，"
+            f"总计 {round(total_bytes / (1024 ** 3), 2)} GB；已位于目标目录跳过 {skipped_already_in_target}）"
         ),
     }
 
@@ -763,12 +1094,17 @@ def _verify_bluray_source_in_cache(
     src_path: str,
     is_dir: bool,
 ) -> tuple[bool, str]:
-    """B-07: 服务端强制核验待迁移源路径真实存在于目录缓存且确属蓝光原盘（.iso 或含 BDMV / .iso 的目录）。"""
+    """B-07 / B-01 / B-02: 服务端强制核验待迁移源路径真实存在于目录缓存且确属合法蓝光原盘（拦截 BDMV 内部 .m2ts、小体积与 WEB-DL/WEBRip 伪造请求）。"""
+    src_path = _norm_cloud_path(src_path)
+    if _is_inside_bdmv_tree(src_path):
+        return False, f"安全拦截：禁止拆分 BDMV/CERTIFICATE 原盘内部目录或流文件（{src_path}），请整目录迁移原盘根"
+
     exact_row = db.execute(
         select(
             DriveAccountLsdirCache.id,
             DriveAccountLsdirCache.is_dir,
             DriveAccountLsdirCache.name,
+            DriveAccountLsdirCache.size,
         ).where(
             DriveAccountLsdirCache.account_id == account_id,
             DriveAccountLsdirCache.full_path == src_path,
@@ -777,18 +1113,30 @@ def _verify_bluray_source_in_cache(
 
     if not is_dir:
         if exact_row is None or bool(exact_row[1]):
-            return False, f"安全拦截：缓存中未找到可迁移的蓝光 ISO 文件 {src_path}"
-        fname = str(exact_row[2] or posixpath.basename(src_path)).strip().lower()
-        if not fname.endswith(".iso"):
-            return False, f"安全拦截：非 .iso 蓝光文件禁止走蓝光原盘迁移（{src_path}）"
-        return True, ""
+            return False, f"安全拦截：缓存中未找到可迁移的蓝光原盘/电影文件 {src_path}"
+        fname = str(exact_row[2] or posixpath.basename(src_path)).strip()
+        fsize = int(exact_row[3] or 0)
+        fname_low = fname.lower()
+        ext = posixpath.splitext(fname_low)[1]
+        if ext == ".iso":
+            if fsize < _MIN_EXEC_ISO_BYTES:
+                return False, f"安全拦截：ISO 文件体积过小（<{_MIN_EXEC_ISO_BYTES // (1024 * 1024)} MB），拒绝蓝光归集（{src_path}）"
+            return True, ""
+        if ext in _REMUX_VIDEO_EXTS:
+            if _is_tv_episode_path_or_name(src_path, fname):
+                return False, f"安全拦截：蓝光封装分离仅支持电影，已拦截剧集文件 {src_path}"
+            if fsize < _MIN_EXEC_REMUX_VIDEO_BYTES:
+                return False, f"安全拦截：电影文件体积低于最小安全底线（<{_MIN_EXEC_REMUX_VIDEO_BYTES // (1024 ** 3)} GB），拒绝迁移（{src_path}）"
+            if _WEB_RIP_NOISE_RE.search(fname_low) and not _STRONG_DISC_RE.search(fname_low):
+                return False, f"安全拦截：检测到 WEB-DL/WEBRip/HDTV 等非原盘流媒体影片，拒绝蓝光归集（{src_path}）"
+            return True, ""
+        return False, f"安全拦截：非 .iso 或 .mkv/.mp4/.ts/.m2ts 蓝光封装文件禁止走蓝光原盘迁移（{src_path}）"
 
     if exact_row is not None and not bool(exact_row[1]):
         return False, f"安全拦截：源路径 {src_path} 为普通文件而非蓝光目录"
 
     # P0-R4 (B-07): 目录迁移改为 SQL 精准查 BDMV 子目录/深层 BDMV 路径或直属 .iso 存在性（limit 1），
     # 避免含 >500 个花絮/字幕文件的合法蓝光目录因 .limit(500) 截断被误拒。
-    src_path = _norm_cloud_path(src_path)
     esc_pref = _escape_like(src_path)
     esc_pref_lower = _escape_like(src_path.lower())
     bdmv_hit = db.execute(
@@ -830,39 +1178,63 @@ def _verify_bluray_source_in_cache(
         if len(rel_parts) >= 2 and _is_disc_subdir_name(rel_parts[0]) and rel_parts[1].lower() == "bdmv":
             return True, ""
 
-    # P1-R10 (M-23): 单 ISO 整目录执行端同样严格守卫——必须仅含 1 个 .iso、0 子目录、0 其他视频/杂文件且目录名匹配
+    # P1-R10 (M-23) / B-02: 单 ISO / 单封装电影整目录执行端严格守卫（含体积底线与 WEB-DL 过滤）
     direct_children = db.execute(
         select(
             DriveAccountLsdirCache.name,
             DriveAccountLsdirCache.full_path,
             DriveAccountLsdirCache.is_dir,
+            DriveAccountLsdirCache.size,
         ).where(
             DriveAccountLsdirCache.account_id == account_id,
             DriveAccountLsdirCache.full_path.like(f"{esc_pref}/%", escape="\\"),
             ~DriveAccountLsdirCache.full_path.like(f"{esc_pref}/%/%", escape="\\"),
         )
     ).all()
-    iso_names: list[str] = []
+    iso_items: list[tuple[str, int]] = []
+    remux_video_items: list[tuple[str, int]] = []
     has_other_dir = False
     has_other_non_sidecar = False
-    for ch_name, ch_fp, ch_is_dir in direct_children:
+    for ch_name, ch_fp, ch_is_dir, ch_size in direct_children:
         if bool(ch_is_dir):
             has_other_dir = True
             continue
         nm = str(ch_name or posixpath.basename(str(ch_fp or ""))).strip()
+        sz = int(ch_size or 0)
         ext = posixpath.splitext(nm.lower())[1]
         if ext == ".iso":
-            iso_names.append(nm)
+            iso_items.append((nm, sz))
+        elif ext in _REMUX_VIDEO_EXTS:
+            remux_video_items.append((nm, sz))
         elif ext in _VIDEO_EXTS or ext not in _SIDECAR_EXTS:
             has_other_non_sidecar = True
-    if len(iso_names) == 1:
+    if len(iso_items) == 1 and not remux_video_items:
+        iso_name, iso_size = iso_items[0]
         if has_other_dir or has_other_non_sidecar:
             return False, f"安全拦截：目录 {src_path} 内混有其他视频/子目录或杂文件，禁止整目录迁移（请使用单 ISO 文件模式）"
-        if not _dir_name_matches_iso_stem(posixpath.basename(src_path), iso_names[0]):
-            return False, f"安全拦截：目录 {src_path} 与 ISO 文件名 {iso_names[0]} 不匹配，拒绝整目录迁移"
+        if iso_size < _MIN_EXEC_ISO_BYTES:
+            return False, f"安全拦截：目录 {src_path} 内 ISO 体积低于 {_MIN_EXEC_ISO_BYTES // (1024 * 1024)} MB，拒绝整目录迁移"
+        if not _dir_name_matches_iso_stem(posixpath.basename(src_path), iso_name):
+            return False, f"安全拦截：目录 {src_path} 与 ISO 文件名 {iso_name} 不匹配，拒绝整目录迁移"
         return True, ""
-    if len(iso_names) > 1:
+    if len(iso_items) > 1:
         return False, f"安全拦截：目录 {src_path} 包含多个 ISO 镜像，禁止整目录迁移"
+    if len(remux_video_items) == 1 and not iso_items:
+        rv_name, rv_size = remux_video_items[0]
+        if has_other_dir or has_other_non_sidecar:
+            return False, f"安全拦截：目录 {src_path} 内混有其他视频/子目录或杂文件，禁止整目录迁移（请使用多版本单文件分离模式）"
+        if _is_tv_episode_path_or_name(f"{src_path}/{rv_name}", rv_name):
+            return False, f"安全拦截：蓝光封装归集仅支持电影，已拦截剧集目录 {src_path}"
+        if rv_size < _MIN_EXEC_REMUX_VIDEO_BYTES:
+            return False, f"安全拦截：目录 {src_path} 内影片体积低于 {_MIN_EXEC_REMUX_VIDEO_BYTES // (1024 ** 3)} GB，拒绝整目录迁移"
+        rv_low = rv_name.lower()
+        if _WEB_RIP_NOISE_RE.search(rv_low) and not _STRONG_DISC_RE.search(rv_low):
+            return False, f"安全拦截：目录 {src_path} 内影片为 WEB-DL/WEBRip 等非原盘流媒体版本，拒绝整目录迁移"
+        if not _dir_name_matches_iso_stem(posixpath.basename(src_path), rv_name):
+            return False, f"安全拦截：目录 {src_path} 与影片名 {rv_name} 不匹配，拒绝整目录迁移"
+        return True, ""
+    if len(remux_video_items) > 1 or (iso_items and remux_video_items):
+        return False, f"安全拦截：目录 {src_path} 内混有其他视频（含多个视频版本），禁止整目录迁移（请使用单文件分离模式）"
 
     any_desc = db.execute(
         select(DriveAccountLsdirCache.id)
@@ -965,6 +1337,94 @@ def _validate_bluray_plan(
     return eff_target, per_account
 
 
+def _move_matching_sidecars_after_video(
+    adapter: Any,
+    *,
+    account_id: int,
+    src_video_path: str,
+    dest_parent: str,
+    dest_parent_fid: str,
+    dest_names_lower: set[str],
+) -> list[tuple[str, str, str]]:
+    """M-01: 多版本单文件分离后，按服务端缓存核验顺带移走专属外挂字幕/.nfo（排除兄弟视频字幕与共享海报），并逐个核验真实落盘后才允许迁移缓存。"""
+    src_parent = _norm_cloud_path(posixpath.dirname(src_video_path) or "/")
+    video_name = posixpath.basename(src_video_path)
+    esc_parent = _escape_like(src_parent)
+    candidates: list[tuple[str, str]] = []
+    with SessionLocal() as rdb:
+        rows = rdb.execute(
+            select(DriveAccountLsdirCache.full_path, DriveAccountLsdirCache.name).where(
+                DriveAccountLsdirCache.account_id == int(account_id),
+                DriveAccountLsdirCache.is_dir.is_(False),
+                DriveAccountLsdirCache.full_path.like(f"{esc_parent}/%", escape="\\"),
+                ~DriveAccountLsdirCache.full_path.like(f"{esc_parent}/%/%", escape="\\"),
+            )
+        ).all()
+        sibling_video_names: list[str] = []
+        file_entries: list[tuple[str, str]] = []
+        for raw_fp, raw_nm in rows:
+            fp = _norm_cloud_path(str(raw_fp or ""))
+            nm = str(raw_nm or posixpath.basename(fp)).strip()
+            file_entries.append((fp, nm))
+            if posixpath.splitext(nm.lower())[1] in _VIDEO_EXTS and nm.lower() != video_name.lower():
+                sibling_video_names.append(nm)
+        for fp, nm in file_entries:
+            if (
+                _is_matching_sidecar_for_video(video_name, nm, sibling_video_names=sibling_video_names)
+                and nm.lower() not in dest_names_lower
+            ):
+                candidates.append((fp, nm))
+
+    if not candidates:
+        return []
+
+    resolved: list[tuple[str, str, str]] = []
+    for sc_path, sc_name in candidates:
+        sc_fid = applier.resolve_fid_with_fallback(adapter, sc_path)
+        if sc_fid:
+            resolved.append((sc_path, sc_name, sc_fid))
+    if not resolved:
+        return []
+
+    resp = applier._call_with_retry(
+        adapter.move_files,
+        [fid for _, _, fid in resolved],
+        dest_parent_fid,
+        retries=1,
+    )
+    code = resp.get("code") if isinstance(resp, dict) else None
+    if code not in (None, 0):
+        logger.warning(
+            "bluray_migrate matching sidecar move skipped video=%s count=%s code=%s msg=%s",
+            src_video_path,
+            len(resolved),
+            code,
+            (resp or {}).get("message") if isinstance(resp, dict) else "",
+        )
+        return []
+
+    moved_pairs: list[tuple[str, str, str]] = []
+    for sc_path, sc_name, sc_fid in resolved:
+        sc_ok, sc_err = applier.verify_move_landed(
+            adapter,
+            dest_parent_fid,
+            moved_fid=sc_fid,
+            expected_name=sc_name,
+            expect_dir=False,
+        )
+        if not sc_ok:
+            logger.warning(
+                "bluray_migrate matching sidecar landing check failed video=%s sidecar=%s err=%s",
+                src_video_path,
+                sc_name,
+                sc_err,
+            )
+            continue
+        dest_names_lower.add(sc_name.lower())
+        moved_pairs.append((sc_path, f"{dest_parent}/{sc_name}", sc_fid))
+    return moved_pairs
+
+
 def _execute_bluray_job(
     job_id: str,
     *,
@@ -974,9 +1434,11 @@ def _execute_bluray_job(
     sync_strm: bool,
     cancel_ev: threading.Event,
     ctx: JobContext,
+    move_matching_sidecars: bool = True,
 ) -> dict[str, Any]:
     total_planned = sum(len(v) for v in per_account.values())
     moved_count = 0
+    sidecars_moved = 0
     skipped_count = 0
     failed_count = 0
     moved_bytes = 0
@@ -1089,7 +1551,26 @@ def _execute_bluray_job(
 
                     dir_names_cache[dest_parent_fid].add(item_name.lower())
 
-                    # 5) 短会话写入新建目标父目录缓存行、迁移 lsdir_cache 路径（含后代子树）并 O(1) 同步 .strm
+                    # 4.5) 多版本单文件分离且用户勾选联动时，顺带移走同名前缀外挂字幕/专属伴随
+                    moved_sidecars_for_item: list[tuple[str, str, str]] = []
+                    if move_matching_sidecars and not is_dir:
+                        try:
+                            moved_sidecars_for_item = _move_matching_sidecars_after_video(
+                                adapter,
+                                account_id=acc_id,
+                                src_video_path=src_path,
+                                dest_parent=dest_parent,
+                                dest_parent_fid=dest_parent_fid,
+                                dest_names_lower=dir_names_cache[dest_parent_fid],
+                            )
+                        except Exception as sc_exc:
+                            logger.warning(
+                                "bluray_migrate matching sidecar move failed video=%s err=%s",
+                                src_path,
+                                sc_exc,
+                            )
+
+                    # 5) 短会话写入新建目标父目录缓存行、迁移 lsdir_cache 路径（含后代子树与伴随字幕）并 O(1) 同步 .strm
                     with SessionLocal() as write_db:
                         try:
                             _ensure_dir_chain_in_lsdir_cache(
@@ -1107,23 +1588,44 @@ def _execute_bluray_job(
                                 new_parent_fid=dest_parent_fid,
                                 is_dir=is_dir,
                             )
+                            for sc_old, sc_new, _sc_fid in moved_sidecars_for_item:
+                                relocate_lsdir_cache_entry(
+                                    write_db,
+                                    account_id=acc_id,
+                                    old_full_path=sc_old,
+                                    new_full_path=sc_new,
+                                    new_parent_fid=dest_parent_fid,
+                                    is_dir=False,
+                                )
                             write_db.commit()
 
                             write_acc = write_db.get(DriveAccount, int(acc_id))
                             if sync_strm and write_acc is not None:
+                                # M-01: 先推送已落盘伴随字幕/.nfo 的增量 move（在旧 .strm 删盘前抢先本地搬迁已有镜像，并标脏目标目录触发补齐）
+                                strm_ops: list[IncrementalStrmOp] = [
+                                    IncrementalStrmOp(
+                                        op="move",
+                                        old_path=sc_old,
+                                        full_path=sc_new,
+                                        is_dir=False,
+                                        fid=sc_fid,
+                                    )
+                                    for sc_old, sc_new, sc_fid in moved_sidecars_for_item
+                                ]
+                                strm_ops.append(
+                                    IncrementalStrmOp(
+                                        op="move",
+                                        old_path=src_path,
+                                        full_path=dest_path,
+                                        is_dir=is_dir,
+                                        fid=src_fid,
+                                        file_size=int(it.get("size_bytes") or 0),
+                                    )
+                                )
                                 inc = apply_incremental_strm_ops(
                                     write_db,
                                     account=write_acc,
-                                    ops=[
-                                        IncrementalStrmOp(
-                                            op="move",
-                                            old_path=src_path,
-                                            full_path=dest_path,
-                                            is_dir=is_dir,
-                                            fid=src_fid,
-                                            file_size=int(it.get("size_bytes") or 0),
-                                        )
-                                    ],
+                                    ops=strm_ops,
                                     allow_delete=True,
                                     trigger="bluray_migrate.execute",
                                 )
@@ -1150,6 +1652,7 @@ def _execute_bluray_job(
                             write_db.rollback()
                             raise
                     moved_count += 1
+                    sidecars_moved += len(moved_sidecars_for_item)
                     moved_bytes += int(it.get("size_bytes") or 0)
             except Exception as exc:
                 failed_count += 1
@@ -1179,8 +1682,7 @@ def _execute_bluray_job(
             from app.services.dl302_strm_parts.jobs import submit_strm_rebuild_job
 
             with SessionLocal() as rb_db:
-                submit_strm_rebuild_job(rb_db, trigger="bluray_migrate.needs_full_rebuild")
-                rebuild_scheduled = True
+                rebuild_scheduled = bool(submit_strm_rebuild_job(rb_db, trigger="bluray_migrate.needs_full_rebuild"))
         except Exception as rb_exc:
             logger.warning("bluray_migrate schedule 0-API STRM rebuild failed err=%s", rb_exc)
 
@@ -1188,6 +1690,7 @@ def _execute_bluray_job(
     summary = (
         f"{'已安全暂停' if paused else '蓝光原盘归集完成'}：迁移 {moved_count}/{total_planned} 部至 {target_dir}"
         f"（{round(moved_bytes / (1024 ** 3), 2)} GB，跳过重名 {skipped_count}"
+        + (f"，联动伴随 {sidecars_moved} 个" if sidecars_moved else "")
         + (f"，同步更新 STRM {strm_updated}" if strm_updated else "")
         + ("，已触发 0-API 存量 STRM 重写" if rebuild_scheduled else "")
         + ("，已局部刷新媒体库" if media_refreshed else "")
@@ -1204,6 +1707,7 @@ def _execute_bluray_job(
         total=total_planned,
         percent=100 if not paused else int(round((processed / max(1, total_planned)) * 100)),
         moved=moved_count,
+        sidecars_moved=sidecars_moved,
         skipped=skipped_count,
         failed=failed_count,
         moved_bytes=moved_bytes,
@@ -1251,6 +1755,7 @@ def submit_bluray_migrate_job(
     items: list[dict[str, Any]],
     conflict_policy: str = "skip",
     sync_strm: bool = True,
+    move_matching_sidecars: bool = True,
 ) -> dict[str, Any]:
     """提交后台异步蓝光原盘归集任务（通过 BackgroundJobManager 统一排队，零裸线程）。"""
     eff_target, per_account = _validate_bluray_plan(db, target_dir=target_dir, items=items)
@@ -1275,6 +1780,7 @@ def submit_bluray_migrate_job(
             "total": total_planned,
             "percent": 0,
             "moved": 0,
+            "sidecars_moved": 0,
             "skipped": 0,
             "failed": 0,
             "moved_bytes": 0,
@@ -1297,6 +1803,7 @@ def submit_bluray_migrate_job(
                 per_account=per_account,
                 conflict_policy=str(conflict_policy or "skip").strip().lower(),
                 sync_strm=bool(sync_strm),
+                move_matching_sidecars=bool(move_matching_sidecars),
                 cancel_ev=cancel_ev,
                 ctx=ctx,
             )

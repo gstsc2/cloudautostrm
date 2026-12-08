@@ -441,7 +441,7 @@ const quickStartSteps = computed(() => {
     },
     {
       num: 3,
-      title: '开启并生成 STRM',
+      title: '生成 STRM 媒体库',
       desc: step3Done
         ? loopbackWarn
           ? `已生成 ${strmFiles} 个（⚠️ 前缀仍为 127.0.0.1，建议改为局域网 IP）`

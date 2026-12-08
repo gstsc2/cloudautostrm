@@ -151,13 +151,13 @@ def test_a2_a3_b5_b6_file_manager_write_through_lock_and_zones(mem_db, monkeypat
     )
     mem_db.commit()
 
-    # B-6 分区软 TTL 判定
-    assert file_manager.classify_cache_zone(mem_db, acc, "/自定义转存/新剧") == ("hot", 120)
-    assert file_manager.classify_cache_zone(mem_db, acc, "/监控待整理/子目录") == ("hot", 120)
-    assert file_manager.classify_cache_zone(mem_db, acc, "/离线下载/任务1") == ("hot", 120)
-    assert file_manager.classify_cache_zone(mem_db, acc, "/自定义媒体库/电影") == ("cold", 1800)
-    assert file_manager.classify_cache_zone(mem_db, acc, "/媒体库/电视剧") == ("cold", 1800)
-    assert file_manager.classify_cache_zone(mem_db, acc, "/其他杂项") == ("normal", 600)
+    # B-6 分区软 TTL 判定（夸克独立 Profile: hot=180s / normal=900s / cold=3600s）
+    assert file_manager.classify_cache_zone(mem_db, acc, "/自定义转存/新剧") == ("hot", 180)
+    assert file_manager.classify_cache_zone(mem_db, acc, "/监控待整理/子目录") == ("hot", 180)
+    assert file_manager.classify_cache_zone(mem_db, acc, "/离线下载/任务1") == ("hot", 180)
+    assert file_manager.classify_cache_zone(mem_db, acc, "/自定义媒体库/电影") == ("cold", 3600)
+    assert file_manager.classify_cache_zone(mem_db, acc, "/媒体库/电视剧") == ("cold", 3600)
+    assert file_manager.classify_cache_zone(mem_db, acc, "/其他杂项") == ("normal", 900)
 
     # 预埋 10 分钟前的缓存行（在 hot 区应判 stale=True，在 cold 区为 False）
     old_ts = (datetime.now(timezone.utc) - timedelta(minutes=5)).replace(tzinfo=None)

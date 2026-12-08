@@ -127,7 +127,7 @@ export async function pauseLibraryDedupJob(jobId: string) {
   return data
 }
 
-// ---------------- B-2: 蓝光原盘（BDMV / .iso）识别与迁移 ----------------
+// ---------------- B-2: 蓝光原盘（BDMV / .iso / 4K 蓝光封装电影）识别与迁移 ----------------
 
 export interface BlurayDiscItem {
   item_key: string
@@ -135,7 +135,7 @@ export interface BlurayDiscItem {
   account_name: string
   drive_type: string
   supports_move: boolean
-  kind: 'bdmv_dir' | 'iso_dir' | 'iso_file' | string
+  kind: 'bdmv_dir' | 'iso_dir' | 'iso_file' | 'remux_dir' | 'remux_file' | string
   kind_label: string
   move_unit: 'dir' | 'file'
   move_unit_label: string
@@ -147,6 +147,8 @@ export interface BlurayDiscItem {
   title: string
   size_bytes: number
   file_count: number
+  matching_sidecar_count?: number
+  matched_keyword?: string
   has_certificate: boolean
   has_m2ts: boolean
   conflict: boolean
@@ -159,12 +161,17 @@ export interface BlurayScanResult {
   target_dir: string
   include_bdmv: boolean
   include_iso: boolean
+  include_remux_video?: boolean
   min_iso_size_mb: number
+  min_video_size_gb?: number
+  video_keywords?: string
+  move_matching_sidecars?: boolean
   total_found: number
   returned_count: number
   truncated: boolean
   bdmv_count: number
   iso_count: number
+  remux_video_count?: number
   movable_count: number
   unsupported_count: number
   skipped_already_in_target: number
@@ -186,6 +193,7 @@ export interface BlurayMigrateJob {
   total: number
   percent: number
   moved: number
+  sidecars_moved?: number
   skipped: number
   failed: number
   moved_bytes: number
@@ -203,7 +211,11 @@ export async function scanBlurayDiscs(payload: {
   target_dir: string
   include_bdmv?: boolean
   include_iso?: boolean
+  include_remux_video?: boolean
   min_iso_size_mb?: number
+  min_video_size_gb?: number
+  video_keywords?: string
+  move_matching_sidecars?: boolean
   limit?: number
 }) {
   const { data } = await http.post<BlurayScanResult>('/library-governance/bluray/scan', payload, {
@@ -224,6 +236,7 @@ export async function executeBlurayMigrate(payload: {
   }>
   conflict_policy?: 'skip'
   sync_strm?: boolean
+  move_matching_sidecars?: boolean
 }) {
   const { data } = await http.post<{ ok: boolean; job_id: string; job: BlurayMigrateJob; message: string }>(
     '/library-governance/bluray/execute',

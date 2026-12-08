@@ -596,7 +596,7 @@ export function useDl302State(props: Dl302SectionProps) {
     quark_wan_default_quality: 'super' as '4k' | 'super' | 'high' | 'low',
     quark_streaming_fallback: 'fallback_raw' as 'fallback_raw' | 'strict',
     dl2_url_token: '',
-    strm_enabled: false,
+    strm_enabled: true,
     strm_mode: 'auto' as 'auto' | 'independent',
     strm_layout: 'account' as 'account' | 'flat',
     strm_root_dir: '/strm',
@@ -743,7 +743,7 @@ export function useDl302State(props: Dl302SectionProps) {
   const lastSidecarMirrorResult = ref<DL302SidecarMirrorResult | null>(null)
   const enabledEmbyTargetCount = ref<number | null>(null)
   const savedStrmSnapshot = reactive({
-    strm_enabled: false,
+    strm_enabled: true,
     strm_mode: 'auto' as 'auto' | 'independent',
     strm_layout: 'account' as 'account' | 'flat',
     strm_root_dir: '/strm',
@@ -1115,9 +1115,6 @@ export function useDl302State(props: Dl302SectionProps) {
       }
       if (props.mode === 'policy' || props.mode === 'full') {
         void loadReverseProxyStatus()
-      }
-      if (props.mode !== 'policy' && !strmSummary.enabled && !String(route.query.sub || '').trim()) {
-        selectStrmSubTab('config')
       }
       startPoller()
     } finally {

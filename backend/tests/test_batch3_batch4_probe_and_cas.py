@@ -50,6 +50,44 @@ def _reset_dl2_runtime() -> None:
     dl2_redirect.invalidate_dl2_routing_policy_cache()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_b3b4_db_and_cas_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """隔离 Batch3/Batch4 测试的 SQLite 与 cas_store，避免向全局 SessionLocal / APP_DATA_DIR 遗留脏账号和配置。"""
+    import sys
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import NullPool
+    from app.db import session as db_session_mod
+    from app.db.base import Base
+    from app.services.background_jobs import background_job_manager
+
+    eng = create_engine(
+        f"sqlite:///{(tmp_path / 'b3b4.db').as_posix()}",
+        connect_args={"check_same_thread": False},
+        poolclass=NullPool,
+        future=True,
+    )
+    Base.metadata.create_all(eng)
+    LocalSess = sessionmaker(bind=eng, autoflush=False, future=True)
+    cas_dir = tmp_path / "cas_store"
+    cas_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(sys.modules[__name__], "SessionLocal", LocalSess)
+    monkeypatch.setattr(db_session_mod, "SessionLocal", LocalSess)
+    monkeypatch.setattr(
+        native_cas,
+        "get_local_cas_store_dir",
+        lambda *, create=False: (cas_dir.mkdir(parents=True, exist_ok=True), cas_dir)[1] if create else cas_dir,
+    )
+    _reset_dl2_runtime()
+    try:
+        yield
+    finally:
+        background_job_manager.wait_idle(timeout_seconds=5.0, include_ephemeral=True)
+        _reset_dl2_runtime()
+        eng.dispose()
+
+
 def test_probe_rejects_strm_path_traversal_and_symlink(tmp_path: Path):
     _reset_dl2_runtime()
     strm_root = tmp_path / "strm"

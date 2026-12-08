@@ -871,6 +871,7 @@ def send_runtime_async(
     工作线程内部开启独立短会话调用 `send_runtime()`，主任务毫秒级返回，避免慢通道拖垮 SQLite 写锁或任务收尾。
     """
     from sqlalchemy.orm import Session as _SASession
+    from sqlalchemy.pool import StaticPool as _StaticPool
     from app.db.session import SessionLocal
     from app.services.background_jobs import background_job_manager
 
@@ -905,6 +906,12 @@ def send_runtime_async(
             return {"ok": False, "error": str(exc)[:200]}
         finally:
             sess.close()
+
+    # 单连接内存 SQLite (StaticPool) 严禁跨线程共享底层 C sqlite3* 句柄，否则与主线程 dispose() 并发会引发 C 层 SIGSEGV
+    bind_engine = getattr(bind, "engine", bind) if bind is not None else None
+    if bind_engine is not None and isinstance(getattr(bind_engine, "pool", None), _StaticPool):
+        _worker(None)
+        return True
 
     try:
         snap = background_job_manager.submit(

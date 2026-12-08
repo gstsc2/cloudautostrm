@@ -15,7 +15,20 @@ from app.services.monitor_organize import identify
 
 def test_r2_60_apply_and_rollback_rebuild_strm_with_valid_signature(fake_adapter, db_session, tmp_path: Path, monkeypatch) -> None:
     """R2-60: apply 与 rollback 调用 rebuild_dl302_strm(db, trigger=...)，不再传 full/prune_orphans，并返回 total_files。"""
-    # 配置有效 STRM 前缀与临时目录，确保真实调用 rebuild_dl302_strm 不会因参数签名抛 TypeError
+    import json
+    from app.models.drive_account import DriveAccount
+
+    # 配置有效 STRM 前缀与临时目录，以及 1 个已配置扫描路径的启用账号，确保真实调用 rebuild_dl302_strm 走完整路径
+    db_session.add(
+        DriveAccount(
+            name="r260-lib",
+            drive_type="115",
+            cookie="UID=1;CID=2;SEID=3",
+            config_json=json.dumps({"strm_scan_path": "/媒体库"}, ensure_ascii=False),
+            enabled=True,
+            runtime_status="active",
+        )
+    )
     dl302_settings.update_dl302_setting(
         db_session,
         payload={

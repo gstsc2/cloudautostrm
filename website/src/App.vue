@@ -556,7 +556,7 @@ onBeforeUnmount(() => {
                 <li>SQLite / MySQL 8.0 双库</li>
                 <li>自研 /dl2/ &amp; Native CAS</li>
                 <li>12 表 Fernet 凭据加密</li>
-                <li>OpenAPI 502 条接口</li>
+                <li>OpenAPI 503 条接口</li>
               </ul>
             </div>
           </div>

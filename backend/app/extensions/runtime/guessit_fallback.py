@@ -803,6 +803,58 @@ def guessit_episode_target(
         _trace(trace_tag, "skip: promo/trailer extra without explicit SxxExx")
         return None
 
+    # 追剧任务支持 tmdb_season（TMDB 全季与特别篇按播出日期+标题+上下部精准对齐 S00 / SXX 绝对集号）
+    if (
+        str(variety_episode_mode or "").strip().lower() == "tmdb_season"
+        and isinstance(tv_seasons_full, list)
+        and tv_seasons_full
+    ):
+        from app.services.monitor_organize import tmdb_season_matcher
+
+        has_explicit_regular_se = bool(
+            re.search(r"(?<![A-Za-z0-9])S0*[1-9]\d?E\d{1,4}(?![A-Za-z0-9])", base, re.IGNORECASE)
+        )
+        has_variety_or_special_sig = bool(
+            signals.get("period_no")
+            or signals.get("part")
+            or signals.get("version_tag")
+            or any(kw in base for kw in tmdb_season_matcher._SPECIAL_KEYWORDS)
+        )
+        has_var_or_date = bool(
+            has_variety_or_special_sig
+            or (
+                not has_explicit_regular_se
+                and (signals.get("air_date") is not None or signals.get("short_mmdd") is not None)
+            )
+        )
+        if has_var_or_date:
+            show_title_clean = _clean_title(series_title or "")
+            idx = tmdb_season_matcher.TmdbEpisodeIndex(tv_seasons_full, show_title=show_title_clean)
+            mres = tmdb_season_matcher.match_file_to_tmdb_episode(idx, origin)
+            if mres.matched and mres.season is not None and mres.episode is not None and not mres.needs_confirm:
+                s00_pad = 3 if idx.max_episode_in_season(0) >= 100 else 2
+                min_w = s00_pad if mres.season == 0 else 2
+                target_name = tmdb_season_matcher.format_tmdb_season_filename(
+                    show_title=show_title_clean or "video",
+                    season=mres.season,
+                    episode=mres.episode,
+                    air_date=mres.tmdb_air_date or mres.parsed_date,
+                    tmdb_title=mres.tmdb_title,
+                    quality=mres.quality,
+                    ext=ext,
+                    min_ep_width=min_w,
+                )
+                _trace(
+                    trace_tag,
+                    f"tmdb_season matched S{mres.season:02d}E{mres.episode:0{min_w}d} -> {target_name!r}",
+                )
+                return target_name
+            _trace(
+                trace_tag,
+                f"tmdb_season skip(needs_confirm={mres.needs_confirm}): {'; '.join(mres.reasons)}",
+            )
+            return None
+
     sanitized = sanitize_for_guessit(base)
     _trace(trace_tag, f"sanitize base={base!r} -> sanitized={sanitized!r}")
     info = _guessit_parse(sanitized, media_type="tv", trace_tag=trace_tag) if sanitized else {}

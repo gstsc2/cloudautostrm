@@ -193,6 +193,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
     ]
     DEFAULT_BASE_URL = "https://www.123pan.cn"
     OPEN_API_BASE = "https://open-api.123pan.com"
+    supports_move: bool = True
 
     WEB_APP_VERSION = "3"
     WEB_USER_AGENT = (
@@ -1077,14 +1078,23 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         return False
 
     def _ensure_login(self) -> bool:
-        if self.is_active and (self._authorization or self._has_openapi_credentials()):
+        """确保 Web 通道已持有有效 Authorization；双凭据账号回退 Web 时绝不因 OpenAPI 凭据短路跳过 _login()。"""
+        if self.is_active and self._authorization:
             return True
-        if not self._authorization and (self._user_name and self._password):
-            logger.info(f"[123pan] ensure_login: no authorization, try init account={self._account_name}")
-        ok = bool(self.init())
-        if not ok:
-            logger.warning(f"[123pan] ensure_login failed: account={self._account_name}")
-        return ok
+        if self._authorization:
+            info = self.get_account_info()
+            if info:
+                self.is_active = True
+                self.nickname = info.get("Nickname") or info.get("NickName") or self.nickname or self._account_name
+                return True
+        if self._user_name and self._password:
+            logger.info(f"[123pan] ensure_login: acquiring web authorization account={self._account_name}")
+            login_res = self._login()
+            if login_res.get("code") in (0, 200) and self._authorization:
+                self.is_active = True
+                return True
+        logger.warning(f"[123pan] ensure_login failed: account={self._account_name}")
+        return False
 
     def extract_url(self, url: str) -> Tuple[Optional[str], str, Any, List]:
         share_key = None
@@ -1592,7 +1602,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
 
     def resolve_download_by_path(self, file_path: str, user_agent: str = "") -> Dict[str, Any]:
         """v2.30.0: 按路径逐级定位 123 云盘文件并获取直链（同时携带 Etag/S3KeyFlag/Size 供 download_info 校验）。"""
-        if not self._ensure_login():
+        if not self._has_openapi_credentials() and not self._ensure_login():
             raise RuntimeError("123 云盘未登录或 Authorization 已失效")
         normalized = re.sub(r"/{2,}", "/", f"/{str(file_path or '').strip()}").rstrip("/")
         if normalized in ("", "/"):
@@ -1624,6 +1634,45 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         return {"fid": fid, "url": url, "file_name": str(target_item.get("file_name") or "")}
 
     def _mkdir_under(self, parent_fid: int, name: str) -> Dict:
+        if self._has_openapi_credentials():
+            resp = self._openapi_request(
+                "POST",
+                "/upload/v1/file/mkdir",
+                json_data={"name": name, "parentID": int(parent_fid)},
+                timeout=30,
+            )
+            if resp.get("code") == 0:
+                data_obj = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+                dir_id = (
+                    data_obj.get("dirID")
+                    or data_obj.get("dirId")
+                    or data_obj.get("fileID")
+                    or data_obj.get("fileId")
+                    or 0
+                )
+                return {
+                    "code": 0,
+                    "message": "ok",
+                    "data": {"Info": {"FileId": int(dir_id or 0)}, "dirID": int(dir_id or 0)},
+                }
+            err_code = resp.get("code", 500)
+            err_msg = str(resp.get("message") or "")
+            non_fallback = err_code in (429,) or any(
+                tok in err_msg.lower() for tok in ("频繁", "限流", "rate", "too many")
+            )
+            if not self._has_web_credentials() or non_fallback:
+                return {
+                    "code": err_code,
+                    "message": err_msg or "123 OpenAPI 创建目录失败",
+                    "data": resp.get("data"),
+                }
+            logger.warning(
+                "[123pan] OpenAPI mkdir failed parent=%s name=%s code=%s msg=%s, falling back to Web API",
+                parent_fid,
+                name,
+                err_code,
+                err_msg,
+            )
         if not self._ensure_login():
             return {"code": 401, "message": "未登录或登录失败", "data": None}
         payload = {
@@ -1670,42 +1719,239 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             created = self._mkdir_under(current_fid, name)
             if created.get("code") != 0:
                 return {"code": created.get("code", 500), "message": created.get("message", "创建目录失败")}
-            info = (created.get("data") or {}).get("Info") or {}
-            current_fid = int(info.get("FileId", 0))
+            data_obj = created.get("data") if isinstance(created.get("data"), dict) else {}
+            info = data_obj.get("Info") if isinstance(data_obj.get("Info"), dict) else {}
+            raw_new_id = info.get("FileId") or data_obj.get("dirID") or data_obj.get("dirId") or 0
+            current_fid = int(raw_new_id or 0)
+            if current_fid <= 0:
+                return {"code": 500, "message": "创建目录成功但未返回有效目录 ID"}
             self.savepath_fid[current_path] = str(current_fid)
         return {"code": 0, "message": "ok", "data": {"fid": str(current_fid)}}
 
     def rename(self, fid: str, file_name: str) -> Dict:
+        try:
+            fid_int = int(fid)
+        except (TypeError, ValueError) as exc:
+            return {"code": 400, "message": f"123网盘文件 ID 格式无效: {exc}", "data": None}
+
+        if self._has_openapi_credentials():
+            resp = self._openapi_request(
+                "PUT",
+                "/api/v1/file/name",
+                json_data={"fileId": fid_int, "fileName": file_name},
+                timeout=30,
+            )
+            if resp.get("code") == 0:
+                self.savepath_fid.clear()
+                return {"code": 0, "message": "ok", "data": resp.get("data")}
+            err_code = resp.get("code", 500)
+            err_msg = str(resp.get("message") or "")
+            non_fallback = err_code in (429,) or any(
+                tok in err_msg.lower() for tok in ("频繁", "限流", "rate", "too many")
+            )
+            if not self._has_web_credentials() or non_fallback:
+                return {
+                    "code": err_code,
+                    "message": err_msg or "123 OpenAPI 重命名失败",
+                    "data": resp.get("data"),
+                }
+            logger.warning(
+                "[123pan] OpenAPI rename failed fid=%s code=%s msg=%s, falling back to Web API",
+                fid_int,
+                err_code,
+                err_msg,
+            )
+
         if not self._ensure_login():
             return {"code": 401, "message": "未登录或登录失败", "data": None}
         payload = {
             "driveId": 0,
-            "fileId": int(fid),
+            "fileId": fid_int,
             "fileName": file_name,
             "event": "fileRename",
             "operateType": 1,
         }
         resp = self._request("POST", "/b/api/file/rename", json_data=payload, timeout=30)
         if resp.get("code") == 0:
+            self.savepath_fid.clear()
             return {"code": 0, "message": "ok", "data": resp.get("data")}
         return {"code": resp.get("code", 500), "message": resp.get("message", "重命名失败"), "data": resp.get("data")}
 
-    def delete(self, filelist: List[str]) -> Dict:
+    def move_files(self, fids: List[str], to_pdir_fid: str) -> Dict:
+        """批量移动文件/文件夹（支持 123 OpenAPI `/api/v1/file/move` 与 Web 通道 `/b/api/file/mod_pid` 双通道）。"""
+        raw_ids = [str(f).strip() for f in (fids or []) if str(f).strip()]
+        if not raw_ids:
+            return {"code": 400, "message": "待移动文件列表为空", "data": None}
+        try:
+            int_fids = [int(f) for f in raw_ids]
+            target_pid = int(str(to_pdir_fid or "0").strip() or "0")
+        except (TypeError, ValueError) as exc:
+            return {"code": 400, "message": f"123网盘文件或目录 ID 格式无效: {exc}", "data": None}
+
+        batch_size = 100
+        # 1) 优先尝试官方 OpenAPI（若已配置 client_id/client_secret 或 open_access_token）
+        if self._has_openapi_credentials():
+            openapi_ok = True
+            moved_any = False
+            last_open_data: Any = None
+            for idx in range(0, len(int_fids), batch_size):
+                chunk = int_fids[idx : idx + batch_size]
+                resp = self._openapi_request(
+                    "POST",
+                    "/api/v1/file/move",
+                    json_data={"fileIDs": chunk, "toParentFileID": target_pid},
+                    timeout=30,
+                )
+                if resp.get("code") == 0:
+                    moved_any = True
+                    last_open_data = resp.get("data")
+                    continue
+                err_code = resp.get("code", 500)
+                err_msg = str(resp.get("message") or "")
+                non_fallback = err_code in (429,) or any(
+                    tok in err_msg.lower() for tok in ("频繁", "限流", "rate", "too many")
+                )
+                if idx == 0 and self._has_web_credentials() and not non_fallback:
+                    logger.warning(
+                        "[123pan] OpenAPI move_files failed code=%s msg=%s, falling back to Web API",
+                        err_code,
+                        err_msg,
+                    )
+                    openapi_ok = False
+                    break
+                if moved_any:
+                    self.savepath_fid.clear()
+                return {
+                    "code": err_code,
+                    "message": err_msg or "123 OpenAPI 移动文件失败",
+                    "data": resp.get("data"),
+                }
+            if openapi_ok:
+                self.savepath_fid.clear()
+                return {"code": 0, "message": "ok", "data": last_open_data}
+
+        # 2) Web Cookie / Token 通道：/b/api/file/mod_pid（失败且非风控时回退 /a/api/file/mod_pid）
         if not self._ensure_login():
             return {"code": 401, "message": "未登录或登录失败", "data": None}
-        payload = {
-            "driveId": 0,
-            "fileTrashInfoList": [{"FileId": int(fid)} for fid in filelist],
-            "operation": True,
-        }
-        resp = self._request("POST", "/a/api/file/trash", json_data=payload, timeout=30)
-        if resp.get("code") != 0:
-            if self._debug:
-                logger.debug(f"[123pan] delete fallback to /b/api/file/trash, last={self._summarize_response(resp)}")
-            resp = self._request("POST", "/b/api/file/trash", json_data=payload, timeout=30)
-        if resp.get("code") == 0:
-            return {"code": 0, "message": "ok", "data": resp.get("data")}
-        return {"code": resp.get("code", 500), "message": resp.get("message", "删除失败"), "data": resp.get("data")}
+        web_moved_any = False
+        last_web_data: Any = None
+        for idx in range(0, len(int_fids), batch_size):
+            chunk = int_fids[idx : idx + batch_size]
+            payload = {
+                "driveId": 0,
+                "fileIdList": [{"FileId": fid_int} for fid_int in chunk],
+                "parentFileId": target_pid,
+                "event": "fileMove",
+                "operatePlace": 1,
+                "RequestSource": None,
+            }
+            resp = self._request("POST", "/b/api/file/mod_pid", json_data=payload, timeout=30)
+            if resp.get("code") != 0:
+                err_code = resp.get("code", 500)
+                err_msg = str(resp.get("message") or "")
+                is_rate_or_auth = err_code in (401, 403, 429) or any(
+                    tok in err_msg.lower() for tok in ("频繁", "限流", "rate", "too many", "token", "登录")
+                )
+                if not is_rate_or_auth:
+                    if self._debug:
+                        logger.debug("[123pan] move_files fallback to /a/api/file/mod_pid, last=%s", self._summarize_response(resp))
+                    resp = self._request("POST", "/a/api/file/mod_pid", json_data=payload, timeout=30)
+            if resp.get("code") != 0:
+                if web_moved_any:
+                    self.savepath_fid.clear()
+                return {
+                    "code": resp.get("code", 500),
+                    "message": resp.get("message", "移动文件失败"),
+                    "data": resp.get("data"),
+                }
+            web_moved_any = True
+            last_web_data = resp.get("data")
+        self.savepath_fid.clear()
+        return {"code": 0, "message": "ok", "data": last_web_data}
+
+    def delete(self, filelist: List[str]) -> Dict:
+        """移入回收站（支持 123 OpenAPI `/api/v1/file/trash` 与 Web `/a/api/file/trash` 双通道，每批 100 条）。"""
+        raw_ids = [str(f).strip() for f in (filelist or []) if str(f).strip()]
+        if not raw_ids:
+            return {"code": 400, "message": "待删除文件列表为空", "data": None}
+        try:
+            int_fids = [int(f) for f in raw_ids]
+        except (TypeError, ValueError) as exc:
+            return {"code": 400, "message": f"123网盘文件 ID 格式无效: {exc}", "data": None}
+
+        batch_size = 100
+        # 1) R-M2: 优先尝试官方 OpenAPI /api/v1/file/trash（纯 OpenAPI 账号无需 Web Authorization）
+        if self._has_openapi_credentials():
+            openapi_ok = True
+            trashed_any = False
+            last_open_data: Any = None
+            for idx in range(0, len(int_fids), batch_size):
+                chunk = int_fids[idx : idx + batch_size]
+                resp = self._openapi_request(
+                    "POST",
+                    "/api/v1/file/trash",
+                    json_data={"fileIDs": chunk},
+                    timeout=30,
+                )
+                if resp.get("code") == 0:
+                    trashed_any = True
+                    last_open_data = resp.get("data")
+                    continue
+                err_code = resp.get("code", 500)
+                err_msg = str(resp.get("message") or "")
+                non_fallback = err_code in (429,) or any(
+                    tok in err_msg.lower() for tok in ("频繁", "限流", "rate", "too many")
+                )
+                if idx == 0 and self._has_web_credentials() and not non_fallback:
+                    logger.warning(
+                        "[123pan] OpenAPI delete failed code=%s msg=%s, falling back to Web API",
+                        err_code,
+                        err_msg,
+                    )
+                    openapi_ok = False
+                    break
+                if trashed_any:
+                    self.savepath_fid.clear()
+                return {
+                    "code": err_code,
+                    "message": err_msg or "123 OpenAPI 删除文件失败",
+                    "data": resp.get("data"),
+                }
+            if openapi_ok:
+                self.savepath_fid.clear()
+                return {"code": 0, "message": "ok", "data": last_open_data}
+
+        # 2) Web 通道：/a/api/file/trash（非鉴权/风控失败回退 /b/api/file/trash）
+        if not self._ensure_login():
+            return {"code": 401, "message": "未登录或登录失败", "data": None}
+        web_trashed_any = False
+        last_web_data: Any = None
+        for idx in range(0, len(int_fids), batch_size):
+            chunk = int_fids[idx : idx + batch_size]
+            payload = {
+                "driveId": 0,
+                "fileTrashInfoList": [{"FileId": fid_int} for fid_int in chunk],
+                "operation": True,
+            }
+            resp = self._request("POST", "/a/api/file/trash", json_data=payload, timeout=30)
+            if resp.get("code") != 0:
+                err_code = resp.get("code", 500)
+                err_msg = str(resp.get("message") or "")
+                is_rate_or_auth = err_code in (401, 403, 429) or any(
+                    tok in err_msg.lower() for tok in ("频繁", "限流", "rate", "too many", "token", "登录")
+                )
+                if not is_rate_or_auth:
+                    if self._debug:
+                        logger.debug(f"[123pan] delete fallback to /b/api/file/trash, last={self._summarize_response(resp)}")
+                    resp = self._request("POST", "/b/api/file/trash", json_data=payload, timeout=30)
+            if resp.get("code") != 0:
+                if web_trashed_any:
+                    self.savepath_fid.clear()
+                return {"code": resp.get("code", 500), "message": resp.get("message", "删除失败"), "data": resp.get("data")}
+            web_trashed_any = True
+            last_web_data = resp.get("data")
+        self.savepath_fid.clear()
+        return {"code": 0, "message": "ok", "data": last_web_data}
 
     def _reuse_file(self, parent_fid: int, file_name: str, etag: str, size: int) -> Dict:
         if not self._ensure_login():
@@ -1843,7 +2089,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         return {"code": 0, "message": "ok", "data": {"save_as": {"save_as_top_fids": []}}}
 
     def get_fids(self, file_paths: List[str]) -> List[Dict]:
-        if not self._ensure_login():
+        if not self._has_openapi_credentials() and not self._ensure_login():
             return []
         results: List[Dict] = []
         for p in file_paths:
@@ -1858,7 +2104,8 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             current_fid = 0
             current_path = ""
             ok = True
-            for name in parts:
+            for part_idx, name in enumerate(parts):
+                is_last = part_idx == len(parts) - 1
                 current_path = f"{current_path}/{name}" if current_path else f"/{name}"
                 cached = self.savepath_fid.get(current_path)
                 if cached:
@@ -1873,14 +2120,19 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     break
                 found = None
                 for it in children.get("data", {}).get("list", []):
-                    if it.get("dir") and it.get("file_name") == name:
+                    if it.get("file_name") != name:
+                        continue
+                    if it.get("dir"):
                         found = it
                         break
+                    if is_last and found is None:
+                        found = it
                 if not found:
                     ok = False
                     break
                 current_fid = int(found["fid"])
-                self.savepath_fid[current_path] = str(current_fid)
+                if found.get("dir"):
+                    self.savepath_fid[current_path] = str(current_fid)
             if ok:
                 results.append({"file_path": p, "fid": str(current_fid)})
         return results

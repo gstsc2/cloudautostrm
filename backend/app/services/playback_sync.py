@@ -212,8 +212,9 @@ def notify_playback_sync(
         "invalidate_accounts": bool(invalidate_accounts),
         "accounts": list(accounts) if accounts else None,
     }
+    read_timeout = 6.0 if reload_reverse_proxy else 1.5
     try:
-        resp = requests.post(url, json=payload, timeout=(0.6, 1.5))
+        resp = requests.post(url, json=payload, timeout=(0.6, read_timeout), proxies={"http": None, "https": None})
         return 200 <= resp.status_code < 300
     except Exception as exc:
         logger.warning("回环通知播放面 :8001 热同步失败（播放面将在 5s 内自动轮询收敛）: %s", exc)
@@ -225,23 +226,40 @@ def probe_playback_process(*, timeout: float = 2.0) -> dict[str, Any]:
     t0 = time.monotonic()
     url = f"{get_playback_internal_url()}/api/dl2/internal/health"
     try:
-        resp = requests.get(url, timeout=(min(1.0, timeout), timeout))
+        resp = requests.get(url, timeout=(min(1.0, timeout), timeout), proxies={"http": None, "https": None})
         latency_ms = int((time.monotonic() - t0) * 1000)
         if resp.status_code != 200:
             return {
                 "ok": False,
+                "reachable": False,
                 "latency_ms": latency_ms,
                 "error": f"HTTP {resp.status_code}",
             }
         data = resp.json() if resp.content else {}
+        is_ok = bool(data.get("ok", True))
+        detail_err: str | None = None
+        if not is_ok and isinstance(data, dict):
+            rp = data.get("reverse_proxy") if isinstance(data.get("reverse_proxy"), dict) else {}
+            rp_err = str(rp.get("last_error") or "").strip()
+            if data.get("dl2_enabled") is False:
+                detail_err = "DL2_ENABLED=0"
+            elif rp_err:
+                detail_err = f"反代异常：{rp_err[:100]}"
+            elif rp.get("enabled"):
+                detail_err = str(rp.get("note") or "可选反代监听异常")[:100]
+            else:
+                detail_err = "unhealthy"
         return {
-            "ok": bool(data.get("ok", True)),
+            "ok": is_ok,
+            "reachable": True,
             "latency_ms": latency_ms,
             "data": data,
+            **({"error": detail_err} if detail_err else {}),
         }
     except Exception as exc:
         return {
             "ok": False,
+            "reachable": False,
             "latency_ms": int((time.monotonic() - t0) * 1000),
             "error": str(exc)[:140],
         }
@@ -257,7 +275,7 @@ def fetch_playback_stats_snapshot(*, timeout: float = 1.5) -> dict[str, Any]:
 
     url = f"{get_playback_internal_url()}/api/dl2/internal/stats"
     try:
-        resp = requests.get(url, timeout=(min(0.8, timeout), timeout))
+        resp = requests.get(url, timeout=(min(0.8, timeout), timeout), proxies={"http": None, "https": None})
         if resp.status_code != 200:
             return {"source": "unreachable", "error": f"HTTP {resp.status_code}"}
         data = resp.json() if resp.content else {}

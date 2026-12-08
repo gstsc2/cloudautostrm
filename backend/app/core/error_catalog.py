@@ -816,7 +816,7 @@ _V219_EXTRA_CATALOG: dict[str, dict[str, Any]] = {
     "INVALID_MEDIA_TYPE": _entry("媒体类型不合法（仅支持 movie 或 tv）", "请检查请求路径中的 media_type 参数。", retryable=False),
     "MONITOR_EPISODE_MODE_INVALID": _entry(
         "综艺集号策略取值不合法",
-        "可选值为 slot（Emby 槽位编号，推荐综艺）、per_file（每文件顺延）或 per_period（每期同号，默认）。",
+        "可选值为 tmdb_season（TMDB 全季与特别篇精准对齐）、slot（Emby 槽位编号，推荐综艺）、per_file（每文件顺延）或 per_period（每期同号，默认）。",
         retryable=False,
     ),
     "MONITOR_RENUMBER_INVALID": _entry(

@@ -106,11 +106,13 @@ def health_probes(
         if is_control_with_split_playback():
             pb_probe = probe_playback_process(timeout=2.0)
             pb_ok = bool(pb_probe.get("ok"))
+            pb_reachable = bool(pb_probe.get("reachable", pb_ok or isinstance(pb_probe.get("data"), dict)))
             pb_data = pb_probe.get("data") if isinstance(pb_probe.get("data"), dict) else {}
             rp_status = pb_data.get("reverse_proxy") if isinstance(pb_data.get("reverse_proxy"), dict) else {}
             mode_tag = f"双进程隔离 :8001 ({pb_probe.get('latency_ms', 0)}ms)"
         else:
             pb_ok = True
+            pb_reachable = True
             pb_probe = {}
             rp_status = dl2_reverse_proxy.get_reverse_proxy_status()
             mode_tag = "单进程模式"
@@ -131,8 +133,10 @@ def health_probes(
         else:
             rp_note = "可选反代关闭"
         dl_ok = bool(dl2_on and cas_ok and rp_ok and pb_ok)
-        if not pb_ok:
-            dl_msg = f"独立播放进程 :8001 不可达（{pb_probe.get('error') or 'unhealthy'}）· 自研 CAS={'开启' if cas_ok else '关闭'}"
+        if not pb_reachable:
+            dl_msg = f"独立播放进程 :8001 不可达（{pb_probe.get('error') or 'unreachable'}）· 自研 CAS={'开启' if cas_ok else '关闭'}"
+        elif not pb_ok:
+            dl_msg = f"独立播放进程 :8001 异常（{rp_note if not rp_ok else (pb_probe.get('error') or 'unhealthy')}）· 自研 CAS={'开启' if cas_ok else '关闭'}"
         else:
             dl_msg = (
                 f"纯 Python /dl2/ 已就绪（{drive_cnt} 盘 · {mode_tag}）· 自研 CAS 正常 · {rp_note}"

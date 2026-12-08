@@ -1963,11 +1963,29 @@ class SyncExecutor:
                         total = 0
                     if total > 0:
                         bytes_done = 0
+                        started_chunk_ts = _now_ts()
                         last_emit_ts = 0.0
+                        last_log_ts = started_chunk_ts
                         last_pct: float | None = None
+                        last_milestone_bucket = 0
+                        if src.type == "openlist" and dst.type == "local":
+                            dir_verb = "下载"
+                        elif src.type == "local" and dst.type == "openlist":
+                            dir_verb = "上传"
+                        elif src.type == "openlist" and dst.type == "openlist":
+                            dir_verb = "拉取并上传"
+                        else:
+                            dir_verb = "复制"
+
+                        def _fmt_sz(v: int) -> str:
+                            if v < 1024 * 1024:
+                                return f"{v / 1024:.1f}KB"
+                            if v < 1024 * 1024 * 1024:
+                                return f"{v / (1024 * 1024):.1f}MB"
+                            return f"{v / (1024 * 1024 * 1024):.2f}GB"
 
                         def _on_chunk(n: int) -> None:
-                            nonlocal bytes_done, last_emit_ts, last_pct
+                            nonlocal bytes_done, last_emit_ts, last_log_ts, last_pct, last_milestone_bucket
                             try:
                                 bytes_done += int(n or 0)
                             except Exception as chunk_exc:
@@ -1986,7 +2004,15 @@ class SyncExecutor:
                                     return
                             last_emit_ts = now
                             last_pct = float(pct)
-                            push_event("copy", "syncing", path, size=total, message=f"{pct:.1f}%")
+                            elapsed = max(0.05, now - started_chunk_ts)
+                            bps = float(bytes_done) / elapsed
+                            rate_txt = f"{bps / (1024 * 1024):.1f} MB/s" if bps >= 1024 * 1024 else f"{bps / 1024:.1f} KB/s"
+                            push_event("copy", "syncing", path, size=total, message=f"{dir_verb} {pct:.1f}% · {rate_txt}")
+                            bucket = int(pct // 25)
+                            if (bucket > last_milestone_bucket and bucket in (1, 2, 3)) or (now - last_log_ts >= 30.0 and bytes_done > 0):
+                                last_milestone_bucket = max(last_milestone_bucket, bucket)
+                                last_log_ts = now
+                                log.line(f"[{dir_verb}进度] {path} · {pct:.1f}% ({_fmt_sz(bytes_done)}/{_fmt_sz(total)} · {rate_txt})")
 
                         on_chunk = _on_chunk
                     st = self._copy_between(

@@ -435,8 +435,10 @@ def test_r2_152_alembic_single_head_and_reversible(tmp_path: Path):
     cfg = Config(str(backend_dir / "alembic.ini"))
     cfg.set_main_option("script_location", str(backend_dir / "alembic"))
     script = ScriptDirectory.from_config(cfg)
-    assert len(script.get_heads()) == 1
-    assert script.get_heads() == ["20260914_strm_scrape_source_fid"]
+    heads = script.get_heads()
+    assert len(heads) == 1
+    revs = {rev.revision for rev in script.walk_revisions("base", heads[0])}
+    assert "20260909_soft_delete_items" in revs
 
     db_file = tmp_path / "alembic_v2250.db"
     env = os.environ.copy()

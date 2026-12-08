@@ -197,6 +197,7 @@ const {
           <label class="mb-1 block text-[11px] text-[hsl(var(--muted-foreground))]">综艺集号策略</label>
           <select v-model="state.variety_episode_mode" class="field-input !h-9 !text-xs">
             <option value="">跟随全站默认</option>
+            <option value="tmdb_season">TMDB 全季与特别篇精准对齐 (tmdb_season · 推荐大综艺)</option>
             <option value="slot">Emby 槽位编号 (slot · 推荐综艺)</option>
             <option value="per_file">每文件顺延 (per_file)</option>
             <option value="per_period">每期同号 (per_period)</option>
@@ -236,6 +237,14 @@ const {
         <input v-model="state.ignore_extension" type="checkbox" class="h-4 w-4 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]" />
         忽略扩展名（匹配与替换时不把 .mkv / .mp4 算入正则）
       </label>
+    </div>
+
+    <!-- P2-6: 仅配置过滤正则且替换模板为空时明确提示不会触发 TMDB/Guessit 自动重命名 -->
+    <div
+      v-if="state.pattern.trim() && !state.replace.trim()"
+      class="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-300"
+    >
+      ⚠ 当前仅填写了过滤正则（<code class="font-mono">{{ state.pattern.trim() }}</code>）且替换模板为空，系统处于<strong>仅过滤、不改名</strong>模式，<strong>不会触发 TMDB / Guessit 自动重命名</strong>。如需自动规范改名，请补全替换模板或将上方命名方式切回「跟随全站默认 / 单独自定义综艺命名策略」。
     </div>
 
     <!-- 任务级 AI 识别兜底开关（v2.40.0） -->

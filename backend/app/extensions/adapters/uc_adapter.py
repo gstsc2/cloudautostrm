@@ -161,6 +161,8 @@ class UCAdapter(BaseCloudDriveAdapter):
         no_login: bool = False,
     ):
         super().__init__(cookie, index, config=config, no_login=no_login)
+        self.account_name = str(account_name or "").strip()
+        self._account_name = self.account_name
         self.cookie = str(self.config.get("cookie") or "").strip()
         self._cookies_dict: Dict[str, str] = {}
         

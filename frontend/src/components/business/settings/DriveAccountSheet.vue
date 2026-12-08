@@ -10,6 +10,7 @@ import {
   fetchDriveAccountReferences,
   fetchDriveScanProfiles,
   pollPreCreateQrcodeAuth,
+  previewBrowseDriveAccountDirs,
   sendDriveAccountSms,
   startPreCreateQrcodeAuth,
   startPreCreateSmsAuth,
@@ -95,17 +96,105 @@ async function ensureScanProfilesLoaded() {
   }
 }
 
-// v2.41.3: 账号默认业务目录可视化点选器（编辑态直接零风控浏览本账号目录树）
+// v2.41.3 / v2.57.3: 账号默认业务目录可视化点选器（编辑态优先缓存 0 风控，新建扫码/填凭据或改凭据后立刻可实时预览选目录）
 const dirPicker = reactive({
   open: false,
+  mode: 'saved' as 'saved' | 'preview',
   targetField: 'default_transfer_dir' as 'default_transfer_dir' | 'default_library_root',
   loading: false,
-  error: '',
+  fallbackNotice: '',
+  fatalError: '',
   sourceKey: '',
   currentPath: '/',
   items: [] as StorageEntryItem[],
   fromCache: false,
+  truncated: false,
 })
+let dirPickerReqSeq = 0
+
+function closeDirPicker() {
+  dirPickerReqSeq += 1
+  dirPicker.open = false
+  dirPicker.loading = false
+}
+
+const NON_CONNECTION_CONFIG_KEYS = new Set([
+  'default_transfer_dir',
+  'default_library_root',
+  'lsdir_cache_path',
+  'static_lsdir_cache_path',
+  'strm_scan_path',
+  'strm_output_subdir',
+  '302_path',
+  'dl2_weight',
+  'dl2_max_qps',
+  'dl2_daily_redirect_limit',
+  'account_group',
+  'scan_rps',
+  'scan_concurrency',
+  'life_delta_enabled',
+  'life_realtime_enabled',
+  'life_poll_interval',
+  'recycle_enabled',
+  'recycle_keep_days',
+  'recycle_password',
+  'auto_clean_recycle',
+])
+
+function hasEditedConnectionConfig(): boolean {
+  if (!props.editAccount) return false
+  const orig = (props.editAccount.config || {}) as Record<string, any>
+  const cur = (state.configData || {}) as Record<string, any>
+  const allKeys = new Set([...Object.keys(orig), ...Object.keys(cur)])
+  for (const key of allKeys) {
+    if (NON_CONNECTION_CONFIG_KEYS.has(key)) continue
+    const origVal = orig[key] === undefined || orig[key] === null ? '' : String(orig[key]).trim()
+    const curVal = cur[key] === undefined || cur[key] === null ? '' : String(cur[key]).trim()
+    if (curVal !== origVal) return true
+  }
+  return false
+}
+
+function isSuspiciousLocalDrivePath(raw: string): boolean {
+  const text = String(raw || '').trim()
+  if (!text) return false
+  if (/^[A-Za-z]:/.test(text)) return true
+  return /^\/(?:vol\d+|mnt|media\/strm|home|Users|app|var|etc|tmp|opt|srv|root)(?:\/|$)/i.test(text)
+}
+
+const suspiciousLocalDirFields = computed(() => {
+  const hits: string[] = []
+  if (isSuspiciousLocalDrivePath(state.default_transfer_dir)) hits.push('默认转存目录')
+  if (isSuspiciousLocalDrivePath(state.default_library_root)) hits.push('默认媒体库根目录')
+  return hits
+})
+
+const rootSlashDirFields = computed(() => {
+  const hits: string[] = []
+  if (state.default_transfer_dir.trim() === '/') hits.push('默认转存目录')
+  if (state.default_library_root.trim() === '/') hits.push('默认媒体库根目录')
+  return hits
+})
+
+const canBrowseCloudDirs = computed(() =>
+  Boolean(
+    isEditing.value ||
+      qrState.confirmed ||
+      smsState.confirmed ||
+      hasFilledLoginCredentials(state.configData),
+  ),
+)
+
+function buildPreviewBrowseConfig(): Record<string, any> {
+  const cfg = cloneConfig(state.configData)
+  const rawProxy = String(state.proxy_url || '').trim()
+  if (state.clear_proxy) {
+    cfg.proxy_url = ''
+  } else if (rawProxy) {
+    cfg.proxy_url = rawProxy
+  }
+  return cfg
+}
 
 const dirPickerBreadcrumbs = computed(() => {
   const cur = String(dirPicker.currentPath || '/').trim() || '/'
@@ -121,81 +210,166 @@ const dirPickerBreadcrumbs = computed(() => {
 })
 
 async function loadDirPickerPath(path: string, refresh = false) {
-  if (!dirPicker.sourceKey) return
+  if (dirPicker.mode === 'saved' && !dirPicker.sourceKey) return
+  const seq = ++dirPickerReqSeq
   dirPicker.loading = true
-  dirPicker.error = ''
+  dirPicker.fallbackNotice = ''
+  dirPicker.fatalError = ''
+  dirPicker.truncated = false
+  const reqPath = path || '/'
   try {
+    if (dirPicker.mode === 'preview') {
+      const res = await previewBrowseDriveAccountDirs({
+        drive_type: state.drive_type,
+        config: buildPreviewBrowseConfig(),
+        account_id: props.editAccount?.id,
+        path: reqPath,
+      })
+      if (seq !== dirPickerReqSeq || !dirPicker.open) return
+      dirPicker.currentPath = res.path || reqPath
+      dirPicker.items = (res.items || []).map((it) => ({
+        fid: it.fid || '',
+        name: it.name,
+        path: it.path,
+        is_dir: true,
+        size: 0,
+        updated_at: null,
+        children_count: null,
+        from_cache: false,
+      }))
+      dirPicker.fromCache = false
+      dirPicker.truncated = Boolean(res.truncated)
+      return
+    }
     const res = await browseStorageDir({
       source_key: dirPicker.sourceKey,
-      path: path || '/',
+      path: reqPath,
       refresh,
       intent: 'dir_picker',
     })
-    dirPicker.currentPath = res.path || path || '/'
+    if (seq !== dirPickerReqSeq || !dirPicker.open) return
+    dirPicker.currentPath = res.path || reqPath
     dirPicker.items = (res.items || []).filter((it) => it.is_dir)
     dirPicker.fromCache = Boolean(res.from_cache)
   } catch (e: any) {
+    if (seq !== dirPickerReqSeq || !dirPicker.open) return
     const httpStatus = Number(e?.response?.status || 0)
     const errCode = String(e?.response?.data?.code || '')
-    const isNotFound = httpStatus === 404 || /NOT_FOUND|DIR_NOT_FOUND|PATH_NOT_FOUND/i.test(errCode)
-    if (isNotFound && path && path !== '/') {
+    const isNotFound =
+      errCode !== 'DRIVE_ACCOUNT_NOT_FOUND' &&
+      (httpStatus === 404 || /FILE_MANAGER_PATH_NOT_FOUND|DIR_NOT_FOUND|PATH_NOT_FOUND/i.test(errCode))
+    if (isNotFound && reqPath && reqPath !== '/') {
       try {
-        const rootRes = await browseStorageDir({
-          source_key: dirPicker.sourceKey,
-          path: '/',
-          refresh: false,
-          intent: 'dir_picker',
-        })
-        dirPicker.currentPath = rootRes.path || '/'
-        dirPicker.items = (rootRes.items || []).filter((it) => it.is_dir)
-        dirPicker.fromCache = Boolean(rootRes.from_cache)
-        dirPicker.error = `原目录「${path}」不存在，已回退到根目录`
+        if (dirPicker.mode === 'preview') {
+          const rootRes = await previewBrowseDriveAccountDirs({
+            drive_type: state.drive_type,
+            config: buildPreviewBrowseConfig(),
+            account_id: props.editAccount?.id,
+            path: '/',
+          })
+          if (seq !== dirPickerReqSeq || !dirPicker.open) return
+          dirPicker.currentPath = rootRes.path || '/'
+          dirPicker.items = (rootRes.items || []).map((it) => ({
+            fid: it.fid || '',
+            name: it.name,
+            path: it.path,
+            is_dir: true,
+            size: 0,
+            updated_at: null,
+            children_count: null,
+            from_cache: false,
+          }))
+          dirPicker.fromCache = false
+          dirPicker.truncated = Boolean(rootRes.truncated)
+        } else {
+          const rootRes = await browseStorageDir({
+            source_key: dirPicker.sourceKey,
+            path: '/',
+            refresh: false,
+            intent: 'dir_picker',
+          })
+          if (seq !== dirPickerReqSeq || !dirPicker.open) return
+          dirPicker.currentPath = rootRes.path || '/'
+          dirPicker.items = (rootRes.items || []).filter((it) => it.is_dir)
+          dirPicker.fromCache = Boolean(rootRes.from_cache)
+        }
+        dirPicker.fallbackNotice = `原目录「${reqPath}」在云盘中不存在，已回退到根目录，请直接点选正确目录`
         return
-      } catch {
-        // fall through to show error
+      } catch (rootErr: any) {
+        if (seq !== dirPickerReqSeq || !dirPicker.open) return
+        dirPicker.fatalError = extractErrorMessage(rootErr, '读取云盘目录失败')
+        dirPicker.items = []
+        return
       }
     }
-    dirPicker.error = extractErrorMessage(e, '读取云盘目录失败')
+    dirPicker.fatalError = extractErrorMessage(e, '读取云盘目录失败')
     dirPicker.items = []
   } finally {
-    dirPicker.loading = false
+    if (seq === dirPickerReqSeq) {
+      dirPicker.loading = false
+    }
   }
 }
 
 async function openDirPicker(field: 'default_transfer_dir' | 'default_library_root') {
-  if (!props.editAccount?.id) {
-    toast.info('新建账号请先保存登录后再使用目录树点选，现在可直接手动输入路径（如 /转存目录）')
+  if (!canBrowseCloudDirs.value) {
+    toast.info('请先完成下方扫码登录或填写 Cookie / 登录凭据，即可直接点选云盘目录')
     return
   }
+  const rawProxy = String(state.proxy_url || '').trim()
+  if (rawProxy && !state.clear_proxy && !/^(https?|socks5h?|socks4a?):\/\//i.test(rawProxy)) {
+    toast.error('独立出口代理格式无效，仅支持 http://、https://、socks5:// 或 socks5h://')
+    return
+  }
+  const openSeq = ++dirPickerReqSeq
   dirPicker.targetField = field
   dirPicker.open = true
   dirPicker.loading = true
-  dirPicker.error = ''
+  dirPicker.fallbackNotice = ''
+  dirPicker.fatalError = ''
   dirPicker.items = []
-  try {
-    const sources = await fetchStorageSources()
-    const matched = sources.find(
-      (s) => s.storage_kind === 'cloud' && (s.account_id === props.editAccount?.id || s.account_name === props.editAccount?.name),
-    )
-    if (!matched) {
-      dirPicker.sourceKey = ''
-      dirPicker.error = '未找到该账号的存储源，请确认账号已启用并成功探测登录'
-      dirPicker.loading = false
-      return
+  dirPicker.sourceKey = ''
+  dirPicker.fromCache = false
+  dirPicker.truncated = false
+
+  const rawInit = String(state[field] || '/').trim() || '/'
+  const initialPath = isSuspiciousLocalDrivePath(rawInit) ? '/' : rawInit
+  const preferSavedCache =
+    isEditing.value &&
+    !qrState.confirmed &&
+    !smsState.confirmed &&
+    !rawProxy &&
+    !state.clear_proxy &&
+    !hasEditedConnectionConfig()
+
+  if (preferSavedCache && props.editAccount?.id) {
+    try {
+      const sources = await fetchStorageSources()
+      if (openSeq !== dirPickerReqSeq || !dirPicker.open) return
+      const matched = sources.find(
+        (s) => s.storage_kind === 'cloud' && (s.account_id === props.editAccount?.id || s.account_name === props.editAccount?.name),
+      )
+      if (matched) {
+        dirPicker.mode = 'saved'
+        dirPicker.sourceKey = matched.source_key
+        await loadDirPickerPath(initialPath, false)
+        return
+      }
+    } catch {
+      if (openSeq !== dirPickerReqSeq || !dirPicker.open) return
+      // 存储源未就绪时自动回退到实时预览浏览
     }
-    dirPicker.sourceKey = matched.source_key
-    const initialPath = String(state[field] || '/').trim() || '/'
-    await loadDirPickerPath(initialPath, false)
-  } catch (e) {
-    dirPicker.error = extractErrorMessage(e, '加载账号存储源失败')
-    dirPicker.loading = false
   }
+
+  dirPicker.mode = 'preview'
+  await loadDirPickerPath(initialPath, true)
 }
 
 function confirmDirPicker(chosen?: string) {
+  if (dirPicker.loading || dirPicker.fatalError) return
   const val = String(chosen || dirPicker.currentPath || '/').trim()
   state[dirPicker.targetField] = val === '/' ? '/' : val.replace(/\/+$/, '')
-  dirPicker.open = false
+  closeDirPicker()
 }
 
 const filteredDriveTypes = computed(() => {
@@ -1001,6 +1175,9 @@ function toggleSecretField(key: string) {
 function syncState() {
   resetRevealedSecretFields()
   resetInlineQr()
+  closeDirPicker()
+  dirPicker.fallbackNotice = ''
+  dirPicker.fatalError = ''
   renameRefsHint.value = ''
   state.driveKeyword = ''
   if (props.editAccount) {
@@ -1128,6 +1305,8 @@ const CREDENTIAL_FIELD_KEYS = new Set([
   'ssoncookie',
   'refresh_token',
   'access_token',
+  'open_access_token',
+  'open_refresh_token',
   'authorization',
   'token',
   'password',
@@ -1172,7 +1351,7 @@ function handleClose() {
 function handleKeydown(ev: KeyboardEvent) {
   if (!props.open || ev.key !== 'Escape') return
   if (dirPicker.open) {
-    dirPicker.open = false
+    closeDirPicker()
     return
   }
   if (dirtyConfirmOpen.value) {
@@ -1639,15 +1818,16 @@ function handleSubmit() {
                   <div class="flex items-center gap-1.5">
                     <Input
                       v-model="state.default_transfer_dir"
-                      placeholder="例如：/转存目录"
+                      placeholder="例如：/转存目录（登录凭据就绪后可点右侧选目录）"
                       class="h-9 text-xs font-mono"
                     />
                     <Button
-                      v-if="isEditing"
                       type="button"
                       size="sm"
                       variant="outline"
                       class="h-9 shrink-0 px-2.5 text-xs"
+                      :class="!canBrowseCloudDirs ? 'opacity-65' : ''"
+                      :title="canBrowseCloudDirs ? '实时浏览云盘目录并点选' : '请先完成下方扫码登录或填写 Cookie / 凭据'"
                       @click="openDirPicker('default_transfer_dir')"
                     >
                       <FolderOpen class="mr-1 h-3.5 w-3.5" />
@@ -1668,11 +1848,12 @@ function handleSubmit() {
                       class="h-9 text-xs font-mono"
                     />
                     <Button
-                      v-if="isEditing"
                       type="button"
                       size="sm"
                       variant="outline"
                       class="h-9 shrink-0 px-2.5 text-xs"
+                      :class="!canBrowseCloudDirs ? 'opacity-65' : ''"
+                      :title="canBrowseCloudDirs ? '实时浏览云盘目录并点选' : '请先完成下方扫码登录或填写 Cookie / 凭据'"
                       @click="openDirPicker('default_library_root')"
                     >
                       <FolderOpen class="mr-1 h-3.5 w-3.5" />
@@ -1680,9 +1861,23 @@ function handleSubmit() {
                     </Button>
                   </div>
                   <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                    手动整理/监控目标库预设，且未自定义时自动作为静态缓存与 STRM 扫描路径。
+                    手动整理/监控目标库预设，且未自定义时自动作为静态缓存与 STRM 扫描路径；<b>两个目录均留空则仅作 302 播放/辅助号，不参与 STRM 扫盘与生成</b>。
                   </p>
                 </div>
+              </div>
+
+              <div
+                v-if="suspiciousLocalDirFields.length"
+                class="rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+              >
+                ⚠ 检测到「{{ suspiciousLocalDirFields.join('、') }}」疑似填写了 NAS / 本地磁盘路径：此处必须填写<b>网盘内目录</b>，否则扫盘会报目录不存在或转存建错目录；建议直接点击上方「选目录」从云盘真实目录树挑选。
+              </div>
+
+              <div
+                v-if="rootSlashDirFields.length"
+                class="rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+              >
+                ⚠ 「{{ rootSlashDirFields.join('、') }}」当前填写为网盘根目录 <code>/</code>，保存后可能触发整盘扫描（耗时较长且易触发网盘风控）；强烈建议点「选目录」挑选具体子目录（如 <code>/转存</code> 或 <code>/影视</code>），纯 302 播放号直接留空即可。
               </div>
 
               <!-- 实时生效路径预览条 + 高级覆盖冲突一键同步 -->
@@ -1816,10 +2011,28 @@ function handleSubmit() {
 
                 <div
                   v-if="qrState.confirmed"
-                  class="flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-400"
+                  class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-400"
                 >
-                  <CheckCircle2 class="h-4 w-4 shrink-0" />
-                  <span>扫码成功！凭据已自动填入下方配置，补全名称/缓存路径后点击保存即可。</span>
+                  <div class="flex items-center gap-2 min-w-0">
+                    <CheckCircle2 class="h-4 w-4 shrink-0" />
+                    <span>扫码成功！凭据已自动填入，可直接点选云盘目录，补全名称后保存即可。</span>
+                  </div>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      class="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium hover:bg-emerald-500/25 cursor-pointer"
+                      @click="openDirPicker('default_transfer_dir')"
+                    >
+                      选转存目录
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium hover:bg-emerald-500/25 cursor-pointer"
+                      @click="openDirPicker('default_library_root')"
+                    >
+                      选媒体库目录
+                    </button>
+                  </div>
                 </div>
 
                 <div v-else-if="qrState.imageSrc" class="flex flex-col items-center gap-2 pt-1">
@@ -1856,10 +2069,28 @@ function handleSubmit() {
 
                 <div
                   v-if="smsState.confirmed"
-                  class="flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-400"
+                  class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-400"
                 >
-                  <CheckCircle2 class="h-4 w-4 shrink-0" />
-                  <span>短信登录成功！凭据已自动填入下方配置，补全名称/缓存路径后点击保存即可。</span>
+                  <div class="flex items-center gap-2 min-w-0">
+                    <CheckCircle2 class="h-4 w-4 shrink-0" />
+                    <span>短信登录成功！凭据已自动填入，可直接点选云盘目录，补全名称后保存即可。</span>
+                  </div>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      class="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium hover:bg-emerald-500/25 cursor-pointer"
+                      @click="openDirPicker('default_transfer_dir')"
+                    >
+                      选转存目录
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium hover:bg-emerald-500/25 cursor-pointer"
+                      @click="openDirPicker('default_library_root')"
+                    >
+                      选媒体库目录
+                    </button>
+                  </div>
                 </div>
 
                 <div v-else class="space-y-2">
@@ -2476,7 +2707,7 @@ function handleSubmit() {
     <div
       v-if="dirPicker.open"
       class="fixed inset-0 z-[90] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
-      @click.self="dirPicker.open = false"
+      @click.self="closeDirPicker"
     >
       <div class="modal-surface flex max-h-[82dvh] w-full max-w-lg flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
         <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-4 py-3">
@@ -2485,13 +2716,13 @@ function handleSubmit() {
             <h4 class="truncate text-sm font-semibold text-[hsl(var(--foreground))]">
               选择{{ dirPicker.targetField === 'default_transfer_dir' ? '默认转存目录' : '默认媒体库根目录' }}
             </h4>
-            <span v-if="dirPicker.sourceKey" class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
-              {{ dirPicker.fromCache ? '缓存 0 风控' : '实时' }}
+            <span v-if="dirPicker.mode === 'preview' || dirPicker.sourceKey" class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
+              {{ dirPicker.mode === 'preview' ? '实时预览' : (dirPicker.fromCache ? '缓存 0 风控' : '实时') }}
             </span>
           </div>
           <div class="flex items-center gap-1">
             <Button
-              v-if="dirPicker.sourceKey"
+              v-if="dirPicker.mode === 'preview' || dirPicker.sourceKey"
               type="button"
               size="sm"
               variant="ghost"
@@ -2501,7 +2732,7 @@ function handleSubmit() {
             >
               <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': dirPicker.loading }" />
             </Button>
-            <Button type="button" size="sm" variant="ghost" class="h-7 w-7 p-0" @click="dirPicker.open = false">
+            <Button type="button" size="sm" variant="ghost" class="h-7 w-7 p-0" @click="closeDirPicker">
               <X class="h-4 w-4" />
             </Button>
           </div>
@@ -2522,44 +2753,64 @@ function handleSubmit() {
         </div>
 
         <div class="flex-1 overflow-y-auto px-4 py-3 space-y-1.5">
-          <div v-if="dirPicker.error" class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
-            <span>{{ dirPicker.error }}</span>
+          <div v-if="dirPicker.fatalError" class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+            <span>{{ dirPicker.fatalError }}</span>
             <button
-              v-if="/登录|过期|失效|存储源|启用/.test(dirPicker.error)"
+              v-if="/登录|过期|失效|存储源|启用|Cookie|校验|凭据|代理/i.test(dirPicker.fatalError)"
               type="button"
-              class="shrink-0 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold hover:bg-amber-500/25 cursor-pointer"
-              @click="dirPicker.open = false"
+              class="shrink-0 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold hover:bg-rose-500/25 cursor-pointer"
+              @click="closeDirPicker"
             >
               返回重新扫码/填凭据
             </button>
+          </div>
+          <div v-else-if="dirPicker.fallbackNotice" class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+            {{ dirPicker.fallbackNotice }}
           </div>
           <div v-if="dirPicker.loading" class="flex items-center justify-center py-8 text-xs text-[hsl(var(--muted-foreground))]">
             <Loader2 class="mr-2 h-4 w-4 animate-spin" />
             读取目录中…
           </div>
-          <div v-else-if="!dirPicker.items.length" class="py-8 text-center text-xs text-[hsl(var(--muted-foreground))]">
+          <div v-else-if="!dirPicker.fatalError && !dirPicker.items.length" class="py-8 text-center text-xs text-[hsl(var(--muted-foreground))]">
             当前目录下暂无子文件夹，可直接点下方「使用当前目录」
           </div>
-          <button
+          <div
             v-for="item in dirPicker.items"
             :key="item.path"
-            type="button"
-            class="flex w-full items-center justify-between rounded-lg border border-transparent px-3 py-2 text-left text-xs hover:border-[hsl(var(--border))] hover:bg-[hsl(var(--muted)/.45)] cursor-pointer"
-            @click="loadDirPickerPath(item.path, false)"
+            class="flex items-center justify-between gap-2 rounded-lg border border-transparent px-3 py-2 text-xs hover:border-[hsl(var(--border))] hover:bg-[hsl(var(--muted)/.45)]"
           >
-            <span class="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              class="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
+              @click="loadDirPickerPath(item.path, false)"
+            >
               <Folder class="h-4 w-4 shrink-0 text-amber-500" />
               <span class="truncate font-medium text-[hsl(var(--foreground))]">{{ item.name }}</span>
-            </span>
-            <ChevronRight class="h-3.5 w-3.5 shrink-0 text-[hsl(var(--muted-foreground))]" />
-          </button>
+              <ChevronRight class="h-3.5 w-3.5 shrink-0 text-[hsl(var(--muted-foreground))]" />
+            </button>
+            <button
+              type="button"
+              class="shrink-0 rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 py-0.5 text-[11px] font-medium text-[hsl(var(--foreground))] hover:bg-[hsl(var(--primary))] hover:text-[hsl(var(--primary-foreground))] cursor-pointer"
+              @click="confirmDirPicker(item.path)"
+            >
+              选用
+            </button>
+          </div>
+          <div v-if="dirPicker.truncated" class="pt-1 text-center text-[11px] text-[hsl(var(--muted-foreground))]">
+            当前目录子项较多，仅展示前 500 项；可点击子目录逐层进入或手动微调路径
+          </div>
         </div>
 
         <div class="flex items-center justify-between gap-2 border-t border-[hsl(var(--border))] px-4 py-3">
           <span class="truncate font-mono text-xs text-[hsl(var(--muted-foreground))]">{{ dirPicker.currentPath }}</span>
           <div class="flex items-center gap-2 shrink-0">
-            <Button type="button" size="sm" variant="outline" @click="dirPicker.open = false">取消</Button>
-            <Button type="button" size="sm" :disabled="!dirPicker.sourceKey" @click="confirmDirPicker(dirPicker.currentPath)">
+            <Button type="button" size="sm" variant="outline" @click="closeDirPicker">取消</Button>
+            <Button
+              type="button"
+              size="sm"
+              :disabled="dirPicker.loading || Boolean(dirPicker.fatalError) || (dirPicker.mode === 'saved' && !dirPicker.sourceKey)"
+              @click="confirmDirPicker(dirPicker.currentPath)"
+            >
               使用当前目录
             </Button>
           </div>

@@ -757,8 +757,35 @@ class Dl302SyncExecutor:
         done_bytes_base = 0
         last_flush_mono = time.monotonic()
 
-        def _push_native_event(path_rel: str, status: str, size_val: int, done_val: int, msg_text: str | None = None) -> None:
-            ev = {
+        def _fmt_bytes(num: int) -> str:
+            val = max(0, int(num or 0))
+            if val < 1024:
+                return f"{val}B"
+            if val < 1024 * 1024:
+                return f"{val / 1024:.1f}KB"
+            if val < 1024 * 1024 * 1024:
+                return f"{val / (1024 * 1024):.1f}MB"
+            return f"{val / (1024 * 1024 * 1024):.2f}GB"
+
+        def _fmt_speed(num_bytes: int, elapsed_s: float) -> str:
+            if elapsed_s <= 0.05 or num_bytes <= 0:
+                return "-"
+            bps = float(num_bytes) / float(elapsed_s)
+            if bps >= 1024 * 1024:
+                return f"{bps / (1024 * 1024):.1f} MB/s"
+            return f"{bps / 1024:.1f} KB/s"
+
+        def _push_native_event(
+            path_rel: str,
+            status: str,
+            size_val: int,
+            done_val: int,
+            msg_text: str | None = None,
+            *,
+            progress_percent: float | None = None,
+        ) -> None:
+            ev: dict[str, Any] = {
+                "action": "copy",
                 "path": path_rel,
                 "status": status,
                 "size": int(size_val),
@@ -766,20 +793,48 @@ class Dl302SyncExecutor:
                 "message": msg_text,
                 "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             }
+            if progress_percent is not None:
+                ev["progress_percent"] = round(max(0.0, min(100.0, float(progress_percent))), 1)
             self._push_recent_event(stats, ev)
             self._emit_progress(log, stats, event=ev)
 
-        def _flush_monotonic_progress(rel_path: str, file_size: int, uploaded_bytes: int, *, force: bool = False) -> None:
+        def _flush_monotonic_progress(
+            rel_path: str,
+            file_size: int,
+            uploaded_bytes: int,
+            *,
+            file_started_mono: float = 0.0,
+            milestone_state: dict[str, Any] | None = None,
+            force: bool = False,
+        ) -> None:
             nonlocal last_flush_mono
             now_mono = time.monotonic()
-            if not force and (now_mono - last_flush_mono) < 2.0:
+            if not force and (now_mono - last_flush_mono) < 1.5:
                 return
             last_flush_mono = now_mono
-            cur_done = min(int(total_bytes), done_bytes_base + max(0, int(uploaded_bytes))) if total_bytes else (done_bytes_base + max(0, int(uploaded_bytes)))
+            up_val = max(0, int(uploaded_bytes or 0))
+            cur_done = min(int(total_bytes), done_bytes_base + up_val) if total_bytes else (done_bytes_base + up_val)
             # D-45 验收红线：done_bytes 严格单调不减
             stats["done_bytes"] = max(int(stats.get("done_bytes", 0) or 0), cur_done)
-            persist_execution_state(stats_payload=stats, message=f"copying:{rel_path}")
-            self._emit_progress(log, stats)
+            pct = (float(up_val) * 100.0 / float(file_size)) if file_size > 0 else 0.0
+            pct = max(0.0, min(100.0, pct))
+            elapsed_s = max(0.01, now_mono - file_started_mono) if file_started_mono > 0 else 0.0
+            speed_txt = _fmt_speed(up_val, elapsed_s)
+            live_msg = (
+                f"下载并流式上传 {pct:.1f}% · {speed_txt}"
+                if file_size > 0
+                else f"流式传输 {_fmt_bytes(up_val)} · {speed_txt}"
+            )
+            if isinstance(milestone_state, dict) and file_size > 0:
+                bucket = int(pct // 25)
+                last_bucket = int(milestone_state.get("bucket", 0))
+                last_log_mono = float(milestone_state.get("log_mono", file_started_mono))
+                if (bucket > last_bucket and bucket in (1, 2, 3)) or (now_mono - last_log_mono >= 30.0 and up_val > 0):
+                    milestone_state["bucket"] = max(last_bucket, bucket)
+                    milestone_state["log_mono"] = now_mono
+                    log.line(f"[传输进度] {rel_path} · {pct:.1f}% ({_fmt_bytes(up_val)}/{_fmt_bytes(file_size)} · {speed_txt})")
+            _push_native_event(rel_path, "syncing", file_size, up_val, live_msg, progress_percent=pct if file_size > 0 else None)
+            persist_execution_state(stats_payload=stats, message=f"copying:{rel_path} ({pct:.0f}%)")
 
         for item in files:
             if cancel_checker.is_cancelled():
@@ -797,8 +852,11 @@ class Dl302SyncExecutor:
             full_dst = library_migrate._clean(f"{dst_dir}/{file_name}")
             apply_wash = force_wash and _is_video_filename(orig_file_name)
             wash_pad = (b"\x00" * 16 + os.urandom(16)) if apply_wash else b""
+            file_started_mono = time.monotonic()
+            file_milestone: dict[str, Any] = {"bucket": 0, "log_mono": file_started_mono}
 
-            _push_native_event(rel, "running", size, 0, "开始同步")
+            log.line(f"[开始传输] {rel} ({_fmt_bytes(size)}) · {source.drive_type} → {target.drive_type}")
+            _push_native_event(rel, "syncing", size, 0, "检查目录/秒传预检...", progress_percent=0.0 if size > 0 else None)
             try:
                 already_exists = False
                 with acquire_account_write(
@@ -824,13 +882,21 @@ class Dl302SyncExecutor:
                     stats["done_bytes"] = max(int(stats.get("done_bytes", 0) or 0), done_bytes_base)
                     item_records.append(SimpleNamespace(path=rel, dst_path=full_dst, status="skipped", size=size, done_bytes=size, message="已存在跳过"))
                     _push_native_event(rel, "skipped", size, size, "已存在跳过")
+                    log.line(f"[已存在跳过] {rel} ({_fmt_bytes(size)})")
                     persist_execution_state(stats_payload=stats)
                     continue
 
-                def _on_upload_progress(uploaded: int, _expected: int, _rel: str = rel, _sz: int = size) -> None:
+                def _on_upload_progress(
+                    uploaded: int,
+                    _expected: int,
+                    _rel: str = rel,
+                    _sz: int = size,
+                    _st: float = file_started_mono,
+                    _ms: dict[str, Any] = file_milestone,
+                ) -> None:
                     if cancel_checker.is_cancelled():
                         cancel_event.set()
-                    _flush_monotonic_progress(_rel, _sz, uploaded, force=False)
+                    _flush_monotonic_progress(_rel, _sz, uploaded, file_started_mono=_st, milestone_state=_ms, force=False)
 
                 if target.drive_type == "115":
                     open_resps: list[Any] = []
@@ -1004,14 +1070,20 @@ class Dl302SyncExecutor:
                             log.line(f"[删源警告] {rel} 上传成功但删除源文件失败：{del_exc}")
                             ok_msg_parts.append("删源失败")
 
-                ok_msg = " · ".join(ok_msg_parts)
+                file_elapsed = max(0.01, time.monotonic() - file_started_mono)
+                speed_summary = (
+                    "秒传完成"
+                    if (size >= 50 * 1024 * 1024 and file_elapsed < 1.5 and not apply_wash)
+                    else f"耗时 {file_elapsed:.1f}s · 均速 {_fmt_speed(size, file_elapsed)}"
+                )
+                ok_msg = " · ".join(ok_msg_parts + [speed_summary])
                 stats["done_files"] = int(stats.get("done_files", 0)) + 1
                 stats["copied_files"] = int(stats.get("copied_files", 0)) + 1
                 done_bytes_base += size
                 stats["done_bytes"] = max(int(stats.get("done_bytes", 0) or 0), done_bytes_base)
                 item_records.append(SimpleNamespace(path=rel, dst_path=full_dst, status="done", size=size, done_bytes=size, message=ok_msg))
-                _push_native_event(rel, "copied", size, size, ok_msg)
-                log.line(f"已同步: {rel} ({size} bytes) [{ok_msg}]")
+                _push_native_event(rel, "success", size, size, ok_msg, progress_percent=100.0)
+                log.line(f"[同步完成] {rel} ({_fmt_bytes(size)} · {speed_summary}) [{ok_msg}]")
             except (
                 cloud189_upload.Cloud189UploadCancelled,
                 cloud115_upload.Cloud115UploadCancelled,

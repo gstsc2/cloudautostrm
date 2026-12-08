@@ -133,7 +133,7 @@ def test_pan123_sms_login_and_download_info():
             "_request",
             return_value={"code": 0, "data": {"DownloadUrl": f"https://d.123pan.com/dl?params={b64_params}"}},
         ),
-        patch("app.extensions.adapters.pan123_adapter.requests.get", return_value=fake_probe),
+        patch.object(adapter._session, "get", return_value=fake_probe),
     ):
         final_url = adapter.get_download_url_by_fid("987654", file_meta={"file_name": "movie.mkv", "size": 1024})
         assert final_url == "https://edge-cdn.123pan.com/final/movie.mkv"

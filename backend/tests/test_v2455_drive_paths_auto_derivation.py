@@ -1,11 +1,40 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import sys
 
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import NullPool
+
+from app.db import session as db_session_mod
+from app.db.base import Base
 from app.db.session import SessionLocal
 from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.models.drive_account import DriveAccount
 from app.services import dl302_settings
+from app.services.background_jobs import background_job_manager
+
+
+@pytest.fixture(autouse=True)
+def _isolate_v2455_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    eng = create_engine(
+        f"sqlite:///{(tmp_path / 'v2455.db').as_posix()}",
+        connect_args={"check_same_thread": False},
+        poolclass=NullPool,
+        future=True,
+    )
+    Base.metadata.create_all(eng)
+    LocalSess = sessionmaker(bind=eng, autoflush=False, future=True)
+    monkeypatch.setattr(sys.modules[__name__], "SessionLocal", LocalSess)
+    monkeypatch.setattr(db_session_mod, "SessionLocal", LocalSess)
+    try:
+        yield
+    finally:
+        background_job_manager.wait_idle(timeout_seconds=5.0, include_ephemeral=True)
+        eng.dispose()
 
 
 def _make_account(drive_type: str, cfg: dict[str, object], name: str = "test_acc") -> DriveAccount:

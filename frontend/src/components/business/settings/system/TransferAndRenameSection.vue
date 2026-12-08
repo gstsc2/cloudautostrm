@@ -778,6 +778,7 @@ onMounted(() => void loadPolicies())
                 class="mt-1 h-9 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs"
               >
                 <option value="per_period">按期数编集（第3期上/下 → S01E03 - 上 / 下，适合 Emby 合并）</option>
+                <option value="tmdb_season">TMDB 全季与特别篇精准对齐（正片归 Season XX、纯享/加更归 Season 00 绝对集号）</option>
                 <option value="slot">4 位槽位独立编集（先导 S01E0001，第3期上 S01E0301，第3期下 S01E0310）</option>
                 <option value="per_file">按文件顺序递增（S01E01, S01E02...）</option>
               </select>

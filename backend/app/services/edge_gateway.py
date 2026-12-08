@@ -1945,6 +1945,25 @@ def _drain_coalesced_edge_invalidation(batch_key: tuple[str, str, int, bool]) ->
                     _WEBHOOK_PENDING_SCHEDULED.discard(batch_key)
 
 
+def _is_static_pool_session_local() -> bool:
+    """检测当前默认 SessionLocal 是否绑定单连接 StaticPool（常见于内存 SQLite 单测）。"""
+    try:
+        from sqlalchemy.pool import StaticPool
+
+        from app.db import session as db_session_mod
+
+        factory = getattr(db_session_mod, "SessionLocal", None)
+        bind = getattr(factory, "bind", None)
+        if bind is None:
+            kw = getattr(factory, "kw", None)
+            if isinstance(kw, dict):
+                bind = kw.get("bind")
+        return isinstance(getattr(bind, "pool", None), StaticPool)
+    except Exception as exc:
+        logger.debug("static pool detection skipped err=%s", exc)
+        return False
+
+
 def schedule_edge_invalidation(
     *,
     event: str = "path_mutated",
@@ -1990,6 +2009,12 @@ def schedule_edge_invalidation(
             should_submit = True
 
     if not should_submit:
+        return
+    if _is_static_pool_session_local():
+        try:
+            _drain_coalesced_edge_invalidation(batch_key)
+        except Exception as exc:
+            logger.debug("edge webhook inline drain skipped err=%s", exc)
         return
     try:
         from app.services.background_jobs import background_job_manager

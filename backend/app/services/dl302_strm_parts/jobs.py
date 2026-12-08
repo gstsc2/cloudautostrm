@@ -93,8 +93,11 @@ def list_strm_scan_checkpoints(db: Session) -> list[dict[str, Any]]:
     from app.services.drive_account_lsdir_static_state import get_lsdir_checkpoint_summary
 
     running_ids = get_running_scan_account_ids()
+    config = _facade().load_effective_strm_config(db)
     items: list[dict[str, Any]] = []
     for acc in _facade().list_strm_source_accounts(db):
+        if not _facade().list_account_strm_sources(config, acc):
+            continue
         acc_id = int(acc.id)
         if acc_id in running_ids:
             # v2.46.2: 正在后台活跃扫盘的账号绝不误报为“中断断点”，由 running_scans 通道展示实时进度
@@ -374,7 +377,11 @@ def get_active_strm_sync_job(db: Session) -> dict[str, Any]:
         if ordered:
             latest = _public_strm_sync_job(ordered[0])
 
-    source_accounts = _facade().list_strm_source_accounts(db)
+    config = _facade().load_effective_strm_config(db)
+    source_accounts = [
+        a for a in _facade().list_strm_source_accounts(db)
+        if _facade().list_account_strm_sources(config, a)
+    ]
     checkpoints = list_strm_scan_checkpoints(db)
     accounts_meta = [
         {
@@ -447,9 +454,74 @@ def submit_strm_sync_job(
             "ok": False,
             "mode": sync_mode,
             "reason": "strm_disabled",
-            "message": "STRM 未启用，请先开启「开启生成 STRM」并保存",
+            "message": "STRM 已被环境变量 STRM_ENABLED=0 应急关闭",
         }
-    prefix_url = _facade().ensure_strm_prefix_url(db, request, persist_if_empty=True) or str(config.get("strm_prefix_url") or "").strip()
+
+    root_dir = str(config.get("strm_root_dir") or "/strm")
+    root_lock_key = _facade()._strm_root_lock_key(root_dir)
+    # 已有同 root 同步运行中时优先复用/互斥拦截（只读不写库）
+    with _STRM_SYNC_JOBS_LOCK:
+        with _facade()._strm_sync_guard_lock:
+            for existing in _STRM_SYNC_JOBS.values():
+                if not existing.get("finished") and str(existing.get("root_lock_key") or root_lock_key) == root_lock_key:
+                    return {
+                        "ok": True,
+                        "reused": True,
+                        "async": True,
+                        **_public_strm_sync_job(existing),
+                    }
+            if root_lock_key in _facade()._active_strm_sync_keys:
+                return {
+                    "ok": False,
+                    "mode": sync_mode,
+                    "reason": "sync_already_running",
+                    "message": "已有 STRM 同步任务正在运行，请稍后再试",
+                }
+
+    all_accounts = _facade().list_strm_source_accounts(db)
+    if account_ids:
+        id_set = {int(i) for i in account_ids}
+        selected_accounts = [a for a in all_accounts if int(a.id) in id_set]
+    else:
+        selected_accounts = list(all_accounts)
+
+    # 仅保留已配置默认媒体库/STRM 扫描目录的账号；未填目录的纯播放号自动跳过，绝不扫根目录 "/"
+    ready_accounts = [
+        a for a in selected_accounts
+        if _facade().list_account_strm_sources(config, a, include_staging=bool(include_staging))
+    ]
+    selected_ids = [int(a.id) for a in ready_accounts]
+    runner_account_ids = list(selected_ids) if account_ids else None
+
+    # 前置校验扫描路径（不空跑 0 文件任务，且不在缺路径/0 账号/dry_run 时提前落盘前缀 URL）
+    has_ready_accounts = bool(ready_accounts)
+    if selected_accounts and not has_ready_accounts:
+        return {
+            "ok": False,
+            "mode": sync_mode,
+            "reason": "no_scan_path",
+            "message": "所选网盘账号均未配置默认媒体库/STRM 扫描路径（纯播放号自动跳过），请先前往「网盘账号」配置扫描目录",
+        }
+    if not selected_accounts and bool(refresh_first):
+        return {
+            "ok": False,
+            "mode": sync_mode,
+            "reason": "no_scan_path",
+            "message": "当前没有已启用的网盘账号，请先前往「网盘账号」绑定网盘并配置 STRM 扫描路径",
+        }
+
+    allow_persist_prefix = bool(has_ready_accounts and not dry_run)
+    # R-M1: 首次预演（dry_run=True 且已配扫描路径、库内前缀仍空）允许用内存派生前缀而不写库，并透传给后台 _runner
+    derived_preview_prefix = (
+        str(_facade().derive_request_prefix_url(request) or "").strip()
+        if (dry_run and has_ready_accounts)
+        else ""
+    )
+    prefix_url = (
+        _facade().ensure_strm_prefix_url(db, request, persist_if_empty=allow_persist_prefix)
+        or str(config.get("strm_prefix_url") or "").strip()
+        or derived_preview_prefix
+    )
     if not prefix_url:
         return {
             "ok": False,
@@ -457,16 +529,6 @@ def submit_strm_sync_job(
             "reason": "no_prefix_url",
             "message": "STRM 前缀 URL 为空，无法同步",
         }
-
-    root_dir = str(config.get("strm_root_dir") or "/strm")
-    root_lock_key = _facade()._strm_root_lock_key(root_dir)
-
-    all_accounts = _facade().list_strm_source_accounts(db)
-    if account_ids:
-        id_set = {int(i) for i in account_ids}
-        selected_ids = [int(a.id) for a in all_accounts if int(a.id) in id_set]
-    else:
-        selected_ids = [int(a.id) for a in all_accounts]
 
     # v2.46.2: 若所选账号已全部在后台扫盘中，直接友好返回而非卡住 60s 等待锁超时
     if bool(refresh_first) and selected_ids:
@@ -570,7 +632,7 @@ def submit_strm_sync_job(
                     bg_db,
                     request=None,
                     mode=sync_mode,
-                    account_ids=selected_ids or None,
+                    account_ids=runner_account_ids,
                     dry_run=bool(dry_run),
                     prune_orphans=bool(prune_orphans),
                     refresh_first=bool(refresh_first),
@@ -582,6 +644,7 @@ def submit_strm_sync_job(
                     progress_cb=_on_progress,
                     cancel_event=cancel_event,
                     _lock_preacquired=True,
+                    preview_prefix_url=prefix_url,
                 )
                 bg_db.commit()
             is_paused = bool(res.get("paused"))
@@ -673,7 +736,7 @@ def submit_strm_rebuild_job(
     *,
     trigger: str = "config_update",
     persist_prefix_if_empty: bool = True,
-) -> str:
+) -> str | None:
     """提交 0-API 后台存量 .strm 重写作业（供 STRM 设置保存后前端展示实时进度条与完成通知，支持快速连改合并重跑）。"""
     global _ACTIVE_CONFIG_REBUILD_JOB_ID, _ACTIVE_CONFIG_REBUILD_PENDING
     from app.db.session import SessionLocal
@@ -681,7 +744,16 @@ def submit_strm_rebuild_job(
 
     cfg = _facade().load_effective_strm_config(db)
     root_lock_key = _facade()._strm_root_lock_key(str(cfg.get("strm_root_dir") or "/strm"))
-    accounts = _facade().list_strm_source_accounts(db)
+    accounts = [
+        a for a in _facade().list_strm_source_accounts(db)
+        if _facade().list_account_strm_sources(cfg, a)
+    ]
+    if not accounts:
+        logger.info(
+            "submit_strm_rebuild_job skipped: no enabled account with configured STRM scan path (trigger=%s)",
+            trigger,
+        )
+        return None
     selected_ids = [int(a.id) for a in accounts]
     try:
         est_total = max(0, int(estimate_strm_candidate_count(db, accounts) or 0))

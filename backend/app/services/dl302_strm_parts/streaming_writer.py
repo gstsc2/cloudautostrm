@@ -690,6 +690,7 @@ def write_strm_files_streaming(
     dry_run: bool = False,
     protected_keys: set[str] | None = None,
     prune_predicate: Any = None,
+    prefix_url: str = "",
     progress_cb: Callable[[int, int, str], None] | None = None,
     heartbeat_cb: Callable[[int], None] | None = None,
     post_stream_safety_cb: Callable[[], tuple[bool, Any]] | None = None,
@@ -712,7 +713,8 @@ def write_strm_files_streaming(
     manifest_path = root / f"{strm._MANIFEST_PREFIX}{norm_mode}.json"
     hashes_path = root / f"{strm._HASHES_PREFIX}{norm_mode}.json"
 
-    previous_files = set(strm._load_manifest(manifest_path))
+    has_valid_manifest, loaded_manifest = strm._load_manifest_with_state(manifest_path)
+    previous_files = set(loaded_manifest)
     previous_hashes = strm._load_hashes_manifest(hashes_path)
 
     eff_workers = resolve_strm_write_workers(max_workers)
@@ -847,6 +849,26 @@ def write_strm_files_streaming(
         eff_prune = bool(eff_prune)
 
     # Phase B: 孤儿检测与安全清理（顺序执行以保证同目录 sidecar 与空父目录清理完全确定性）
+    # STAGING-B1 & STAGING-B2 写盘引擎纵深防误删不变量：
+    # 1. 首次运行（本地无有效历史 manifest，无论本轮生成 0 条还是 >=1 条）强制降级 eff_prune=False，
+    #    仅落盘本轮新生成的 .strm 并建立首份 manifest，绝不清扫外部已有 /strm 目录。
+    # 2. 即使存在历史 manifest，若本轮生成 0 条且历史 manifest 也为空，同样禁用清理。
+    writer_prune_downgraded_reason: str | None = None
+    if eff_prune and not has_valid_manifest:
+        eff_prune = False
+        writer_prune_downgraded_reason = "first_sync_no_manifest"
+        logger.warning(
+            "STRM 写盘纵深守卫触发：首次运行尚无有效历史 manifest（generated=%d），已强制禁用孤儿清理以保护外部目录 root=%s",
+            len(current_hashes),
+            root,
+        )
+    elif eff_prune and len(current_hashes) == 0 and len(previous_files) == 0:
+        eff_prune = False
+        writer_prune_downgraded_reason = "empty_output_no_previous_manifest"
+        logger.warning(
+            "STRM 写盘纵深守卫触发：本轮生成 0 条且历史 manifest 为空，已强制禁用孤儿清理以保护外部目录 root=%s",
+            root,
+        )
     disk_strm_files: set[str] = set()
     if eff_prune and not eff_merge and root.exists():
         disk_strm_files = strm._iter_disk_strm_rel_paths(root)
@@ -856,13 +878,26 @@ def write_strm_files_streaming(
     raw_orphans = sorted((previous_files | disk_strm_files) - current_keys_view - protected_set)
     orphan_candidates: list[str] = []
     protected_skipped = 0
+    skipped_unmanaged_external = 0
     for rel_candidate in raw_orphans:
+        # STAGING-B2 规则 2：未纳入历史 manifest 的磁盘 .strm 必须读取首行并校验本系统 /dl2/ 归属，
+        # 外部第三方（OpenList/CD2/CMS/外部 HTTP/本地挂载）生成的 .strm 一律保护跳过、绝不误删。
+        if rel_candidate not in previous_files:
+            if not strm._is_owned_unmanaged_strm_file(root, rel_candidate, prefix_url=prefix_url):
+                skipped_unmanaged_external += 1
+                continue
         if callable(eff_predicate):
             cand_target = (root / Path(rel_candidate)).resolve()
             if not eff_predicate(rel_candidate, cand_target):
                 protected_skipped += 1
                 continue
         orphan_candidates.append(rel_candidate)
+    if skipped_unmanaged_external > 0:
+        logger.info(
+            "STRM 孤儿清理已保护跳过 %d 个外部未纳管 .strm（非本系统 /dl2/ 归属） root=%s",
+            skipped_unmanaged_external,
+            root,
+        )
 
     removed_files = 0
     removed_sidecars = 0
@@ -904,7 +939,7 @@ def write_strm_files_streaming(
 
     final_manifest = sorted(final_manifest_keys)
 
-    if not dry_run:
+    if not dry_run and (bool(final_manifest) or has_valid_manifest):
         _atomic_write_text(
             manifest_path,
             json.dumps(final_manifest, ensure_ascii=False, separators=(",", ":")),
@@ -938,6 +973,8 @@ def write_strm_files_streaming(
         "unchanged_files": unchanged_files,
         "skipped_os_errors": skipped_os_errors,
         "skipped_orphans": (0 if eff_prune else len(orphan_candidates)) + protected_skipped,
+        "skipped_unmanaged_external": skipped_unmanaged_external,
+        "prune_downgraded_reason": writer_prune_downgraded_reason,
         "pruned_paths": pruned_paths[:50],
         "changed_urls": changed_urls,
         "all_urls": all_urls,

@@ -13,6 +13,33 @@ export async function fetchCloud189Families(accountId: number) {
   return data.items || []
 }
 
+export interface DriveAccountPreviewBrowseItem {
+  fid: string
+  name: string
+  path: string
+  is_dir: boolean
+}
+
+export interface DriveAccountPreviewBrowseResult {
+  path: string
+  breadcrumbs: Array<{ name: string; path: string }>
+  items: DriveAccountPreviewBrowseItem[]
+  truncated: boolean
+}
+
+export async function previewBrowseDriveAccountDirs(payload: {
+  drive_type: string
+  config?: Record<string, any>
+  cookie?: string
+  account_id?: number
+  path?: string
+}) {
+  const { data } = await http.post<DriveAccountPreviewBrowseResult>('/drive-accounts/preview-browse', payload, {
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return data
+}
+
 export async function fetchDriveTypes() {
   const { data } = await http.get<DriveTypeItem[]>('/drive-accounts/types')
   return data

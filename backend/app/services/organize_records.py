@@ -1025,6 +1025,32 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
             }
         )
 
+    # 人工逐条确认/微调季集覆写映射（按规范化 origin_path 索引，支持手动整理预览中一键采纳或手填 S/E）
+    item_overrides_map: dict[str, dict[str, Any]] = {}
+    for raw_ov in list(payload.get("item_overrides") or []):
+        if not isinstance(raw_ov, dict):
+            continue
+        ov_path = _norm_path(raw_ov.get("origin_path") or "")
+        if not ov_path:
+            continue
+        ov_s_raw = raw_ov.get("season")
+        ov_e_raw = raw_ov.get("episode")
+        try:
+            ov_s = int(ov_s_raw) if ov_s_raw not in (None, "") else None
+            ov_e = int(ov_e_raw) if ov_e_raw not in (None, "") else None
+        except (TypeError, ValueError) as exc:
+            logger.debug("skip invalid manual item_override for %s: %s", ov_path, exc)
+            continue
+        if ov_s is not None and not (0 <= ov_s <= 99):
+            continue
+        if ov_e is not None and not (1 <= ov_e <= 9999):
+            continue
+        item_overrides_map[ov_path] = {
+            "confirm": bool(raw_ov.get("confirm", True)),
+            "season": ov_s,
+            "episode": ov_e,
+        }
+
     # 综艺/TMDB全季整组编集覆写（date_seq / slot / tmdb_season / keep_name + 加更/先导去向）
     if variety_mode in ("date_seq", "slot", "tmdb_season", "keep_name") and planned:
         first_cat = eff_category_by_idx.get(0, "")
@@ -1039,6 +1065,7 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
             folder_name_map=folder_name_map,
             tmdb_id_override=int(tmdb_id_override) if tmdb_id_override not in (None, "") else None,
             plan_warnings=plan_warnings,
+            item_overrides_map=item_overrides_map,
         )
 
     # 最终统一碰撞检测（确保综艺/TMDB全季覆写后的路径也做撞名校验）
@@ -1053,9 +1080,16 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
         if dst_path.lower() in seen_targets:
             conflict = True
             conflict_reason = "本批次目标路径撞名"
-        elif storage_kind == "local" and dst_path != origin_path and os.path.exists(dst_path):
-            conflict = True
-            conflict_reason = "目标位置已存在同名文件"
+        elif storage_kind == "local" and dst_path != origin_path:
+            try:
+                validate_local_organize_path(dst_path, field_name="target_path")
+                dst_exists = os.path.exists(dst_path)
+            except Exception as exc:
+                logger.debug("preview local path guard skipped exists probe for %s: %s", dst_path, exc)
+                dst_exists = False
+            if dst_exists:
+                conflict = True
+                conflict_reason = "目标位置已存在同名文件"
         seen_targets.add(dst_path.lower())
         row["conflict"] = conflict
         row["conflict_reason"] = conflict_reason

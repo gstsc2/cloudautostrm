@@ -275,7 +275,7 @@ export type OrganizeTaskPayload = {
   enabled: boolean
 }
 
-export type VarietyEpisodeMode = 'per_period' | 'per_file' | 'slot'
+export type VarietyEpisodeMode = 'per_period' | 'per_file' | 'slot' | 'tmdb_season'
 
 export type VarietyExtraPolicy = 'same_season' | 'season00' | 'exclude'
 

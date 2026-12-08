@@ -328,9 +328,9 @@ def build_tool_specs() -> list[AgentToolSpec]:
                             "include_variety": {"type": "boolean", "default": False, "description": "是否包含综艺目录（开启并同时 do_rename=true 时支持按发布时间顺序或槽位独立重命名，不折叠上下/加更）"},
                             "variety_mode": {
                                 "type": "string",
-                                "enum": ["auto", "date_seq", "slot", "keep_name"],
+                                "enum": ["auto", "date_seq", "slot", "tmdb_season", "keep_name"],
                                 "default": "auto",
-                                "description": "综艺改名模式：date_seq=按发布时间与期号顺序独立编集（SxxE01..E0N 保留日期/期号/分段/加更标签，推荐），slot=Emby 槽位编号，keep_name=仅移目录保留原文件名",
+                                "description": "综艺改名模式：date_seq=按发布时间与期号顺序独立编集（SxxE01..E0N 保留日期/期号/分段/加更标签，推荐），slot=Emby 槽位编号，tmdb_season=按 TMDB 全季与 Season 0 特别篇精准对齐绝对集号，keep_name=仅移目录保留原文件名",
                             },
                             "variety_extra_policy": {
                                 "type": "string",

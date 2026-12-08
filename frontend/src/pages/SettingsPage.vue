@@ -494,12 +494,12 @@ const matchedShortcuts = computed(() => {
     />
 
     <!-- Preset A：MP v2 风格顶部横排 8 Tab + 右侧「搜设置项」直达搜索（悬浮白卡强化视觉层级） -->
-    <div class="sticky top-0 z-20 shrink-0 bg-[hsl(var(--background)/0.86)] backdrop-blur-md">
+    <div class="shrink-0 bg-[hsl(var(--background)/0.86)] backdrop-blur-md lg:sticky lg:top-0 lg:z-20">
       <div class="mx-auto w-full max-w-[1440px] px-4 pt-3 pb-2 sm:px-6">
         <div class="flex flex-col gap-2 rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2 shadow-sm lg:flex-row lg:items-center lg:justify-between">
-        <!-- 横排 8 Tab（宽屏自适应换行防裁切，移动端横向滚动） -->
+        <!-- 横排 8 Tab（全断点自适应换行防裁切，避免平板/窄屏静默截断末项） -->
         <nav
-          class="flex items-center gap-1 overflow-x-auto pb-0.5 lg:flex-wrap lg:overflow-visible lg:pb-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          class="flex min-w-0 flex-1 flex-wrap items-center gap-1"
           aria-label="系统设置分区"
         >
           <button

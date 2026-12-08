@@ -57,7 +57,7 @@ def test_prefix_audit_single_flight_ttl_and_sampling(monkeypatch, tmp_path):
     monkeypatch.setattr("app.db.session.SessionLocal", lambda: _DummySession())
     monkeypatch.setattr(strm_mod, "load_effective_strm_config", lambda db, **kw: {"strm_root_dir": "/nonexistent"})
 
-    def _fake_impl(config, *, root_dir, max_files):
+    def _fake_impl(config, *, root_dir, max_files, **_kw):
         calls["n"] += 1
         gate.wait(timeout=2.0)
         return {"total_files": 1, "entries": [], "mismatch": False, "truncated": False}

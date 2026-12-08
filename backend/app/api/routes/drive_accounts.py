@@ -22,6 +22,8 @@ from app.schemas.drive_account import (
     DriveAccountLsdirCacheStatusListOut,
     DriveAccountLsdirCacheStatusOut,
     DriveAccountOut,
+    DriveAccountPreviewBrowseIn,
+    DriveAccountPreviewBrowseOut,
     DriveAccountStatusIn,
     DriveAccountUpdateIn,
     DriveTypeOut,
@@ -53,6 +55,7 @@ from app.services.drive_accounts import (
     list_drive_accounts,
     merge_runtime_account_config,
     normalize_api_datetime,
+    preview_browse_drive_account_dirs,
     probe_drive_account,
     refresh_drive_account_profiles,
     resolve_drive_account_config,
@@ -75,10 +78,7 @@ from app.services.dl302_settings import (
     extract_dl302_cache_base_path,
     extract_dl302_cache_base_paths,
     extract_dl302_static_cache_base_path,
-    get_or_create_dl302_setting,
-    load_dl302_config,
 )
-from app.services.dl302_strm import ensure_strm_prefix_url
 from app.services.drive_account_signin_jobs import get_drive_account_signin_job, submit_drive_account_signin_job
 from app.thirdparty.dl302_grpc_client import reload_dl302
 
@@ -842,6 +842,18 @@ def get_drive_scan_profiles():
     return {"profiles": list_drive_scan_profiles()}
 
 
+@router.post('/preview-browse', response_model=DriveAccountPreviewBrowseOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
+def post_preview_browse_drive_account_dirs(payload: DriveAccountPreviewBrowseIn):
+    """新建/编辑账号保存前，直接用当前表单凭据实时浏览一级云盘目录（不落库、零长 DB 会话、经独立代理 SSRF 校验）。"""
+    return preview_browse_drive_account_dirs(
+        drive_type=payload.drive_type,
+        config=payload.config,
+        cookie=payload.cookie,
+        account_id=payload.account_id,
+        path=payload.path,
+    )
+
+
 @router.get('/probe/scheduler', response_model=DriveAccountProbeSchedulerSettingOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_READ))])
 def get_drive_account_probe_scheduler_setting(db: Session = Depends(get_db)):
     setting = get_or_create_drive_account_probe_scheduler_setting(db)
@@ -1091,9 +1103,6 @@ def post_account_lsdir_cache_refresh(
     static_base_path = extract_dl302_static_cache_base_path(account)
     if not base_path and not static_base_path:
         raise bad_request("DRIVE_ACCOUNT_302_PATH_REQUIRED", "当前账号未配置缓存路径")
-    dl302_config = load_dl302_config(get_or_create_dl302_setting(db))
-    if bool(dl302_config.get("strm_enabled")):
-        ensure_strm_prefix_url(db, request, persist_if_empty=True)
     result = rebuild_drive_account_lsdir_cache_for_current_302_path(
         int(account_id),
         source="api.drive_accounts.lsdir_cache_refresh",

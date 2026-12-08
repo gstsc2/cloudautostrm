@@ -5,19 +5,52 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import inspect
 from pathlib import Path
+import sys
 import threading
 import time
 from typing import Any
 
-from sqlalchemy import select
+import pytest
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import NullPool
 
+from app.db import session as db_session_mod
+from app.db.base import Base
 from app.db.session import SessionLocal
 from app.models.dl302_setting import DL302Setting
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.monitor_file_record import MonitorFileRecord
 from app.models.monitor_source import MonitorSource
+from app.services.background_jobs import background_job_manager
 from app.services.drive_account_lsdir_cache import upsert_drive_account_lsdir_items
+
+
+@pytest.fixture(autouse=True)
+def _isolate_v2480_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from app.services.monitor_organize import internal_hook, local_watcher, runner
+
+    eng = create_engine(
+        f"sqlite:///{(tmp_path / 'v2480.db').as_posix()}",
+        connect_args={"check_same_thread": False},
+        poolclass=NullPool,
+        future=True,
+    )
+    Base.metadata.create_all(eng)
+    LocalSess = sessionmaker(bind=eng, autoflush=False, future=True)
+    monkeypatch.setattr(sys.modules[__name__], "SessionLocal", LocalSess)
+    monkeypatch.setattr(db_session_mod, "SessionLocal", LocalSess)
+    monkeypatch.setattr(internal_hook, "SessionLocal", LocalSess)
+    monkeypatch.setattr(local_watcher, "SessionLocal", LocalSess)
+    monkeypatch.setattr(runner, "SessionLocal", LocalSess)
+    internal_hook.invalidate_monitor_source_index()
+    try:
+        yield
+    finally:
+        internal_hook.invalidate_monitor_source_index()
+        background_job_manager.wait_idle(timeout_seconds=5.0, include_ephemeral=True)
+        eng.dispose()
 
 
 def _mk_account(db, *, name: str, drive_type: str, config_json: str = "{}", enabled: bool = True) -> DriveAccount:
@@ -250,10 +283,13 @@ def test_a3_playback_state_watcher_edge_cases(monkeypatch):
 
     stamps = iter(
         [
-            ("", "0:"),  # init (空表)
-            ("", "0:"),  # 无变更
-            ("2026-12-06 10:00:00", "0:"),  # 空表 0->1 首次插入 DL302Setting
-            ("2026-12-06 10:00:00", "1:2026-12-06 10:01:00"),  # DriveAccount 变更
+            ("", {}),  # init (空表)
+            ("", {}),  # 无变更
+            ("2026-12-06 10:00:00", {}),  # 空表 0->1 首次插入 DL302Setting
+            (
+                "2026-12-06 10:00:00",
+                {1: ("主115", "115", 1, 100, "cred_v1", "stable_v1")},
+            ),  # DriveAccount 新增/变更（v2.54.0 精准按账号差分失效）
         ]
     )
     watcher = playback_sync.PlaybackStateWatcher(interval_sec=5.0)
@@ -268,7 +304,16 @@ def test_a3_playback_state_watcher_edge_cases(monkeypatch):
     assert calls[-1] == {"reload_reverse_proxy": True, "clear_dl2_cache": True}
 
     assert watcher.poll_once() == {"dl_changed": False, "acc_changed": True}
-    assert calls[-1] == {"reload_reverse_proxy": False, "clear_dl2_cache": True}
+    assert calls[-1] == {
+        "reload_reverse_proxy": False,
+        "clear_dl2_cache": False,
+        "account_id": 1,
+        "drive_type": "115",
+        "account_name": "主115",
+        "old_account_name": None,
+        "evict_account_links": False,
+        "account_deleted": False,
+    }
     assert watcher.status()["sync_count"] == 2
 
 

@@ -1947,7 +1947,10 @@ def test_p2_0_tail_fixes_and_rbac_regression(tmp_path: Path, monkeypatch: pytest
             return {"strm_root_dir": lock_key}
 
         def list_strm_source_accounts(self, _db):
-            return []
+            return [SimpleNamespace(id=1, name="acc-defer")]
+
+        def list_account_strm_sources(self, _cfg, _acc):
+            return ["/video"]
 
         def _strm_root_lock_key(self, raw_root):
             return lock_key

@@ -592,13 +592,42 @@ def get_dl2_health(db: Session = Depends(get_db)) -> dict[str, Any]:
 
 @stats_router.get("/reverse-proxy/status", dependencies=[Depends(require_permissions(TASK_READ))])
 def get_dl2_reverse_proxy_status() -> dict[str, Any]:
-    """v2.33.0: 查询可选纯 Python 反代 302 插件运行状态（默认关闭零开销）。"""
+    """v2.33.0: 查询可选纯 Python 反代 302 插件运行状态（双进程控制面透传查询 :8001 真实监听态）。"""
+    from app.services.playback_sync import is_control_with_split_playback, probe_playback_process
+
+    if is_control_with_split_playback():
+        probe = probe_playback_process(timeout=2.0)
+        data = probe.get("data") if isinstance(probe.get("data"), dict) else {}
+        rp = data.get("reverse_proxy") if isinstance(data.get("reverse_proxy"), dict) else None
+        if rp is not None:
+            return rp
+        return {
+            "enabled": dl2_reverse_proxy.is_reverse_proxy_enabled(),
+            "running": False,
+            "mode": "python_plugin",
+            "listeners": [],
+            "metrics": {},
+            "last_error": str(probe.get("error") or "独立播放进程 :8001 暂不可达"),
+            "note": f"无法获取播放面 :8001 反代状态：{probe.get('error') or '不可达'}",
+        }
     return dl2_reverse_proxy.get_reverse_proxy_status()
 
 
 @stats_router.post("/reverse-proxy/reload", dependencies=[Depends(require_permissions(TASK_WRITE))])
 def post_dl2_reverse_proxy_reload() -> dict[str, Any]:
-    """v2.33.0: 热重载可选纯 Python 反代 302 插件监听器。"""
+    """v2.33.0: 热重载可选纯 Python 反代 302 插件监听器（双进程控制面转发 :8001 执行，避免 :8000 抢绑端口）。"""
+    from app.services.playback_sync import is_control_with_split_playback, notify_playback_sync
+
+    if is_control_with_split_playback():
+        ok_sync = notify_playback_sync(reload_reverse_proxy=True)
+        status_obj = dict(get_dl2_reverse_proxy_status() or {})
+        if not ok_sync:
+            warn_msg = "通知播放面 :8001 重载超时或失败（播放面将在 5s 内自动轮询收敛）"
+            status_obj["reload_notified"] = False
+            status_obj["last_error"] = status_obj.get("last_error") or warn_msg
+            existing_note = str(status_obj.get("note") or "").strip()
+            status_obj["note"] = f"{warn_msg}；{existing_note}" if existing_note else warn_msg
+        return status_obj
     return dl2_reverse_proxy.reload_reverse_proxy()
 
 

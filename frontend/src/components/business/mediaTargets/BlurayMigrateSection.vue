@@ -41,7 +41,8 @@ interface SimpleAccount {
   enabled: boolean
 }
 
-const TARGET_PRESETS = ['/媒体库/蓝光原盘', '/Emby/蓝光原盘', '/影视/蓝光原盘', '/蓝光原盘']
+const DEFAULT_VIDEO_KEYWORDS = 'Remux,BDRemux,BluRay,Blu-Ray,UHD,蓝光原盘,4K原盘,原盘'
+const TARGET_PRESETS = ['/媒体库/蓝光原盘', '/video/蓝光原盘', '/Emby/蓝光原盘', '/影视/蓝光原盘', '/蓝光原盘']
 
 const accounts = ref<SimpleAccount[]>([])
 const scanning = ref(false)
@@ -55,7 +56,11 @@ const form = reactive({
   target_dir: '/媒体库/蓝光原盘',
   include_bdmv: true,
   include_iso: true,
+  include_remux_video: true,
   min_iso_size_mb: 1024,
+  min_video_size_gb: 20,
+  video_keywords: DEFAULT_VIDEO_KEYWORDS,
+  move_matching_sidecars: true,
   sync_strm: true,
 })
 
@@ -176,8 +181,8 @@ async function pollJobOnce(jobId: string) {
 
 async function handleScan(silent = false) {
   if (scanning.value) return
-  if (!form.include_bdmv && !form.include_iso) {
-    toast.error('请至少勾选一种蓝光原盘类型（BDMV 文件夹或 .iso 镜像）')
+  if (!form.include_bdmv && !form.include_iso && !form.include_remux_video) {
+    toast.error('请至少勾选一种蓝光原盘类型（BDMV 文件夹、.iso 镜像 或 4K/蓝光封装电影）')
     return
   }
   scanning.value = true
@@ -188,11 +193,15 @@ async function handleScan(silent = false) {
       target_dir: form.target_dir.trim() || '/媒体库/蓝光原盘',
       include_bdmv: form.include_bdmv,
       include_iso: form.include_iso,
+      include_remux_video: form.include_remux_video,
       min_iso_size_mb: Math.max(50, Number(form.min_iso_size_mb) || 1024),
+      min_video_size_gb: Math.max(1, Math.min(500, Number(form.min_video_size_gb) || 20)),
+      video_keywords: form.video_keywords.trim(),
+      move_matching_sidecars: form.move_matching_sidecars,
       limit: 300,
     })
     scanResult.value = res
-    // 默认仅勾选支持移动且无目标冲突的原盘
+    // 默认仅勾选支持移动且无目标冲突的原盘（单文件分离至已有作品目录仍可按需勾选）
     selectedKeys.value = new Set(res.items.filter((it) => it.supports_move && !it.conflict).map((it) => it.item_key))
     if (!silent) toast.success(res.message)
   } catch (e) {
@@ -244,6 +253,7 @@ async function handleConfirmExecute() {
       })),
       conflict_policy: 'skip',
       sync_strm: form.sync_strm,
+      move_matching_sidecars: form.move_matching_sidecars,
     })
     confirmOpen.value = false
     activeJob.value = res.job
@@ -284,10 +294,10 @@ onMounted(() => {
         <div class="space-y-1">
           <div class="flex items-center gap-2">
             <Disc3 class="h-4.5 w-4.5 text-sky-600 dark:text-sky-400" />
-            <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">蓝光原盘（BDMV / .iso）自动识别与一键归集</h3>
+            <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">蓝光原盘（BDMV / .iso / 封装电影 .mkv·.mp4）自动识别与一键归集</h3>
           </div>
           <p class="text-xs text-[hsl(var(--muted-foreground))]">
-            自动识别混放在普通电影目录中的 BDMV 蓝光文件夹原盘与 .iso 蓝光镜像，整目录原子迁移至独立蓝光原盘目录（绝不拆散 m2ts，遇重名跳过不覆盖），并同步更新 .strm 与局部刷新 Emby
+            自动识别混放在普通电影目录中的 BDMV 原盘、.iso 镜像与 4K/蓝光封装电影（仅限电影，自动排除剧集）；多版本目录仅分离原盘版本并保留原作品文件夹名，不动同目录 1080P/普通 4K，并同步更新 .strm 与局部刷新 Emby
           </p>
         </div>
         <Button size="sm" :disabled="scanning || isJobRunning" @click="handleScan(false)">
@@ -351,14 +361,54 @@ onMounted(() => {
             <span>识别 .iso 蓝光镜像</span>
           </label>
           <label class="inline-flex items-center gap-1.5 cursor-pointer">
+            <input v-model="form.include_remux_video" type="checkbox" class="rounded" />
+            <span>识别 4K/蓝光封装电影（.mkv / .mp4，仅电影）</span>
+          </label>
+          <label class="inline-flex items-center gap-1.5 cursor-pointer">
+            <input v-model="form.move_matching_sidecars" type="checkbox" class="rounded" />
+            <span>分离单文件时顺带移走专属外挂字幕 / .nfo（保留共享海报）</span>
+          </label>
+          <label class="inline-flex items-center gap-1.5 cursor-pointer">
             <input v-model="form.sync_strm" type="checkbox" class="rounded" />
             <span>迁移后自动同步更新 .strm 与局部刷新 Emby</span>
           </label>
         </div>
         <span class="inline-flex items-center gap-1 text-[11px] text-[hsl(var(--muted-foreground))]">
           <ShieldCheck class="h-3.5 w-3.5 text-sky-500" />
-          原生支持 115 / 夸克 / UC / 阿里 / 天翼云端原子移动
+          原生支持 115 / 123 / 夸克 / UC / 阿里 / 天翼云端原子移动
         </span>
+      </div>
+
+      <!-- 封装版 4K/蓝光电影（.mkv/.mp4）自定义过滤规则 -->
+      <div
+        v-if="form.include_remux_video"
+        class="grid grid-cols-1 gap-3 sm:grid-cols-12 rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.2)] p-3 text-xs"
+      >
+        <div class="sm:col-span-8 space-y-1">
+          <div class="flex items-center justify-between gap-2">
+            <label class="text-[11px] font-medium text-[hsl(var(--muted-foreground))]">
+              封装电影匹配关键词（逗号分隔，留空则纯按最小体积匹配电影）
+            </label>
+            <button
+              type="button"
+              class="text-[11px] text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+              @click="form.video_keywords = DEFAULT_VIDEO_KEYWORDS"
+            >
+              恢复默认
+            </button>
+          </div>
+          <Input
+            v-model="form.video_keywords"
+            placeholder="Remux,BDRemux,BluRay,Blu-Ray,UHD,蓝光原盘,4K原盘,原盘"
+            class="h-8 text-xs font-mono"
+          />
+        </div>
+        <div class="sm:col-span-4 space-y-1">
+          <label class="text-[11px] font-medium text-[hsl(var(--muted-foreground))]">
+            封装电影最小体积阈值（GB）
+          </label>
+          <Input v-model.number="form.min_video_size_gb" type="number" min="1" max="500" class="h-8 text-xs" />
+        </div>
       </div>
     </div>
 
@@ -416,7 +466,7 @@ onMounted(() => {
             发现蓝光原盘 {{ scanResult.total_found }} 部
           </span>
           <span class="rounded-full bg-[hsl(var(--muted))] px-2.5 py-1 tabular-nums">
-            BDMV {{ scanResult.bdmv_count }} · ISO {{ scanResult.iso_count }}
+            BDMV {{ scanResult.bdmv_count }} · ISO {{ scanResult.iso_count }} · 封装电影 {{ scanResult.remux_video_count ?? 0 }}
           </span>
           <span class="rounded-full bg-[hsl(var(--muted))] px-2.5 py-1 tabular-nums">
             总计 {{ formatBytes(scanResult.total_bytes) }}
@@ -475,7 +525,9 @@ onMounted(() => {
                 :class="
                   it.kind === 'bdmv_dir'
                     ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                    : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                    : it.kind === 'remux_file' || it.kind === 'remux_dir'
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
                 "
               >
                 {{ it.kind_label }}
@@ -543,12 +595,16 @@ onMounted(() => {
               <div>总计体积：<strong>{{ formatBytes(selectedTotalBytes) }}</strong>（云端秒级移动，不消耗本地流量）</div>
               <div>目标蓝光目录：<code class="font-mono">{{ scanResult?.target_dir || form.target_dir }}</code></div>
               <div>
+                多版本伴随字幕：
+                <strong>{{ form.move_matching_sidecars ? '顺带移走同前缀外挂字幕/伴随（保留通用海报与 NFO）' : '仅移动视频本身' }}</strong>
+              </div>
+              <div>
                 本地 STRM 联动：
                 <strong>{{ form.sync_strm ? '自动同步迁移 .strm 并局部刷新 Emby' : '暂不联动更新 .strm' }}</strong>
               </div>
             </div>
             <p class="text-[11px] text-[hsl(var(--muted-foreground))] leading-relaxed">
-              BDMV 原盘与独立 ISO 作品文件夹将连同内部结构与本地 NFO/海报整文件夹原子移动，绝不拆散内部 m2ts；移动完成后实时校验目标目录落盘并同步更新本地缓存。
+              BDMV 原盘与独占作品目录将整文件夹原子移动；多版本混放电影目录仅分离所选原盘视频（及可选同前缀外挂字幕）到目标同名作品文件夹，绝不触碰原目录的 1080P/普通 4K 版本。移动完成后实时校验落盘并同步更新本地缓存。
             </p>
           </div>
           <div class="modal-footer flex items-center justify-end gap-2 px-5 py-3.5">

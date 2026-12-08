@@ -43,13 +43,13 @@ class Emby:
                 task.setdefault("addition", {})[self.plugin_name] = task_config
                 return task
 
-    def _emby_request(self, method: str, sub_path: str, **kwargs):
+    def _emby_request(self, method: str, sub_path: str, *, timeout: float | tuple[float, float] = 15, **kwargs):
         """v2.50.0 (M-22): 兼容 Emby（/emby/...）与无前缀 Jellyfin（/...）的 404 自动回退请求。"""
         base = str(self.url or "").rstrip("/")
         clean_sub = "/" + str(sub_path or "").lstrip("/")
-        resp = requests.request(method, f"{base}/emby{clean_sub}", **kwargs)
+        resp = requests.request(method, f"{base}/emby{clean_sub}", timeout=timeout, **kwargs)
         if resp.status_code == 404:
-            resp = requests.request(method, f"{base}{clean_sub}", **kwargs)
+            resp = requests.request(method, f"{base}{clean_sub}", timeout=timeout, **kwargs)
         return resp
 
     def get_info(self):

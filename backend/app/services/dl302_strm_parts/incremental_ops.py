@@ -306,8 +306,8 @@ def _apply_incremental_strm_ops_body(
             return safe_rel, strm_url
         return None
 
-    def _resolve_sidecar_parent_dir(raw_full_path: str) -> str | None:
-        """v2.50.0 (M-07): 识别非视频但属于伴随字幕/NFO/海报的增量文件变动，映射出其本地 STRM 相对目录以触发伴随镜像。"""
+    def _resolve_sidecar_rel_path(raw_full_path: str) -> str | None:
+        """v2.57.4 (M-01): 映射非视频伴随字幕/NFO/海报在本地 STRM 根下的安全相对路径。"""
         from app.services.dl302_strm_parts.sidecar_mirror import _has_sidecar_candidate_ext
 
         if (
@@ -330,8 +330,15 @@ def _apply_incremental_strm_ops_body(
             output_key = scoped_rel if layout == "flat" else strm._join_relative_output(account_dir, scoped_rel)
             safe_rel = _safe_rel_key(output_key)
             if safe_rel:
-                return posixpath.dirname(safe_rel).strip("/") or "."
+                return safe_rel
         return None
+
+    def _resolve_sidecar_parent_dir(raw_full_path: str) -> str | None:
+        """v2.50.0 (M-07): 识别非视频但属于伴随字幕/NFO/海报的增量文件变动，映射出其本地 STRM 相对目录以触发伴随镜像。"""
+        safe_rel = _resolve_sidecar_rel_path(raw_full_path)
+        if not safe_rel:
+            return None
+        return posixpath.dirname(safe_rel).strip("/") or "."
 
     def _resolve_dir_prefix(raw_dir_path: str) -> str | None:
         if not raw_dir_path or strm.is_staging_path(raw_dir_path):
@@ -543,6 +550,55 @@ def _apply_incremental_strm_ops_body(
                 return False, True
             return True, False
 
+        def _safe_non_symlink_path(rel_posix: str) -> Path | None:
+            rel_parts = [p for p in PurePosixPath(rel_posix).parts if p not in ("", "/", ".")]
+            if not rel_parts or ".." in rel_parts:
+                return None
+            cur = root
+            for seg in rel_parts[:-1]:
+                cur = cur / seg
+                try:
+                    if cur.is_symlink():
+                        return None
+                except OSError as exc:
+                    logger.debug("O(1) 伴随父目录软链检查失败 path=%s err=%s", cur, exc)
+                    return None
+            raw_p = root.joinpath(*rel_parts)
+            try:
+                if raw_p.is_symlink():
+                    return None
+            except OSError as exc:
+                logger.debug("O(1) 伴随文件软链检查失败 path=%s err=%s", raw_p, exc)
+                return None
+            resolved_p = raw_p.resolve()
+            if not is_path_within(resolved_p, root, strict_child=True):
+                return None
+            return resolved_p
+
+        def _relocate_local_sidecar(old_sc_rel: str | None, new_sc_rel: str | None) -> None:
+            """M-01: 伴随字幕/.nfo 云端移动后，若本地已有镜像则原地搬迁至新目录（零流量），否则依赖 sidecar_dirty_dirs 异步补齐。"""
+            import shutil
+
+            old_p = _safe_non_symlink_path(old_sc_rel) if old_sc_rel else None
+            new_p = _safe_non_symlink_path(new_sc_rel) if new_sc_rel else None
+            if old_p is not None and old_p.is_file():
+                try:
+                    if new_p is not None and new_p != old_p:
+                        new_p.parent.mkdir(parents=True, exist_ok=True)
+                        if not new_p.exists():
+                            if layout == "flat":
+                                shutil.copy2(str(old_p), str(new_p))
+                            else:
+                                shutil.move(str(old_p), str(new_p))
+                        elif layout != "flat":
+                            old_p.unlink()
+                        new_dir_rel = posixpath.dirname(str(new_sc_rel or "")).strip("/") or "."
+                        changed_dirs.add(new_dir_rel)
+                    elif new_p is None and layout != "flat":
+                        old_p.unlink()
+                except OSError as exc:
+                    logger.warning("O(1) 增量搬迁本地伴随文件失败 old=%s new=%s err=%s", old_sc_rel, new_sc_rel, exc)
+
         needs_full_rebuild = False
 
         for item in ops:
@@ -602,6 +658,32 @@ def _apply_incremental_strm_ops_body(
                     else:
                         skipped += 1
             elif op_kind == "move":
+                # M-01: 单文件非视频伴随（外挂字幕/.nfo 等）移动时，同步本地镜像并标脏目标目录触发补齐
+                old_entry_video = None
+                new_entry_video = None
+                if not item.is_dir:
+                    if item.old_path:
+                        old_entry_video = _resolve_file_entry(item.old_path)
+                    if item.full_path:
+                        row_sz = int(getattr(item, "file_size", 0) or 0)
+                        new_entry_video = _resolve_file_entry(
+                            item.full_path,
+                            fid=item.fid,
+                            pick_code=item.pick_code,
+                            file_size=row_sz,
+                        )
+                    if old_entry_video is None and new_entry_video is None:
+                        old_sc_rel = _resolve_sidecar_rel_path(item.old_path) if item.old_path else None
+                        new_sc_rel = _resolve_sidecar_rel_path(item.full_path) if item.full_path else None
+                        if old_sc_rel or new_sc_rel:
+                            _relocate_local_sidecar(old_sc_rel, new_sc_rel)
+                            if new_sc_rel:
+                                sc_dir = posixpath.dirname(new_sc_rel).strip("/") or "."
+                                sidecar_dirty_dirs.add(sc_dir)
+                                changed_dirs.add(sc_dir)
+                        else:
+                            skipped += 1
+                        continue
                 # 先清理旧位置（无论 allow_delete，移动/改名必须移除旧路径防止重复双份）
                 if item.old_path:
                     if item.is_dir:
@@ -612,7 +694,7 @@ def _apply_incremental_strm_ops_body(
                             if old_pref:
                                 _delete_dir_prefix(old_pref)
                     else:
-                        old_entry = _resolve_file_entry(item.old_path)
+                        old_entry = old_entry_video
                         if old_entry:
                             if layout == "flat":
                                 target_f = (root / Path(*PurePosixPath(old_entry[0]).parts)).resolve()
@@ -635,8 +717,7 @@ def _apply_incremental_strm_ops_body(
                                 if sc_dir:
                                     sidecar_dirty_dirs.add(sc_dir)
                     else:
-                        row_sz = int(getattr(item, "file_size", 0) or 0)
-                        new_entry = _resolve_file_entry(item.full_path, fid=item.fid, pick_code=item.pick_code, file_size=row_sz)
+                        new_entry = new_entry_video
                         if new_entry:
                             _write_one(*new_entry)
                         else:

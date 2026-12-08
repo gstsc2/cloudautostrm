@@ -118,6 +118,14 @@ def test_v2290_tool_catalog_and_three_tier_risk_resolution():
 
 
 def test_v2290_agent_readonly_tool_loop_and_high_risk_approval_flow(tmp_path: Path, monkeypatch):
+    import socket as _socket
+    from app.core import net_safety as _net_safety
+
+    monkeypatch.setattr(
+        _net_safety.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))],
+    )
     _eng, SessionLocal = _make_db(tmp_path)
     current = _fake_user(uid=7)
 
@@ -253,6 +261,14 @@ def test_v2290_agent_readonly_tool_loop_and_high_risk_approval_flow(tmp_path: Pa
 
 
 def test_v2290_reject_action_cancels_without_executing(tmp_path: Path, monkeypatch):
+    import socket as _socket
+    from app.core import net_safety as _net_safety
+
+    monkeypatch.setattr(
+        _net_safety.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))],
+    )
     _eng, SessionLocal = _make_db(tmp_path)
     current = _fake_user(uid=9)
     with SessionLocal() as db:

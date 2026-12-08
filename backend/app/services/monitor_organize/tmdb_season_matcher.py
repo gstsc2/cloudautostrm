@@ -64,9 +64,10 @@ _RE_DATE_SEP = re.compile(r"(?<!\d)(?P<y>19\d{2}|20\d{2})[-._年/](?P<m>\d{1,2})
 _RE_DATE_COMPACT = re.compile(r"(?<!\d)(?P<y>19\d{2}|20\d{2})(?P<m>0[1-9]|1[0-2])(?P<d>0[1-9]|[12]\d|3[01])(?!\d)")
 _RE_CN_SEASON = re.compile(r"第\s*[0-9一二三四五六七八九十百]+\s*季")
 _RE_PERIOD_NO = re.compile(r"第\s*(?P<num>\d{1,3})\s*[期集话話回]")
-_RE_PART = re.compile(
-    r"(?:第\s*\d{1,3}\s*[期集]|先导片?|加更|正片|彩蛋|特辑|上|下|中|[\s._\-（(])?(?P<part>[上中下])(?:集|篇|期|半|部)?(?:$|[\s._\-）)\[\]】]|(?=\d{3,4}p))",
+_RE_PART_EXPLICIT = re.compile(
+    r"(?:先导片?|第\s*\d{1,3}\s*[期集话話回]|加更|彩蛋|特辑|正片|[\s._\-（(\[【])\s*([上中下])(?:集|篇|部|半)?(?:$|[\s._\-:：,，、—–|（(\[【）)\]】]|(?=\d{3,4}p))",
 )
+_RE_PART_TAIL = re.compile(r"(?:先导片|第\d{1,3}[期集]|加更|彩蛋)([上中下])(?:$|[\s._\-:：,，、—–|（(\[【])")
 _RE_QUALITY_TOKEN = re.compile(
     r"(?<![A-Za-z0-9])("
     r"2160p|4k|uhd|1080p|720p|480p|"
@@ -154,15 +155,12 @@ def _extract_part(text: str) -> str:
     s = str(text or "")
     if not s:
         return ""
-    # 明确分部模式：先导片上 / 第1期下 / .上. / (上) / - 上 / 结尾「上」
-    m_explicit = re.search(
-        r"(?:先导片?|第\s*\d{1,3}\s*[期集]|加更|彩蛋|特辑|正片|[\s._\-（(\[【])\s*([上中下])(?:集|篇|部|半)?(?:$|[\s._\-）)\]】]|(?=\d{3,4}p))",
-        s,
-    )
+    # 明确分部模式：先导片上 / 第1期下 / 第1期上：标题 / 第1期上（纯享版） / .上. / (上) / - 上 / 结尾「上」
+    m_explicit = _RE_PART_EXPLICIT.search(s)
     if m_explicit:
         return m_explicit.group(1)
-    # 紧凑中文结尾（如「第4季 先导片上」或「第1期上」）
-    m_tail = re.search(r"(?:先导片|第\d{1,3}期|加更|彩蛋)([上中下])(?:$|[\s._\-])", s)
+    # 紧凑中文结尾或紧接全/半角冒号/左括号（如「第4季 先导片上」「第1期上：看见蔚蓝生机」「第1期上（纯享版）」）
+    m_tail = _RE_PART_TAIL.search(s)
     if m_tail:
         return m_tail.group(1)
     return ""
@@ -395,6 +393,8 @@ def _score_candidate(
     elif sig.is_regular_hint and ep.season_number > 0:
         score += 0.05
         reasons.append("正片关键词命中正片季")
+    elif sig.is_regular_hint and ep.season_number == 0 and any(kw in ep.name for kw in _SPECIAL_KEYWORDS):
+        score -= 0.08
 
     # 5. 期号辅助信号（第N期）
     if sig.period_no is not None:
@@ -487,7 +487,8 @@ def match_file_to_tmdb_episode(
 
     if scored:
         top_score, top_reasons, top_ep = scored[0]
-        ambiguous = len(scored) >= 2 and (top_score - scored[1][0]) < AMBIGUITY_MARGIN
+        # 避免 IEEE-754 浮点减法误差（如 0.85 - 0.80 == 0.04999999999999993 < 0.05）把合法正片误判为相近候选
+        ambiguous = len(scored) >= 2 and round(top_score - scored[1][0], 4) < AMBIGUITY_MARGIN
         reasons = list(top_reasons)
         if ambiguous:
             reasons.append("存在相近候选，需人工确认")
@@ -581,7 +582,7 @@ def format_tmdb_season_filename(
     """按设计提案 §5.2 生成清晰稳定的目标文件名：
     `{show}.S{season:02d}E{episode:02d|03d}[.{date}][.{tmdb_title}][.{quality}]{ext}`
     """
-    safe_show = naming.sanitize_name(show_title) or "video"
+    safe_show = naming.sanitize_name(show_title, fallback="video") or "video"
     ep_width = max(int(min_ep_width or 2), 3 if int(episode) >= 100 else 2)
     se_tag = f"S{int(season):02d}E{int(episode):0{ep_width}d}"
 
@@ -589,11 +590,11 @@ def format_tmdb_season_filename(
     date_clean = str(air_date or "").strip()
     if date_clean and re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_clean):
         parts.append(date_clean)
-    title_clean = naming.sanitize_name(str(tmdb_title or "").strip())
+    title_clean = naming.sanitize_name(str(tmdb_title or "").strip(), fallback="")
     # 避免把和剧名完全重复的单集名再拼一遍
     if title_clean and title_clean.lower() != safe_show.lower():
         parts.append(title_clean)
-    qual_clean = naming.sanitize_name(str(quality or "").strip())
+    qual_clean = naming.sanitize_name(str(quality or "").strip(), fallback="")
     if qual_clean:
         parts.append(qual_clean)
 
@@ -601,6 +602,36 @@ def format_tmdb_season_filename(
     raw_stem = re.sub(r"\.{2,}", ".", raw_stem).strip(". ")
     ext_clean = ext if str(ext).startswith(".") else f".{ext or 'mp4'}"
     return naming.truncate_filename_utf8(f"{raw_stem}{ext_clean}")
+
+
+def load_tmdb_episode_meta_map(
+    db: Session,
+    *,
+    tmdb_id: int | None,
+) -> dict[tuple[int, int], tuple[str, str]]:
+    """按 `(season_number, episode_number)` 返回 TMDB 缓存中的 `(air_date, episode_name)`，供人工改季集反查。"""
+    tid = int(tmdb_id) if tmdb_id not in (None, "") and str(tmdb_id).isdigit() else None
+    if tid is None:
+        return {}
+    try:
+        configured, detail, _uw, _ew, _row = get_tmdb_detail_cached(
+            db,
+            media_type="tv",
+            tmdb_id=tid,
+        )
+    except Exception as exc:
+        logger.debug("load_tmdb_episode_meta_map fetch failed tmdb_id=%s: %s", tid, exc)
+        return {}
+    if not configured or not isinstance(detail, dict):
+        return {}
+    seasons_full = detail.get("seasons_full")
+    if not isinstance(seasons_full, list) or not seasons_full:
+        return {}
+    idx = TmdbEpisodeIndex(seasons_full)
+    return {
+        (ep.season_number, ep.episode_number): (ep.air_date_str, ep.name)
+        for ep in idx.all_episodes
+    }
 
 
 def plan_tmdb_season_group(
@@ -659,15 +690,33 @@ def plan_tmdb_season_group(
             confidence_threshold=confidence_threshold,
         )
 
-        # 未匹配或低置信度待确认：保留原文件名，明确标出原因与置信度，绝不盲改
+        # 未匹配或低置信度待确认：保留原文件名，明确标出原因、置信度与可供人工一键采纳的候选文件名，绝不盲改
         if not res.matched or res.season is None or res.episode is None or res.needs_confirm:
             cand_hint = ""
+            cand_file_name = ""
             if res.season is not None and res.episode is not None:
-                cand_hint = f"（候选 S{res.season:02d}E{res.episode:02d} {res.tmdb_title}，置信度 {int(round(res.confidence * 100))}%）"
+                cand_w = s00_pad if res.season == 0 else 2
+                cand_hint = f"（候选 S{res.season:02d}E{res.episode:0{cand_w}d} {res.tmdb_title}，置信度 {int(round(res.confidence * 100))}%）"
+                cand_file_name = format_tmdb_season_filename(
+                    show_title=resolved_title or "video",
+                    season=res.season,
+                    episode=res.episode,
+                    air_date=res.tmdb_air_date or res.parsed_date,
+                    tmdb_title=res.tmdb_title,
+                    quality=res.quality,
+                    ext=ext,
+                    min_ep_width=cand_w,
+                )
             reason_text = "；".join(res.reasons) + cand_hint
             out[fid] = {
                 "season": res.season if res.season is not None else (m.get("season") if isinstance(m.get("season"), int) else 1),
                 "episode": res.episode,
+                "candidate_season": res.season,
+                "candidate_episode": res.episode,
+                "candidate_file_name": cand_file_name,
+                "parsed_date": res.parsed_date,
+                "quality": res.quality,
+                "s00_pad": s00_pad,
                 "file_name": name,
                 "tmdb_title": res.tmdb_title,
                 "tmdb_air_date": res.tmdb_air_date,

@@ -4,19 +4,47 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sys
 from typing import Any
 
-from sqlalchemy import select
+import pytest
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import NullPool
 
+from app.db import session as db_session_mod
+from app.db.base import Base
 from app.db.session import SessionLocal
 from app.extensions.adapters.cloud115_adapter import Cloud115Adapter
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
+from app.services.background_jobs import background_job_manager
 from app.services.dl302_settings import update_dl302_setting
 from app.services.dl302_strm_parts.incremental_ops import IncrementalStrmOp, apply_incremental_strm_ops
+from app.services.lsdir_engine import cloud115_fast as cloud115_fast_mod
 from app.services.lsdir_engine.cloud115_fast import scan_115_flat_subtree
 from app.services.lsdir_engine.delta_115 import sync_115_life_behavior_delta
 from app.services.lsdir_engine.life_115_daemon import Cloud115LifeRealtimeDaemon, parse_realtime_interval_seconds
+
+
+@pytest.fixture(autouse=True)
+def _isolate_v2490_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    eng = create_engine(
+        f"sqlite:///{(tmp_path / 'v2490.db').as_posix()}",
+        connect_args={"check_same_thread": False},
+        poolclass=NullPool,
+        future=True,
+    )
+    Base.metadata.create_all(eng)
+    LocalSess = sessionmaker(bind=eng, autoflush=False, future=True)
+    monkeypatch.setattr(sys.modules[__name__], "SessionLocal", LocalSess)
+    monkeypatch.setattr(db_session_mod, "SessionLocal", LocalSess)
+    monkeypatch.setattr(cloud115_fast_mod, "SessionLocal", LocalSess)
+    try:
+        yield
+    finally:
+        background_job_manager.wait_idle(timeout_seconds=5.0, include_ephemeral=True)
+        eng.dispose()
 
 
 class _FakeResp:

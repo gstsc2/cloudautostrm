@@ -55,6 +55,13 @@ class ManualOrganizeItemIn(BaseModel):
     size: int = 0
 
 
+class ManualOrganizeItemOverrideIn(BaseModel):
+    origin_path: str
+    confirm: bool = True
+    season: int | None = Field(default=None, ge=0, le=99)
+    episode: int | None = Field(default=None, ge=1, le=9999)
+
+
 class ManualOrganizeIn(BaseModel):
     storage_kind: Literal["cloud", "local"] = "cloud"
     account_id: int | None = None
@@ -86,6 +93,7 @@ class ManualOrganizeIn(BaseModel):
     identify_word_pattern: str = ""
     async_mode: bool = False
     items: list[ManualOrganizeItemIn] = Field(default_factory=list)
+    item_overrides: list[ManualOrganizeItemOverrideIn] = Field(default_factory=list)
 
 
 class ManualScrapeIn(BaseModel):

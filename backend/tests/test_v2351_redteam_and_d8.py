@@ -221,8 +221,10 @@ def test_p2_dl2_endpoint_offloads_resolve_via_to_thread_without_shadowing(monkey
     """红队 P2 #3 + P1-2 (B-03): 验证生产分支（无 get_db override）走 asyncio.to_thread + 短 session_scope + fresh_session 无 NameError。"""
     from contextlib import contextmanager
     from app.api.routes import dl2 as dl2_route
+    from app.services import dl2_redirect as dl2_redirect_svc
     from app.services.dl2_redirect import DirectLink
 
+    dl2_redirect_svc.invalidate_dl2_routing_policy_cache()
     called = {"in_thread": False, "fresh_resolve": False}
 
     @contextmanager

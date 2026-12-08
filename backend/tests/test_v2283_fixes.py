@@ -147,6 +147,14 @@ def test_v2283_cloud189_upload_full_server_decrypt_and_retry_order(monkeypatch):
         def close(self):
             return None
 
+    import socket as _socket
+    from app.core import net_safety as _net_safety
+
+    monkeypatch.setattr(
+        _net_safety.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))],
+    )
     monkeypatch.setattr(cloud189_upload.time, "sleep", lambda _s: None)
     adapter = FakeAdapter()
     res = cloud189_upload.upload_stream(

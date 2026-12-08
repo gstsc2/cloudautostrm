@@ -3,19 +3,48 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import sys
 import threading
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import NullPool
+
 from app.api.routes.drive_accounts import _out as drive_account_out
+from app.db import session as db_session_mod
+from app.db.base import Base
 from app.db.session import SessionLocal
 from app.extensions.adapters.cloud115_adapter import Cloud115Adapter
 from app.models.drive_account import DriveAccount
 from app.services import dl302_strm
 from app.services import drive_account_lsdir_refresh_status as refresh_status
+from app.services.background_jobs import background_job_manager
 from app.services.dl302_settings import update_dl302_setting
 from app.services.drive_account_lsdir_scan import _build_refresh_progress_hook
 from app.services.lsdir_engine.cloud115_fast import scan_115_flat_subtree
+
+
+@pytest.fixture(autouse=True)
+def _isolate_v2510_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    eng = create_engine(
+        f"sqlite:///{(tmp_path / 'v2510.db').as_posix()}",
+        connect_args={"check_same_thread": False},
+        poolclass=NullPool,
+        future=True,
+    )
+    Base.metadata.create_all(eng)
+    LocalSess = sessionmaker(bind=eng, autoflush=False, future=True)
+    monkeypatch.setattr(sys.modules[__name__], "SessionLocal", LocalSess)
+    monkeypatch.setattr(db_session_mod, "SessionLocal", LocalSess)
+    try:
+        yield
+    finally:
+        background_job_manager.wait_idle(timeout_seconds=5.0, include_ephemeral=True)
+        eng.dispose()
 
 
 class _FakeResp:

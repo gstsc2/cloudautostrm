@@ -160,3 +160,25 @@ class DriveAccountLsdirCacheRefreshOut(BaseModel):
 
 class DriveAccountLsdirCacheRefreshIn(BaseModel):
     rescan_static: bool = False
+
+
+class DriveAccountPreviewBrowseIn(BaseModel):
+    drive_type: str = Field(min_length=1, max_length=64)
+    config: dict[str, Any] | None = None
+    cookie: str | None = Field(default=None, max_length=16384)
+    account_id: int | None = Field(default=None, ge=1)
+    path: str = Field(default="/", max_length=1024)
+
+
+class DriveAccountPreviewBrowseItemOut(BaseModel):
+    fid: str = ""
+    name: str
+    path: str
+    is_dir: bool = True
+
+
+class DriveAccountPreviewBrowseOut(BaseModel):
+    path: str
+    breadcrumbs: list[dict[str, str]] = Field(default_factory=list)
+    items: list[DriveAccountPreviewBrowseItemOut] = Field(default_factory=list)
+    truncated: bool = False

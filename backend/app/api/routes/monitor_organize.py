@@ -1632,6 +1632,7 @@ _EPISODE_MODE_DESC = {
     "per_period": "同一期的多个版本（上/下、沉浸版、抢先/抢鲜版、加更版）共用同一个集号（历史默认行为）",
     "per_file": "每个文件各占一个顺延集号（避免 Emby 把同 SxxEyy 合并成一集多版本）",
     "slot": "Emby 槽位编号（推荐综艺：按 期号×100+档位 固定为 S01E0301/0310/0330/0340，乱序补全零漂移，NFO 自动按真实期号查 TMDB 并锁定防覆盖）",
+    "tmdb_season": "TMDB 全季与特别篇精准对齐（拉取 TMDB 全季分集含 Season 0 特别篇，按播出日期+标题+上下部精准归入 Season 00 / Season XX 绝对集号，低置信度转待确认防误改）",
 }
 
 _EXTRA_POLICY_DESC = {

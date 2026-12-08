@@ -660,6 +660,7 @@ async def _proxy_windowed_stream_response(
     refresh_lock = asyncio.Lock()
     refresh_attempt_epoch = 0
     last_refresh_ok = False
+    refresh_failed_url = ""
     auth_error_reported_epoch = -1
     parallel = get_proxy_parallel()
 
@@ -682,12 +683,13 @@ async def _proxy_windowed_stream_response(
         on_auth_error()
 
     async def _open_segment(s: int, e: int, *, allow_refresh: bool = True) -> httpx.Response:
-        nonlocal cur_url, cur_base_headers, refresh_attempt_epoch, last_refresh_ok
+        nonlocal cur_url, cur_base_headers, refresh_attempt_epoch, last_refresh_ok, refresh_failed_url
         seen_attempt = refresh_attempt_epoch
+        seen_url = cur_url
         resp: httpx.Response | None = await _send_with_safe_redirects(
             client,
             "GET",
-            cur_url,
+            seen_url,
             headers=_build_win_headers(s, e),
             stream=True,
         )
@@ -698,7 +700,7 @@ async def _proxy_windowed_stream_response(
                     refreshed_ok = False
                     try:
                         async with refresh_lock:
-                            if refresh_attempt_epoch == seen_attempt:
+                            if refresh_attempt_epoch == seen_attempt and cur_url != refresh_failed_url:
                                 try:
                                     new_url, new_hdrs = await asyncio.to_thread(refresh_upstream)
                                 except Exception as refresh_exc:
@@ -714,8 +716,10 @@ async def _proxy_windowed_stream_response(
                                     cur_url = new_url
                                     cur_base_headers = {k: v for k, v in new_hdrs if k and v}
                                     last_refresh_ok = True
+                                    refresh_failed_url = ""
                                 else:
                                     last_refresh_ok = False
+                                    refresh_failed_url = cur_url
                             refreshed_ok = bool(last_refresh_ok and refresh_attempt_epoch > seen_attempt)
                         if refreshed_ok:
                             range_block_cache.record_refresh_retry(failed=False)

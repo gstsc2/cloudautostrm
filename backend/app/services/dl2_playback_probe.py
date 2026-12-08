@@ -228,11 +228,15 @@ def _safe_probe_upstream(
                 "headers": req_hdrs,
                 "allow_redirects": False,
                 "stream": (method == "GET"),
-                "timeout": (min(5.0, timeout), timeout),
             }
             if req_proxies is not None:
                 req_kwargs["proxies"] = req_proxies
-            with requests.request(method, hop_url, **req_kwargs) as resp:
+            with requests.request(
+                method,
+                hop_url,
+                timeout=(min(5.0, timeout), timeout),
+                **req_kwargs,
+            ) as resp:
                 status = int(resp.status_code)
                 if status in (301, 302, 303, 307, 308):
                     loc = str(resp.headers.get("Location") or "").strip()

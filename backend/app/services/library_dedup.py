@@ -915,8 +915,7 @@ def _execute_dedup_job(
             from app.services.dl302_strm_parts.jobs import submit_strm_rebuild_job
 
             with SessionLocal() as rb_db:
-                submit_strm_rebuild_job(rb_db, trigger="library_dedup.needs_full_rebuild")
-                rebuild_scheduled = True
+                rebuild_scheduled = bool(submit_strm_rebuild_job(rb_db, trigger="library_dedup.needs_full_rebuild"))
         except Exception as rb_exc:
             logger.warning("library_dedup schedule 0-API STRM rebuild failed err=%s", rb_exc)
 

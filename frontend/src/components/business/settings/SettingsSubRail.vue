@@ -49,21 +49,21 @@ function dotClass(dot?: SettingsSubRailDot, active?: boolean): string {
     class="settings-sub-rail flex flex-col gap-5 lg:flex-row lg:items-stretch lg:gap-6"
     :class="topDivider ? 'lg:border-t lg:border-[hsl(var(--border)/0.85)] lg:pt-5' : ''"
   >
-    <!-- 平板与手机端（< lg）：单行横向可滑动底线 Tab（隐藏副标题，下滑吸顶贴紧顶栏零缝隙） -->
-    <div class="sticky top-0 z-20 -mx-2 flex min-h-[42px] items-center gap-2 border-b border-[hsl(var(--border)/0.85)] bg-[hsl(var(--card)/0.98)] px-2 backdrop-blur-md lg:hidden">
+    <!-- 平板与手机端（< lg）：自适应换行子功能栏（杜绝末项被右侧操作按钮遮挡或静默裁切） -->
+    <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-2 border-b border-[hsl(var(--border)/0.85)] pb-2.5 lg:hidden">
       <nav
-        class="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
+        class="flex min-w-0 flex-1 flex-wrap items-center gap-1"
         :aria-label="ariaLabel"
       >
         <button
           v-for="item in items"
           :key="item.key"
           type="button"
-          class="settings-sub-rail__mobile-tab relative inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-3 py-2.5 text-xs transition-colors cursor-pointer"
+          class="settings-sub-rail__mobile-tab relative inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs transition-colors cursor-pointer"
           :class="
             modelValue === item.key
-              ? 'settings-sub-rail__mobile-tab--active font-semibold text-[hsl(var(--foreground))]'
-              : 'font-medium text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+              ? 'settings-sub-rail__mobile-tab--active bg-[hsl(var(--muted)/0.7)] font-semibold text-[hsl(var(--foreground))]'
+              : 'font-medium text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted)/0.45)] hover:text-[hsl(var(--foreground))]'
           "
           @click="selectItem(item.key)"
         >
@@ -86,7 +86,7 @@ function dotClass(dot?: SettingsSubRailDot, active?: boolean): string {
           />
         </button>
       </nav>
-      <div v-if="$slots['rail-footer']" class="shrink-0 pb-1.5">
+      <div v-if="$slots['rail-footer']" class="shrink-0">
         <slot name="rail-footer" />
       </div>
     </div>

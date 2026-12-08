@@ -35,7 +35,12 @@ def _admin_headers() -> dict[str, str]:
         admin_role = db.execute(select(Role).where(Role.name == "admin")).scalars().first()
         user = db.execute(select(User).order_by(User.id.asc())).scalars().first()
         if user is None:
-            user = User(username="v260_admin", password_hash="x", is_active=True)
+            user = User(
+                username="v260_admin",
+                email="v260_admin@pytest.local",
+                hashed_password="x",
+                is_active=True,
+            )
             db.add(user)
             db.flush()
         if admin_role is not None and admin_role not in user.roles:

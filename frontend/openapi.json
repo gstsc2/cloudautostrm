@@ -4588,6 +4588,53 @@
         ]
       }
     },
+    "/api/drive-accounts/preview-browse": {
+      "post": {
+        "tags": [
+          "drive-accounts"
+        ],
+        "summary": "Post Preview Browse Drive Account Dirs",
+        "description": "新建/编辑账号保存前，直接用当前表单凭据实时浏览一级云盘目录（不落库、零长 DB 会话、经独立代理 SSRF 校验）。",
+        "operationId": "post_preview_browse_drive_account_dirs_api_drive_accounts_preview_browse_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DriveAccountPreviewBrowseIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DriveAccountPreviewBrowseOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
     "/api/drive-accounts/probe/scheduler": {
       "get": {
         "tags": [
@@ -17151,7 +17198,7 @@
           "library-governance"
         ],
         "summary": "Post Bluray Scan",
-        "description": "只读零云盘 API 扫描混在普通电影目录中的蓝光原盘（BDMV 文件夹 + .iso 镜像）。",
+        "description": "只读零云盘 API 扫描混在普通电影目录中的蓝光原盘（BDMV 文件夹 / .iso 镜像 / 封装版 4K 蓝光原盘电影 .mkv/.mp4）。",
         "operationId": "post_bluray_scan_api_library_governance_bluray_scan_post",
         "requestBody": {
           "content": {
@@ -17203,7 +17250,7 @@
           "library-governance"
         ],
         "summary": "Post Bluray Execute",
-        "description": "提交后台蓝光原盘一键归集任务（原子移动 + 缓存迁移 + STRM 同步 + Emby 局部刷新）。",
+        "description": "提交后台蓝光原盘一键归集任务（原子移动 + 可选同名外挂字幕联动 + 缓存迁移 + STRM 同步 + Emby 局部刷新）。",
         "operationId": "post_bluray_execute_api_library_governance_bluray_execute_post",
         "requestBody": {
           "content": {
@@ -25120,7 +25167,7 @@
           "dl2"
         ],
         "summary": "Get Dl2 Reverse Proxy Status",
-        "description": "v2.33.0: 查询可选纯 Python 反代 302 插件运行状态（默认关闭零开销）。",
+        "description": "v2.33.0: 查询可选纯 Python 反代 302 插件运行状态（双进程控制面透传查询 :8001 真实监听态）。",
         "operationId": "get_dl2_reverse_proxy_status_api_dl2_reverse_proxy_status_get",
         "responses": {
           "200": {
@@ -25149,7 +25196,7 @@
           "dl2"
         ],
         "summary": "Post Dl2 Reverse Proxy Reload",
-        "description": "v2.33.0: 热重载可选纯 Python 反代 302 插件监听器。",
+        "description": "v2.33.0: 热重载可选纯 Python 反代 302 插件监听器（双进程控制面转发 :8001 执行，避免 :8000 抢绑端口）。",
         "operationId": "post_dl2_reverse_proxy_reload_api_dl2_reverse_proxy_reload_post",
         "responses": {
           "200": {
@@ -29126,6 +29173,11 @@
             "type": "boolean",
             "title": "Sync Strm",
             "default": true
+          },
+          "move_matching_sidecars": {
+            "type": "boolean",
+            "title": "Move Matching Sidecars",
+            "default": true
           }
         },
         "additionalProperties": false,
@@ -29235,12 +29287,35 @@
             "title": "Include Iso",
             "default": true
           },
+          "include_remux_video": {
+            "type": "boolean",
+            "title": "Include Remux Video",
+            "default": true
+          },
           "min_iso_size_mb": {
             "type": "integer",
             "maximum": 102400.0,
             "minimum": 50.0,
             "title": "Min Iso Size Mb",
             "default": 1024
+          },
+          "min_video_size_gb": {
+            "type": "integer",
+            "maximum": 500.0,
+            "minimum": 1.0,
+            "title": "Min Video Size Gb",
+            "default": 20
+          },
+          "video_keywords": {
+            "type": "string",
+            "maxLength": 300,
+            "title": "Video Keywords",
+            "default": "Remux,BDRemux,BluRay,Blu-Ray,UHD,蓝光原盘,4K原盘,原盘"
+          },
+          "move_matching_sidecars": {
+            "type": "boolean",
+            "title": "Move Matching Sidecars",
+            "default": true
           },
           "limit": {
             "type": "integer",
@@ -34553,6 +34628,126 @@
         ],
         "title": "DriveAccountOut"
       },
+      "DriveAccountPreviewBrowseIn": {
+        "properties": {
+          "drive_type": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Drive Type"
+          },
+          "config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config"
+          },
+          "cookie": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16384
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cookie"
+          },
+          "account_id": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Id"
+          },
+          "path": {
+            "type": "string",
+            "maxLength": 1024,
+            "title": "Path",
+            "default": "/"
+          }
+        },
+        "type": "object",
+        "required": [
+          "drive_type"
+        ],
+        "title": "DriveAccountPreviewBrowseIn"
+      },
+      "DriveAccountPreviewBrowseItemOut": {
+        "properties": {
+          "fid": {
+            "type": "string",
+            "title": "Fid",
+            "default": ""
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "is_dir": {
+            "type": "boolean",
+            "title": "Is Dir",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "path"
+        ],
+        "title": "DriveAccountPreviewBrowseItemOut"
+      },
+      "DriveAccountPreviewBrowseOut": {
+        "properties": {
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "breadcrumbs": {
+            "items": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Breadcrumbs"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DriveAccountPreviewBrowseItemOut"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "title": "DriveAccountPreviewBrowseOut"
+      },
       "DriveAccountProbeSchedulerSettingOut": {
         "properties": {
           "enabled": {
@@ -39762,6 +39957,13 @@
             },
             "type": "array",
             "title": "Items"
+          },
+          "item_overrides": {
+            "items": {
+              "$ref": "#/components/schemas/ManualOrganizeItemOverrideIn"
+            },
+            "type": "array",
+            "title": "Item Overrides"
           }
         },
         "type": "object",
@@ -39812,6 +40014,50 @@
         },
         "type": "object",
         "title": "ManualOrganizeItemIn"
+      },
+      "ManualOrganizeItemOverrideIn": {
+        "properties": {
+          "origin_path": {
+            "type": "string",
+            "title": "Origin Path"
+          },
+          "confirm": {
+            "type": "boolean",
+            "title": "Confirm",
+            "default": true
+          },
+          "season": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 99.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Season"
+          },
+          "episode": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 9999.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Episode"
+          }
+        },
+        "type": "object",
+        "required": [
+          "origin_path"
+        ],
+        "title": "ManualOrganizeItemOverrideIn"
       },
       "ManualScrapeIn": {
         "properties": {

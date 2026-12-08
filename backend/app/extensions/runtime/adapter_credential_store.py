@@ -1,5 +1,6 @@
 from __future__ import annotations
 from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import logging
 import os
@@ -19,6 +20,17 @@ logger = logging.getLogger(__name__)
 
 _persist_lock = threading.Lock()
 _thread_state = threading.local()
+_EPHEMERAL_PREVIEW_GUARD: ContextVar[bool] = ContextVar("ephemeral_preview_credential_guard", default=False)
+
+
+@contextmanager
+def ephemeral_preview_credential_guard() -> Iterator[None]:
+    """在无落库预览（如 preview-browse）调用栈内彻底阻断一切适配器凭据落库与刷新锁回读。"""
+    token = _EPHEMERAL_PREVIEW_GUARD.set(True)
+    try:
+        yield
+    finally:
+        _EPHEMERAL_PREVIEW_GUARD.reset(token)
 
 
 def _held_refresh_account_ids() -> set[int]:
@@ -52,6 +64,8 @@ def persist_adapter_runtime_config(
     account_name: str | None,
     runtime_config: dict[str, Any] | str | None,
 ) -> bool:
+    if _EPHEMERAL_PREVIEW_GUARD.get():
+        return False
     dt = str(drive_type or "").strip()
     if not dt:
         return False
@@ -65,6 +79,8 @@ def persist_adapter_runtime_config(
         return False
 
     name = str(account_name or "").strip()
+    if name.startswith("__preview_"):
+        return False
     owner = f"cred:{os.getpid()}:{threading.get_ident()}"
     try:
         with _persist_lock, SessionLocal() as db:
@@ -166,9 +182,12 @@ def token_refresh_lock_context(
     - 若定位到账号且读取成功，返回当前 DB 最新解析后的 config dict（供适配器双检是否已被其他 worker 刷新）；
     - 若数据库不可用或未定位到账号，降级 yield None（不阻塞单测或离线场景）。
     """
+    if _EPHEMERAL_PREVIEW_GUARD.get():
+        yield None
+        return
     dt = str(drive_type or "").strip()
     name = str(account_name or "").strip()
-    if not dt:
+    if not dt or name.startswith("__preview_"):
         yield None
         return
 

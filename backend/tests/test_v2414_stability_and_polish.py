@@ -287,16 +287,16 @@ def test_local_scanner_protects_bdmv_and_adapter_patches(tmp_path: Path):
     b._resolve_fid_to_path = lambda p: "/movies"
     pages_called: list[int] = []
 
-    def fake_api_list(remotepath: str, *, page: int = 1, num: int = 200):
+    def fake_api_list(remotepath: str, *, page: int = 1, num: int = 1000):
         pages_called.append(page)
         if page == 1:
-            return {"errno": 0, "list": [{"fs_id": i, "path": f"/movies/f{i}.mp4", "isdir": 0, "size": 10} for i in range(200)]}
-        return {"errno": 0, "list": [{"fs_id": 201, "path": "/movies/f201.mp4", "isdir": 0, "size": 10}]}
+            return {"errno": 0, "list": [{"fs_id": i, "path": f"/movies/f{i}.mp4", "isdir": 0, "size": 10} for i in range(num)]}
+        return {"errno": 0, "list": [{"fs_id": num + 1, "path": f"/movies/f{num + 1}.mp4", "isdir": 0, "size": 10}]}
 
     b._api_list = fake_api_list
     res_b = b.ls_dir("/movies")
     assert res_b["code"] == 0
-    assert len(res_b["data"]["list"]) == 201
+    assert len(res_b["data"]["list"]) == 1001
     assert pages_called == [1, 2]
 
     # Aliyun delete checks batch responses

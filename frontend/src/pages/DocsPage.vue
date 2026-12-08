@@ -1182,8 +1182,8 @@ ports:
               </thead>
               <tbody class="text-[hsl(var(--foreground))]">
                 <tr class="border-t border-[hsl(var(--border))]">
-                  <td class="px-3 py-2 font-medium">开启生成 STRM</td>
-                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">扫描/缓存巡检完成后自动对账生成 .strm 文件。默认复用各账号的 STRM 扫描路径，为空时回退到缓存路径。</td>
+                  <td class="px-3 py-2 font-medium">STRM 自动生效</td>
+                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">后端默认启用（无需手动开关）。给网盘账号配好 STRM 扫描路径后点击「全量同步」即自动补全访问前缀并建库，随后入库与删源自动联动（应急停用可设环境变量 STRM_ENABLED=0）。</td>
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
                   <td class="px-3 py-2 font-medium">包含 CAS 文件目录</td>

@@ -37,8 +37,10 @@ import type {
   ManualNamingPreset,
   ManualOrganizeApplyResult,
   ManualOrganizeItemInput,
+  ManualOrganizeItemOverride,
   ManualOrganizeJobSnapshot,
   ManualOrganizeOptionsResponse,
+  ManualOrganizePlanRow,
   ManualOrganizePreviewResult,
   ManualVarietyExtraPolicy,
   ManualVarietyMode,
@@ -156,6 +158,105 @@ const previewing = ref(false)
 const applying = ref(false)
 const previewResult = ref<ManualOrganizePreviewResult | null>(null)
 const applyResult = ref<ManualOrganizeApplyResult | null>(null)
+const itemOverrides = ref<Record<string, ManualOrganizeItemOverride>>({})
+const editingOverridePath = ref<string | null>(null)
+const editOverrideSeason = ref<string>('')
+const editOverrideEpisode = ref<string>('')
+
+const adoptableConfirmRows = computed(() =>
+  (previewResult.value?.items || []).filter(
+    (r) => r.needs_confirm && r.candidate_season !== null && r.candidate_season !== undefined && r.candidate_episode !== null && r.candidate_episode !== undefined,
+  ),
+)
+const confirmedOverrideCount = computed(() => Object.keys(itemOverrides.value).length)
+
+function formatSeBadge(season: number | null | undefined, episode: number | null | undefined): string {
+  const s = Number(season ?? 0)
+  const e = Number(episode ?? 0)
+  return `S${String(s).padStart(2, '0')}E${String(e).padStart(s === 0 && e >= 100 ? 3 : 2, '0')}`
+}
+
+async function confirmCandidateRow(row: ManualOrganizePlanRow) {
+  if (!row.origin_path) return
+  if (row.candidate_season == null || row.candidate_episode == null) return
+  itemOverrides.value = {
+    ...itemOverrides.value,
+    [row.origin_path]: {
+      origin_path: row.origin_path,
+      confirm: true,
+      season: row.candidate_season,
+      episode: row.candidate_episode,
+    },
+  }
+  editingOverridePath.value = null
+  await handlePreview()
+}
+
+async function confirmAllCandidates() {
+  const rows = adoptableConfirmRows.value
+  if (!rows.length) return
+  const next = { ...itemOverrides.value }
+  for (const row of rows) {
+    if (!row.origin_path || row.candidate_season == null || row.candidate_episode == null) continue
+    next[row.origin_path] = {
+      origin_path: row.origin_path,
+      confirm: true,
+      season: row.candidate_season,
+      episode: row.candidate_episode,
+    }
+  }
+  itemOverrides.value = next
+  editingOverridePath.value = null
+  await handlePreview()
+}
+
+async function clearAllConfirmOverrides() {
+  itemOverrides.value = {}
+  editingOverridePath.value = null
+  await handlePreview()
+}
+
+async function revokeRowOverride(originPath: string) {
+  if (!originPath || !itemOverrides.value[originPath]) return
+  const next = { ...itemOverrides.value }
+  delete next[originPath]
+  itemOverrides.value = next
+  await handlePreview()
+}
+
+function openInlineOverride(row: ManualOrganizePlanRow) {
+  editingOverridePath.value = row.origin_path
+  const initS = row.candidate_season ?? row.season ?? 1
+  const initE = row.candidate_episode ?? row.episode ?? 1
+  editOverrideSeason.value = String(initS)
+  editOverrideEpisode.value = String(initE)
+}
+
+async function submitInlineOverride(row: ManualOrganizePlanRow) {
+  const rawS = String(editOverrideSeason.value ?? '').trim()
+  const rawE = String(editOverrideEpisode.value ?? '').trim()
+  if (rawS === '' || rawE === '') {
+    toast.error('请同时填写季号（0-99）与集号（1-9999）')
+    return
+  }
+  const s = Number(rawS)
+  const e = Number(rawE)
+  if (!Number.isInteger(s) || s < 0 || s > 99 || !Number.isInteger(e) || e < 1 || e > 9999) {
+    toast.error('请输入合法的季号（0-99）与集号（1-9999）')
+    return
+  }
+  itemOverrides.value = {
+    ...itemOverrides.value,
+    [row.origin_path]: {
+      origin_path: row.origin_path,
+      confirm: true,
+      season: s,
+      episode: e,
+    },
+  }
+  editingOverridePath.value = null
+  await handlePreview()
+}
 
 // 内嵌目标目录选择器（零风控复用 browseStorageDir）
 const showDirPicker = ref(false)
@@ -276,6 +377,8 @@ watch(
     form.async_mode = ctx.items.some((i) => i.is_dir) || ctx.items.length > 15
     previewResult.value = null
     applyResult.value = null
+    itemOverrides.value = {}
+    editingOverridePath.value = null
     showDirPicker.value = false
     showTmdbSearch.value = false
     tmdbQuery.value = ctx.title || inferTitleFromFirstItem(ctx.items)
@@ -285,6 +388,14 @@ watch(
     initialFormSnapshot.value = serializeForm()
   },
   { immediate: true },
+)
+
+watch(
+  [() => form.tmdb_id, () => form.variety_mode],
+  () => {
+    itemOverrides.value = {}
+    editingOverridePath.value = null
+  },
 )
 
 function inferTitleFromFirstItem(items: ManualOrganizeItemInput[]): string {
@@ -422,6 +533,7 @@ function buildPayload(useAsync = false) {
     save_as_identify_word: form.save_as_identify_word,
     async_mode: useAsync,
     items: props.context.items,
+    item_overrides: Object.values(itemOverrides.value),
   }
 }
 
@@ -1114,8 +1226,26 @@ onBeforeUnmount(() => {
                       跳过衍生 {{ previewResult.excluded_count }}
                     </span>
                     <span v-if="previewResult.needs_confirm_count" class="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
-                      待确认 {{ previewResult.needs_confirm_count }}（执行时自动跳过）
+                      待确认 {{ previewResult.needs_confirm_count }}（未确认项执行时跳过）
                     </span>
+                    <button
+                      v-if="adoptableConfirmRows.length > 0"
+                      type="button"
+                      class="rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300 cursor-pointer disabled:opacity-50"
+                      :disabled="previewing"
+                      @click="confirmAllCandidates"
+                    >
+                      ✓ 一键采纳全部候选 ({{ adoptableConfirmRows.length }})
+                    </button>
+                    <button
+                      v-if="confirmedOverrideCount > 0"
+                      type="button"
+                      class="rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--background)/0.7)] px-2 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer disabled:opacity-50"
+                      :disabled="previewing"
+                      @click="clearAllConfirmOverrides"
+                    >
+                      撤销已采纳 ({{ confirmedOverrideCount }})
+                    </button>
                   </div>
                   <span
                     v-if="previewResult.conflict_count > 0"
@@ -1149,6 +1279,39 @@ onBeforeUnmount(() => {
                       </span>
                       <div class="flex shrink-0 items-center gap-1">
                         <span
+                          v-if="row.confirmed_by_user"
+                          class="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                        >
+                          已确认
+                        </span>
+                        <button
+                          v-if="row.confirmed_by_user"
+                          type="button"
+                          class="rounded border border-[hsl(var(--border))] px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+                          :disabled="previewing"
+                          @click="revokeRowOverride(row.origin_path)"
+                        >
+                          撤销
+                        </button>
+                        <button
+                          v-if="row.needs_confirm && row.candidate_season != null && row.candidate_episode != null"
+                          type="button"
+                          class="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300 cursor-pointer"
+                          :disabled="previewing"
+                          @click="confirmCandidateRow(row)"
+                        >
+                          ✓ 采纳 {{ formatSeBadge(row.candidate_season, row.candidate_episode) }}
+                        </button>
+                        <button
+                          v-if="row.needs_confirm"
+                          type="button"
+                          class="rounded border border-[hsl(var(--border))] bg-[hsl(var(--background)/0.75)] px-1.5 py-0.5 text-[10px] text-[hsl(var(--foreground)/0.85)] hover:bg-[hsl(var(--muted))] cursor-pointer"
+                          :disabled="previewing"
+                          @click="openInlineOverride(row)"
+                        >
+                          改季集
+                        </button>
+                        <span
                           v-if="typeof row.confidence === 'number'"
                           class="rounded px-1.5 py-0.5 font-mono text-[10px]"
                           :class="row.confidence >= 0.8 && !row.needs_confirm ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300' : 'bg-amber-500/20 text-amber-700 dark:text-amber-300'"
@@ -1162,6 +1325,53 @@ onBeforeUnmount(() => {
                           E{{ String(row.orig_episode).padStart(2, '0') }} → E{{ String(row.episode).padStart(2, '0') }}
                         </span>
                       </div>
+                    </div>
+                    <div
+                      v-if="row.needs_confirm && row.candidate_target_path"
+                      class="truncate text-[11px] text-emerald-700/90 dark:text-emerald-300/90"
+                    >
+                      候选目标：{{ row.candidate_target_path }}
+                    </div>
+                    <div
+                      v-if="editingOverridePath === row.origin_path"
+                      class="mt-1 flex flex-wrap items-center gap-1.5 rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.8)] px-2 py-1.5"
+                    >
+                      <span class="text-[10px] text-[hsl(var(--muted-foreground))]">指定季/集：</span>
+                      <label class="inline-flex items-center gap-1 text-[10px]">
+                        <span>S</span>
+                        <input
+                          v-model="editOverrideSeason"
+                          type="number"
+                          min="0"
+                          max="99"
+                          class="h-6 w-12 rounded border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-1.5 text-[11px] font-mono"
+                        />
+                      </label>
+                      <label class="inline-flex items-center gap-1 text-[10px]">
+                        <span>E</span>
+                        <input
+                          v-model="editOverrideEpisode"
+                          type="number"
+                          min="1"
+                          max="9999"
+                          class="h-6 w-14 rounded border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-1.5 text-[11px] font-mono"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        class="rounded bg-[hsl(var(--primary))] px-2 py-0.5 text-[10px] font-medium text-[hsl(var(--primary-foreground))] cursor-pointer"
+                        :disabled="previewing"
+                        @click="submitInlineOverride(row)"
+                      >
+                        确认
+                      </button>
+                      <button
+                        type="button"
+                        class="rounded border border-[hsl(var(--border))] px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))] cursor-pointer"
+                        @click="editingOverridePath = null"
+                      >
+                        取消
+                      </button>
                     </div>
                     <div v-if="row.match_reason" class="text-[11px] text-[hsl(var(--muted-foreground))]">{{ row.match_reason }}</div>
                     <div v-if="row.conflict" class="text-[11px] text-amber-600 dark:text-amber-400">⚠ {{ row.conflict_reason }}</div>

@@ -61,6 +61,8 @@ from app.services.dl302_strm import (
     get_strm_sync_job,
     get_strm_sync_states,
     invalidate_strm_prefix_audit_cache,
+    list_account_strm_sources,
+    list_strm_source_accounts,
     pause_strm_account_scan,
     pause_strm_sync_job,
     preview_strm_directory,
@@ -167,7 +169,18 @@ def patch_dl302_config(
             cas_root_change.get("skipped_account_ids"),
         )
     rebuild_job_id: str | None = None
-    if bool(config.get("strm_enabled")):
+    # 仅在 STRM 开启、已配置访问前缀 URL 且全站至少存在 1 个已配 STRM 扫描路径的启用账号时，
+    # 配置变更才触发 0-API 存量重写；0 已配路径账号（含纯播放号）仅保存配置，绝不触发空树重写或误删外部 /strm（STAGING-B1）
+    _ready_strm_accounts = [
+        acc
+        for acc in list_strm_source_accounts(db)
+        if list_account_strm_sources(config, acc)
+    ]
+    if (
+        bool(config.get("strm_enabled"))
+        and bool(str(config.get("strm_prefix_url") or "").strip())
+        and bool(_ready_strm_accounts)
+    ):
         strm_content_keys = (
             "strm_enabled",
             "strm_mode",
@@ -249,7 +262,36 @@ def post_dl302_strm_generate(
             ok=False,
             mode=effective_mode,  # type: ignore[arg-type]
             strm_root_dir=root_dir,
-            message="STRM 未启用，请先开启「开启生成 STRM」并保存后再执行生成",
+            message="STRM 未启用，请检查环境变量 STRM_ENABLED 设置",
+        )
+
+    # M-03: 0 个配置扫描路径的账号时拒绝执行生成，避免暗填并持久化 strm_prefix_url
+    source_accounts = list_strm_source_accounts(db)
+    has_ready_accounts = bool(
+        source_accounts and any(list_account_strm_sources(current_cfg, acc) for acc in source_accounts)
+    )
+    if not has_ready_accounts:
+        effective_mode = str(payload.mode or current_cfg.get("strm_mode") or "auto")
+        if effective_mode not in {"auto", "independent"}:
+            effective_mode = "auto"
+        root_dir = str(current_cfg.get("strm_root_dir") or "/strm")
+        audit.write_audit_log(
+            db,
+            actor_user_id=current.user.id,
+            action="dl302.strm.generate",
+            target_type="dl302_setting",
+            target_id="config",
+            ip=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+            success=False,
+            detail="skipped=no_scan_path",
+        )
+        db.commit()
+        return DL302StrmGenerateOut(
+            ok=False,
+            mode=effective_mode,  # type: ignore[arg-type]
+            strm_root_dir=root_dir,
+            message="当前没有已配置 STRM 扫描路径的启用网盘账号，请先前往「网盘账号」配置扫描目录",
         )
 
     result = rebuild_dl302_strm(

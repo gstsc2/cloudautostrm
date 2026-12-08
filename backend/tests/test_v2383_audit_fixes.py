@@ -204,11 +204,12 @@ def test_p1_6_quark_tv_refresh_lock_and_chinese_error_retry(monkeypatch):
     ad = QuarkAdapter(
         cookie="c=1",
         config={"cookie": "c=1", "device_id": "dev1", "refresh_token": "rt_init", "access_token": "at_old"},
+        account_name="quark_p1_6_isolated",
         no_login=True,
     )
     exchange_calls = 0
 
-    def _fake_exchange(*, device_id, value, is_refresh):
+    def _fake_exchange(*, device_id, value, is_refresh, **_kw):
         nonlocal exchange_calls
         time.sleep(0.05)
         exchange_calls += 1
@@ -227,7 +228,7 @@ def test_p1_6_quark_tv_refresh_lock_and_chinese_error_retry(monkeypatch):
     # 中文报错（如“令牌过期”）也能触发自动续期重试
     call_seq = {"n": 0}
 
-    def _fake_tv_req(method, pathname, *, device_id, access_token="", params=None, json_body=None):
+    def _fake_tv_req(method, pathname, *, device_id, access_token="", params=None, json_body=None, **_kw):
         call_seq["n"] += 1
         if call_seq["n"] == 1:
             raise RuntimeError("[errno=40001] 令牌过期，请重新登录")
@@ -855,8 +856,11 @@ def test_strm_sync_static_archive_skip_and_pause_checkpoint(db_session, tmp_path
     db_session.commit()
     db_session.refresh(acc)
 
+    from app.services.lsdir_engine import pipeline as lsdir_pipeline
+
     monkeypatch.setenv("XXM_TESTING", "1")
     monkeypatch.setattr(drive_account_lsdir_scan, "SessionLocal", lambda: db_session)
+    monkeypatch.setattr(lsdir_pipeline, "SessionLocal", lambda: db_session)
     # 防止测试内 close 关闭共享 db_session
     orig_close = db_session.close
     monkeypatch.setattr(db_session, "close", lambda: None)
@@ -1181,9 +1185,17 @@ def test_issue6_sanitize_shareurl_cloud139_and_subdir_whitelist():
     assert sanitize_shareurl("https://pan.quark.cn/s/abc123#top") == "https://pan.quark.cn/s/abc123"
 
 
-def test_issue3_opencode_go_session_header_and_anthropic_fallback():
+def test_issue3_opencode_go_session_header_and_anthropic_fallback(monkeypatch):
     """回归（GitHub Issue #3 OpenCode Go）：自动注入 x-opencode-session 头、自建中转 400 自愈重试及 Anthropic /messages 回退。"""
+    import socket as _socket
+    from app.core import net_safety as _net_safety
     from app.services.monitor_organize import ai_provider
+
+    monkeypatch.setattr(
+        _net_safety.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))],
+    )
 
     # 1) 直连 opencode.ai/zen/go/v1 主动携带稳定 x-opencode-session 与 UA
     seen_headers: list[dict] = []

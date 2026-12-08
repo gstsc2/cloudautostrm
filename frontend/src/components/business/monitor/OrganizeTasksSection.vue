@@ -463,6 +463,7 @@ const ACTION_TYPE_OPTIONS: { value: 'move' | 'rename'; label: string }[] = [
 
 const VARIETY_EPISODE_MODE_OPTIONS: { value: '' | VarietyEpisodeMode; label: string }[] = [
   { value: '', label: '继承全局策略' },
+  { value: 'tmdb_season', label: 'TMDB 全季与特别篇精准对齐 (tmdb_season · 推荐大综艺)' },
   { value: 'slot', label: 'Emby 槽位编号 (slot · 推荐综艺)' },
   { value: 'per_file', label: '每文件顺延 (per_file)' },
   { value: 'per_period', label: '每期同号 (per_period)' },
@@ -487,6 +488,14 @@ const VARIETY_MODE_DETAIL_MAP: Record<
   VarietyEpisodeMode,
   { badge: string; title: string; summary: string; example: string; tip: string }
 > = {
+  tmdb_season: {
+    badge: '精准对齐',
+    title: 'TMDB 全季与特别篇精准对齐（tmdb_season · 按播出日期+标题+上下部）',
+    summary:
+      '自动拉取 TMDB 全季分集（含 Season 0 特别篇），按播出日期、期号、上下部与标题综合打分，精准归入 Season 00（纯享/加更/先导）与正片季绝对集号，不再把衍生版与正片混编错号；低置信度自动转「待确认」人工核对。普通电视剧完全不受影响。',
+    example: '2026-10-10 第1期上 → Season 04/S04E01 · 2026-10-10 第1期上纯享 → Season 00/S00E134',
+    tip: '适合《现在就出发》等在 TMDB 上维护了完整 Season 0 特别篇与正片分集表的国产综艺。',
+  },
   slot: {
     badge: '推荐综艺',
     title: 'Emby 槽位编号（slot · 期号 × 100 + 档位）',

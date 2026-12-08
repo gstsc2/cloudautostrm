@@ -419,8 +419,7 @@ def test_r2_51_search_cache_and_circuit_breaker(monkeypatch: pytest.MonkeyPatch,
     from app.services.resource_search_providers import ProviderResult
 
     resource_search._SUGGESTIONS_CACHE.clear()
-    resource_search._CIRCUIT_FAIL_COUNTS.clear()
-    resource_search._CIRCUIT_OPEN_UNTIL.clear()
+    resource_search.reset_search_circuit_breakers()
 
     create_drive_account(db_session, name="q_cache_1", drive_type="quark", cookie="k=1", priority=10)
     rows = resource_search.ensure_default_sources(db_session)
@@ -478,8 +477,12 @@ def test_r2_52_orphan_strm_reconcile_moves_to_trash(tmp_path: Path, monkeypatch:
     (strm_root / "movies").mkdir(parents=True)
     keep_file = strm_root / "movies" / "keep.strm"
     orphan_file = strm_root / "movies" / "orphan.strm"
-    keep_file.write_text("http://127.0.0.1/d/keep.mkv\n", encoding="utf-8")
-    orphan_file.write_text("http://127.0.0.1/d/orphan.mkv\n", encoding="utf-8")
+    keep_file.write_text("http://127.0.0.1/dl/auto/keep.mkv\n", encoding="utf-8")
+    orphan_file.write_text("http://127.0.0.1/dl/auto/orphan.mkv\n", encoding="utf-8")
+    (strm_root / f"{dl302_strm._MANIFEST_PREFIX}auto.json").write_text(
+        '["movies/keep.strm","movies/orphan.strm"]',
+        encoding="utf-8",
+    )
 
     monkeypatch.setattr(
         dl302_strm,
@@ -487,7 +490,7 @@ def test_r2_52_orphan_strm_reconcile_moves_to_trash(tmp_path: Path, monkeypatch:
         lambda db: {"strm_enabled": True, "strm_root_dir": str(strm_root), "strm_mode": "auto", "strm_prefix_url": "http://127.0.0.1"},
     )
     monkeypatch.setattr(dl302_strm, "list_strm_source_accounts", lambda db: [])
-    monkeypatch.setattr(dl302_strm, "build_auto_strm_tree", lambda db, accs, pfx, cfg: ({"movies/keep.strm": "http://127.0.0.1/d/keep.mkv"}, {}))
+    monkeypatch.setattr(dl302_strm, "build_auto_strm_tree", lambda db, accs, pfx, cfg: ({"movies/keep.strm": "http://127.0.0.1/dl/auto/keep.mkv"}, {}))
 
     res = dl302_strm.reconcile_orphan_strm_files(db_session, dry_run=False, trigger="test")
     assert res["ok"] is True

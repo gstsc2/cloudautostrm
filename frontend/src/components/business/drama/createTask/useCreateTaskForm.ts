@@ -69,7 +69,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     pattern: '',
     replace: '',
     ignore_extension: true,
-    variety_episode_mode: '' as '' | 'slot' | 'per_file' | 'per_period',
+    variety_episode_mode: '' as '' | 'slot' | 'per_file' | 'per_period' | 'tmdb_season',
     variety_extra_policy: '' as '' | 'same_season' | 'season00' | 'exclude',
     runweek_mode: 'manual' as 'auto' | 'manual',
     runweek: [] as number[],
@@ -304,6 +304,11 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       title: '跟随全局策略（与监控整理实时同步）',
       example: '在「系统设置 → 识别与命名 → 3. 分版与特别篇」修改一次，追剧任务与监控整理同时生效。',
       desc: '留空自动读取全局综艺集号与加更策略；普通电视剧完全不受影响。',
+    },
+    tmdb_season: {
+      title: 'TMDB 全季与特别篇精准对齐（tmdb_season · 推荐大综艺）',
+      example: '2026-10-10 第1期上 → S04E01 · 2026-10-10 第1期上纯享 → S00E134（需已关联 TMDB）',
+      desc: '拉取 TMDB 全季分集（含 Season 0 特别篇），按播出日期、期号、上下部与标题精准匹配绝对集号；未匹配或模糊文件保持原名防错号。',
     },
     slot: {
       title: 'Emby 槽位编号（slot · 推荐综艺）',

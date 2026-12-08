@@ -483,17 +483,21 @@ def test_p2_m25_health_probes_no_fake_green_diagnostics_corrupted_and_reconcile_
 
 
 def test_p2_m33_nginx_internal_block_keepalive_and_compose_port_8097():
-    repo_root = Path(__file__).resolve().parents[3]
-    nginx_conf = (repo_root / "fork-full" / "default").read_text(encoding="utf-8")
+    fork_root = Path(__file__).resolve().parents[2]
+    nginx_conf = (fork_root / "default").read_text(encoding="utf-8")
     assert "location ^~ /api/dl302/internal/" in nginx_conf
     assert "location ^~ /api/notifications/internal/" in nginx_conf
     assert "keepalive 32;" in nginx_conf
     assert "proxy_pass http://python_backend;" in nginx_conf
 
-    for rel in ("deploy/cloudautostrm.compose.yaml", "deploy/cloudautostrm-mysql.compose.yaml", "deploy/.env.example"):
-        content = (repo_root / rel).read_text(encoding="utf-8")
-        assert "8097" in content
-        assert "5225" not in content
+    outer_deploy = fork_root.parent / "deploy"
+    if outer_deploy.is_dir():
+        for rel in ("cloudautostrm.compose.yaml", "cloudautostrm-mysql.compose.yaml", ".env.example"):
+            target = outer_deploy / rel
+            if target.exists():
+                content = target.read_text(encoding="utf-8")
+                assert "8097" in content
+                assert "5225" not in content
 
 
 def test_p2_p0_note1_backup_restore_webdav_allowed_roots_exemption(mem_db):

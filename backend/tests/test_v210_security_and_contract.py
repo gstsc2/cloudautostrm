@@ -496,8 +496,10 @@ def test_bug_030_031_032_033_f013_f014_full_coverage(db_session, tmp_path, monke
         assert nb["results"] == []
         assert "没有启用" in nb["message"]
 
-        # 3. BUG-032: POST /dl302/strm/generate 在 strm_enabled=False 时返回 ok=False
+        # 3. BUG-032: POST /dl302/strm/generate 在 STRM_ENABLED=0 应急关闭时返回 ok=False
+        monkeypatch.setenv("STRM_ENABLED", "0")
         gen_disabled = client.post("/api/dl302/strm/generate", json={"mode": "independent"})
+        monkeypatch.delenv("STRM_ENABLED", raising=False)
         assert gen_disabled.status_code == 200
         assert gen_disabled.json()["ok"] is False
         assert "未启用" in gen_disabled.json()["message"]
@@ -549,8 +551,14 @@ def test_bug_030_031_032_033_f013_f014_full_coverage(db_session, tmp_path, monke
         )
         db_session.flush()
 
-        # PATCH 开启 STRM + independent + flat（在 Windows 上 tmp_path 含盘符，validate_strm_root_dir 要求 / 开头；直接测 API 配置读写 + rebuild_dl302_strm 落盘）
+        # PATCH 开启 STRM + independent + flat（在 Windows 上 tmp_path 含盘符，validate_strm_root_dir 要求 / 开头；在 Linux CI 非 root 无权创建 /strm；统一将生效 strm_root_dir 指向 tmp_path/strm）
         monkeypatch.setattr("app.api.routes.dl302_settings.reload_dl302", lambda: (True, "ok"))
+        _orig_load_strm_cfg = dl302_strm.load_effective_strm_config
+        monkeypatch.setattr(
+            dl302_strm,
+            "load_effective_strm_config",
+            lambda _db, mode=None: {**_orig_load_strm_cfg(_db, mode=mode), "strm_root_dir": str(strm_root)},
+        )
         patch_cfg = client.patch(
             "/api/dl302/config",
             json={

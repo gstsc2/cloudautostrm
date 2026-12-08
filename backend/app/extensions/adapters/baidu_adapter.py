@@ -187,6 +187,8 @@ class BaiduAdapter(BaseCloudDriveAdapter):
         no_login: bool = False,
     ):
         super().__init__(cookie, index, config=config, no_login=no_login)
+        self.account_name = str(account_name or "").strip()
+        self._account_name = self.account_name
         self._cookies_dict: Dict[str, str] = {}
         self._session: Optional[requests.Session] = None
         self._bduss: str = ""

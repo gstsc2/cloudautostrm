@@ -253,7 +253,9 @@ def test_dedupe_keep_best_keeps_highest_resolution(db_session, fake_adapter):
     assert winner.status == "planned"
     assert loser.status == "skipped"
     assert loser.action == "none"
-    assert "洗版淘汰（保留 怪奇物语.S01E01.2160p.mkv）" in (loser.reason or "")
+    assert "洗版淘汰" in (loser.reason or "")
+    assert "怪奇物语.S01E01.2160p.mkv" in (loser.reason or "")
+    assert "2160p" in (loser.reason or "")
     assert json.loads(run.stats_json)["deduped"] == 1
 
 

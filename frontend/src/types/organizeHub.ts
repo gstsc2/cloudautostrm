@@ -119,6 +119,13 @@ export interface ManualOrganizeItemInput {
   size?: number
 }
 
+export interface ManualOrganizeItemOverride {
+  origin_path: string
+  confirm?: boolean
+  season?: number | null
+  episode?: number | null
+}
+
 export interface ManualOrganizePayload {
   storage_kind: OrganizeStorageKind
   account_id?: number | null
@@ -150,6 +157,7 @@ export interface ManualOrganizePayload {
   identify_word_pattern?: string
   async_mode?: boolean
   items: ManualOrganizeItemInput[]
+  item_overrides?: ManualOrganizeItemOverride[]
 }
 
 export interface ManualOrganizePlanRow {
@@ -170,6 +178,11 @@ export interface ManualOrganizePlanRow {
   excluded?: boolean
   excluded_reason?: string
   needs_confirm?: boolean
+  confirmed_by_user?: boolean
+  candidate_season?: number | null
+  candidate_episode?: number | null
+  candidate_target_name?: string
+  candidate_target_path?: string
   confidence?: number
   match_reason?: string
   tmdb_title?: string

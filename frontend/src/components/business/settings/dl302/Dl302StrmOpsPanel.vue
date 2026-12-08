@@ -90,10 +90,9 @@ const {
   formatTime,
 } = useDl302Context()
 
-// 统一可折叠「STRM 总控卡」+ 3 格运维工具箱单开互斥
+// 统一可折叠「STRM 总控卡」+ 3 格运维工具箱单开互斥（默认始终收起，把首屏让给生成方式与全量同步）
 const controlCardRef = ref<HTMLElement | null>(null)
 const controlCardExpanded = ref(false)
-const controlCardUserToggled = ref(false)
 const deleteSyncStatus = ref<StrmDeleteSyncStatus | null>(null)
 const deleteSyncLoading = ref(false)
 const syncParamsOpen = ref(false)
@@ -103,12 +102,10 @@ const reconcileEmbeddedOpen = ref(false)
 const previewRenderKey = ref(0)
 
 function handleControlCardExpandedChange(nextVal: boolean) {
-  controlCardUserToggled.value = true
   controlCardExpanded.value = nextVal
 }
 
 function openControlCard({ scroll = true } = {}) {
-  controlCardUserToggled.value = true
   controlCardExpanded.value = true
   if (scroll) {
     void nextTick(() => {
@@ -116,16 +113,6 @@ function openControlCard({ scroll = true } = {}) {
     })
   }
 }
-
-// 首次配置（未开启或 0 个 .strm）默认展开总控卡，已配置就绪则默认折叠为两行紧凑状态条
-watch(
-  () => [loading.value, strmSummary.enabled, strmSummary.generated_file_count] as const,
-  ([isLoading, enabled, count]) => {
-    if (isLoading || controlCardUserToggled.value) return
-    controlCardExpanded.value = !enabled || count === 0
-  },
-  { immediate: true },
-)
 
 async function loadDeleteSyncStatus() {
   if (deleteSyncLoading.value) return
@@ -596,7 +583,7 @@ const activeToolMeta = computed(() => {
                   :disabled="!canWrite || strmSyncing"
                   class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))]"
                 >
-                  <option value="">全部启用网盘账号</option>
+                  <option value="">全部已配目录账号（未填目录的播放号自动跳过）</option>
                   <option v-for="acc in strmSyncAccounts" :key="acc.id" :value="String(acc.id)">
                     {{ acc.name }} ({{ acc.drive_type }})
                   </option>
@@ -709,6 +696,16 @@ const activeToolMeta = computed(() => {
             <div v-if="strmSyncResult.message" class="text-[11px] text-[hsl(var(--muted-foreground))]">
               {{ strmSyncResult.message }}
             </div>
+          </div>
+
+          <div
+            v-if="!loading && strmSummary.path_ready_account_count === 0"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+          >
+            <span>尚未给网盘账号配置 STRM 扫描路径；配置完成后点击「全量同步」将自动生成 .strm 并激活后台自动联动。</span>
+            <Button size="sm" variant="outline" class="h-6 px-2.5 text-[11px] shrink-0" @click="router.push('/drives')">
+              前往网盘账号配置
+            </Button>
           </div>
         </div>
 

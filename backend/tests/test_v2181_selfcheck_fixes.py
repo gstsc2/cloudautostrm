@@ -52,7 +52,17 @@ def _make_client(db_session) -> TestClient:
 # ---------------------------------------------------------------------------
 # R2-113: 自检三方对账（快速同步路径 + 缓存合并 + 报告 drive_scan_source）
 # ---------------------------------------------------------------------------
-def test_r2113_three_way_reconcile_sources(db_session):
+def test_r2113_three_way_reconcile_sources(db_session, tmp_path, monkeypatch):
+    from app.services import dl302_strm as _strm_svc
+
+    empty_strm = tmp_path / "empty_strm_r2113"
+    empty_strm.mkdir(parents=True, exist_ok=True)
+    _orig_load = _strm_svc.load_effective_strm_config
+    monkeypatch.setattr(
+        _strm_svc,
+        "load_effective_strm_config",
+        lambda db, mode=None: {**_orig_load(db, mode=mode), "strm_root_dir": str(empty_strm)},
+    )
     # 1. include_drive_scan=False -> not_requested，绝不触发实时列举
     r1 = sc_checks.check_data_three_way_reconcile(db_session, include_drive_scan=False)
     assert r1["status"] == "pass"
@@ -76,7 +86,17 @@ def test_r2113_three_way_reconcile_sources(db_session):
 # ---------------------------------------------------------------------------
 # R2-113 + R2-114: 端到端全量自检跑完（含全量 OpenAPI GET 冒烟）；v2.25.1 起新增 data.naming_conflicts → 10 项
 # ---------------------------------------------------------------------------
-def test_r2113_r2114_selfcheck_full_checks_completed(tmp_path):
+def test_r2113_r2114_selfcheck_full_checks_completed(tmp_path, monkeypatch):
+    from app.services import dl302_strm as _strm_svc
+
+    empty_strm = tmp_path / "empty_strm_selfcheck"
+    empty_strm.mkdir(parents=True, exist_ok=True)
+    _orig_load = _strm_svc.load_effective_strm_config
+    monkeypatch.setattr(
+        _strm_svc,
+        "load_effective_strm_config",
+        lambda db, mode=None: {**_orig_load(db, mode=mode), "strm_root_dir": str(empty_strm)},
+    )
     engine = create_engine(
         f"sqlite:///{tmp_path / 'selfcheck_v2181.db'}",
         connect_args={"check_same_thread": False},

@@ -1286,7 +1286,7 @@ export interface paths {
         put?: never;
         /**
          * Post Dl2 Reverse Proxy Reload
-         * @description v2.33.0: 热重载可选纯 Python 反代 302 插件监听器。
+         * @description v2.33.0: 热重载可选纯 Python 反代 302 插件监听器（双进程控制面转发 :8001 执行，避免 :8000 抢绑端口）。
          */
         post: operations["post_dl2_reverse_proxy_reload_api_dl2_reverse_proxy_reload_post"];
         delete?: never;
@@ -1304,7 +1304,7 @@ export interface paths {
         };
         /**
          * Get Dl2 Reverse Proxy Status
-         * @description v2.33.0: 查询可选纯 Python 反代 302 插件运行状态（默认关闭零开销）。
+         * @description v2.33.0: 查询可选纯 Python 反代 302 插件运行状态（双进程控制面透传查询 :8001 真实监听态）。
          */
         get: operations["get_dl2_reverse_proxy_status_api_dl2_reverse_proxy_status_get"];
         put?: never;
@@ -3083,6 +3083,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/drive-accounts/preview-browse": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Preview Browse Drive Account Dirs
+         * @description 新建/编辑账号保存前，直接用当前表单凭据实时浏览一级云盘目录（不落库、零长 DB 会话、经独立代理 SSRF 校验）。
+         */
+        post: operations["post_preview_browse_drive_account_dirs_api_drive_accounts_preview_browse_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/drive-accounts/probe/scheduler": {
         parameters: {
             query?: never;
@@ -3671,7 +3691,7 @@ export interface paths {
         put?: never;
         /**
          * Post Bluray Execute
-         * @description 提交后台蓝光原盘一键归集任务（原子移动 + 缓存迁移 + STRM 同步 + Emby 局部刷新）。
+         * @description 提交后台蓝光原盘一键归集任务（原子移动 + 可选同名外挂字幕联动 + 缓存迁移 + STRM 同步 + Emby 局部刷新）。
          */
         post: operations["post_bluray_execute_api_library_governance_bluray_execute_post"];
         delete?: never;
@@ -3731,7 +3751,7 @@ export interface paths {
         put?: never;
         /**
          * Post Bluray Scan
-         * @description 只读零云盘 API 扫描混在普通电影目录中的蓝光原盘（BDMV 文件夹 + .iso 镜像）。
+         * @description 只读零云盘 API 扫描混在普通电影目录中的蓝光原盘（BDMV 文件夹 / .iso 镜像 / 封装版 4K 蓝光原盘电影 .mkv/.mp4）。
          */
         post: operations["post_bluray_scan_api_library_governance_bluray_scan_post"];
         delete?: never;
@@ -9926,6 +9946,11 @@ export interface components {
             /** Items */
             items: components["schemas"]["BlurayExecuteItemIn"][];
             /**
+             * Move Matching Sidecars
+             * @default true
+             */
+            move_matching_sidecars: boolean;
+            /**
              * Sync Strm
              * @default true
              */
@@ -9973,6 +9998,11 @@ export interface components {
              */
             include_iso: boolean;
             /**
+             * Include Remux Video
+             * @default true
+             */
+            include_remux_video: boolean;
+            /**
              * Limit
              * @default 300
              */
@@ -9983,6 +10013,16 @@ export interface components {
              */
             min_iso_size_mb: number;
             /**
+             * Min Video Size Gb
+             * @default 20
+             */
+            min_video_size_gb: number;
+            /**
+             * Move Matching Sidecars
+             * @default true
+             */
+            move_matching_sidecars: boolean;
+            /**
              * Source Root
              * @default /
              */
@@ -9992,6 +10032,11 @@ export interface components {
              * @default /媒体库/蓝光原盘
              */
             target_dir: string;
+            /**
+             * Video Keywords
+             * @default Remux,BDRemux,BluRay,Blu-Ray,UHD,蓝光原盘,4K原盘,原盘
+             */
+            video_keywords: string;
         };
         /** BoardPrecheckOut */
         BoardPrecheckOut: {
@@ -12353,6 +12398,57 @@ export interface components {
             /** Used Space */
             used_space?: number | null;
         };
+        /** DriveAccountPreviewBrowseIn */
+        DriveAccountPreviewBrowseIn: {
+            /** Account Id */
+            account_id?: number | null;
+            /** Config */
+            config?: {
+                [key: string]: unknown;
+            } | null;
+            /** Cookie */
+            cookie?: string | null;
+            /** Drive Type */
+            drive_type: string;
+            /**
+             * Path
+             * @default /
+             */
+            path: string;
+        };
+        /** DriveAccountPreviewBrowseItemOut */
+        DriveAccountPreviewBrowseItemOut: {
+            /**
+             * Fid
+             * @default
+             */
+            fid: string;
+            /**
+             * Is Dir
+             * @default true
+             */
+            is_dir: boolean;
+            /** Name */
+            name: string;
+            /** Path */
+            path: string;
+        };
+        /** DriveAccountPreviewBrowseOut */
+        DriveAccountPreviewBrowseOut: {
+            /** Breadcrumbs */
+            breadcrumbs?: {
+                [key: string]: string;
+            }[];
+            /** Items */
+            items?: components["schemas"]["DriveAccountPreviewBrowseItemOut"][];
+            /** Path */
+            path: string;
+            /**
+             * Truncated
+             * @default false
+             */
+            truncated: boolean;
+        };
         /** DriveAccountProbeSchedulerSettingOut */
         DriveAccountProbeSchedulerSettingOut: {
             /**
@@ -14426,6 +14522,8 @@ export interface components {
              * @default
              */
             identify_word_pattern: string;
+            /** Item Overrides */
+            item_overrides?: components["schemas"]["ManualOrganizeItemOverrideIn"][];
             /** Items */
             items?: components["schemas"]["ManualOrganizeItemIn"][];
             /**
@@ -14551,6 +14649,20 @@ export interface components {
              * @default 0
              */
             size: number;
+        };
+        /** ManualOrganizeItemOverrideIn */
+        ManualOrganizeItemOverrideIn: {
+            /**
+             * Confirm
+             * @default true
+             */
+            confirm: boolean;
+            /** Episode */
+            episode?: number | null;
+            /** Origin Path */
+            origin_path: string;
+            /** Season */
+            season?: number | null;
         };
         /** ManualScrapeIn */
         ManualScrapeIn: {
@@ -25321,6 +25433,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DriveAccountLsdirCacheStatusListOut"];
+                };
+            };
+        };
+    };
+    post_preview_browse_drive_account_dirs_api_drive_accounts_preview_browse_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DriveAccountPreviewBrowseIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DriveAccountPreviewBrowseOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

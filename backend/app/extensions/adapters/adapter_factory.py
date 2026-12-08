@@ -26,6 +26,33 @@ from app.extensions.adapters.guangya_adapter import GuangyaAdapter
 logger = logging.getLogger(__name__)
 
 
+_ADAPTER_SESSION_ATTRS: tuple[str, ...] = (
+    "session",
+    "_session",
+    "auth_session",
+    "_open_session",
+    "_proapi_life_session",
+    "_market_session",
+)
+
+
+def iter_adapter_sessions(adapter: Any) -> list[Any]:
+    """枚举适配器及其内部子客户端（如 GuangyaAdapter._client._session）持有的全部 HTTP Session。"""
+    sessions: list[Any] = []
+    seen_ids: set[int] = set()
+    targets: list[Any] = [adapter]
+    sub_client = getattr(adapter, "_client", None)
+    if sub_client is not None:
+        targets.append(sub_client)
+    for obj in targets:
+        for sess_attr in _ADAPTER_SESSION_ATTRS:
+            sess_obj = getattr(obj, sess_attr, None)
+            if sess_obj is not None and id(sess_obj) not in seen_ids:
+                seen_ids.add(id(sess_obj))
+                sessions.append(sess_obj)
+    return sessions
+
+
 class AdapterFactory:
     """适配器工厂"""
 
@@ -186,9 +213,8 @@ class AdapterFactory:
                 raw_proxy = str((runtime_config or {}).get("proxy_url") or "").strip()
                 norm_proxy = normalize_account_proxy_url(raw_proxy) if raw_proxy else ""
 
-                for sess_attr in ("session", "_session", "auth_session", "_open_session", "_proapi_life_session", "_market_session"):
-                    sess_obj = getattr(adapter, sess_attr, None)
-                    if sess_obj is not None and hasattr(sess_obj, "mount"):
+                for sess_obj in iter_adapter_sessions(adapter):
+                    if hasattr(sess_obj, "mount"):
                         configure_session_pool(sess_obj, pool_connections=16, pool_maxsize=32)
                         if norm_proxy:
                             sess_obj.trust_env = False

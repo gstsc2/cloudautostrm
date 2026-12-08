@@ -32,11 +32,12 @@ def test_r2136_hop_session_pool_headers_prewarm_and_stats(db_session, monkeypatc
     dl2_redirect.dl2_link_cache.clear()
     dl2_redirect.dl2_adapter_cache.clear()
     dl2_redirect.dl2_stats.reset()
+    dl2_redirect.invalidate_dl2_routing_policy_cache()
     monkeypatch.delenv("DL2_CACHE_TTL", raising=False)
 
     # 验证模块级连接池配置与默认缓存参数
     assert dl2_redirect.get_dl2_cache_ttl() == 1800
-    assert dl2_redirect.dl2_link_cache._maxsize == 4096
+    assert dl2_redirect.dl2_link_cache._maxsize == 8192
     https_adapter = dl2_redirect._HOP_SESSION.get_adapter("https://download.cloud.189.cn")
     assert https_adapter._pool_connections == 8
     assert https_adapter._pool_maxsize == 16
@@ -174,6 +175,7 @@ def test_r2136_single_flight_5_concurrent_only_resolves_once(db_session, monkeyp
     dl2_redirect.dl2_link_cache.clear()
     dl2_redirect.dl2_adapter_cache.clear()
     dl2_redirect.dl2_stats.reset()
+    dl2_redirect.invalidate_dl2_routing_policy_cache()
 
     acc = DriveAccount(
         name="天翼并发测试",
@@ -221,9 +223,19 @@ def test_r2136_single_flight_5_concurrent_only_resolves_once(db_session, monkeyp
         is_default=True,
         runtime_status="active",
     )
+    from app.services.dl2_redirect_parts import pool_cache
+
     monkeypatch.setattr(dl2_redirect, "_select_account", lambda db, dt: acc_snap)
     monkeypatch.setattr(dl2_redirect, "_select_accounts", lambda db, dt: [acc_snap])
+    monkeypatch.setattr(dl2_redirect, "get_dl2_routing_policy", lambda db: ("priority", True))
     monkeypatch.setattr(dl2_redirect, "_lookup_cached_meta", lambda db, aid, cands: (None, False, 2048))
+    monkeypatch.setattr(
+        pool_cache,
+        "lookup_cached_meta_batch",
+        lambda db, missing_metas, clean_path: {int(acc.id): (["/剧/Concurrent.S01E05.mkv"], None, False, 2048, "")},
+    )
+    # 预先填充播放路由配置缓存，避免 5 个并发线程同时使用共享测试 db_session 触发 SQLite 并发访问冲突
+    dl2_redirect.get_dl2_playback_options(db_session)
 
     with patch.object(AdapterFactory, "create_adapter", return_value=_Slow189()):
         def _worker(_idx: int):

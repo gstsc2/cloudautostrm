@@ -67,7 +67,7 @@ def _admin_headers() -> dict[str, str]:
             user = User(
                 username="admin",
                 email="admin@pytest.local",
-                password_hash=hash_password("TestAdmin!2026"),
+                hashed_password=hash_password("TestAdmin!2026"),
                 is_active=True,
             )
             db.add(user)

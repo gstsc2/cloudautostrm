@@ -109,9 +109,13 @@ def _call_external_dl302_rpc(
 
 
 def reload_dl302(*, timeout_seconds: float = 2.0, throttle_key: str | None = None) -> Tuple[bool, str]:
-    """热重载可选纯 Python 反代 302 插件（默认关闭时零开销返回 ok）。"""
+    """热重载可选纯 Python 反代 302 插件（双进程控制面 :8000 不抢绑反代端口，统一交由 :8001 播放面承载）。"""
     _ = (timeout_seconds, throttle_key)
     try:
+        from app.services.playback_sync import is_control_with_split_playback
+
+        if is_control_with_split_playback():
+            return True, "delegated_to_playback_process"
         from app.services import dl2_reverse_proxy
 
         status = dl2_reverse_proxy.reload_reverse_proxy()

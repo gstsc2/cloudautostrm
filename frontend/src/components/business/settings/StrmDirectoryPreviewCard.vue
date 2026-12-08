@@ -191,7 +191,7 @@ onMounted(() => void loadCacheStatus())
         </template>
       </span>
       <span>·</span>
-      <span class="truncate">
+      <span class="max-w-full break-all sm:truncate">
         前缀：<code class="font-mono text-[hsl(var(--foreground))]">{{ data.config_snapshot.strm_prefix_url || '未配置（将按访问地址推断）' }}</code>
       </span>
       <span v-if="hasRefreshingAccount" class="ml-auto text-sky-600 dark:text-sky-400">
@@ -224,7 +224,7 @@ onMounted(() => void loadCacheStatus())
           </label>
         </div>
         <div class="max-h-[420px] overflow-auto rounded-xl border border-[hsl(var(--border))]">
-          <table class="w-full text-left text-xs">
+          <table class="min-w-[640px] w-full text-left text-xs">
             <thead class="sticky top-0 z-10 border-b border-[hsl(var(--border))] bg-[hsl(var(--muted))] text-[11px] text-[hsl(var(--muted-foreground))]">
               <tr>
                 <th class="px-2.5 py-2 font-medium">账号 / 路由</th>

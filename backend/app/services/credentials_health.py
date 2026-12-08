@@ -288,29 +288,25 @@ def rotate_secret_key(
         logger.error("轮换密钥前自动备份失败 key=%s err=%s", clean_key, exc)
         raise bad_request("CREDENTIAL_BACKUP_FAILED", f"轮换前自动安全备份失败，已中止：{exc}") from exc
 
-    # 2. 生成新密钥并原子写入 secrets.json
-    sec_path = secrets_file_path()
-    data: dict[str, str] = {}
-    if sec_path.exists():
-        loaded = json.loads(sec_path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            data = {str(k): str(v) for k, v in loaded.items() if isinstance(k, str) and isinstance(v, str)}
-    new_value = secrets.token_urlsafe(48)
-    data[clean_key] = new_value
-    # 保证其余 3 键原样存在
-    for k, _label, _rot in ALL_SECRET_SPECS:
-        if not data.get(k):
-            existing_val = str(getattr(settings, k, "") or "")
-            if existing_val:
-                data[k] = existing_val
+    # 2. 生成新密钥并加跨进程锁原子写入 secrets.json（独立随机临时名，防并发抢写 .json.tmp）
+    from app.core.settings import secrets_file_lock, write_secrets_atomic
 
-    tmp = sec_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    try:
-        os.chmod(tmp, 0o600)
-    except Exception as chmod_exc:
-        logger.debug("chmod secrets tmp skipped: %s", chmod_exc)
-    tmp.replace(sec_path)
+    sec_path = secrets_file_path()
+    new_value = secrets.token_urlsafe(48)
+    with secrets_file_lock(sec_path):
+        data: dict[str, str] = {}
+        if sec_path.exists():
+            loaded = json.loads(sec_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = {str(k): str(v) for k, v in loaded.items() if isinstance(k, str) and isinstance(v, str)}
+        data[clean_key] = new_value
+        # 保证其余 3 键原样存在
+        for k, _label, _rot in ALL_SECRET_SPECS:
+            if not data.get(k):
+                existing_val = str(getattr(settings, k, "") or "")
+                if existing_val:
+                    data[k] = existing_val
+        write_secrets_atomic(sec_path, data)
 
     # 3. 立即热更新内存中的 settings，使旧 JWT / pepper / notify token 即刻失效
     setattr(settings, clean_key, new_value)

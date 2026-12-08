@@ -36,6 +36,7 @@ from app.services.drama_update_progress import (
     compute_task_library_progress,
     evaluate_drama_task_completed,
     load_library_video_cache_rows,
+    load_library_video_cache_rows_for_tasks,
     maybe_auto_delete_completed_drama_task,
 )
 from app.services.resource_search import fetch_task_suggestions, verify_task_suggestions
@@ -302,7 +303,7 @@ def compute_subscription_completed(
 
 
 def load_library_eps_map(db: Session, items: list[object], tmdb_payload_map: dict | None) -> dict[str, list[int]]:
-    """批量计算「每个追剧任务在媒体库里已入库的集号」，用于快照为空时的进度兜底。"""
+    """批量计算「每个追剧任务在媒体库里已入库的集号」，仅对按需兜底的任务下推 SQL 过滤查询（避免全表扫 lsdir_cache）。"""
     out: dict[str, list[int]] = {}
     candidates = [
         it
@@ -313,10 +314,11 @@ def load_library_eps_map(db: Session, items: list[object], tmdb_payload_map: dic
     if not candidates:
         return out
     try:
-        video_rows, acc_id_by_name = load_library_video_cache_rows(db)
+        video_rows, acc_id_by_name = load_library_video_cache_rows_for_tasks(db, candidates, tmdb_payload_map)
     except Exception as exc:
         logger.warning("加载媒体库缓存失败，跳过追剧进度兜底：%s", exc)
         return out
+    norm_fp_cache: dict[str, str] = {}
     for it in candidates:
         key = tmdb_cache_key(it)
         tmdb_payload = tmdb_payload_map.get(key) if (key and isinstance(tmdb_payload_map, dict)) else None
@@ -336,6 +338,7 @@ def load_library_eps_map(db: Session, items: list[object], tmdb_payload_map: dic
                 extra=extra,
                 video_rows=video_rows,
                 acc_id_by_name=acc_id_by_name,
+                norm_fp_cache=norm_fp_cache,
             )
         except Exception as exc:
             logger.warning("任务 %s 追剧进度兜底计算失败：%s", getattr(it, "id", ""), exc)
@@ -541,7 +544,26 @@ def list_tasks_enriched(
     tmdb_payload_map = load_tmdb_payload_map(db, items)
     snapshot_map = load_savepath_snapshot_map(db, items)
     sync_task_uids_map = load_sync_task_uids_map(db, items)
-    library_eps_map = load_library_eps_map(db, items, tmdb_payload_map)
+    # 仅对存在快照但快照本身解析不出已存集数（需要媒体库兜底）的 TV 追剧任务查 lsdir_cache，
+    # 绝大多数已有完整快照的任务直接 0 查询跳过，消除 GET /api/tasks 全表扫 lsdir_cache 慢加载。
+    fallback_needed_items: list[object] = []
+    for item in items:
+        if str(getattr(item, "task_type", "") or "") != "drama":
+            continue
+        key = tmdb_cache_key(item)
+        if key is None or key[0] != "tv":
+            continue
+        uid = str(getattr(item, "task_uid", "") or "").strip()
+        snap = snapshot_map.get(uid)
+        if snap is None:
+            continue
+        pre_prog = build_drama_update_progress(
+            tmdb_details=tmdb_payload_map.get(key),
+            snapshot=snap,
+        )
+        if (not pre_prog.available) and pre_prog.tmdb_episode is not None:
+            fallback_needed_items.append(item)
+    library_eps_map = load_library_eps_map(db, fallback_needed_items, tmdb_payload_map) if fallback_needed_items else {}
     return [
         task_out(
             db,
@@ -898,32 +920,56 @@ def mkdir_for_task_drive(db: Session, payload: DriveMkdirIn) -> DriveMkdirOut:
 
 
 def build_drama_progress_summary(db: Session) -> dict[str, Any]:
-    """F-045: 追剧进度视图汇总（基于媒体库真实缓存计算已入库集数、缺集明细与版本计数）。"""
+    """F-045: 追剧进度视图汇总（基于媒体库真实缓存按需 SQL 下推计算已入库集数、缺集明细与版本计数）。"""
     all_tasks = list_tasks_recent_executions(db, limit=1)
     tmdb_status_map = load_tmdb_status_map(db, all_tasks)
     tmdb_payload_map = load_tmdb_payload_map(db, all_tasks)
-    video_rows, acc_id_by_name = load_library_video_cache_rows(db)
+    # 批量补齐跨语言/电影缺失的 TMDB 兜底载荷，消除循环内 N+1 查询
+    missing_tids = sorted(
+        {
+            int(t.tmdb_id)
+            for t in all_tasks
+            if getattr(t, "tmdb_id", None)
+            and (tmdb_cache_key(t) is None or tmdb_payload_map.get(tmdb_cache_key(t)) is None)
+        }
+    )
+    fallback_payload_by_tid: dict[int, dict[str, Any]] = {}
+    if missing_tids:
+        fb_rows = db.execute(
+            select(TMDBMediaCache.tmdb_id, TMDBMediaCache.payload_json)
+            .where(TMDBMediaCache.tmdb_id.in_(missing_tids))
+            .order_by(TMDBMediaCache.updated_at.desc())
+        ).all()
+        for tid_val, raw_fb in fb_rows:
+            tid_int = int(tid_val)
+            if tid_int in fallback_payload_by_tid or not raw_fb:
+                continue
+            try:
+                parsed_fb = json.loads(raw_fb)
+                if isinstance(parsed_fb, dict):
+                    fallback_payload_by_tid[tid_int] = parsed_fb
+            except Exception as fb_exc:
+                logger.debug("parse fallback tmdb payload failed: %s", fb_exc)
+
+    merged_payload_map: dict[Any, Any] = dict(tmdb_payload_map)
+    for t in all_tasks:
+        key = tmdb_cache_key(t)
+        if key and merged_payload_map.get(key) is None and getattr(t, "tmdb_id", None):
+            fb = fallback_payload_by_tid.get(int(t.tmdb_id))
+            if fb is not None:
+                merged_payload_map[key] = fb
+
+    video_rows, acc_id_by_name = load_library_video_cache_rows_for_tasks(db, all_tasks, merged_payload_map)
+    norm_fp_cache: dict[str, str] = {}
 
     items: list[dict[str, Any]] = []
     active_cnt = ended_cnt = disabled_cnt = total_saved = 0
     for t in all_tasks:
         key = tmdb_cache_key(t)
         tmdb_status = tmdb_status_map.get(key) if key else None
-        tmdb_payload = tmdb_payload_map.get(key) if key else None
+        tmdb_payload = merged_payload_map.get(key) if key else None
         if tmdb_payload is None and getattr(t, "tmdb_id", None):
-            fallback_row = db.execute(
-                select(TMDBMediaCache.payload_json)
-                .where(TMDBMediaCache.tmdb_id == int(t.tmdb_id))
-                .order_by(TMDBMediaCache.updated_at.desc())
-                .limit(1)
-            ).scalars().first()
-            if fallback_row:
-                try:
-                    parsed_fb = json.loads(fallback_row)
-                    if isinstance(parsed_fb, dict):
-                        tmdb_payload = parsed_fb
-                except Exception as fb_exc:
-                    logger.debug("parse fallback tmdb payload failed: %s", fb_exc)
+            tmdb_payload = fallback_payload_by_tid.get(int(t.tmdb_id))
 
         extra: dict[str, Any] = {}
         if getattr(t, "extra_json", None):
@@ -940,6 +986,7 @@ def build_drama_progress_summary(db: Session) -> dict[str, Any]:
             extra=extra,
             video_rows=video_rows,
             acc_id_by_name=acc_id_by_name,
+            norm_fp_cache=norm_fp_cache,
         )
         saved_eps = int(prog["saved_episodes"])
         saved_files = int(prog["saved_files_count"])

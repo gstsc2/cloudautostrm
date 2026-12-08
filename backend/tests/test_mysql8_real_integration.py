@@ -471,6 +471,7 @@ def test_mysql8_concurrent_writes_read_committed_and_retry(mysql_session_factory
 
     setup_db = mysql_session_factory()
     acc = _create_temp_drive_account(setup_db, drive_type="115")
+    account_id = int(acc.id)
     shared_key = f"ci_rc_{uuid.uuid4().hex[:10]}"
     try:
         # 1) 验证 READ COMMITTED 隔离级别：会话 A 持开放事务期间能看到会话 B 新提交结果
@@ -502,7 +503,7 @@ def test_mysql8_concurrent_writes_read_committed_and_retry(mysql_session_factory
                     def _do_write() -> None:
                         upsert_drive_account_lsdir_items(
                             wdb,
-                            account_id=acc.id,
+                            account_id=account_id,
                             drive_type="115",
                             parent_fid=f"pf_{worker_idx}",
                             parent_path=f"/并发/w{worker_idx}",
@@ -543,14 +544,15 @@ def test_mysql8_concurrent_writes_read_committed_and_retry(mysql_session_factory
             setup_db.execute(
                 select(sa.func.count())
                 .select_from(DriveAccountLsdirCache)
-                .where(DriveAccountLsdirCache.account_id == acc.id)
+                .where(DriveAccountLsdirCache.account_id == account_id)
             ).scalar()
             or 0
         )
         assert int(written_count) == 16
     finally:
+        setup_db.rollback()
         setup_db.execute(delete(SystemConfig).where(SystemConfig.config_key == shared_key))
-        _cleanup_drive_account(setup_db, acc.id)
+        _cleanup_drive_account(setup_db, account_id)
         setup_db.close()
 
 

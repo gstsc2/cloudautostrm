@@ -358,12 +358,14 @@ def test_strm_output_subdir_auto_flat_account_and_nfo(db_session, tmp_path):
     assert auto_tree["video/4K/Demo.strm"] == "http://127.0.0.1:5116/dl/auto/4K/Demo.mkv"
     assert "115480/Show.S01E01.strm" in auto_tree
 
-    # 2) independent + flat：123 落到 video/4K/Demo.strm，URL 走 /dl2/123/4K/Demo.mkv
+    # 2) independent + flat：123 落到 video/4K/Demo.strm，URL 走 /dl2/123/4K/Demo.mkv（v2.57.3 内置直链 fid 签名锚点）
     flat_tree, skipped_f, _ = dl302_strm.build_independent_strm_tree(
         db_session, [acc123, acc115], "http://127.0.0.1:5116", {**base_cfg, "strm_layout": "flat"}
     )
     assert skipped_f == 0
-    assert flat_tree["video/4K/Demo.strm"] == "http://127.0.0.1:5116/dl2/123/4K/Demo.mkv"
+    flat_url = flat_tree["video/4K/Demo.strm"]
+    assert flat_url.startswith("http://127.0.0.1:5116/dl2/123/4K/Demo.mkv?")
+    assert "fid=f1" in flat_url and "sig=" in flat_url
     assert "115480/Show.S01E01.strm" in flat_tree
 
     # 3) independent + account：123 落到 123主号/video/4K/Demo.strm
@@ -371,7 +373,9 @@ def test_strm_output_subdir_auto_flat_account_and_nfo(db_session, tmp_path):
         db_session, [acc123], "http://127.0.0.1:5116", {**base_cfg, "strm_layout": "account"}
     )
     assert skipped_a == 0
-    assert acc_tree["123主号/video/4K/Demo.strm"] == "http://127.0.0.1:5116/dl2/123/4K/Demo.mkv"
+    acc_url = acc_tree["123主号/video/4K/Demo.strm"]
+    assert acc_url.startswith("http://127.0.0.1:5116/dl2/123/4K/Demo.mkv?")
+    assert "fid=f1" in acc_url and "sig=" in acc_url
 
     # 4) NFO 本地相对目录推导与 strm_output_subdir 对齐
     strm_root = tmp_path / "strm"

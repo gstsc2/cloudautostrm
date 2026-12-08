@@ -305,8 +305,8 @@ def schedule_next_episode_prewarm(
     now = time.monotonic()
     key = (drive_key, clean_path, str(quality or "").strip().lower())
     with _NEXT_EP_LOCK:
-        last = _NEXT_EP_RECENT.get(key, 0.0)
-        if now - last < 120.0:
+        last = _NEXT_EP_RECENT.get(key)
+        if last is not None and (now - last) < 120.0:
             return False
         _NEXT_EP_RECENT[key] = now
         if len(_NEXT_EP_RECENT) > 512:

@@ -1,13 +1,25 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
+import threading
 from urllib.parse import quote_plus
 
 from pydantic import AnyUrl, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_logger = logging.getLogger(__name__)
+_SECRETS_THREAD_LOCK = threading.Lock()
+_REQUIRED_SECRET_KEYS = (
+    "jwt_secret_key",
+    "refresh_token_pepper",
+    "internal_runtime_notify_token",
+    "credential_encryption_key",
+)
 
 
 def secrets_file_path() -> Path:
@@ -24,52 +36,151 @@ def secrets_file_path() -> Path:
 _secrets_file_path = secrets_file_path
 
 
-def _load_or_init_secrets() -> dict[str, str]:
-    path = secrets_file_path()
+def _read_secrets_file(path: Path) -> dict[str, str]:
     data: dict[str, str] = {}
+    if not path.exists():
+        return data
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if isinstance(k, str) and isinstance(v, str):
+                    data[k] = v
+    except Exception as exc:
+        _logger.debug("read secrets.json failed path=%s err=%s", path, exc)
+        return {}
+    return data
 
-    if path.exists():
+
+@contextmanager
+def secrets_file_lock(path: Path):
+    """跨进程 + 进程内互斥锁，保护 secrets.json 初始化与轮换免受 :8000 / :8001 双进程冷启竞态。"""
+    lock_path = path.parent / ".secrets.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _SECRETS_THREAD_LOCK:
+        fp = None
+        locked_posix = False
+        locked_win = False
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                for k, v in raw.items():
-                    if isinstance(k, str) and isinstance(v, str):
-                        data[k] = v
+            fp = open(lock_path, "a+b")
+            try:
+                os.chmod(lock_path, 0o600)
+            except OSError as chmod_exc:
+                _logger.debug("chmod secrets lock file skipped: %s", chmod_exc)
+            if os.name == "posix":
+                import fcntl
+
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+                locked_posix = True
+            else:
+                import msvcrt
+
+                # Windows msvcrt 强制锁会阻塞其他进程读字节 0，因此直接对偏移 0 加字节范围锁（无需先 read/write）
+                fp.seek(0)
+                msvcrt.locking(fp.fileno(), msvcrt.LK_LOCK, 1)
+                locked_win = True
+            yield
+        finally:
+            if fp is not None:
+                try:
+                    if locked_posix:
+                        import fcntl
+
+                        fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+                    elif locked_win:
+                        import msvcrt
+
+                        fp.seek(0)
+                        msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError as unlock_exc:
+                    _logger.debug("unlock secrets lock file skipped: %s", unlock_exc)
+                try:
+                    fp.close()
+                except OSError as close_exc:
+                    _logger.debug("close secrets lock file skipped: %s", close_exc)
+
+
+def write_secrets_atomic(path: Path, data: dict[str, str]) -> None:
+    """独立随机临时名（防共享 secrets.json.tmp 竞态）+ 0600 权限 + os.replace 原子写入 secrets.json。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    tmp = path.parent / f".secrets.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(6)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp), flags, 0o600)
+    try:
+        try:
+            fh = os.fdopen(fd, "wb")
         except Exception:
-            data = {}
-
-    changed = False
-
-    if not data.get("jwt_secret_key"):
-        data["jwt_secret_key"] = secrets.token_urlsafe(48)
-        changed = True
-
-    if not data.get("refresh_token_pepper"):
-        data["refresh_token_pepper"] = secrets.token_urlsafe(48)
-        changed = True
-
-    if not data.get("internal_runtime_notify_token"):
-        data["internal_runtime_notify_token"] = secrets.token_urlsafe(48)
-        changed = True
-
-    if not data.get("credential_encryption_key"):
-        from cryptography.fernet import Fernet
-
-        data["credential_encryption_key"] = Fernet.generate_key().decode("ascii")
-        changed = True
-
-    if changed:
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.close(fd)
+            raise
+        with fh:
+            fh.write(payload)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError as fsync_exc:
+                _logger.debug("fsync secrets tmp skipped: %s", fsync_exc)
         try:
             os.chmod(tmp, 0o600)
         except OSError as chmod_exc:
-            import logging as _logging
+            _logger.debug("chmod secrets tmp file skipped: %s", chmod_exc)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError as rm_exc:
+            _logger.debug("cleanup secrets tmp failed path=%s err=%s", tmp, rm_exc)
+        raise
 
-            _logging.getLogger(__name__).debug("chmod secrets tmp file skipped: %s", chmod_exc)
-        tmp.replace(path)
 
-    return data
+def _load_or_init_secrets(overrides: dict[str, str] | None = None) -> dict[str, str]:
+    path = secrets_file_path()
+    clean_overrides = {
+        k: str(v).strip()
+        for k, v in (overrides or {}).items()
+        if k in _REQUIRED_SECRET_KEYS and str(v or "").strip()
+    }
+
+    # 热启动快路径：文件已存在、4 键齐全且与显式环境变量覆盖一致时 0 写盘、0 建锁文件
+    if path.exists():
+        fast_data = _read_secrets_file(path)
+        if all(fast_data.get(k) for k in _REQUIRED_SECRET_KEYS) and all(
+            fast_data.get(k) == v for k, v in clean_overrides.items()
+        ):
+            return fast_data
+
+    # 慢路径（首启/补键/覆盖）：跨进程文件锁内双检再原子写，确保双进程共享同一组密钥且零竞态
+    with secrets_file_lock(path):
+        data = _read_secrets_file(path)
+        changed = not path.exists()
+
+        for k, v in clean_overrides.items():
+            if data.get(k) != v:
+                data[k] = v
+                changed = True
+
+        if not data.get("jwt_secret_key"):
+            data["jwt_secret_key"] = secrets.token_urlsafe(48)
+            changed = True
+
+        if not data.get("refresh_token_pepper"):
+            data["refresh_token_pepper"] = secrets.token_urlsafe(48)
+            changed = True
+
+        if not data.get("internal_runtime_notify_token"):
+            data["internal_runtime_notify_token"] = secrets.token_urlsafe(48)
+            changed = True
+
+        if not data.get("credential_encryption_key"):
+            from cryptography.fernet import Fernet
+
+            data["credential_encryption_key"] = Fernet.generate_key().decode("ascii")
+            changed = True
+
+        if changed:
+            write_secrets_atomic(path, data)
+
+        return data
 
 
 class Settings(BaseSettings):
@@ -286,43 +397,17 @@ class Settings(BaseSettings):
         return str((Path(__file__).resolve().parents[2] / raw).resolve())
 
     def model_post_init(self, __context) -> None:
-        secrets_data = _load_or_init_secrets()
-
-        jwt = (self.jwt_secret_key or "").strip()
-        pepper = (self.refresh_token_pepper or "").strip()
-        internal_notify = (self.internal_runtime_notify_token or "").strip()
-        cred_key = (self.credential_encryption_key or "").strip()
-
-        if not jwt:
-            self.jwt_secret_key = secrets_data["jwt_secret_key"]
-        else:
-            secrets_data["jwt_secret_key"] = jwt
-
-        if not pepper:
-            self.refresh_token_pepper = secrets_data["refresh_token_pepper"]
-        else:
-            secrets_data["refresh_token_pepper"] = pepper
-
-        if not internal_notify:
-            self.internal_runtime_notify_token = secrets_data["internal_runtime_notify_token"]
-        else:
-            secrets_data["internal_runtime_notify_token"] = internal_notify
-
-        if not cred_key:
-            self.credential_encryption_key = secrets_data["credential_encryption_key"]
-        else:
-            secrets_data["credential_encryption_key"] = cred_key
-
-        path = _secrets_file_path()
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(secrets_data, ensure_ascii=False, indent=2), encoding="utf-8")
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError as chmod_exc:
-            import logging as _logging
-
-            _logging.getLogger(__name__).debug("chmod secrets tmp file skipped: %s", chmod_exc)
-        tmp.replace(path)
+        overrides = {
+            "jwt_secret_key": (self.jwt_secret_key or "").strip(),
+            "refresh_token_pepper": (self.refresh_token_pepper or "").strip(),
+            "internal_runtime_notify_token": (self.internal_runtime_notify_token or "").strip(),
+            "credential_encryption_key": (self.credential_encryption_key or "").strip(),
+        }
+        secrets_data = _load_or_init_secrets(overrides=overrides)
+        self.jwt_secret_key = secrets_data["jwt_secret_key"]
+        self.refresh_token_pepper = secrets_data["refresh_token_pepper"]
+        self.internal_runtime_notify_token = secrets_data["internal_runtime_notify_token"]
+        self.credential_encryption_key = secrets_data["credential_encryption_key"]
 
 
 settings = Settings()

@@ -150,7 +150,14 @@ class BlurayScanIn(BaseModel):
     target_dir: str = Field(default="/媒体库/蓝光原盘", min_length=2, max_length=512)
     include_bdmv: bool = True
     include_iso: bool = True
+    include_remux_video: bool = True
     min_iso_size_mb: int = Field(default=1024, ge=50, le=102400)
+    min_video_size_gb: int = Field(default=20, ge=1, le=500)
+    video_keywords: str = Field(
+        default="Remux,BDRemux,BluRay,Blu-Ray,UHD,蓝光原盘,4K原盘,原盘",
+        max_length=300,
+    )
+    move_matching_sidecars: bool = True
     limit: int = Field(default=300, ge=1, le=1000)
 
 
@@ -172,6 +179,7 @@ class BlurayExecuteIn(BaseModel):
     items: list[BlurayExecuteItemIn] = Field(min_length=1, max_length=300)
     conflict_policy: Literal["skip"] = "skip"
     sync_strm: bool = True
+    move_matching_sidecars: bool = True
 
 
 @router.post("/bluray/scan", dependencies=[Depends(require_permissions(TASK_READ))])
@@ -180,7 +188,7 @@ def post_bluray_scan(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(get_current_user),
 ):
-    """只读零云盘 API 扫描混在普通电影目录中的蓝光原盘（BDMV 文件夹 + .iso 镜像）。"""
+    """只读零云盘 API 扫描混在普通电影目录中的蓝光原盘（BDMV 文件夹 / .iso 镜像 / 封装版 4K 蓝光原盘电影 .mkv/.mp4）。"""
     _ = current
     body = payload or BlurayScanIn()
     return bluray_migrate.scan_bluray_discs(
@@ -190,7 +198,11 @@ def post_bluray_scan(
         target_dir=body.target_dir,
         include_bdmv=body.include_bdmv,
         include_iso=body.include_iso,
+        include_remux_video=body.include_remux_video,
         min_iso_size_mb=body.min_iso_size_mb,
+        min_video_size_gb=body.min_video_size_gb,
+        video_keywords=body.video_keywords,
+        move_matching_sidecars=body.move_matching_sidecars,
         limit=body.limit,
     )
 
@@ -202,13 +214,14 @@ def post_bluray_execute(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(get_current_user),
 ):
-    """提交后台蓝光原盘一键归集任务（原子移动 + 缓存迁移 + STRM 同步 + Emby 局部刷新）。"""
+    """提交后台蓝光原盘一键归集任务（原子移动 + 可选同名外挂字幕联动 + 缓存迁移 + STRM 同步 + Emby 局部刷新）。"""
     res = bluray_migrate.submit_bluray_migrate_job(
         db,
         target_dir=payload.target_dir,
         items=[it.model_dump() for it in payload.items],
         conflict_policy=payload.conflict_policy,
         sync_strm=bool(payload.sync_strm),
+        move_matching_sidecars=bool(payload.move_matching_sidecars),
     )
     audit.write_audit_log(
         db,

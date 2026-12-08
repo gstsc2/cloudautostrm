@@ -50,7 +50,6 @@ const {
   enabledEmbyTargetCount,
   strmSyncJob,
   saveStrm,
-  toggleStrmEnabled,
   handleGenerateStrm,
 } = useDl302Context()
 
@@ -236,7 +235,35 @@ const isDeleteSyncDirty = computed(() => {
 
 const hasAnyUnsavedChanges = computed(() => isStrmConfigDirty.value || isDeleteSyncDirty.value)
 
-const willTriggerRewriteOnSave = computed(() => Boolean(form.strm_enabled) && isStrmRewriteDirty.value)
+const willTriggerRewriteOnSave = computed(() => Boolean(form.strm_prefix_url.trim()) && isStrmRewriteDirty.value)
+
+const strmAutoBadge = computed(() => {
+  if (Number(strmSummary.path_ready_account_count || 0) <= 0) {
+    return {
+      state: 'missing_path' as const,
+      label: '待配置扫描路径',
+      title: '尚未给网盘账号配置 STRM 扫描路径，点击前往「网盘账号」配置',
+      badgeClass: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/22 cursor-pointer',
+      dotClass: 'bg-amber-500',
+    }
+  }
+  if (!strmSummary.prefix_ready && Number(strmSummary.generated_file_count || 0) <= 0) {
+    return {
+      state: 'pending_sync' as const,
+      label: 'STRM 待同步',
+      title: '扫描路径已就绪，点击下方「全量同步」将自动补全访问前缀并首次建库',
+      badgeClass: 'bg-sky-500/15 text-sky-700 dark:text-sky-300',
+      dotClass: 'bg-sky-500',
+    }
+  }
+  return {
+    state: 'ready' as const,
+    label: 'STRM 就绪',
+    title: 'STRM 自动生成与增量联动已就绪（无需手动开关）',
+    badgeClass: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
+    dotClass: 'bg-emerald-500',
+  }
+})
 
 const saveButtonLabel = computed(() => {
   if (savingAll.value || savingStrm.value) return '保存中...'
@@ -255,11 +282,8 @@ const prefixDisplayShort = computed(() => {
   return raw.replace(/^https?:\/\//i, '')
 })
 
-async function handleTopMasterToggle(nextVal: boolean) {
-  const ok = await toggleStrmEnabled(nextVal)
-  if (ok) {
-    emit('refresh-delete-sync')
-  }
+function goDrivesPage() {
+  void router.push('/drives')
 }
 
 async function handleSaveAll() {
@@ -327,32 +351,34 @@ function goMediaTargets() {
 <template>
   <div
     class="rounded-2xl border bg-[hsl(var(--card))] shadow-2xs overflow-hidden transition-colors"
-    :class="!strmSummary.enabled ? 'border-amber-500/45' : 'border-[hsl(var(--border))]'"
+    :class="strmAutoBadge.state === 'missing_path' ? 'border-amber-500/40' : 'border-[hsl(var(--border))]'"
   >
-    <!-- 行 1：常驻 STRM 总开关 + 精简状态胶囊 + 展开/收起 -->
+    <!-- 行 1：自动派生 STRM 状态胶囊 + 精简状态指标 + 展开/收起 -->
     <div
       class="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3"
-      :class="!strmSummary.enabled ? 'bg-amber-500/[0.06]' : ''"
+      :class="strmAutoBadge.state === 'missing_path' ? 'bg-amber-500/[0.04]' : ''"
     >
       <div class="flex flex-wrap items-center gap-1.5 text-xs min-w-0">
-        <div class="inline-flex items-center gap-2 mr-1">
-          <ToggleSwitch
-            :model-value="Boolean(form.strm_enabled)"
-            :disabled="!canWrite || !configLoaded || savingStrm || savingAll"
-            @update:model-value="handleTopMasterToggle"
-          />
-          <span
-            class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-semibold"
-            :class="
-              strmSummary.enabled
-                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-            "
-          >
-            <span class="h-1.5 w-1.5 rounded-full" :class="strmSummary.enabled ? 'bg-emerald-500' : 'bg-amber-500'" />
-            {{ strmSummary.enabled ? 'STRM 已开启' : 'STRM 未开启 · 必选项' }}
-          </span>
-        </div>
+        <button
+          v-if="strmAutoBadge.state === 'missing_path'"
+          type="button"
+          class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-semibold transition"
+          :class="strmAutoBadge.badgeClass"
+          :title="strmAutoBadge.title"
+          @click="goDrivesPage"
+        >
+          <span class="h-1.5 w-1.5 rounded-full" :class="strmAutoBadge.dotClass" />
+          {{ strmAutoBadge.label }}
+        </button>
+        <span
+          v-else
+          class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-semibold"
+          :class="strmAutoBadge.badgeClass"
+          :title="strmAutoBadge.title"
+        >
+          <span class="h-1.5 w-1.5 rounded-full" :class="strmAutoBadge.dotClass" />
+          {{ strmAutoBadge.label }}
+        </span>
 
         <span class="rounded-full bg-[hsl(var(--muted)/0.75)] px-2 py-0.5 text-[11px] text-[hsl(var(--muted-foreground))] tabular-nums">
           账号 <strong class="text-[hsl(var(--foreground))]">{{ strmSummary.path_ready_account_count }}</strong>/{{ strmSummary.source_account_count }}
@@ -502,10 +528,14 @@ function goMediaTargets() {
     <!-- 展开态主体：核心开关 + 路径与前缀 + 低频 CAS 折叠 + 统一保存底栏 -->
     <div v-if="expanded" class="border-t border-[hsl(var(--border))] px-4 py-4 space-y-3.5 text-xs">
       <div
-        v-if="!strmSummary.enabled"
-        class="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+        v-if="strmSummary.path_ready_account_count === 0"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
       >
-        首次使用请先确认上方「生成方式」及下方「STRM 生成目录」「前缀 URL」，然后打开顶部总开关（开启后扫盘与入库才会自动生成 .strm；缺少源路径账号：{{ strmSummary.path_missing_account_count }}）。
+        <span>尚未配置任何网盘的 STRM 扫描路径；配置好扫描路径后直接点击「全量同步」即可自动生成并启用后台增量联动（缺少源路径账号：{{ strmSummary.path_missing_account_count }}）。</span>
+        <Button size="sm" variant="outline" class="h-6 px-2 text-[11px] shrink-0" @click="goDrivesPage">
+          去配置扫描路径
+          <ArrowRight class="ml-1 h-3 w-3" />
+        </Button>
       </div>
 
       <!-- 核心开关 1：Emby / Jellyfin 局部刷新（全站单一真相来源） -->

@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import posixpath
+import re
 from datetime import date, datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -156,6 +157,149 @@ def load_library_video_cache_rows(db: Session) -> tuple[list[tuple[int, str, str
     return video_rows, acc_id_by_name
 
 
+def _escape_like_pattern(raw: str) -> str:
+    return str(raw or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _extract_task_sql_search_anchors(
+    task: Any,
+    tmdb_payload: dict[str, Any] | None,
+) -> tuple[str | None, list[str], bool]:
+    """从追剧任务提取可下推 SQL LIKE 的安全前缀与已转义 LIKE 模式（严格覆盖 `_norm_title` 匹配集合）。
+
+    返回 `(savepath, like_patterns, unfilterable)`：
+    - 常规词（去标点后含长度 >=2 的连续段）：取最长连续段构造 `%escaped%`；
+    - 标点分隔单字片名（如 `9-1-1` / `S.H.I.E.L.D.`，`_norm_title` 长度 2..12）：构造字符保序子序列模式 `%9%1%1%`，
+      确保无论库内是 `9-1-1`、`9.1.1` 还是 `911` 均 100% 命中且零全表扫；
+    - 极端超长单字缩写（`_norm_title` 长度 >12 且无 >=2 连续段）：返回 `unfilterable=True` 安全回退全量加载。
+    """
+    savepath = str(getattr(task, "savepath", "") or "").strip().replace("\\", "/").rstrip("/")
+    eff_savepath = savepath if (savepath and savepath != "/") else None
+
+    raw_candidates: list[str] = [str(getattr(task, "taskname", "") or "")]
+    if isinstance(tmdb_payload, dict):
+        for k in ("name", "original_name", "title", "original_title"):
+            v = tmdb_payload.get(k)
+            if isinstance(v, str) and v.strip():
+                raw_candidates.append(v.strip())
+    if eff_savepath:
+        base_seg = posixpath.basename(eff_savepath)
+        if base_seg and base_seg.lower() not in _GENERIC_SAVE_DIR_TOKENS:
+            raw_candidates.append(base_seg)
+
+    like_patterns: list[str] = []
+    seen: set[str] = set()
+    unfilterable = False
+    for cand in raw_candidates:
+        cleaned = re.sub(r"[（(]\s*(?:19|20)\d{2}\s*[）)]", " ", str(cand or "").strip())
+        cleaned = re.sub(r"[（(][^）)]{0,24}[）)]", " ", cleaned)
+        parts = [p.strip().lower() for p in re.split(r"[\s._\-·:：,，!！?？/\\]+", cleaned) if len(p.strip()) >= 2]
+        if parts:
+            # 选最长连续片段作为 SQL 预筛锚点：若整串规范名命中路径，其最长连续子词必然出现在路径中
+            anchor = max(parts, key=len)
+            pat = f"%{_escape_like_pattern(anchor)}%"
+            if pat not in seen:
+                seen.add(pat)
+                like_patterns.append(pat)
+            continue
+
+        # 标点分隔单字片名（如 9-1-1 / S.H.I.E.L.D.）：若 _norm_title 长度 >=2，用转义子序列 LIKE 保底覆盖全部变体
+        norm_cand = library_episode_dedup._norm_title(cand)
+        if len(norm_cand) < 2:
+            continue
+        if len(norm_cand) <= 12:
+            subseq_pat = "%" + "%".join(_escape_like_pattern(ch) for ch in norm_cand) + "%"
+            if subseq_pat not in seen:
+                seen.add(subseq_pat)
+                like_patterns.append(subseq_pat)
+        else:
+            unfilterable = True
+    return eff_savepath, like_patterns, unfilterable
+
+
+def load_library_video_cache_rows_for_tasks(
+    db: Session,
+    tasks: list[Any],
+    tmdb_payload_map: dict[Any, Any] | None = None,
+) -> tuple[list[tuple[int, str, str]], dict[str, int]]:
+    """按追剧任务的 savepath 前缀与作品锚点下推 SQL 过滤加载 lsdir 视频缓存，避免每次打开 /tasks 全表扫数十万行。"""
+    if not tasks:
+        return [], {}
+
+    from sqlalchemy import func, or_
+
+    acc_id_by_name: dict[str, int] = {}
+    for aid, name in db.execute(select(DriveAccount.id, DriveAccount.name)).all():
+        if name:
+            acc_id_by_name[str(name).strip()] = int(aid)
+
+    savepaths: set[str] = set()
+    like_patterns: set[str] = set()
+    has_unfilterable_task = False
+    for it in tasks:
+        mt = str(getattr(it, "tmdb_media_type", "") or "").strip().lower()
+        tid = getattr(it, "tmdb_id", None)
+        tmdb_payload = None
+        if isinstance(tmdb_payload_map, dict) and tid is not None:
+            tmdb_payload = tmdb_payload_map.get((mt or "tv", int(tid))) or tmdb_payload_map.get(("tv", int(tid)))
+        sp, task_patterns, task_unfilterable = _extract_task_sql_search_anchors(
+            it,
+            tmdb_payload if isinstance(tmdb_payload, dict) else None,
+        )
+        if task_unfilterable or (not sp and not task_patterns):
+            has_unfilterable_task = True
+            break
+        if sp:
+            savepaths.add(sp)
+        for pat in task_patterns:
+            like_patterns.add(pat)
+
+    if has_unfilterable_task:
+        return load_library_video_cache_rows(db)
+
+    predicates: list[Any] = []
+    lower_fp = func.lower(DriveAccountLsdirCache.full_path)
+    for sp in sorted(savepaths):
+        sp_low = sp.lower()
+        esc_sp = _escape_like_pattern(sp_low)
+        predicates.append(lower_fp == sp_low)
+        predicates.append(lower_fp.like(f"{esc_sp}/%", escape="\\"))
+    for pat in sorted(like_patterns):
+        predicates.append(lower_fp.like(pat, escape="\\"))
+
+    if not predicates:
+        return [], acc_id_by_name
+
+    # 分批执行 OR 谓词（每批 40 条），兼容 SQLite/MySQL 表达式树深度上限并去重
+    video_rows: list[tuple[int, str, str]] = []
+    seen_ids: set[int] = set()
+    chunk_size = 40
+    for idx in range(0, len(predicates), chunk_size):
+        chunk = predicates[idx : idx + chunk_size]
+        rows = db.execute(
+            select(
+                DriveAccountLsdirCache.id,
+                DriveAccountLsdirCache.account_id,
+                DriveAccountLsdirCache.full_path,
+                DriveAccountLsdirCache.name,
+            ).where(
+                DriveAccountLsdirCache.is_dir.is_(False),
+                or_(*chunk),
+            )
+        ).all()
+        for row_id, aid, fp, fn in rows:
+            rid = int(row_id)
+            if rid in seen_ids:
+                continue
+            seen_ids.add(rid)
+            full_p = str(fp or "")
+            fname = str(fn or posixpath.basename(full_p))
+            ext = os.path.splitext(fname)[1].lower()
+            if ext in library_episode_dedup._VIDEO_EXTS:
+                video_rows.append((int(aid), full_p, fname))
+    return video_rows, acc_id_by_name
+
+
 def compute_task_library_progress(
     *,
     task: Any,
@@ -163,6 +307,7 @@ def compute_task_library_progress(
     extra: dict[str, Any] | None,
     video_rows: list[tuple[int, str, str]],
     acc_id_by_name: dict[str, int],
+    norm_fp_cache: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """F-045: 从真实媒体库缓存计算任务的已入库集数、集号清单、版本计数、总集数来源与缺集明细。"""
     ext_cfg = extra if isinstance(extra, dict) else {}
@@ -198,12 +343,24 @@ def compute_task_library_progress(
 
     def _match_rows(target_acc_id: int | None) -> list[tuple[str, str]]:
         matched: list[tuple[str, str]] = []
+        valid_tokens = [tok for tok in work_tokens if len(tok) >= 2]
         for aid, fp, fn in video_rows:
             if target_acc_id is not None and aid != target_acc_id:
                 continue
             by_savepath = bool(savepath and savepath != "/" and (fp == savepath or fp.startswith(f"{savepath}/")))
-            by_token = library_episode_dedup._path_matches_work(fp, work_tokens)
-            if by_savepath or by_token:
+            if by_savepath:
+                matched.append((fp, fn))
+                continue
+            if not valid_tokens:
+                continue
+            if norm_fp_cache is not None:
+                norm_p = norm_fp_cache.get(fp)
+                if norm_p is None:
+                    norm_p = library_episode_dedup._norm_title(fp)
+                    norm_fp_cache[fp] = norm_p
+            else:
+                norm_p = library_episode_dedup._norm_title(fp)
+            if norm_p and any(tok in norm_p for tok in valid_tokens):
                 matched.append((fp, fn))
         return matched
 

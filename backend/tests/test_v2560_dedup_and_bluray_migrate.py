@@ -336,8 +336,8 @@ def test_v2560_bluray_scan_bdmv_solo_iso_and_mixed_iso_protection():
 
     with SessionCls() as db:
         acc115 = DriveAccount(name="115主盘", drive_type="115", cookie="UID=1", config_json="{}", enabled=True)
-        acc123 = DriveAccount(name="123盘", drive_type="123pan", cookie="k=v", config_json="{}", enabled=True)
-        db.add_all([acc115, acc123])
+        acc_baidu = DriveAccount(name="百度盘", drive_type="baidu", cookie="BDUSS=v", config_json="{}", enabled=True)
+        db.add_all([acc115, acc_baidu])
         db.flush()
 
         db.add_all(
@@ -362,9 +362,9 @@ def test_v2560_bluray_scan_bdmv_solo_iso_and_mixed_iso_protection():
                 DriveAccountLsdirCache(account_id=acc115.id, drive_type="115", parent_fid="d_done", fid="d_done_bdmv", name="BDMV", full_path="/媒体库/蓝光原盘/已有原盘/BDMV", is_dir=True),
                 # 6. 不安全的浅层根目录（/电影/BDMV → 应跳过保护）
                 DriveAccountLsdirCache(account_id=acc115.id, drive_type="115", parent_fid="p_root", fid="d_bad_bdmv", name="BDMV", full_path="/电影/BDMV", is_dir=True),
-                # 7. 123盘 ISO（supports_move=False 仅预览标注）
-                DriveAccountLsdirCache(account_id=acc123.id, drive_type="123pan", parent_fid="p123", fid="f123_iso", name="星际穿越.2014.UHD.iso", full_path="/媒体库/电影/星际穿越/星际穿越.2014.UHD.iso", is_dir=False, size=45 * gb),
-                DriveAccountLsdirCache(account_id=acc123.id, drive_type="123pan", parent_fid="p123_m", fid="d123_work", name="星际穿越", full_path="/媒体库/电影/星际穿越", is_dir=True),
+                # 7. 百度盘 ISO（supports_move=False 仅预览标注）
+                DriveAccountLsdirCache(account_id=acc_baidu.id, drive_type="baidu", parent_fid="pbd", fid="fbd_iso", name="星际穿越.2014.UHD.iso", full_path="/媒体库/电影/星际穿越/星际穿越.2014.UHD.iso", is_dir=False, size=45 * gb),
+                DriveAccountLsdirCache(account_id=acc_baidu.id, drive_type="baidu", parent_fid="pbd_m", fid="dbd_work", name="星际穿越", full_path="/媒体库/电影/星际穿越", is_dir=True),
             ]
         )
         db.commit()
@@ -391,8 +391,8 @@ def test_v2560_bluray_scan_bdmv_solo_iso_and_mixed_iso_protection():
         assert mix["dest_parent_dir"] == "/媒体库/蓝光原盘/黑客帝国.1999.UHD"
         assert mix["dest_path"] == "/媒体库/蓝光原盘/黑客帝国.1999.UHD/黑客帝国.1999.UHD.iso"
 
-        iso123 = by_src["/媒体库/电影/星际穿越"]
-        assert iso123["supports_move"] is False
+        iso_bd = by_src["/媒体库/电影/星际穿越"]
+        assert iso_bd["supports_move"] is False
 
 
 def test_v2560_bluray_execute_move_cache_relocate_and_strm_update_and_conflict_skip(tmp_path: Path, monkeypatch):
@@ -417,8 +417,8 @@ def test_v2560_bluray_execute_move_cache_relocate_and_strm_update_and_conflict_s
             config_json=json.dumps({"cookie": "UID=1", "strm_scan_path": "/媒体库"}, ensure_ascii=False),
             enabled=True,
         )
-        acc123 = DriveAccount(name="123盘", drive_type="123pan", cookie="k=v", config_json="{}", enabled=True)
-        db.add_all([acc115, acc123])
+        acc_baidu = DriveAccount(name="百度盘", drive_type="baidu", cookie="BDUSS=v", config_json="{}", enabled=True)
+        db.add_all([acc115, acc_baidu])
         db.flush()
 
         db.add_all(
@@ -432,14 +432,14 @@ def test_v2560_bluray_execute_move_cache_relocate_and_strm_update_and_conflict_s
             ]
         )
         db.commit()
-        acc115_id, acc123_id = acc115.id, acc123.id
+        acc115_id, acc_bd_id = acc115.id, acc_baidu.id
 
-        # 负向测试：123pan 不支持云端移动 → BLURAY_MOVE_UNSUPPORTED
+        # 负向测试：baidu 不支持云端移动 → BLURAY_MOVE_UNSUPPORTED
         with pytest.raises(ApiError) as ei_unsup:
             bluray_migrate._validate_bluray_plan(
                 db,
                 target_dir="/媒体库/蓝光原盘",
-                items=[{"account_id": acc123_id, "source_path": "/媒体库/电影/X", "move_unit": "dir"}],
+                items=[{"account_id": acc_bd_id, "source_path": "/媒体库/电影/X", "move_unit": "dir"}],
             )
         assert ei_unsup.value.code == "BLURAY_MOVE_UNSUPPORTED"
 

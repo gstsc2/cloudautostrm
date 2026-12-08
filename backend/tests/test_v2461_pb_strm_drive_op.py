@@ -159,7 +159,7 @@ def test_v2461_per_drive_profiles_and_account_overrides():
     """验证 8 大网盘独立 Profile 与单账号安全夹紧覆写。"""
     profiles = list_drive_scan_profiles()
     assert profiles["115"]["default_concurrency"] == 1
-    assert profiles["115"]["default_rps"] == 1.2
+    assert profiles["115"]["default_rps"] == 1.0
     assert profiles["cloud189"]["default_concurrency"] == 3
     assert profiles["cloud189"]["default_rps"] == 3.0
     assert profiles["123pan"]["default_concurrency"] == 2

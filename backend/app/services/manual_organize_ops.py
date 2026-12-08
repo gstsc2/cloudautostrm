@@ -759,6 +759,129 @@ def resolve_manual_target_dir(
     return _join_path(root_norm, *dir_parts)
 
 
+def _apply_variety_needs_confirm_row(
+    db: Session,
+    *,
+    row: dict[str, Any],
+    vplan: dict[str, Any],
+    group_title: str,
+    raw_mode: str,
+    target_root: str,
+    action: str,
+    category_str: str,
+    folder_name: str,
+    tmdb_id_override: int | None,
+    item_overrides_map: dict[str, dict[str, Any]] | None,
+    ep_meta_cache: dict[str, dict[tuple[int, int], tuple[str, str]]],
+) -> None:
+    """处理 `tmdb_season` 等模式下的单条待确认行：填充候选预览并在命中人工确认覆写时生成最终目标路径。"""
+    parent_dir = row["origin_path"].rsplit("/", 1)[0] if "/" in row["origin_path"] else "/"
+    cand_season = vplan.get("candidate_season") if vplan.get("candidate_season") is not None else vplan.get("season")
+    cand_episode = vplan.get("candidate_episode") if vplan.get("candidate_episode") is not None else vplan.get("episode")
+    cand_file_name = str(vplan.get("candidate_file_name") or "").strip()
+    if cand_season is not None:
+        row["candidate_season"] = int(cand_season)
+    if cand_episode is not None:
+        row["candidate_episode"] = int(cand_episode)
+    if cand_season is not None and cand_episode is not None and cand_file_name:
+        cand_dir = resolve_manual_target_dir(
+            target_root=target_root,
+            category=category_str,
+            folder_name=folder_name,
+            season_folder=f"Season {int(cand_season):02d}",
+            media_type="tv",
+            action=action,
+            parent_dir=parent_dir,
+        )
+        row["candidate_target_name"] = cand_file_name
+        row["candidate_target_path"] = _join_path(cand_dir, cand_file_name)
+
+    ov_key = str(row.get("origin_path") or "").strip()
+    ov = (item_overrides_map or {}).get(ov_key)
+    if isinstance(ov, dict) and bool(ov.get("confirm", True)):
+        ov_s = ov.get("season")
+        ov_e = ov.get("episode")
+        eff_s = int(ov_s) if ov_s is not None else (int(cand_season) if cand_season is not None else None)
+        eff_e = int(ov_e) if ov_e is not None else (int(cand_episode) if cand_episode is not None else None)
+        if eff_s is not None and eff_e is not None and eff_s >= 0 and eff_e >= 1:
+            same_as_cand = (
+                cand_season is not None
+                and cand_episode is not None
+                and eff_s == int(cand_season)
+                and eff_e == int(cand_episode)
+            )
+            if same_as_cand and cand_file_name:
+                confirmed_name = cand_file_name
+            else:
+                from app.services.monitor_organize import tmdb_season_matcher
+
+                ext = os.path.splitext(str(row.get("origin_name") or ""))[1] or ".mp4"
+                s00_pad = int(vplan.get("s00_pad") or 2)
+                min_w = s00_pad if eff_s == 0 else 2
+                if same_as_cand:
+                    ov_air_date = str(vplan.get("tmdb_air_date") or vplan.get("parsed_date") or "")
+                    ov_tmdb_title = str(vplan.get("tmdb_title") or "")
+                else:
+                    if "loaded" not in ep_meta_cache:
+                        eff_tid_for_meta = (
+                            int(tmdb_id_override)
+                            if tmdb_id_override not in (None, "") and str(tmdb_id_override).isdigit()
+                            else None
+                        )
+                        ep_meta_cache["loaded"] = (
+                            tmdb_season_matcher.load_tmdb_episode_meta_map(db, tmdb_id=eff_tid_for_meta)
+                            if raw_mode == "tmdb_season" and eff_tid_for_meta is not None
+                            else {}
+                        )
+                    meta_hit = ep_meta_cache["loaded"].get((eff_s, eff_e))
+                    if meta_hit is not None:
+                        ov_air_date = str(meta_hit[0] or vplan.get("parsed_date") or "")
+                        ov_tmdb_title = str(meta_hit[1] or "")
+                    else:
+                        ov_air_date = str(vplan.get("parsed_date") or "")
+                        ov_tmdb_title = ""
+                    row["tmdb_air_date"] = ov_air_date
+                    row["tmdb_title"] = ov_tmdb_title
+                confirmed_name = tmdb_season_matcher.format_tmdb_season_filename(
+                    show_title=group_title or "video",
+                    season=eff_s,
+                    episode=eff_e,
+                    air_date=ov_air_date,
+                    tmdb_title=ov_tmdb_title,
+                    quality=str(vplan.get("quality") or ""),
+                    ext=ext,
+                    min_ep_width=min_w,
+                )
+            dst_dir = resolve_manual_target_dir(
+                target_root=target_root,
+                category=category_str,
+                folder_name=folder_name,
+                season_folder=f"Season {eff_s:02d}",
+                media_type="tv",
+                action=action,
+                parent_dir=parent_dir,
+            )
+            row["needs_confirm"] = False
+            row["confirmed_by_user"] = True
+            row["season"] = eff_s
+            row["episode"] = eff_e
+            row["target_dir"] = dst_dir
+            row["target_name"] = confirmed_name
+            row["target_path"] = _join_path(dst_dir, confirmed_name)
+            base_reason = str(row.get("match_reason") or "").strip()
+            row["match_reason"] = (
+                f"{base_reason}（已人工确认 S{eff_s:02d}E{eff_e:02d}）"
+                if base_reason
+                else f"已人工确认 S{eff_s:02d}E{eff_e:02d}"
+            )
+            return
+
+    row["needs_confirm"] = True
+    row["target_dir"] = parent_dir or "/"
+    row["target_name"] = row["origin_name"]
+    row["target_path"] = row["origin_path"]
+
+
 def apply_variety_batch_overrides(
     db: Session,
     planned: list[dict[str, Any]],
@@ -771,6 +894,7 @@ def apply_variety_batch_overrides(
     folder_name_map: dict[int, str],
     tmdb_id_override: int | None = None,
     plan_warnings: list[str] | None = None,
+    item_overrides_map: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     """对手动整理规划结果应用综艺/全季编集覆写（date_seq / slot / tmdb_season / keep_name + 加更/先导去向），云盘与本地共用。"""
     raw_mode = str(variety_mode or "global").strip().lower()
@@ -839,6 +963,7 @@ def apply_variety_batch_overrides(
                 extra_policy=eff_extra_policy,
                 extra_keywords=extra_kws,
             )
+        ep_meta_cache: dict[str, dict[tuple[int, int], tuple[str, str]]] = {}
         for idx in idxs:
             row = planned[idx]
             vplan = plan_map.get(str(idx))
@@ -860,10 +985,20 @@ def apply_variety_batch_overrides(
                 row["target_path"] = row["origin_path"]
                 continue
             if vplan.get("needs_confirm"):
-                row["needs_confirm"] = True
-                row["target_dir"] = row["origin_path"].rsplit("/", 1)[0] or "/"
-                row["target_name"] = row["origin_name"]
-                row["target_path"] = row["origin_path"]
+                _apply_variety_needs_confirm_row(
+                    db,
+                    row=row,
+                    vplan=vplan,
+                    group_title=group_title,
+                    raw_mode=raw_mode,
+                    target_root=target_root,
+                    action=action,
+                    category_str=category_str,
+                    folder_name=folder_name_map.get(idx, ""),
+                    tmdb_id_override=tmdb_id_override,
+                    item_overrides_map=item_overrides_map,
+                    ep_meta_cache=ep_meta_cache,
+                )
                 continue
             new_season = int(vplan.get("season") if vplan.get("season") is not None else (row.get("season") or 1))
             if vplan.get("episode") is not None:

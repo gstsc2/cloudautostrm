@@ -216,7 +216,7 @@ def test_bug3_quark_tv_qrcode_credentials_can_save_and_empty_still_400(db_sessio
         monkeypatch.setattr(
             QuarkAdapter,
             "_tv_exchange_token",
-            classmethod(lambda cls, *, device_id, value, is_refresh: {"refresh_token": "rt_refreshed", "access_token": "at_1"}),
+            classmethod(lambda cls, *, device_id, value, is_refresh, **_kw: {"refresh_token": "rt_refreshed", "access_token": "at_1"}),
         )
         adapter = QuarkAdapter(cookie=acc.cookie, config=deser)
         assert adapter.cookie == ""  # 绝不把 refresh_token 当浏览器 Cookie 发出去

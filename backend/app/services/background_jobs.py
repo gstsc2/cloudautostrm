@@ -816,6 +816,44 @@ class BackgroundJobManager:
                 "namespaces": ns_stats,
             }
 
+    def wait_idle(
+        self,
+        timeout_seconds: float = 5.0,
+        *,
+        namespaces: set[str] | None = None,
+        include_ephemeral: bool = False,
+    ) -> bool:
+        """等待指定命名空间（或全部）当前已提交作业执行完毕，供测试夹具在释放 DB 引擎前安全排空后台任务。"""
+        deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+        while True:
+            with self._lock:
+                has_active = False
+                if namespaces is None:
+                    has_active = bool(self._active_futures) or any(bool(q) for q in self._pending_queues.values())
+                else:
+                    for ns in namespaces:
+                        if self._running_counts.get(ns, 0) > 0:
+                            has_active = True
+                            break
+                        q = self._pending_queues.get(ns)
+                        if q:
+                            has_active = True
+                            break
+                if include_ephemeral and (self._ephemeral_running > 0 or bool(self._ephemeral_futures)):
+                    has_active = True
+                pending = (
+                    list(self._active_futures) + (list(self._ephemeral_futures) if include_ephemeral else [])
+                )
+            if not has_active:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if pending:
+                wait_futures(pending, timeout=min(0.1, remaining))
+            else:
+                time.sleep(min(0.02, remaining))
+
     def shutdown(self, wait_seconds: float = 10.0) -> None:
         cancel_cbs: list[Callable[[], None]] = []
         with self._lock:

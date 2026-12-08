@@ -1287,6 +1287,17 @@ class DramaTaskExecutor:
             self._line(f"按勾选文件筛选：已勾选 {len(selected_fids)} 项，当前目录命中 {len(matched_files)} 项")
             share_files = matched_files
 
+        # P2-6: 明确输出本次追剧命中的重命名策略，避免用户困惑 Guessit/TMDB 兜底为何未生效
+        v_mode_log = str(self.task_data.get("variety_episode_mode") or "per_period").strip()
+        if filter_only_mode:
+            self._line(f"命名策略: 仅正则过滤不改名（pattern={pattern!r}，replace 为空；已跳过 TMDB/Guessit 兜底重命名）")
+        elif (not disable_guessit_fallback) and (not pattern.strip()) and (not replace.strip()) and bool(tmdb_series_title):
+            self._line(f"命名策略: TMDB/Guessit 自动重命名（片名={tmdb_series_title}，综艺模式={v_mode_log}）")
+        elif (not pattern.strip()) and (not replace.strip()) and not tmdb_series_title:
+            self._line("命名策略: 原名转存（任务未关联 TMDB，不触发 Guessit 兜底重命名）")
+        elif disable_guessit_fallback and (not pattern.strip()) and (not replace.strip()):
+            self._line("命名策略: 原名转存（全站已关闭 Guessit 兜底重命名开关）")
+
         candidates: list[dict[str, Any]] = []
         for raw in share_files:
             fid = _get_fid(raw)
@@ -1368,6 +1379,8 @@ class DramaTaskExecutor:
                             )
                             if target:
                                 self._line(f"AI 兜底识别: {origin_name} → {target}")
+                        if not target:
+                            self._line(f"Guessit 未命中规范季集，保持原名: {origin_name}")
                         file_name_re = target or mr.sub(pattern, replace, origin_name)
                     except Exception as exc:
                         logger.debug("drama guessit/AI target skipped %s: %s", origin_name, exc)

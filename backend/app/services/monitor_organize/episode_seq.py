@@ -33,10 +33,12 @@ EPISODE_KEY_FIELD = "episode_key"
 VARIETY_EPISODE_MODE_PER_PERIOD = "per_period"
 VARIETY_EPISODE_MODE_PER_FILE = "per_file"
 VARIETY_EPISODE_MODE_SLOT = "slot"
+VARIETY_EPISODE_MODE_TMDB_SEASON = "tmdb_season"
 VARIETY_EPISODE_MODES = (
     VARIETY_EPISODE_MODE_PER_PERIOD,
     VARIETY_EPISODE_MODE_PER_FILE,
     VARIETY_EPISODE_MODE_SLOT,
+    VARIETY_EPISODE_MODE_TMDB_SEASON,
 )
 DEFAULT_VARIETY_EPISODE_MODE = VARIETY_EPISODE_MODE_PER_PERIOD
 
@@ -352,7 +354,11 @@ def build_episode_key(state: dict[str, Any], *, mode: str = DEFAULT_VARIETY_EPIS
     让同一期的 上/下/沉浸/抢先/抢鲜/加更 各自成键、各自独立。
     """
     norm_mode = normalize_variety_mode(mode)
-    distinct = norm_mode in (VARIETY_EPISODE_MODE_PER_FILE, VARIETY_EPISODE_MODE_SLOT)
+    distinct = norm_mode in (
+        VARIETY_EPISODE_MODE_PER_FILE,
+        VARIETY_EPISODE_MODE_SLOT,
+        VARIETY_EPISODE_MODE_TMDB_SEASON,
+    )
     part = str(state.get("part") or "").strip() or "-"
     version = str(state.get("version_tag") or "").strip() or "-"
 
@@ -480,6 +486,7 @@ __all__ = [
     "VARIETY_EPISODE_MODE_PER_FILE",
     "VARIETY_EPISODE_MODE_PER_PERIOD",
     "VARIETY_EPISODE_MODE_SLOT",
+    "VARIETY_EPISODE_MODE_TMDB_SEASON",
     "assign_sequences",
     "build_episode_key",
     "build_sort_key",

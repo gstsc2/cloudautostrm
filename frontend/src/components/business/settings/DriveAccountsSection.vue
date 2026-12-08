@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
-import { fetchDL302Config } from '@/api/dl302'
 import { Button } from '@/components/ui/button'
 import { parseServerDate } from '@/lib/datetime'
 import { Badge } from '@/components/ui/badge'
@@ -91,21 +90,10 @@ import type { BulkDriveProbeStatus, DriveAccountItem, DriveAccountAuthChallenge,
 
 const router = useRouter()
 const { toast } = useToast()
-const strmGlobalEnabled = ref<boolean | null>(null)
 const queryClient = useQueryClient()
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(DRIVE_ACCOUNT_WRITE))
 const canReadTask = computed(() => auth.permissions.includes(TASK_READ))
-onMounted(() => {
-  if (!canReadTask.value) return
-  fetchDL302Config()
-    .then((cfg) => {
-      strmGlobalEnabled.value = Boolean(cfg?.strm_enabled)
-    })
-    .catch(() => {
-      strmGlobalEnabled.value = null
-    })
-})
 const fileTrashDialog = reactive<{ open: boolean; account: DriveAccountItem | null }>({
   open: false,
   account: null,
@@ -1240,23 +1228,6 @@ async function saveScheduler() {
       >
         关闭
       </button>
-    </div>
-
-    <!-- v2.41.5: 跨页联动提醒（配好网盘目录但全局 STRM 必选总开关尚未开启） -->
-    <div
-      v-if="strmGlobalEnabled === false && (accounts?.length || 0) > 0"
-      class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-200"
-    >
-      <div class="flex items-start gap-2 min-w-0">
-        <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-        <div class="space-y-0.5">
-          <div class="font-semibold">全局「STRM 生成总开关」尚未开启（必选项）</div>
-          <p class="opacity-90">仅配置网盘账号与媒体目录不会自动输出 .strm 文件，请前往开启 STRM 总开关。</p>
-        </div>
-      </div>
-      <Button size="sm" variant="outline" class="shrink-0" @click="router.push('/drives/strm?sub=config')">
-        前往开启 STRM
-      </Button>
     </div>
 
     <!-- Summary metrics -->

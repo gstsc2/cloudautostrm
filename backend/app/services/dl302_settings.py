@@ -28,6 +28,17 @@ DL302_INTRANET_CIDRS_KEY = "IntranetCIDRs"
 DL302_AUTO_BALANCE_KEY = "AutoBalance"
 DL302_COPY_DOWNLOAD_MODE_KEY = "CopyDownloadMode"
 DL302_STRM_ENABLED_KEY = "StrmEnabled"
+
+
+def resolve_effective_strm_enabled() -> bool:
+    """STRM 生成后端默认常开（忽略旧库历史落盘的 StrmEnabled=false，消除前端多余总开关）；
+    后台自动写盘由「账号已配扫描路径 + 已配置访问前缀 URL」自然门控，
+    仅在显式配置环境变量 STRM_ENABLED=0/false/no/off 时应急全局关闭。
+    """
+    raw = str(os.getenv("STRM_ENABLED", "") or "").strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    return True
 DL302_STRM_MODE_KEY = "StrmMode"
 DL302_STRM_LAYOUT_KEY = "StrmLayout"
 DL302_STRM_ROOT_DIR_KEY = "StrmRootDir"
@@ -189,8 +200,9 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
     auto_balance = auto_balance_raw in {"1", "true", "yes", "on"}
     copy_download_mode_raw = str(payload.get(DL302_COPY_DOWNLOAD_MODE_KEY, "") or "").strip()
     copy_download_mode = "1" if copy_download_mode_raw == "1" else "0"
-    strm_enabled_raw = str(payload.get(DL302_STRM_ENABLED_KEY, "") or "").strip().lower()
-    strm_enabled = strm_enabled_raw in {"1", "true", "yes", "on"}
+    # 后端默认常开 STRM（忽略旧库历史 StrmEnabled=false，仅由 STRM_ENABLED=0 环境变量应急关闭）；
+    # 后台自动写盘由「存在扫描路径账号 + 已配置访问前缀 URL」自然门控，避免纯追剧用户静默写盘
+    strm_enabled = resolve_effective_strm_enabled()
     strm_mode = str(payload.get(DL302_STRM_MODE_KEY, "") or "").strip().lower() or "auto"
     if strm_mode not in DL302_STRM_MODES:
         strm_mode = "auto"

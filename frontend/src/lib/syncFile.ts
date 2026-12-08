@@ -19,19 +19,37 @@ export function formatSize(bytes: number): string {
 }
 
 export function statusLabel(s: string): string {
-  const map: Record<string, string> = { success: 'OK', syncing: 'SYNC', pending: 'PEND', skipped: 'SKIP', aborted: 'ABRT' }
-  return map[s] || 'FAIL'
+  const norm = String(s || '').toLowerCase()
+  const map: Record<string, string> = {
+    success: 'OK',
+    copied: 'OK',
+    done: 'OK',
+    syncing: 'SYNC',
+    running: 'SYNC',
+    pending: 'PEND',
+    skipped: 'SKIP',
+    aborted: 'ABRT',
+  }
+  return map[norm] || 'FAIL'
 }
 
 export function statusColorClass(s: string): string {
-  if (s === 'syncing' || s === 'pending') return 'text-blue-500 border-blue-300 bg-blue-50 dark:bg-blue-950/30'
-  if (s === 'success') return 'text-emerald-500 border-emerald-300 bg-emerald-50 dark:bg-emerald-950/30'
-  if (s === 'skipped' || s === 'aborted') return 'text-gray-400 border-gray-300 bg-gray-50 dark:bg-gray-800/30'
+  const norm = String(s || '').toLowerCase()
+  if (norm === 'syncing' || norm === 'running' || norm === 'pending') {
+    return 'text-blue-500 border-blue-300 bg-blue-50 dark:bg-blue-950/30'
+  }
+  if (norm === 'success' || norm === 'copied' || norm === 'done') {
+    return 'text-emerald-500 border-emerald-300 bg-emerald-50 dark:bg-emerald-950/30'
+  }
+  if (norm === 'skipped' || norm === 'aborted') {
+    return 'text-gray-400 border-gray-300 bg-gray-50 dark:bg-gray-800/30'
+  }
   return 'text-red-500 border-red-300 bg-red-50 dark:bg-red-950/30'
 }
 
 export function fileProgressPercent(ev: Pick<SyncFileEvent, 'status' | 'message' | 'progress_percent'> | null | undefined): number | null {
-  if (!ev || (ev.status !== 'syncing' && ev.status !== 'SYNC')) return null
+  const norm = String(ev?.status || '').toLowerCase()
+  if (!ev || (norm !== 'syncing' && norm !== 'running')) return null
   const raw = ev.progress_percent
   if (typeof raw === 'number' && isFinite(raw)) {
     return Math.max(0, Math.min(100, raw))

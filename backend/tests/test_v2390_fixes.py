@@ -52,8 +52,16 @@ def test_non_opencode_provider_does_not_receive_opencode_headers():
     assert "user-agent" not in h_lower
 
 
-def test_responses_endpoint_auto_heals_missing_session_id():
+def test_responses_endpoint_auto_heals_missing_session_id(monkeypatch):
     """自建中转域名在 /responses 返回 400 MissingSessionID 时自动补 x-opencode-session 并重试成功。"""
+    import socket as _socket
+    from app.core import net_safety as _net_safety
+
+    monkeypatch.setattr(
+        _net_safety.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))],
+    )
     calls: list[tuple[str, dict]] = []
 
     def _fake_post(url, *, headers=None, json=None, timeout=None, allow_redirects=False):
