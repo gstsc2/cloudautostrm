@@ -706,12 +706,17 @@ class XunleiAdapter(BaseCloudDriveAdapter):
 
         try:
             file_list = []
+            seen_fids: set[str] = set()
+            seen_tokens: set[str] = set()
             page_token = ""
+            max_pages = 500
             
             # 判断是否是根目录
             is_root = not pdir_fid or str(pdir_fid) == "0" or str(pdir_fid) == ""
 
-            while True:
+            for page_idx in range(1, max_pages + 1):
+                if page_token:
+                    seen_tokens.add(page_token)
                 params = {
                     "filters": FILE_LIST_FILTERS,
                     "with_audit": "true",
@@ -734,17 +739,34 @@ class XunleiAdapter(BaseCloudDriveAdapter):
                     return {"code": 1, "message": msg, "data": {"list": []}}
 
                 files = result.get("files", [])
+                added_in_page = 0
                 for item in files:
-                    file_list.append(self._convert_xunlei_item(item))
+                    row = self._convert_xunlei_item(item)
+                    fid_key = str(row.get("fid") or "")
+                    if fid_key and fid_key in seen_fids:
+                        continue
+                    if fid_key:
+                        seen_fids.add(fid_key)
+                    file_list.append(row)
+                    added_in_page += 1
+                    if max_items > 0 and len(file_list) >= max_items:
+                        break
 
                 # max_items 限量：达到上限后提前终止分页
                 if max_items > 0 and len(file_list) >= max_items:
                     file_list = file_list[:max_items]
                     break
 
-                page_token = result.get("next_page_token", "")
-                if not page_token:
+                next_token = str(result.get("next_page_token") or "")
+                if not next_token or next_token in seen_tokens or not files or added_in_page == 0:
                     break
+                if page_idx >= max_pages:
+                    return {
+                        "code": 1,
+                        "message": f"迅雷云盘目录分页达到上限({max_pages}页)仍有余量，拒绝返回截断列表",
+                        "data": {"list": []},
+                    }
+                page_token = next_token
 
             return {
                 "code": 0,

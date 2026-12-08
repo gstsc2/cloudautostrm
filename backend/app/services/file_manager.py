@@ -37,6 +37,7 @@ from app.services.account_write_coordinator import (
     paths_overlap,
 )
 from app.services.dl302_strm import load_effective_strm_config
+from app.services.drive_account_lsdir_cache import _parse_remote_datetime
 from app.services.drive_accounts import utc_naive_now
 from app.services.lsdir_engine.profiles import get_drive_scan_profile, normalize_drive_type_key
 from app.services.media_sync_hooks import resolve_strm_root_dir, sync_after_storage_mutation
@@ -149,6 +150,21 @@ def _to_utc_iso(dt: datetime | None) -> str | None:
     else:
         dt = dt.astimezone(timezone.utc)
     return dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _extract_entry_remote_dt(entry: dict[str, Any]) -> datetime | None:
+    raw = (
+        entry.get("updated_at")
+        or entry.get("update_time")
+        or entry.get("mtime")
+        or entry.get("modified_at")
+    )
+    dt = _parse_remote_datetime(raw)
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
 
 
 def _norm_cloud_path(path: str | None) -> str:
@@ -656,10 +672,13 @@ def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> 
         is_dir = _bool_is_dir(entry)
         size = _pick_size(entry) or 0
         child_cnt = _pick_children_count(entry)
+        remote_dt = _extract_entry_remote_dt(entry)
         full_p = f"{prefix}{name}"
         live_paths.add(full_p)
+        existing_row = direct_by_path.get(full_p)
+        effective_dt = remote_dt or (existing_row.updated_at_remote if existing_row is not None else None) or now
         if not skip_cache_write and not is_115_risk_dir_name(name):
-            row = direct_by_path.get(full_p)
+            row = existing_row
             if row is None:
                 row = DriveAccountLsdirCache(
                     account_id=acc_id,
@@ -671,6 +690,7 @@ def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> 
                     is_dir=is_dir,
                     size=size,
                     children_count=child_cnt,
+                    updated_at_remote=remote_dt,
                     scanned_at=now,
                 )
                 db.add(row)
@@ -680,6 +700,8 @@ def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> 
                 row.is_dir = is_dir
                 row.size = size
                 row.children_count = child_cnt
+                if remote_dt is not None:
+                    row.updated_at_remote = remote_dt
                 row.scanned_at = now
         items.append(
             {
@@ -688,7 +710,7 @@ def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> 
                 "path": full_p,
                 "is_dir": is_dir,
                 "size": size,
-                "updated_at": _to_utc_iso(now),
+                "updated_at": _to_utc_iso(effective_dt),
                 "children_count": child_cnt,
                 "from_cache": False,
             }
@@ -1082,10 +1104,13 @@ def browse_storage_dir_short_session(
                 is_dir = _bool_is_dir(entry)
                 size = _pick_size(entry) or 0
                 child_cnt = _pick_children_count(entry)
+                remote_dt = _extract_entry_remote_dt(entry)
                 full_p = f"{prefix}{name}"
                 live_paths.add(full_p)
+                existing_row = direct_by_path.get(full_p)
+                effective_dt = remote_dt or (existing_row.updated_at_remote if existing_row is not None else None) or now
                 if not skip_write and not is_115_risk_dir_name(name):
-                    row = direct_by_path.get(full_p)
+                    row = existing_row
                     if row is None:
                         wdb.add(
                             DriveAccountLsdirCache(
@@ -1098,6 +1123,7 @@ def browse_storage_dir_short_session(
                                 is_dir=is_dir,
                                 size=size,
                                 children_count=child_cnt,
+                                updated_at_remote=remote_dt,
                                 scanned_at=now,
                             )
                         )
@@ -1107,6 +1133,8 @@ def browse_storage_dir_short_session(
                         row.is_dir = is_dir
                         row.size = size
                         row.children_count = child_cnt
+                        if remote_dt is not None:
+                            row.updated_at_remote = remote_dt
                         row.scanned_at = now
                 items_out.append(
                     {
@@ -1115,7 +1143,7 @@ def browse_storage_dir_short_session(
                         "path": full_p,
                         "is_dir": is_dir,
                         "size": size,
-                        "updated_at": _to_utc_iso(now),
+                        "updated_at": _to_utc_iso(effective_dt),
                         "children_count": child_cnt,
                         "from_cache": False,
                     }
@@ -1243,16 +1271,24 @@ def search_storage_files(
             for d in dirnames:
                 if _matches(d):
                     fp = os.path.join(dirpath, d)
-                    hits.append({"fid": fp, "name": d, "path": fp, "is_dir": True, "size": 0, "updated_at": None, "from_cache": False})
+                    try:
+                        dmtime = _to_utc_iso(datetime.fromtimestamp(os.path.getmtime(fp), tz=timezone.utc))
+                    except OSError as exc:
+                        logger.debug("file_manager search dir mtime skipped %s: %s", fp, exc)
+                        dmtime = None
+                    hits.append({"fid": fp, "name": d, "path": fp, "is_dir": True, "size": 0, "updated_at": dmtime, "from_cache": False})
             for fn in filenames:
                 if _matches(fn):
                     fp = os.path.join(dirpath, fn)
                     try:
-                        sz = os.path.getsize(fp)
+                        st_f = os.stat(fp)
+                        sz = int(st_f.st_size)
+                        fmtime = _to_utc_iso(datetime.fromtimestamp(st_f.st_mtime, tz=timezone.utc))
                     except OSError as exc:
-                        logger.debug("file_manager search getsize skipped %s: %s", fp, exc)
+                        logger.debug("file_manager search stat skipped %s: %s", fp, exc)
                         sz = 0
-                    hits.append({"fid": fp, "name": fn, "path": fp, "is_dir": False, "size": sz, "updated_at": None, "from_cache": False})
+                        fmtime = None
+                    hits.append({"fid": fp, "name": fn, "path": fp, "is_dir": False, "size": sz, "updated_at": fmtime, "from_cache": False})
                 if len(hits) >= 300:
                     break
             if len(hits) >= 300:
@@ -1302,7 +1338,7 @@ def search_storage_files(
                         "path": str(e.get("full_path") or e.get("path") or f"/{_pick_name(e)}"),
                         "is_dir": _bool_is_dir(e),
                         "size": _pick_size(e) or 0,
-                        "updated_at": None,
+                        "updated_at": _to_utc_iso(_extract_entry_remote_dt(e)),
                         "from_cache": False,
                     }
                     for e in raw_list

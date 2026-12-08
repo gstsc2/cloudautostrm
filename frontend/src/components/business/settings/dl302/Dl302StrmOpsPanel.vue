@@ -187,6 +187,7 @@ const liveSyncEtaLabel = computed(() => {
   return '预计剩余：估算中...'
 })
 
+const refreshErrorsExpanded = ref(false)
 const syncIntegrity = computed(() => strmSyncResult.value?.integrity || null)
 const syncMissedPaths = computed(() => {
   return syncIntegrity.value?.failed_dir_paths || strmSyncResult.value?.failed_dir_paths || []
@@ -196,6 +197,57 @@ const syncFailedDirsCount = computed(() => {
 })
 const syncRecoveredDirsCount = computed(() => {
   return Number(syncIntegrity.value?.recovered_failed_dirs ?? strmSyncResult.value?.recovered_failed_dirs ?? 0)
+})
+const syncRefreshErrors = computed(() => {
+  return Array.isArray(syncIntegrity.value?.refresh_errors) ? syncIntegrity.value.refresh_errors.filter(Boolean) : []
+})
+const syncNonFailedDirRefreshErrors = computed(() => {
+  return syncRefreshErrors.value.filter((msg) => !String(msg).includes('经 2 轮回炉仍失败'))
+})
+const syncEmptyCacheAccounts = computed(() => {
+  return Array.isArray(strmSyncResult.value?.empty_cache_accounts) ? strmSyncResult.value.empty_cache_accounts : []
+})
+const syncMissingCount = computed(() => {
+  return Number(syncIntegrity.value?.missing_count ?? 0)
+})
+const syncSkippedOsErrors = computed(() => {
+  return Number(syncIntegrity.value?.skipped_os_errors ?? 0)
+})
+const syncIntegrityIncomplete = computed(() => {
+  return (
+    syncIntegrity.value?.complete === false ||
+    syncFailedDirsCount.value > 0 ||
+    syncRefreshErrors.value.length > 0 ||
+    syncEmptyCacheAccounts.value.length > 0 ||
+    syncMissingCount.value > 0 ||
+    syncSkippedOsErrors.value > 0
+  )
+})
+const syncIncompleteReasons = computed(() => {
+  const reasons: string[] = []
+  if (syncFailedDirsCount.value > 0) {
+    reasons.push(`经 2 轮回炉仍有 ${syncFailedDirsCount.value} 个遗漏目录`)
+  }
+  if (syncNonFailedDirRefreshErrors.value.length > 0) {
+    reasons.push(`部分账号缓存刷新未完成或仍在后台首扫（${syncNonFailedDirRefreshErrors.value.length} 项）`)
+  }
+  if (syncEmptyCacheAccounts.value.length > 0) {
+    const names = syncEmptyCacheAccounts.value
+      .map((item) => item.name)
+      .filter(Boolean)
+      .join('、')
+    reasons.push(names ? `${names} 目录缓存为空` : `${syncEmptyCacheAccounts.value.length} 个账号目录缓存为空`)
+  }
+  if (syncMissingCount.value > 0) {
+    reasons.push(`缺失 ${syncMissingCount.value} 条候选 .strm`)
+  }
+  if (syncSkippedOsErrors.value > 0) {
+    reasons.push(`本地落盘跳过 ${syncSkippedOsErrors.value} 个 I/O 异常`)
+  }
+  if (!reasons.length && syncIntegrity.value?.complete === false) {
+    reasons.push('部分账号尚未完成全量缓存校验')
+  }
+  return reasons
 })
 
 function toggleTool(key: Exclude<ActiveToolKey, null>) {
@@ -653,35 +705,50 @@ const activeToolMeta = computed(() => {
               </div>
             </div>
 
-            <!-- 零遗漏核验条 -->
+            <!-- 零遗漏核验条（严格以 syncIntegrityIncomplete 派生，绝不因 failed_dirs===0 伪绿） -->
             <div
-              v-if="syncIntegrity || syncFailedDirsCount > 0 || syncRecoveredDirsCount > 0"
+              v-if="syncIntegrity || syncIntegrityIncomplete || syncRecoveredDirsCount > 0"
               class="flex flex-wrap items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[11px]"
-              :class="syncFailedDirsCount > 0 ? 'bg-amber-500/12 text-amber-800 dark:text-amber-200' : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'"
+              :class="syncIntegrityIncomplete ? 'bg-amber-500/12 text-amber-800 dark:text-amber-200' : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'"
             >
               <div class="flex flex-wrap items-center gap-1.5">
-                <AlertTriangle v-if="syncFailedDirsCount > 0" class="h-3.5 w-3.5 shrink-0" />
+                <AlertTriangle v-if="syncIntegrityIncomplete" class="h-3.5 w-3.5 shrink-0" />
                 <CheckCircle2 v-else class="h-3.5 w-3.5 shrink-0" />
-                <span v-if="syncFailedDirsCount > 0" class="font-medium">
-                  经 2 轮回炉后仍有 {{ syncFailedDirsCount }} 个遗漏目录（已保留精准断点并保护禁删孤儿）
+                <span v-if="syncIntegrityIncomplete" class="font-medium">
+                  完整性核验未通过（已保护禁删孤儿）：{{ syncIncompleteReasons.join('；') }}
                 </span>
                 <span v-else class="font-medium">
                   完整性核验通过：0 遗漏
                   <template v-if="syncRecoveredDirsCount > 0">（自动回炉恢复 {{ syncRecoveredDirsCount }} 个瞬时失败目录）</template>
                 </span>
               </div>
-              <div v-if="syncFailedDirsCount > 0" class="flex items-center gap-2">
+              <div v-if="syncIntegrityIncomplete" class="flex flex-wrap items-center gap-2">
                 <button
                   v-if="syncMissedPaths.length"
                   type="button"
                   class="underline cursor-pointer"
                   @click="missedDirsExpanded = !missedDirsExpanded"
                 >
-                  {{ missedDirsExpanded ? '收起清单' : `查看 ${syncMissedPaths.length} 个目录` }}
+                  {{ missedDirsExpanded ? '收起遗漏目录' : `查看 ${syncMissedPaths.length} 个遗漏目录` }}
                 </button>
-                <Button size="sm" variant="outline" class="h-6 px-2 text-[11px]" :disabled="!canWrite || strmSyncing" @click="handleStrmSync('full')">
+                <button
+                  v-if="syncRefreshErrors.length"
+                  type="button"
+                  class="underline cursor-pointer"
+                  @click="refreshErrorsExpanded = !refreshErrorsExpanded"
+                >
+                  {{ refreshErrorsExpanded ? '收起刷新异常' : `查看 ${syncRefreshErrors.length} 条刷新明细` }}
+                </button>
+                <Button
+                  v-if="syncFailedDirsCount > 0 || syncRefreshErrors.length > 0 || syncEmptyCacheAccounts.length > 0 || syncMissingCount > 0 || syncSkippedOsErrors > 0"
+                  size="sm"
+                  variant="outline"
+                  class="h-6 px-2 text-[11px]"
+                  :disabled="!canWrite || strmSyncing"
+                  @click="handleStrmSync('full')"
+                >
                   <Play class="mr-1 h-3 w-3" />
-                  一键补扫遗漏
+                  {{ syncFailedDirsCount > 0 ? '一键补扫遗漏' : '重新全量同步' }}
                 </Button>
               </div>
             </div>
@@ -691,6 +758,13 @@ const activeToolMeta = computed(() => {
               class="max-h-28 overflow-auto rounded-lg bg-amber-500/8 p-2 font-mono text-[10.5px] text-amber-800 dark:text-amber-200 space-y-0.5"
             >
               <div v-for="mp in syncMissedPaths" :key="mp" class="truncate">{{ mp }}</div>
+            </div>
+
+            <div
+              v-if="refreshErrorsExpanded && syncRefreshErrors.length"
+              class="max-h-32 overflow-auto rounded-lg bg-amber-500/8 p-2 text-[10.5px] text-amber-800 dark:text-amber-200 space-y-1"
+            >
+              <div v-for="(err, idx) in syncRefreshErrors" :key="`${idx}-${err}`" class="break-all">{{ err }}</div>
             </div>
 
             <div v-if="strmSyncResult.message" class="text-[11px] text-[hsl(var(--muted-foreground))]">

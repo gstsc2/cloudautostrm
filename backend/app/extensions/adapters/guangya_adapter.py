@@ -751,8 +751,10 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
 
     def _list_fs_items(self, parent_id: str | None, *, max_items: int = 0) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
         page = 0
         page_size = 50
+        max_pages = 500
         while True:
             payload = self._client.fs_files(parent_id=parent_id, page=page, page_size=page_size)
             if not _is_success(payload):
@@ -760,14 +762,24 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
             batch = _extract_items(payload)
             if not batch:
                 break
-            items.extend(batch)
-            if max_items > 0 and len(items) >= max_items:
-                return items[:max_items]
+            added_in_page = 0
+            for it in batch:
+                fid_key = self._pick_item_id(it) if isinstance(it, dict) else ""
+                if fid_key and fid_key in seen_ids:
+                    continue
+                if fid_key:
+                    seen_ids.add(fid_key)
+                items.append(it)
+                added_in_page += 1
+                if max_items > 0 and len(items) >= max_items:
+                    return items[:max_items]
+            if added_in_page == 0:
+                break
             if len(batch) < page_size:
                 break
             page += 1
-            if page > 200:
-                break
+            if page >= max_pages:
+                raise RuntimeError(f"光鸭云盘目录分页达到上限({max_pages}页)仍有余量，拒绝返回截断列表")
         return items
 
     def _list_share_items(self, access_token: str, parent_id: str = "") -> list[dict[str, Any]]:

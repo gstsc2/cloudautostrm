@@ -3212,10 +3212,16 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         try:
             parent_file_id = "/" if str(pdir_fid or "") in ("", "0", "/", "root") else str(pdir_fid)
             items: list[dict[str, Any]] = []
+            seen_fids: set[str] = set()
+            seen_cursors: set[str] = set()
             cursor = None
-            while True:
+            max_pages = 500
+            for page_idx in range(1, max_pages + 1):
+                if cursor:
+                    seen_cursors.add(str(cursor))
                 payload = self._list_disk_dir(parent_file_id, cursor=cursor)
                 batch = payload.get("items") or payload.get("fileList") or []
+                added_in_page = 0
                 for item in batch:
                     file_type = item.get("fileType")
                     if file_type is None:
@@ -3240,9 +3246,14 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                         size = int(size) if size is not None else 0
                     except Exception:
                         size = 0
+                    fid_key = str(item.get("fileId") or item.get("id") or "")
+                    if fid_key and fid_key in seen_fids:
+                        continue
+                    if fid_key:
+                        seen_fids.add(fid_key)
                     items.append(
                         {
-                            "fid": str(item.get("fileId") or item.get("id") or ""),
+                            "fid": fid_key,
                             "file_name": str(item.get("name") or item.get("fileName") or ""),
                             "dir": is_dir,
                             "size": size,
@@ -3250,11 +3261,19 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                             "share_fid_token": "",
                         }
                     )
+                    added_in_page += 1
                     if max_items > 0 and len(items) >= max_items:
                         return {"code": 0, "message": "success", "data": {"list": items[:max_items]}}
-                cursor = payload.get("nextPageCursor") or ((payload.get("pageInfo") or {}).get("nextPageCursor"))
-                if not cursor or not batch:
+                next_cursor = payload.get("nextPageCursor") or ((payload.get("pageInfo") or {}).get("nextPageCursor"))
+                if not next_cursor or str(next_cursor) in seen_cursors or not batch or added_in_page == 0:
                     break
+                if page_idx >= max_pages:
+                    return {
+                        "code": 1,
+                        "message": f"移动云盘目录分页达到上限({max_pages}页)仍有余量，拒绝返回截断列表",
+                        "data": {"list": []},
+                    }
+                cursor = next_cursor
             return {"code": 0, "message": "success", "data": {"list": items}}
         except Exception as exc:
             return {"code": 1, "message": str(exc), "data": {"list": []}}

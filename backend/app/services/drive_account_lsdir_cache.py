@@ -208,12 +208,14 @@ def _pick_children_count(payload: dict[str, Any]) -> int | None:
 
 
 def _parse_remote_datetime(value: Any) -> datetime | None:
-    if value is None or value == "":
+    if value is None or value == "" or isinstance(value, bool):
         return None
     if isinstance(value, datetime):
         return value
     if isinstance(value, (int, float)):
         ts = float(value)
+        if ts <= 0:
+            return None
         if ts > 1_000_000_000_000:
             ts = ts / 1000.0
         try:
@@ -224,11 +226,11 @@ def _parse_remote_datetime(value: Any) -> datetime | None:
     text = str(value).strip()
     if not text:
         return None
-    if text.isdigit():
+    if text.lstrip("-+").replace(".", "", 1).isdigit():
         try:
-            return _parse_remote_datetime(int(text))
+            return _parse_remote_datetime(float(text))
         except ValueError as exc:
-            logger.debug("lsdir_cache parse digit datetime skipped: %s", exc)
+            logger.debug("lsdir_cache parse numeric datetime skipped: %s", exc)
             return None
     normalized = text.replace("Z", "+00:00")
     for candidate in (normalized, normalized.replace(" ", "T", 1)):

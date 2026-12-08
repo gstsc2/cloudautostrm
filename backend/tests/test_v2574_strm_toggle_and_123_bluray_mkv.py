@@ -1707,6 +1707,618 @@ def test_staging_b2_first_sync_no_manifest_and_unmanaged_dl2_ownership_guard(
         eng.dispose()
 
 
+def test_v2574_pan123_ls_dir_full_pagination_beyond_500_and_loop_guards():
+    """v2.57.4: 123 云盘 Web ls_dir 完整翻页（突破 500 截断）：
+    1) Next='0' 跨 8 页（735 项 > 500）直至 Next='-1'，校验 limit='100'、Page=1..8 与 OpenList 协议参数；
+    2) Next='1' 连续重复不误判游标停滞而在第 2 页提前截断；
+    3) Next='' 缺失时按 Total=250 翻完 3 页；
+    4) 服务端忽略 Page 重复返回第 1 页时，added_in_page==0 护栏安全终止无死循环；
+    5) 单页缺 Next/Total 且条目 < 100 时单次请求直接结束。
+    """
+    from unittest.mock import patch
+
+    from app.extensions.adapters.pan123_adapter import Pan123Adapter
+
+    adapter = Pan123Adapter(cookie="", no_login=True)
+
+    # 1) 模拟 123 云盘真实 735 目录（8 页 × 100/页，前 7 页 Next='0'，末页 Next='-1'）
+    calls_735: list[dict] = []
+
+    def _fake_735(method, path, *, params=None, **kwargs):
+        p = dict(params or {})
+        calls_735.append(p)
+        page = int(p["Page"])
+        start = (page - 1) * 100
+        end = min(start + 100, 735)
+        batch = [
+            {"FileId": 10000 + idx, "FileName": f"Movie_{idx:04d}", "Type": 1, "Size": 0}
+            for idx in range(start, end)
+        ]
+        return {
+            "code": 0,
+            "data": {
+                "Total": 735,
+                "Next": "-1" if end >= 735 else "0",
+                "InfoList": batch,
+            },
+        }
+
+    with (
+        patch.object(adapter, "_ensure_login", return_value=True),
+        patch.object(adapter, "_request", side_effect=_fake_735),
+    ):
+        res = adapter.ls_dir("8888")
+    assert res["code"] == 0
+    assert len(res["data"]["list"]) == 735
+    assert res["metadata"]["_total"] == 735
+    assert len(calls_735) == 8
+    assert [c["Page"] for c in calls_735] == [str(i) for i in range(1, 9)]
+    assert all(c["limit"] == "100" for c in calls_735)
+    assert all(c["next"] == "0" for c in calls_735)
+    assert all(c["event"] == "homeListFile" and c["operateType"] == "4" and c["inDirectSpace"] == "false" for c in calls_735)
+
+    # 2) Next='1' 在第 1、2 页重复返回，不可误判 next_val==next_cursor 而在第 2 页截断
+    calls_flag: list[dict] = []
+
+    def _fake_flag(method, path, *, params=None, **kwargs):
+        p = dict(params or {})
+        calls_flag.append(p)
+        page = int(p["Page"])
+        return {
+            "code": 0,
+            "data": {
+                "Next": "-1" if page == 3 else "1",
+                "InfoList": [{"FileId": page * 100 + i, "FileName": f"f_{page}_{i}.mkv", "Type": 0, "Size": 10} for i in range(2)],
+            },
+        }
+
+    with (
+        patch.object(adapter, "_ensure_login", return_value=True),
+        patch.object(adapter, "_request", side_effect=_fake_flag),
+    ):
+        res_flag = adapter.ls_dir("0")
+    assert res_flag["code"] == 0
+    assert len(res_flag["data"]["list"]) == 6
+    assert [c["Page"] for c in calls_flag] == ["1", "2", "3"]
+
+    # 3) Next='' 但返回 Total=250，翻完 3 页
+    def _fake_empty_next(method, path, *, params=None, **kwargs):
+        page = int((params or {})["Page"])
+        start = (page - 1) * 100
+        end = min(start + 100, 250)
+        return {
+            "code": 0,
+            "data": {
+                "Total": 250,
+                "Next": "",
+                "InfoList": [{"FileId": 20000 + i, "FileName": f"d_{i}", "Type": 1, "Size": 0} for i in range(start, end)],
+            },
+        }
+
+    with (
+        patch.object(adapter, "_ensure_login", return_value=True),
+        patch.object(adapter, "_request", side_effect=_fake_empty_next),
+    ):
+        res_empty = adapter.ls_dir("0")
+    assert res_empty["code"] == 0
+    assert len(res_empty["data"]["list"]) == 250
+
+    # 4) 服务端忽略 Page 反复吐相同 FileId + Next='0'：第 2 页 added_in_page==0 安全退出
+    loop_calls = 0
+
+    def _fake_stuck(method, path, *, params=None, **kwargs):
+        nonlocal loop_calls
+        loop_calls += 1
+        return {
+            "code": 0,
+            "data": {
+                "Next": "0",
+                "InfoList": [{"FileId": 999, "FileName": "dup.mkv", "Type": 0, "Size": 10}],
+            },
+        }
+
+    with (
+        patch.object(adapter, "_ensure_login", return_value=True),
+        patch.object(adapter, "_request", side_effect=_fake_stuck),
+    ):
+        res_stuck = adapter.ls_dir("0")
+    assert res_stuck["code"] == 0
+    assert len(res_stuck["data"]["list"]) == 1
+    assert loop_calls == 2
+
+    # 5) 单页省略 Next/Total 且条目 < 100：单次调用直接结束
+    single_calls = 0
+
+    def _fake_single(method, path, *, params=None, **kwargs):
+        nonlocal single_calls
+        single_calls += 1
+        return {
+            "code": 0,
+            "data": {
+                "InfoList": [{"FileId": 42, "FileName": "only.mkv", "Type": 0, "Size": 10}],
+            },
+        }
+
+    with (
+        patch.object(adapter, "_ensure_login", return_value=True),
+        patch.object(adapter, "_request", side_effect=_fake_single),
+    ):
+        res_single = adapter.ls_dir("0")
+    assert res_single["code"] == 0
+    assert len(res_single["data"]["list"]) == 1
+    assert single_calls == 1
+
+
+def test_v2574_peer_adapters_ls_dir_pagination_hardening():
+    """v2.57.4: 横向加固 UC / Quark / 115 Web / Guangya 的 ls_dir 分页与防截断/防死循环护栏。"""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from app.extensions.adapters.cloud115_adapter import Cloud115Adapter
+    from app.extensions.adapters.guangya_adapter import GuangyaAdapter
+    from app.extensions.adapters.quark_adapter import QuarkAdapter
+    from app.extensions.adapters.uc_adapter import UCAdapter
+
+    # 1) UCAdapter: metadata 缺 _total（默认为 0）时，满 1000 条第 1 页后继续拉取第 2 页，不静默截断
+    uc = UCAdapter(cookie="k=v", no_login=True)
+
+    def _fake_uc_send(method, url, *, params=None, **kw):
+        page = int((params or {}).get("_page") or 1)
+        if page == 1:
+            batch = [{"fid": f"u1_{i}", "file_name": f"f{i}.mkv"} for i in range(1000)]
+        else:
+            batch = [{"fid": f"u2_{i}", "file_name": f"g{i}.mkv"} for i in range(20)]
+        return SimpleNamespace(json=lambda: {"code": 0, "data": {"list": batch}, "metadata": {}})
+
+    with patch.object(uc, "_send_request", side_effect=_fake_uc_send):
+        res_uc = uc.ls_dir("0")
+    assert res_uc["code"] == 0
+    assert len(res_uc["data"]["list"]) == 1020
+
+    # 2) QuarkAdapter: 缺 metadata 不抛 KeyError，且正确翻完第 2 页
+    qk = QuarkAdapter(cookie="__puus=test", no_login=True)
+
+    def _fake_qk_send(method, url, *, params=None, **kw):
+        page = int((params or {}).get("_page") or 1)
+        if page == 1:
+            batch = [{"fid": f"q1_{i}", "file_name": f"f{i}.mkv"} for i in range(1000)]
+        else:
+            batch = [{"fid": f"q2_{i}", "file_name": f"g{i}.mkv"} for i in range(15)]
+        return SimpleNamespace(json=lambda: {"code": 0, "data": {"list": batch}})
+
+    with patch.object(qk, "_send_request", side_effect=_fake_qk_send):
+        res_qk = qk.ls_dir("0")
+    assert res_qk["code"] == 0
+    assert len(res_qk["data"]["list"]) == 1015
+
+    # 3) Cloud115Adapter Web: 服务端单页实际只返 500 (< limit=1150) 但 count=750，按实返条数推进 offset 拉全 750 条
+    c115 = Cloud115Adapter(cookie="UID=1; CID=2; SEID=3", no_login=True)
+    offsets: list[int] = []
+
+    def _fake_115_req(session, method, url, *, params=None, **kw):
+        off = int((params or {}).get("offset") or 0)
+        offsets.append(off)
+        if off == 0:
+            batch = [{"fid": str(1000 + i), "n": f"m{i}.mkv", "s": 100} for i in range(500)]
+        elif off == 500:
+            batch = [{"fid": str(1500 + i), "n": f"m{500 + i}.mkv", "s": 100} for i in range(250)]
+        else:
+            batch = []
+        return SimpleNamespace(json=lambda: {"state": True, "count": 750, "data": batch})
+
+    with patch.object(c115, "_request", side_effect=_fake_115_req):
+        res_115 = c115.ls_dir("0")
+    assert res_115["code"] == 0
+    assert len(res_115["data"]["list"]) == 750
+    assert offsets == [0, 500]
+
+    # 4) GuangyaAdapter: 服务端重复吐同一页 50 条时在第 2 页去重停止，不死循环跑到 500 页
+    gy = GuangyaAdapter(cookie="", no_login=True)
+    gy_calls = 0
+
+    def _fake_gy_fs(parent_id=None, page=0, page_size=50):
+        nonlocal gy_calls
+        gy_calls += 1
+        return {
+            "code": 0,
+            "data": {"list": [{"fileId": f"g_{i}", "fileName": f"f{i}.mkv", "isFolder": False} for i in range(50)]},
+        }
+
+    with patch.object(gy._client, "fs_files", side_effect=_fake_gy_fs):
+        gy_items = gy._list_fs_items(None)
+    assert len(gy_items) == 50
+    assert gy_calls == 2
+
+
+def test_v2574_audit_f_m01_to_f_m04_pagination_and_file_manager_timestamps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """复审收口 F-M01 ~ F-M04：
+    - F-M01: QuarkAdapter 上游返回 data=None 不抛 TypeError；
+    - F-M02: Aliyun(v3 & OpenAPI) / Xunlei / Cloud139 循环游标或重复页立即终止，绝不空转 500–1000 次；
+    - F-M03: Cloud115Adapter._ls_dir_openapi 同步服务端限页(100 < limit=200)推进 offset 拉全并防重复页死循环；
+    - F-M04: _parse_remote_datetime 拒收 0/'0'/-1 防 1970 污染、115 无时区 CST t 串对齐 UTC 零 +8h 偏移，
+             以及 file_manager 实时刷目录保留云端真实 updated_at_remote（不被 now 覆写）且本地搜索返回真实 mtime。
+    """
+    from datetime import datetime, timezone
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from app.extensions.adapters.aliyun_adapter import AliyunAdapter, AliyunToken
+    from app.extensions.adapters.cloud115_adapter import Cloud115Adapter
+    from app.extensions.adapters.cloud139_adapter import Cloud139Adapter
+    from app.extensions.adapters.quark_adapter import QuarkAdapter
+    from app.extensions.adapters.xunlei_adapter import XunleiAdapter
+    from app.services import file_manager
+    from app.services.drive_account_lsdir_cache import _parse_remote_datetime
+
+    # F-M01: Quark data=None 不崩溃
+    qk = QuarkAdapter(cookie="__puus=test", no_login=True)
+    with patch.object(qk, "_send_request", return_value=SimpleNamespace(json=lambda: {"code": 0, "data": None})):
+        res_qk_null = qk.ls_dir("0")
+    assert res_qk_null["code"] == 0
+    assert res_qk_null["data"]["list"] == []
+    assert res_qk_null["data"]["risk_file_count"] == 0
+
+    # F-M02 (1): Aliyun OpenAPI 循环游标 m1 -> m2 -> m1 在第 3 页前停止（不空转 500 次）
+    ali = AliyunAdapter(config={"open_access_token": "tok"}, no_login=True)
+    ali._token = AliyunToken({"access_token": "web_tok", "refresh_token": "r", "default_drive_id": "drv1", "expires_in": 3600})
+    ali_open_calls = 0
+
+    def _fake_ali_open(method, url, **kw):
+        nonlocal ali_open_calls
+        ali_open_calls += 1
+        mk = (kw.get("json") or {}).get("marker") or ""
+        if mk == "":
+            return SimpleNamespace(status_code=200, json=lambda: {"items": [{"file_id": "a1", "name": "A.mkv", "type": "file"}], "next_marker": "m1"})
+        if mk == "m1":
+            return SimpleNamespace(status_code=200, json=lambda: {"items": [{"file_id": "a2", "name": "B.mkv", "type": "file"}], "next_marker": "m2"})
+        return SimpleNamespace(status_code=200, json=lambda: {"items": [{"file_id": "a3", "name": "C.mkv", "type": "file"}], "next_marker": "m1"})
+
+    with (
+        patch.object(ali, "_ensure_token_valid", return_value=True),
+        patch.object(ali, "_request_with_retry", side_effect=_fake_ali_open),
+    ):
+        res_ali_open = ali.ls_dir("0")
+    assert res_ali_open["code"] == 0
+    assert len(res_ali_open["data"]["list"]) == 3
+    assert ali_open_calls == 3
+
+    # F-M02 (2): Aliyun v3 重复页（非空 items 但全重复 + 不同 next_marker）在第 2 页即终止
+    ali_v3 = AliyunAdapter(config={}, no_login=True)
+    ali_v3._token = AliyunToken({"access_token": "web_tok", "refresh_token": "r", "default_drive_id": "drv1", "expires_in": 3600})
+    ali_v3_calls = 0
+
+    def _fake_ali_v3(method, url, body=None, **kw):
+        nonlocal ali_v3_calls
+        ali_v3_calls += 1
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {"items": [{"file_id": "dup1", "name": "Dup.mkv", "type": "file"}], "next_marker": f"m_{ali_v3_calls}"},
+        )
+
+    with (
+        patch.object(ali_v3, "_ensure_token_valid", return_value=True),
+        patch.object(ali_v3, "_request", side_effect=_fake_ali_v3),
+        patch.object(ali_v3, "_check_response", side_effect=lambda r: r.json()),
+    ):
+        res_ali_v3 = ali_v3.ls_dir("0")
+    assert res_ali_v3["code"] == 0
+    assert len(res_ali_v3["data"]["list"]) == 1
+    assert ali_v3_calls == 2
+
+    # F-M02 (3): Xunlei 循环 token 与重复页立即终止
+    xl = XunleiAdapter(config={}, no_login=True)
+    xl_calls = 0
+
+    def _fake_xl_req(method, url, params=None, **kw):
+        nonlocal xl_calls
+        xl_calls += 1
+        return {
+            "files": [{"id": "x1", "name": "X.mkv", "kind": "drive#file", "size": "10"}],
+            "next_page_token": f"tok_{xl_calls}",
+        }
+
+    with (
+        patch.object(xl, "_ensure_tokens_valid", return_value=True),
+        patch.object(xl, "_request", side_effect=_fake_xl_req),
+        patch.object(xl, "_has_error", return_value=False),
+    ):
+        res_xl = xl.ls_dir("0")
+    assert res_xl["code"] == 0
+    assert len(res_xl["data"]["list"]) == 1
+    assert xl_calls == 2
+
+    # F-M02 (4): Cloud139 循环游标 c1 -> c2 -> c1 立即终止
+    c139 = Cloud139Adapter.__new__(Cloud139Adapter)
+    c139._parse_timestamp = lambda v: 0
+    c139_calls = 0
+
+    def _fake_139_list(parent_file_id, cursor=None):
+        nonlocal c139_calls
+        c139_calls += 1
+        if cursor is None:
+            return {"items": [{"fileId": "d1", "name": "A.mkv", "fileType": 1, "size": 10}], "nextPageCursor": "c1"}
+        if cursor == "c1":
+            return {"items": [{"fileId": "d2", "name": "B.mkv", "fileType": 1, "size": 10}], "nextPageCursor": "c2"}
+        return {"items": [{"fileId": "d3", "name": "C.mkv", "fileType": 1, "size": 10}], "nextPageCursor": "c1"}
+
+    c139._list_disk_dir = _fake_139_list
+    res_139 = c139.ls_dir("/")
+    assert res_139["code"] == 0
+    assert len(res_139["data"]["list"]) == 3
+    assert c139_calls == 3
+
+    # F-M03: Cloud115Adapter._ls_dir_openapi 服务端单页限返回 100 (< limit=200) 但 count=250 时推进 offset 拉全 250 项
+    c115_open = Cloud115Adapter(
+        config={"open_access_token": "tok_open", "open_token_expires_at": int(time.time()) + 3600},
+        no_login=True,
+    )
+    open_offsets: list[int] = []
+
+    def _fake_115_open(session, method, url, *, params=None, **kw):
+        off = int((params or {}).get("offset") or 0)
+        open_offsets.append(off)
+        if off == 0:
+            batch = [{"fid": str(5000 + i), "fn": f"o{i}.mkv", "fc": "1", "fs": 10} for i in range(100)]
+        elif off == 100:
+            batch = [{"fid": str(5100 + i), "fn": f"o{100 + i}.mkv", "fc": "1", "fs": 10} for i in range(100)]
+        elif off == 200:
+            batch = [{"fid": str(5200 + i), "fn": f"o{200 + i}.mkv", "fc": "1", "fs": 10} for i in range(50)]
+        else:
+            batch = []
+        return SimpleNamespace(status_code=200, json=lambda: {"state": True, "count": 250, "data": batch})
+
+    with patch.object(c115_open, "_request", side_effect=_fake_115_open):
+        res_115_open = c115_open.ls_dir("0")
+    assert res_115_open["code"] == 0
+    assert len(res_115_open["data"]["list"]) == 250
+    assert open_offsets == [0, 100, 200]
+
+    # F-M04 (1): _parse_remote_datetime 拒收 0 / "0" / -1 / "-1"，绝不落库 1970-01-01
+    assert _parse_remote_datetime(0) is None
+    assert _parse_remote_datetime("0") is None
+    assert _parse_remote_datetime(-1) is None
+    assert _parse_remote_datetime("-1") is None
+    assert _parse_remote_datetime(False) is None
+
+    # F-M04 (2): 115 无时区 CST t 串与 Unix 秒 te 精确对齐 UTC（零 +8h 排序偏移）
+    # 2026-12-08 15:00:00 CST == 2026-12-08 07:00:00 UTC == 1796713200
+    expected_ms = int(datetime(2026, 12, 8, 7, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    dir_row = c115_open._convert_dir_item({"cid": "10", "n": "FolderA", "t": "2026-12-08 15:00:00"})
+    file_row = c115_open._convert_dir_item({"fid": "11", "n": "MovieA.mkv", "s": 100, "te": str(expected_ms // 1000)})
+    open_dir_row = c115_open._convert_open_dir_item({"cid": "12", "fn": "FolderB", "fc": "0", "t": "2026-12-08 15:00:00"})
+    assert dir_row["updated_at"] == expected_ms
+    assert file_row["updated_at"] == expected_ms
+    assert open_dir_row["updated_at"] == expected_ms
+    assert c115_open._convert_dir_item({"cid": "13", "n": "ZeroTime", "t": "0"})["updated_at"] == 0
+
+    # F-M04 (3): file_manager 实时刷新云盘目录保留真实 updated_at_remote，且本地搜索返回真实 mtime
+    eng, Sess = _make_isolated_file_db(tmp_path, "fm_ts.db")
+    try:
+        with Sess() as db:
+            acc = DriveAccount(
+                name="115测试",
+                drive_type="115",
+                cookie="UID=1; CID=2; SEID=3",
+                enabled=True,
+                runtime_status="active",
+            )
+            db.add(acc)
+            db.commit()
+            acc_id = int(acc.id)
+
+            class _FakeFmAdapter:
+                def ls_dir(self, fid, max_items=0):
+                    return {
+                        "code": 0,
+                        "data": {
+                            "list": [
+                                {"fid": "d_old", "file_name": "OldDir", "dir": True, "size": 0, "updated_at": 1700000000},
+                                {"fid": "d_zero", "file_name": "ZeroDir", "dir": True, "size": 0, "updated_at": 0},
+                            ]
+                        },
+                    }
+
+            monkeypatch.setattr(file_manager, "resolve_write_adapter", lambda *_a, **_kw: (_FakeFmAdapter(), "115测试"))
+            monkeypatch.setattr(file_manager, "find_overlapping_active_writes", lambda *_a, **_kw: [])
+            res_browse = file_manager.browse_storage_dir(db, source_key=f"cloud:{acc_id}", path="/", refresh=True)
+            by_name = {it["name"]: it for it in res_browse["items"]}
+            assert by_name["OldDir"]["updated_at"] == "2023-11-14T22:13:20Z"
+            # updated_at=0 不落库为 1970-01-01，而是兜底显示 scanned_at(now) 且 DB updated_at_remote 为 None
+            assert not str(by_name["ZeroDir"]["updated_at"]).startswith("1970-")
+            cached_old = db.execute(
+                select(DriveAccountLsdirCache).where(
+                    DriveAccountLsdirCache.account_id == acc_id,
+                    DriveAccountLsdirCache.full_path == "/OldDir",
+                )
+            ).scalar_one()
+            cached_zero = db.execute(
+                select(DriveAccountLsdirCache).where(
+                    DriveAccountLsdirCache.account_id == acc_id,
+                    DriveAccountLsdirCache.full_path == "/ZeroDir",
+                )
+            ).scalar_one()
+            assert cached_old.updated_at_remote == datetime(2023, 11, 14, 22, 13, 20)
+            assert cached_zero.updated_at_remote is None
+
+            # 本地搜索返回目录和文件的真实 mtime
+            local_root = tmp_path / "local_media"
+            sub = local_root / "AlphaDir"
+            sub.mkdir(parents=True)
+            f = sub / "AlphaMovie.mkv"
+            f.write_bytes(b"abc")
+            monkeypatch.setattr(
+                file_manager,
+                "list_storage_sources",
+                lambda _db: {"sources": [{"source_key": "local:demo", "storage_kind": "local", "root_path": str(local_root)}]},
+            )
+            search_res = file_manager.search_storage_files(db, source_key="local:demo", path=str(local_root), q="Alpha")
+            assert len(search_res["items"]) == 2
+            assert all(it["updated_at"] and it["updated_at"].endswith("Z") for it in search_res["items"])
+    finally:
+        eng.dispose()
+
+
+def test_v2575_multi_account_partial_busy_scan_no_false_green(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """v2.57.5: 多网盘新增首扫伪绿根治回归测试：
+    账号 A 正常扫出文件，新增账号 B 命中 DriveAccountLsdirScanBusyError（后台首扫占锁超时）且仅留半截缓存：
+    1) integrity.complete 必须为 False 且 integrity.refresh_errors 含账号 B 后台扫盘明确提示；
+    2) prune_orphans 强制降级为 False、prune_downgraded_reason == 'partial_refresh_incomplete' 且不删存量孤儿；
+    3) 返回 message 显式包含告警提示与重新全量同步引导，绝不静默伪绿。
+    """
+    from types import SimpleNamespace
+
+    from app.db import session as db_session_mod
+    from app.services import drive_account_lsdir_scan
+    from app.services.background_jobs import background_job_manager
+
+    monkeypatch.setenv("XXM_TESTING", "1")
+    monkeypatch.setenv("MONITOR_LOCAL_ALLOWED_ROOTS", str(tmp_path))
+    eng, Sess = _make_isolated_file_db(tmp_path, "multi_busy.db")
+    monkeypatch.setattr(db_session_mod, "SessionLocal", Sess)
+    monkeypatch.setattr("app.services.dl302_settings.validate_strm_root_dir", lambda p: str(p))
+    monkeypatch.setattr(
+        "app.services.drive_account_lsdir_scan.scan_is_complete",
+        lambda *_a, **kw: not bool(kw.get("refresh_errors")),
+    )
+    monkeypatch.setattr(drive_account_lsdir_scan, "is_account_scan_running", lambda _aid: False)
+
+    strm_root = tmp_path / "strm_multi_busy"
+    strm_root.mkdir(parents=True, exist_ok=True)
+    # 预先放置存量 manifest 与一个孤儿 .strm，验证半截刷新必须保护禁删孤儿
+    orphan_rel = "115存量盘/Movies/OldOrphan.strm"
+    orphan_file = strm_root / orphan_rel
+    orphan_file.parent.mkdir(parents=True, exist_ok=True)
+    orphan_file.write_text("http://127.0.0.1:5116/dl2/115/Movies/OldOrphan.mkv\n", encoding="utf-8")
+    (strm_root / ".dl302_strm_manifest_independent.json").write_text(
+        json.dumps([orphan_rel], ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    try:
+        with Sess() as db:
+            st = dl302_settings.get_or_create_dl302_setting(db)
+            st.config_kv = dl302_settings.serialize_dl302_config_kv(
+                {
+                    dl302_settings.DL302_STRM_ROOT_DIR_KEY: str(strm_root),
+                    dl302_settings.DL302_STRM_PREFIX_URL_KEY: "http://127.0.0.1:5116",
+                    dl302_settings.DL302_STRM_MODE_KEY: "independent",
+                    dl302_settings.DL302_STRM_LAYOUT_KEY: "account",
+                    dl302_settings.DL302_DL2_STRM_DRIVES_KEY: "115,123pan",
+                }
+            )
+            acc_a = DriveAccount(
+                name="115存量盘",
+                drive_type="115",
+                cookie="UID=1; CID=2; SEID=3",
+                config_json=json.dumps({"strm_scan_path": "/Movies"}),
+                enabled=True,
+                runtime_status="active",
+            )
+            acc_b = DriveAccount(
+                name="123新增盘",
+                drive_type="123pan",
+                cookie="authorization=Bearer tok_b",
+                config_json=json.dumps({"strm_scan_path": "/Movies"}),
+                enabled=True,
+                runtime_status="active",
+            )
+            db.add_all([acc_a, acc_b])
+            db.flush()
+            acc_a_id = int(acc_a.id)
+            acc_b_id = int(acc_b.id)
+            db.add_all(
+                [
+                    DriveAccountLsdirCache(
+                        account_id=acc_a_id,
+                        drive_type="115",
+                        parent_fid="0",
+                        fid="da_root",
+                        name="Movies",
+                        full_path="/Movies",
+                        is_dir=True,
+                    ),
+                    DriveAccountLsdirCache(
+                        account_id=acc_a_id,
+                        drive_type="115",
+                        parent_fid="da_root",
+                        fid="fa_1",
+                        name="A1.mkv",
+                        full_path="/Movies/A1.mkv",
+                        is_dir=False,
+                        size=1024 * 1024,
+                    ),
+                    DriveAccountLsdirCache(
+                        account_id=acc_b_id,
+                        drive_type="123pan",
+                        parent_fid="0",
+                        fid="db_root",
+                        name="Movies",
+                        full_path="/Movies",
+                        is_dir=True,
+                    ),
+                    DriveAccountLsdirCache(
+                        account_id=acc_b_id,
+                        drive_type="123pan",
+                        parent_fid="db_root",
+                        fid="fb_1",
+                        name="B_partial.mkv",
+                        full_path="/Movies/B_partial.mkv",
+                        is_dir=False,
+                        size=2 * 1024 * 1024,
+                    ),
+                ]
+            )
+            db.commit()
+
+            def _fake_refresh(account_id: int, **kw):
+                if int(account_id) == acc_b_id:
+                    raise drive_account_lsdir_scan.DriveAccountLsdirScanBusyError(
+                        account_id=acc_b_id,
+                        savepath=str(kw.get("savepath") or "/Movies"),
+                        pending_dirs=42,
+                        waited=60.0,
+                    )
+                return SimpleNamespace(
+                    scanned_dirs=2,
+                    cached_items=1,
+                    pending_dirs=0,
+                    paused=False,
+                    failed_dirs=0,
+                    recovered_failed_dirs=0,
+                    failed_dir_paths=(),
+                )
+
+            monkeypatch.setattr(drive_account_lsdir_scan, "refresh_drive_account_lsdir_paths", _fake_refresh)
+
+            res = dl302_strm.run_strm_sync(
+                db,
+                mode="full",
+                refresh_first=True,
+                prune_orphans=True,
+                trigger="test.multi_busy",
+            )
+            assert res["ok"] is True
+            assert res["failed_dirs"] == 0
+            assert res["integrity"]["complete"] is False
+            assert len(res["integrity"]["refresh_errors"]) == 1
+            assert "123新增盘" in res["integrity"]["refresh_errors"][0]
+            assert "后台扫盘" in res["integrity"]["refresh_errors"][0]
+            assert res["prune_orphans"] is False
+            assert res["prune_downgraded_reason"] == "partial_refresh_incomplete"
+            assert "警告" in res["message"]
+            assert "123新增盘" in res["message"]
+            assert "重新全量同步" in res["message"]
+            # 存量孤儿被完整保护，绝不误删
+            assert orphan_file.is_file()
+    finally:
+        background_job_manager.wait_idle(timeout_seconds=3.0, include_ephemeral=True)
+        eng.dispose()
+
+
+
+
+
 
 
 

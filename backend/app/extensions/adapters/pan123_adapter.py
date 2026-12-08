@@ -968,7 +968,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         converted: List[Dict[str, Any]] = []
         seen_fids: set[str] = set()
         last_file_id: Optional[int] = None
-        max_pages = 500
+        max_pages = 1000
 
         for page_idx in range(1, max_pages + 1):
             params: Dict[str, Any] = {
@@ -1023,7 +1023,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 next_last = int(raw_last) if raw_last is not None else -1
             except (TypeError, ValueError):
                 next_last = -1
-            if not file_list or next_last == -1 or (last_file_id is not None and next_last == last_file_id):
+            if not file_list or next_last <= 0 or (last_file_id is not None and next_last == last_file_id):
                 break
             if page_idx >= max_pages:
                 return {
@@ -1170,12 +1170,13 @@ class Pan123Adapter(BaseCloudDriveAdapter):
 
     def _share_list(self, share_key: str, share_pwd: str, parent_file_id: int) -> List[Dict]:
         list_merge: List[Dict] = []
+        seen_fids: set[str] = set()
         next_val: Any = 0
-        page = 1
-        while True:
+        max_pages = 500
+        for page in range(1, max_pages + 1):
             params = {
                 "limit": 100,
-                "next": next_val or 0,
+                "next": next_val if next_val not in ("", None) else 0,
                 "orderBy": "file_name",
                 "orderDirection": "asc",
                 "shareKey": share_key,
@@ -1191,11 +1192,24 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 raise RuntimeError(resp.get("message", "获取分享列表失败"))
             data = resp.get("data") or {}
             info_list = data.get("InfoList") or []
-            list_merge.extend(info_list)
+            if not info_list:
+                break
+            added_in_page = 0
+            for it in info_list:
+                fid_key = str(it.get("FileId") or "") if isinstance(it, dict) else ""
+                if fid_key and fid_key in seen_fids:
+                    continue
+                if fid_key:
+                    seen_fids.add(fid_key)
+                list_merge.append(it)
+                added_in_page += 1
+            if added_in_page == 0:
+                break
             next_val = data.get("Next")
             if next_val in ("-1", -1, None):
                 break
-            page += 1
+            if page >= max_pages:
+                raise RuntimeError(f"123云盘分享目录分页达到上限({max_pages}页)仍有余量，拒绝返回截断列表")
         if self._debug:
             logger.debug(f"[123pan] share_list done: share_key={share_key} parent={parent_file_id} count={len(list_merge)}")
         return list_merge
@@ -1348,17 +1362,20 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         if not self._ensure_login():
             return {"code": 401, "message": "未登录或登录失败", "data": {"list": []}}
 
-        # R2-146: 跟随响应 data.Next / next 游标翻页，带 200 页护栏与 max_items 截断
+        # v2.57.4: 对齐 OpenList drivers/123/util.go 协议（limit=100 + Page=1,2,3... + event/operateType/inDirectSpace），
+        # 123 Web API `/b/api/file/list/new` 服务端上限 500 且后续页常返回 Next="0"（仅末页返回 Next="-1"）；
+        # 严禁把 Next=="0" 或 next_val==next_cursor 误判为结束，避免 >500 项大目录静默截断在第 1 页。
         converted: List[Dict[str, Any]] = []
         seen_fids: set[str] = set()
         next_cursor = "0"
         endpoint_path: str | None = None
-        max_pages = 200
+        page_limit = 100
+        max_pages = 1000
 
         for page_idx in range(1, max_pages + 1):
             params = {
                 "driveId": "0",
-                "limit": "1000",
+                "limit": str(page_limit),
                 "next": next_cursor,
                 "orderBy": "file_id",
                 "orderDirection": "desc",
@@ -1367,6 +1384,9 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 "SearchData": "",
                 "Page": str(page_idx),
                 "OnlyLookAbnormalFile": "0",
+                "event": "homeListFile",
+                "operateType": "4",
+                "inDirectSpace": "false",
             }
             if endpoint_path is None:
                 resp = self._request("GET", "/b/api/file/list/new", params=params, timeout=(10, 25))
@@ -1398,6 +1418,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
 
             data_obj = resp.get("data") or {}
             info_list = data_obj.get("InfoList") or []
+            added_in_page = 0
             for item in info_list:
                 row = self._convert_dir_item(item)
                 fid_key = str(row.get("fid") or "")
@@ -1406,27 +1427,43 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 if fid_key:
                     seen_fids.add(fid_key)
                 converted.append(row)
+                added_in_page += 1
                 if max_items > 0 and len(converted) >= max_items:
                     break
             if max_items > 0 and len(converted) >= max_items:
                 converted = converted[:max_items]
                 break
-            if not info_list:
+            if not info_list or added_in_page == 0:
                 break
 
             raw_next = data_obj.get("Next")
             if raw_next is None:
                 raw_next = data_obj.get("next")
             next_val = str(raw_next).strip() if raw_next is not None else ""
-            if not next_val or next_val in ("-1", "0") or next_val == next_cursor:
+            raw_total = data_obj.get("Total")
+            if raw_total is None:
+                raw_total = data_obj.get("total")
+            try:
+                total_hint = int(raw_total) if raw_total is not None else 0
+            except (TypeError, ValueError):
+                total_hint = 0
+
+            if next_val == "-1":
                 break
+            if not next_val:
+                if total_hint > 0:
+                    if len(converted) >= total_hint:
+                        break
+                elif len(info_list) < page_limit:
+                    break
             if page_idx >= max_pages:
                 return {
                     "code": 500,
                     "message": f"123云盘目录分页达到上限({max_pages}页)仍有余量，拒绝返回截断列表",
                     "data": {"list": []},
                 }
-            next_cursor = next_val
+            # 兼容 Page 模式（Next="0"/空）与游标模式（Next=非零游标串）
+            next_cursor = next_val if next_val not in ("", "0") else "0"
 
         if self._debug:
             logger.debug(f"[123pan] ls_dir ok: pdir_fid={pdir_fid} count={len(converted)}")

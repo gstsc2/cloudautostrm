@@ -837,9 +837,13 @@ class AliyunAdapter(BaseCloudDriveAdapter):
         }
         file_list: List[Dict[str, Any]] = []
         seen_fids: set[str] = set()
+        seen_markers: set[str] = set()
         marker = ""
         max_pages = 500
+        truncated_by_cap = False
         for page_idx in range(1, max_pages + 1):
+            if marker:
+                seen_markers.add(marker)
             body = {
                 "drive_id": drive_id,
                 "parent_file_id": parent_file_id,
@@ -881,6 +885,7 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                 }
 
             items = (data or {}).get("items") or []
+            added_in_page = 0
             for item in items:
                 if not isinstance(item, dict):
                     continue
@@ -891,16 +896,21 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                 if fid_key:
                     seen_fids.add(fid_key)
                 file_list.append(file_info)
+                added_in_page += 1
                 if max_items > 0 and len(file_list) >= max_items:
                     file_list = file_list[:max_items]
                     break
             if max_items > 0 and len(file_list) >= max_items:
                 break
-            marker = str((data or {}).get("next_marker") or "")
-            if not marker:
+            next_marker = str((data or {}).get("next_marker") or "")
+            if not next_marker or next_marker in seen_markers or not items or added_in_page == 0:
                 break
+            if page_idx >= max_pages:
+                truncated_by_cap = True
+                break
+            marker = next_marker
         # v2.50.0 (M-10): 跑满 500 页仍有 next_marker 时 Fail-Closed 拒交截断列表
-        if marker and max_items <= 0:
+        if truncated_by_cap and max_items <= 0:
             return {
                 "code": 1,
                 "truncated": True,
@@ -982,8 +992,13 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                     return open_res
             
             file_list = []
+            seen_fids: set[str] = set()
+            seen_markers: set[str] = set()
             marker = ""
-            while True:
+            max_pages = 1000
+            for page_idx in range(1, max_pages + 1):
+                if marker:
+                    seen_markers.add(marker)
                 body = {
                     "drive_id": drive_id,
                     "parent_file_id": parent_file_id,
@@ -1004,18 +1019,35 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                     }
                 
                 items = data.get("items", [])
+                added_in_page = 0
                 for item in items:
                     file_info = self._convert_item(item)
+                    fid_key = str(file_info.get("fid") or "")
+                    if fid_key and fid_key in seen_fids:
+                        continue
+                    if fid_key:
+                        seen_fids.add(fid_key)
                     file_list.append(file_info)
+                    added_in_page += 1
+                    if max_items > 0 and len(file_list) >= max_items:
+                        break
                 
                 # max_items 限量：达到上限后提前终止分页
                 if max_items > 0 and len(file_list) >= max_items:
                     file_list = file_list[:max_items]
                     break
 
-                marker = data.get("next_marker", "")
-                if not marker:
+                next_marker = str(data.get("next_marker") or "")
+                if not next_marker or next_marker in seen_markers or not items or added_in_page == 0:
                     break
+                if page_idx >= max_pages:
+                    return {
+                        "code": 1,
+                        "truncated": True,
+                        "message": f"阿里云盘目录分页达到上限({max_pages}页)仍有余量，拒绝返回截断列表",
+                        "data": {"list": []},
+                    }
+                marker = next_marker
             
             return {
                 "code": 0,

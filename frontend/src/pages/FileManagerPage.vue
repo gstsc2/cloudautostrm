@@ -3,6 +3,9 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Archive,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   ChevronRight,
   Clock,
   Cloud,
@@ -51,6 +54,7 @@ import { useToast } from '@/composables/useToast'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { TASK_WRITE } from '@/constants/permissions'
 import { formatBytes } from '@/lib/capacity'
+import { parseServerDate } from '@/lib/datetime'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatTime } from '@/lib/monitorOrganize'
 import { useAuthStore } from '@/stores/auth'
@@ -432,11 +436,63 @@ function wildcardMatch(name: string, query: string): boolean {
   }
 }
 
+type FileSortField = 'name' | 'updated_at'
+type FileSortOrder = 'asc' | 'desc'
+
+const FM_SORT_STORAGE_KEY = 'cloudautostrm_fm_sort_v1'
+
+function loadSavedSort(): { by: FileSortField; order: FileSortOrder } {
+  try {
+    const raw = localStorage.getItem(FM_SORT_STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      const by: FileSortField = parsed?.by === 'updated_at' ? 'updated_at' : 'name'
+      const order: FileSortOrder = parsed?.order === 'desc' ? 'desc' : 'asc'
+      return { by, order }
+    }
+  } catch {
+    // 忽略本地存储异常
+  }
+  return { by: 'name', order: 'asc' }
+}
+
+const initialSort = loadSavedSort()
+const sortBy = ref<FileSortField>(initialSort.by)
+const sortOrder = ref<FileSortOrder>(initialSort.order)
+
+function toggleSort(field: FileSortField) {
+  if (sortBy.value === field) {
+    sortOrder.value = sortOrder.value === 'asc' ? 'desc' : 'asc'
+  } else {
+    sortBy.value = field
+    sortOrder.value = field === 'updated_at' ? 'desc' : 'asc'
+  }
+  try {
+    localStorage.setItem(FM_SORT_STORAGE_KEY, JSON.stringify({ by: sortBy.value, order: sortOrder.value }))
+  } catch {
+    // 忽略本地存储写入失败
+  }
+}
+
 const displayEntries = computed(() => {
   const base = deepSearchMode.value ? deepSearchItems.value : entries.value
   const q = instantFilter.value.trim()
-  if (!q || deepSearchMode.value) return base
-  return base.filter((it) => wildcardMatch(it.name, q))
+  const filtered = !q || deepSearchMode.value ? base : base.filter((it) => wildcardMatch(it.name, q))
+  const by = sortBy.value
+  const dirMul = sortOrder.value === 'asc' ? 1 : -1
+  return [...filtered].sort((a, b) => {
+    // 文件夹始终排在文件前面，再按选定方式（名称 / 更新时间）排序
+    if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1
+    if (by === 'updated_at') {
+      const ta = parseServerDate(a.updated_at)?.getTime()
+      const tb = parseServerDate(b.updated_at)?.getTime()
+      const hasA = typeof ta === 'number' && Number.isFinite(ta)
+      const hasB = typeof tb === 'number' && Number.isFinite(tb)
+      if (hasA !== hasB) return hasA ? -1 : 1
+      if (hasA && hasB && ta !== tb) return (ta - tb) * dirMul
+    }
+    return a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' }) * (by === 'name' ? dirMul : 1)
+  })
 })
 
 async function loadSources() {
@@ -977,6 +1033,44 @@ onUnmounted(() => {
               <Sparkles class="mr-1 h-3.5 w-3.5 text-[hsl(var(--primary))]" />
               云端实时搜
             </Button>
+
+            <!-- 网盘与本地文件夹通用排序切换（按名称 / 按时间，支持升降序） -->
+            <div
+              class="inline-flex h-9 items-center rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] p-0.5 text-xs"
+              role="group"
+              aria-label="文件夹与文件排序方式"
+            >
+              <button
+                type="button"
+                class="inline-flex h-7 items-center gap-1 rounded-lg px-2.5 font-medium transition cursor-pointer"
+                :class="
+                  sortBy === 'name'
+                    ? 'bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))]'
+                    : 'text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))]'
+                "
+                :title="sortBy === 'name' ? (sortOrder === 'asc' ? '当前按名称升序（A→Z），点击切换降序' : '当前按名称降序（Z→A），点击切换升序') : '按名称排序'"
+                @click="toggleSort('name')"
+              >
+                <span>按名称</span>
+                <ArrowUp v-if="sortBy === 'name' && sortOrder === 'asc'" class="h-3 w-3" />
+                <ArrowDown v-else-if="sortBy === 'name' && sortOrder === 'desc'" class="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                class="inline-flex h-7 items-center gap-1 rounded-lg px-2.5 font-medium transition cursor-pointer"
+                :class="
+                  sortBy === 'updated_at'
+                    ? 'bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))]'
+                    : 'text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))]'
+                "
+                :title="sortBy === 'updated_at' ? (sortOrder === 'desc' ? '当前按时间最新优先，点击切换最早优先' : '当前按时间最早优先，点击切换最新优先') : '按更新时间排序（最新优先）'"
+                @click="toggleSort('updated_at')"
+              >
+                <span>按时间</span>
+                <ArrowUp v-if="sortBy === 'updated_at' && sortOrder === 'asc'" class="h-3 w-3" />
+                <ArrowDown v-else-if="sortBy === 'updated_at' && sortOrder === 'desc'" class="h-3 w-3" />
+              </button>
+            </div>
           </div>
 
           <div v-if="deepSearchMode" class="flex items-center justify-between rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs text-sky-700 dark:text-sky-300">
@@ -1138,9 +1232,33 @@ onUnmounted(() => {
                     @change="toggleSelectAll"
                   />
                 </th>
-                <th class="px-3 py-2.5 font-medium">名称</th>
+                <th class="px-3 py-2.5 font-medium">
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 font-medium transition hover:text-[hsl(var(--foreground))] cursor-pointer"
+                    :class="sortBy === 'name' ? 'text-[hsl(var(--foreground))]' : ''"
+                    @click="toggleSort('name')"
+                  >
+                    <span>名称</span>
+                    <ArrowUp v-if="sortBy === 'name' && sortOrder === 'asc'" class="h-3 w-3 text-[hsl(var(--primary))]" />
+                    <ArrowDown v-else-if="sortBy === 'name' && sortOrder === 'desc'" class="h-3 w-3 text-[hsl(var(--primary))]" />
+                    <ArrowUpDown v-else class="h-3 w-3 opacity-45" />
+                  </button>
+                </th>
                 <th class="hidden px-3 py-2.5 font-medium sm:table-cell">大小</th>
-                <th class="hidden px-3 py-2.5 font-medium md:table-cell">更新时间</th>
+                <th class="hidden px-3 py-2.5 font-medium md:table-cell">
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 font-medium transition hover:text-[hsl(var(--foreground))] cursor-pointer"
+                    :class="sortBy === 'updated_at' ? 'text-[hsl(var(--foreground))]' : ''"
+                    @click="toggleSort('updated_at')"
+                  >
+                    <span>更新时间</span>
+                    <ArrowUp v-if="sortBy === 'updated_at' && sortOrder === 'asc'" class="h-3 w-3 text-[hsl(var(--primary))]" />
+                    <ArrowDown v-else-if="sortBy === 'updated_at' && sortOrder === 'desc'" class="h-3 w-3 text-[hsl(var(--primary))]" />
+                    <ArrowUpDown v-else class="h-3 w-3 opacity-45" />
+                  </button>
+                </th>
                 <th class="px-3 py-2.5 text-right font-medium">操作</th>
               </tr>
             </thead>

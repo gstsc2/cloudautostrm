@@ -1881,6 +1881,7 @@ def run_strm_sync(
             if refresh_first and accounts:
                 from app.services.drive_account_lsdir_cache import get_drive_account_lsdir_cache_subtree_stats
                 from app.services.drive_account_lsdir_scan import (
+                    DriveAccountLsdirScanBusyError,
                     extract_dl302_cache_base_paths,
                     extract_dl302_static_cache_base_path,
                     is_account_scan_running,
@@ -2020,7 +2021,7 @@ def run_strm_sync(
                     if is_account_scan_running(acc_id):
                         res_local["incomplete"] = True
                         res_local["errors"].append(
-                            f"{acc_name}: 该账号当前正在后台刷新目录缓存，请等待现有扫盘完成后再执行 STRM 同步"
+                            f"{acc_name}: 该账号当前正在后台刷新目录缓存（本次仅读取已落库部分缓存），请待后台首扫完成后重新全量同步"
                         )
                         with progress_lock:
                             accounts_done_count += 1
@@ -2175,6 +2176,12 @@ def run_strm_sync(
                             if not scan_is_complete(st, account_id=acc_id, drive_type=acc_dtype):
                                 res_local["incomplete"] = True
                             res_local["refreshed"] = True
+                        except DriveAccountLsdirScanBusyError as busy_exc:
+                            res_local["incomplete"] = True
+                            res_local["errors"].append(
+                                f"{acc_name}({savepath}): 该账号正在后台扫盘中（等待锁超时，本次仅读取已落库部分缓存），"
+                                f"请待首扫完成后重新全量同步（{busy_exc}）"
+                            )
                         except Exception as exc:
                             res_local["incomplete"] = True
                             res_local["errors"].append(f"{acc_name}({savepath}): {exc}")
@@ -2662,6 +2669,22 @@ def run_strm_sync(
                 warn_notes.append(f"检测到 {refresh_failed_dirs} 个遗漏目录（已保留精准断点并禁删孤儿，可一键仅补扫遗漏目录）")
             elif refresh_recovered_failed_dirs > 0:
                 warn_notes.append(f"已自动回炉补扫恢复 {refresh_recovered_failed_dirs} 个瞬时失败目录（0 遗漏）")
+            non_failed_dir_errors = [
+                str(err) for err in refresh_errors if "经 2 轮回炉仍失败" not in str(err)
+            ]
+            if non_failed_dir_errors:
+                err_preview = "；".join(non_failed_dir_errors[:2])
+                if len(non_failed_dir_errors) > 2:
+                    err_preview += f" 等 {len(non_failed_dir_errors)} 项"
+                warn_notes.append(
+                    f"警告：部分账号缓存刷新未完成或仍在后台扫盘（{err_preview}），"
+                    "本次仅按现有缓存生成并已保护禁删孤儿，待后台扫盘完成后请重新全量同步"
+                )
+            sync_skipped_os_errors = int(stats.get("skipped_os_errors") or 0)
+            if sync_skipped_os_errors > 0:
+                warn_notes.append(
+                    f"警告：本地落盘时有 {sync_skipped_os_errors} 个 .strm 发生 I/O 异常跳过，请检查磁盘空间或权限后重试"
+                )
             integrity = _build_sync_integrity_report(
                 dry_run=bool(dry_run),
                 candidate_total=candidate_total,
@@ -2671,7 +2694,7 @@ def run_strm_sync(
                 refresh_failed_dir_paths=refresh_failed_dir_paths,
                 refresh_recovered_failed_dirs=refresh_recovered_failed_dirs,
                 empty_cache_accounts=sync_empty_cache_accounts,
-                skipped_os_errors=int(stats.get("skipped_os_errors") or 0),
+                skipped_os_errors=sync_skipped_os_errors,
             )
             warn_suffix = ("；" + "；".join(warn_notes)) if warn_notes else ""
             msg = (

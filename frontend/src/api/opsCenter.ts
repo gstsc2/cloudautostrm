@@ -292,6 +292,7 @@ export interface StrmSyncIntegrityReport {
   expected_candidates: number
   generated_strm_files: number
   missing_count: number
+  skipped_os_errors?: number
   failed_dirs: number
   failed_dir_paths: string[]
   recovered_failed_dirs: number
@@ -304,7 +305,14 @@ export interface StrmSyncResult {
   mode: 'full' | 'incremental' | 'rebuild' | string
   dry_run?: boolean
   prune_orphans?: boolean
+  prune_downgraded_reason?: string | null
   reason?: string
+  empty_cache_accounts?: Array<{
+    account_id?: number
+    name?: string
+    drive_type?: string
+    files?: number
+  }>
   scanned_dirs?: number
   scanned_files?: number
   pending_dirs?: number

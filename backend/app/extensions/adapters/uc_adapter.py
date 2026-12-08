@@ -971,6 +971,8 @@ class UCAdapter(BaseCloudDriveAdapter):
     def ls_dir(self, pdir_fid: str, max_items: int = 0, **kwargs) -> Dict:
         """列出目录内容"""
         list_merge = []
+        seen_fids: set[str] = set()
+        max_pages = 500
         page = 1
 
         while True:
@@ -994,21 +996,42 @@ class UCAdapter(BaseCloudDriveAdapter):
                 if result.get("code") != 0:
                     return result
                 
-                file_list = result.get("data", {}).get("list", [])
-                if file_list:
-                    list_merge.extend(file_list)
-                    page += 1
-                else:
+                file_list = (result.get("data") or {}).get("list") or []
+                if not file_list:
                     break
-                
-                # max_items 限量：达到上限后提前终止分页
+                added_in_page = 0
+                for item in file_list:
+                    fid_key = str(item.get("fid") or "") if isinstance(item, dict) else ""
+                    if fid_key and fid_key in seen_fids:
+                        continue
+                    if fid_key:
+                        seen_fids.add(fid_key)
+                    list_merge.append(item)
+                    added_in_page += 1
+                    if max_items > 0 and len(list_merge) >= max_items:
+                        break
                 if max_items > 0 and len(list_merge) >= max_items:
                     list_merge = list_merge[:max_items]
                     break
-
-                total = result.get("metadata", {}).get("_total", 0)
-                if len(list_merge) >= total:
+                if added_in_page == 0:
                     break
+
+                raw_total = (result.get("metadata") or {}).get("_total")
+                try:
+                    total = int(raw_total) if raw_total is not None else 0
+                except (TypeError, ValueError):
+                    total = 0
+                if total > 0 and len(list_merge) >= total:
+                    break
+                if total <= 0 and len(file_list) < 1000:
+                    break
+                if page >= max_pages:
+                    return {
+                        "code": 1,
+                        "message": f"UC 网盘目录分页达到上限({max_pages}页)仍有余量，拒绝返回截断列表",
+                        "data": {"list": []},
+                    }
+                page += 1
                     
             except Exception as e:
                 logger.error(f"[UC] 列出目录失败: {e}")

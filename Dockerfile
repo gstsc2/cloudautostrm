@@ -70,7 +70,7 @@ RUN cp /etc/apk/repositories /etc/apk/repositories.orig \
     && chmod 700 /app/backend/data /app/backend/data/backups
 
 ARG BUILD_SHA=local
-ARG BUILD_TAG=v2.57.3
+ARG BUILD_TAG=v2.57.5
 LABEL org.opencontainers.image.title="cloudautostrm" \
       org.opencontainers.image.description="网盘自动转存、监控整理、NFO 刮削与 302/STRM 媒体库管理系统" \
       org.opencontainers.image.revision="$BUILD_SHA" \

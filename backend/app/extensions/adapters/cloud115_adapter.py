@@ -847,6 +847,42 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                     continue
             return resp
 
+    @staticmethod
+    def _parse_115_time_ms(raw_t: Any) -> int:
+        """统一解析 115 时间戳或无时区 CST(UTC+8) 日期串为 UTC 毫秒，非正数返回 0 防误落库 1970。"""
+        if raw_t is None or raw_t == "":
+            return 0
+        if isinstance(raw_t, (int, float)):
+            ts = float(raw_t)
+            if ts <= 0:
+                return 0
+            return int(ts * 1000) if ts < 1_000_000_000_000 else int(ts)
+        text = str(raw_t).strip()
+        if not text:
+            return 0
+        if "-" in text and not text.lstrip("-").isdigit():
+            normalized = text.replace("Z", "+00:00")
+            cst = timezone(timedelta(hours=8))
+            for candidate in (normalized, normalized.replace(" ", "T", 1)):
+                try:
+                    dt = datetime.fromisoformat(candidate)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=cst)
+                    ts_ms = int(dt.astimezone(timezone.utc).timestamp() * 1000)
+                    return ts_ms if ts_ms > 0 else 0
+                except ValueError as exc:
+                    logger.debug("[115] parse iso time skipped candidate=%r: %s", candidate, exc)
+                    continue
+            return 0
+        try:
+            ts = float(text)
+        except ValueError as exc:
+            logger.debug("[115] parse numeric time skipped raw=%r: %s", text, exc)
+            return 0
+        if ts <= 0:
+            return 0
+        return int(ts * 1000) if ts < 1_000_000_000_000 else int(ts)
+
     def _convert_open_dir_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """将 115 OpenAPI `/open/ufile/files` 条目转换为统一格式（fc='0' 为文件夹，'1' 为文件）。"""
         fc = str(item.get("fc") if item.get("fc") is not None else "")
@@ -856,18 +892,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             is_dir = bool(item.get("is_dir")) or ("fid" not in item)
         own_id = str(item.get("fid") or item.get("cid") or "").strip()
         raw_t = item.get("upt") or item.get("uet") or item.get("uppt") or item.get("t") or 0
-        updated_val: Any = 0
-        if isinstance(raw_t, (int, float)):
-            updated_val = int(raw_t) * 1000 if raw_t and raw_t < 1_000_000_000_000 else int(raw_t or 0)
-        elif isinstance(raw_t, str) and raw_t.strip():
-            if "-" in raw_t:
-                updated_val = raw_t.strip()
-            else:
-                try:
-                    ts_num = int(float(raw_t.strip()))
-                    updated_val = ts_num * 1000 if ts_num and ts_num < 1_000_000_000_000 else ts_num
-                except ValueError:
-                    updated_val = 0
+        updated_val = self._parse_115_time_ms(raw_t)
         try:
             size_val = int(item.get("fs") if item.get("fs") is not None else (item.get("s") or 0))
         except (TypeError, ValueError):
@@ -942,6 +967,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                 raw_items = raw_items.get("list") or raw_items.get("data") or []
             if not isinstance(raw_items, list) or not raw_items:
                 break
+            added_in_page = 0
             for item in raw_items:
                 if not isinstance(item, dict):
                     continue
@@ -952,16 +978,23 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                 if fid_key:
                     seen_fids.add(fid_key)
                 list_merge.append(row)
+                added_in_page += 1
                 if max_items > 0 and len(list_merge) >= max_items:
                     list_merge = list_merge[:max_items]
                     break
             if max_items > 0 and len(list_merge) >= max_items:
                 break
-            total_count = payload.get("count")
-            if len(raw_items) < limit:
+            if added_in_page == 0:
                 break
-            offset += limit
-            if isinstance(total_count, int) and total_count > 0 and offset >= total_count:
+            raw_count = payload.get("count")
+            try:
+                total_count = int(raw_count) if raw_count is not None else 0
+            except (TypeError, ValueError):
+                total_count = 0
+            offset += len(raw_items)
+            if total_count > 0 and len(list_merge) >= total_count:
+                break
+            if len(raw_items) < limit and (total_count <= 0 or offset >= total_count):
                 break
             if page_idx == max_pages - 1:
                 truncated_by_cap = True
@@ -1802,10 +1835,12 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             if open_res is not None:
                 return open_res
         list_merge = []
+        seen_fids: set[str] = set()
         offset = 0
         limit = 1150
+        max_pages = 500
 
-        while True:
+        for page_idx in range(1, max_pages + 1):
             params = {
                 "aid": 1,
                 "cid": pdir_fid if pdir_fid else "0",
@@ -1841,15 +1876,40 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                 file_list = data.get("data", [])
                 if not file_list:
                     break
+                added_in_page = 0
                 for item in file_list:
-                    list_merge.append(self._convert_dir_item(item))
+                    row = self._convert_dir_item(item)
+                    fid_key = str(row.get("fid") or "")
+                    if fid_key and fid_key in seen_fids:
+                        continue
+                    if fid_key:
+                        seen_fids.add(fid_key)
+                    list_merge.append(row)
+                    added_in_page += 1
+                    if max_items > 0 and len(list_merge) >= max_items:
+                        break
                 # max_items 限量：达到上限后提前终止分页
                 if max_items > 0 and len(list_merge) >= max_items:
                     list_merge = list_merge[:max_items]
                     break
-                if len(file_list) < limit:
+                if added_in_page == 0:
                     break
-                offset += limit
+                raw_count = data.get("count")
+                try:
+                    total_count = int(raw_count) if raw_count is not None else 0
+                except (TypeError, ValueError):
+                    total_count = 0
+                offset += len(file_list)
+                if total_count > 0 and len(list_merge) >= total_count:
+                    break
+                if len(file_list) < limit and (total_count <= 0 or offset >= total_count):
+                    break
+                if page_idx >= max_pages:
+                    return {
+                        "code": 1,
+                        "message": f"115 网盘目录分页达到上限({max_pages}页)仍有余量，拒绝返回截断列表",
+                        "data": {"list": []},
+                    }
             except Exception as e:
                 return {
                     "code": 1,
@@ -2672,18 +2732,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         else:
             own_id = str(item.get("fid", ""))
         raw_t = item.get("te") or item.get("t") or 0
-        if isinstance(raw_t, str):
-            if "-" in raw_t:
-                updated_val: Any = raw_t
-            else:
-                try:
-                    updated_val = int(raw_t) * 1000
-                except ValueError:
-                    updated_val = 0
-        elif isinstance(raw_t, (int, float)):
-            updated_val = int(raw_t) * 1000 if raw_t and raw_t < 1_000_000_000_000 else int(raw_t or 0)
-        else:
-            updated_val = 0
+        updated_val = self._parse_115_time_ms(raw_t)
         return {
             "fid": own_id,
             "file_name": item.get("n", ""),

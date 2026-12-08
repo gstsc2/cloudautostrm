@@ -100,7 +100,7 @@ _DRIVE_SCAN_PROFILES: dict[str, DriveScanProfile] = {
         max_concurrency=4,
         batch_commit_dirs=10,
         batch_commit_items=500,
-        page_size_hint=1000,
+        page_size_hint=100,
         rate_limit_cooldown_sec=25.0,
         risk_cooldown_sec=120.0,
         supports_mtime_prune=True,
@@ -115,7 +115,7 @@ _DRIVE_SCAN_PROFILES: dict[str, DriveScanProfile] = {
         browse_min_refresh_interval_sec=10.0,
         browse_search_cooldown_sec=4.0,
         browse_max_items=1000,
-        browse_note="ID 索引直查 + 高 QPS 单页 1000 极速浏览；10s 轻量刷新防抖",
+        browse_note="ID 索引直查 + 官方 100/页 Page/游标双模翻页（首屏上限 1000）；10s 轻量刷新防抖",
     ),
     "cloud189": DriveScanProfile(
         drive_type="cloud189",

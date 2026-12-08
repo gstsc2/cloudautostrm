@@ -1229,7 +1229,9 @@ class QuarkAdapter(BaseCloudDriveAdapter):
     def ls_dir(self, pdir_fid: str, max_items: int = 0, **kwargs) -> Dict:
         """列出目录内容（Q4 使用 QUARK_HTTP_TIMEOUT_LS；Q5 解析 risk_file_name 并挂载 risk_file_count）。"""
         list_merge = []
+        seen_fids: set[str] = set()
         risk_names: list[str] = []
+        max_pages = 500
         page = 1
         while True:
             url = f"{self.BASE_URL}/1/clouddrive/file/sort"
@@ -1248,22 +1250,48 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                 "fetch_risk_file_name": 1,
             }
             response = self._send_request("GET", url, params=querystring, long_op=True).json()
-            if response["code"] != 0:
+            if response.get("code") != 0:
                 return response
             for rname in self._extract_risk_file_names(response):
                 if rname not in risk_names:
                     risk_names.append(rname)
-            if response["data"]["list"]:
-                list_merge += response["data"]["list"]
-                page += 1
-            else:
+            batch = (response.get("data") or {}).get("list") or []
+            if not batch:
                 break
-            # max_items 限量：达到上限后提前终止分页
+            added_in_page = 0
+            for item in batch:
+                fid_key = str(item.get("fid") or "") if isinstance(item, dict) else ""
+                if fid_key and fid_key in seen_fids:
+                    continue
+                if fid_key:
+                    seen_fids.add(fid_key)
+                list_merge.append(item)
+                added_in_page += 1
+                if max_items > 0 and len(list_merge) >= max_items:
+                    break
             if max_items > 0 and len(list_merge) >= max_items:
                 list_merge = list_merge[:max_items]
                 break
-            if len(list_merge) >= response["metadata"]["_total"]:
+            if added_in_page == 0:
                 break
+            raw_total = (response.get("metadata") or {}).get("_total")
+            try:
+                total = int(raw_total) if raw_total is not None else 0
+            except (TypeError, ValueError):
+                total = 0
+            if total > 0 and len(list_merge) >= total:
+                break
+            if total <= 0 and len(batch) < 1000:
+                break
+            if page >= max_pages:
+                return {
+                    "code": 1,
+                    "message": f"夸克网盘目录分页达到上限({max_pages}页)仍有余量，拒绝返回截断列表",
+                    "data": {"list": []},
+                }
+            page += 1
+        if not isinstance(response.get("data"), dict):
+            response["data"] = {}
         response["data"]["list"] = list_merge
         response["data"]["risk_file_count"] = len(risk_names)
         if risk_names:

@@ -6,6 +6,24 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.57.5',
+    tag: '多网盘新增首扫“伪绿”根治 · 夸克防崩/循环游标熔断 · 115 OpenAPI 限页与 CST 时间戳对齐',
+    title: '多网盘新增首扫“伪绿”根治 + 审计 R1 F-M01–F-M04 全量闭环：夸克 data: null 防崩、阿里/迅雷/139 循环游标即时熔断、115 OpenAPI 限页对称与无时区 CST 时间戳对齐（零新迁移 · OpenAPI 503 路由 · 吞错 0/0）',
+    highlights: [
+      '多网盘新增首扫“伪绿”根治：run_strm_sync 显式捕获后台扫盘锁忙并纳入 refresh_errors 与 skipped_os_errors；前端完整性横幅综合判定 syncIntegrityIncomplete，彻底杜绝仅看 failed_dirs === 0 误亮绿灯',
+      '全网盘翻页与时间戳审计 R1 收口：QuarkAdapter 兼容 data: null 防 TypeError；阿里/迅雷/139 遇循环游标或零新增页即时熔断；115 OpenAPI 对齐限页推进 offset；拒收 0/-1 远端时间戳并按 UTC+8 对齐 115 无时区时间',
+    ],
+  },
+  {
+    version: 'v2.57.4',
+    tag: '123 大目录 >500 项翻页截断根治 · 外部 /strm 防误删 · 文件管理按名称/时间排序',
+    title: '123 云盘 >500 项大目录翻页截断根治与全网盘翻页加固 + 外部 /strm 防误删 STAGING-B1/B2 + 新建网盘保存前实时选目录 + 文件管理按名称/更新时间排序（零新迁移 · OpenAPI 503 路由 · 吞错 0/0）',
+    highlights: [
+      '123 云盘大目录不再截断：Web/OpenAPI 对齐 OpenList 协议（limit=100 + Page 递增 + 10 万项上限），根治 >500 项大目录第 1 页截断；文件管理新增按名称/更新时间升降序切换并保留真实 updated_at',
+      '外部 /strm 防误删 STAGING-B1/B2 + 保存前实时选目录：0 扫描路径与首次无有效 manifest 强制禁删；已有清单后仅放行本系统 /dl2/ 归属文件；新增 /api/drive-accounts/preview-browse 支持新建/编辑保存前即刻选目录',
+    ],
+  },
+  {
     version: 'v2.57.3',
     tag: '跨平台迁移 5–10x 异步预演 · STRM 首屏 3 选 1 & 防误删 · 123 原生移动 · 新建账号保存前选目录',
     title: '跨平台迁移单趟高速异步预演 + STRM 首屏 3 选 1/秒开内建/外部 /strm 两层防误删 + 123 网盘原生移动与蓝光封装分离 + 7 项深度打磨（保存前实时选目录/综艺 tmdb_season/追剧秒开/手动整理改季集）+ MySQL 8.0 4-Job CI（OpenAPI 503 路由 · 吞错 0/0）',
@@ -792,7 +810,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.57.3）
+                更新记录（最新 v2.57.5）
               </h2>
             </div>
             <button
