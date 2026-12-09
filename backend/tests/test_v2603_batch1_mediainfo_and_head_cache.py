@@ -484,41 +484,64 @@ def test_mediainfo_circuit_breaker_pipeline_decoupling_and_orphan_sidecar_cleanu
             assert second_batch_done.wait(timeout=3.0), "post_ingest slot was blocked by slow mediainfo_preprobe!"
         finally:
             preprobe_release.set()
-            pipe.shutdown(wait=True, timeout=3.0)
-            mgr.shutdown(wait=True, timeout=3.0)
+            pipe.shutdown(wait_seconds=3.0)
+            mgr.shutdown(wait_seconds=3.0)
 
         # 2c) media_post/pipeline.py 含 REFRESH 时 Step 1 仅抑制 mediainfo_preprobe，Step 3 刷新后再入队
+        from types import SimpleNamespace
+
         enqueued_reqs: list[PostIngestRequest] = []
         hook_flags_during_strm: dict[str, bool] = {}
 
-        def _fake_gen_strm(db, **kwargs):
-            hook_flags_during_strm["skip_refresh"] = bool(dl302_strm._SUPPRESS_STRM_POST_HOOKS.skip_refresh)
-            hook_flags_during_strm["skip_mediainfo_preprobe"] = bool(
-                dl302_strm._SUPPRESS_STRM_POST_HOOKS.skip_mediainfo_preprobe
-            )
-            hook_flags_during_strm["skip_all"] = bool(dl302_strm._SUPPRESS_STRM_POST_HOOKS.skip_all)
+        def _fake_gen_strm(db, log=None, **kwargs):
+            st = getattr(dl302_strm._POST_HOOK_SUPPRESS_TLS, "state", None) or {}
+            hook_flags_during_strm["skip_refresh"] = bool(st.get("skip_refresh"))
+            hook_flags_during_strm["skip_mediainfo_preprobe"] = bool(st.get("skip_mediainfo_preprobe"))
+            hook_flags_during_strm["skip_nfo"] = bool(st.get("skip_nfo"))
+            hook_flags_during_strm["skip_all"] = bool(st.get("skip_all"))
             return {
                 "ok": True,
+                "files": 1,
                 "changed_strm_paths": ["剧集/新剧/Season 01/S01E01.strm"],
                 "strm_root_dir": str(strm_root),
             }
 
-        monkeypatch.setattr(media_post_pipeline, "generate_strm", _fake_gen_strm)
-        monkeypatch.setattr(media_post_pipeline, "refresh_media_servers", lambda db, **kw: {"ok": True})
+        monkeypatch.setattr(media_post_pipeline.strm_module, "generate_strm", _fake_gen_strm)
+        monkeypatch.setattr(
+            media_post_pipeline.refresh_module,
+            "refresh_all_enabled",
+            lambda db, **kw: {"ok": True, "success": 1, "failed": 0},
+        )
         from app.services import post_ingest_pipeline as pip_mod
 
         monkeypatch.setattr(pip_mod.post_ingest_pipeline, "enqueue", lambda req: enqueued_reqs.append(req))
+        fake_task = SimpleNamespace(
+            id=1,
+            name="post-test",
+            target_root="/剧集",
+            post_actions_json=json.dumps(["strm", "refresh"]),
+        )
+        fake_items = [
+            SimpleNamespace(
+                status="applied",
+                dest_path="/剧集/新剧/Season 01/S01E01.mkv",
+                source_path="/inbox/S01E01.mkv",
+                size=1024,
+            )
+        ]
         with SessionCls() as db:
-            res_mp = media_post_pipeline.run_media_post_actions(
+            res_mp = media_post_pipeline.run_post_actions(
                 db,
-                actions=["STRM", "REFRESH"],
-                context_paths=["/剧集/新剧"],
-                source="test_media_post",
+                task=fake_task,
+                run=None,
+                items=fake_items,
+                log=[],
             )
         assert res_mp["ok"] is True
         assert hook_flags_during_strm == {
             "skip_refresh": True,
             "skip_mediainfo_preprobe": True,
+            "skip_nfo": False,
             "skip_all": False,
         }
         assert len(enqueued_reqs) == 1
@@ -546,14 +569,45 @@ def test_mediainfo_circuit_breaker_pipeline_decoupling_and_orphan_sidecar_cleanu
         ):
             f.write_text(txt, encoding="utf-8")
 
-        reconcile_rep = dl302_strm.reconcile_orphan_strm_files(
-            strm_root,
-            desired_files={keep_strm.resolve()},
-            managed_files={keep_strm.resolve(), drop_strm.resolve()},
-            scope_roots=[ep_dir],
-            delete_mode="trash",
+        manifest_file = strm_root / f"{dl302_strm._MANIFEST_PREFIX}auto.json"
+        manifest_file.write_text(
+            json.dumps(
+                [
+                    "剧集/多集剧/Season 01/Show.S01E01.strm",
+                    "剧集/多集剧/Season 01/Show.S01E02.strm",
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
         )
-        assert reconcile_rep["deleted_files"] == 1
+        from app.core import net_safety as net_safety_mod
+
+        monkeypatch.setattr(net_safety_mod, "validate_strm_root_path", lambda p: Path(p).resolve())
+        monkeypatch.setattr(
+            dl302_strm,
+            "load_effective_strm_config",
+            lambda _db: {
+                "strm_enabled": True,
+                "strm_mode": "auto",
+                "strm_root_dir": str(strm_root),
+                "strm_prefix_url": "http://127.0.0.1:8000/dl2",
+            },
+        )
+        monkeypatch.setattr(dl302_strm, "_inspect_reconcile_unsafe_accounts", lambda _db, _cfg: [])
+        monkeypatch.setattr(dl302_strm, "list_strm_source_accounts", lambda _db: [])
+        monkeypatch.setattr(
+            dl302_strm,
+            "build_auto_strm_tree",
+            lambda _db, _accs, _prefix, _cfg: (
+                {"剧集/多集剧/Season 01/Show.S01E01.strm": "http://127.0.0.1:8000/dl2/keep"},
+                {},
+            ),
+        )
+        with SessionCls() as db:
+            reconcile_rep = dl302_strm.reconcile_orphan_strm_files(db, dry_run=False, trigger="test_b1")
+        assert reconcile_rep["ok"] is True
+        assert reconcile_rep["trashed_count"] == 1
+        assert reconcile_rep["trashed_sidecars"] == 2
         assert keep_strm.exists() and keep_mi.exists() and keep_nfo.exists()
         assert not drop_strm.exists()
         assert not drop_mi.exists()

@@ -493,7 +493,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <p class="t-muted mt-4 max-w-md text-xs leading-relaxed">
-              基于 FastAPI + Vue 3 独立重构自研的开源个人媒体库系统（仅历史起点源自 OzoO0/cloud-auto-save-x 的 AGPL-3.0 归档前基线，现核心播放引擎、全 10 盘协议调度底座与前端 UI 已历 177+ 版本彻底重写脱离上游）。仅供个人学习与家庭影音整理使用，请遵守各网盘服务条款。
+              基于 FastAPI + Vue 3 独立研发的开源个人媒体库系统，采用纯 Python 自研播放反代与全 10 盘调度引擎。仅供个人学习与家庭影音整理使用，请遵守各网盘服务条款。
             </p>
             <div class="mt-4 flex flex-wrap items-center gap-2.5 text-xs">
               <a
