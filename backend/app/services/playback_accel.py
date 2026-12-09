@@ -209,8 +209,8 @@ def _cache_key(subpath: str) -> str:
     return make_head_cache_key(subpath)
 
 
-def _atomic_write_bytes_no_lock(root: Path, dst: Path, data: bytes) -> None:
-    """锁外使用短隐藏随机临时名 `.strmtmp.<12hex>` + O_NOFOLLOW 落盘并原子 os.replace。"""
+def _write_temp_bytes_no_lock(root: Path, data: bytes) -> Path:
+    """将片头字节写入短隐藏随机临时文件（锁外执行，防阻塞其他读写）。"""
     tmp = root / f".strmtmp.{secrets.token_hex(6)}"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
@@ -218,8 +218,21 @@ def _atomic_write_bytes_no_lock(root: Path, dst: Path, data: bytes) -> None:
     if hasattr(os, "O_BINARY"):
         flags |= os.O_BINARY
     fd = os.open(str(tmp), flags, 0o644)
+    fp = None
     try:
-        with os.fdopen(fd, "wb") as fp:
+        fp = os.fdopen(fd, "wb")
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError as close_exc:
+            logger.debug("playback_accel close fd after fdopen failed: %s", close_exc)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError as unlink_exc:
+            logger.debug("playback_accel cleanup tmp after fdopen failed: %s", unlink_exc)
+        raise
+    try:
+        with fp:
             fp.write(data)
     except Exception:
         try:
@@ -227,14 +240,7 @@ def _atomic_write_bytes_no_lock(root: Path, dst: Path, data: bytes) -> None:
         except OSError as unlink_exc:
             logger.debug("playback_accel cleanup tmp failed: %s", unlink_exc)
         raise
-    try:
-        os.replace(tmp, dst)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError as unlink_exc:
-            logger.debug("playback_accel cleanup tmp after replace failed: %s", unlink_exc)
-        raise
+    return tmp
 
 
 def put_head_chunk(
@@ -246,22 +252,43 @@ def put_head_chunk(
     fid: str = "",
     file_size: int = 0,
 ) -> Path | None:
-    """将片头字节原子落盘（锁外写临时文件 + os.replace，仅淘汰阶段持锁）。"""
+    """将片头字节原子落盘（锁外写临时文件，锁内二次核验大小 + os.replace + 淘汰，防并发 2MiB 覆盖 8MiB）。"""
     if not data:
         return None
     key = make_head_cache_key(subpath, drive_key=drive_key, fid=fid, file_size=file_size)
     root = head_cache_dir()
     dst = root / f"{key}.bin"
-    # 若已落盘的片头更长（例如已有 8 MiB 片头），不以更短探测块覆盖降级
+    # 快路径预检：若已落盘片头已不短于本次数据，跳过临时文件写盘
     try:
         if dst.exists() and dst.stat().st_size >= len(data):
             os.utime(dst, None)
             return dst
     except OSError as exc:
         logger.debug("playback_accel stat existing skipped key=%s err=%s", key, exc)
-    _atomic_write_bytes_no_lock(root, dst, data)
-    with _CACHE_LOCK:
-        _evict_lru_locked(root, max_total_bytes=max(1, int(max_total_mb)) * 1024 * 1024)
+
+    tmp = _write_temp_bytes_no_lock(root, data)
+    replaced = False
+    try:
+        with _CACHE_LOCK:
+            try:
+                if dst.exists() and dst.stat().st_size >= len(data):
+                    os.utime(dst, None)
+                    return dst
+            except OSError as exc:
+                logger.debug("playback_accel locked stat skipped key=%s err=%s", key, exc)
+            os.replace(tmp, dst)
+            replaced = True
+            _evict_lru_locked(
+                root,
+                max_total_bytes=max(1, int(max_total_mb)) * 1024 * 1024,
+                protect=dst,
+            )
+    finally:
+        if not replaced:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError as unlink_exc:
+                logger.debug("playback_accel cleanup unused tmp failed: %s", unlink_exc)
     return dst
 
 
@@ -354,7 +381,54 @@ def get_head_chunk_slice(
     return chunk
 
 
-def _evict_lru_locked(root: Path, *, max_total_bytes: int) -> None:
+def get_head_chunk_prefix(
+    subpath: str = "",
+    start: int = 0,
+    max_end: int = 0,
+    *,
+    drive_key: str = "",
+    fid: str = "",
+    file_size: int = 0,
+    record_stats: bool = True,
+) -> bytes | None:
+    """尝试从片头磁盘缓存读取连续前缀 [start, min(max_end, st_size - 1)]（兼容 bytes=0- / 跨 2MiB 边界续传）。"""
+    global _HITS, _MISSES
+    if start < 0 or max_end < start:
+        return None
+    key = make_head_cache_key(subpath, drive_key=drive_key, fid=fid, file_size=file_size)
+    dst = head_cache_dir() / f"{key}.bin"
+    chunk: bytes | None = None
+    try:
+        if dst.exists():
+            with dst.open("rb") as fp:
+                st_size = os.fstat(fp.fileno()).st_size
+                if start < st_size:
+                    actual_end = min(int(max_end), st_size - 1)
+                    want_len = actual_end - start + 1
+                    if want_len > 0:
+                        fp.seek(start)
+                        data = fp.read(want_len)
+                        if len(data) == want_len:
+                            chunk = data
+            if chunk is not None:
+                try:
+                    os.utime(dst, None)
+                except OSError as utime_exc:
+                    logger.debug("playback_accel prefix utime skipped: %s", utime_exc)
+    except OSError as exc:
+        logger.debug("playback_accel prefix read skipped key=%s err=%s", key, exc)
+        chunk = None
+
+    if record_stats:
+        with _CACHE_LOCK:
+            if chunk is not None:
+                _HITS += 1
+            else:
+                _MISSES += 1
+    return chunk
+
+
+def _evict_lru_locked(root: Path, *, max_total_bytes: int, protect: Path | None = None) -> None:
     files = [p for p in root.glob("*.bin") if p.is_file()]
     file_stats: list[tuple[Path, int, float]] = []
     total = 0
@@ -371,6 +445,8 @@ def _evict_lru_locked(root: Path, *, max_total_bytes: int) -> None:
     for p, sz, _ in file_stats:
         if total <= max_total_bytes:
             break
+        if protect is not None and p == protect:
+            continue
         try:
             p.unlink()
             total -= sz
@@ -410,16 +486,27 @@ def clear_head_cache() -> dict[str, Any]:
     root = head_cache_dir()
     removed = 0
     freed = 0
+    now = time.time()
     with _CACHE_LOCK:
-        for pat in ("*.bin*", ".strmtmp.*"):
-            for p in root.glob(pat):
-                if p.is_file():
-                    try:
-                        freed += p.stat().st_size
+        for p in root.glob("*.bin*"):
+            if p.is_file():
+                try:
+                    freed += p.stat().st_size
+                    p.unlink()
+                    removed += 1
+                except OSError as exc:
+                    logger.debug("clear stream head cache file %s failed: %s", p, exc)
+        # 仅清理陈旧（>60s）的 .strmtmp.* 残留，避免删掉并发在写临时文件
+        for p in root.glob(".strmtmp.*"):
+            if p.is_file():
+                try:
+                    st = p.stat()
+                    if (now - float(st.st_mtime)) > 60.0:
+                        freed += int(st.st_size)
                         p.unlink()
                         removed += 1
-                    except OSError as exc:
-                        logger.debug("clear stream head cache file %s failed: %s", p, exc)
+                except OSError as exc:
+                    logger.debug("clear stale stream head tmp file %s failed: %s", p, exc)
         _HITS = 0
         _MISSES = 0
     return {"ok": True, "removed_files": removed, "freed_bytes": freed}

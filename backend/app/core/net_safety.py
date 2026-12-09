@@ -915,7 +915,7 @@ def sanitize_query_string(raw_query: str) -> str:
 
 
 _SECRET_TEXT_RE = re.compile(
-    r"(?i)(?P<prefix>(?:[?&,\s\"']|\b)(?:api[_-]?key|access[_-]?token|refresh[_-]?token|edge[_-]?ticket|token|passcode|password|pwd|secret|key)\s*[=:]\s*)(?P<val>[^&\s\"',;)}\]]+)"
+    r"(?i)(?P<prefix>(?:[?&,\s\"']|\b)(?:api[_-]?key|auth[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|edge[_-]?ticket|token|passcode|password|pwd|secret|key)\s*[=:]\s*)(?P<val>[^&\s\"',;)}\]]+)"
 )
 
 

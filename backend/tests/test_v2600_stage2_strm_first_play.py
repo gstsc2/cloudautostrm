@@ -98,8 +98,10 @@ def test_stage2_mediainfo_preprobe_jellyfin_fallback_gates_sidecar_and_backup_re
             if sp.path == "/Users":
                 self._send_json([{"Id": "jf-admin-1", "Policy": {"IsAdministrator": True}}])
                 return
-            if sp.path == "/Items":
-                if not qs.get("SearchTerm"):
+            if sp.path in ("/Items", "/Users/jf-admin-1/Items"):
+                limit_val = int((qs.get("Limit") or ["0"])[0] or "0")
+                start_val = int((qs.get("StartIndex") or ["0"])[0] or "0")
+                if limit_val > 200 or start_val > 0:
                     observed["full_library_called"] = True
                 self._send_json(
                     {

@@ -324,7 +324,7 @@ def test_m8_m9_m11_m12_mediainfo_anti_poisoning_cancel_symlink_namemax_and_order
                 return self._data
 
         def _fake_req(method, base_url, sub_path, *, token, params=None, json_body=None, timeout=None):
-            if sub_path == "/Items":
+            if sub_path == "/Items" or sub_path.endswith("/Items"):
                 seen_params.append(dict(params or {}))
                 return _MockResp(
                     {

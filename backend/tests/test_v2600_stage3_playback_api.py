@@ -11,8 +11,10 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
 
+from app.core import deps as core_deps
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.core.security import create_access_token
+from app.db import runtime as db_runtime, session as db_session
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
@@ -161,6 +163,9 @@ def test_stream_cache_stats_dual_process_aggregates_playback_8001_and_rp_metrics
             with SessionCls() as s:
                 yield s
 
+        monkeypatch.setattr(core_deps, "SessionLocal", SessionCls)
+        monkeypatch.setattr(db_session, "SessionLocal", SessionCls)
+        monkeypatch.setattr(db_runtime, "SessionLocal", SessionCls)
         app.dependency_overrides[get_db] = _override_db
         try:
             tc = TestClient(app)
@@ -267,6 +272,9 @@ def test_stream_cache_stats_db_config_overrides_stale_remote_and_local_config(
             with SessionCls() as s:
                 yield s
 
+        monkeypatch.setattr(core_deps, "SessionLocal", SessionCls)
+        monkeypatch.setattr(db_session, "SessionLocal", SessionCls)
+        monkeypatch.setattr(db_runtime, "SessionLocal", SessionCls)
         app.dependency_overrides[get_db] = _override_db
         try:
             tc = TestClient(app)

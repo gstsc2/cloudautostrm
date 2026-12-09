@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 from typing import Any
@@ -11,11 +12,17 @@ from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
 
-from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.deps import (
+    CurrentUser,
+    get_current_user,
+    get_current_user_scoped,
+    require_permissions,
+    require_permissions_scoped,
+)
 from app.core.errors import bad_request, forbidden
 from app.core.permissions import TASK_READ, TASK_WRITE
-from app.core.net_safety import get_client_ip
-from app.db.session import get_db
+from app.core.net_safety import get_client_ip, mask_secrets
+from app.db.session import get_db, session_scope
 from app.schemas.playback import (
     PlaybackAccelConfigIn,
     PlaybackAccelConfigOut,
@@ -236,15 +243,16 @@ def put_first_play_config(
     return PlaybackFirstPlayConfigOut(**cfg)
 
 
-@router.get("/stream-cache-stats", dependencies=[Depends(require_permissions(TASK_READ))])
+@router.get("/stream-cache-stats", dependencies=[Depends(require_permissions_scoped(TASK_READ))])
 def get_stream_cache_stats(
-    db: Session = Depends(get_db),
-    current: CurrentUser = Depends(get_current_user),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ):
-    """F-054 / v2.60.0: 查询片头首段 LRU 缓存命中率、磁盘占用与 :8097 反代指标（双进程模式聚合 :8001 真实数据）。"""
+    """F-054 / v2.60.3: 查询片头首段 LRU 缓存命中率、磁盘占用与 :8097 反代指标（短会话释放 DB 后探测 :8001，不可达绝不伪造全零指标）。"""
     from app.services.playback_sync import fetch_playback_stats_snapshot, is_control_with_split_playback
 
-    cfg = playback_accel.load_accel_config(db)
+    with session_scope(auto_commit=False) as db:
+        cfg = playback_accel.load_accel_config(db)
+
     if is_control_with_split_playback():
         snap = fetch_playback_stats_snapshot(timeout=1.5)
         remote_head = snap.get("head_cache") if isinstance(snap, dict) and isinstance(snap.get("head_cache"), dict) else None
@@ -257,13 +265,32 @@ def get_stream_cache_stats(
             rp_m = snap["reverse_proxy"].get("metrics")
             if isinstance(rp_m, dict):
                 remote_rp_metrics = rp_m
-        head_stats = dict(remote_head) if remote_head is not None else playback_accel.get_cache_stats()
-        rp_metrics = dict(remote_rp_metrics) if remote_rp_metrics is not None else dl2_reverse_proxy.snapshot_reverse_proxy_metrics()
-        stats_source = str(snap.get("source") or "playback_process") if isinstance(snap, dict) else "unreachable"
+        stats_source = str(snap.get("source") or "unreachable") if isinstance(snap, dict) else "unreachable"
+        if stats_source == "unreachable" or remote_head is None:
+            raw_err = (
+                str(snap.get("error") or "playback_process_unreachable")
+                if isinstance(snap, dict)
+                else "playback_process_unreachable"
+            )
+            return {
+                "ok": False,
+                "config": cfg,
+                "files": None,
+                "total_bytes": None,
+                "cached_files": None,
+                "cached_bytes": None,
+                "cached_mb": None,
+                "hits": None,
+                "misses": None,
+                "hit_rate": None,
+                "reverse_proxy_metrics": None,
+                "stats_source": "unreachable",
+                "stats_error": mask_secrets(raw_err)[:160],
+            }
         return {
-            **head_stats,
+            **dict(remote_head),
             "config": cfg,
-            "reverse_proxy_metrics": rp_metrics,
+            "reverse_proxy_metrics": dict(remote_rp_metrics) if remote_rp_metrics is not None else {},
             "stats_source": stats_source,
         }
     return {
@@ -274,12 +301,83 @@ def get_stream_cache_stats(
     }
 
 
-@router.post("/stream-cache/clear", dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.post("/stream-cache/clear", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
 def post_clear_stream_cache(
-    current: CurrentUser = Depends(get_current_user),
+    request: Request,
+    current: CurrentUser = Depends(get_current_user_scoped),
 ):
-    """F-054: 清空本地片头首段缓存目录。"""
-    return {"ok": True, **playback_accel.clear_head_cache()}
+    """F-054 / v2.60.3: 清空 Tier-1 内存范围缓存与 Tier-2 磁盘片头缓存（双进程同步 :8001 并记审计日志）。"""
+    from app.services import dl2_stream_proxy
+    from app.services.playback_sync import is_control_with_split_playback, notify_playback_sync
+
+    result_payload: dict[str, Any]
+    if is_control_with_split_playback():
+        sig = inspect.signature(notify_playback_sync)
+        if "return_detail" in sig.parameters:
+            sync_res = notify_playback_sync(clear_head_cache=True, return_detail=True)
+        else:
+            sync_res = notify_playback_sync(clear_head_cache=True)
+
+        if isinstance(sync_res, dict) and sync_res.get("ok") and isinstance(sync_res.get("head_cache_cleared"), dict):
+            hc = dict(sync_res["head_cache_cleared"])
+            local_ram = int(dl2_stream_proxy.range_block_cache.clear() or 0)
+            result_payload = {
+                "ok": True,
+                "removed_files": int(hc.get("removed_files") or 0),
+                "freed_bytes": int(hc.get("freed_bytes") or 0),
+                "ram_cleared": int(hc.get("ram_cleared") or 0) + local_ram,
+                "scope": "playback_process",
+            }
+        elif sync_res is True:
+            local_ram = int(dl2_stream_proxy.range_block_cache.clear() or 0)
+            disk_res = playback_accel.clear_head_cache()
+            result_payload = {
+                "ok": True,
+                "removed_files": int(disk_res.get("removed_files") or 0),
+                "freed_bytes": int(disk_res.get("freed_bytes") or 0),
+                "ram_cleared": local_ram,
+                "scope": "playback_process",
+            }
+        else:
+            # :8001 不可达时降级本地清盘并附带 sync_warning
+            local_ram = int(dl2_stream_proxy.range_block_cache.clear() or 0)
+            disk_res = playback_accel.clear_head_cache()
+            raw_err = str(sync_res.get("error") or "playback_process_unreachable") if isinstance(sync_res, dict) else "playback_process_unreachable"
+            result_payload = {
+                "ok": True,
+                "removed_files": int(disk_res.get("removed_files") or 0),
+                "freed_bytes": int(disk_res.get("freed_bytes") or 0),
+                "ram_cleared": local_ram,
+                "scope": "local_fallback",
+                "sync_warning": f"播放进程 :8001 同步清理失败（已降级本地清盘）：{mask_secrets(raw_err)[:120]}",
+            }
+    else:
+        local_ram = int(dl2_stream_proxy.range_block_cache.clear() or 0)
+        disk_res = playback_accel.clear_head_cache()
+        result_payload = {
+            "ok": True,
+            "removed_files": int(disk_res.get("removed_files") or 0),
+            "freed_bytes": int(disk_res.get("freed_bytes") or 0),
+            "ram_cleared": local_ram,
+            "scope": "local",
+        }
+
+    with session_scope() as db:
+        audit.audit_log(
+            db,
+            actor=current.user,
+            action="playback.stream_cache.clear",
+            summary=(
+                f"清空播放片头与内存缓存（删除文件 {result_payload['removed_files']} 个，"
+                f"释放 {result_payload['freed_bytes']} B，内存条目 {result_payload['ram_cleared']} 条）"
+            ),
+            target_type="playback_cache",
+            target_id="stream_head_cache",
+            target_name="片头首段与内存范围缓存",
+            detail=json.dumps(result_payload, ensure_ascii=False),
+            ip=get_client_ip(request),
+        )
+    return result_payload
 
 
 @router.get("/quality-summary", dependencies=[Depends(require_permissions(TASK_READ))])

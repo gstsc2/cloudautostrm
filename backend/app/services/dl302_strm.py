@@ -1156,6 +1156,7 @@ def rebuild_dl302_strm(
     eff_skip_all = bool(skip_post_hooks or tls_state.get("skip_all"))
     eff_skip_nfo = bool(skip_async_nfo_backfill or eff_skip_all or tls_state.get("skip_nfo"))
     eff_skip_refresh = bool(eff_skip_all or tls_state.get("skip_refresh"))
+    eff_skip_mediainfo_preprobe = bool(eff_skip_all or tls_state.get("skip_mediainfo_preprobe"))
 
     if not eff_skip_all:
         # R2-90 / v2.50.0 (M-07): 若同时开启伴随元数据镜像与改动目录，将 NFO 补齐串联在镜像之后避免双线程竞写同一 NFO/poster
@@ -1193,6 +1194,7 @@ def rebuild_dl302_strm(
             trigger=f"rebuild:{trigger}",
             trigger_nfo_after_mirror=defer_nfo_after_mirror,
             skip_media_refresh=eff_skip_refresh,
+            skip_mediainfo_preprobe=eff_skip_mediainfo_preprobe,
         )
     return result_payload
 
@@ -1206,6 +1208,7 @@ def _dispatch_strm_phase3_post_hooks(
     trigger_nfo_after_mirror: bool = False,
     account_id: int | None = None,
     skip_media_refresh: bool = False,
+    skip_mediainfo_preprobe: bool = False,
     sidecar_full_library: bool = False,
     debounce_seconds: float | None = None,
 ) -> dict[str, bool]:
@@ -1230,7 +1233,7 @@ def _dispatch_strm_phase3_post_hooks(
     )
     want_nfo = bool(trigger_nfo_after_mirror)
     want_prewarm = bool(prewarm_urls)
-    want_mediainfo_preprobe = bool(changed_strm_paths or changed_strm_count > 0)
+    want_mediainfo_preprobe = (not skip_mediainfo_preprobe) and bool(changed_strm_paths or changed_strm_count > 0)
 
     if not (want_mirror or want_refresh or want_nfo or want_prewarm or want_mediainfo_preprobe):
         return {"sidecar_mirror_triggered": False, "media_refresh_triggered": False}
@@ -1280,13 +1283,17 @@ def suppress_strm_post_hooks(
     *,
     skip_nfo: bool = False,
     skip_refresh: bool = False,
+    skip_mediainfo_preprobe: bool = False,
     skip_all: bool = False,
 ) -> Iterator[None]:
-    """线程局部抑制 STRM 重建后自动派发异步 NFO/刷新钩子（供 media_post.pipeline 等同步串联调用防双刷）。"""
+    """线程局部抑制 STRM 重建后自动派发异步 NFO/刷新/预探测钩子（供 media_post.pipeline 等同步串联调用防双刷，不误杀 cas/prewarm）。"""
     prev = getattr(_POST_HOOK_SUPPRESS_TLS, "state", None)
     cur = {
         "skip_nfo": bool(skip_nfo or skip_all or (prev or {}).get("skip_nfo")),
         "skip_refresh": bool(skip_refresh or skip_all or (prev or {}).get("skip_refresh")),
+        "skip_mediainfo_preprobe": bool(
+            skip_mediainfo_preprobe or skip_all or (prev or {}).get("skip_mediainfo_preprobe")
+        ),
         "skip_all": bool(skip_all or (prev or {}).get("skip_all")),
     }
     _POST_HOOK_SUPPRESS_TLS.state = cur
@@ -2562,6 +2569,20 @@ def reconcile_orphan_strm_files(
                             dst.parent.mkdir(parents=True, exist_ok=True)
                             shutil.move(str(abs_path), str(dst))
                             trashed_count += 1
+                            # M-5: 多集目录清理单条孤儿 .strm 时，同步将同 stem 的 -mediainfo.json / .nfo 移入 .trash/
+                            stem = abs_path.stem
+                            for sc_name in (f"{stem}-mediainfo.json", f"{stem}.nfo"):
+                                sc_path = abs_path.parent / sc_name
+                                try:
+                                    if sc_path.is_file() and not sc_path.is_symlink():
+                                        rel_sc = sc_path.resolve().relative_to(root).as_posix()
+                                        sc_dst = (trash_base / Path(rel_sc)).resolve()
+                                        if is_path_within(sc_dst, trash_base.resolve(), strict_child=True):
+                                            sc_dst.parent.mkdir(parents=True, exist_ok=True)
+                                            shutil.move(str(sc_path), str(sc_dst))
+                                            trashed_sidecars += 1
+                                except OSError as exc_sc:
+                                    logger.debug("移入回收区同 stem 孤儿 sidecar 跳过 path=%s err=%s", sc_path, exc_sc)
                             cur = abs_path.parent
                             while cur != root and cur.exists():
                                 try:

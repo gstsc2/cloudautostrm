@@ -136,12 +136,14 @@ def _run_step(
         has_refresh = bool(actions and (REFRESH in actions))
         if "skip_async_nfo_backfill" in sig.parameters and has_nfo:
             kwargs["skip_async_nfo_backfill"] = True
-        if "skip_post_hooks" in sig.parameters and (has_nfo or has_refresh):
-            kwargs["skip_post_hooks"] = True
         if has_nfo or has_refresh:
             from app.services.dl302_strm import suppress_strm_post_hooks
 
-            with suppress_strm_post_hooks(skip_nfo=has_nfo, skip_refresh=has_refresh):
+            with suppress_strm_post_hooks(
+                skip_nfo=has_nfo,
+                skip_refresh=has_refresh,
+                skip_mediainfo_preprobe=has_refresh,
+            ):
                 return strm_module.generate_strm(db, log, **kwargs)
         return strm_module.generate_strm(db, log, **kwargs)
     if step == NFO:
@@ -264,6 +266,36 @@ def run_post_actions(
             log_lines.append(_summary_line(step, result))
         except Exception:  # 摘要失败不影响结果
             logger.debug("生成后处理摘要失败 step=%s", step, exc_info=True)
+
+        # A-M4: 当动作链包含 REFRESH 时，Step 1 已抑制 mediainfo_preprobe，待 REFRESH 完成后再入队预探测
+        if step == REFRESH and isinstance(results.get(STRM), dict):
+            strm_res = results[STRM]
+            changed_strm_paths = list(strm_res.get("changed_strm_paths") or [])
+            changed_strm_cnt = int(strm_res.get("added_files") or strm_res.get("added") or 0) + int(
+                strm_res.get("updated_files") or strm_res.get("updated") or 0
+            )
+            if changed_strm_paths or changed_strm_cnt > 0:
+                try:
+                    from app.services.post_ingest_pipeline import PostIngestRequest, post_ingest_pipeline
+
+                    post_ingest_pipeline.enqueue(
+                        PostIngestRequest(
+                            storage_kind="cloud",
+                            want_strm=False,
+                            want_sidecar=False,
+                            want_nfo=False,
+                            want_media_refresh=False,
+                            want_cas=False,
+                            want_prewarm=False,
+                            want_mediainfo_preprobe=True,
+                            changed_strm_paths=changed_strm_paths,
+                            changed_strm_count=max(changed_strm_cnt, len(changed_strm_paths)),
+                            root_dir=str(strm_res.get("strm_root_dir") or "").strip() or None,
+                            trigger="media_post_refresh",
+                        )
+                    )
+                except Exception as preprobe_exc:
+                    logger.debug("media_post REFRESH 后入队 mediainfo_preprobe 跳过: %s", preprobe_exc)
 
     results["ok"] = not errors
     results["errors"] = errors

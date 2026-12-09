@@ -48,6 +48,7 @@ def apply_local_playback_invalidation(
     *,
     reload_reverse_proxy: bool = False,
     clear_dl2_cache: bool = False,
+    clear_head_cache: bool = False,
     accel_only: bool = False,
     account_id: int | None = None,
     drive_type: str | None = None,
@@ -59,12 +60,44 @@ def apply_local_playback_invalidation(
     accounts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """在当前进程内执行播放缓存/路由策略/适配器缓存与可选反代热同步（M-11: 必清负缓存、支持改名双清、删号清路由、批量合并失效）。"""
-    from app.services import playback_accel
+    from app.services import dl2_stream_proxy, playback_accel
+
+    head_cache_cleared: dict[str, Any] | None = None
+    if clear_head_cache:
+        ram_cleared = int(dl2_stream_proxy.range_block_cache.clear() or 0)
+        disk_res = playback_accel.clear_head_cache()
+        head_cache_cleared = {
+            "removed_files": int(disk_res.get("removed_files") or 0),
+            "freed_bytes": int(disk_res.get("freed_bytes") or 0),
+            "ram_cleared": ram_cleared,
+        }
+        # 若本次仅请求清理片头与内存范围缓存，不顺带重启 :8097 或清空全量 302 路由缓存
+        if (
+            not reload_reverse_proxy
+            and not clear_dl2_cache
+            and not accel_only
+            and account_id is None
+            and not drive_type
+            and not account_name
+            and not invalidate_accounts
+            and not accounts
+        ):
+            return {
+                "ok": True,
+                "role": get_app_role(),
+                "reverse_proxy_reloaded": False,
+                "head_cache_cleared": head_cache_cleared,
+            }
 
     if accel_only:
         # R3-3: 仅失效片头加速配置缓存，绝不误重启 :8097 或清空全量 302 直链/反代缓存
         playback_accel.invalidate_accel_config_cache()
-        return {"ok": True, "role": get_app_role(), "reverse_proxy_reloaded": False}
+        return {
+            "ok": True,
+            "role": get_app_role(),
+            "reverse_proxy_reloaded": False,
+            **({"head_cache_cleared": head_cache_cleared} if head_cache_cleared is not None else {}),
+        }
 
     from app.extensions.adapters.adapter_factory import AdapterFactory
     from app.services import dl2_redirect, dl2_reverse_proxy
@@ -170,13 +203,19 @@ def apply_local_playback_invalidation(
             rp_reloaded = True
         except Exception as exc:
             logger.warning("playback reverse proxy reload failed: %s", exc)
-    return {"ok": True, "role": get_app_role(), "reverse_proxy_reloaded": rp_reloaded}
+    return {
+        "ok": True,
+        "role": get_app_role(),
+        "reverse_proxy_reloaded": rp_reloaded,
+        **({"head_cache_cleared": head_cache_cleared} if head_cache_cleared is not None else {}),
+    }
 
 
 def notify_playback_sync(
     *,
     reload_reverse_proxy: bool = False,
     clear_dl2_cache: bool = False,
+    clear_head_cache: bool = False,
     accel_only: bool = False,
     account_id: int | None = None,
     drive_type: str | None = None,
@@ -185,8 +224,43 @@ def notify_playback_sync(
     account_deleted: bool = False,
     invalidate_accounts: bool = False,
     accounts: list[dict[str, Any]] | None = None,
-) -> bool:
+    return_detail: bool = False,
+) -> bool | dict[str, Any]:
     """控制面写配置/改账号后通知播放面热失效（单进程模式直接本地执行，双进程模式走单次合并回环推送）。"""
+    if clear_head_cache and not (
+        reload_reverse_proxy
+        or clear_dl2_cache
+        or accel_only
+        or account_id is not None
+        or drive_type
+        or account_name
+        or invalidate_accounts
+        or accounts
+    ):
+        if not is_control_with_split_playback():
+            local_res = apply_local_playback_invalidation(clear_head_cache=True)
+            return local_res if return_detail else True
+        url = f"{get_playback_internal_url()}/api/dl2/internal/sync"
+        try:
+            resp = requests.post(
+                url,
+                json={"clear_head_cache": True},
+                timeout=(0.6, 3.0),
+                proxies={"http": None, "https": None},
+            )
+            ok = 200 <= resp.status_code < 300
+            if return_detail:
+                data = resp.json() if (ok and resp.content) else {}
+                if isinstance(data, dict) and ok:
+                    return {**data, "ok": True}
+                return {"ok": False, "error": f"HTTP {resp.status_code}"}
+            return ok
+        except Exception as exc:
+            logger.warning("回环通知播放面 :8001 清空片头缓存失败: %s", exc)
+            if return_detail:
+                return {"ok": False, "error": str(exc)[:140]}
+            return False
+
     if accel_only:
         # R3-3: 单进程模式下 save_accel_config 已刷新进程缓存，严禁反向清空；双进程仅轻量通知 :8001 失效 accel 缓存
         if not is_control_with_split_playback():
@@ -219,9 +293,10 @@ def notify_playback_sync(
             logger.debug("edge webhook notify_playback_sync skipped err=%s", edge_exc)
 
     if not is_control_with_split_playback():
-        apply_local_playback_invalidation(
+        res_local = apply_local_playback_invalidation(
             reload_reverse_proxy=reload_reverse_proxy,
             clear_dl2_cache=clear_dl2_cache,
+            clear_head_cache=clear_head_cache,
             account_id=account_id,
             drive_type=drive_type,
             account_name=account_name,
@@ -230,7 +305,7 @@ def notify_playback_sync(
             invalidate_accounts=invalidate_accounts,
             accounts=accounts,
         )
-        return True
+        return res_local if return_detail else True
 
     # 本地也顺手清理策略缓存，保持控制面读一致性
     from app.services import dl2_redirect
@@ -241,6 +316,7 @@ def notify_playback_sync(
     payload: dict[str, Any] = {
         "reload_reverse_proxy": bool(reload_reverse_proxy),
         "clear_dl2_cache": bool(clear_dl2_cache),
+        "clear_head_cache": bool(clear_head_cache),
         "account_id": int(account_id) if account_id is not None else None,
         "drive_type": str(drive_type or "").strip() or None,
         "account_name": str(account_name or "").strip() or None,
@@ -252,9 +328,17 @@ def notify_playback_sync(
     read_timeout = 6.0 if reload_reverse_proxy else 1.5
     try:
         resp = requests.post(url, json=payload, timeout=(0.6, read_timeout), proxies={"http": None, "https": None})
-        return 200 <= resp.status_code < 300
+        ok = 200 <= resp.status_code < 300
+        if return_detail:
+            data = resp.json() if (ok and resp.content) else {}
+            if isinstance(data, dict) and ok:
+                return {**data, "ok": True}
+            return {"ok": False, "error": f"HTTP {resp.status_code}"}
+        return ok
     except Exception as exc:
         logger.warning("回环通知播放面 :8001 热同步失败（播放面将在 5s 内自动轮询收敛）: %s", exc)
+        if return_detail:
+            return {"ok": False, "error": str(exc)[:140]}
         return False
 
 

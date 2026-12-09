@@ -171,6 +171,7 @@ def generate_strm(
     task: Any = None,
     items: Iterable[Any] | None = None,
     skip_async_nfo_backfill: bool = False,
+    skip_post_hooks: bool = False,
 ) -> dict[str, Any]:
     """按前一次整理结果先刷新定向 lsdir 缓存，再生成/增量更新 .strm 文件。
 
@@ -195,14 +196,12 @@ def generate_strm(
         import inspect as _inspect
 
         _sig = _inspect.signature(maybe_auto_generate_dl302_strm)
+        _call_kw: dict[str, Any] = {"source": "monitor_organize"}
         if "skip_async_nfo_backfill" in _sig.parameters:
-            result = maybe_auto_generate_dl302_strm(
-                db,
-                source="monitor_organize",
-                skip_async_nfo_backfill=bool(skip_async_nfo_backfill),
-            )
-        else:
-            result = maybe_auto_generate_dl302_strm(db, source="monitor_organize")
+            _call_kw["skip_async_nfo_backfill"] = bool(skip_async_nfo_backfill)
+        if "skip_post_hooks" in _sig.parameters:
+            _call_kw["skip_post_hooks"] = bool(skip_post_hooks)
+        result = maybe_auto_generate_dl302_strm(db, **_call_kw)
     except Exception as exc:  # 生成失败不能影响整理主流程
         logger.warning("STRM 后处理生成失败：%s", exc, exc_info=True)
         log.append(f"STRM 生成异常：{exc}")
@@ -281,6 +280,8 @@ def generate_strm(
         "skipped_accounts": int(result.get("skipped_accounts") or 0),
         "cache_refreshed": int(cache_info.get("cached_items") or 0),
         "cache_scanned_dirs": int(cache_info.get("scanned_dirs") or 0),
+        "changed_strm_paths": list(result.get("changed_strm_paths") or []),
+        "strm_root_dir": str(result.get("strm_root_dir") or ""),
         "message": message,
     }
     if cookie_missing_accounts:

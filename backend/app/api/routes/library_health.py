@@ -10,11 +10,17 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.deps import (
+    CurrentUser,
+    get_current_user,
+    get_current_user_scoped,
+    require_permissions,
+    require_permissions_scoped,
+)
 from app.core.net_safety import get_client_ip
 from app.core.errors import not_found
 from app.core.permissions import TASK_READ, TASK_WRITE
-from app.db.session import get_db
+from app.db.session import get_db, session_scope
 from app.services import audit, library_health as health_service, mediainfo_sync as mediainfo_sync_service
 
 router = APIRouter()
@@ -114,17 +120,16 @@ def export_library_health_report(
     )
 
 
-@router.post("/sync-mediainfo", dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.post("/sync-mediainfo", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
 def post_library_health_sync_mediainfo(
     request: Request,
     payload: LibraryMediainfoSyncIn | None = Body(default=None),
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ):
-    """v2.37.13: 从已启用的 Emby 媒体库一键同步/补齐本地 .strm 同目录的 *-mediainfo.json 侧车文件。"""
+    """v2.37.13 / v2.60.3: 从已启用的 Emby/Jellyfin 媒体库一键同步/补齐 *-mediainfo.json（长 I/O 零长 DB 会话）。"""
     body = payload or LibraryMediainfoSyncIn()
     res = mediainfo_sync_service.sync_mediainfo_from_emby(
-        db,
+        None,
         root=body.root,
         overwrite=bool(body.overwrite),
         probe_missing=bool(body.probe_missing),
@@ -134,16 +139,16 @@ def post_library_health_sync_mediainfo(
         trigger="manual",
     )
     if not body.dry_run:
-        audit.write_audit_log(
-            db,
-            actor_user_id=current.user.id,
-            action="library_health.sync_mediainfo",
-            target_type="library_health",
-            target_id=str(body.root),
-            ip=get_client_ip(request),
-            user_agent=request.headers.get("user-agent"),
-            success=bool(res.get("ok")),
-            detail=str(res.get("message") or "")[:200],
-        )
-        db.commit()
+        with session_scope() as db:
+            audit.write_audit_log(
+                db,
+                actor_user_id=current.user.id,
+                action="library_health.sync_mediainfo",
+                target_type="library_health",
+                target_id=str(body.root),
+                ip=get_client_ip(request),
+                user_agent=request.headers.get("user-agent"),
+                success=bool(res.get("ok")),
+                detail=str(res.get("message") or "")[:200],
+            )
     return res

@@ -189,10 +189,12 @@ class _RangeBlockCache:
         with self._lock:
             self._head_fallbacks += 1
 
-    def clear(self) -> None:
+    def clear(self) -> int:
         with self._lock:
+            cleared = len(self._store)
             self._store.clear()
             self._total_bytes = 0
+            return cleared
 
     def snapshot(self) -> dict[str, Any]:
         now = time.monotonic()
@@ -683,6 +685,35 @@ def _parse_bounded_client_range(range_header: str | None) -> tuple[int, int] | N
     return (s, e) if (s >= 0 and e >= s) else None
 
 
+def _parse_head_prefix_range(range_header: str | None, known_file_size: int) -> tuple[str, int, int] | None:
+    """C-M1: 解析可用于 Tier-2 磁盘片头前缀命中的请求形态：
+    - 无 Range -> ("full", 0, known_file_size - 1)
+    - 开放式 Range: bytes=start- -> ("open", start, known_file_size - 1)
+    - 有界 Range: bytes=start-end（含 <=8MiB 与 >8MiB）-> ("bounded", start, min(end, known_file_size - 1))
+    """
+    if known_file_size <= 0:
+        return None
+    raw = str(range_header or "").strip()
+    if not raw:
+        return "full", 0, known_file_size - 1
+    m = _REQ_RANGE_RE.match(raw)
+    if not m:
+        return None
+    s_raw, e_raw = m.group(1), m.group(2)
+    if not s_raw:
+        # 后缀范围 bytes=-N 不走片头前缀
+        return None
+    start = int(s_raw)
+    if start < 0 or start >= known_file_size:
+        return None
+    if not e_raw:
+        return "open", start, known_file_size - 1
+    end = int(e_raw)
+    if end < start:
+        return None
+    return "bounded", start, min(end, known_file_size - 1)
+
+
 async def _proxy_windowed_stream_response(
     *,
     client: httpx.AsyncClient,
@@ -700,6 +731,8 @@ async def _proxy_windowed_stream_response(
     refresh_upstream: Callable[[], tuple[str, tuple[tuple[str, str], ...]]] | None = None,
     head_cache_limit: int = 0,
     head_cache_max_total_mb: int = 512,
+    known_file_size: int = 0,
+    preloaded_head_prefix: bytes | None = None,
 ) -> Response:
     """D-7 P0 核心：将无 Range / 开放式 Range / 超大 Range 改写为上游 8 MiB 有界窗口连续流式转发（支持 N 路并行预取）。"""
     cur_url = upstream_url
@@ -822,6 +855,156 @@ async def _proxy_windowed_stream_response(
                 except Exception as close_exc:
                     logger.debug("dl2 windowed close resp on abort skipped: %s", close_exc)
             raise
+
+    # C-M1: 已命中部分磁盘片头前缀 [start, cached_end] -> 立即 0ms 吐出前缀，再从 cached_end + 1 起连上游续传剩余字节
+    if preloaded_head_prefix and known_file_size > 0:
+        target_end = (known_file_size - 1) if req_end is None else min(req_end, known_file_size - 1)
+        cached_end = start + len(preloaded_head_prefix) - 1
+        client_status = 200 if range_mode == "full" else 206
+        client_total_len = known_file_size if range_mode == "full" else (target_end - start + 1)
+        guessed_ct = guess_media_content_type(clean_path)
+        prefix_headers: dict[str, str] = {
+            "accept-ranges": "bytes",
+            "content-type": guessed_ct,
+            "content-length": str(client_total_len),
+        }
+        if client_status == 206:
+            prefix_headers["content-range"] = f"bytes {start}-{target_end}/{known_file_size}"
+        _merge_headers_ci(prefix_headers, extra_headers)
+        prefix_headers["X-DL2-Mode"] = "proxy"
+        prefix_headers["X-DL2-Range-Cache"] = "disk-head-prefix"
+        prefix_headers["X-DL2-Window-MB"] = str(max(1, window_bytes // (1024 * 1024)))
+        _with_expose_headers(prefix_headers)
+
+        eff_head_cap_p = min(head_cache_limit, window_bytes) if (start == 0 and head_cache_limit > 0) else 0
+
+        def _persist_upgraded_head(raw_head: bytes) -> None:
+            if not raw_head:
+                return
+            from app.services import playback_accel
+
+            playback_accel.put_head_chunk_async(
+                clean_path,
+                raw_head,
+                max_total_mb=head_cache_max_total_mb,
+                drive_key=drive_key,
+                fid=fid,
+                file_size=known_file_size,
+            )
+
+        async def _iter_prefix_then_upstream() -> AsyncIterator[bytes]:
+            total_sent = 0
+            active_resp: httpx.Response | None = None
+            head_buf: bytearray | None = (
+                bytearray(preloaded_head_prefix)
+                if (eff_head_cap_p > len(preloaded_head_prefix))
+                else None
+            )
+            try:
+                # 1) 0ms 分块吐出磁盘片头前缀
+                view = memoryview(preloaded_head_prefix)
+                for off in range(0, len(preloaded_head_prefix), STREAM_CHUNK_SIZE):
+                    piece = bytes(view[off : off + STREAM_CHUNK_SIZE])
+                    total_sent += len(piece)
+                    yield piece
+                del view
+
+                # 2) 从 cached_end + 1 起按窗口续传剩余字节（401/403/412 支持 _open_segment 单次换链重试）
+                cursor = cached_end + 1
+                while cursor <= target_end:
+                    win_end = min(cursor + window_bytes - 1, target_end)
+                    try:
+                        seg_resp = await _open_segment(cursor, win_end, allow_refresh=True)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as seg_exc:
+                        range_block_cache.record_upstream_connect_error()
+                        logger.warning(
+                            "dl2 disk-prefix tail connect failed drive=%s path=%s cursor=%s err=%s",
+                            drive_key,
+                            clean_path[:120],
+                            cursor,
+                            mask_url_credentials(str(seg_exc)),
+                        )
+                        break
+                    active_resp = seg_resp
+                    if seg_resp.status_code != 206:
+                        if seg_resp.status_code >= 400:
+                            range_block_cache.record_upstream_status(seg_resp.status_code)
+                        logger.warning(
+                            "dl2 disk-prefix tail status=%s drive=%s path=%s range=%s-%s",
+                            seg_resp.status_code,
+                            drive_key,
+                            clean_path[:120],
+                            cursor,
+                            win_end,
+                        )
+                        await seg_resp.aclose()
+                        active_resp = None
+                        break
+                    seg_cr = _parse_content_range(seg_resp.headers.get("content-range"))
+                    if seg_cr is not None and seg_cr[0] != cursor:
+                        logger.warning(
+                            "dl2 disk-prefix tail content-range mismatch expected=%s got=%s drive=%s path=%s",
+                            cursor,
+                            seg_cr[0],
+                            drive_key,
+                            clean_path[:120],
+                        )
+                        await seg_resp.aclose()
+                        active_resp = None
+                        break
+
+                    expected_seg_len = win_end - cursor + 1
+                    remaining = expected_seg_len
+                    seg_bytes = 0
+                    try:
+                        async for chunk in seg_resp.aiter_bytes(chunk_size=STREAM_CHUNK_SIZE):
+                            if not chunk:
+                                continue
+                            if len(chunk) > remaining:
+                                out_chunk = chunk[:remaining]
+                                if head_buf is not None and len(head_buf) < eff_head_cap_p:
+                                    head_buf.extend(out_chunk[: eff_head_cap_p - len(head_buf)])
+                                seg_bytes += len(out_chunk)
+                                total_sent += len(out_chunk)
+                                remaining = 0
+                                yield out_chunk
+                                break
+                            if head_buf is not None and len(head_buf) < eff_head_cap_p:
+                                head_buf.extend(chunk[: eff_head_cap_p - len(head_buf)])
+                            seg_bytes += len(chunk)
+                            total_sent += len(chunk)
+                            remaining -= len(chunk)
+                            yield chunk
+                            if remaining <= 0:
+                                break
+                    finally:
+                        await seg_resp.aclose()
+                        active_resp = None
+
+                    if seg_bytes <= 0:
+                        break
+                    cursor += seg_bytes
+                    if head_buf is not None and (len(head_buf) >= eff_head_cap_p or cursor > target_end):
+                        _persist_upgraded_head(bytes(head_buf))
+                        head_buf = None
+            except asyncio.CancelledError:
+                raise
+            finally:
+                if active_resp is not None:
+                    try:
+                        await active_resp.aclose()
+                    except Exception as close_exc:
+                        logger.debug("dl2 disk-prefix close active_resp skipped: %s", close_exc)
+                _record_windowed_proxy_metrics(drive_key, total_sent)
+
+        return StreamingResponse(
+            _iter_prefix_then_upstream(),
+            status_code=client_status,
+            headers=prefix_headers,
+            media_type=prefix_headers.get("content-type"),
+        )
 
     try:
         first_resp = await _open_segment(start, first_end, allow_refresh=True)
@@ -1099,7 +1282,7 @@ async def proxy_stream_response(
             _with_expose_headers(resp_headers)
             return Response(content=cached.body, status_code=cached.status_code, headers=resp_headers)
 
-    # 1.5) Tier 2: playback_accel (drive_key, fid, size) 绑定磁盘片头缓存命中（零上游网络请求）
+    # 1.5) Tier 2: playback_accel (drive_key, fid, size) 绑定磁盘片头前缀统一入口（覆盖 full / bytes=0- / 跨边界有界 Range）
     from app.services import playback_accel
 
     accel_cfg = await playback_accel.get_cached_accel_config_async()
@@ -1107,36 +1290,61 @@ async def proxy_stream_response(
     head_cache_limit = int(accel_cfg.get("head_cache_mb_per_file") or 16) * 1024 * 1024
     head_cache_max_total_mb = int(accel_cfg.get("head_cache_max_total_mb") or 512)
     known_file_size = int(file_size or 0)
-    if not is_head and head_cache_enabled and known_file_size > 0 and req_range:
-        bounded = _parse_bounded_client_range(req_range)
-        if bounded is not None:
-            b_start, b_end = bounded
-            if b_end < head_cache_limit and b_end < known_file_size:
-                disk_chunk = await asyncio.to_thread(
-                    playback_accel.get_head_chunk_slice,
+    base_headers: dict[str, str] = {k: v for k, v in upstream_headers if k and v}
+    client = _get_async_client_for_proxy(proxy_url)
+
+    if not is_head and head_cache_enabled and known_file_size > 0:
+        parsed_head = _parse_head_prefix_range(req_range, known_file_size)
+        if parsed_head is not None:
+            h_mode, h_start, h_eff_end = parsed_head
+            if h_start < head_cache_limit:
+                disk_prefix = await asyncio.to_thread(
+                    playback_accel.get_head_chunk_prefix,
                     clean_path,
-                    b_start,
-                    b_end,
+                    h_start,
+                    h_eff_end,
                     drive_key=drive_key,
                     fid=eff_fid,
                     file_size=known_file_size,
                 )
-                if disk_chunk is not None and len(disk_chunk) == (b_end - b_start + 1):
-                    guessed_ct = guess_media_content_type(clean_path)
-                    disk_headers = {
-                        "accept-ranges": "bytes",
-                        "content-type": guessed_ct,
-                        "content-length": str(len(disk_chunk)),
-                        "content-range": f"bytes {b_start}-{b_end}/{known_file_size}",
-                    }
-                    _merge_headers_ci(disk_headers, extra_headers)
-                    disk_headers["X-DL2-Mode"] = "proxy"
-                    disk_headers["X-DL2-Range-Cache"] = "disk-head-hit"
-                    _with_expose_headers(disk_headers)
-                    return Response(content=disk_chunk, status_code=206, headers=disk_headers)
-
-    base_headers: dict[str, str] = {k: v for k, v in upstream_headers if k and v}
-    client = _get_async_client_for_proxy(proxy_url)
+                if disk_prefix is not None:
+                    need_len = h_eff_end - h_start + 1
+                    if len(disk_prefix) >= need_len:
+                        # 完整命中：0ms 直接返回完整 Response（full -> 200 无 Content-Range；open/bounded -> 206）
+                        guessed_ct = guess_media_content_type(clean_path)
+                        disk_status = 200 if h_mode == "full" else 206
+                        disk_headers = {
+                            "accept-ranges": "bytes",
+                            "content-type": guessed_ct,
+                            "content-length": str(len(disk_prefix)),
+                        }
+                        if disk_status == 206:
+                            disk_headers["content-range"] = f"bytes {h_start}-{h_eff_end}/{known_file_size}"
+                        _merge_headers_ci(disk_headers, extra_headers)
+                        disk_headers["X-DL2-Mode"] = "proxy"
+                        disk_headers["X-DL2-Range-Cache"] = "disk-head-hit"
+                        _with_expose_headers(disk_headers)
+                        return Response(content=disk_prefix, status_code=disk_status, headers=disk_headers)
+                    # 部分前缀命中（如 bytes=0- 或 bytes=0-4194303 命中 2 MiB 预热头）：0ms 吐前缀再从 cached_end+1 续传上游
+                    return await _proxy_windowed_stream_response(
+                        client=client,
+                        drive_key=drive_key,
+                        clean_path=clean_path,
+                        fid=eff_fid,
+                        upstream_url=upstream_url,
+                        base_headers=base_headers,
+                        extra_headers=extra_headers,
+                        range_mode=h_mode,
+                        start=h_start,
+                        req_end=None if h_mode in ("full", "open") else h_eff_end,
+                        window_bytes=max(1024 * 1024, get_proxy_window_bytes()),
+                        on_auth_error=on_auth_error,
+                        refresh_upstream=refresh_upstream,
+                        head_cache_limit=head_cache_limit,
+                        head_cache_max_total_mb=head_cache_max_total_mb,
+                        known_file_size=known_file_size,
+                        preloaded_head_prefix=disk_prefix,
+                    )
 
     # 2) HEAD 请求：优先用已知元数据直出 200（免疫 UC/夸克等阿里系 CDN 拒绝 HEAD 返回 403/502），
     #    未知大小或带 Range 时先试上游 HEAD，遇 >=400/异常自动回退 1 字节 GET Range: bytes=0-0 探测总大小。

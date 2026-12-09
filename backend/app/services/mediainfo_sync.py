@@ -28,12 +28,12 @@ import requests
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.net_safety import mask_secrets, validate_outbound_url
+from app.core.net_safety import is_path_within, mask_secrets, validate_outbound_url
 from app.models.media_post import ExternalMediaTarget
 from app.models.system_config import SystemConfig
 from app.services import operation_logs
 from app.services.dl302_strm import load_effective_strm_config
-from app.services.emby_drift import emby_libraries, local_strm_paths, suffix_index, text
+from app.services.emby_drift import local_strm_paths, suffix_index, text
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +51,12 @@ DEFAULT_PLAYBACK_FIRST_PLAY_CONFIG: dict[str, Any] = {
     "write_sidecar_json": True,
 }
 _PREPROBE_LOCK = threading.Lock()
-_GENERIC_SEASON_DIR_RE = re.compile(r"^(?:season\s*\d*|s\d{1,3}|specials?|sp|ova|oad|extras?)$", re.IGNORECASE)
+_GENERIC_SEASON_DIR_RE = re.compile(
+    r"^(?:season[\s._-]*\d*|s\d{1,3}|specials?|sp|ova|oad|extras?|第[0-9一二三四五六七八九十百]+季|特别篇|番外)$",
+    re.IGNORECASE,
+)
+_EPISODE_FILE_RE = re.compile(r"(?:^|[\s._\-\[\(])(?:s\d{1,2}e\d{1,3}|ep?\d{1,3}|第\d{1,3}集)(?:$|[\s._\-\]\)])", re.IGNORECASE)
+_TITLE_NOISE_TAG_RE = re.compile(r"\{[^}]*\}|\[[^\]]*\]|【[^】]*】|\(\s*(?:19|20)\d{2}\s*\)|（\s*(?:19|20)\d{2}\s*）")
 _NAME_MAX_BYTES = 255
 
 
@@ -240,24 +245,35 @@ def _try_float_pos(val: Any) -> float | None:
         return None
 
 
-def _emby_items_with_media_sources(url: str, token: str, library_id: str, timeout: int) -> list[dict[str, Any]]:
+def _emby_items_with_media_sources(
+    url: str,
+    token: str,
+    library_id: str | None,
+    timeout: int,
+    *,
+    user_id: str | None = None,
+) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     start = 0
+    sub_path = f"/Users/{user_id}/Items" if user_id else "/Items"
     while True:
-        resp = requests.get(
-            f"{url}/emby/Items",
-            params={
-                "ParentId": library_id,
-                "Recursive": "true",
-                "IncludeItemTypes": _ITEM_TYPES,
-                "Fields": "Path,MediaSources,MediaStreams",
-                "EnableImages": "false",
-                "Limit": _PAGE,
-                "StartIndex": start,
-            },
-            headers={"X-Emby-Token": token},
+        params: dict[str, Any] = {
+            "Recursive": "true",
+            "IncludeItemTypes": _ITEM_TYPES,
+            "Fields": "Path,MediaSources,MediaStreams",
+            "EnableImages": "false",
+            "Limit": _PAGE,
+            "StartIndex": start,
+        }
+        if library_id:
+            params["ParentId"] = library_id
+        resp = _emby_or_jellyfin_request(
+            "GET",
+            url,
+            sub_path,
+            token=token,
+            params=params,
             timeout=(min(8, timeout), timeout),
-            allow_redirects=False,
         )
         resp.raise_for_status()
         raw = resp.json()
@@ -279,6 +295,23 @@ def _emby_pick_admin_user_id(url: str, token: str, timeout: int) -> str | None:
         token=token,
         timeout=(min(8, timeout), timeout),
     )
+    status_code = int(getattr(resp, "status_code", 200) or 200)
+    if status_code in (401, 403):
+        # A-M2: 非管理员 API Token 访问 /Users 遇 401/403 时，回退 GET /Users/Me 读取当前用户 Id
+        r_me = _emby_or_jellyfin_request(
+            "GET",
+            url,
+            "/Users/Me",
+            token=token,
+            timeout=(min(8, timeout), timeout),
+        )
+        r_me.raise_for_status()
+        me_data = r_me.json() if r_me.text else {}
+        if isinstance(me_data, dict):
+            uid = text(me_data.get("Id"))
+            if uid:
+                return uid
+        return None
     resp.raise_for_status()
     rows = resp.json()
     if not isinstance(rows, list) or not rows:
@@ -294,6 +327,20 @@ def _emby_pick_admin_user_id(url: str, token: str, timeout: int) -> str | None:
             if uid:
                 return uid
     return None
+
+
+def _has_real_media_source_info(sources: list[dict[str, Any]]) -> bool:
+    for s in sources:
+        if not isinstance(s, dict):
+            continue
+        raw_streams = s.get("MediaStreams")
+        if isinstance(raw_streams, list) and any(isinstance(st, dict) for st in raw_streams):
+            return True
+        if _try_float_pos(s.get("Bitrate")) is not None:
+            return True
+        if _try_float_pos(s.get("RunTimeTicks")) is not None:
+            return True
+    return False
 
 
 def _emby_probe_item_media_sources(
@@ -321,10 +368,11 @@ def _emby_probe_item_media_sources(
     resp.raise_for_status()
     payload = resp.json() if resp.text else {}
     sources = payload.get("MediaSources") if isinstance(payload, dict) else None
-    if isinstance(sources, list) and sources:
-        return [s for s in sources if isinstance(s, dict)]
+    valid_sources = [s for s in sources if isinstance(s, dict)] if isinstance(sources, list) else []
+    if valid_sources and _has_real_media_source_info(valid_sources):
+        return valid_sources
 
-    # 部分 Emby / Jellyfin 版本 PlaybackInfo 后需回查条目详情取更新后的 MediaSources
+    # 部分 Emby / Jellyfin 版本 PlaybackInfo 仅返回空壳源，需回查条目详情取更新后的 MediaSources
     r2 = _emby_or_jellyfin_request(
         "GET",
         url,
@@ -338,7 +386,7 @@ def _emby_probe_item_media_sources(
     s2 = d2.get("MediaSources") if isinstance(d2, dict) else None
     if isinstance(s2, list):
         return [s for s in s2 if isinstance(s, dict)]
-    return []
+    return valid_sources
 
 
 def _extract_emby_mediainfo(
@@ -493,10 +541,21 @@ def _match_emby_path_to_local_strm(
     return None
 
 
-def _inspect_existing_sidecar(sidecar_path: Path) -> tuple[dict[str, Any] | None, bool]:
-    """D-52: 复用 library_health._parse_mediainfo_file 同口径检查现有侧车是否具备有效 bit_rate。"""
-    if not sidecar_path.exists():
+def _inspect_existing_sidecar(
+    sidecar_path: Path,
+    *,
+    strm_root_resolved: Path | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """D-52: 复用 library_health._parse_mediainfo_file 同口径检查现有侧车是否具备有效 bit_rate（先防软链与越界）。"""
+    if sidecar_path.is_symlink() or not sidecar_path.exists():
         return None, False
+    if strm_root_resolved is not None:
+        try:
+            if not is_path_within(sidecar_path.resolve(), strm_root_resolved):
+                return None, False
+        except OSError as exc:
+            logger.debug("inspect existing mediainfo resolve failed path=%s err=%s", sidecar_path, exc)
+            return None, False
     try:
         raw = json.loads(sidecar_path.read_text(encoding="utf-8", errors="ignore"))
     except Exception as exc:
@@ -567,10 +626,17 @@ def _atomic_write_json(target_path: Path, payload: dict[str, Any], *, strm_root_
         flags |= os.O_NOFOLLOW
     fd = os.open(str(tmp_path), flags, 0o644)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fp = os.fdopen(fd, "w", encoding="utf-8")
+        fd = -1
+        with fp as fh:
             fh.write(data)
         os.replace(tmp_path, target_path)
     except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError as close_exc:
+                logger.debug("_atomic_write_json close raw fd failed: %s", close_exc)
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError as unlink_exc:
@@ -578,8 +644,22 @@ def _atomic_write_json(target_path: Path, payload: dict[str, Any], *, strm_root_
         raise
 
 
+def _parse_target_extra_config(target: Any) -> dict[str, Any]:
+    raw = getattr(target, "extra_config_json", None)
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(str(raw))
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError) as exc:
+        logger.debug("mediainfo_sync parse target extra_config_json skipped: %s", exc)
+        return {}
+
+
 def sync_mediainfo_from_emby(
-    db: Session,
+    db: Session | None = None,
     *,
     root: str = "/媒体库",
     overwrite: bool = False,
@@ -591,10 +671,46 @@ def sync_mediainfo_from_emby(
     trigger: str = "manual",
     strm_root_override: str | None = None,
 ) -> dict[str, Any]:
-    """从已启用的 Emby 媒体库同步 MediaInfo 侧车文件（*-mediainfo.json），并可选立即刷新库健康报告。"""
+    """从已启用的 Emby / Jellyfin 媒体库同步 MediaInfo 侧车文件（*-mediainfo.json），并可选立即刷新库健康报告。"""
+    from app.db.session import session_scope
+
     t0 = time.monotonic()
-    cfg = load_effective_strm_config(db)
-    strm_root = Path(str(strm_root_override or cfg.get("strm_root_dir") or "/strm"))
+
+    def _load_sync_snapshot(sess: Session) -> tuple[Path, list[dict[str, Any]]]:
+        cfg = load_effective_strm_config(sess)
+        s_root = Path(str(strm_root_override or cfg.get("strm_root_dir") or "/strm"))
+        target_rows = list(
+            sess.execute(
+                select(ExternalMediaTarget).where(
+                    ExternalMediaTarget.enabled.is_(True),
+                    ExternalMediaTarget.kind.in_(("emby", "jellyfin")),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        snap = []
+        for t in target_rows:
+            extra = _parse_target_extra_config(t)
+            snap.append(
+                {
+                    "id": int(t.id),
+                    "kind": str(t.kind or "emby").strip().lower(),
+                    "name": text(t.name) or f"{t.kind or 'Emby'}-{t.id}",
+                    "url": text(t.url).rstrip("/"),
+                    "token": text(t.token),
+                    "path_prefix": text(getattr(t, "path_prefix", "")),
+                    "strm_path_map": extra.get("strm_path_map"),
+                }
+            )
+        return s_root, snap
+
+    if db is not None:
+        strm_root, targets_snap = _load_sync_snapshot(db)
+    else:
+        with session_scope(auto_commit=False) as sdb:
+            strm_root, targets_snap = _load_sync_snapshot(sdb)
+
     strm_root_resolved = strm_root.resolve()
     local_set = local_strm_paths(strm_root)
     suffix_idx = suffix_index(local_set)
@@ -606,27 +722,6 @@ def sync_mediainfo_from_emby(
             parent_name_idx[f"{parts[-2]}/{parts[-1]}".lower()].append(rel)
         if parts:
             basename_idx[parts[-1].lower()].append(rel)
-
-    target_rows = list(
-        db.execute(
-            select(ExternalMediaTarget).where(
-                ExternalMediaTarget.enabled.is_(True),
-                ExternalMediaTarget.kind == "emby",
-            )
-        )
-        .scalars()
-        .all()
-    )
-    # 事务内先提取纯内存快照，避免网络 I/O 期间长占数据库事务
-    targets_snap = [
-        {
-            "id": int(t.id),
-            "name": text(t.name) or f"Emby-{t.id}",
-            "url": text(t.url).rstrip("/"),
-            "token": text(t.token),
-        }
-        for t in target_rows
-    ]
 
     if not targets_snap:
         return {
@@ -651,7 +746,7 @@ def sync_mediainfo_from_emby(
             "targets": [],
             "unprobed_samples": [],
             "planned_samples": [],
-            "message": "未找到启用中的 Emby 媒体库目标，请先在「媒体库目标」中配置并启用 Emby 后再试",
+            "message": "未找到启用中的 Emby/Jellyfin 媒体库目标，请先在「媒体库目标」中配置并启用后再试",
         }
 
     if not local_set:
@@ -680,13 +775,6 @@ def sync_mediainfo_from_emby(
             "message": f"本地 STRM 目录（{strm_root}）暂无 .strm 文件",
         }
 
-    # 释放读事务后再执行外部网络请求
-    try:
-        db.commit()
-    except Exception as exc:
-        logger.debug("sync_mediainfo_from_emby pre-net rollback: %s", exc)
-        db.rollback()
-
     probe_budget = max(1, min(int(max_probe or 15), 30)) if (probe_missing and not dry_run) else 0
     probed_count = 0
     probed_success = 0
@@ -708,6 +796,7 @@ def sync_mediainfo_from_emby(
     for tgt in targets_snap:
         t_entry: dict[str, Any] = {
             "target_id": tgt["id"],
+            "kind": tgt["kind"],
             "name": tgt["name"],
             "ok": True,
             "matched": 0,
@@ -718,34 +807,61 @@ def sync_mediainfo_from_emby(
         url = tgt["url"]
         token = tgt["token"]
         if not url or not token:
-            t_entry.update({"ok": False, "message": "缺少 Emby 地址或 API Token"})
-            target_reports.append(t_entry)
-            continue
-
-        try:
-            validate_outbound_url(url)
-            libs = emby_libraries(url, token, timeout)
-        except Exception as exc:
-            t_entry.update({"ok": False, "message": f"连接 Emby 失败：{mask_secrets(str(exc))[:140]}"})
+            t_entry.update({"ok": False, "message": "缺少媒体库地址或 API Token"})
             target_reports.append(t_entry)
             continue
 
         admin_uid: str | None = None
         admin_uid_loaded = False
+        try:
+            validate_outbound_url(url)
+            libs = _emby_or_jellyfin_libraries(url, token, timeout)
+        except Exception as exc:
+            t_entry.update({"ok": False, "message": f"连接媒体库失败：{mask_secrets(str(exc))[:140]}"})
+            target_reports.append(t_entry)
+            continue
+
+        if not libs:
+            # 非管理员 Token 访问 VirtualFolders 降级为空时，回退用 /Users/Me 的 user_id 直接拉条目
+            admin_uid_loaded = True
+            try:
+                admin_uid = _emby_pick_admin_user_id(url, token, timeout)
+            except Exception as exc:
+                t_entry.update({"ok": False, "message": f"获取媒体库用户失败：{mask_secrets(str(exc))[:140]}"})
+                target_reports.append(t_entry)
+                continue
+            if not admin_uid:
+                t_entry.update({"ok": False, "message": "无法读取媒体库列表且无法获取当前用户 ID"})
+                target_reports.append(t_entry)
+                continue
+            libs = [{"id": "", "name": "default", "locations": []}]
 
         for lib in libs:
             locs = [loc.rstrip("/") for loc in (lib.get("locations") or []) if loc]
             try:
-                items = _emby_items_with_media_sources(url, token, str(lib["id"]), timeout)
+                items = _emby_items_with_media_sources(
+                    url,
+                    token,
+                    str(lib.get("id") or "") or None,
+                    timeout,
+                    user_id=admin_uid,
+                )
             except Exception as exc:
-                logger.warning("读取 Emby 媒体库条目失败 target=%s lib=%s err=%s", tgt["name"], lib.get("name"), exc)
+                logger.warning("读取媒体库条目失败 target=%s lib=%s err=%s", tgt["name"], lib.get("name"), mask_secrets(str(exc)))
                 continue
 
             for item in items:
                 emby_path = text(item.get("Path"))
                 if not emby_path:
                     continue
-                rel = _match_emby_path_to_local_strm(
+                rel = _match_emby_path_to_changed_strm_strict(
+                    emby_path,
+                    locs,
+                    local_set,
+                    strm_root_dir=str(strm_root),
+                    path_prefix=tgt.get("path_prefix") or "",
+                    strm_path_map=tgt.get("strm_path_map"),
+                ) or _match_emby_path_to_local_strm(
                     emby_path,
                     locs,
                     local_set,
@@ -760,11 +876,14 @@ def sync_mediainfo_from_emby(
 
                 strm_file = strm_root / rel
                 sidecar_path = strm_file.with_name(f"{strm_file.stem}-mediainfo.json")
-                sidecar_exists = sidecar_path.exists()
+                sidecar_exists = sidecar_path.exists() and not sidecar_path.is_symlink()
                 existing_dict: dict[str, Any] | None = None
                 existing_has_bitrate = False
                 if sidecar_exists:
-                    existing_dict, existing_has_bitrate = _inspect_existing_sidecar(sidecar_path)
+                    existing_dict, existing_has_bitrate = _inspect_existing_sidecar(
+                        sidecar_path,
+                        strm_root_resolved=strm_root_resolved,
+                    )
                     if not overwrite and existing_has_bitrate:
                         skipped_existing += 1
                         continue
@@ -783,7 +902,7 @@ def sync_mediainfo_from_emby(
                             try:
                                 admin_uid = _emby_pick_admin_user_id(url, token, timeout)
                             except Exception as exc:
-                                logger.warning("获取 Emby 用户列表失败 target=%s err=%s", tgt["name"], exc)
+                                logger.warning("获取媒体库用户列表失败 target=%s err=%s", tgt["name"], mask_secrets(str(exc)))
                                 admin_uid = None
                         if admin_uid:
                             if probed_count > 0 and not skip_sleep:
@@ -796,7 +915,7 @@ def sync_mediainfo_from_emby(
                                     mi = probed_mi
                                     probed_success += 1
                             except Exception as exc:
-                                logger.debug("emby playbackinfo probe failed item=%s err=%s", item_id, exc)
+                                logger.debug("emby playbackinfo probe failed item=%s err=%s", item_id, mask_secrets(str(exc)))
 
                 if mi is None:
                     t_entry["unprobed"] += 1
@@ -853,7 +972,7 @@ def sync_mediainfo_from_emby(
                 except Exception as exc:
                     logger.warning("写入 mediainfo 侧车失败 path=%s err=%s", sidecar_path, exc)
 
-        t_entry["message"] = f"匹配 {t_entry['matched']} 项，写入 {t_entry['written']} 项，Emby 未探测 {t_entry['unprobed']} 项"
+        t_entry["message"] = f"匹配 {t_entry['matched']} 项，写入 {t_entry['written']} 项，媒体库未探测 {t_entry['unprobed']} 项"
         target_reports.append(t_entry)
 
     any_target_ok = any(bool(t.get("ok")) for t in target_reports)
@@ -863,44 +982,50 @@ def sync_mediainfo_from_emby(
         try:
             from app.services import library_health as health_service
 
-            report = health_service.scan_library_health(
-                db,
-                root=root,
-                strm_root_override=strm_root_override,
-            )
-            rc = report.get("counts") or {}
-            sev_tot = int(report.get("severe_total") or 0)
-            info_tot = int(report.get("info_total") or 0)
-            rescan_summary = (
-                f"库健康扫描完成（补齐 MediaInfo 后自动刷新，视频 {report.get('total_videos', 0)} / 作品 {report.get('total_works', 0)}）："
-                f"需处理 {sev_tot} 项 / 仅提示 {info_tot} 项；"
-                f"重复 {rc.get('duplicate', 0)}、低码率 {rc.get('low_bitrate', 0)}、"
-                f"质量未知 {rc.get('quality_unknown', 0)}、"
-                f"无字幕 {rc.get('no_subtitle', 0)}、字幕未知 {rc.get('unknown_subtitle', 0)}、"
-                f"无封面 {rc.get('no_poster', 0)}、命名不规范 {rc.get('bad_naming', 0)}"
-            )
-            operation_logs.write_operation_log(
-                db,
-                module="library_health",
-                action="manual",
-                status="success",
-                trigger=trigger,
-                target_type="library_health",
-                target_id="mediainfo-rescan",
-                target_name=f"媒体库健康扫描（{report.get('root') or root}）",
-                summary=rescan_summary,
-                detail=report,
-                duration_ms=int(report.get("duration_ms") or 0),
-            )
-            db.commit()
+            def _do_rescan(wdb: Session) -> None:
+                report = health_service.scan_library_health(
+                    wdb,
+                    root=root,
+                    strm_root_override=strm_root_override,
+                )
+                rc = report.get("counts") or {}
+                sev_tot = int(report.get("severe_total") or 0)
+                info_tot = int(report.get("info_total") or 0)
+                rescan_summary = (
+                    f"库健康扫描完成（补齐 MediaInfo 后自动刷新，视频 {report.get('total_videos', 0)} / 作品 {report.get('total_works', 0)}）："
+                    f"需处理 {sev_tot} 项 / 仅提示 {info_tot} 项；"
+                    f"重复 {rc.get('duplicate', 0)}、低码率 {rc.get('low_bitrate', 0)}、"
+                    f"质量未知 {rc.get('quality_unknown', 0)}、"
+                    f"无字幕 {rc.get('no_subtitle', 0)}、字幕未知 {rc.get('unknown_subtitle', 0)}、"
+                    f"无封面 {rc.get('no_poster', 0)}、命名不规范 {rc.get('bad_naming', 0)}"
+                )
+                operation_logs.write_operation_log(
+                    wdb,
+                    module="library_health",
+                    action="manual",
+                    status="success",
+                    trigger=trigger,
+                    target_type="library_health",
+                    target_id="mediainfo-rescan",
+                    target_name=f"媒体库健康扫描（{report.get('root') or root}）",
+                    summary=rescan_summary,
+                    detail=report,
+                    duration_ms=int(report.get("duration_ms") or 0),
+                )
+
+            if db is not None:
+                with db.begin_nested():
+                    _do_rescan(db)
+            else:
+                with session_scope() as wdb:
+                    _do_rescan(wdb)
             rescanned = True
         except Exception as exc:
             logger.warning("补齐 mediainfo 后自动重扫媒体库健康失败: %s", exc)
-            db.rollback()
 
     parts_msg: list[str] = []
     if not any_target_ok:
-        first_err = next((str(t.get("message") or "") for t in target_reports if not t.get("ok")), "无法连接 Emby")
+        first_err = next((str(t.get("message") or "") for t in target_reports if not t.get("ok")), "无法连接媒体库")
         msg = f"同步 MediaInfo 失败：{first_err}"
     elif dry_run:
         parts_msg.append(f"预计新建 {would_create} 项")
@@ -939,37 +1064,43 @@ def sync_mediainfo_from_emby(
     duration_ms = int((time.monotonic() - t0) * 1000)
     if not dry_run:
         try:
-            # 写入 strm_scrape 模块日志，避免污染 library_health 报告历史序列
-            operation_logs.write_operation_log(
-                db,
-                module="strm_scrape",
-                action="sync_mediainfo",
-                status="success" if any_target_ok else "failed",
-                trigger=trigger,
-                target_type="library_health",
-                target_id=str(root),
-                target_name=f"MediaInfo 同步 ({root})",
-                summary=msg,
-                detail={
-                    "total_strm": len(local_set),
-                    "matched_emby": len(handled_rels),
-                    "written": written,
-                    "created": created,
-                    "merged": merged_count,
-                    "skipped_existing": skipped_existing,
-                    "incomplete_existing": incomplete_existing,
-                    "unprobed_in_emby": len(unprobed_rels),
-                    "probed_count": probed_count,
-                    "probed_success": probed_success,
-                    "unmatched_strm": unmatched_strm,
-                    "rescanned": rescanned,
-                },
-                duration_ms=duration_ms,
-            )
-            db.commit()
+            def _write_sync_oplog(wdb: Session) -> None:
+                # 写入 strm_scrape 模块日志，避免污染 library_health 报告历史序列
+                operation_logs.write_operation_log(
+                    wdb,
+                    module="strm_scrape",
+                    action="sync_mediainfo",
+                    status="success" if any_target_ok else "failed",
+                    trigger=trigger,
+                    target_type="library_health",
+                    target_id=str(root),
+                    target_name=f"MediaInfo 同步 ({root})",
+                    summary=msg,
+                    detail={
+                        "total_strm": len(local_set),
+                        "matched_emby": len(handled_rels),
+                        "written": written,
+                        "created": created,
+                        "merged": merged_count,
+                        "skipped_existing": skipped_existing,
+                        "incomplete_existing": incomplete_existing,
+                        "unprobed_in_emby": len(unprobed_rels),
+                        "probed_count": probed_count,
+                        "probed_success": probed_success,
+                        "unmatched_strm": unmatched_strm,
+                        "rescanned": rescanned,
+                    },
+                    duration_ms=duration_ms,
+                )
+
+            if db is not None:
+                with db.begin_nested():
+                    _write_sync_oplog(db)
+            else:
+                with session_scope() as wdb:
+                    _write_sync_oplog(wdb)
         except Exception as exc:
             logger.debug("sync_mediainfo_from_emby write op_log failed: %s", exc)
-            db.rollback()
 
     return {
         "ok": any_target_ok,
@@ -1005,6 +1136,11 @@ def _emby_or_jellyfin_libraries(url: str, token: str, timeout: int) -> list[dict
         token=token,
         timeout=(min(8, timeout), timeout),
     )
+    status_code = int(getattr(resp, "status_code", 200) or 200)
+    if status_code in (401, 403):
+        # A-M2: 非管理员 Token 调 VirtualFolders 遇 401/403 降级返回 []，不中止整个目标
+        logger.debug("emby/jellyfin VirtualFolders HTTP %s, degrading locs=[]", status_code)
+        return []
     resp.raise_for_status()
     raw = resp.json()
     rows = raw if isinstance(raw, list) else (raw.get("Items") if isinstance(raw, dict) else [])
@@ -1164,36 +1300,97 @@ def _is_safe_full_rel_suffix(rel: str) -> bool:
     return False
 
 
+def _clean_media_search_title(raw_name: str) -> str:
+    """剥离目录/文件名中的 (2023) / {tmdb-...} / [...] 等标注，提取净片名供 Emby/Jellyfin SearchTerm 检索。"""
+    cleaned = _TITLE_NOISE_TAG_RE.sub(" ", str(raw_name or ""))
+    cleaned = re.sub(r"[\s._]+", " ", cleaned).strip(" -_.")
+    return cleaned
+
+
+def _match_rel_candidate(
+    rel_cand: str,
+    rel_set: set[str],
+    rel_lower_map: dict[str, list[str]],
+    *,
+    allow_safe_suffix: bool = False,
+) -> str | None:
+    cand = str(rel_cand or "").strip().replace("\\", "/").lstrip("/")
+    if not cand:
+        return None
+    if cand in rel_set:
+        return cand
+    ci_hits = rel_lower_map.get(cand.lower()) or []
+    if len(ci_hits) == 1:
+        return ci_hits[0]
+    if allow_safe_suffix and _is_safe_full_rel_suffix(cand):
+        suffix = "/" + cand.lower()
+        sub_hits = [r for r in rel_set if r.lower() == cand.lower() or r.lower().endswith(suffix)]
+        if len(sub_hits) == 1:
+            return sub_hits[0]
+    return None
+
+
 def _match_emby_path_to_changed_strm_strict(
     emby_path: str,
     locs: list[str],
     rel_set: set[str],
+    *,
+    strm_root_dir: str = "",
+    path_prefix: str = "",
+    strm_path_map: Any = None,
 ) -> str | None:
-    """M-8: 增量预探测严格路径匹配，彻底阻断跨剧 Season XX/S01E01.strm 或裸文件名侧车投毒。"""
+    """M-8 / A-M1: 增量预探测严格路径匹配，支持 strm_path_map 反向映射与子目录挂载唯一后缀匹配，彻底阻断跨剧投毒。"""
     norm = str(emby_path or "").replace("\\", "/")
     if not norm.lower().endswith(".strm"):
         return None
+    norm_low = norm.lower()
     rel_lower_map: dict[str, list[str]] = defaultdict(list)
     for rel in rel_set:
         rel_lower_map[rel.lower()].append(rel)
 
-    # 1) 去除 Emby/Jellyfin 媒体库根路径前缀后精确命中 rel_set
-    sorted_locs = sorted(
-        (str(loc or "").replace("\\", "/").rstrip("/") for loc in locs if str(loc or "").strip()),
-        key=len,
-        reverse=True,
-    )
+    strm_root_norm = str(strm_root_dir or "").replace("\\", "/").rstrip("/")
+    strm_root_low = strm_root_norm.lower()
+
+    # 0) 优先按 strm_path_map（容器 STRM 路径 => 媒体服务器路径）反向映射回 strm_root 相对路径
+    if strm_path_map:
+        from app.services.media_post.refresh import parse_strm_path_map
+
+        pairs = parse_strm_path_map(strm_path_map)
+        # 按目标前缀长度降序匹配
+        for src_local, dst_emby in sorted(pairs, key=lambda p: len(p[1]), reverse=True):
+            dst_norm = str(dst_emby or "").replace("\\", "/").rstrip("/")
+            src_norm = str(src_local or "").replace("\\", "/").rstrip("/")
+            if not dst_norm:
+                continue
+            dst_low = dst_norm.lower()
+            if norm_low.startswith(dst_low + "/"):
+                tail = norm[len(dst_norm) + 1 :]
+                mapped_local = f"{src_norm}/{tail}" if src_norm else f"/{tail}"
+                mapped_low = mapped_local.lower()
+                if strm_root_low and mapped_low.startswith(strm_root_low + "/"):
+                    rel_from_map = mapped_local[len(strm_root_norm) + 1 :]
+                    hit = _match_rel_candidate(rel_from_map, rel_set, rel_lower_map, allow_safe_suffix=True)
+                    if hit:
+                        return hit
+                hit = _match_rel_candidate(tail, rel_set, rel_lower_map, allow_safe_suffix=True)
+                if hit:
+                    return hit
+
+    # 1) 去除 Emby/Jellyfin 媒体库根路径或 path_prefix 前缀（兼容 Windows 路径大小写不敏感与子目录挂载）
+    all_prefixes: list[str] = [str(loc or "").replace("\\", "/").rstrip("/") for loc in locs if str(loc or "").strip()]
+    clean_prefix = str(path_prefix or "").replace("\\", "/").rstrip("/")
+    if clean_prefix and clean_prefix not in all_prefixes:
+        all_prefixes.append(clean_prefix)
+    sorted_locs = sorted(all_prefixes, key=len, reverse=True)
     for loc_norm in sorted_locs:
-        if loc_norm and norm.startswith(loc_norm + "/"):
-            rel = norm[len(loc_norm) + 1 :]
-            if rel in rel_set:
-                return rel
-            ci_hits = rel_lower_map.get(rel.lower()) or []
-            if len(ci_hits) == 1:
-                return ci_hits[0]
+        loc_low = loc_norm.lower()
+        if loc_low and norm_low.startswith(loc_low + "/"):
+            rel_from_loc = norm[len(loc_norm) + 1 :]
+            hit = _match_rel_candidate(rel_from_loc, rel_set, rel_lower_map, allow_safe_suffix=True)
+            if hit:
+                return hit
 
     # 2) 容器挂载前缀不同时，仅允许完整匹配含剧名/影片目录在内的 rel 路径段（严禁退化到 basename_idx / parent_name_idx）
-    norm_low = norm.lower()
     matched_cands: list[str] = []
     for rel in rel_set:
         if not _is_safe_full_rel_suffix(rel):
@@ -1211,6 +1408,38 @@ def _match_emby_path_to_changed_strm_strict(
     return None
 
 
+def _derive_phase2_lookup_targets(remaining_rels: list[str]) -> list[tuple[bool, str]]:
+    """为阶段 1 未命中的老/原地替换条目提取去重后的 (is_series, clean_title) 检索目标。"""
+    targets: list[tuple[bool, str]] = []
+    seen: set[tuple[bool, str]] = set()
+    for rel in remaining_rels:
+        parts = [p for p in str(rel or "").split("/") if p]
+        if not parts:
+            continue
+        filename = parts[-1]
+        is_series = False
+        raw_title = ""
+        if len(parts) >= 3 and _GENERIC_SEASON_DIR_RE.match(parts[-2]):
+            is_series = True
+            raw_title = parts[-3]
+        elif len(parts) >= 2 and _EPISODE_FILE_RE.search(Path(filename).stem):
+            is_series = True
+            raw_title = parts[-3] if (len(parts) >= 3 and _GENERIC_SEASON_DIR_RE.match(parts[-2])) else parts[-2]
+        elif len(parts) >= 2:
+            raw_title = parts[-2]
+        else:
+            raw_title = Path(filename).stem
+        clean = _clean_media_search_title(raw_title)
+        if not clean:
+            continue
+        key = (is_series, clean.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        targets.append((is_series, clean))
+    return targets
+
+
 def _find_emby_items_locally(
     url: str,
     token: str,
@@ -1219,47 +1448,153 @@ def _find_emby_items_locally(
     locations: list[str],
     timeout: int,
     max_queries: int = 15,
+    user_id: str | None = None,
+    strm_root_dir: str = "",
+    path_prefix: str = "",
+    strm_path_map: Any = None,
+    cancel_event: threading.Event | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
-    """按变更父目录局部查询 Emby/Jellyfin 条目（严禁全库分页拉取 2 万条；严禁退化到 Season/basename 跨剧投毒）。"""
+    """B-1 两阶段局部检索 Emby/Jellyfin 条目：
+    阶段 1 先查最近入库 100 条（无 SearchTerm，不受剧集名『第 1 集』或年份标注影响）；
+    阶段 2 仅对未命中条目剥离年份/标签后按 Movie 或 Series->ParentId(Episode) 回退检索。
+    """
     rel_set = set(changed_rels)
     matched: list[tuple[str, dict[str, Any]]] = []
     matched_rels: set[str] = set()
-    terms = _derive_local_search_terms(changed_rels, max_terms=max_queries)
+    if not rel_set:
+        return matched
 
-    for term in terms:
-        if len(matched_rels) >= len(rel_set):
-            break
-        resp = _emby_or_jellyfin_request(
-            "GET",
-            url,
-            "/Items",
-            token=token,
-            params={
-                "Recursive": "true",
-                "IncludeItemTypes": _ITEM_TYPES,
-                "Fields": "Path,MediaSources,MediaStreams",
-                "EnableImages": "false",
-                "SortBy": "DateCreated",
-                "SortOrder": "Descending",
-                "SearchTerm": term,
-                "Limit": 60,
-            },
-            timeout=(min(8, timeout), timeout),
-        )
-        resp.raise_for_status()
-        raw = resp.json() if resp.text else {}
-        rows = raw.get("Items") if isinstance(raw, dict) else []
+    items_path = f"/Users/{user_id}/Items" if user_id else "/Items"
+
+    def _consume_rows(rows: Any) -> None:
         for item in rows or []:
             if not isinstance(item, dict):
                 continue
             emby_path = text(item.get("Path"))
             if not emby_path:
                 continue
-            rel = _match_emby_path_to_changed_strm_strict(emby_path, locations, rel_set)
+            rel = _match_emby_path_to_changed_strm_strict(
+                emby_path,
+                locations,
+                rel_set,
+                strm_root_dir=strm_root_dir,
+                path_prefix=path_prefix,
+                strm_path_map=strm_path_map,
+            )
             if not rel or rel in matched_rels:
                 continue
             matched_rels.add(rel)
             matched.append((rel, item))
+
+    if cancel_event is not None and cancel_event.is_set():
+        return matched
+
+    # 阶段 1（主路径）：单次 O(1) 最近入库 Top-100 索引查询（不带 SearchTerm）
+    resp1 = _emby_or_jellyfin_request(
+        "GET",
+        url,
+        items_path,
+        token=token,
+        params={
+            "Recursive": "true",
+            "IncludeItemTypes": _ITEM_TYPES,
+            "Fields": "Path,MediaSources,MediaStreams",
+            "EnableImages": "false",
+            "SortBy": "DateCreated",
+            "SortOrder": "Descending",
+            "Limit": 100,
+        },
+        timeout=(min(8, timeout), timeout),
+    )
+    resp1.raise_for_status()
+    raw1 = resp1.json() if resp1.text else {}
+    _consume_rows(raw1.get("Items") if isinstance(raw1, dict) else [])
+    if len(matched_rels) >= len(rel_set):
+        return matched
+
+    # 阶段 2（回退）：仅对阶段 1 未命中的老/原地替换条目按净片名回退检索
+    remaining = [r for r in changed_rels if r not in matched_rels]
+    lookup_targets = _derive_phase2_lookup_targets(remaining)
+    queries_used = 0
+    query_cap = max(1, int(max_queries or 15))
+
+    for is_series, clean_title in lookup_targets:
+        if len(matched_rels) >= len(rel_set) or queries_used >= query_cap:
+            break
+        if cancel_event is not None and cancel_event.is_set():
+            break
+
+        if is_series:
+            queries_used += 1
+            r_ser = _emby_or_jellyfin_request(
+                "GET",
+                url,
+                items_path,
+                token=token,
+                params={
+                    "Recursive": "true",
+                    "IncludeItemTypes": "Series",
+                    "EnableImages": "false",
+                    "SearchTerm": clean_title,
+                    "Limit": 20,
+                },
+                timeout=(min(8, timeout), timeout),
+            )
+            r_ser.raise_for_status()
+            raw_ser = r_ser.json() if r_ser.text else {}
+            series_rows = raw_ser.get("Items") if isinstance(raw_ser, dict) else []
+            for ser in (series_rows or [])[:3]:
+                if len(matched_rels) >= len(rel_set) or queries_used >= query_cap:
+                    break
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                if not isinstance(ser, dict):
+                    continue
+                series_id = text(ser.get("Id"))
+                if not series_id:
+                    continue
+                queries_used += 1
+                r_eps = _emby_or_jellyfin_request(
+                    "GET",
+                    url,
+                    items_path,
+                    token=token,
+                    params={
+                        "ParentId": series_id,
+                        "Recursive": "true",
+                        "IncludeItemTypes": "Episode",
+                        "Fields": "Path,MediaSources,MediaStreams",
+                        "EnableImages": "false",
+                        "Limit": 200,
+                    },
+                    timeout=(min(8, timeout), timeout),
+                )
+                r_eps.raise_for_status()
+                raw_eps = r_eps.json() if r_eps.text else {}
+                _consume_rows(raw_eps.get("Items") if isinstance(raw_eps, dict) else [])
+        else:
+            queries_used += 1
+            r_mov = _emby_or_jellyfin_request(
+                "GET",
+                url,
+                items_path,
+                token=token,
+                params={
+                    "Recursive": "true",
+                    "IncludeItemTypes": "Movie",
+                    "Fields": "Path,MediaSources,MediaStreams",
+                    "EnableImages": "false",
+                    "SortBy": "DateCreated",
+                    "SortOrder": "Descending",
+                    "SearchTerm": clean_title,
+                    "Limit": 30,
+                },
+                timeout=(min(8, timeout), timeout),
+            )
+            r_mov.raise_for_status()
+            raw_mov = r_mov.json() if r_mov.text else {}
+            _consume_rows(raw_mov.get("Items") if isinstance(raw_mov, dict) else [])
+
     return matched
 
 
@@ -1300,16 +1635,20 @@ def preprobe_recent_strm_items(
             .scalars()
             .all()
         )
-        t_snap = [
-            {
-                "id": int(t.id),
-                "kind": str(t.kind or "emby").strip().lower(),
-                "name": text(t.name) or f"{t.kind}-{t.id}",
-                "url": text(t.url).rstrip("/"),
-                "token": text(t.token),
-            }
-            for t in rows
-        ]
+        t_snap = []
+        for t in rows:
+            extra = _parse_target_extra_config(t)
+            t_snap.append(
+                {
+                    "id": int(t.id),
+                    "kind": str(t.kind or "emby").strip().lower(),
+                    "name": text(t.name) or f"{t.kind}-{t.id}",
+                    "url": text(t.url).rstrip("/"),
+                    "token": text(t.token),
+                    "path_prefix": text(getattr(t, "path_prefix", "")),
+                    "strm_path_map": extra.get("strm_path_map"),
+                }
+            )
         return p_cfg, eff_root, t_snap
 
     if db is not None:
@@ -1427,7 +1766,21 @@ def preprobe_recent_strm_items(
     synced_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     cancelled_midway = False
 
-    with _PREPROBE_LOCK:
+    acquired_lock = False
+    while not acquired_lock:
+        if cancel_event is not None and cancel_event.is_set():
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": "cancelled",
+                "probed": 0,
+                "probed_success": 0,
+                "sidecars_written": 0,
+                "targets": [],
+            }
+        acquired_lock = _PREPROBE_LOCK.acquire(timeout=0.5)
+
+    try:
         with drive_op_priority(PRIORITY_BACKGROUND):
             for tgt in targets_snap:
                 if cancel_event is not None and cancel_event.is_set():
@@ -1451,6 +1804,8 @@ def preprobe_recent_strm_items(
                     target_reports.append(t_rep)
                     continue
 
+                admin_uid: str | None = None
+                admin_err: str = ""
                 try:
                     validate_outbound_url(url)
                     libs = _emby_or_jellyfin_libraries(url, token, timeout)
@@ -1460,6 +1815,12 @@ def preprobe_recent_strm_items(
                             cleaned = str(loc or "").rstrip("/")
                             if cleaned and cleaned not in locs:
                                 locs.append(cleaned)
+                    try:
+                        admin_uid = _emby_pick_admin_user_id(url, token, timeout)
+                    except Exception as uid_exc:
+                        admin_err = mask_secrets(str(uid_exc))[:140]
+                        logger.warning("preprobe pick user failed target=%s err=%s", tgt["name"], admin_err)
+                        admin_uid = None
                     matched_items = _find_emby_items_locally(
                         url,
                         token,
@@ -1467,6 +1828,11 @@ def preprobe_recent_strm_items(
                         locations=locs,
                         timeout=timeout,
                         max_queries=max_batch,
+                        user_id=admin_uid,
+                        strm_root_dir=eff_root_str,
+                        path_prefix=tgt.get("path_prefix") or "",
+                        strm_path_map=tgt.get("strm_path_map"),
+                        cancel_event=cancel_event,
                     )
                 except Exception as exc:
                     t_rep.update({"ok": False, "message": f"局部检索失败：{mask_secrets(str(exc))[:140]}"})
@@ -1474,8 +1840,8 @@ def preprobe_recent_strm_items(
                     continue
 
                 t_rep["matched"] = len(matched_items)
-                admin_uid: str | None = None
-                admin_loaded = False
+                consecutive_net_errors = 0
+                aborted_reason = ""
 
                 for rel, item in matched_items:
                     if cancel_event is not None and cancel_event.is_set():
@@ -1493,19 +1859,18 @@ def preprobe_recent_strm_items(
                     strm_file = strm_root / rel
 
                     if needs_probe:
-                        if not admin_loaded:
-                            admin_loaded = True
-                            try:
-                                admin_uid = _emby_pick_admin_user_id(url, token, timeout)
-                            except Exception as exc:
-                                logger.debug("preprobe pick user failed target=%s err=%s", tgt["name"], mask_secrets(str(exc)))
-                                admin_uid = None
                         if not admin_uid:
-                            continue
+                            aborted_reason = (
+                                f"无法获取媒体库用户 ID，中止预探测{('：' + admin_err) if admin_err else ''}"
+                            )
+                            t_rep["ok"] = False
+                            logger.warning("preprobe aborted target=%s reason=%s", tgt["name"], aborted_reason)
+                            break
 
                         drive_key = _detect_strm_drive_key(strm_file)
                         step_interval = interval_115 if drive_key == "115" else interval_other
-                        if t_rep["probed"] > 0 and not eff_skip_sleep:
+                        # 跨多目标共享 115 / 网盘节流判定，避免双目标同时打爆同一网盘
+                        if probed_total > 0 and not eff_skip_sleep:
                             if cancel_event is not None:
                                 if cancel_event.wait(step_interval):
                                     cancelled_midway = True
@@ -1517,13 +1882,47 @@ def preprobe_recent_strm_items(
                         t_rep["probed"] += 1
                         try:
                             probed_sources = _emby_probe_item_media_sources(url, token, admin_uid, item_id, timeout)
+                            consecutive_net_errors = 0
                             probed_mi = _extract_emby_mediainfo(item, media_sources_override=probed_sources)
-                            if probed_mi is not None:
+                            if probed_mi is not None and (mi is None or _try_float_pos(probed_mi.get("bit_rate")) is not None):
                                 mi = probed_mi
                                 probed_success += 1
                                 t_rep["probed_success"] += 1
+                        except requests.HTTPError as http_exc:
+                            resp_obj = getattr(http_exc, "response", None)
+                            http_status = int(getattr(resp_obj, "status_code", 0) or 0)
+                            masked_err = mask_secrets(str(http_exc))[:140]
+                            logger.warning(
+                                "preprobe PlaybackInfo HTTP error target=%s item=%s status=%s err=%s",
+                                tgt["name"],
+                                item_id,
+                                http_status,
+                                masked_err,
+                            )
+                            if http_status in (401, 403, 429):
+                                t_rep["ok"] = False
+                                aborted_reason = f"PlaybackInfo 返回 HTTP {http_status}，已熔断中止"
+                                break
+                            consecutive_net_errors += 1
+                            if consecutive_net_errors >= 2:
+                                t_rep["ok"] = False
+                                aborted_reason = f"PlaybackInfo 连续 {consecutive_net_errors} 次异常，已熔断中止"
+                                break
+                            continue
                         except Exception as exc:
-                            logger.debug("preprobe PlaybackInfo failed target=%s item=%s err=%s", tgt["name"], item_id, mask_secrets(str(exc)))
+                            masked_err = mask_secrets(str(exc))[:140]
+                            consecutive_net_errors += 1
+                            logger.warning(
+                                "preprobe PlaybackInfo failed target=%s item=%s consecutive=%d err=%s",
+                                tgt["name"],
+                                item_id,
+                                consecutive_net_errors,
+                                masked_err,
+                            )
+                            if consecutive_net_errors >= 2:
+                                t_rep["ok"] = False
+                                aborted_reason = f"PlaybackInfo 连续 {consecutive_net_errors} 次超时/网络异常，已熔断中止"
+                                break
                             continue
 
                     if write_sidecar and mi is not None and strm_file.exists():
@@ -1531,15 +1930,29 @@ def preprobe_recent_strm_items(
                         if len(sidecar_path.name.encode("utf-8")) > _NAME_MAX_BYTES:
                             logger.debug("preprobe sidecar name exceeds %d bytes, skipped: %s", _NAME_MAX_BYTES, sidecar_path.name[:80])
                             continue
+                        if sidecar_path.is_symlink():
+                            logger.debug("preprobe skip symlink sidecar path=%s", sidecar_path)
+                            continue
                         existing_dict: dict[str, Any] | None = None
                         existing_complete = False
+                        strm_newer = False
                         if sidecar_path.exists():
-                            existing_dict, existing_complete = _inspect_existing_sidecar(sidecar_path)
-                        if not existing_complete:
+                            try:
+                                strm_newer = strm_file.stat().st_mtime > sidecar_path.stat().st_mtime
+                            except OSError as st_exc:
+                                logger.debug("preprobe compare mtime skipped path=%s err=%s", sidecar_path, st_exc)
+                            existing_dict, existing_complete = _inspect_existing_sidecar(
+                                sidecar_path,
+                                strm_root_resolved=strm_root_resolved,
+                            )
+                        if (not existing_complete) or strm_newer:
                             mi["target_name"] = tgt["name"]
                             mi["item_id"] = item_id
                             mi["synced_at"] = synced_at
-                            if existing_dict is not None:
+                            if strm_newer:
+                                final_payload = mi
+                                should_write = True
+                            elif existing_dict is not None:
                                 final_payload, filled = _merge_mediainfo_fields(existing_dict, mi)
                                 should_write = bool(filled)
                             else:
@@ -1553,11 +1966,17 @@ def preprobe_recent_strm_items(
                                 except Exception as exc:
                                     logger.debug("preprobe write sidecar skipped path=%s err=%s", sidecar_path, mask_secrets(str(exc)))
 
-                t_rep["message"] = (
+                if t_rep["probed"] > 0 and t_rep["probed_success"] == 0:
+                    t_rep["ok"] = False
+
+                base_msg = (
                     f"局部匹配 {t_rep['matched']} 项，预探测 {t_rep['probed_success']}/{t_rep['probed']} 项，"
                     f"落盘侧车 {t_rep['sidecars_written']} 项"
                 )
+                t_rep["message"] = f"{aborted_reason}（{base_msg}）" if aborted_reason else base_msg
                 target_reports.append(t_rep)
+    finally:
+        _PREPROBE_LOCK.release()
 
     if cancelled_midway and not target_reports:
         return {

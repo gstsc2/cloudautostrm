@@ -345,6 +345,7 @@ class PostIngestPipeline:
             name=f"入库后处理:{key_str}",
             max_concurrency=1,
             stoppable=False,
+            cancel_event=self._shutdown_event,
         )
 
     def _on_debounce_fire(self, key: tuple[str, int], expected_token: int) -> None:
@@ -381,7 +382,7 @@ class PostIngestPipeline:
         results: list[dict[str, Any]] = []
         for b in popped:
             if sync:
-                results.append(self._execute_dag(b))
+                results.append(self._execute_dag(b, sync_mode=True))
             else:
                 snap = self._submit_batch(b)
                 results.append(
@@ -396,7 +397,7 @@ class PostIngestPipeline:
 
     def run_sync(self, req: PostIngestRequest, db: Session | None = None) -> dict[str, Any]:
         batch = self._build_batch_from_request(req)
-        return self._execute_dag(batch, db=db)
+        return self._execute_dag(batch, db=db, sync_mode=True)
 
     def _execute_dag(
         self,
@@ -404,6 +405,7 @@ class PostIngestPipeline:
         *,
         db: Session | None = None,
         ctx: Any = None,
+        sync_mode: bool = False,
     ) -> dict[str, Any]:
         run_id = uuid.uuid4().hex[:12]
         key_str = f"{batch.storage_kind}:{batch.account_id}"
@@ -436,7 +438,30 @@ class PostIngestPipeline:
         cas_submitted = False
         prewarm_warmed = 0
 
+        def _is_cancelled() -> bool:
+            return self._shutdown_event.is_set() or bool(ctx is not None and ctx.cancelled)
+
         try:
+            if _is_cancelled():
+                return {
+                    "ok": True,
+                    "cancelled": True,
+                    "run_id": run_id,
+                    "key": key_str,
+                    "trigger": primary_trigger,
+                    "duration_ms": 0,
+                    "stages": stage_statuses,
+                    "errors": stage_errors,
+                    "strm_rebuilt": False,
+                    "scrape_pruned": 0,
+                    "sidecar_mirrored": False,
+                    "nfo_backfilled": False,
+                    "media_refreshed": False,
+                    "mediainfo_preprobed": 0,
+                    "cas_submitted": False,
+                    "prewarm_warmed": 0,
+                }
+
             # ------------------------------------------------------------------
             # Stage 1: STRM (cache_freshness flush + pre-refresh + STRM + prune)
             # ------------------------------------------------------------------
@@ -580,52 +605,55 @@ class PostIngestPipeline:
             with self._lock:
                 self._running_stage = "sidecar"
             try:
-                if ctx is not None:
-                    ctx.update(stage="sidecar", message=f"Stage 2/6 Sidecar ({key_str})")
-                mirror_targets = changed_dirs_set | sidecar_dirty_set
-                if batch.want_sidecar and (mirror_targets or batch.sidecar_full_library):
-                    from app.services import dl302_strm
-                    from app.services.dl302_strm_parts import sidecar_mirror
+                if _is_cancelled():
+                    stage_statuses["sidecar"] = "skipped"
+                else:
+                    if ctx is not None:
+                        ctx.update(stage="sidecar", message=f"Stage 2/6 Sidecar ({key_str})")
+                    mirror_targets = changed_dirs_set | sidecar_dirty_set
+                    if batch.want_sidecar and (mirror_targets or batch.sidecar_full_library):
+                        from app.services import dl302_strm
+                        from app.services.dl302_strm_parts import sidecar_mirror
 
-                    with self._stage_db(db) as wdb:
-                        cfg = dl302_strm.load_effective_strm_config(wdb)
-                        eff_root_dir = str(batch.root_dir or cfg.get("strm_root_dir") or eff_root_dir).strip() or "/strm"
-                        mirror_enabled = bool(cfg.get("strm_mirror_sidecars"))
-                        sc_categories = cfg.get("strm_sidecar_categories") or ["subtitle", "nfo", "artwork"]
-                        sc_max_files = max(10, min(2000, int(cfg.get("strm_sidecar_max_files") or 200)))
-                        sc_overwrite = bool(cfg.get("strm_sidecar_overwrite_existing"))
+                        with self._stage_db(db) as wdb:
+                            cfg = dl302_strm.load_effective_strm_config(wdb)
+                            eff_root_dir = str(batch.root_dir or cfg.get("strm_root_dir") or eff_root_dir).strip() or "/strm"
+                            mirror_enabled = bool(cfg.get("strm_mirror_sidecars"))
+                            sc_categories = cfg.get("strm_sidecar_categories") or ["subtitle", "nfo", "artwork"]
+                            sc_max_files = max(10, min(2000, int(cfg.get("strm_sidecar_max_files") or 200)))
+                            sc_overwrite = bool(cfg.get("strm_sidecar_overwrite_existing"))
 
-                    if mirror_enabled:
-                        sc_res = sidecar_mirror.run_sidecar_mirror_once(
-                            root_dir=eff_root_dir,
-                            dirty_dirs=None if batch.sidecar_full_library else mirror_targets,
-                            account_id=batch.account_id if batch.account_id > 0 else None,
-                            max_files=sc_max_files,
-                            trigger=f"post_ingest:{primary_trigger}",
-                            dry_run=False,
-                            db=db,
-                            categories=sc_categories,
-                            overwrite_existing=sc_overwrite,
-                        )
-                        if isinstance(sc_res, dict):
-                            for md in sc_res.get("mirrored_dirs") or ():
-                                nd = _norm_rel_dir(md)
-                                if nd:
-                                    changed_dirs_set.add(nd)
-                            if sc_res.get("ok") is False:
-                                stage_statuses["sidecar"] = "failed"
-                                stage_errors["sidecar"] = str(
-                                    sc_res.get("message") or "; ".join(sc_res.get("errors") or []) or "sidecar mirror failed"
-                                )[:300]
+                        if mirror_enabled:
+                            sc_res = sidecar_mirror.run_sidecar_mirror_once(
+                                root_dir=eff_root_dir,
+                                dirty_dirs=None if batch.sidecar_full_library else mirror_targets,
+                                account_id=batch.account_id if batch.account_id > 0 else None,
+                                max_files=sc_max_files,
+                                trigger=f"post_ingest:{primary_trigger}",
+                                dry_run=False,
+                                db=db,
+                                categories=sc_categories,
+                                overwrite_existing=sc_overwrite,
+                            )
+                            if isinstance(sc_res, dict):
+                                for md in sc_res.get("mirrored_dirs") or ():
+                                    nd = _norm_rel_dir(md)
+                                    if nd:
+                                        changed_dirs_set.add(nd)
+                                if sc_res.get("ok") is False:
+                                    stage_statuses["sidecar"] = "failed"
+                                    stage_errors["sidecar"] = str(
+                                        sc_res.get("message") or "; ".join(sc_res.get("errors") or []) or "sidecar mirror failed"
+                                    )[:300]
+                                else:
+                                    sidecar_mirrored = int(sc_res.get("mirrored_files") or 0) > 0
+                                    stage_statuses["sidecar"] = "ok"
                             else:
-                                sidecar_mirrored = int(sc_res.get("mirrored_files") or 0) > 0
                                 stage_statuses["sidecar"] = "ok"
                         else:
-                            stage_statuses["sidecar"] = "ok"
+                            stage_statuses["sidecar"] = "skipped"
                     else:
                         stage_statuses["sidecar"] = "skipped"
-                else:
-                    stage_statuses["sidecar"] = "skipped"
             except Exception as exc:
                 stage_statuses["sidecar"] = "failed"
                 stage_errors["sidecar"] = str(exc)[:300]
@@ -640,27 +668,30 @@ class PostIngestPipeline:
             with self._lock:
                 self._running_stage = "nfo"
             try:
-                if ctx is not None:
-                    ctx.update(stage="nfo", message=f"Stage 3/6 NFO ({key_str})")
-                explicit_nfo_only = batch.want_nfo and (not batch.want_strm) and (not batch.want_sidecar)
-                should_run_nfo = batch.want_nfo and (has_strm_writes or bool(changed_dirs_set) or explicit_nfo_only)
-                if should_run_nfo:
-                    from app.services.media_post import nfo as media_nfo
-
-                    nfo_res = media_nfo.run_strm_nfo_backfill_sync(
-                        trigger=f"post_ingest:{primary_trigger}",
-                        db=db,
-                    )
-                    if isinstance(nfo_res, dict) and nfo_res.get("skipped"):
-                        stage_statuses["nfo"] = "skipped"
-                    elif isinstance(nfo_res, dict) and nfo_res.get("ok") is False:
-                        stage_statuses["nfo"] = "failed"
-                        stage_errors["nfo"] = str(nfo_res.get("message") or "nfo backfill failed")[:300]
-                    else:
-                        nfo_backfilled = True
-                        stage_statuses["nfo"] = "ok"
-                else:
+                if _is_cancelled():
                     stage_statuses["nfo"] = "skipped"
+                else:
+                    if ctx is not None:
+                        ctx.update(stage="nfo", message=f"Stage 3/6 NFO ({key_str})")
+                    explicit_nfo_only = batch.want_nfo and (not batch.want_strm) and (not batch.want_sidecar)
+                    should_run_nfo = batch.want_nfo and (has_strm_writes or bool(changed_dirs_set) or explicit_nfo_only)
+                    if should_run_nfo:
+                        from app.services.media_post import nfo as media_nfo
+
+                        nfo_res = media_nfo.run_strm_nfo_backfill_sync(
+                            trigger=f"post_ingest:{primary_trigger}",
+                            db=db,
+                        )
+                        if isinstance(nfo_res, dict) and nfo_res.get("skipped"):
+                            stage_statuses["nfo"] = "skipped"
+                        elif isinstance(nfo_res, dict) and nfo_res.get("ok") is False:
+                            stage_statuses["nfo"] = "failed"
+                            stage_errors["nfo"] = str(nfo_res.get("message") or "nfo backfill failed")[:300]
+                        else:
+                            nfo_backfilled = True
+                            stage_statuses["nfo"] = "ok"
+                    else:
+                        stage_statuses["nfo"] = "skipped"
             except Exception as exc:
                 stage_statuses["nfo"] = "failed"
                 stage_errors["nfo"] = str(exc)[:300]
@@ -675,9 +706,11 @@ class PostIngestPipeline:
             with self._lock:
                 self._running_stage = "media_refresh"
             try:
-                if ctx is not None:
-                    ctx.update(stage="media_refresh", message=f"Stage 4/6 MediaRefresh ({key_str})")
-                if batch.want_media_refresh:
+                if _is_cancelled():
+                    stage_statuses["media_refresh"] = "skipped"
+                elif batch.want_media_refresh:
+                    if ctx is not None:
+                        ctx.update(stage="media_refresh", message=f"Stage 4/6 MediaRefresh ({key_str})")
                     from app.services import dl302_strm
                     from app.services.dl302_strm_parts import media_refresh as strm_media_refresh
                     from app.services.media_post.refresh import refresh_all_enabled
@@ -740,9 +773,11 @@ class PostIngestPipeline:
             with self._lock:
                 self._running_stage = "cas"
             try:
-                if ctx is not None:
-                    ctx.update(stage="cas", message=f"Stage 5/7 CAS ({key_str})")
-                if batch.want_cas and batch.account_id > 0 and (batch.changed_paths or batch.cas_file_paths):
+                if _is_cancelled():
+                    stage_statuses["cas"] = "skipped"
+                elif batch.want_cas and batch.account_id > 0 and (batch.changed_paths or batch.cas_file_paths):
+                    if ctx is not None:
+                        ctx.update(stage="cas", message=f"Stage 5/7 CAS ({key_str})")
                     from app.services import cas_automation
 
                     cas_res = cas_automation.enqueue_cas_auto_paths_from_pipeline(
@@ -775,9 +810,11 @@ class PostIngestPipeline:
             with self._lock:
                 self._running_stage = "prewarm"
             try:
-                if ctx is not None:
-                    ctx.update(stage="prewarm", message=f"Stage 6/7 Prewarm ({key_str})")
-                if batch.want_prewarm and prewarm_urls:
+                if _is_cancelled():
+                    stage_statuses["prewarm"] = "skipped"
+                elif batch.want_prewarm and prewarm_urls:
+                    if ctx is not None:
+                        ctx.update(stage="prewarm", message=f"Stage 6/7 Prewarm ({key_str})")
                     from app.services import dl2_redirect as _dl2
                     from app.services.dl2_redirect_parts.prewarm import (
                         extract_dl2_prewarm_targets,
@@ -828,7 +865,7 @@ class PostIngestPipeline:
                 stage_ms["prewarm"] = max(0, int((time.monotonic() - st_mono) * 1000))
 
             # ------------------------------------------------------------------
-            # Stage 7: Incremental MediaInfo Preprobe (Emby + Jellyfin, 后置于 cas/prewarm 防堵热链预热)
+            # Stage 7: Incremental MediaInfo Preprobe (解耦至独立命名空间 mediainfo_preprobe，绝不堵死 post_ingest 单并发槽)
             # ------------------------------------------------------------------
             st_mono = time.monotonic()
             with self._lock:
@@ -837,7 +874,7 @@ class PostIngestPipeline:
                 if ctx is not None:
                     ctx.update(stage="mediainfo_preprobe", message=f"Stage 7/7 MediaInfo Preprobe ({key_str})")
                 if (
-                    not self._shutdown_event.is_set()
+                    not _is_cancelled()
                     and batch.want_mediainfo_preprobe
                     and has_strm_writes
                     and (changed_strm_paths_list or changed_dirs_set)
@@ -845,7 +882,7 @@ class PostIngestPipeline:
                     from app.services import mediainfo_sync
 
                     probe_kw: dict[str, Any] = {
-                        "changed_strm_paths": changed_strm_paths_list or None,
+                        "changed_strm_paths": list(changed_strm_paths_list) or None,
                         "changed_dirs": sorted(changed_dirs_set) if changed_dirs_set else None,
                         "changed_count": max(changed_strm_count, len(changed_strm_paths_list)),
                         "strm_root_dir": eff_root_dir,
@@ -854,17 +891,36 @@ class PostIngestPipeline:
                     probe_sig = inspect.signature(mediainfo_sync.preprobe_recent_strm_items)
                     if "cancel_event" in probe_sig.parameters:
                         probe_kw["cancel_event"] = self._shutdown_event
-                    probe_res = mediainfo_sync.preprobe_recent_strm_items(db, **probe_kw)
-                    if isinstance(probe_res, dict) and probe_res.get("skipped"):
-                        stage_statuses["mediainfo_preprobe"] = "skipped"
-                    elif isinstance(probe_res, dict) and probe_res.get("ok") is False:
-                        stage_statuses["mediainfo_preprobe"] = "failed"
-                        stage_errors["mediainfo_preprobe"] = str(
-                            probe_res.get("message") or "mediainfo preprobe failed"
-                        )[:300]
+
+                    if db is not None or sync_mode:
+                        probe_res = mediainfo_sync.preprobe_recent_strm_items(db, **probe_kw)
+                        if isinstance(probe_res, dict) and probe_res.get("skipped"):
+                            stage_statuses["mediainfo_preprobe"] = "skipped"
+                        elif isinstance(probe_res, dict) and probe_res.get("ok") is False:
+                            stage_statuses["mediainfo_preprobe"] = "failed"
+                            stage_errors["mediainfo_preprobe"] = str(
+                                probe_res.get("message") or "mediainfo preprobe failed"
+                            )[:300]
+                        else:
+                            mediainfo_preprobed = int((probe_res or {}).get("probed_success") or 0)
+                            stage_statuses["mediainfo_preprobe"] = "ok"
                     else:
-                        mediainfo_preprobed = int((probe_res or {}).get("probed_success") or 0)
-                        stage_statuses["mediainfo_preprobe"] = "ok"
+                        def _run_preprobe_job(job_ctx: Any) -> dict[str, Any]:
+                            if self._shutdown_event.is_set() or (job_ctx is not None and job_ctx.cancelled):
+                                return {"ok": True, "skipped": True, "reason": "cancelled"}
+                            return mediainfo_sync.preprobe_recent_strm_items(None, **probe_kw)
+
+                        background_job_manager.submit(
+                            "mediainfo_preprobe",
+                            _run_preprobe_job,
+                            name=f"MediaInfo 预探测:{key_str}",
+                            max_concurrency=1,
+                            stoppable=True,
+                            priority="low",
+                            namespace_label="MediaInfo 预探测",
+                            cancel_event=self._shutdown_event,
+                        )
+                        stage_statuses["mediainfo_preprobe"] = "queued"
                 else:
                     stage_statuses["mediainfo_preprobe"] = "skipped"
             except Exception as exc:

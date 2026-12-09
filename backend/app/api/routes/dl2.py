@@ -529,6 +529,7 @@ def get_dl2_stats(db: Session = Depends(get_db)) -> dict[str, Any]:
 class Dl2InternalSyncIn(BaseModel):
     reload_reverse_proxy: bool = False
     clear_dl2_cache: bool = False
+    clear_head_cache: bool = False
     accel_only: bool = False
     account_id: int | None = None
     drive_type: str | None = None
@@ -582,6 +583,7 @@ def post_dl2_internal_sync(payload: Dl2InternalSyncIn, request: Request) -> dict
     return apply_local_playback_invalidation(
         reload_reverse_proxy=bool(payload.reload_reverse_proxy),
         clear_dl2_cache=bool(payload.clear_dl2_cache),
+        clear_head_cache=bool(payload.clear_head_cache),
         accel_only=bool(payload.accel_only),
         account_id=payload.account_id,
         drive_type=payload.drive_type,
