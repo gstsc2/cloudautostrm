@@ -4,6 +4,7 @@ UC网盘适配器
 基于夸克网盘适配器模板（同属阿里系，API结构类似）
 """
 import hashlib
+import html
 import os
 import re
 import time
@@ -894,6 +895,23 @@ class UCAdapter(BaseCloudDriveAdapter):
 
         return {}
 
+    @staticmethod
+    def _unescape_file_name(raw: Any) -> str:
+        text = str(raw or "")
+        if "&" in text:
+            return html.unescape(text)
+        return text
+
+    @classmethod
+    def _normalize_item_file_name(cls, item: Any) -> Any:
+        if isinstance(item, dict):
+            raw_name = item.get("file_name")
+            if isinstance(raw_name, str) and "&" in raw_name:
+                copied = dict(item)
+                copied["file_name"] = html.unescape(raw_name)
+                return copied
+        return item
+
     def get_stoken(self, pwd_id: str, passcode: str = "") -> Dict:
         """获取分享令牌"""
         url = f"{self.BASE_URL}/1/clouddrive/share/sharepage/token"
@@ -948,7 +966,7 @@ class UCAdapter(BaseCloudDriveAdapter):
                 
                 file_list = result.get("data", {}).get("list", [])
                 if file_list:
-                    list_merge.extend(file_list)
+                    list_merge.extend(self._normalize_item_file_name(it) for it in file_list)
                     page += 1
                 else:
                     break
@@ -1015,7 +1033,7 @@ class UCAdapter(BaseCloudDriveAdapter):
                         continue
                     if fid_key:
                         seen_fids.add(fid_key)
-                    list_merge.append(item)
+                    list_merge.append(self._normalize_item_file_name(item))
                     added_in_page += 1
                     if max_items > 0 and len(list_merge) >= max_items:
                         break
@@ -1321,7 +1339,7 @@ class UCAdapter(BaseCloudDriveAdapter):
         return {
             "fid": fid,
             "url": dl_url,
-            "file_name": str((entry or {}).get("file_name") or ""),
+            "file_name": self._unescape_file_name((entry or {}).get("file_name") or ""),
             "size": int((entry or {}).get("size") or 0),
             "headers": {
                 "Cookie": "; ".join(f"{k}={v}" for k, v in jar.items()),
@@ -1345,7 +1363,8 @@ class UCAdapter(BaseCloudDriveAdapter):
             if not isinstance(listing, dict) or listing.get("code") not in (None, 0, "0"):
                 raise RuntimeError(str((listing or {}).get("message") or "UC 列目录失败"))
             items = ((listing.get("data") or {}).get("list") or [])
-            matched = next((it for it in items if str(it.get("file_name") or "") == seg), None)
+            seg_norm = self._unescape_file_name(seg)
+            matched = next((it for it in items if self._unescape_file_name(it.get("file_name")) == seg_norm), None)
             if matched is None:
                 raise RuntimeError(f"路径不存在：{normalized}")
             if not is_last:
@@ -1444,23 +1463,34 @@ class UCAdapter(BaseCloudDriveAdapter):
     def get_fids(self, file_paths: List[str]) -> List[Dict]:
         """根据路径获取文件 ID"""
         fids = []
-        
-        while file_paths:
+        pending = list(file_paths or [])
+
+        while pending:
             url = f"{self.BASE_URL}/1/clouddrive/file/info/path_list"
             params = {"pr": "UCBrowser", "fr": "pc"}
-            payload = {"file_path": file_paths[:50], "namespace": "0"}
+            batch = [self._unescape_file_name(p) for p in pending[:50]]
+            payload = {"file_path": batch, "namespace": "0"}
 
             try:
                 response = self._send_request("POST", url, json=payload, params=params)
                 result = self._safe_json(response)
-                
+
                 if result.get("code") == 0:
-                    fids.extend(result.get("data", []))
-                    file_paths = file_paths[50:]
+                    for entry in (result.get("data") or []):
+                        if isinstance(entry, dict):
+                            item = dict(entry)
+                            if isinstance(item.get("file_path"), str) and "&" in item["file_path"]:
+                                item["file_path"] = html.unescape(item["file_path"])
+                            if isinstance(item.get("file_name"), str) and "&" in item["file_name"]:
+                                item["file_name"] = html.unescape(item["file_name"])
+                            fids.append(item)
+                        else:
+                            fids.append(entry)
+                    pending = pending[50:]
                 else:
                     logger.error(f"[UC] 获取目录ID失败: {result.get('message')}")
                     break
-                    
+
             except Exception as e:
                 logger.error(f"[UC] 获取目录ID失败: {e}")
                 break

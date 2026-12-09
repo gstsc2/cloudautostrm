@@ -5,6 +5,27 @@
 
 ---
 
+## [v2.60.2] - 2026-12-09（全 10 盘协议、限流与双进程 Token 刷新锁防坑热修〔天翼 189 批量失败校验与反转义 + 189/139/123 时间戳横向对齐 + 夸克/UC HTML 实体反转义 + 百度 31034 及高频限流精准接入 + 139 CDN `e`/`exp` 过期解析 + 139/光鸭跨进程刷新锁〕，纯后端零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head **`20261208_mysql_dedup_unique_indexes`**，`Base.metadata` 双库零差异；零前端业务组件改动；OpenAPI 升级至 **`v2.60.2`** / **`511`** 条路径；静默吞错基线 **`0/0`**；5 道后端静态门禁全 `0`〔`F823/F821=0`、`swallow=0/0/0`、`architecture_bounds=0/0/0/0/0`、`used=386, catalog=424, missing=0`、`files=503, imports=5727, calls=7511, issues=0`〕；Git 索引纯 LF 零 `i/crlf`；4 套目标隔离库回归 **`37 passed, 0 failed`**；`Dockerfile` `BUILD_TAG=v2.60.2`，PWA `sw.js` 升级至 `cloudautostrm-shell-v2.60.2`）。
+>
+> 1. **天翼 189 批量任务防静默吞失败（`cloud189_adapter.py`）**：
+>    - 新增 `_extract_batch_failures()` 与 `_raise_if_batch_failed(j, action_label)`：在 `delete`、`move_files` 与 `query_task`（`SHARE_SAVE`）轮询到 `taskStatus in (4, "4")` 后显式检查 `failedCount`/`failCount`（`>0`）与 `failedFileIdList`/`failedList`；
+>    - `delete()` 遇 `failedCount > 0` 或 verify 后仍有 `remaining` 残留一律返 `code=1` 并透出失败详情（杜绝伪绿）；`move_files()` 遇批量失败抛异常转入单文件 `moveFile.action` 兜底（有 `failedFileIdList` 时优先仅对失败项单移）；`query_task()`（`SHARE_SAVE`）全败直接返 `code=1`，部分失败显式透出告警与失败数。
+> 2. **三盘（天翼 189 / 移动 139 / 123 云盘）时间戳解析横向对齐 + 天翼文件名反转义（`cloud189_adapter.py` + `cloud139_adapter.py` + `pan123_adapter.py`）**：
+>    - 三盘统一拒收 `bool`、非有限浮点与 `<=0`（防落库 `1970-01-01`），13 位毫秒级整数/纯数字串（`> 10_000_000_000`，修复天翼 `n if n > 1e12 else n` 笔误及 139 毫秒未除 1000）统一 `// 1000` 转 UTC 秒，带时区 ISO 串保留原 `tzinfo`，无时区字符串（含 139 14 位 `%Y%m%d%H%M%S` 与 8 位 `%Y%m%d`）统一按东八区 `UTC+8` 转 UTC 秒（消除 Docker UTC 容器 8 小时偏移）；
+>    - `cloud189_adapter` 新增 `_normalize_cloud189_name()` 对列表/详情/分享/回收站及路径查找统一做 `html.unescape()` 并将转义单引号 `\'` 规范为 `'`。
+> 3. **夸克 / UC 文件名 HTML 实体反转义与路径查找口径对齐（`quark_adapter.py` + `uc_adapter.py`）**：
+>    - 两盘 `ls_dir`、`get_detail`（分享列表）与下载元数据提取（含夸克 TV download/streaming）对含 `&` 的 `file_name` 统一做 `html.unescape()`，并确保 `get_fids` 双向路径规范化与 `resolve_download_by_path` 按同一口径匹配防失配。
+> 4. **百度 31034 / 110 错误码与全局高频限流精准接入（`baidu_adapter.py` + `drive_op.py`）**：
+>    - `BaiduAdapter.ERROR_CODES` 补齐 `31034: "命中接口频控限制（31034），请稍后重试"` 与 `110: "Access Token 无效或已过期"`；
+>    - `drive_op._RATE_LIMIT_TOKENS` 补齐精确词元（`"频控"`、`"errno=31034"`、`"code=31034"`、`"hit interface limit"`、`"访问上限"`、`"40140121"`、`"code=23018"`、`"errno=23018"`、`"http 405"`、`"status=405"`、`"code=405"`），并在 `classify_drive_error` 中确保 `"40140121"` 不被 `_AUTH_TOKENS` 中的 `"401"` 抢占（仍保留 `40140125` 鉴权与 `code=40501` 风控分类，绝不写裸数字防误伤文件名或 `fid`）。
+> 5. **移动 139 / CDN 直链过期时间解析增强 + 139 / 光鸭双进程刷新锁闭环（`dl2_redirect_parts/primitives.py` + `cloud139_adapter.py` + `guangya_adapter.py`）**：
+>    - `_parse_url_expiry()` 在 `("expires", "expire", "x-oss-expires", "t")` 基础上补齐 `"e"`, `"exp"`，同时支持 10 位秒级与 13 位毫秒级并严格忽略短整数（如 `e=1`），自动收紧短效直链缓存 TTL 预留 60s 缓冲；
+>    - `GuangyaClientLite.refresh_token()` 与 `Cloud139Adapter._refresh_authorization_token()` 接入 `token_refresh_lock_context(drive_type, account_name)` 跨进程分布式锁 + DB 最新凭据双检复用 + `__lock_timeout__` 保护（100% 遵循 `ephemeral_preview_credential_guard` 沙箱守卫），实现全 10 盘 `:8000`/`:8001` 双进程 Token 刷新零竞态；补齐 `tests/test_v2602_netdisk_protocol_fixes.py` 全 6 项隔离回归测试。
+
+---
+
 ## [v2.60.1] - 2026-12-09（全三端打通「我的自定义模板方案」+ 彻底消除高级正则双入口 + 清零 v2.60.0 终审两项后端微优化〔`stream-cache-stats` DB 配置覆写顺序 + CAS 404 按需秒传网络 I/O 零长 DB 连接占用〕，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head **`20261208_mysql_dedup_unique_indexes`**，`Base.metadata` 双库零差异；后端 `magic_regex` API/表与 TG Bot 保持 100% 不动以静默兼容历史老任务；OpenAPI 升级至 **`v2.60.1`** / **`511`** 条路径〔向后兼容扩展 `SharePreviewIn.custom_naming_template_id` 与 `GET /api/organize-hub/manual-organize/options` 返回 `custom_naming_templates`〕；静默吞错基线 **`0/0`**；5 道后端静态门禁全 `0`〔`F823/F821=0`、`swallow=0/0/0`、`architecture_bounds=0/0/0/0/0`、`used=386, catalog=424, missing=0`、`files=503, imports=5725, calls=7509, issues=0`〕；Git 索引纯 LF 零 `i/crlf`；目标隔离库回归 **`40 passed, 0 failed`**；前端 `gen-types`〔`511` paths〕+ `vue-tsc -b` + `vite build` **`0`** 错误，`Dockerfile` `BUILD_TAG=v2.60.1`，PWA `sw.js` 升级至 `cloudautostrm-shell-v2.60.1`）。

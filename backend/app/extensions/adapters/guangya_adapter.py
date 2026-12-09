@@ -229,6 +229,9 @@ class GuangyaClientLite:
         throttle_fn: Any = None,
         request_fn: Any = None,
         on_token_refreshed: Any = None,
+        on_token_reused: Any = None,
+        drive_type: str = "",
+        account_name_getter: Callable[[], str | None] | None = None,
     ):
         self.token = _clean_text(access_token)
         self.refresh_token_value = _clean_text(refresh_token)
@@ -237,6 +240,9 @@ class GuangyaClientLite:
         self._throttle_fn = throttle_fn
         self._request_fn = request_fn
         self._on_token_refreshed = on_token_refreshed
+        self._on_token_reused = on_token_reused
+        self._drive_type = _clean_text(drive_type)
+        self._account_name_getter = account_name_getter
         self._refresh_lock = threading.Lock()
         self._session = requests.Session()
         self._session.headers.update(
@@ -406,36 +412,76 @@ class GuangyaClientLite:
             # v2.38.2 P3-3: 并发 401 双检锁——若前序线程已刷新出新 token 则直接复用，避免重复刷新
             if failed_access_token and self.token and self.token != failed_access_token:
                 return {"access_token": self.token, "reused": True}
-            token = _clean_text(refresh_token or self.refresh_token_value)
-            if not token:
-                raise RuntimeError("无可用的 refresh_token")
-            headers = self._account_headers()
-            headers["x-action"] = "401"
-            response = requests.post(
-                f"{self.API_ACCOUNT}/auth/token",
-                headers=headers,
-                json={
-                    "client_id": self.CLIENT_ID,
-                    "grant_type": "refresh_token",
-                    "refresh_token": token,
-                },
-                timeout=20,
-            )
-            response.raise_for_status()
-            payload = response.json()
-            access_token = _clean_text(payload.get("access_token"))
-            if access_token:
-                self.token = access_token
-                self._update_auth_header()
-                expires_in = payload.get("expires_in")
-                self.token_expires_at = time.time() + float(expires_in) if expires_in else None
-                self.refresh_token_value = _clean_text(payload.get("refresh_token") or token)
-                if callable(self._on_token_refreshed):
-                    try:
-                        self._on_token_refreshed(self.token, self.refresh_token_value, self.device_id)
-                    except Exception as save_exc:
-                        logger.debug("[guangya] 持久化刷新令牌回调失败: %s", save_exc)
-            return payload
+
+            def _do_refresh(latest_cfg: dict[str, Any] | None) -> dict[str, Any]:
+                if isinstance(latest_cfg, dict):
+                    db_at = _clean_text(latest_cfg.get("access_token"))
+                    db_rt = _clean_text(latest_cfg.get("refresh_token"))
+                    db_did = _clean_text(latest_cfg.get("device_id"))
+                    if db_at and (
+                        (failed_access_token and db_at != failed_access_token)
+                        or (not failed_access_token and db_at != self.token)
+                    ):
+                        self.token = db_at
+                        if db_rt:
+                            self.refresh_token_value = db_rt
+                        if db_did:
+                            self.device_id = db_did
+                        self.token_expires_at = None
+                        self._update_auth_header()
+                        if callable(self._on_token_reused):
+                            try:
+                                self._on_token_reused()
+                            except Exception as sync_exc:
+                                logger.debug("[guangya] 复用令牌后内存同步跳过: %s", sync_exc)
+                        return {
+                            "access_token": self.token,
+                            "refresh_token": self.refresh_token_value,
+                            "reused": True,
+                        }
+                    if db_rt and not refresh_token and db_rt != self.refresh_token_value:
+                        self.refresh_token_value = db_rt
+                    if latest_cfg.get("__lock_timeout__"):
+                        raise RuntimeError("光鸭令牌刷新锁竞争超时，请稍后重试")
+
+                token = _clean_text(refresh_token or self.refresh_token_value)
+                if not token:
+                    raise RuntimeError("无可用的 refresh_token")
+                headers = self._account_headers()
+                headers["x-action"] = "401"
+                response = requests.post(
+                    f"{self.API_ACCOUNT}/auth/token",
+                    headers=headers,
+                    json={
+                        "client_id": self.CLIENT_ID,
+                        "grant_type": "refresh_token",
+                        "refresh_token": token,
+                    },
+                    timeout=20,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                access_token = _clean_text(payload.get("access_token"))
+                if access_token:
+                    self.token = access_token
+                    self._update_auth_header()
+                    expires_in = payload.get("expires_in")
+                    self.token_expires_at = time.time() + float(expires_in) if expires_in else None
+                    self.refresh_token_value = _clean_text(payload.get("refresh_token") or token)
+                    if callable(self._on_token_refreshed):
+                        try:
+                            self._on_token_refreshed(self.token, self.refresh_token_value, self.device_id)
+                        except Exception as save_exc:
+                            logger.debug("[guangya] 持久化刷新令牌回调失败: %s", save_exc)
+                return payload
+
+            if self._drive_type and callable(self._account_name_getter):
+                from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
+
+                acc_name = self._account_name_getter()
+                with token_refresh_lock_context(self._drive_type, acc_name) as latest_cfg:
+                    return _do_refresh(latest_cfg)
+            return _do_refresh(None)
 
     def user_info(self) -> dict[str, Any]:
         response = requests.post(
@@ -659,6 +705,9 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
             throttle_fn=self._throttle_request,
             request_fn=self._request_with_retry,
             on_token_refreshed=self._persist_rotated_tokens,
+            on_token_reused=self._sync_runtime_config,
+            drive_type=self.DRIVE_TYPE,
+            account_name_getter=lambda: getattr(self, "account_name", None) or self._account_name,
         )
         self.config["device_id"] = self._client.device_id
 

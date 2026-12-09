@@ -278,10 +278,11 @@ def _parse_url_expiry(url: str) -> float | None:
         except ValueError as exc:
             logger.debug("dl2 parse x-amz-date failed: %s", exc)
 
-    for key in ("expires", "expire", "x-oss-expires", "t"):
+    for key in ("expires", "expire", "x-oss-expires", "t", "e", "exp"):
         raw = ci_qs.get(key)
         if raw and raw.isdigit():
-            val = float(int(raw))
+            raw_int = int(raw)
+            val = float(raw_int) / 1000.0 if raw_int > 10_000_000_000 else float(raw_int)
             if 1_700_000_000.0 <= val <= 4_102_444_800.0:
                 candidates.append(val)
 

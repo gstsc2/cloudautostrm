@@ -99,14 +99,14 @@ async function copyText(key: string, text: string) {
         <div class="max-w-3xl">
           <div class="t-subbox-alt t-border t-body mb-4 inline-flex items-center gap-2 rounded-full border px-3.5 py-1 text-xs font-medium uppercase tracking-wider shadow-2xs">
             <BookOpen class="t-accent-text h-3.5 w-3.5" />
-            COMPLETE WIKI · 与系统内用户手册对齐并扩展至 v2.60.1
+            COMPLETE WIKI · 与系统内用户手册对齐并扩展至 v2.60.2
           </div>
           <h2 class="apple-display t-ink text-3xl sm:text-5xl">
             官网全功能详细百科（Wiki）<br />
             <span class="apple-gradient-text">12 章手册，比站内文档更全更细</span>
           </h2>
           <p class="t-muted mt-3 text-sm leading-relaxed sm:text-base">
-            完整收录 <code class="t-accent-text font-mono font-semibold">v2.60.1</code> 站内用户手册全量表格与实战示例：正则入门 10 符号、11 个魔法变量、23 个 TMDB 变量、三路径区别、18 种通知、插件 5 层护栏、5 段 crontab 与运维自检，输入关键词即可秒筛。
+            完整收录 <code class="t-accent-text font-mono font-semibold">v2.60.2</code> 站内用户手册全量表格与实战示例：正则入门 10 符号、11 个魔法变量、23 个 TMDB 变量、三路径区别、18 种通知、插件 5 层护栏、5 段 crontab 与运维自检，输入关键词即可秒筛。
           </p>
         </div>
 
@@ -157,7 +157,7 @@ async function copyText(key: string, text: string) {
         <aside class="liquid-glass-panel hidden rounded-3xl p-4 lg:sticky lg:top-24 lg:col-span-4 lg:block lg:max-h-[calc(100vh-7.5rem)] lg:overflow-y-auto">
           <div class="t-border t-muted mb-3 flex items-center justify-between border-b pb-2.5 text-[11px] font-semibold uppercase tracking-wider">
             <span>全书目录（{{ filteredSections.length }} / {{ WIKI_SECTIONS.length }} 章）</span>
-            <span class="t-accent-text font-mono">v2.60.1</span>
+            <span class="t-accent-text font-mono">v2.60.2</span>
           </div>
 
           <div v-if="filteredSections.length === 0" class="t-muted py-10 text-center text-xs">

@@ -6,6 +6,7 @@ import binascii
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -876,98 +877,143 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         with lock:
             return self._refresh_authorization_token_unlocked()
 
-    def _refresh_authorization_token_unlocked(self) -> str:
-        parts = self._decode_basic_auth_parts(self._authorization)
+    def _extract_auth_expiration_ms(self, auth_value: str) -> Optional[int]:
+        parts = self._decode_basic_auth_parts(auth_value)
         if len(parts) < 3:
-            raise RuntimeError("authorization 格式无效")
-        account = str(parts[1] or "")
-        token = str(parts[2] or "")
-        token_segments = token.split("|")
+            return None
+        token_segments = str(parts[2] or "").split("|")
         if len(token_segments) >= 4:
             try:
-                expiration = int(token_segments[3])
-                if expiration - int(time.time() * 1000) > 5 * 24 * 60 * 60 * 1000:
-                    return self._normalize_basic_auth(self._authorization)
-                if expiration <= int(time.time() * 1000):
-                    raise RuntimeError("authorization 已过期")
-            except ValueError as exc:
+                return int(token_segments[3])
+            except (TypeError, ValueError) as exc:
                 logger.debug("[cloud139] parse authorization expiration skipped: %s", exc)
-        try:
-            refresh_headers = {
-                "Content-Type": "application/json",
-                "User-Agent": self.MARKET_USER_AGENT,
-                "x-yun-tid": self._random_str(8) + "-" + self._random_str(4) + "-4" + self._random_str(3) + "-" + random.choice("89ab") + self._random_str(3) + "-" + self._random_str(12),
-                "Authorization": self._normalize_basic_auth(self._authorization),
-                "x-yun-api-version": "v1",
-                "x-yun-module-type": "100",
-                "x-yun-op-type": "1",
-                "x-yun-app-channel": "10214200",
-                "x-yun-client-info": "||8||||||||||||",
-                "hcy-cool-flag": "1",
+        return None
+
+    def _refresh_authorization_token_unlocked(self) -> str:
+        cur_auth = self._normalize_basic_auth(self._authorization)
+        parts = self._decode_basic_auth_parts(cur_auth)
+        if len(parts) < 3:
+            raise RuntimeError("authorization 格式无效")
+        now_ms = int(time.time() * 1000)
+        cur_exp = self._extract_auth_expiration_ms(cur_auth)
+        if cur_exp is not None and (cur_exp - now_ms) > 5 * 24 * 60 * 60 * 1000:
+            return cur_auth
+
+        from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
+
+        acc_name = getattr(self, "account_name", None) or self._account_name or None
+        with token_refresh_lock_context(self.DRIVE_TYPE, acc_name) as latest_cfg:
+            if isinstance(latest_cfg, dict):
+                db_auth_raw = str(latest_cfg.get("authorization") or "").strip()
+                db_auth = self._normalize_basic_auth(db_auth_raw) if db_auth_raw else ""
+                if db_auth and db_auth != cur_auth:
+                    db_exp = self._extract_auth_expiration_ms(db_auth)
+                    if db_exp is None or db_exp > int(time.time() * 1000):
+                        self._authorization = db_auth
+                        self.config["authorization"] = db_auth
+                        db_parts = self._decode_basic_auth_parts(db_auth)
+                        if len(db_parts) >= 2 and str(db_parts[1] or "").strip():
+                            self._account = str(db_parts[1]).strip()
+                            if re.fullmatch(r"1\d{10}", self._account):
+                                self._username = self._account
+                                self._phone = self._account
+                        self._apply_auth_headers()
+                        return self._authorization
+                if latest_cfg.get("__lock_timeout__"):
+                    logger.warning(
+                        "[cloud139] authorization 跨进程刷新锁竞争超时，跳过并发刷新 account=%s",
+                        acc_name or self.index,
+                    )
+                    raise RuntimeError("移动云盘 authorization 刷新锁竞争超时，请稍后重试")
+
+            parts = self._decode_basic_auth_parts(self._authorization)
+            if len(parts) < 3:
+                raise RuntimeError("authorization 格式无效")
+            account = str(parts[1] or "")
+            token = str(parts[2] or "")
+            exp_after_sync = self._extract_auth_expiration_ms(self._authorization)
+            if exp_after_sync is not None:
+                now_ms = int(time.time() * 1000)
+                if exp_after_sync - now_ms > 5 * 24 * 60 * 60 * 1000:
+                    return self._normalize_basic_auth(self._authorization)
+                if exp_after_sync <= now_ms:
+                    raise RuntimeError("authorization 已过期")
+            try:
+                refresh_headers = {
+                    "Content-Type": "application/json",
+                    "User-Agent": self.MARKET_USER_AGENT,
+                    "x-yun-tid": self._random_str(8) + "-" + self._random_str(4) + "-4" + self._random_str(3) + "-" + random.choice("89ab") + self._random_str(3) + "-" + self._random_str(12),
+                    "Authorization": self._normalize_basic_auth(self._authorization),
+                    "x-yun-api-version": "v1",
+                    "x-yun-module-type": "100",
+                    "x-yun-op-type": "1",
+                    "x-yun-app-channel": "10214200",
+                    "x-yun-client-info": "||8||||||||||||",
+                    "hcy-cool-flag": "1",
+                }
+                if self._user_domain_id:
+                    refresh_headers["x-yun-uni"] = self._user_domain_id
+                payload = {"phoneNumber": account}
+                encrypted = base64.b64encode(
+                    self._aes_ecb_encrypt(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), self.REFRESH_TOKEN_AES_KEY.encode("utf-8"))
+                ).decode("utf-8")
+                refresh_resp = self._request_json(
+                    "POST",
+                    f"{self.USER_NJS_URL}/user/auth/refreshToken",
+                    headers=refresh_headers,
+                    json_body={"data": encrypted},
+                    timeout=30,
+                )
+                code = str((refresh_resp or {}).get("code") or "")
+                data = (refresh_resp or {}).get("data") or {}
+                success = bool((refresh_resp or {}).get("success"))
+                ok = code in ("0", "00", "000", "0000") or success or (code.startswith("0") and len(code) <= 4)
+                new_token = str((data or {}).get("token") or "")
+                if ok and new_token:
+                    auth_type = str(parts[0] or "mobile")
+                    new_auth_raw = base64.b64encode(f"{auth_type}:{account}:{new_token}".encode("utf-8")).decode("utf-8")
+                    self._authorization = self._normalize_basic_auth(new_auth_raw)
+                    self._account = account
+                    if re.fullmatch(r"1\d{10}", account):
+                        self._username = account
+                        self._phone = account
+                    self._apply_auth_headers()
+                    self._persist_authorization()
+                    return self._authorization
+            except Exception as exc:
+                self._debug_log_json("auth.refresh_new_failed", {"message": str(exc)})
+            req_body = (
+                f"<root><token>{token}</token><account>{account}</account>"
+                "<clienttype>656</clienttype></root>"
+            )
+            headers = {
+                "Content-Type": "application/xml",
+                "User-Agent": self.DEFAULT_HEADERS["User-Agent"],
             }
-            if self._user_domain_id:
-                refresh_headers["x-yun-uni"] = self._user_domain_id
-            payload = {"phoneNumber": account}
-            encrypted = base64.b64encode(
-                self._aes_ecb_encrypt(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), self.REFRESH_TOKEN_AES_KEY.encode("utf-8"))
-            ).decode("utf-8")
-            refresh_resp = self._request_json(
-                "POST",
-                f"{self.USER_NJS_URL}/user/auth/refreshToken",
-                headers=refresh_headers,
-                json_body={"data": encrypted},
+            self._throttle_request()
+            resp = self._session.request(
+                method="POST",
+                url="https://aas.caiyun.feixin.10086.cn:443/tellin/authTokenRefresh.do",
+                data=req_body,
+                headers=headers,
                 timeout=30,
             )
-            code = str((refresh_resp or {}).get("code") or "")
-            data = (refresh_resp or {}).get("data") or {}
-            success = bool((refresh_resp or {}).get("success"))
-            ok = code in ("0", "00", "000", "0000") or success or (code.startswith("0") and len(code) <= 4)
-            new_token = str((data or {}).get("token") or "")
-            if ok and new_token:
-                auth_type = str(parts[0] or "mobile")
-                new_auth_raw = base64.b64encode(f"{auth_type}:{account}:{new_token}".encode("utf-8")).decode("utf-8")
-                self._authorization = self._normalize_basic_auth(new_auth_raw)
-                self._account = account
-                if re.fullmatch(r"1\d{10}", account):
-                    self._username = account
-                    self._phone = account
-                self._apply_auth_headers()
-                self._persist_authorization()
-                return self._authorization
-        except Exception as exc:
-            self._debug_log_json("auth.refresh_new_failed", {"message": str(exc)})
-        req_body = (
-            f"<root><token>{token}</token><account>{account}</account>"
-            "<clienttype>656</clienttype></root>"
-        )
-        headers = {
-            "Content-Type": "application/xml",
-            "User-Agent": self.DEFAULT_HEADERS["User-Agent"],
-        }
-        self._throttle_request()
-        resp = self._session.request(
-            method="POST",
-            url="https://aas.caiyun.feixin.10086.cn:443/tellin/authTokenRefresh.do",
-            data=req_body,
-            headers=headers,
-            timeout=30,
-        )
-        resp.raise_for_status()
-        text = resp.text or ""
-        return_code = re.search(r"<return>([^<]+)</return>", text)
-        refreshed_token = re.search(r"<token>([^<]+)</token>", text)
-        if not return_code or str(return_code.group(1) or "") != "0" or not refreshed_token:
-            raise RuntimeError("authorization 刷新失败")
-        new_token = str(refreshed_token.group(1) or "")
-        new_auth_raw = base64.b64encode(f"{parts[0]}:{account}:{new_token}".encode("utf-8")).decode("utf-8")
-        self._authorization = self._normalize_basic_auth(new_auth_raw)
-        self._account = account
-        if re.fullmatch(r"1\d{10}", account):
-            self._username = account
-            self._phone = account
-        self._apply_auth_headers()
-        self._persist_authorization()
-        return self._authorization
+            resp.raise_for_status()
+            text = resp.text or ""
+            return_code = re.search(r"<return>([^<]+)</return>", text)
+            refreshed_token = re.search(r"<token>([^<]+)</token>", text)
+            if not return_code or str(return_code.group(1) or "") != "0" or not refreshed_token:
+                raise RuntimeError("authorization 刷新失败")
+            new_token = str(refreshed_token.group(1) or "")
+            new_auth_raw = base64.b64encode(f"{parts[0]}:{account}:{new_token}".encode("utf-8")).decode("utf-8")
+            self._authorization = self._normalize_basic_auth(new_auth_raw)
+            self._account = account
+            if re.fullmatch(r"1\d{10}", account):
+                self._username = account
+                self._phone = account
+            self._apply_auth_headers()
+            self._persist_authorization()
+            return self._authorization
 
     def _ensure_authenticated(self) -> None:
         if self._authorization:
@@ -2950,31 +2996,56 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             },
         }
 
+    _CN_TZ = timezone(timedelta(hours=8))
+
     def _parse_timestamp(self, value: Any) -> int:
-        if value is None:
+        if value is None or isinstance(value, bool):
             return 0
         if isinstance(value, (int, float)):
-            return int(value)
+            if not math.isfinite(value) or value <= 0:
+                return 0
+            return int(value) // 1000 if value > 10_000_000_000 else int(value)
         text = str(value).strip()
         if not text:
+            return 0
+        if text.startswith("-") and text[1:].isdigit():
             return 0
         if text.isdigit():
             if len(text) == 14:
                 try:
-                    return int(datetime.strptime(text, "%Y%m%d%H%M%S").timestamp())
+                    dt = datetime.strptime(text, "%Y%m%d%H%M%S").replace(tzinfo=self._CN_TZ)
+                    ts = int(dt.timestamp())
+                    return ts if ts > 0 else 0
                 except (ValueError, OSError) as exc:
                     logger.debug("[cloud139] parse 14-digit timestamp skipped: %s", exc)
                     return 0
             if len(text) == 8:
                 try:
-                    return int(datetime.strptime(text, "%Y%m%d").timestamp())
+                    dt = datetime.strptime(text, "%Y%m%d").replace(tzinfo=self._CN_TZ)
+                    ts = int(dt.timestamp())
+                    return ts if ts > 0 else 0
                 except (ValueError, OSError) as exc:
                     logger.debug("[cloud139] parse 8-digit timestamp skipped: %s", exc)
                     return 0
-            return int(text)
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+            n = int(text)
+            if n <= 0:
+                return 0
+            return n // 1000 if n > 10_000_000_000 else n
+        try:
+            iso_s = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+            dt = datetime.fromisoformat(iso_s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=self._CN_TZ)
+            ts = int(dt.timestamp())
+            return ts if ts > 0 else 0
+        except (ValueError, OSError) as exc:
+            logger.debug("[cloud139] parse iso timestamp skipped: %s", exc)
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d", "%Y/%m/%d"):
             try:
-                return int(datetime.strptime(text[:19], fmt).timestamp())
+                part = text[:19] if "%H" in fmt else text[:10]
+                dt = datetime.strptime(part, fmt).replace(tzinfo=self._CN_TZ)
+                ts = int(dt.timestamp())
+                return ts if ts > 0 else 0
             except (ValueError, OSError) as exc:
                 logger.debug("[cloud139] parse datetime fmt=%s skipped: %s", fmt, exc)
                 continue

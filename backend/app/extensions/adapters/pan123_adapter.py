@@ -6,6 +6,7 @@
 import base64
 import json
 import logging
+import math
 import random
 import re
 import threading
@@ -328,30 +329,42 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 summary["Info_Type"] = info.get("Type")
         return summary
 
+    _CN_TZ = timezone(timedelta(hours=8))
+
     def _parse_time_to_ts(self, v: Any) -> int:
-        if not v:
+        if v is None or isinstance(v, bool):
             return 0
         if isinstance(v, (int, float)):
-            if v > 10_000_000_000:
-                return int(v / 1000)
-            return int(v)
+            if not math.isfinite(v) or v <= 0:
+                return 0
+            return int(v) // 1000 if v > 10_000_000_000 else int(v)
         if not isinstance(v, str):
             return 0
         s = v.strip()
         if not s:
             return 0
+        if s.startswith("-") and s[1:].isdigit():
+            return 0
+        if s.isdigit():
+            n = int(s)
+            if n <= 0:
+                return 0
+            return n // 1000 if n > 10_000_000_000 else n
         try:
-            if s.endswith("Z"):
-                s = s[:-1] + "+00:00"
-            dt = datetime.fromisoformat(s)
+            iso_s = f"{s[:-1]}+00:00" if s.endswith(("Z", "z")) else s
+            dt = datetime.fromisoformat(iso_s)
             if dt.tzinfo is None:
-                return int(dt.timestamp())
-            return int(dt.timestamp())
+                dt = dt.replace(tzinfo=self._CN_TZ)
+            ts = int(dt.timestamp())
+            return ts if ts > 0 else 0
         except ValueError:
             logger.debug("[123pan] fromisoformat parse failed: %s", s)
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d", "%Y/%m/%d"):
             try:
-                return int(datetime.strptime(s, fmt).timestamp())
+                part = s[:19] if "%H" in fmt else s[:10]
+                dt = datetime.strptime(part, fmt).replace(tzinfo=self._CN_TZ)
+                ts = int(dt.timestamp())
+                return ts if ts > 0 else 0
             except ValueError:
                 logger.debug("[123pan] strptime parse failed fmt=%s val=%s", fmt, s)
                 continue

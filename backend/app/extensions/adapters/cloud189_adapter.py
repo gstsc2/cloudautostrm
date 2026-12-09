@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
 import base64
+import html
 import json
 import logging
+import math
 import os
 import re
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse, unquote
 from xml.etree import ElementTree as ET
@@ -1137,31 +1139,110 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             except Exception as e:
                 logger.warning(f"[cloud189] persist cookie failed: {e}")
 
+    _CN_TZ = timezone(timedelta(hours=8))
+
+    @staticmethod
+    def _normalize_cloud189_name(raw: Any) -> str:
+        text = str(raw or "")
+        if not text:
+            return ""
+        if "&" in text:
+            text = html.unescape(text)
+        if "\\'" in text:
+            text = text.replace("\\'", "'")
+        return text
+
+    @staticmethod
+    def _extract_batch_failures(j: Any) -> Tuple[int, List[str]]:
+        if not isinstance(j, dict):
+            return 0, []
+        failed_count = 0
+        for key in ("failedCount", "failCount", "failed_count", "fail_count"):
+            raw = j.get(key)
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                val = int(raw)
+                if val > failed_count:
+                    failed_count = val
+            except (TypeError, ValueError) as exc:
+                logger.debug("[cloud189] parse batch %s failed val=%r err=%s", key, raw, exc)
+                continue
+        failed_ids: List[str] = []
+        for key in ("failedFileIdList", "failedList", "failFileIdList", "failed_file_id_list"):
+            raw_list = j.get(key)
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    if isinstance(item, dict):
+                        fid = str(item.get("fileId") or item.get("id") or item.get("fid") or "").strip()
+                    else:
+                        fid = str(item or "").strip()
+                    if fid and fid not in failed_ids:
+                        failed_ids.append(fid)
+        if failed_ids and failed_count < len(failed_ids):
+            failed_count = len(failed_ids)
+        return failed_count, failed_ids
+
+    @classmethod
+    def _raise_if_batch_failed(cls, j: Any, action_label: str) -> None:
+        failed_count, failed_ids = cls._extract_batch_failures(j)
+        if failed_count > 0 or failed_ids:
+            err_msg = ""
+            if isinstance(j, dict):
+                err_msg = str(
+                    j.get("taskErrorMsg")
+                    or j.get("errorMsg")
+                    or j.get("res_message")
+                    or j.get("msg")
+                    or ""
+                ).strip()
+            detail_parts = [f"failedCount={failed_count}"]
+            if failed_ids:
+                detail_parts.append(f"failedFileIdList={failed_ids[:10]}")
+            if err_msg:
+                detail_parts.append(f"detail={err_msg}")
+            raise RuntimeError(f"天翼批量{action_label}存在失败项（{'，'.join(detail_parts)}）")
+
     def _parse_time_to_ts(self, v: Any) -> int:
-        if v is None:
+        if v is None or isinstance(v, bool):
             return 0
         if isinstance(v, (int, float)):
-            return int(v)
+            if not math.isfinite(v) or v <= 0:
+                return 0
+            return int(v) // 1000 if v > 10_000_000_000 else int(v)
         s = str(v).strip()
         if not s:
+            return 0
+        if s.startswith("-") and s[1:].isdigit():
             return 0
         if s.isdigit():
             try:
                 n = int(s)
-                return n if n > 1e12 else n
+                if n <= 0:
+                    return 0
+                return n // 1000 if n > 10_000_000_000 else n
             except Exception as exc:
                 logger.debug("[cloud189] parse numeric ts failed val=%r err=%s", s, exc)
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y/%m/%d %H:%M:%S"):
+                return 0
+        try:
+            iso_s = f"{s[:-1]}+00:00" if s.endswith(("Z", "z")) else s
+            dt = datetime.fromisoformat(iso_s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=self._CN_TZ)
+            ts = int(dt.timestamp())
+            return ts if ts > 0 else 0
+        except Exception as exc:
+            logger.debug("[cloud189] fromisoformat failed val=%r err=%s", s, exc)
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d", "%Y/%m/%d"):
             try:
-                return int(datetime.strptime(s[:19], fmt).timestamp())
+                part = s[:19] if "%H" in fmt else s[:10]
+                dt = datetime.strptime(part, fmt).replace(tzinfo=self._CN_TZ)
+                ts = int(dt.timestamp())
+                return ts if ts > 0 else 0
             except Exception as exc:
                 logger.debug("[cloud189] strptime mismatch fmt=%s val=%r err=%s", fmt, s[:19], exc)
                 continue
-        try:
-            return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp())
-        except Exception as exc:
-            logger.debug("[cloud189] fromisoformat failed val=%r err=%s", s, exc)
-            return 0
+        return 0
 
     def _rsa_encrypt(self, text: str) -> str:
         try:
@@ -1995,7 +2076,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                         "fileId": file_id,
                         "shareMode": share_mode,
                         "isFolder": bool(j.get("isFolder")),
-                        "fileName": str(j.get("fileName") or ""),
+                        "fileName": self._normalize_cloud189_name(j.get("fileName")),
                     }
                 if file_id:
                     logger.info(
@@ -2012,7 +2093,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                         "fileId": file_id,
                         "shareMode": share_mode,
                         "isFolder": bool(j.get("isFolder")),
-                        "fileName": str(j.get("fileName") or ""),
+                        "fileName": self._normalize_cloud189_name(j.get("fileName")),
                     }
                 if res_code or res_msg:
                     logger.warning(
@@ -2038,7 +2119,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         file_id = self._xml_text(root, "fileId")
         share_mode = self._xml_text(root, "shareMode")
         is_folder = self._xml_text(root, "isFolder").lower() == "true"
-        file_name = self._xml_text(root, "fileName")
+        file_name = self._normalize_cloud189_name(self._xml_text(root, "fileName"))
         if not share_id or not file_id:
             logger.warning(
                 "[cloud189] getShareInfoByCodeV2 xml_missing_fields share=%s share_id=%s file_id=%s share_mode=%s",
@@ -2165,7 +2246,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                             {
                                 "id": str(it.get("id") or ""),
                                 "parentId": str(it.get("parentId") or ""),
-                                "name": str(it.get("name") or ""),
+                                "name": self._normalize_cloud189_name(it.get("name")),
                                 "createDate": it.get("createDate"),
                                 "lastOpTime": it.get("lastOpTime"),
                                 "size": 0,
@@ -2180,7 +2261,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                             {
                                 "id": str(it.get("id") or ""),
                                 "parentId": str(it.get("parentId") or ""),
-                                "name": str(it.get("name") or ""),
+                                "name": self._normalize_cloud189_name(it.get("name")),
                                 "createDate": it.get("createDate"),
                                 "lastOpTime": it.get("lastOpTime"),
                                 "size": it.get("size") or 0,
@@ -2219,7 +2300,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     item = {
                         "id": self._xml_text(child, "id"),
                         "parentId": self._xml_text(child, "parentId"),
-                        "name": self._xml_text(child, "name"),
+                        "name": self._normalize_cloud189_name(self._xml_text(child, "name")),
                         "createDate": self._xml_text(child, "createDate"),
                         "lastOpTime": self._xml_text(child, "lastOpTime"),
                         "size": self._xml_text(child, "size"),
@@ -2248,7 +2329,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         q: List[str] = [root_id]
         idx = 0
         parent: Dict[str, str] = {root_id: ""}
-        name: Dict[str, str] = {root_id: str(share_meta.get("fileName") or "")}
+        name: Dict[str, str] = {root_id: self._normalize_cloud189_name(share_meta.get("fileName"))}
 
         max_nodes = 400
         while idx < len(q) and len(parent) < max_nodes and target_id not in parent:
@@ -2455,7 +2536,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             parent_id = str(file_id)
             data_list: List[Dict[str, Any]] = []
             for it in items:
-                name = it.get("name") or ""
+                name = self._normalize_cloud189_name(it.get("name"))
                 is_folder = bool(it.get("isFolder"))
                 pid = str(it.get("parentId") or parent_id)
                 token = json.dumps({"pid": pid, "dir": 1 if is_folder else 0, "name": name}, ensure_ascii=False)
@@ -2476,7 +2557,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             full_path: List[Dict[str, str]] = []
             if fetch_share_full_path:
                 try:
-                    share_meta = {"shareId": share_id, "shareMode": share_mode, "fileName": str(meta2.get("fileName") or "")}
+                    share_meta = {"shareId": share_id, "shareMode": share_mode, "fileName": self._normalize_cloud189_name(meta2.get("fileName"))}
                     full_path = self._build_share_full_path_by_code_v2(share_meta, root_file_id, file_id, access_code)
                 except Exception:
                     full_path = []
@@ -2496,14 +2577,15 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             info = self._get_share_file_info(share_id, stoken or "")
             if not info:
                 return {"code": 1, "message": "提取码错误或资源不可访问", "data": {"list": []}}
+            norm_file_name = self._normalize_cloud189_name(info.get("fileName"))
             item = {
                 "fid": str(info.get("fileId", "")),
-                "file_name": info.get("fileName", "") or "",
+                "file_name": norm_file_name,
                 "dir": False,
                 "size": info.get("fileSize", 0) or 0,
                 "updated_at": 0,
                 "share_fid_token": json.dumps(
-                    {"pid": "0", "dir": 0, "name": info.get("fileName", "") or ""},
+                    {"pid": "0", "dir": 0, "name": norm_file_name},
                     ensure_ascii=False,
                 ),
             }
@@ -2518,7 +2600,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         items = self._list_share_dir(share_id, verify_code, stoken or "", parent_id)
         data_list: List[Dict[str, Any]] = []
         for it in items:
-            name = it.get("fileName") or ""
+            name = self._normalize_cloud189_name(it.get("fileName"))
             is_folder = bool(it.get("isFolder")) or str(it.get("isFolder", "")).strip() == "1"
             token = json.dumps({"pid": parent_id, "dir": 1 if is_folder else 0, "name": name})
             data_list.append(
@@ -2654,7 +2736,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                         merged.append(
                             {
                                 "fid": item_fid,
-                                "file_name": it.get("fileName", "") or "",
+                                "file_name": self._normalize_cloud189_name(it.get("fileName")),
                                 "dir": bool(is_folder),
                                 "size": it.get("fileSize", 0) or 0,
                                 "updated_at": self._parse_time_to_ts(it.get("lastOpTime") or it.get("createTime")),
@@ -2752,7 +2834,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     merged.append(
                         {
                             "fid": item_fid,
-                            "file_name": it.get("name", "") or "",
+                            "file_name": self._normalize_cloud189_name(it.get("name")),
                             "dir": bool(is_folder),
                             "size": it.get("size", 0) or 0,
                             "updated_at": self._parse_time_to_ts(it.get("lastOpTime") or it.get("createDate")),
@@ -2853,9 +2935,10 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                 return ""
             ao = j.get("fileListAO") or {}
             folder_list = ao.get("folderList") or []
+            target_folder_norm = self._normalize_cloud189_name(folder_name)
             if isinstance(folder_list, list):
                 for it in folder_list:
-                    if (it.get("name") or "") == folder_name:
+                    if self._normalize_cloud189_name(it.get("name")) == target_folder_norm:
                         return str(it.get("id", ""))
             count = ao.get("count")
             if isinstance(count, int) and page * 60 >= count:
@@ -2882,9 +2965,10 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     j2 = resp2.json()
                     ao2 = j2.get("fileListAO") or {}
                     folder_list2 = ao2.get("folderList") or []
+                    target_folder_norm = self._normalize_cloud189_name(folder_name)
                     if isinstance(folder_list2, list):
                         for it in folder_list2:
-                            if (it.get("name") or "") == folder_name:
+                            if self._normalize_cloud189_name(it.get("name")) == target_folder_norm:
                                 return str(it.get("id", ""))
             except Exception as exc:
                 logger.debug("[cloud189] _find_child_folder alt sort lookup failed parent=%s err=%s", parent_id, exc)
@@ -2997,6 +3081,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     )
                 time.sleep(0.5)
 
+            self._raise_if_batch_failed(last_j, "删除")
+
             remaining: List[str] = []
             for it in task_infos:
                 fid = str(it.get("fileId") or "")
@@ -3010,15 +3096,19 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     time.sleep(0.6)
                 if self._get_file_info(fid):
                     remaining.append(fid)
-            if remaining and self._debug:
-                try:
-                    msg = json.dumps(last_j, ensure_ascii=False)
-                except Exception:
-                    msg = str(last_j)
-                try:
-                    logger.info(f"[cloud189] delete verify remaining={remaining[:20]} task={msg[:800]}")
-                except Exception as exc:
-                    logger.debug("[cloud189] log delete verify skipped: %s", exc)
+            if remaining:
+                if self._debug:
+                    try:
+                        msg = json.dumps(last_j, ensure_ascii=False)
+                    except Exception:
+                        msg = str(last_j)
+                    try:
+                        logger.info(f"[cloud189] delete verify remaining={remaining[:20]} task={msg[:800]}")
+                    except Exception as exc:
+                        logger.debug("[cloud189] log delete verify skipped: %s", exc)
+                raise RuntimeError(
+                    f"天翼批量删除后仍有残留未删除（remaining={remaining[:10]}，count={len(remaining)}）"
+                )
             return {"code": 0, "message": "success", "data": {}}
         except Exception as e:
             return {"code": 1, "message": str(e), "data": {}}
@@ -3087,11 +3177,14 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                         raise RuntimeError(f"无法确认天翼云盘条目类型（fid={fid}），拒绝按普通文件盲移")
                     task_infos.append({"fileId": fid, "fileName": "", "isFolder": 1 if is_folder_probe else 0})
 
+            batch_failed_ids: List[str] = []
             try:
                 task_id = self._open_batch_create_task("MOVE", task_infos, target_folder_id=target_fid)
                 tries = 0
+                last_j: Any = None
                 while True:
                     j = self._open_batch_check_task("MOVE", task_id)
+                    last_j = j
                     status = j.get("taskStatus")
                     if self._debug:
                         logger.info("[cloud189] move poll: taskId=%s try=%s status=%s", task_id, tries, status)
@@ -3104,19 +3197,30 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     if tries > 120:
                         raise RuntimeError("移动超时")
                     time.sleep(0.5)
+                failed_count, failed_ids = self._extract_batch_failures(last_j)
+                if failed_count > 0 or failed_ids:
+                    cleaned_set = set(cleaned_fids)
+                    matched_failed = [fid for fid in failed_ids if fid in cleaned_set]
+                    batch_failed_ids = matched_failed if matched_failed else list(failed_ids)
+                    self._raise_if_batch_failed(last_j, "移动")
                 return {
                     "code": 0,
                     "message": "success",
                     "data": {"task_id": task_id, "target_folder_id": target_fid, "count": len(cleaned_fids)},
                 }
             except Exception as batch_exc:
-                logger.warning("[cloud189] 批量移动失败，尝试单文件 moveFile.action 兜底: %s", batch_exc)
-                for fid in cleaned_fids:
+                fallback_fids = batch_failed_ids if batch_failed_ids else cleaned_fids
+                logger.warning(
+                    "[cloud189] 批量移动失败，尝试单文件 moveFile.action 兜底 (count=%s): %s",
+                    len(fallback_fids),
+                    batch_exc,
+                )
+                for fid in fallback_fids:
                     self._move_single_file_open(fid, target_fid)
                 return {
                     "code": 0,
                     "message": "success",
-                    "data": {"fallback": "moveFile", "target_folder_id": target_fid, "count": len(cleaned_fids)},
+                    "data": {"fallback": "moveFile", "target_folder_id": target_fid, "count": len(fallback_fids)},
                 }
         except Exception as e:
             return {"code": 1, "message": str(e), "data": {}}
@@ -3162,6 +3266,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             return None
         if "fileId" not in j:
             return None
+        if "fileName" in j:
+            j["fileName"] = self._normalize_cloud189_name(j.get("fileName"))
         j["isFolder"] = bool(j.get("isFolder")) or str(j.get("isFolder", "")).strip() == "1"
         return j
 
@@ -3301,14 +3407,15 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                 raise RuntimeError(str((listed or {}).get("message") or "获取目录失败") if isinstance(listed, dict) else "获取目录失败")
             items = ((listed.get("data") or {}).get("list") or []) if isinstance(listed, dict) else []
             found = None
+            target_seg = self._normalize_cloud189_name(name)
             for it in items:
-                if str(it.get("file_name") or "") == name:
+                if self._normalize_cloud189_name(it.get("file_name")) == target_seg:
                     found = it
                     break
             if found is None:
-                lower = name.casefold()
+                lower = target_seg.casefold()
                 for it in items:
-                    if str(it.get("file_name") or "").casefold() == lower:
+                    if self._normalize_cloud189_name(it.get("file_name")).casefold() == lower:
                         found = it
                         break
             if found is None:
@@ -3614,6 +3721,25 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             if not isinstance(ids, list):
                 ids = []
             save_as_top_fids = [str(x) for x in ids if str(x)]
+            failed_count, failed_ids = self._extract_batch_failures(j)
+            if failed_count > 0 or failed_ids:
+                if not save_as_top_fids:
+                    self._raise_if_batch_failed(j, "转存")
+                warn_parts = [f"failedCount={failed_count}"]
+                if failed_ids:
+                    warn_parts.append(f"failedFileIdList={failed_ids[:10]}")
+                warn_msg = f"天翼批量转存部分失败（{'，'.join(warn_parts)}，成功 {len(save_as_top_fids)} 项）"
+                logger.warning("[cloud189] SHARE_SAVE %s taskId=%s", warn_msg, task_id)
+                return {
+                    "code": 0,
+                    "message": warn_msg,
+                    "data": {
+                        "save_as": {"save_as_top_fids": save_as_top_fids},
+                        "failed_count": failed_count,
+                        "failed_file_ids": failed_ids,
+                        "partial_failure": True,
+                    },
+                }
             return {"code": 0, "message": "ok", "data": {"save_as": {"save_as_top_fids": save_as_top_fids}}}
         except Exception as e:
             return {"code": 1, "message": str(e), "data": {"save_as": {"save_as_top_fids": []}}}
@@ -3674,7 +3800,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                 rid = str(it.get("id") or it.get("fileId") or "").strip()
                 if not rid:
                     continue
-                name = str(it.get("name") or it.get("fileName") or "").strip()
+                name = self._normalize_cloud189_name(it.get("name") or it.get("fileName") or "").strip()
                 size_val = 0 if is_dir else int(it.get("size") or 0)
                 dtime = self._parse_cloud189_recycle_ts(it.get("lastOpTime") or it.get("createDate"))
                 meta_cache[rid] = {"fileId": rid, "fileName": name, "isFolder": 1 if is_dir else 0}

@@ -1,16 +1,20 @@
 # cloudautostrm 容器镜像打包与生产部署工作文档
 
-> 适用版本：**cloudautostrm v2.60.1（全三端打通「我的自定义模板方案」+ 彻底消除高级正则双入口 + `stream-cache-stats` 配置覆写顺序修正 + CAS 404 按需秒传零长 DB 占用；叠加 v2.60.0 STRM 全平台首播秒开优化、按账号自定义整理冗余区目录与三波次开机编排；零新迁移，Alembic Schema Head：`20261208_mysql_dedup_unique_indexes`，OpenAPI 511 路由，吞错基线 `0/0`，5 道后端静态门禁全 `0`，PWA `sw.js` `v2.60.1`，SQLite / MySQL 8.0 双数据库兼容）**  
+> 适用版本：**cloudautostrm v2.60.2（全 10 盘协议、限流与双进程 Token 刷新锁防坑热修〔天翼 189 批量失败校验与反转义 + 189/139/123 时间戳横向对齐 + 夸克/UC HTML 实体反转义 + 百度 31034 及高频限流精准接入 + 139 CDN `e`/`exp` 过期解析 + 139/光鸭双进程刷新锁〕；叠加 v2.60.1 自定义命名模板三端贯通与 v2.60.0 STRM 全平台首播秒开优化；纯后端零新迁移，Alembic Schema Head：`20261208_mysql_dedup_unique_indexes`，OpenAPI 511 路由，吞错基线 `0/0`，5 道后端静态门禁全 `0`，PWA `sw.js` `v2.60.2`，SQLite / MySQL 8.0 双数据库兼容）**  
 > 镜像架构：`linux/amd64`、`linux/arm64`（100% 纯 Python FastAPI 控制面 :8000 + 独立播放数据面 :8001 + Nginx 三进程物理隔离，支持 `DUAL_PROCESS_PLAYBACK=0` 退回低内存单进程，内置 `telethon==1.38.1` 与 `watchdog==6.0.0`；支持 `docker build --target test` 跑全量测试）  
 > 提示：配置 `StrmPrefixURL` 时请指向 Nginx `WEB_PORT`（如 `http://<宿主机IP>:5115` 或宿主机映射端口 `5116`）；可选纯 Python 播放器反代 302 插件默认采用 **`REVERSE_PROXY_302_ENABLED=auto`**（零目标零开销，在「反代设置」添加有效 Emby/Jellyfin 目标后即自动热启监听 `:8097`；设 `0` 可强制关闭）。  
 > 时间与发布门禁约定：全站时间**一律 UTC 存储、`Z` 后缀输出、前端统一使用 `parseServerDate()` 解析**；发布前必跑 `sh scripts/run_tests.sh`（自动初始化独立临时 `APP_DATA_DIR` + `alembic upgrade head`，串联 `pytest -q`、`check_static_f823.py`、`check_error_catalog.py`、`check_cross_module_calls.py`、`check_swallow.py --baseline`、`check_architecture_bounds.py` 与 `pnpm build`）。  
 > 完整版本变更记录请参见同目录 **`CHANGELOG.md`**（源码内同步维护于 `fork-full/CHANGELOG.md`）。  
-> **当前发布节奏与路线图**：`v2.60.1` 在 `v2.60.0` 基础上全三端（追剧执行/分享预览、监控整理、手动整理）打通设置页「我的自定义模板方案（`custom_naming_templates`）」、收口前端高级正则入口瘦身去重，并清零终审两项后端微优化（`stream-cache-stats` DB 最新配置优先 + CAS 404 按需秒传网络 I/O 零长 DB 连接占用；零新迁移、100% 向后兼容），通过 5 道后端静态门禁全 `0`、隔离库回归与前端 `511` 路由零漂移构建；后续按工作区 `待改清单.md` 推进。  
+> **当前发布节奏与路线图**：`v2.60.2` 为纯后端零迁移防坑热修，针对全 10 盘补齐天翼批量失败防伪绿与反转义、189/139/123 时间戳毫秒与 `UTC+8` 横向对齐、夸克/UC HTML 实体反转义、百度 `31034` 及高频限流精准分类、139 CDN `e`/`exp` 过期解析与 139/光鸭双进程 `token_refresh_lock_context` 零竞态刷新，通过 5 道后端静态门禁全 `0`、4 套目标隔离库回归与 `511` 路由零漂移校验；后续按工作区 `待改清单.md` 推进。  
 > **生产宿主机部署规范**：在生产 NAS / 宿主机执行构建与部署时，请将全部编排文件与卷隔离在独立应用部署目录（如 `<DEPLOY_DIR>`）内，严禁覆盖 `data/`（线上数据库 `app.db` 与 `secrets.json`）或在仓库/脚本中落盘明文密码。
 
 ---
 
-## 0. 最新版本变更摘要（v2.60.1 / v2.60.0 / v2.59.0 / v2.58.3 / v2.58.2 / v2.58.1 / v2.58.0 / v2.57.5 / v2.57.4 / v2.57.3 / v2.57.2 / v2.57.1 / v2.57.0 ...）
+## 0. 最新版本变更摘要（v2.60.2 / v2.60.1 / v2.60.0 / v2.59.0 / v2.58.3 / v2.58.2 / v2.58.1 / v2.58.0 / v2.57.5 / v2.57.4 / v2.57.3 / v2.57.2 / v2.57.1 / v2.57.0 ...）
+
+- **v2.60.2 全 10 盘协议、限流与双进程 Token 刷新锁防坑热修（纯后端零新迁移，Alembic Head `20261208_mysql_dedup_unique_indexes`，OpenAPI 511 路由，吞错基线 `0/0`，5 道后端静态门禁全 `0`，PWA `sw.js` `v2.60.2`）**：
+  - **天翼 189 批量失败校验 + 三盘时间戳横向对齐 + 文件名反转义**：`cloud189_adapter` 在 `delete`/`move_files`/`query_task(SHARE_SAVE)` 显式核验 `failedCount`/`failedFileIdList` 与 `remaining` 杜绝伪绿并按失败项精准兜底单移；天翼 189、移动 139、123 云盘时间戳解析统一拒收 `bool`/`<=0`、13 位毫秒 `// 1000` 与无时区东八区 `UTC+8` 转 UTC（保留带时区 ISO 原 `tzinfo`）；天翼统一 `html.unescape()` + `\' → '` 反转义，夸克与 UC 在 `ls_dir`/`get_detail`/下载元数据/`get_fids`/路径查找全链路做 HTML 实体反转义与同口径匹配；
+  - **百度 31034 及高频限流精准接入 + 139 CDN `e`/`exp` 过期解析 + 139/光鸭双进程刷新锁**：`baidu_adapter.ERROR_CODES` 补齐 `31034`/`110`，`drive_op` 精确接入 `errno=31034`/`code=31034`/`hit interface limit`/`访问上限`/`40140121`（优先于 `"401"` 防误判鉴权）/`code=23018`/`http 405`/`status=405`/`code=405` 并避开裸数字误伤文件名或 `fid`；`_parse_url_expiry()` 补齐 `e`/`exp` 10 位秒与 13 位毫秒解析且忽略 `e=1`；`cloud139_adapter` 与 `guangya_adapter` 补接 `token_refresh_lock_context` 跨进程刷新锁、DB 最新凭据双检复用与 `__lock_timeout__` 保护（严格兼容 `ephemeral_preview_credential_guard`），实现全 10 盘双进程 Token 刷新零竞态。
 
 - **v2.60.1 全三端打通「我的自定义模板方案」+ 前端高级正则入口瘦身去重 + 清零 v2.60.0 终审两项后端微优化（零新迁移，Alembic Head `20261208_mysql_dedup_unique_indexes`，OpenAPI 511 路由，吞错基线 `0/0`，5 道后端静态门禁全 `0`，PWA `sw.js` `v2.60.1`）**：
   - **全三端打通设置页「我的自定义模板方案」**：`system_settings.resolve_custom_naming_template()` 提供单一真相源，`task_executor` 与 `task_share_preview` 同步消费 `custom_naming_template_id`（模板已删安全回退全局默认），`get_manual_organize_options` 返回 `custom_naming_templates`；前端新增共享 `useNamingCenterAdvancedQuery()`（设置页增删改实时失效缓存），在追剧弹窗主下拉（含分享预览透传与已删安全回显）、监控整理弹窗一键套用与手动整理抽屉输出模板下拉三端全部贯通；

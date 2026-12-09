@@ -145,6 +145,7 @@ _RATE_LIMIT_TOKENS = (
     "paramflowexception",
     "frequency",
     "频繁",
+    "频控",
     "限流",
     "请求过于频繁",
     "稍后再试",
@@ -152,6 +153,16 @@ _RATE_LIMIT_TOKENS = (
     "code=99",
     "errno=99",
     "code=31000",
+    "errno=31034",
+    "code=31034",
+    "hit interface limit",
+    "访问上限",
+    "40140121",
+    "code=23018",
+    "errno=23018",
+    "http 405",
+    "status=405",
+    "code=405",
 )
 
 _NOT_FOUND_TOKENS = (
@@ -252,6 +263,15 @@ def classify_drive_error(
         )
     if type(exc_or_msg).__name__ == "DriveAuthRequired":
         return ClassifiedDriveError(DriveErrorKind.AUTH, msg, status_code=code or 401, retryable=False)
+    # 115 OpenAPI 频控码 40140121 包含子串 "401"，须先于 _AUTH_TOKENS 判定避免误判为鉴权失效
+    if "40140121" in lower:
+        return ClassifiedDriveError(
+            DriveErrorKind.RATE_LIMIT,
+            msg,
+            status_code=code,
+            retry_after=parsed_ra,
+            retryable=True,
+        )
     if code == 401 or any(tok in lower for tok in _AUTH_TOKENS):
         return ClassifiedDriveError(DriveErrorKind.AUTH, msg, status_code=code, retryable=False)
     if any(tok in lower for tok in _RISK_TOKENS):
