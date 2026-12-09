@@ -3220,7 +3220,35 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                 if cursor:
                     seen_cursors.add(str(cursor))
                 payload = self._list_disk_dir(parent_file_id, cursor=cursor)
-                batch = payload.get("items") or payload.get("fileList") or []
+                if not isinstance(payload, dict):
+                    return {
+                        "code": 1,
+                        "protocol_drift": True,
+                        "protocol_drift_reason": "invalid_payload_type",
+                        "message": "protocol_drift: 移动云盘列目录响应非 dict",
+                        "data": {"list": []},
+                    }
+                if "items" in payload:
+                    raw_batch = payload.get("items")
+                elif "fileList" in payload:
+                    raw_batch = payload.get("fileList")
+                else:
+                    return {
+                        "code": 1,
+                        "protocol_drift": True,
+                        "protocol_drift_reason": "missing_items",
+                        "message": "protocol_drift: 移动云盘列目录响应缺少 items/fileList 列表字段",
+                        "data": {"list": []},
+                    }
+                if not isinstance(raw_batch, list):
+                    return {
+                        "code": 1,
+                        "protocol_drift": True,
+                        "protocol_drift_reason": "invalid_items_type",
+                        "message": "protocol_drift: 移动云盘列目录响应 items/fileList 字段非 list",
+                        "data": {"list": []},
+                    }
+                batch = raw_batch
                 added_in_page = 0
                 for item in batch:
                     file_type = item.get("fileType")

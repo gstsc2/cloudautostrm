@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query, Request
+from typing import Any
+
+from fastapi import APIRouter, Body, Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
@@ -21,10 +23,17 @@ from app.services.login_background import (
     get_public_login_background,
     update_login_background_config,
 )
-from app.services.system_settings import get_or_create_system_config, load_save_rule_config, update_save_rule_config
+from app.services.system_settings import (
+    get_drama_quality_policy,
+    get_or_create_system_config,
+    load_save_rule_config,
+    update_drama_quality_policy,
+    update_save_rule_config,
+)
 
 
 router = APIRouter()
+settings_router = APIRouter()
 
 
 @router.get("/save-rules", response_model=SaveRuleConfigOut, dependencies=[Depends(require_permissions(TASK_READ))])
@@ -111,3 +120,42 @@ def preview_login_background_settings(
     data = get_public_login_background(db, force_refresh=refresh)
     db.commit()
     return LoginBackgroundPublicOut(**data)
+
+
+@settings_router.get(
+    "/drama-quality-policy",
+    dependencies=[Depends(require_permissions(TASK_READ))],
+)
+def get_drama_quality_policy_settings(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """v2.59.0 Stage 1: 读取全局与分档追剧/电影画质策略。"""
+    return get_drama_quality_policy(db)
+
+
+@settings_router.put(
+    "/drama-quality-policy",
+    dependencies=[Depends(require_permissions(TASK_WRITE))],
+)
+def put_drama_quality_policy_settings(
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """v2.59.0 Stage 1: 更新全局与分档追剧/电影画质策略（严格边界校验 + 审计）。"""
+    try:
+        data = update_drama_quality_policy(db, payload=payload)
+    except ValueError as exc:
+        raise bad_request("VALIDATION_ERROR", str(exc)) from exc
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action="system_settings.drama_quality_policy.update",
+        target_type="system_config",
+        target_id="drama_quality_policy",
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=True,
+        detail=f"enabled={data['enabled']} scope={data['scope']} mode={data['defaults']['mode']}",
+    )
+    db.commit()
+    return data

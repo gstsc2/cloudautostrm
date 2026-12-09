@@ -67,13 +67,30 @@ function loadPref(): { group_by: 'item' | 'work'; page_size: number } {
   return { group_by: 'item', page_size: 30 }
 }
 
+type OrganizeRecordStatusFilter = 'all' | 'success' | 'needs_confirm' | 'failed' | 'skipped' | 'today'
+const VALID_RECORD_STATUSES = new Set<OrganizeRecordStatusFilter>([
+  'all',
+  'success',
+  'needs_confirm',
+  'failed',
+  'skipped',
+  'today',
+])
+function normalizeStatusFilter(raw: unknown): OrganizeRecordStatusFilter {
+  const s = String(raw || '').trim()
+  return VALID_RECORD_STATUSES.has(s as OrganizeRecordStatusFilter)
+    ? (s as OrganizeRecordStatusFilter)
+    : 'all'
+}
+
 const initPref = loadPref()
 const filters = reactive({
   q: '',
   storage: 'all' as 'all' | 'cloud' | 'local',
   account_name: '',
   source: 'all' as 'all' | 'drama' | 'monitor',
-  status: (String(route.query.status || 'all') as 'all' | 'success' | 'needs_confirm' | 'failed' | 'skipped' | 'today'),
+  status: normalizeStatusFilter(route.query.status),
+  identify_source: 'all' as 'all' | 'ai' | 'ai_hit' | 'ai_miss' | 'tmdb' | 'rule' | 'manual',
   group_by: initPref.group_by as 'item' | 'work',
   page: 1,
   page_size: initPref.page_size,
@@ -82,7 +99,7 @@ const filters = reactive({
 const loading = ref(false)
 const total = ref(0)
 const accounts = ref<string[]>([])
-const counts = ref<OrganizeRecordsCounts>({ all: 0, cloud: 0, local: 0, needs_confirm: 0, failed: 0, today: 0 })
+const counts = ref<OrganizeRecordsCounts>({ all: 0, cloud: 0, local: 0, needs_confirm: 0, failed: 0, today: 0, ai_fallback: 0, ai_hit: 0, ai_miss: 0 })
 const items = ref<OrganizeRecordItem[]>([])
 const works = ref<OrganizeWorkGroup[]>([])
 
@@ -115,27 +132,58 @@ function persistPref() {
 }
 
 let searchDebounce: ReturnType<typeof setTimeout> | null = null
+let loadSeq = 0
+let loadAbort: AbortController | null = null
+
+function isAbortError(err: unknown): boolean {
+  const e = err as { code?: string; name?: string } | null | undefined
+  return Boolean(e && (e.code === 'ERR_CANCELED' || e.name === 'CanceledError' || e.name === 'AbortError'))
+}
+
 function onSearchInput() {
   if (searchDebounce) clearTimeout(searchDebounce)
   searchDebounce = setTimeout(() => {
+    searchDebounce = null
     filters.page = 1
     void loadRecords()
   }, 260)
 }
 
+function clearSearch() {
+  if (searchDebounce) {
+    clearTimeout(searchDebounce)
+    searchDebounce = null
+  }
+  filters.q = ''
+  filters.page = 1
+  void loadRecords()
+}
+
 async function loadRecords() {
+  const seq = ++loadSeq
+  if (loadAbort) {
+    loadAbort.abort()
+    loadAbort = null
+  }
+  const ctrl = new AbortController()
+  loadAbort = ctrl
   loading.value = true
   try {
-    const res = await fetchOrganizeRecords({
-      q: filters.q.trim() || undefined,
-      storage: filters.storage,
-      account_name: filters.account_name || undefined,
-      source: filters.source,
-      status: filters.status,
-      group_by: filters.group_by,
-      page: filters.page,
-      page_size: filters.page_size,
-    })
+    const res = await fetchOrganizeRecords(
+      {
+        q: filters.q.trim() || undefined,
+        storage: filters.storage,
+        account_name: filters.account_name || undefined,
+        source: filters.source,
+        status: filters.status,
+        identify_source: filters.identify_source,
+        group_by: filters.group_by,
+        page: filters.page,
+        page_size: filters.page_size,
+      },
+      ctrl.signal,
+    )
+    if (seq !== loadSeq) return
     total.value = res.total
     counts.value = res.counts
     accounts.value = res.accounts || []
@@ -145,9 +193,11 @@ async function loadRecords() {
     lastAnchorIndex.value = null
     openMenuId.value = null
   } catch (err) {
+    if (seq !== loadSeq || isAbortError(err)) return
     toast.error(extractErrorMessage(err, '加载整理记录失败'))
   } finally {
-    loading.value = false
+    if (loadAbort === ctrl) loadAbort = null
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -305,6 +355,22 @@ function statusText(st: string) {
   return '已跳过'
 }
 
+function identifySourceText(src?: string | null) {
+  if (src === 'ai_hit') return 'AI 救回'
+  if (src === 'ai_miss') return 'AI 未命中'
+  if (src === 'manual') return '手动'
+  if (src === 'tmdb') return 'TMDB'
+  return '规则'
+}
+
+function identifySourcePillClass(src?: string | null) {
+  if (src === 'ai_hit') return 'border-violet-500/30 bg-violet-500/12 text-violet-700 dark:text-violet-300'
+  if (src === 'ai_miss') return 'border-amber-500/30 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+  if (src === 'manual') return 'border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+  if (src === 'tmdb') return 'border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+  return 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.55)] text-[hsl(var(--muted-foreground))]'
+}
+
 function formatEpisodeTag(season: number | null, episode: number | null) {
   if (season === null || episode === null) return ''
   return `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`
@@ -330,9 +396,10 @@ function handleGlobalClick(e: MouseEvent) {
 watch(
   () => route.query.status,
   (val) => {
-    const s = String(val || '')
-    if (['all', 'success', 'needs_confirm', 'failed', 'skipped', 'today'].includes(s)) {
-      filters.status = s as typeof filters.status
+    const nextStatus = normalizeStatusFilter(val)
+    if (nextStatus !== filters.status || filters.page !== 1) {
+      filters.status = nextStatus
+      filters.page = 1
       void loadRecords()
     }
   },
@@ -347,7 +414,14 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleGlobalKeydown)
   window.removeEventListener('click', handleGlobalClick)
-  if (searchDebounce) clearTimeout(searchDebounce)
+  if (searchDebounce) {
+    clearTimeout(searchDebounce)
+    searchDebounce = null
+  }
+  if (loadAbort) {
+    loadAbort.abort()
+    loadAbort = null
+  }
 })
 </script>
 
@@ -388,7 +462,7 @@ onBeforeUnmount(() => {
               v-if="filters.q"
               type="button"
               class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer"
-              @click="filters.q = ''; filters.page = 1; loadRecords()"
+              @click="clearSearch"
             >
               <X class="h-3.5 w-3.5" />
             </button>
@@ -498,6 +572,27 @@ onBeforeUnmount(() => {
                 {{ chip.badge }}
               </span>
             </button>
+
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-medium transition cursor-pointer"
+              :class="
+                filters.identify_source === 'ai'
+                  ? 'border-violet-500 bg-violet-500/15 text-violet-700 dark:text-violet-300 font-semibold shadow-2xs'
+                  : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))] hover:border-violet-500/40 hover:text-violet-600 dark:hover:text-violet-300'
+              "
+              title="筛选经过 AI 兜底（AI 救回或 AI 未命中）的整理记录"
+              @click="setFilterAndReload('identify_source', filters.identify_source === 'ai' ? 'all' : 'ai')"
+            >
+              <Sparkles class="h-3 w-3" />
+              <span>仅看 AI 兜底</span>
+              <span
+                v-if="(counts.ai_fallback || 0) > 0"
+                class="rounded-full bg-violet-500/20 px-1.5 py-0.2 text-[10px] font-semibold text-violet-700 dark:text-violet-200"
+              >
+                {{ counts.ai_fallback }}
+              </span>
+            </button>
           </div>
 
           <div v-if="total > 0" class="text-[11px] text-[hsl(var(--muted-foreground))]">
@@ -538,8 +633,8 @@ onBeforeUnmount(() => {
           <!-- 左侧状态色条 -->
           <div class="absolute inset-y-3.5 left-0 w-1 rounded-r-full" :class="workRailClass(w)" />
 
-          <div class="flex items-start justify-between gap-3">
-            <div class="flex min-w-0 items-start gap-3">
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div class="flex min-w-[min(12.5rem,100%)] flex-1 items-start gap-3">
               <!-- 媒体类型图标徽章 -->
               <div
                 class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border"
@@ -579,11 +674,18 @@ onBeforeUnmount(() => {
                   <span v-if="w.failed_count > 0" class="rounded-full bg-amber-500/15 px-2 py-0.5 font-medium text-amber-700 dark:text-amber-400">
                     失败 {{ w.failed_count }}
                   </span>
+                  <span v-if="(w.ai_hit_count || 0) > 0" class="inline-flex items-center gap-0.5 rounded-full border border-violet-500/30 bg-violet-500/12 px-2 py-0.5 font-medium text-violet-700 dark:text-violet-300">
+                    <Sparkles class="h-2.5 w-2.5" />
+                    AI 救回 {{ w.ai_hit_count }}
+                  </span>
+                  <span v-if="(w.ai_miss_count || 0) > 0" class="rounded-full border border-amber-500/30 bg-amber-500/12 px-2 py-0.5 font-medium text-amber-700 dark:text-amber-300">
+                    AI 未命中 {{ w.ai_miss_count }}
+                  </span>
                 </div>
               </div>
             </div>
 
-            <div v-if="canWrite" class="flex shrink-0 items-center gap-1.5">
+            <div v-if="canWrite" class="flex shrink-0 flex-wrap items-center gap-1.5">
               <Button variant="outline" size="sm" class="h-7.5 rounded-xl px-2.5 text-xs" @click="openBatchManualOrganize(w.sample_items)">
                 <Wand2 class="mr-1 h-3 w-3" />
                 整部重整
@@ -718,8 +820,17 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <!-- 右侧：状态徽章（悬停可看正常 TMDB 匹配明细） + 时间 + 紧凑操作组 -->
-              <div class="flex shrink-0 items-center gap-2">
+              <!-- 右侧：来源标签 + 状态徽章（悬停可看正常 TMDB 匹配明细） + 时间 + 紧凑操作组 -->
+              <div class="flex shrink-0 items-center gap-1.5">
+                <span
+                  class="inline-flex items-center gap-0.5 rounded-full border px-2 py-0.5 text-[10.5px] font-medium"
+                  :class="identifySourcePillClass(rec.identify_source)"
+                  :title="rec.reason || `识别来源：${identifySourceText(rec.identify_source)}`"
+                >
+                  <Sparkles v-if="rec.identify_source === 'ai_hit'" class="h-2.5 w-2.5" />
+                  {{ identifySourceText(rec.identify_source) }}
+                </span>
+
                 <span
                   class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
                   :class="[statusPillClass(rec.status), rec.reason ? 'cursor-help' : '']"
@@ -864,11 +975,11 @@ onBeforeUnmount(() => {
           </select>
         </div>
         <div class="flex items-center gap-2">
-          <Button variant="outline" size="sm" class="h-7.5 rounded-lg px-2" :disabled="filters.page <= 1" @click="filters.page--; loadRecords()">
+          <Button variant="outline" size="sm" class="h-7.5 rounded-lg px-2" :disabled="loading || filters.page <= 1" @click="filters.page--; loadRecords()">
             <ChevronLeft class="h-3.5 w-3.5" />
           </Button>
           <span class="min-w-[54px] text-center font-medium text-[hsl(var(--foreground))]">{{ filters.page }} / {{ totalPages }}</span>
-          <Button variant="outline" size="sm" class="h-7.5 rounded-lg px-2" :disabled="filters.page >= totalPages" @click="filters.page++; loadRecords()">
+          <Button variant="outline" size="sm" class="h-7.5 rounded-lg px-2" :disabled="loading || filters.page >= totalPages" @click="filters.page++; loadRecords()">
             <ChevronRight class="h-3.5 w-3.5" />
           </Button>
         </div>

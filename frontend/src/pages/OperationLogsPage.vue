@@ -57,6 +57,7 @@ import {
   type HealthProbeItem,
   type OperationLogDetail,
   type OperationLogItem,
+  type OperationLogModuleOption,
   type OperationLogSummaryResult,
   type QuotaRuntimeStatus,
   type RunningOperationItem,
@@ -116,6 +117,7 @@ const logsLoading = ref(false)
 const logsList = ref<OperationLogItem[]>([])
 const logsTotal = ref(0)
 const logsModules = ref<string[]>([])
+const logsModuleOptions = ref<OperationLogModuleOption[]>([])
 const logsSummary = ref<OperationLogSummaryResult | null>(null)
 const selectedLogDetail = ref<OperationLogDetail | null>(null)
 const detailDrawerOpen = ref(false)
@@ -198,12 +200,18 @@ function statusLabel(st: string) {
 
 const MODULE_LABELS: Record<string, string> = {
   drama: '追剧转存',
+  drama_quality_policy: '画质与洗版策略',
   sync: '网盘同步',
   monitor_organize: '监控整理',
+  organize_records: '整理记录',
   dl302_strm: 'STRM 生成',
   dl302_cas: 'CAS 生成',
+  dl2: '302 直链播放',
+  edge_gateway: '外部边缘网关',
   strm_scrape: 'NFO 刮削',
   lsdir_cache: '目录缓存',
+  lsdir_scan: '网盘目录扫描',
+  drive_lsdir_scan: '网盘全量扫描',
   subscription: '豆瓣/MP 订阅',
   hdhive: 'HDHive',
   notify: '消息通知',
@@ -216,34 +224,72 @@ const MODULE_LABELS: Record<string, string> = {
   strm_reconcile: 'STRM 差异对账',
   strm_prefix_audit: 'STRM 前缀巡检',
   organize_redundant: '冗余区整理',
+  library_dedup: '媒体库精准去重',
+  library_delete: '媒体库文件清理',
   library_repair: '库内重整',
   library_health: '媒体库健康',
+  bluray_migrate: '蓝光目录迁移',
   drive_account: '网盘账号',
+  drive_probe: '网盘账号探活',
   drive_trash: '云盘回收站',
+  file_manager: '网盘文件管理',
   account_select: '账号调度选择',
   drama_auto_search: '任务自动追更',
+  resource_search: '资源搜索',
   keyword_sub: '关键词订阅',
   rss_sub: 'RSS 订阅',
   tmdb_sub: 'TMDB 榜单订阅',
+  magnet_subscription: '磁力订阅',
   tmdb_cache: 'TMDB 缓存',
   offline: '离线监控',
-  offline_download: '115 离线下载',
+  offline_download: '磁力离线',
+  offline_downloads: '离线下载任务',
+  offline_ad_filter: '离线广告过滤',
   outbound: '出站代理',
+  emby_webhook: 'Emby 回调联动',
   scheduler: '定时调度',
   maintenance: '系统维护',
+  template: '任务模板',
   reconcile: '三方对账',
   selfcheck: '系统自检',
-  credentials: '凭据轮换',
+  credentials: '凭据安全',
+  auth: '登录与会话',
   ingest_file: '文件入库',
   bot_poll: '机器人轮询',
   ai_agent: 'AI 智能体',
   cross_drive_migrate: '跨盘搬运',
   emby_sync: 'Emby 双向同步',
   plugin: '扩展插件',
+  plugins: '扩展插件',
+  webpush: '浏览器推送',
+  telegram: 'Telegram 监控',
+  telegram_capture: 'TG 频道捕链',
+  workflow: '工作流',
+  system: '系统运行',
 }
 
+const dynamicModuleLabelMap = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = { ...MODULE_LABELS }
+  for (const opt of logsModuleOptions.value) {
+    if (opt?.code && opt?.label) {
+      map[opt.code] = opt.label
+    }
+  }
+  return map
+})
+
+const moduleSelectOptions = computed<OperationLogModuleOption[]>(() => {
+  if (logsModuleOptions.value.length > 0) {
+    return logsModuleOptions.value
+  }
+  return logsModules.value.map((code) => ({
+    code,
+    label: dynamicModuleLabelMap.value[code] || code,
+  }))
+})
+
 function moduleLabel(mod: string) {
-  return MODULE_LABELS[mod] || mod
+  return dynamicModuleLabelMap.value[mod] || mod
 }
 
 function statusBadgeClass(st: string) {
@@ -328,6 +374,7 @@ async function loadLogs() {
       logsList.value = listRes.items
       logsTotal.value = listRes.total
       logsModules.value = listRes.modules
+      logsModuleOptions.value = Array.isArray(listRes.module_options) ? listRes.module_options : []
       logsSummary.value = sumRes
       runningItems.value = runRes.items || []
       runningCount.value = Number(runRes.running_count || 0)
@@ -874,7 +921,7 @@ onBeforeUnmount(() => {
               @change="logFilters.page = 1; loadLogs()"
             >
               <option value="">全部模块</option>
-              <option v-for="m in logsModules" :key="m" :value="m">{{ moduleLabel(m) }}</option>
+              <option v-for="opt in moduleSelectOptions" :key="opt.code" :value="opt.code">{{ opt.label }}</option>
             </select>
             <select
               v-model="logFilters.status"

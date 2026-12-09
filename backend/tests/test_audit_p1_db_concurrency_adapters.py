@@ -515,8 +515,10 @@ def test_p1_r1_visited_shards_ordered_rehash_and_cross_signature_isolation(tmp_p
     state_dir = tmp_path / "p1_r1_state"
     monkeypatch.setattr(st_mod, "resolve_drive_account_lsdir_scan_state_dir", lambda: str(state_dir))
 
-    # 1. 源码断言：_refresh_account_paths 使用保序 dict 而非无序 set
-    scan_src = inspect.getsource(scan_mod._refresh_account_paths)
+    # 1. 源码断言：目录扫盘目标准备（薄拆后位于 scan_checkpoint_state）使用保序 dict 而非无序 set
+    from app.services.lsdir_engine.scan_checkpoint_state import prepare_scan_targets_and_checkpoints
+
+    scan_src = inspect.getsource(prepare_scan_targets_and_checkpoints)
     assert "visited_paths: dict[tuple[str, bool], None] = {}" in scan_src
 
     # 2. PoC-1a：模拟 12,000 -> 26,000 且顺序发生剧烈重排（类似 set 扩容重哈希）后二次保存断点

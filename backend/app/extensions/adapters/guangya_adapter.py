@@ -75,6 +75,42 @@ def _extract_items(payload: Any) -> list[dict[str, Any]]:
     return []
 
 
+def _extract_items_strict(payload: Any) -> list[dict[str, Any]]:
+    """严格提取光鸭列表字段：缺有效 list 键或 data 为非预期类型时抛 ProtocolDriftError，不伪装空目录。"""
+    from app.extensions.runtime.drive_op import ProtocolDriftError
+
+    data = _extract_data(payload)
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    if isinstance(data, dict):
+        for key in ("list", "items", "records", "rows", "fileList", "files"):
+            if key in data:
+                value = data.get(key)
+                if isinstance(value, list):
+                    return [item for item in value if isinstance(item, dict)]
+                raise ProtocolDriftError(
+                    f"光鸭云盘列目录 data.{key} 类型非 list",
+                    drive_type="guangya",
+                    reason="invalid_items_type",
+                )
+    if isinstance(payload, dict):
+        for key in ("list", "items", "records", "rows"):
+            if key in payload:
+                value = payload.get(key)
+                if isinstance(value, list):
+                    return [item for item in value if isinstance(item, dict)]
+                raise ProtocolDriftError(
+                    f"光鸭云盘列目录 {key} 类型非 list",
+                    drive_type="guangya",
+                    reason="invalid_items_type",
+                )
+    raise ProtocolDriftError(
+        "光鸭云盘列目录响应缺少 list/items/records/rows/fileList/files 列表字段",
+        drive_type="guangya",
+        reason="missing_items",
+    )
+
+
 def _to_bool(value: Any) -> bool:
     if isinstance(value, bool):
         return value
@@ -759,7 +795,7 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
             payload = self._client.fs_files(parent_id=parent_id, page=page, page_size=page_size)
             if not _is_success(payload):
                 raise RuntimeError(_extract_message(payload, "获取目录列表失败"))
-            batch = _extract_items(payload)
+            batch = _extract_items_strict(payload)
             if not batch:
                 break
             added_in_page = 0
@@ -1275,6 +1311,8 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         return {"code": 0, "message": "success", "data": data}
 
     def ls_dir(self, pdir_fid: str, max_items: int = 0, **kwargs) -> Dict:
+        from app.extensions.runtime.drive_op import ProtocolDriftError
+
         try:
             self._ensure_login()
             raw_items = self._list_fs_items(self._normalize_root_parent_id(pdir_fid), max_items=max_items)
@@ -1290,6 +1328,14 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
                 for item in raw_items
             ]
             return {"code": 0, "message": "success", "data": {"list": items}}
+        except ProtocolDriftError as drift_exc:
+            return {
+                "code": 1,
+                "protocol_drift": True,
+                "protocol_drift_reason": drift_exc.reason or "missing_items",
+                "message": f"protocol_drift: {drift_exc}",
+                "data": {"list": []},
+            }
         except Exception as exc:
             return {"code": 1, "message": str(exc), "data": {"list": []}}
 

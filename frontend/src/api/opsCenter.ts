@@ -40,11 +40,17 @@ export interface OperationLogDetail extends OperationLogItem {
   entries: OperationLogEntry[]
 }
 
+export interface OperationLogModuleOption {
+  code: string
+  label: string
+}
+
 export interface OperationLogListResult {
   total: number
   page: number
   page_size: number
   modules: string[]
+  module_options?: OperationLogModuleOption[]
   items: OperationLogItem[]
 }
 
@@ -296,6 +302,8 @@ export interface StrmSyncIntegrityReport {
   failed_dirs: number
   failed_dir_paths: string[]
   recovered_failed_dirs: number
+  cliff_frozen_dirs?: number
+  cliff_frozen_paths?: string[]
   refresh_errors: string[]
 }
 
@@ -332,6 +340,8 @@ export interface StrmSyncResult {
   failed_dirs?: number
   failed_dir_paths?: string[]
   recovered_failed_dirs?: number
+  cliff_frozen_dirs?: number
+  cliff_frozen_paths?: string[]
   integrity?: StrmSyncIntegrityReport
   sidecar_mirror_triggered?: boolean
   write_duration_ms?: number
@@ -443,6 +453,7 @@ export async function triggerStrmSync(payload: {
   request_interval_sec?: number
   max_concurrency?: number
   skip_static_if_cached?: boolean
+  force_empty_overwrite?: boolean
 }) {
   const { data } = await http.post<StrmSyncResult>('/dl302/strm/sync', payload, { timeout: 180000 })
   return data
@@ -457,6 +468,7 @@ export async function submitStrmSyncJob(payload: {
   request_interval_sec?: number
   max_concurrency?: number
   skip_static_if_cached?: boolean
+  force_empty_overwrite?: boolean
 }) {
   const { data } = await http.post<StrmSyncJobState>('/dl302/strm/sync/jobs', payload)
   return data
@@ -593,6 +605,7 @@ export interface ThreeWayReconcileResult {
     synced_count: number
     missing_strm_count: number
     orphan_strm_count: number
+    skipped_unmanaged_external?: number
     enabled_targets_count: number
     pending_media_refresh_count: number
     source_accounts_count: number
@@ -609,7 +622,7 @@ export interface ThreeWayReconcileResult {
 export interface ThreeWayReconcileJobState {
   ok: boolean
   job_id: string
-  status: 'queued' | 'running' | 'completed' | 'failed'
+  status: 'queued' | 'running' | 'completed' | 'partial' | 'failed'
   created_at?: string | null
   started_at?: string | null
   finished_at?: string | null
@@ -618,22 +631,29 @@ export interface ThreeWayReconcileJobState {
   report?: ThreeWayReconcileResult | null
 }
 
-export async function fetchThreeWayReconcile(sampleLimit = 80) {
+export async function fetchThreeWayReconcile(sampleLimit = 80, signal?: AbortSignal) {
   const { data } = await http.get<ThreeWayReconcileResult>('/dl302/reconcile/three-way', {
     params: { sample_limit: sampleLimit },
+    headers: { 'X-Silent-Toast': '1' },
+    signal,
   })
   return data
 }
 
-export async function startThreeWayDriveScan(limit = 500) {
+export async function startThreeWayDriveScan(limit = 500, signal?: AbortSignal) {
   const { data } = await http.get<ThreeWayReconcileJobState>('/dl302/reconcile/three-way', {
     params: { include_drive_scan: true, limit },
+    headers: { 'X-Silent-Toast': '1' },
+    signal,
   })
   return data
 }
 
-export async function fetchThreeWayReconcileJob(jobId: string) {
-  const { data } = await http.get<ThreeWayReconcileJobState>(`/dl302/reconcile/jobs/${encodeURIComponent(jobId)}`)
+export async function fetchThreeWayReconcileJob(jobId: string, signal?: AbortSignal) {
+  const { data } = await http.get<ThreeWayReconcileJobState>(`/dl302/reconcile/jobs/${encodeURIComponent(jobId)}`, {
+    headers: { 'X-Silent-Toast': '1' },
+    signal,
+  })
   return data
 }
 
@@ -648,6 +668,7 @@ export async function downloadThreeWayReconcileExport(params: {
       include_drive_scan: Boolean(params.include_drive_scan),
       ...(params.job_id ? { job_id: params.job_id } : {}),
     },
+    headers: { 'X-Silent-Toast': '1' },
     responseType: 'blob',
   })
   return data
@@ -657,7 +678,7 @@ export async function repairThreeWayReconcile(action: 'generate_missing_strm' | 
   const { data } = await http.post<{ ok: boolean; action: string; message: string; detail?: any }>(
     '/dl302/reconcile/repair',
     { action },
-    { timeout: 180000 },
+    { headers: { 'X-Silent-Toast': '1' }, timeout: 180000 },
   )
   return data
 }
@@ -740,9 +761,32 @@ export async function deleteOfflineTask(taskId: number) {
 export interface RedundantStatsResult {
   root: string
   roots: string[]
+  custom_enabled?: boolean
+  custom_roots?: string[]
   files: number
   size_bytes: number
   by_month: Array<{ month: string; files: number; size_bytes: number }>
+}
+
+export interface RedundantAccountItem {
+  account_id: number
+  account_name: string
+  drive_type: string
+  enabled: boolean
+  custom_root: string
+  effective_root: string
+  overridden: boolean
+}
+
+export interface RedundantAccountSettingsResult {
+  custom_enabled: boolean
+  accounts: Record<string, string>
+  account_items: RedundantAccountItem[]
+}
+
+export interface RedundantAccountSettingsUpdatePayload {
+  custom_enabled: boolean
+  accounts: Record<string, string>
 }
 
 export interface RedundantItem {
@@ -759,6 +803,16 @@ export interface RedundantItem {
   purged: boolean
   summary: string
   created_at: string | null
+}
+
+export async function fetchRedundantSettings() {
+  const { data } = await http.get<RedundantAccountSettingsResult>('/monitor-organize/redundant/settings')
+  return data
+}
+
+export async function updateRedundantSettings(payload: RedundantAccountSettingsUpdatePayload) {
+  const { data } = await http.put<RedundantAccountSettingsResult>('/monitor-organize/redundant/settings', payload)
+  return data
 }
 
 export async function fetchRedundantStats() {
@@ -870,6 +924,11 @@ export interface DramaProgressItem {
   last_run_status: string | null
   last_run_at: string | null
   last_run_message: string
+  quality_policy_enabled?: boolean
+  quality_mode?: string
+  pending_wait_count?: number
+  upgraded_count?: number
+  high_quality_unavailable_hint?: boolean
 }
 
 export interface DramaProgressSummaryResult {
@@ -879,6 +938,9 @@ export interface DramaProgressSummaryResult {
     ended: number
     disabled: number
     total_saved_files: number
+    quality_waiting_tasks?: number
+    quality_waiting_episodes?: number
+    quality_upgraded_episodes?: number
   }
   items: DramaProgressItem[]
 }
@@ -1129,6 +1191,24 @@ export interface PlaybackAccelConfig {
   nginx_zero_buffering: boolean
 }
 
+export interface PlaybackFirstPlayConfig {
+  mediainfo_preprobe_enabled: boolean
+  max_changed_strm_trigger: number
+  max_batch_items: number
+  delay_seconds: number
+  interval_115_seconds: number
+  interval_other_seconds: number
+  write_sidecar_json: boolean
+}
+
+export interface StreamCacheReverseProxyMetrics {
+  hijack_302_hits: number
+  hijack_fallbacks: number
+  playbackinfo_rewrites: number
+  intranet_bypasses: number
+  upstream_errors: number
+}
+
 export interface StreamCacheStatsResult {
   config: PlaybackAccelConfig
   files: number
@@ -1137,6 +1217,8 @@ export interface StreamCacheStatsResult {
   misses: number
   hit_rate: number
   cache_dir: string
+  reverse_proxy_metrics?: StreamCacheReverseProxyMetrics
+  stats_source?: string
 }
 
 export interface StrmHealthCheckResult {
@@ -1172,6 +1254,16 @@ export async function fetchStreamCacheStats() {
 
 export async function updatePlaybackAccelConfig(payload: Partial<PlaybackAccelConfig>) {
   const { data } = await http.put<PlaybackAccelConfig>('/playback/accel-config', payload)
+  return data
+}
+
+export async function fetchPlaybackFirstPlayConfig() {
+  const { data } = await http.get<PlaybackFirstPlayConfig>('/playback/first-play-config')
+  return data
+}
+
+export async function updatePlaybackFirstPlayConfig(payload: Partial<PlaybackFirstPlayConfig>) {
+  const { data } = await http.put<PlaybackFirstPlayConfig>('/playback/first-play-config', payload)
   return data
 }
 
@@ -1734,6 +1826,48 @@ export async function triggerTaskAutoSearch(taskId: number) {
 }
 
 // ---------------- F-087 Task Read-Only Transfer Plan Preview ----------------
+export interface TaskTransferPlanItem {
+  fid: string
+  name: string
+  target_name: string
+  rel_path: string
+  size: number
+  is_video: boolean
+  action?: 'save' | 'upgrade_replace' | string
+  ep_key?: string | null
+  quality?: string | null
+  quality_label?: string | null
+  hdr_tag?: string | null
+  replace_old_name?: string | null
+  replace_old_quality?: string | null
+}
+
+export interface TaskTransferPlanWaitingItem {
+  fid?: string
+  name: string
+  rel_path?: string
+  size: number
+  action?: string
+  reason?: string
+  ep_key?: string | null
+  quality?: string | null
+  quality_label?: string | null
+  hdr_tag?: string | null
+  wait_deadline?: string | null
+}
+
+export interface TaskTransferPlanSkippedItem {
+  name: string
+  size: number
+  reason: string
+  category: string
+  action?: string
+  ep_key?: string | null
+  quality?: string | null
+  quality_label?: string | null
+  wait_deadline?: string | null
+}
+
 export interface TaskTransferPlanResult {
   ok: boolean
   dry_run: boolean
@@ -1749,110 +1883,34 @@ export interface TaskTransferPlanResult {
   total_share_bytes: number
   transfer_count: number
   transfer_bytes: number
+  remaining_bytes?: number | null
+  required_bytes?: number
+  risk_file_count?: number
   skipped_count: number
   skipped_library_count: number
   skipped_dest_count: number
   skipped_filter_count: number
-  items_to_transfer: Array<{
-    fid: string
-    name: string
-    target_name: string
-    rel_path: string
-    size: number
-    is_video: boolean
-  }>
-  skipped_items: Array<{
-    name: string
-    size: number
-    reason: string
-    category: string
-  }>
+  skipped_junk_count?: number
+  skipped_quality_count?: number
+  waiting_count?: number
+  upgrade_count?: number
+  wait_deadline?: string | null
+  quality_policy?: {
+    enabled: boolean
+    profile: string
+    source: string
+    mode: string
+    target_quality: string
+  }
+  items_to_transfer: TaskTransferPlanItem[]
+  waiting_items?: TaskTransferPlanWaitingItem[]
+  skipped_items: TaskTransferPlanSkippedItem[]
   message: string
+  reason?: string
 }
 
 export async function previewTaskTransferPlan(taskId: number) {
   const { data } = await http.post<TaskTransferPlanResult>(`/tasks/${taskId}/plan-transfer`)
-  return data
-}
-
-// ---------------- F-069 Item Templates (Suite Clone) ----------------
-export interface ItemTemplateSummary {
-  id: number
-  uid: string
-  name: string
-  description: string | null
-  sections: string[]
-  created_at: string
-  updated_at: string
-}
-
-export interface ItemTemplateDetail extends ItemTemplateSummary {
-  payload: Record<string, any>
-}
-
-export interface ItemTemplateInstantiateResult {
-  ok: boolean
-  template_id: number
-  template_name: string
-  count: number
-  created: Array<{
-    index: number
-    name: string
-    task_id?: number
-    task_name?: string
-    source_id?: number
-    source_name?: string
-    organize_task_id?: number
-    organize_task_name?: string
-    crontab?: string | null
-  }>
-  skipped: Array<{
-    index: number
-    kind: string
-    name: string
-    reason: string
-  }>
-  warnings?: string[]
-}
-
-export async function fetchItemTemplates() {
-  const { data } = await http.get<ItemTemplateSummary[]>('/templates')
-  return data
-}
-
-export async function fetchItemTemplateDetail(id: number) {
-  const { data } = await http.get<ItemTemplateDetail>(`/templates/${id}`)
-  return data
-}
-
-export async function createItemTemplate(payload: {
-  name?: string
-  description?: string
-  payload?: Record<string, any>
-  from_task_id?: number
-  from_source_id?: number
-  from_organize_task_id?: number
-}) {
-  const { data } = await http.post<ItemTemplateDetail>('/templates', payload)
-  return data
-}
-
-export async function instantiateItemTemplate(
-  id: number,
-  payload: {
-    count: number
-    name_pattern: string
-    dir_path_override?: string | null
-    target_root_override?: string | null
-    enable: boolean
-  },
-) {
-  const { data } = await http.post<ItemTemplateInstantiateResult>(`/templates/${id}/instantiate`, payload)
-  return data
-}
-
-export async function deleteItemTemplate(id: number) {
-  const { data } = await http.delete<{ ok: boolean }>(`/templates/${id}`)
   return data
 }
 

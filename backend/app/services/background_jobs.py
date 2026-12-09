@@ -52,6 +52,7 @@ _DEFAULT_NAMESPACE_META: dict[str, tuple[str, str]] = {
     "lsdir_scan": ("low", "网盘目录缓存扫盘"),
     "lsdir_batch_refresh": ("low", "批量目录缓存刷新"),
     "notify_dispatch": ("low", "异步通知派发"),
+    "startup_sequencer": ("low", "开机错峰编排"),
 }
 
 

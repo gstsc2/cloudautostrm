@@ -1436,7 +1436,7 @@ onUnmounted(() => {
           </div>
 
           <div class="flex-1 overflow-y-auto overscroll-contain px-4 py-3.5 sm:px-5 sm:py-4">
-            <RedundantSection />
+            <RedundantSection @settings-updated="loadRedundantSummary" />
           </div>
 
           <div class="flex items-center justify-between gap-2 border-t border-[hsl(var(--border)/0.45)] bg-[hsl(var(--muted)/0.25)] px-4 py-3 sm:px-5">

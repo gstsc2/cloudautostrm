@@ -21,6 +21,7 @@ from app.models.sync_execution import SyncExecution
 from app.models.sync_execution_file import SyncExecutionFile
 from app.models.sync_task import SyncTask
 from app.models.sync_task_drama_link import SyncTaskDramaLink
+from app.models.task import Task
 from app.schemas.task_browse import DriveBrowseIn, DriveBrowseOut
 from app.schemas.sync_execution_files import SyncExecutionFileOut, SyncExecutionFilePageOut
 from app.schemas.sync_task import SyncCancelIn, SyncExecutionOut, SyncRunIn, SyncTaskCreateIn, SyncTaskOut, SyncTaskUpdateIn
@@ -213,7 +214,15 @@ def get_sync_tasks(current: CurrentUser = Depends(get_current_user), db: Session
     uids = [str(t.uid) for t in rows if getattr(t, "uid", None)]
     mapping: dict[str, list[str]] = {}
     if uids:
-        links = db.execute(select(SyncTaskDramaLink).where(SyncTaskDramaLink.sync_task_uid.in_(uids))).scalars().all()
+        links = (
+            db.execute(
+                select(SyncTaskDramaLink)
+                .join(Task, SyncTaskDramaLink.task_uid == Task.task_uid)
+                .where(SyncTaskDramaLink.sync_task_uid.in_(uids))
+            )
+            .scalars()
+            .all()
+        )
         for it in links:
             mapping.setdefault(str(it.sync_task_uid), []).append(str(it.task_uid))
     account_map = _build_account_map(db, rows)
@@ -298,7 +307,15 @@ def post_sync_task(request: Request, payload: SyncTaskCreateIn, current: Current
     )
     db.commit()
     db.refresh(task)
-    linked = db.execute(select(SyncTaskDramaLink.task_uid).where(SyncTaskDramaLink.sync_task_uid == str(task.uid))).scalars().all()
+    linked = (
+        db.execute(
+            select(SyncTaskDramaLink.task_uid)
+            .join(Task, SyncTaskDramaLink.task_uid == Task.task_uid)
+            .where(SyncTaskDramaLink.sync_task_uid == str(task.uid))
+        )
+        .scalars()
+        .all()
+    )
     return _task_out(task, drama_task_uids=[str(x) for x in linked if x], account_map=_build_account_map(db, [task]))
 
 
@@ -317,7 +334,15 @@ def patch_sync_task(request: Request, sync_task_id: int, payload: SyncTaskUpdate
     )
     db.commit()
     db.refresh(task)
-    linked = db.execute(select(SyncTaskDramaLink.task_uid).where(SyncTaskDramaLink.sync_task_uid == str(task.uid))).scalars().all()
+    linked = (
+        db.execute(
+            select(SyncTaskDramaLink.task_uid)
+            .join(Task, SyncTaskDramaLink.task_uid == Task.task_uid)
+            .where(SyncTaskDramaLink.sync_task_uid == str(task.uid))
+        )
+        .scalars()
+        .all()
+    )
     return _task_out(task, drama_task_uids=[str(x) for x in linked if x], account_map=_build_account_map(db, [task]))
 
 

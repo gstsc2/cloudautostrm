@@ -1512,6 +1512,44 @@ class RedundantPurgeIn(BaseModel):
     dry_run: bool = True
 
 
+class RedundantAccountSettingsIn(BaseModel):
+    custom_enabled: bool = False
+    accounts: dict[str, str] = Field(default_factory=dict)
+
+
+@router.get("/redundant/settings", dependencies=[Depends(require_permissions(TASK_READ))])
+def get_redundant_settings_endpoint(db: Session = Depends(get_db)):
+    return redundant_service.get_account_redundant_settings(db)
+
+
+@router.put("/redundant/settings", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def update_redundant_settings_endpoint(
+    request: Request,
+    payload: RedundantAccountSettingsIn,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        res = redundant_service.save_account_redundant_settings(
+            db,
+            custom_enabled=bool(payload.custom_enabled),
+            accounts=dict(payload.accounts or {}),
+        )
+    except ValueError as exc:
+        raise bad_request("MONITOR_REDUNDANT_PATH_INVALID", str(exc)) from exc
+    _audit(
+        db,
+        current,
+        request,
+        action="monitor_organize.redundant.settings.update",
+        target_type="system_config",
+        target_id=redundant_service.REDUNDANT_ACCOUNT_DIRS_CONFIG_KEY,
+        detail=f"custom_enabled={res.get('custom_enabled')} accounts={len(res.get('accounts') or {})}",
+    )
+    db.commit()
+    return res
+
+
 @router.get("/redundant/stats", dependencies=[Depends(require_permissions(TASK_READ))])
 def get_redundant_stats_endpoint(db: Session = Depends(get_db)):
     return redundant_service.get_redundant_stats(db)

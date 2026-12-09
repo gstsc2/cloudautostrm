@@ -17,6 +17,7 @@ import {
   cancelStrmPrefixAuditJob,
   clearStreamHeadCache,
   fetchActiveStrmSyncJob,
+  fetchPlaybackFirstPlayConfig,
   fetchPlaybackSessions,
   fetchStreamCacheStats,
   fetchStrmPrefixAudit,
@@ -25,19 +26,19 @@ import {
   fetchStrmSyncState,
   pauseStrmAccountScan,
   pauseStrmSyncJob,
-  reconcileStrmOrphans,
   rewriteStrmPrefix,
   runStrmHealthCheck,
   startStrmPrefixAuditJob,
   submitStrmSyncJob,
   updatePlaybackAccelConfig,
+  updatePlaybackFirstPlayConfig,
+  type PlaybackFirstPlayConfig,
   type PlaybackSessionItem,
   type StreamCacheStatsResult,
   type StrmFullSyncEstimate,
   type StrmHealthCheckResult,
   type StrmPrefixAuditJobSnap,
   type StrmPrefixAuditResult,
-  type StrmReconcileResult,
   type StrmRewriteResult,
   type StrmRunningBackgroundScanItem,
   type StrmScanCheckpointItem,
@@ -135,6 +136,7 @@ export function useDl302State(props: Dl302SectionProps) {
     else if (sub === 'routes') {
       void loadDl2Stats()
       void loadAccelStats()
+      void loadFirstPlayConfig()
     }
     void router.replace({
       path: route.path,
@@ -293,53 +295,86 @@ export function useDl302State(props: Dl302SectionProps) {
     }
   }
 
-  // F-039: STRM 死链巡检与一键自愈
-  const healthChecking = ref(false)
-  const strmHealthResult = ref<StrmHealthCheckResult | null>(null)
+  // v2.60.0: 首播秒开 · 新入库自动增量 MediaInfo 预探测配置（严格保留服务端未触碰字段）
+  const firstPlayLoaded = ref(false)
+  const firstPlayServerSnapshot = ref<PlaybackFirstPlayConfig | null>(null)
+  const firstPlayForm = reactive<PlaybackFirstPlayConfig>({
+    mediainfo_preprobe_enabled: true,
+    max_changed_strm_trigger: 50,
+    max_batch_items: 15,
+    delay_seconds: 10,
+    interval_115_seconds: 3,
+    interval_other_seconds: 2,
+    write_sidecar_json: true,
+  })
+  const savingFirstPlay = ref(false)
 
-  async function handleStrmHealthCheck(autoHeal: boolean) {
-    healthChecking.value = true
+  async function loadFirstPlayConfig() {
     try {
-      const res = await runStrmHealthCheck({ probe_http: false, auto_heal: autoHeal, limit: 500 })
-      strmHealthResult.value = res
-      toast.success(autoHeal ? 'STRM 巡检与自愈完成' : 'STRM 死链巡检完成', {
-        description: res.message,
-      })
-    } catch (err) {
-      toast.error(extractErrorMessage(err, 'STRM 巡检失败'))
-    } finally {
-      healthChecking.value = false
+      const res = await fetchPlaybackFirstPlayConfig()
+      firstPlayServerSnapshot.value = { ...res }
+      firstPlayForm.mediainfo_preprobe_enabled = Boolean(res.mediainfo_preprobe_enabled)
+      firstPlayForm.max_changed_strm_trigger = Number(res.max_changed_strm_trigger)
+      firstPlayForm.max_batch_items = Number(res.max_batch_items)
+      firstPlayForm.delay_seconds = Number(res.delay_seconds)
+      firstPlayForm.interval_115_seconds = Number(res.interval_115_seconds)
+      firstPlayForm.interval_other_seconds = Number(res.interval_other_seconds)
+      firstPlayForm.write_sidecar_json = Boolean(res.write_sidecar_json)
+      firstPlayLoaded.value = true
+    } catch {
+      // ignore optional panel load error
     }
   }
 
-  // R2-52 + T11: 孤儿 STRM 对账与安全移入 .trash/（接入 useLongJob 进度条）
-  const reconcilingOrphans = ref(false)
-  const strmReconcileResult = ref<StrmReconcileResult | null>(null)
+  async function handleSaveFirstPlay() {
+    if (!canWrite.value || !firstPlayServerSnapshot.value) return
+    const triggerLimit = Math.round(Number(firstPlayForm.max_changed_strm_trigger))
+    const batchItems = Math.round(Number(firstPlayForm.max_batch_items))
+    const delaySec = Number(firstPlayForm.delay_seconds)
+    const int115 = Number(firstPlayForm.interval_115_seconds)
+    const intOther = Number(firstPlayForm.interval_other_seconds)
+    if (
+      !Number.isFinite(triggerLimit) ||
+      !Number.isFinite(batchItems) ||
+      !Number.isFinite(delaySec) ||
+      !Number.isFinite(int115) ||
+      !Number.isFinite(intOther)
+    ) {
+      toast.error('请填写合法的数字参数')
+      return
+    }
+    savingFirstPlay.value = true
+    try {
+      const merged: PlaybackFirstPlayConfig = {
+        ...firstPlayServerSnapshot.value,
+        mediainfo_preprobe_enabled: Boolean(firstPlayForm.mediainfo_preprobe_enabled),
+        write_sidecar_json: Boolean(firstPlayForm.write_sidecar_json),
+        max_changed_strm_trigger: triggerLimit,
+        max_batch_items: batchItems,
+        delay_seconds: delaySec,
+        interval_115_seconds: int115,
+        interval_other_seconds: intOther,
+      }
+      const saved = await updatePlaybackFirstPlayConfig(merged)
+      firstPlayServerSnapshot.value = { ...saved }
+      Object.assign(firstPlayForm, saved)
+      toast.success('首播 MediaInfo 预探测配置已保存')
+    } catch (err) {
+      toast.error(extractErrorMessage(err, '保存首播预探测配置失败'))
+    } finally {
+      savingFirstPlay.value = false
+    }
+  }
+
+  // F-039: STRM 迁移后自动巡检结果展示（供 Dl302StrmOpsPanel 渲染）
+  const strmHealthResult = ref<StrmHealthCheckResult | null>(null)
+
+  // T11: STRM 同步长任务进度条（供 Dl302Section 顶部进度条展示）
   const strmLongJob = useLongJob<any>({
     storageKey: 'dl302-strm-long-job',
     label: 'STRM 同步 / 对账',
     module: 'strm_sync',
   })
-
-  async function handleStrmReconcile(dryRun: boolean) {
-    reconcilingOrphans.value = true
-    try {
-      const res = await strmLongJob.run(() => reconcileStrmOrphans(dryRun))
-      if (!res) return
-      strmReconcileResult.value = res
-      if (res.ok) {
-        toast.success(dryRun ? '孤儿 STRM 预览完成' : '孤儿 STRM 对账完成', {
-          description: res.message,
-        })
-      } else {
-        toast.info(res.message || '未执行孤儿对账')
-      }
-    } catch (err) {
-      toast.error(extractErrorMessage(err, '孤儿 STRM 对账失败'))
-    } finally {
-      reconcilingOrphans.value = false
-    }
-  }
 
   function handleTabSelect(key: Dl302TabKey) {
     activeTab.value = key
@@ -350,6 +385,7 @@ export function useDl302State(props: Dl302SectionProps) {
     }
     if (key === 'dl302') {
       void loadAccelStats()
+      void loadFirstPlayConfig()
       void loadDl2Stats()
     } else if (key === 'sessions') loadPlaybackSessions()
     else if (key === 'cas') loadCasEngine()
@@ -374,6 +410,7 @@ export function useDl302State(props: Dl302SectionProps) {
       if (sub === 'accel') {
         policySubTab.value = 'routes'
         void loadAccelStats()
+        void loadFirstPlayConfig()
       } else if (POLICY_SUB_KEYS.includes(sub)) {
         policySubTab.value = sub as PolicySubTabKey
         if (sub === 'cas') void loadCasEngine()
@@ -918,7 +955,7 @@ export function useDl302State(props: Dl302SectionProps) {
     { value: 'jellyfin', label: 'Jellyfin' },
     { value: 'generic', label: '通用透传' },
   ] as const
-  const proxyTargets = ref<(ProxyTarget & { _key: number })[]>([])
+  const proxyTargets = ref<(ProxyTarget & { _key: number; _bypass_cidrs_text: string })[]>([])
   const reverseProxyStatus = ref<ReverseProxyStatus | null>(null)
   const reloadingReverseProxy = ref(false)
   let proxyTargetKeySeq = 0
@@ -958,6 +995,9 @@ export function useDl302State(props: Dl302SectionProps) {
       path_offset: 0,
       strm_path_map: '',
       rewrite_playback_info: true,
+      bypass_intranet: false,
+      bypass_cidrs: [],
+      _bypass_cidrs_text: '',
       enabled: true,
       _key: ++proxyTargetKeySeq,
     })
@@ -1085,12 +1125,18 @@ export function useDl302State(props: Dl302SectionProps) {
     strmSummary.generated_dir_count = Number(s?.generated_dir_count || 0)
     // proxy targets
     if (Array.isArray(data.proxy_targets)) {
-      proxyTargets.value = data.proxy_targets.map((t) => ({
-        ...t,
-        strm_path_map: String(t.strm_path_map || ''),
-        rewrite_playback_info: t.rewrite_playback_info !== false,
-        _key: ++proxyTargetKeySeq,
-      }))
+      proxyTargets.value = data.proxy_targets.map((t) => {
+        const bypassCidrs = Array.isArray(t.bypass_cidrs) ? t.bypass_cidrs.map((c) => String(c || '').trim()).filter(Boolean) : []
+        return {
+          ...t,
+          strm_path_map: String(t.strm_path_map || ''),
+          rewrite_playback_info: t.rewrite_playback_info !== false,
+          bypass_intranet: Boolean(t.bypass_intranet),
+          bypass_cidrs: bypassCidrs,
+          _bypass_cidrs_text: bypassCidrs.join('\n'),
+          _key: ++proxyTargetKeySeq,
+        }
+      })
     }
   }
 
@@ -1362,7 +1408,11 @@ export function useDl302State(props: Dl302SectionProps) {
     if (!canWrite.value || !configLoaded.value) return
     savingProxy.value = true
     try {
-      const targets = proxyTargets.value.map(({ _key, ...rest }) => rest)
+      const targets = proxyTargets.value.map(({ _key, _bypass_cidrs_text, ...rest }) => ({
+        ...rest,
+        bypass_intranet: Boolean(rest.bypass_intranet),
+        bypass_cidrs: parseCIDRText(_bypass_cidrs_text) || [],
+      }))
       const data = await patchDL302Config({
         intranet_cidrs: parseCIDRText(form.intranet_cidrs_text),
         proxy_targets: targets.length > 0 ? targets as any : null,
@@ -2113,6 +2163,8 @@ export function useDl302State(props: Dl302SectionProps) {
             }
           } else if (latest.paused) {
             toast.info(latest.message || '已安全暂停并保存扫盘断点')
+          } else if (latest.status === 'partial') {
+            toast.info(latest.message || 'STRM 同步已完成，但部分目录触发归零断崖保护已冻结')
           } else if (latest.status === 'success') {
             toast.success(latest.message || 'STRM 同步完成')
             if (latest.result?.sidecar_mirror_triggered || form.strm_mirror_sidecars) {
@@ -2204,7 +2256,11 @@ export function useDl302State(props: Dl302SectionProps) {
     }
   }
 
-  async function handleStrmSync(mode: 'full' | 'incremental', overrideAccountId?: number) {
+  async function handleStrmSync(
+    mode: 'full' | 'incremental',
+    overrideAccountId?: number,
+    opts?: { forceEmptyOverwrite?: boolean },
+  ) {
     if (!canWrite.value) return
     const parsedInterval = Number(strmScanIntervalSec.value.trim())
     const validInterval =
@@ -2225,6 +2281,7 @@ export function useDl302State(props: Dl302SectionProps) {
         request_interval_sec: validInterval,
         max_concurrency: Math.max(1, Math.min(4, Number(strmScanConcurrency.value) || 2)),
         skip_static_if_cached: mode === 'incremental' ? strmSkipStaticIfCached.value : false,
+        force_empty_overwrite: opts?.forceEmptyOverwrite ? true : undefined,
       })
       if (!job.ok) {
         strmSyncing.value = false
@@ -2309,13 +2366,14 @@ export function useDl302State(props: Dl302SectionProps) {
     loadAccelStats,
     handleSaveAccel,
     handleClearHeadCache,
-    healthChecking,
+    firstPlayLoaded,
+    firstPlayServerSnapshot,
+    firstPlayForm,
+    savingFirstPlay,
+    loadFirstPlayConfig,
+    handleSaveFirstPlay,
     strmHealthResult,
-    handleStrmHealthCheck,
-    reconcilingOrphans,
-    strmReconcileResult,
     strmLongJob,
-    handleStrmReconcile,
     handleTabSelect,
     QUARK_PRESETS,
     QUARK_PLAY_MODE_GUIDES,

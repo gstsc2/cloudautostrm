@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import logging
 import os
 import re
 import threading
 import time
 from typing import Any, Callable, Iterable
+
+import requests
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -27,7 +31,13 @@ from app.services.dl2_redirect_parts.primitives import (
 logger = logging.getLogger(__name__)
 
 _NEXT_EP_LOCK = threading.Lock()
-_NEXT_EP_RECENT: dict[tuple[str, str, str], float] = {}
+_NEXT_EP_RECENT: OrderedDict[tuple[str, str, str, str], float] = OrderedDict()
+_NEXT_EP_MAX = 512
+_HEAD_PREFETCH_LOCK = threading.Lock()
+_HEAD_PREFETCH_DRIVES = frozenset({"quark", "uc", "guangya"})
+_HEAD_PREFETCH_BYTES = 2 * 1024 * 1024  # 2 MiB 片头预取
+_HEAD_PREFETCH_CR_RE = re.compile(r"^bytes\s+0-(\d+)/(\d+)$", re.IGNORECASE)
+_HEAD_PREFETCH_FORBIDDEN_CT = frozenset({"application/json", "application/xml", "text/xml", "application/xhtml+xml"})
 _VIDEO_EXT_SET = frozenset({".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".m2ts", ".flv", ".webm", ".wmv", ".mpg", ".mpeg", ".rmvb", ".iso"})
 _NAT_SPLIT_RE = re.compile(r"(\d+)")
 
@@ -289,6 +299,131 @@ def find_next_episode_path(db: Session, *, account_id: int, drive_key: str, clea
     return nxt_full.lstrip("/")
 
 
+def _prefetch_proxy_drive_head_2mb(
+    drive_key: str,
+    clean_path: str,
+    link: Any,
+) -> bool:
+    """为夸克/UC/光鸭下一集预热追加单并发低优 2 MiB 片头预取，写入 playback_accel 磁盘片头缓存。"""
+    if drive_key not in _HEAD_PREFETCH_DRIVES or link is None:
+        return False
+    url = str(getattr(link, "url", "") or "").strip()
+    if not url:
+        return False
+    from app.services import dl2_redirect as _dl2
+
+    if _dl2.is_streaming_direct_link(link):
+        return False
+    if not _HEAD_PREFETCH_LOCK.acquire(blocking=False):
+        return False
+    resp = None
+    sess = None
+    try:
+        from app.core.net_safety import validate_outbound_url
+        from app.extensions.runtime.drive_op import PRIORITY_BACKGROUND, drive_op_priority
+        from app.services import playback_accel
+
+        accel_cfg = playback_accel.get_cached_accel_config_fast()
+        if not accel_cfg.get("head_cache_enabled", True):
+            return False
+
+        fid = str(getattr(link, "fid", "") or "").strip()
+        known_size = int(getattr(link, "size", 0) or 0)
+        end_byte = _HEAD_PREFETCH_BYTES - 1
+        if known_size > 0:
+            end_byte = min(end_byte, known_size - 1)
+            existing = playback_accel.get_head_chunk_slice(
+                clean_path,
+                0,
+                end_byte,
+                drive_key=drive_key,
+                fid=fid,
+                file_size=known_size,
+            )
+            if existing is not None:
+                return True
+
+        proxy_url = str(getattr(link, "proxy_url", "") or "").strip()
+        req_proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else {"http": None, "https": None}
+
+        with drive_op_priority(PRIORITY_BACKGROUND):
+            validate_outbound_url(url, allow_private_networks=False, allow_loopback=False)
+            headers = {k: v for k, v in (getattr(link, "upstream_headers", ()) or ()) if k and v}
+            headers["Range"] = f"bytes=0-{end_byte}"
+            # M-7: 使用独立无 Cookie 持久化 Session 避免跨账号污染与并发竞争，同时透传 link.proxy_url
+            sess = requests.Session()
+            sess.trust_env = False
+            resp = sess.get(
+                url,
+                headers=headers,
+                proxies=req_proxies,
+                allow_redirects=False,
+                stream=True,
+                timeout=(4.0, 12.0),
+            )
+            status_code = int(getattr(resp, "status_code", 0) or 0)
+            if status_code not in (200, 206):
+                return False
+            ct_low = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ct_low and (ct_low.startswith("text/") or ct_low in _HEAD_PREFETCH_FORBIDDEN_CT):
+                return False
+
+            total_size = known_size
+            if status_code == 206:
+                cr = str(resp.headers.get("Content-Range") or "").strip()
+                m_cr = _HEAD_PREFETCH_CR_RE.match(cr)
+                if m_cr is None:
+                    return False
+                parsed_total = int(m_cr.group(2))
+                if parsed_total <= 0:
+                    return False
+                total_size = parsed_total
+            else:
+                cl = str(resp.headers.get("Content-Length") or "").strip()
+                if cl.isdigit() and int(cl) > 0:
+                    total_size = int(cl)
+                if total_size <= 0:
+                    return False
+
+            expected_len = min(_HEAD_PREFETCH_BYTES, total_size)
+            buf = bytearray()
+            for chunk in resp.iter_content(chunk_size=131072):
+                if not chunk:
+                    continue
+                remain = expected_len - len(buf)
+                if remain <= 0:
+                    break
+                buf.extend(chunk[:remain])
+                if len(buf) >= expected_len:
+                    break
+            if len(buf) == expected_len and total_size > 0:
+                playback_accel.put_head_chunk(
+                    clean_path,
+                    bytes(buf),
+                    max_total_mb=int(accel_cfg.get("head_cache_max_total_mb") or 512),
+                    drive_key=drive_key,
+                    fid=fid,
+                    file_size=total_size,
+                )
+                return True
+            return False
+    except Exception as exc:
+        logger.debug("dl2 下一集 2MiB 片头预取跳过 drive=%s path=%s err=%s", drive_key, clean_path[:80], _format_exc(exc))
+        return False
+    finally:
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception as close_exc:
+                logger.debug("dl2 head prefetch close skipped: %s", close_exc)
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception as sess_exc:
+                logger.debug("dl2 head prefetch session close skipped: %s", sess_exc)
+        _HEAD_PREFETCH_LOCK.release()
+
+
 def schedule_next_episode_prewarm(
     *,
     drive_key: str,
@@ -296,23 +431,37 @@ def schedule_next_episode_prewarm(
     account_id: int,
     user_agent: str = "",
     quality: str = "",
+    client_ip: str = "",
+    force_in_testing: bool = False,
 ) -> bool:
-    """v2.31.0 提速优化：播放当前集时异步预热同目录下一集直链，切集命中 5ms 内存缓存秒开。"""
-    if os.getenv("XXM_TESTING") == "1" or not is_dl2_enabled() or not is_dl2_prewarm_enabled():
+    """v2.31.0 / v2.60.0 Stage 2: 播放当前集时异步预热同目录下一集直链（屏蔽探针 UA、UA 分桶去重、透传 strict_account_id/client_ip、夸克/UC/光鸭 2MiB 片头预取）。"""
+    if (os.getenv("XXM_TESTING") == "1" and not force_in_testing) or not is_dl2_enabled() or not is_dl2_prewarm_enabled():
         return False
     if account_id <= 0 or drive_key not in DL2_SUPPORTED:
         return False
+    from app.extensions.runtime.drive_op import is_media_scanner_probe_ua
+
+    ua_norm = str(user_agent or "").strip()
+    if is_media_scanner_probe_ua(ua_norm):
+        return False
+    ua_bucket = hashlib.sha1(ua_norm.encode("utf-8", errors="ignore")).hexdigest()[:12] if ua_norm else "default"
     now = time.monotonic()
-    key = (drive_key, clean_path, str(quality or "").strip().lower())
+    key = (drive_key, clean_path, str(quality or "").strip().lower(), ua_bucket)
     with _NEXT_EP_LOCK:
         last = _NEXT_EP_RECENT.get(key)
         if last is not None and (now - last) < 120.0:
             return False
         _NEXT_EP_RECENT[key] = now
-        if len(_NEXT_EP_RECENT) > 512:
-            cutoff = now - 300.0
-            for k in [kk for kk, ts in _NEXT_EP_RECENT.items() if ts < cutoff]:
-                _NEXT_EP_RECENT.pop(k, None)
+        _NEXT_EP_RECENT.move_to_end(key)
+        cutoff = now - 300.0
+        while _NEXT_EP_RECENT:
+            _oldest_k, oldest_ts = next(iter(_NEXT_EP_RECENT.items()))
+            if len(_NEXT_EP_RECENT) > _NEXT_EP_MAX or oldest_ts < cutoff:
+                _NEXT_EP_RECENT.popitem(last=False)
+            else:
+                break
+
+    eff_client_ip = str(client_ip or "").strip()
 
     def _worker() -> None:
         from app.db.session import SessionLocal, engine as db_engine
@@ -336,18 +485,22 @@ def schedule_next_episode_prewarm(
         try:
             from app.services import dl2_redirect as _dl2
 
-            # M-10: 查找完下一集即刻释放 DB 连接，再用短会话解耦解析直链
-            _dl2.resolve_for_redirect_in_fresh_session(
+            # M-10 / v2.60.0: 短会话解耦解析直链，显式透传 strict_account_id 与 client_ip
+            nxt_link, _, _, _ = _dl2.resolve_for_redirect_in_fresh_session(
                 bind_obj,
                 drive_key,
                 nxt_path,
-                user_agent=user_agent,
+                user_agent=ua_norm,
+                client_ip=eff_client_ip,
                 nocache=False,
                 is_head=False,
+                strict_account_id=int(account_id),
                 from_prewarm=True,
                 quality=quality,
             )
             logger.debug("dl2 下一集自动预热成功 drive=%s cur=%s next=%s", drive_key, clean_path[:80], nxt_path[:80])
+            if drive_key in _HEAD_PREFETCH_DRIVES and nxt_link is not None:
+                _prefetch_proxy_drive_head_2mb(drive_key, nxt_path, nxt_link)
         except Exception as exc:
             logger.debug("dl2 下一集自动预热跳过 drive=%s cur=%s err=%s", drive_key, clean_path[:80], _format_exc(exc))
 

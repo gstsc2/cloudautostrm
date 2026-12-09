@@ -36,6 +36,7 @@ from app.services.dl2_redirect import (
     is_ip_intranet,
     is_streaming_direct_link,
     normalize_dl2_path,
+    build_rfc5987_content_disposition,
     probe_redirect_head_meta,
     resolve_effective_quark_quality,
     resolve_for_redirect,
@@ -320,6 +321,7 @@ async def dl2_redirect_endpoint(
                 account_id=link.account_id,
                 user_agent=ua,
                 quality=eff_quality,
+                client_ip=client_ip,
             )
         effective_mode = str(link.mode or "redirect")
         transport_reason = ""
@@ -352,7 +354,8 @@ async def dl2_redirect_endpoint(
                 )
 
         headers = {
-            "Cache-Control": f"private, max-age={cache_ttl}",
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
             "X-DL2-Drive": drive_key,
             "X-DL2-Mode": effective_mode,
             "X-DL2-Fid": _safe_header_value(link.fid),
@@ -361,6 +364,8 @@ async def dl2_redirect_endpoint(
             "X-DL2-Resolve-Ms": f"{resolve_ms:.2f}",
             "X-DL2-Hop-Ms": f"{hop_ms:.2f}",
         }
+        if not is_streaming_link:
+            headers["Content-Disposition"] = build_rfc5987_content_disposition(clean_path)
         if str(os.getenv("DL2_DEBUG_HEADERS", "0") or "").strip().lower() in {"1", "true", "yes", "on"}:
             headers["X-DL2-Account-Id"] = str(int(link.account_id or 0))
         if transport_reason:
@@ -462,6 +467,8 @@ async def dl2_redirect_endpoint(
                         cached_size=link.size,
                         clean_path=clean_path,
                         user_agent=ua,
+                        drive_key=drive_key,
+                        fid=str(link.fid or ""),
                     )
                 )
                 head_headers["Accept-Ranges"] = "bytes"
@@ -469,7 +476,7 @@ async def dl2_redirect_endpoint(
                 if total_size is not None and total_size > 0:
                     head_headers["Content-Length"] = str(total_size)
             return Response(status_code=200, headers=head_headers)
-        return RedirectResponse(url=link.url, status_code=307, headers=headers)
+        return RedirectResponse(url=link.url, status_code=302, headers=headers)
     except Dl2Error as exc:
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
         dl2_stats.record_error(
@@ -522,6 +529,7 @@ def get_dl2_stats(db: Session = Depends(get_db)) -> dict[str, Any]:
 class Dl2InternalSyncIn(BaseModel):
     reload_reverse_proxy: bool = False
     clear_dl2_cache: bool = False
+    accel_only: bool = False
     account_id: int | None = None
     drive_type: str | None = None
     account_name: str | None = None
@@ -574,6 +582,7 @@ def post_dl2_internal_sync(payload: Dl2InternalSyncIn, request: Request) -> dict
     return apply_local_playback_invalidation(
         reload_reverse_proxy=bool(payload.reload_reverse_proxy),
         clear_dl2_cache=bool(payload.clear_dl2_cache),
+        accel_only=bool(payload.accel_only),
         account_id=payload.account_id,
         drive_type=payload.drive_type,
         account_name=payload.account_name,
@@ -603,6 +612,7 @@ def get_dl2_reverse_proxy_status() -> dict[str, Any]:
             return rp
         return {
             "enabled": dl2_reverse_proxy.is_reverse_proxy_enabled(),
+            "env_mode": dl2_reverse_proxy.get_reverse_proxy_env_mode(),
             "running": False,
             "mode": "python_plugin",
             "listeners": [],

@@ -83,6 +83,7 @@ api_router.include_router(openlist_settings.router, prefix="/openlist", tags=["o
 api_router.include_router(tmdb_settings.router, prefix="/tmdb", tags=["tmdb"])
 api_router.include_router(tmdb_cache.router, prefix="/tmdb", tags=["tmdb"])
 api_router.include_router(system_settings.router, prefix="/system-settings", tags=["system-settings"])
+api_router.include_router(system_settings.settings_router, prefix="/settings", tags=["system-settings"])
 api_router.include_router(overview.router, prefix="/system", tags=["system"])
 api_router.include_router(media_discovery.router, prefix="/media", tags=["media"])
 api_router.include_router(media_targets.router, prefix="/media-targets", tags=["media-targets"])

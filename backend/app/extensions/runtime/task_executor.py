@@ -260,6 +260,39 @@ class TaskExecutor:
 
         self._write_with_session(_persist)
 
+    def _persist_quality_state(
+        self,
+        *,
+        task: Task,
+        tree: Tree,
+        now_utc: datetime | None = None,
+    ) -> None:
+        """v2.59.0 Stage 1: 短会话写回 Task.extra_json['quality_state']（保留其余 extra 存量键 + 自动 TTL 裁剪）。"""
+        task_id = int(getattr(task, "id", 0) or 0)
+        if task_id <= 0 or not bool(getattr(tree, "_quality_state_dirty", False)):
+            return
+        new_state = getattr(tree, "_quality_state", None)
+        if not isinstance(new_state, dict):
+            return
+        from app.services.drama_quality_policy import prune_quality_state
+
+        def _persist(db: Session) -> None:
+            row = db.get(Task, task_id)
+            if row is None:
+                return
+            extra_obj: dict[str, Any] = {}
+            if getattr(row, "extra_json", None):
+                try:
+                    parsed = json.loads(row.extra_json)
+                    if isinstance(parsed, dict):
+                        extra_obj = parsed
+                except (TypeError, ValueError) as exc:
+                    logger.debug("task_executor parse extra_json for quality_state failed task_id=%s: %s", task_id, exc)
+            extra_obj["quality_state"] = prune_quality_state(new_state, now_utc=now_utc)
+            row.extra_json = json.dumps(extra_obj, ensure_ascii=False)
+
+        self._write_with_session(_persist)
+
     def _capture_snapshot_outside_main_session(
         self,
         *,
@@ -398,10 +431,12 @@ class TaskExecutor:
         last_stage = ""
         last_message = ""
         newly_invalid_links: list[dict[str, str]] = []
+        round_saved_ep_keys: set[str] = set()
 
         for index, url in enumerate(candidates, start=1):
             task_data["shareurl"] = url
             task_data["_failover_attempted"] = index
+            task_data["quality_saved_ep_keys"] = set(round_saved_ep_keys)
             is_active_link = bool(active_url) and url == active_url
             task_data["startfid"] = original_startfid if is_active_link else ""
             if total > 1:
@@ -436,6 +471,12 @@ class TaskExecutor:
 
             ok_count += 1
             trees.append(tree)
+            if isinstance(getattr(tree, "_quality_state", None), dict):
+                task_data["quality_state"] = getattr(tree, "_quality_state")
+            for epk in (getattr(tree, "_quality_saved_ep_keys", None) or ()):
+                epk_str = str(epk or "").strip()
+                if epk_str:
+                    round_saved_ep_keys.add(epk_str)
             count = int(getattr(tree, "_transfer_count", 0) or 0)
             transfer_total += count
             for item in (getattr(tree, "_changed_relative_dirs", None) or []):
@@ -484,6 +525,12 @@ class TaskExecutor:
         merged_missing_episodes: list[str] = []
         merged_risk_count = 0
         merged_risk_names: list[str] = []
+        merged_waiting_ep_keys: set[str] = set()
+        merged_saved_ep_keys: set[str] = set(round_saved_ep_keys)
+        merged_quality_dirty = False
+        merged_quality_state = None
+        merged_upgrade_count = 0
+        merged_upgraded_details: list[dict[str, Any]] = []
         for t in trees:
             for ep in (getattr(t, "_missing_episodes", None) or []):
                 if ep not in merged_missing_episodes:
@@ -492,19 +539,72 @@ class TaskExecutor:
             for rn in (getattr(t, "_risk_file_names", None) or []):
                 if rn not in merged_risk_names:
                     merged_risk_names.append(rn)
+            for wk in (getattr(t, "_quality_waiting_ep_keys", None) or ()):
+                wk_str = str(wk or "").strip()
+                if wk_str:
+                    merged_waiting_ep_keys.add(wk_str)
+            for sk in (getattr(t, "_quality_saved_ep_keys", None) or ()):
+                sk_str = str(sk or "").strip()
+                if sk_str:
+                    merged_saved_ep_keys.add(sk_str)
+            if bool(getattr(t, "_quality_state_dirty", False)):
+                merged_quality_dirty = True
+            if isinstance(getattr(t, "_quality_state", None), dict):
+                merged_quality_state = getattr(t, "_quality_state")
+            merged_upgrade_count += int(getattr(t, "_quality_upgrade_count", 0) or 0)
+            raw_up = getattr(t, "_quality_upgraded_details", None)
+            if isinstance(raw_up, list):
+                merged_upgraded_details.extend(raw_up)
+        effective_merged_waiting = merged_waiting_ep_keys - merged_saved_ep_keys
+        merged_quality_waiting = len(effective_merged_waiting)
+        if isinstance(merged_quality_state, dict) and merged_saved_ep_keys:
+            from app.services.drama_quality_policy import prune_quality_state
+
+            merged_quality_state = prune_quality_state(
+                merged_quality_state,
+                saved_ep_keys=merged_saved_ep_keys,
+                now_utc=task_data.get("quality_now_utc"),
+            )
         setattr(merged, "_partial_reason", merged_partial_reason)
         setattr(merged, "_partial_message", merged_partial_message)
         setattr(merged, "_missing_episodes", merged_missing_episodes)
         setattr(merged, "_risk_file_count", merged_risk_count)
         setattr(merged, "_risk_file_names", merged_risk_names)
+        setattr(merged, "_quality_waiting_count", merged_quality_waiting)
+        setattr(merged, "_quality_waiting_ep_keys", sorted(effective_merged_waiting))
+        setattr(merged, "_quality_saved_ep_keys", sorted(merged_saved_ep_keys))
+        setattr(merged, "_quality_state_dirty", merged_quality_dirty)
+        setattr(merged, "_quality_upgrade_count", merged_upgrade_count)
+        setattr(merged, "_quality_upgraded_details", merged_upgraded_details)
+        if merged_quality_state is not None:
+            setattr(merged, "_quality_state", merged_quality_state)
         return merged
 
     def _attach_link_runtime_meta(self, execution: Any, task: Any) -> None:
-        """把多链接运行明细搬到 execution，供通知层（build_task_section）读取。"""
+        """把多链接与画质等待/洗版运行明细搬到 execution，供通知层（build_task_section）读取。"""
         raw = getattr(task, "_runtime_invalid_links", None)
         setattr(execution, "_invalid_links", list(raw) if isinstance(raw, list) else [])
         setattr(execution, "_link_total", int(getattr(task, "_runtime_link_total", 0) or 0))
         setattr(execution, "_link_ok_count", int(getattr(task, "_runtime_link_ok_count", 0) or 0))
+        rt_tree = getattr(task, "_runtime_tree", None)
+        waiting_count = int(getattr(rt_tree, "_quality_waiting_count", 0) or 0) if rt_tree is not None else 0
+        waiting_eps = list(getattr(rt_tree, "_quality_waiting_ep_keys", None) or []) if rt_tree is not None else []
+        upgrade_count = int(getattr(rt_tree, "_quality_upgrade_count", 0) or 0) if rt_tree is not None else 0
+        raw_upgrades = getattr(rt_tree, "_quality_upgraded_details", None) if rt_tree is not None else None
+        upgraded_details = [dict(x) for x in raw_upgrades if isinstance(x, dict)] if isinstance(raw_upgrades, list) else []
+        deadlines: dict[str, str] = {}
+        q_state = getattr(rt_tree, "_quality_state", None) if rt_tree is not None else None
+        if isinstance(q_state, dict):
+            pending_map = q_state.get("pending_episodes")
+            if isinstance(pending_map, dict):
+                for ep_k, entry in pending_map.items():
+                    if isinstance(entry, dict) and entry.get("wait_deadline"):
+                        deadlines[str(ep_k)] = str(entry.get("wait_deadline"))
+        setattr(execution, "_quality_waiting_count", waiting_count)
+        setattr(execution, "_quality_waiting_ep_keys", waiting_eps)
+        setattr(execution, "_quality_upgrade_count", upgrade_count)
+        setattr(execution, "_quality_upgraded_details", upgraded_details)
+        setattr(execution, "_quality_pending_deadlines", deadlines)
 
     def run_task(
         self,
@@ -522,6 +622,8 @@ class TaskExecutor:
         audit_source: str = audit.SOURCE_MANUAL,
         audit_ip: str | None = None,
         audit_enabled: bool = True,
+        force_bypass_quality_wait: bool = False,
+        quality_now_utc: datetime | None = None,
     ) -> TaskExecution:
         """运行任务入口：统一在成功/异常出口写入运行审计，并按账号/目录接入写协调锁（v2.42.0）。"""
         from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
@@ -567,6 +669,8 @@ class TaskExecutor:
                     allow_drama_plugins=allow_drama_plugins,
                     keep_runtime_tree=keep_runtime_tree,
                     repair_banned_after=repair_banned_after,
+                    force_bypass_quality_wait=force_bypass_quality_wait,
+                    quality_now_utc=quality_now_utc,
                 )
         except Exception as exc:
             if audit_enabled:
@@ -661,6 +765,8 @@ class TaskExecutor:
         allow_drama_plugins: bool = False,
         keep_runtime_tree: bool = False,
         repair_banned_after: bool = False,
+        force_bypass_quality_wait: bool = False,
+        quality_now_utc: datetime | None = None,
     ) -> TaskExecution:
         if not task.enabled:
             raise bad_request('TASK_DISABLED', '任务已禁用')
@@ -760,6 +866,89 @@ class TaskExecutor:
                 task_data["library_existing_episodes"] = set()
         else:
             task_data["library_existing_episodes"] = set()
+
+        # v2.59.0 Stage 1: 解析三层继承画质策略并装载 quality_state（零外网 I/O）
+        try:
+            from app.models.tmdb_media_cache import TMDBMediaCache
+            from app.services.drama_quality_policy import normalize_quality_state, resolve_effective_quality_policy
+            from app.services.system_settings import get_drama_quality_policy
+
+            def _load_quality_inputs(rdb: Session) -> tuple[dict[str, Any], Any]:
+                g_pol = get_drama_quality_policy(rdb)
+                genres_val = None
+                tid_q = int(task_data.get("tmdb_id") or 0)
+                mt_q = str(task_data.get("tmdb_media_type") or "").strip().lower()
+                if tid_q > 0 and mt_q in ("tv", "movie"):
+                    raw_tp = (
+                        rdb.execute(
+                            select(TMDBMediaCache.payload_json)
+                            .where(TMDBMediaCache.media_type == mt_q, TMDBMediaCache.tmdb_id == tid_q)
+                            .order_by(TMDBMediaCache.updated_at.desc())
+                            .limit(1)
+                        )
+                        .scalars()
+                        .first()
+                    )
+                    if raw_tp:
+                        try:
+                            parsed_tp = json.loads(raw_tp)
+                            if isinstance(parsed_tp, dict):
+                                genres_val = parsed_tp.get("genres")
+                        except (TypeError, ValueError) as tp_exc:
+                            logger.debug("task_executor parse tmdb genres skipped: %s", tp_exc)
+                return g_pol, genres_val
+
+            g_quality_policy, tmdb_genres_for_quality = self._read_with_session(_load_quality_inputs)
+            eff_quality_policy = resolve_effective_quality_policy(
+                g_quality_policy,
+                task_or_data=task_data,
+                tmdb_genres=tmdb_genres_for_quality,
+            )
+            task_data["task_id"] = int(getattr(task, "id", 0) or 0)
+            task_data["effective_quality_policy"] = eff_quality_policy
+            task_data["quality_state"] = normalize_quality_state(extra_cfg.get("quality_state"))
+            task_data["force_bypass_quality_wait"] = bool(force_bypass_quality_wait)
+            task_data["manual_full_upgrade"] = bool(extra_cfg.get("manual_full_upgrade"))
+            if quality_now_utc is not None:
+                task_data["quality_now_utc"] = quality_now_utc
+
+            # v2.59.0 Stage 2: 洗版模式下装载带画质与体积元数据的库内集数索引（零额外外网调用）
+            if (
+                extra_cfg.get("dedup_library_episodes", True) is not False
+                and eff_quality_policy.enabled
+                and eff_quality_policy.mode in ("upgrade", "wait_then_upgrade")
+            ):
+                try:
+                    from app.services.library_episode_dedup import collect_library_existing_episodes_detailed
+
+                    pref_accs_q = [
+                        str(x or "").strip()
+                        for x in (extra_cfg.get("preferred_accounts") if isinstance(extra_cfg.get("preferred_accounts"), list) else [])
+                        if str(x or "").strip()
+                    ]
+                    task_data["library_existing_episodes_detailed"] = self._read_with_session(
+                        lambda db: collect_library_existing_episodes_detailed(
+                            db,
+                            account_name=task_data.get("account_name"),
+                            account_names=pref_accs_q or None,
+                            taskname=str(task_data.get("taskname") or ""),
+                            tmdb_series_title=task_data.get("tmdb_series_title"),
+                            tmdb_id=task_data.get("tmdb_id"),
+                            media_type=task_data.get("tmdb_media_type"),
+                        )
+                    )
+                except Exception as det_exc:
+                    logger.debug("task_executor collect library_existing_episodes_detailed failed: %s", det_exc)
+                    task_data["library_existing_episodes_detailed"] = {}
+            else:
+                task_data["library_existing_episodes_detailed"] = {}
+        except Exception as qp_exc:
+            logger.debug("task_executor load drama_quality_policy failed: %s", qp_exc)
+            task_data["effective_quality_policy"] = None
+            task_data["quality_state"] = {}
+            task_data["library_existing_episodes_detailed"] = {}
+            task_data["force_bypass_quality_wait"] = bool(force_bypass_quality_wait)
+            task_data["manual_full_upgrade"] = False
 
         if str(getattr(task, "task_type", "") or "") == "drama":
             extra = task_data.get("extra") or {}
@@ -922,6 +1111,29 @@ class TaskExecutor:
         def _run_transfer_with_adapter(active_adapter):
             if not getattr(active_adapter, 'is_active', False):
                 active_adapter.init()
+            active_acc_name = str(
+                getattr(active_adapter, "account_name", None)
+                or task_data.get("account_name")
+                or ""
+            ).strip()
+            active_drive_type = str(getattr(active_adapter, "DRIVE_TYPE", "") or "").strip().lower()
+            active_acc_id: int | None = None
+            if active_acc_name:
+                try:
+                    acc_row = self._read_with_session(
+                        lambda db: db.execute(
+                            select(DriveAccount.id, DriveAccount.drive_type).where(DriveAccount.name == active_acc_name)
+                        ).first()
+                    )
+                    if acc_row is not None:
+                        active_acc_id = int(acc_row[0])
+                        if acc_row[1]:
+                            active_drive_type = str(acc_row[1]).strip().lower()
+                except Exception as acc_id_exc:
+                    logger.debug("task_executor resolve runtime account id skipped acc=%s: %s", active_acc_name, acc_id_exc)
+            task_data["_runtime_account_id"] = active_acc_id
+            task_data["_runtime_account_name"] = active_acc_name
+            task_data["_runtime_drive_type"] = active_drive_type
             log.line(f"OK: 账户 '{getattr(active_adapter, 'nickname', '')}' ({getattr(active_adapter, 'DRIVE_TYPE', '')}) 已就绪")
             # R2-20: 无论 task_type 为 drama 还是 generic（兼容旧任务与 API/脚本建任务），
             # 均走真实转存链路，不再落入仅做 get_detail() 建树的空转分支。
@@ -937,6 +1149,8 @@ class TaskExecutor:
                     persist_execution=persist_execution,
                 )
                 self._persist_transferred_history(task=task, tree=res_tree)
+                if persist_execution:
+                    self._persist_quality_state(task=task, tree=res_tree, now_utc=quality_now_utc)
             else:
                 log.set_stage("execute_generic")
                 log.section("转存任务")
@@ -1170,13 +1384,24 @@ class TaskExecutor:
             risk_file_count = int(getattr(tree, "_risk_file_count", 0) or 0)
             risk_file_names = list(getattr(tree, "_risk_file_names", None) or [])
 
+            quality_waiting_count = int(getattr(tree, "_quality_waiting_count", 0) or 0)
+            quality_upgrade_count = int(getattr(tree, "_quality_upgrade_count", 0) or 0)
             final_status = "partial" if partial_reason == "quota_exhausted" else "success"
             if partial_reason == "quota_exhausted":
                 final_message = f"部分完成（reason=quota_exhausted）：{partial_message or '空间不足或配额耗尽'}"
                 if missing_episodes:
                     final_message += f"；未转存 {len(missing_episodes)} 项"
+            elif quality_waiting_count > 0 and not has_new_files:
+                final_message = f"已挂起 {quality_waiting_count} 项等待高画质"
             else:
                 final_message = "执行完成"
+                notes: list[str] = []
+                if quality_upgrade_count > 0:
+                    notes.append(f"洗版升级 {quality_upgrade_count} 项")
+                if quality_waiting_count > 0:
+                    notes.append(f"另有 {quality_waiting_count} 项等待高画质")
+                if notes:
+                    final_message += f"（{'，'.join(notes)}）"
             if risk_file_count > 0:
                 risk_note = f"风控文件 {risk_file_count} 个已跳过"
                 final_message = f"{final_message}；{risk_note}"

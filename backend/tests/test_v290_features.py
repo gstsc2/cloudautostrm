@@ -104,25 +104,24 @@ def test_v290_clone_endpoints_task_organize_workflow() -> None:
 def test_v290_three_way_reconcile_diff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, db_session) -> None:
     strm_root = tmp_path / "strm"
     (strm_root / "movies").mkdir(parents=True)
-    (strm_root / "movies" / "synced.strm").write_text("http://127.0.0.1/d/synced.mkv\n", encoding="utf-8")
-    (strm_root / "movies" / "orphan.strm").write_text("http://127.0.0.1/d/orphan.mkv\n", encoding="utf-8")
+    (strm_root / "movies" / "synced.strm").write_text("http://127.0.0.1/dl2/quark/movies/synced.mkv\n", encoding="utf-8")
+    (strm_root / "movies" / "orphan.strm").write_text("http://127.0.0.1/dl2/quark/movies/orphan.mkv\n", encoding="utf-8")
 
     monkeypatch.setattr(
         dl302_strm,
         "load_effective_strm_config",
         lambda db: {"strm_enabled": True, "strm_root_dir": str(strm_root), "strm_mode": "auto", "strm_prefix_url": "http://127.0.0.1"},
     )
+    from app.services.dl302_strm_parts import streaming_writer
+
     monkeypatch.setattr(dl302_strm, "list_strm_source_accounts", lambda db: [])
     monkeypatch.setattr(
-        dl302_strm,
-        "build_auto_strm_tree",
-        lambda db, accs, pfx, cfg: (
-            {
-                "movies/synced.strm": "http://127.0.0.1/d/synced.mkv",
-                "movies/missing.strm": "http://127.0.0.1/d/missing.mkv",
-            },
-            {},
-        ),
+        streaming_writer,
+        "collect_strm_safe_keys",
+        lambda db, accs, cfg, **kw: {
+            "movies/synced.strm",
+            "movies/missing.strm",
+        },
     )
 
     tgt = ExternalMediaTarget(name="Emby本地", kind="emby", url="http://192.168.1.2:8096", token="tok", enabled=True)

@@ -526,7 +526,7 @@ def test_stage_f_dl2_bypass_302_contract(db_session, monkeypatch):
                 headers=tok_hdr,
                 follow_redirects=False,
             )
-            assert r1.status_code == 307
+            assert r1.status_code == 302
             assert "ctyunxs.cn" in r1.headers["location"]
             assert r1.headers["x-dl2-cache"] == "miss"
             assert r1.headers["x-dl2-drive"] == "189"
@@ -538,7 +538,7 @@ def test_stage_f_dl2_bypass_302_contract(db_session, monkeypatch):
                 headers=tok_hdr,
                 follow_redirects=False,
             )
-            assert r2.status_code == 307
+            assert r2.status_code == 302
             assert r2.headers["x-dl2-cache"] == "hit"
             r_head = client.head(
                 "/dl2/189/%E7%94%B5%E8%A7%86%E5%89%A7/%E7%88%B6%E5%AD%90%E5%88%91%E8%AD%A6.S01E01.mkv",

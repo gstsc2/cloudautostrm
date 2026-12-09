@@ -116,6 +116,8 @@ class ProxyTargetOut(BaseModel):
     path_offset: int = 0
     strm_path_map: str = ""
     rewrite_playback_info: bool = True
+    bypass_intranet: bool = False
+    bypass_cidrs: list[str] = Field(default_factory=list)
     enabled: bool = True
 
 
@@ -128,6 +130,8 @@ class ProxyTargetIn(BaseModel):
     path_offset: int = 0
     strm_path_map: str = ""
     rewrite_playback_info: bool = True
+    bypass_intranet: bool = False
+    bypass_cidrs: list[str] = Field(default_factory=list)
     enabled: bool = True
 
 

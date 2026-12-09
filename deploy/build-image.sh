@@ -16,7 +16,7 @@ FORK_DIR="${FORK_DIR:-$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd || true)}"
 TAR_CONTEXT="$SCRIPT_DIR/cloudautostrm-build-context.tar.gz"
 
 IMAGE_NAME="${IMAGE_NAME:-cloudautostrm}"
-IMAGE_TAG="${IMAGE_TAG:-v2.57.5}"
+IMAGE_TAG="${IMAGE_TAG:-v2.58.3}"
 BUILD_SHA="${BUILD_SHA:-cloudautostrm-full}"
 DO_EXPORT=0
 FROM_TAR=0

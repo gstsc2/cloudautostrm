@@ -1,14 +1,18 @@
 <script setup lang="ts">
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { ChevronDown, ChevronUp, ArrowUp, ArrowDown, FileText, ChevronRight, GripVertical, Check } from 'lucide-vue-next'
+import { ChevronDown, ChevronUp, ArrowUp, ArrowDown, FileText, ChevronRight, GripVertical, Check, X } from 'lucide-vue-next'
 import { useCreateTaskFormContext } from './useCreateTaskForm'
 
 const {
   plugins,
   syncTasks,
+  isSyncTaskMissing,
+  removeSyncTask,
+  clearSyncTasks,
   state,
   advancedOpen,
+  qualityPolicyOpen,
   expandedPlugins,
   togglePluginExpand,
   isPluginEnabled,
@@ -122,6 +126,125 @@ const {
     </div>
   </section>
 
+  <!-- ===== 画质策略覆盖（默认折叠，跟随全局 / 单任务自定义 / 关闭） ===== -->
+  <section class="space-y-3">
+    <button
+      type="button"
+      class="flex w-full items-center justify-between section-heading hover:text-[hsl(var(--primary))] transition-colors cursor-pointer"
+      @click="qualityPolicyOpen = !qualityPolicyOpen"
+    >
+      <span class="flex flex-wrap items-center gap-2">
+        <span>画质策略覆盖（等待高画质 / 自动洗版）</span>
+        <span
+          class="rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.5)] px-2 py-0.5 text-[10px] font-medium"
+          :class="
+            state.quality_override === 'custom'
+              ? 'border-[hsl(var(--primary)/0.45)] text-[hsl(var(--primary))]'
+              : state.quality_override === 'disabled'
+                ? 'text-[hsl(var(--muted-foreground))]'
+                : 'text-[hsl(var(--muted-foreground))]'
+          "
+        >
+          {{
+            state.quality_override === 'custom'
+              ? '单任务自定义'
+              : state.quality_override === 'disabled'
+                ? '本任务关闭'
+                : '跟随全局'
+          }}
+        </span>
+      </span>
+      <ChevronUp v-if="qualityPolicyOpen" class="h-4 w-4 shrink-0" />
+      <ChevronDown v-else class="h-4 w-4 shrink-0" />
+    </button>
+
+    <div v-if="qualityPolicyOpen" class="space-y-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.2)] p-3.5">
+      <div class="flex flex-wrap gap-2">
+        <button
+          v-for="opt in [
+            { value: 'inherit', label: '跟随全局（默认）' },
+            { value: 'custom', label: '单任务自定义' },
+            { value: 'disabled', label: '关闭画质策略' },
+          ]"
+          :key="opt.value"
+          type="button"
+          class="rounded-lg border px-2.5 py-1.5 text-xs font-medium transition cursor-pointer"
+          :class="
+            state.quality_override === opt.value
+              ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))]'
+              : 'border-[hsl(var(--border))] bg-[hsl(var(--background))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+          "
+          @click="state.quality_override = opt.value as 'inherit' | 'custom' | 'disabled'"
+        >
+          {{ opt.label }}
+        </button>
+      </div>
+
+      <p v-if="state.quality_override === 'inherit'" class="text-[11px] text-[hsl(var(--muted-foreground))]">
+        自动继承「系统设置 → 识别与命名中心 → 4. 画质等待与洗版」的全局与分档配置。
+      </p>
+      <p v-else-if="state.quality_override === 'disabled'" class="text-[11px] text-[hsl(var(--muted-foreground))]">
+        对本任务强制关闭等待高画质与自动洗版，发现新集立刻极速直存。
+      </p>
+
+      <div v-else class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div class="sm:col-span-2">
+          <label class="field-label">运行模式</label>
+          <select v-model="state.quality_mode" class="field-input">
+            <option value="fast">极速直存（仅过滤枪版/超体积）</option>
+            <option value="wait_quality">先等高画质，超时兜底</option>
+            <option value="upgrade">先存后自动洗版升级</option>
+            <option value="wait_then_upgrade">先等高画质 + 后续自动洗版</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label">目标画质（target）</label>
+          <select v-model="state.quality_target" class="field-input">
+            <option value="4k">4K / 2160p</option>
+            <option value="1080p">1080p</option>
+            <option value="720p">720p</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label">洗版封顶（cutoff）</label>
+          <select v-model="state.quality_cutoff" class="field-input">
+            <option value="4k">4K / 2160p</option>
+            <option value="1080p">1080p</option>
+            <option value="720p">720p</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label">最长等待小时（0–72）</label>
+          <Input v-model.number="state.quality_wait_max_hours" type="number" min="0" max="72" step="1" />
+        </div>
+        <div>
+          <label class="field-label">黄金兜底时刻（HH:MM 或留空）</label>
+          <Input v-model="state.quality_wait_cutoff_time" type="text" placeholder="如 19:30" class="font-mono" />
+        </div>
+        <div>
+          <label class="field-label">HDR / 杜比视界偏好</label>
+          <select v-model="state.quality_hdr_preference" class="field-input">
+            <option value="any">不限</option>
+            <option value="prefer_hdr_dv">优先 HDR / DV</option>
+            <option value="exclude_dv_only">排除纯杜比视界</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label">单文件上限 GiB（0=不限）</label>
+          <Input v-model.number="state.quality_max_file_size_gb" type="number" min="0" max="500" step="0.5" />
+        </div>
+        <label class="sm:col-span-2 flex items-center gap-2 text-xs text-[hsl(var(--foreground))] cursor-pointer">
+          <input
+            v-model="state.quality_block_cam_ts"
+            type="checkbox"
+            class="h-4 w-4 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]"
+          />
+          自动拦截枪版 / TS / 盗摄片源（自动放行正规片源与 [TC] 繁体字幕）
+        </label>
+      </div>
+    </div>
+  </section>
+
   <!-- ===== 高级选项（折叠） ===== -->
   <section class="space-y-3">
     <button
@@ -140,8 +263,8 @@ const {
         启用任务
       </label>
 
-      <!-- 关联同步任务（可排序多选） -->
-      <div>
+      <!-- 关联同步任务（可排序多选；可选列表与已选顺序区解耦，避免空列表下残留关联无法解除） -->
+      <div class="space-y-2.5">
         <label class="field-label">关联同步任务</label>
         <div
           v-if="syncTasks.length === 0"
@@ -149,74 +272,101 @@ const {
         >
           暂无同步任务
         </div>
-        <div v-else class="space-y-2.5">
-          <!-- 可选列表 -->
-          <div class="max-h-44 overflow-y-auto rounded-[0.6rem] border border-[hsl(var(--border))] bg-[hsl(var(--background))]">
-            <label
-              v-for="st in syncTasks"
-              :key="st.uid"
-              class="sync-option"
-              :class="{ 'sync-option--on': state.sync_task_uids.includes(st.uid) }"
-            >
-              <input
-                type="checkbox"
-                class="sr-only"
-                :checked="state.sync_task_uids.includes(st.uid)"
-                @change="
-                  state.sync_task_uids.includes(st.uid)
-                    ? state.sync_task_uids = state.sync_task_uids.filter(u => u !== st.uid)
-                    : state.sync_task_uids = [...state.sync_task_uids, st.uid]
-                "
-              />
-              <span class="sync-option__box"><Check class="h-3 w-3" /></span>
-              <span class="sync-option__name">{{ st.name }}</span>
-            </label>
-          </div>
-          <!-- 已选执行顺序 -->
-          <div
-            v-if="state.sync_task_uids.length > 0"
-            class="rounded-[0.6rem] border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/30 p-2"
+        <!-- 可选列表 -->
+        <div
+          v-else
+          class="max-h-44 overflow-y-auto rounded-[0.6rem] border border-[hsl(var(--border))] bg-[hsl(var(--background))]"
+        >
+          <label
+            v-for="st in syncTasks"
+            :key="st.uid"
+            class="sync-option"
+            :class="{ 'sync-option--on': state.sync_task_uids.includes(st.uid) }"
           >
-            <div class="mb-1.5 flex items-center justify-between gap-2 px-0.5">
-              <span class="text-[11px] font-medium text-[hsl(var(--foreground))]/75">
-                执行顺序 · {{ state.sync_task_uids.length }} 项
-              </span>
+            <input
+              type="checkbox"
+              class="sr-only"
+              :checked="state.sync_task_uids.includes(st.uid)"
+              @change="
+                state.sync_task_uids.includes(st.uid)
+                  ? state.sync_task_uids = state.sync_task_uids.filter(u => u !== st.uid)
+                  : state.sync_task_uids = [...state.sync_task_uids, st.uid]
+              "
+            />
+            <span class="sync-option__box"><Check class="h-3 w-3" /></span>
+            <span class="sync-option__name">{{ st.name }}</span>
+          </label>
+        </div>
+
+        <!-- 已选执行顺序（即使同步任务列表为空，只要仍有已关联项也必须展示以支持解绑/清空） -->
+        <div
+          v-if="state.sync_task_uids.length > 0"
+          class="rounded-[0.6rem] border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/30 p-2"
+        >
+          <div class="mb-1.5 flex flex-wrap items-center justify-between gap-2 px-0.5">
+            <span class="text-[11px] font-medium text-[hsl(var(--foreground))]/75">
+              执行顺序 · {{ state.sync_task_uids.length }} 项
+            </span>
+            <div class="flex items-center gap-2">
               <span class="text-[11px] text-[hsl(var(--muted-foreground))]">拖拽或用箭头调整</span>
-            </div>
-            <div class="space-y-1">
-              <div
-                v-for="(uid, index) in state.sync_task_uids"
-                :key="uid"
-                class="sync-order"
-                :class="{ 'sync-order--dragging': syncDragIndex === index }"
-                draggable="true"
-                @dragstart="onSyncDragStart(index, $event)"
-                @dragover.prevent="onSyncDragOver(index, $event)"
-                @drop="onSyncDrop(index)"
-                @dragend="onSyncDragEnd"
+              <button
+                type="button"
+                class="text-[11px] font-medium text-rose-600 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300 cursor-pointer"
+                @click="clearSyncTasks"
               >
-                <GripVertical class="sync-order__grip" />
-                <span class="sync-order__index">{{ index + 1 }}</span>
-                <span class="sync-order__name">{{ syncTasks.find(s => s.uid === uid)?.name || uid }}</span>
-                <button
-                  type="button"
-                  class="icon-action h-6 w-6"
-                  title="上移"
-                  :disabled="index === 0"
-                  @click="moveSyncTask(index, -1)"
+                清空全部
+              </button>
+            </div>
+          </div>
+          <div class="space-y-1">
+            <div
+              v-for="(uid, index) in state.sync_task_uids"
+              :key="uid"
+              class="sync-order"
+              :class="{ 'sync-order--dragging': syncDragIndex === index }"
+              draggable="true"
+              @dragstart="onSyncDragStart(index, $event)"
+              @dragover.prevent="onSyncDragOver(index, $event)"
+              @drop="onSyncDrop(index)"
+              @dragend="onSyncDragEnd"
+            >
+              <GripVertical class="sync-order__grip" />
+              <span class="sync-order__index">{{ index + 1 }}</span>
+              <span class="sync-order__name flex items-center gap-1.5 min-w-0">
+                <span class="truncate">{{ syncTasks.find(s => s.uid === uid)?.name || uid }}</span>
+                <span
+                  v-if="isSyncTaskMissing(uid)"
+                  class="shrink-0 rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-600 dark:text-rose-400"
                 >
-                  <ArrowUp class="h-3 w-3" />
-                </button>
-                <button
-                  type="button"
-                  class="icon-action h-6 w-6"
-                  title="下移"
-                  :disabled="index === state.sync_task_uids.length - 1"
-                  @click="moveSyncTask(index, 1)"
-                >
-                  <ArrowDown class="h-3 w-3" />
-                </button>
-              </div>
+                  已删除
+                </span>
+              </span>
+              <button
+                type="button"
+                class="icon-action h-6 w-6"
+                title="上移"
+                :disabled="index === 0"
+                @click="moveSyncTask(index, -1)"
+              >
+                <ArrowUp class="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                class="icon-action h-6 w-6"
+                title="下移"
+                :disabled="index === state.sync_task_uids.length - 1"
+                @click="moveSyncTask(index, 1)"
+              >
+                <ArrowDown class="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                class="icon-action h-6 w-6 text-rose-600 hover:bg-rose-500/15 dark:text-rose-400"
+                title="移除（解绑）"
+                @click="removeSyncTask(uid)"
+              >
+                <X class="h-3 w-3" />
+              </button>
             </div>
           </div>
         </div>

@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+import json
+import logging
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query, Request
 from sqlalchemy.orm import Session
 
+logger = logging.getLogger(__name__)
+
 from app.core.deps import CurrentUser, get_current_user, require_permissions
-from app.core.errors import forbidden
+from app.core.errors import bad_request, forbidden
 from app.core.permissions import TASK_READ, TASK_WRITE
+from app.core.net_safety import get_client_ip
 from app.db.session import get_db
 from app.schemas.playback import (
     PlaybackAccelConfigIn,
     PlaybackAccelConfigOut,
+    PlaybackFirstPlayConfigIn,
+    PlaybackFirstPlayConfigOut,
     PlaybackRecordCreateIn,
     PlaybackRecordListOut,
     PlaybackRecordOut,
@@ -21,7 +28,7 @@ from app.schemas.playback import (
     PlaybackSessionOut,
     PlaybackStatsOut,
 )
-from app.services import playback_accel, playback_collector
+from app.services import audit, dl2_reverse_proxy, mediainfo_sync, playback_accel, playback_collector
 from app.services import playback_records as service
 
 router = APIRouter()
@@ -180,7 +187,53 @@ def put_accel_config(
     """F-054: 保存播放加速参数配置。"""
     cfg = playback_accel.save_accel_config(db, payload.model_dump(exclude_none=True))
     db.commit()
+    try:
+        from app.services.playback_sync import is_control_with_split_playback, notify_playback_sync
+
+        # R3-3: 单进程下 save_accel_config 已刷新本进程缓存（不反向清空），双进程仅通知 :8001 轻量失效 accel 缓存
+        if is_control_with_split_playback():
+            notify_playback_sync(accel_only=True)
+    except Exception as exc:
+        logger.debug("put_accel_config notify_playback_sync skipped: %s", exc)
     return PlaybackAccelConfigOut(**cfg)
+
+
+@router.get("/first-play-config", response_model=PlaybackFirstPlayConfigOut, dependencies=[Depends(require_permissions(TASK_READ))])
+def get_first_play_config(
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user),
+):
+    """v2.60.0: 获取首播秒开 / 新入库自动增量 MediaInfo 预探测配置。"""
+    return PlaybackFirstPlayConfigOut(**mediainfo_sync.load_playback_first_play_config(db))
+
+
+@router.put("/first-play-config", response_model=PlaybackFirstPlayConfigOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
+def put_first_play_config(
+    payload: PlaybackFirstPlayConfigIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user),
+):
+    """v2.60.0: 保存首播秒开 / 新入库自动增量 MediaInfo 预探测配置（严格校验，非法参数返回 400 并记录审计日志）。"""
+    before = mediainfo_sync.load_playback_first_play_config(db)
+    raw_patch = payload.model_dump(exclude_unset=True)
+    try:
+        cfg = mediainfo_sync.save_playback_first_play_config(db, raw_patch)
+    except ValueError as exc:
+        raise bad_request("PLAYBACK_FIRST_PLAY_CONFIG_INVALID", str(exc)) from exc
+    audit.audit_log(
+        db,
+        actor=current.user,
+        action="playback.first_play_config.update",
+        summary=f"更新首播秒开 MediaInfo 预探测配置（启用={'开' if cfg.get('mediainfo_preprobe_enabled') else '关'}，侧车={'开' if cfg.get('write_sidecar_json') else '关'}）",
+        target_type="system_config",
+        target_id=mediainfo_sync.PLAYBACK_FIRST_PLAY_CONFIG_KEY,
+        target_name="首播秒开与 MediaInfo 预探测配置",
+        detail=json.dumps({"before": before, "after": cfg}, ensure_ascii=False),
+        ip=get_client_ip(request),
+    )
+    db.commit()
+    return PlaybackFirstPlayConfigOut(**cfg)
 
 
 @router.get("/stream-cache-stats", dependencies=[Depends(require_permissions(TASK_READ))])
@@ -188,9 +241,37 @@ def get_stream_cache_stats(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(get_current_user),
 ):
-    """F-054: 查询片头首段 LRU 缓存命中率与磁盘占用。"""
+    """F-054 / v2.60.0: 查询片头首段 LRU 缓存命中率、磁盘占用与 :8097 反代指标（双进程模式聚合 :8001 真实数据）。"""
+    from app.services.playback_sync import fetch_playback_stats_snapshot, is_control_with_split_playback
+
     cfg = playback_accel.load_accel_config(db)
-    return {"config": cfg, **playback_accel.get_cache_stats()}
+    if is_control_with_split_playback():
+        snap = fetch_playback_stats_snapshot(timeout=1.5)
+        remote_head = snap.get("head_cache") if isinstance(snap, dict) and isinstance(snap.get("head_cache"), dict) else None
+        remote_rp_metrics = (
+            snap.get("reverse_proxy_metrics")
+            if isinstance(snap, dict) and isinstance(snap.get("reverse_proxy_metrics"), dict)
+            else None
+        )
+        if remote_rp_metrics is None and isinstance(snap, dict) and isinstance(snap.get("reverse_proxy"), dict):
+            rp_m = snap["reverse_proxy"].get("metrics")
+            if isinstance(rp_m, dict):
+                remote_rp_metrics = rp_m
+        head_stats = dict(remote_head) if remote_head is not None else playback_accel.get_cache_stats()
+        rp_metrics = dict(remote_rp_metrics) if remote_rp_metrics is not None else dl2_reverse_proxy.snapshot_reverse_proxy_metrics()
+        stats_source = str(snap.get("source") or "playback_process") if isinstance(snap, dict) else "unreachable"
+        return {
+            "config": cfg,
+            **head_stats,
+            "reverse_proxy_metrics": rp_metrics,
+            "stats_source": stats_source,
+        }
+    return {
+        "config": cfg,
+        **playback_accel.get_cache_stats(),
+        "reverse_proxy_metrics": dl2_reverse_proxy.snapshot_reverse_proxy_metrics(),
+        "stats_source": "local",
+    }
 
 
 @router.post("/stream-cache/clear", dependencies=[Depends(require_permissions(TASK_WRITE))])

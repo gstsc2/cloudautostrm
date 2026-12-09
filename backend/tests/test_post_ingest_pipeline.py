@@ -263,6 +263,7 @@ def test_post_ingest_six_stage_dag_order_single_refresh_and_error_isolation(tmp_
                 "sidecar",
                 "nfo",
                 "media_refresh",
+                "mediainfo_preprobe",
                 "cas",
                 "prewarm",
             }

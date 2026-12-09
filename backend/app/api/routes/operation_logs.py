@@ -57,11 +57,17 @@ class OperationLogDetailOut(OperationLogOut):
     entries: list[OperationLogEntryOut] = Field(default_factory=list)
 
 
+class OperationLogModuleOptionOut(BaseModel):
+    code: str
+    label: str
+
+
 class OperationLogListOut(BaseModel):
     total: int
     page: int
     page_size: int
     modules: list[str] = Field(default_factory=list)
+    module_options: list[OperationLogModuleOptionOut] = Field(default_factory=list)
     items: list[OperationLogOut] = Field(default_factory=list)
 
 
@@ -119,11 +125,13 @@ def list_logs(
         page=page,
         page_size=page_size,
     )
+    module_options = service.list_operation_modules(db)
     return OperationLogListOut(
         total=data["total"],
         page=data["page"],
         page_size=data["page_size"],
-        modules=list(service.OPERATION_MODULE_LABELS.keys()),
+        modules=[opt["code"] for opt in module_options],
+        module_options=[OperationLogModuleOptionOut(**opt) for opt in module_options],
         items=[_to_out(r) for r in data["items"]],
     )
 

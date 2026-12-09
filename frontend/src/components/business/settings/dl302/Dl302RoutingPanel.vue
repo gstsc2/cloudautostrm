@@ -19,6 +19,12 @@ const {
   loadAccelStats,
   handleSaveAccel,
   handleClearHeadCache,
+  firstPlayLoaded,
+  firstPlayServerSnapshot,
+  firstPlayForm,
+  savingFirstPlay,
+  handleSaveFirstPlay,
+  reverseProxyStatus,
   form,
   showDl2UrlToken,
   generateDl2UrlToken,
@@ -203,22 +209,38 @@ const {
     </template>
   </SettingCard>
 
-  <!-- 播放加速（Nginx 零缓冲直通 + 片头首段 LRU 缓存） -->
+  <!-- 播放加速（片头首段 LRU 缓存 + 首播 MediaInfo 自动预探测 + :8097 反代运行指标） -->
   <SettingCard
-    title="播放加速（片头首段 LRU 缓存）"
-    description="预缓每部影片前几 MB，让 Emby / Infuse 探测与起播首帧快至秒开；容量满后按 LRU 自动淘汰旧片"
+    title="播放加速与首播秒开（片头缓存 / MediaInfo 预探测）"
+    description="预缓每部影片前几 MB 并自动增量预探测新入库 STRM 的 MediaInfo，让 Emby / Jellyfin / Infuse 首次点击即秒开"
     :icon="Zap"
   >
-    <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 px-3 py-2 text-xs text-emerald-600 dark:text-emerald-300">
-      <span>Nginx /dl/ 零缓冲直通 + upstream keepalive 32 已激活</span>
-      <span v-if="accelStats">
-        片头缓存：{{ accelStats.files }} 个文件 / {{ formatBytes(accelStats.total_bytes) }} · 命中率 {{ (accelStats.hit_rate * 100).toFixed(1) }}%
-      </span>
+    <div class="space-y-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span>Nginx /dl2/ 零缓冲直通 + 32k 头缓冲 + keepalive 32 已激活</span>
+        <span v-if="accelStats" class="tabular-nums">
+          片头缓存：{{ accelStats.files }} 个文件 / {{ formatBytes(accelStats.total_bytes) }} · 命中 {{ accelStats.hits }} / 未中 {{ accelStats.misses }}（命中率 {{ (accelStats.hit_rate * 100).toFixed(1) }}%）
+        </span>
+      </div>
+      <div
+        v-if="accelStats?.reverse_proxy_metrics || reverseProxyStatus?.metrics"
+        class="flex flex-wrap items-center justify-between gap-2 border-t border-emerald-500/20 pt-1.5 text-[11px] tabular-nums"
+      >
+        <span class="font-medium">:8097 反代运行指标</span>
+        <span>
+          302 命中 {{ (accelStats?.reverse_proxy_metrics || reverseProxyStatus?.metrics)?.hijack_302_hits ?? 0 }}
+          · PlaybackInfo 改写 {{ (accelStats?.reverse_proxy_metrics || reverseProxyStatus?.metrics)?.playbackinfo_rewrites ?? 0 }}
+          · 内网旁路 {{ (accelStats?.reverse_proxy_metrics || reverseProxyStatus?.metrics)?.intranet_bypasses ?? 0 }}
+          <template v-if="((accelStats?.reverse_proxy_metrics || reverseProxyStatus?.metrics)?.hijack_fallbacks ?? 0) > 0">
+            · 回退 {{ (accelStats?.reverse_proxy_metrics || reverseProxyStatus?.metrics)?.hijack_fallbacks }}
+          </template>
+        </span>
+      </div>
     </div>
     <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
       <div class="min-w-0">
         <div class="text-sm font-medium">启用片头首段缓存</div>
-        <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">缓存每部影片开头片段加速 Emby/Infuse 探测与起播首帧，容量按 LRU 自动淘汰。</p>
+        <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">按 (网盘, fid, 文件大小) 绑定缓存每部影片开头片段，配合夸克/UC/光鸭窗口流代与下集预取加速首帧，容量按 LRU 自动淘汰。</p>
       </div>
       <ToggleSwitch v-model="accelForm.head_cache_enabled" :disabled="!canWrite" />
     </div>
@@ -236,14 +258,76 @@ const {
         <Input v-model.number="accelForm.prefetch_chunks" type="number" min="1" max="4" :disabled="!canWrite" />
       </div>
     </div>
-    <template #footer>
+
+    <div class="flex flex-wrap items-center gap-2 pt-1">
       <Button size="sm" :disabled="!canWrite || savingAccel" @click="handleSaveAccel">
         <Save class="mr-1 h-4 w-4" />
-        {{ savingAccel ? '保存中...' : '保存加速参数' }}
+        {{ savingAccel ? '保存中...' : '保存片头缓存参数' }}
       </Button>
       <Button size="sm" variant="outline" @click="loadAccelStats">刷新统计</Button>
       <Button v-if="canWrite" size="sm" variant="outline" @click="handleClearHeadCache">清空片头缓存</Button>
-    </template>
+    </div>
+
+    <!-- v2.60.0: 新入库自动增量 MediaInfo 预探测（高频主开关平铺，风控护栏参数默认折叠） -->
+    <div class="mt-4 space-y-3 border-t border-[hsl(var(--border))] pt-4">
+      <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
+        <div class="min-w-0">
+          <div class="text-sm font-medium text-[hsl(var(--foreground))]">新入库自动 MediaInfo 预探测（Emby / Jellyfin）</div>
+          <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+            新增小批量 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 刷新入库后，后台低优先级串行预热音视频轨与时长信息，消除全平台客户端首次点击“转圈 3–15 秒”或全库扫描风暴。
+          </p>
+        </div>
+        <ToggleSwitch v-model="firstPlayForm.mediainfo_preprobe_enabled" :disabled="!canWrite || !firstPlayLoaded" />
+      </div>
+
+      <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/25 px-3 py-2.5">
+        <div class="min-w-0">
+          <div class="text-xs font-medium text-[hsl(var(--foreground))]">顺手落盘 <code class="rounded bg-[hsl(var(--muted))] px-1">*-mediainfo.json</code> 侧车</div>
+          <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+            预探测成功后零额外网盘流量直接回写同目录侧车 JSON，重建 Emby/Jellyfin 媒体库或跨端迁移时可秒级恢复编码信息。
+          </p>
+        </div>
+        <ToggleSwitch v-model="firstPlayForm.write_sidecar_json" :disabled="!canWrite || !firstPlayLoaded" />
+      </div>
+
+      <details class="rounded-lg border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted))]/20 px-3 py-2">
+        <summary class="cursor-pointer select-none text-xs font-medium text-[hsl(var(--foreground))]">
+          风控护栏高级参数（触发上限 / 单批配额 / 延迟与盘间隔）
+        </summary>
+        <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <div>
+            <label class="mb-1 block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">单次触发上限（≤N 条变更，1-500）</label>
+            <Input v-model.number="firstPlayForm.max_changed_strm_trigger" type="number" min="1" max="500" :disabled="!canWrite || !firstPlayLoaded" class="h-8 text-xs" />
+          </div>
+          <div>
+            <label class="mb-1 block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">单批最多预探测条数（1-30）</label>
+            <Input v-model.number="firstPlayForm.max_batch_items" type="number" min="1" max="30" :disabled="!canWrite || !firstPlayLoaded" class="h-8 text-xs" />
+          </div>
+          <div>
+            <label class="mb-1 block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">入库后延迟等待秒数（0-120）</label>
+            <Input v-model.number="firstPlayForm.delay_seconds" type="number" min="0" max="120" step="1" :disabled="!canWrite || !firstPlayLoaded" class="h-8 text-xs" />
+          </div>
+          <div>
+            <label class="mb-1 block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">115 盘串行间隔秒数（3-30）</label>
+            <Input v-model.number="firstPlayForm.interval_115_seconds" type="number" min="3" max="30" step="0.5" :disabled="!canWrite || !firstPlayLoaded" class="h-8 text-xs" />
+          </div>
+          <div>
+            <label class="mb-1 block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">其他网盘串行间隔秒数（2-30）</label>
+            <Input v-model.number="firstPlayForm.interval_other_seconds" type="number" min="2" max="30" step="0.5" :disabled="!canWrite || !firstPlayLoaded" class="h-8 text-xs" />
+          </div>
+        </div>
+        <p class="mt-2 text-[11px] text-[hsl(var(--muted-foreground))]">
+          当单次新增/更新超过触发上限（如首次全量建库）时自动跳过预探测以保护网盘账号；运行期间严格单并发避让前台播放。
+        </p>
+      </details>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <Button size="sm" :disabled="!canWrite || !firstPlayServerSnapshot || savingFirstPlay" @click="handleSaveFirstPlay">
+          <Save class="mr-1 h-4 w-4" />
+          {{ savingFirstPlay ? '保存中...' : '保存预探测配置' }}
+        </Button>
+      </div>
+    </div>
   </SettingCard>
     </div>
 

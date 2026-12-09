@@ -3,15 +3,28 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query, Request
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
-from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.deps import (
+    CurrentUser,
+    get_current_user,
+    get_current_user_scoped,
+    require_permissions,
+    require_permissions_scoped,
+)
 from app.core.net_safety import get_client_ip
-from app.core.errors import not_found
+from app.core.errors import bad_request, not_found
 from app.core.permissions import TASK_READ, TASK_RUN, TASK_WRITE
 from app.db.session import get_db
 from app.models.strm_scrape import StrmScrapeItem
 from app.schemas.strm_scrape import (
+    StrmScrapeAiApplyIn,
+    StrmScrapeAiApplyOut,
+    StrmScrapeAiPreviewIn,
+    StrmScrapeAiPreviewOut,
+    StrmScrapeBatchLockIn,
+    StrmScrapeBatchLockOut,
     StrmScrapeCleanOrphansIn,
     StrmScrapeDirOut,
     StrmScrapeItemOut,
@@ -24,7 +37,7 @@ from app.schemas.strm_scrape import (
     StrmScrapeSummaryOut,
 )
 from app.services import audit
-from app.services.strm_scrape import scraper
+from app.services.strm_scrape import ai_assist, scraper
 
 router = APIRouter()
 
@@ -44,11 +57,13 @@ def _audit(db: Session, current: CurrentUser, request: Request, *, action: str, 
 
 @router.get("/items", response_model=StrmScrapeListOut, dependencies=[Depends(require_permissions(TASK_READ))])
 def get_scrape_items(
-    status: str | None = None,
-    media_type: str | None = None,
-    dir_prefix: str | None = None,
-    q: str | None = None,
+    status: str | None = Query(default=None, max_length=64),
+    media_type: str | None = Query(default=None, max_length=32),
+    dir_prefix: str | None = Query(default=None, max_length=512),
+    q: str | None = Query(default=None, max_length=200),
     only_missing_nfo: bool = False,
+    locked: bool | None = None,
+    identify_source: str | None = Query(default=None, max_length=32),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
@@ -61,6 +76,8 @@ def get_scrape_items(
         dir_prefix=dir_prefix,
         q=q,
         only_missing_nfo=only_missing_nfo,
+        locked=locked,
+        identify_source=identify_source,
         page=page,
         page_size=page_size,
     )
@@ -101,9 +118,13 @@ def post_run_scrape(
         res = scraper.submit_scrape_job(
             item_ids=payload.item_ids,
             dir_prefix=payload.dir_prefix,
+            statuses=payload.statuses,
+            only_missing_nfo=bool(payload.only_missing_nfo),
+            q=payload.q,
             mode=payload.mode,
             download_images=payload.download_images,
             download_episode_thumbs=payload.download_episode_thumbs,
+            notify_emby=payload.notify_emby,
             auto_refresh_index=payload.auto_refresh_index,
             concurrency=payload.concurrency,
             tmdb_qps=payload.tmdb_qps,
@@ -116,9 +137,13 @@ def post_run_scrape(
         db,
         item_ids=payload.item_ids,
         dir_prefix=payload.dir_prefix,
+        statuses=payload.statuses,
+        only_missing_nfo=bool(payload.only_missing_nfo),
+        q=payload.q,
         mode=payload.mode,
         download_images=payload.download_images,
         download_episode_thumbs=payload.download_episode_thumbs,
+        notify_emby=payload.notify_emby,
         concurrency=payload.concurrency,
         tmdb_qps=payload.tmdb_qps,
     )
@@ -148,6 +173,7 @@ def post_scrape_one(
     request: Request,
     download_images: bool = True,
     download_episode_thumbs: bool = False,
+    notify_emby: bool = True,
     current: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -157,6 +183,7 @@ def post_scrape_one(
         mode="overwrite",
         download_images=download_images,
         download_episode_thumbs=download_episode_thumbs,
+        notify_emby=notify_emby,
     )
     if item is None:
         raise not_found("STRM_SCRAPE_ITEM_NOT_FOUND", "刮削条目不存在")
@@ -190,13 +217,117 @@ def post_rematch_item(
         lock=payload.lock,
         rescrape=payload.rescrape,
         download_images=payload.download_images,
+        apply_to_dir=bool(payload.apply_to_dir),
     )
     if item is None:
         raise not_found("STRM_SCRAPE_ITEM_NOT_FOUND", "刮削条目不存在")
+    applied_cnt = int(getattr(item, "_applied_count", 1) or 1)
+    deferred_rescrape = bool(getattr(item, "_deferred_rescrape", False))
     _audit(db, current, request, action="strm_scrape.item.rematch", target_id=str(item_id))
     db.commit()
     db.refresh(item)
-    return StrmScrapeItemOut.model_validate(item)
+    out = StrmScrapeItemOut.model_validate(item)
+    out.applied_count = applied_cnt
+    out.deferred_rescrape = deferred_rescrape
+    return out
+
+
+@router.post(
+    "/ai-preview",
+    response_model=StrmScrapeAiPreviewOut,
+    dependencies=[Depends(require_permissions_scoped(TASK_RUN))],
+)
+def post_ai_preview(
+    payload: StrmScrapeAiPreviewIn,
+    _current: CurrentUser = Depends(get_current_user_scoped),
+):
+    """v2.58.2: 纯只读 AI 兜底预览（零长 DB 会话、按作品目录聚合、不改任何本地 NFO 与数据库行）。"""
+    res = ai_assist.preview_ai_fallback(
+        item_ids=payload.item_ids,
+        dir_prefix=payload.dir_prefix,
+        statuses=payload.statuses,
+        q=payload.q,
+        only_missing_nfo=payload.only_missing_nfo,
+        max_works=payload.max_works,
+    )
+    return StrmScrapeAiPreviewOut(**res)
+
+
+@router.post(
+    "/ai-apply",
+    response_model=StrmScrapeAiApplyOut,
+    dependencies=[Depends(require_permissions(TASK_WRITE, TASK_RUN))],
+)
+def post_ai_apply(
+    request: Request,
+    payload: StrmScrapeAiApplyIn,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """v2.58.2: 将用户在 AI 兜底预览中明确同意的作品写入索引并排队补全 NFO 与海报。"""
+    approvals_raw = [a.model_dump() for a in payload.approvals]
+    audited = {"done": False}
+
+    def _write_apply_audit(works: int, items_cnt: int) -> None:
+        if audited["done"]:
+            return
+        _audit(
+            db,
+            current,
+            request,
+            action="strm_scrape.ai.apply",
+            target_id=f"works:{works},items:{items_cnt}",
+        )
+        audited["done"] = True
+
+    res = ai_assist.apply_ai_fallback_approvals(
+        db,
+        approvals=approvals_raw,
+        missed_item_ids=payload.missed_item_ids,
+        download_images=payload.download_images,
+        download_episode_thumbs=payload.download_episode_thumbs,
+        notify_emby=payload.notify_emby,
+        concurrency=payload.concurrency,
+        tmdb_qps=payload.tmdb_qps,
+        start_scrape=payload.start_scrape,
+        before_commit=_write_apply_audit,
+    )
+    if res["applied_items"] <= 0:
+        raise bad_request("STRM_SCRAPE_AI_EMPTY_APPROVALS", res.get("message") or "请至少同意 1 部有效的作品后再补全")
+    if not payload.start_scrape:
+        db.commit()
+    return StrmScrapeAiApplyOut(**res)
+
+
+@router.post(
+    "/items/batch-lock",
+    response_model=StrmScrapeBatchLockOut,
+    dependencies=[Depends(require_permissions(TASK_WRITE))],
+)
+def post_batch_lock_items(
+    request: Request,
+    payload: StrmScrapeBatchLockIn,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    valid_ids = sorted({int(x) for x in payload.item_ids if isinstance(x, int) and x > 0})
+    if not valid_ids:
+        raise bad_request("STRM_SCRAPE_INVALID_IDS", "请至少勾选 1 个有效的刮削条目")
+    res = db.execute(
+        update(StrmScrapeItem)
+        .where(StrmScrapeItem.id.in_(valid_ids))
+        .values(locked=bool(payload.locked))
+    )
+    updated = int(res.rowcount or 0)
+    _audit(
+        db,
+        current,
+        request,
+        action="strm_scrape.items.batch_lock",
+        target_id=f"{'lock' if payload.locked else 'unlock'}:{updated}",
+    )
+    db.commit()
+    return StrmScrapeBatchLockOut(ok=True, updated=updated, locked=bool(payload.locked))
 
 
 @router.patch(

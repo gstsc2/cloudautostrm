@@ -114,8 +114,65 @@ export async function probeDriveAccount(accountId: number, options?: { silentToa
   return data
 }
 
-export async function refreshDriveAccountLsdirCache(accountId: number, payload?: { rescan_static?: boolean }) {
+export async function refreshDriveAccountLsdirCache(
+  accountId: number,
+  payload?: { rescan_static?: boolean; force_empty_overwrite?: boolean },
+) {
   const { data } = await http.post<DriveAccountLsdirCacheRefreshResult>(`/drive-accounts/${accountId}/lsdir-cache/refresh`, payload || {})
+  return data
+}
+
+export interface DriveProtocolDiagnosticResult {
+  schema_version: string
+  captured_at: string
+  account_id: number
+  drive_type: string
+  channel: string
+  profile: {
+    page_size_hint: number
+    default_rps: number
+    max_concurrency: number
+  }
+  active_overrides: Record<string, any>
+  privacy_guarantee: string
+  diagnosis: {
+    status: 'ok' | 'protocol_drift' | 'auth_expired' | 'rate_limit' | 'risk_control' | 'error' | string
+    failed_stage: string | null
+    error_kind: string | null
+    summary: string
+    recommendation: string
+  }
+  steps: Record<string, any>
+  http_traces: Array<{
+    request: {
+      method: string
+      host: string
+      path: string
+      query_keys: Record<string, string>
+      channel: string
+    }
+    response: {
+      http_status: number
+      content_type: string
+      elapsed_ms: number
+      is_json: boolean
+      schema_skeleton: any
+      status_fields: Record<string, any>
+      body_kind: string
+    }
+  }>
+}
+
+export async function runDriveProtocolDiagnostic(
+  accountId: number,
+  payload?: { sample_path?: string; include_download_probe?: boolean },
+  signal?: AbortSignal,
+) {
+  const { data } = await http.post<DriveProtocolDiagnosticResult>(
+    `/drive-accounts/${accountId}/protocol-diagnostic`,
+    payload || {},
+    { headers: { 'X-Silent-Toast': '1' }, signal },
+  )
   return data
 }
 

@@ -21,17 +21,21 @@ import type {
 
 const SILENT = { headers: { 'X-Silent-Toast': '1' } }
 
-export async function fetchOrganizeRecords(params: {
-  q?: string
-  storage?: 'all' | 'cloud' | 'local'
-  account_name?: string
-  source?: 'all' | 'drama' | 'monitor'
-  status?: 'all' | 'success' | 'needs_confirm' | 'failed' | 'skipped' | 'today'
-  group_by?: 'item' | 'work'
-  page?: number
-  page_size?: number
-}) {
-  const { data } = await http.get<OrganizeRecordsResponse>('/organize-hub/records', { params })
+export async function fetchOrganizeRecords(
+  params: {
+    q?: string
+    storage?: 'all' | 'cloud' | 'local'
+    account_name?: string
+    source?: 'all' | 'drama' | 'monitor'
+    status?: 'all' | 'success' | 'needs_confirm' | 'failed' | 'skipped' | 'today'
+    identify_source?: 'all' | 'ai' | 'ai_hit' | 'ai_miss' | 'tmdb' | 'rule' | 'manual'
+    group_by?: 'item' | 'work'
+    page?: number
+    page_size?: number
+  },
+  signal?: AbortSignal,
+) {
+  const { data } = await http.get<OrganizeRecordsResponse>('/organize-hub/records', { ...SILENT, params, signal })
   return data
 }
 

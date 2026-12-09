@@ -67,6 +67,19 @@ const concurrency = ref(4)
 const requestIntervalSeconds = ref(0)
 const openlistCopyBatchSize = ref(200)
 const dramaTaskUids = ref<string[]>([])
+const dramaTasksLoaded = computed(() => dramaTasks.value !== undefined)
+const validDramaUidSet = computed(() => new Set((dramaTasks.value ?? []).map((dt) => String(dt.task_uid || '').trim()).filter(Boolean)))
+const orphanDramaUids = computed(() =>
+  dramaTasksLoaded.value ? dramaTaskUids.value.filter((uid) => !validDramaUidSet.value.has(uid)) : [],
+)
+
+function removeDramaTask(uid: string) {
+  dramaTaskUids.value = dramaTaskUids.value.filter((u) => u !== uid)
+}
+
+function clearDramaTasks() {
+  dramaTaskUids.value = []
+}
 
 const targetDriveType = computed(() => {
   if (targetType.value !== 'netdisk' || targetAccountId.value == null) return ''
@@ -156,7 +169,10 @@ function fillFromTask(task: SyncTaskItem) {
   concurrency.value = task.strategy.concurrency
   requestIntervalSeconds.value = task.strategy.request_interval_seconds
   openlistCopyBatchSize.value = task.strategy.openlist_copy_batch_size
-  dramaTaskUids.value = [...(task.drama_task_uids ?? [])]
+  const rawDramaUids = [...(task.drama_task_uids ?? [])]
+  dramaTaskUids.value = dramaTasksLoaded.value
+    ? rawDramaUids.filter((uid) => validDramaUidSet.value.has(uid))
+    : rawDramaUids
 }
 
 watch(
@@ -199,7 +215,9 @@ function buildPayload() {
       fake_ext: fakeExt.value.trim(),
       force_wash_md5: forceWashMd5.value,
     },
-    drama_task_uids: dramaTaskUids.value,
+    drama_task_uids: dramaTasksLoaded.value
+      ? dramaTaskUids.value.filter((uid) => validDramaUidSet.value.has(uid))
+      : [...dramaTaskUids.value],
   }
 }
 
@@ -697,10 +715,40 @@ function closePicker() {
               <h3 class="text-sm font-semibold text-[hsl(var(--foreground))] border-b border-[hsl(var(--border))] pb-2">高级选项</h3>
 
               <div class="space-y-1.5">
-                <label class="text-sm font-medium text-[hsl(var(--foreground))]">关联追剧任务</label>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <label class="text-sm font-medium text-[hsl(var(--foreground))]">关联追剧任务</label>
+                  <button
+                    v-if="dramaTaskUids.length > 0"
+                    type="button"
+                    class="text-xs font-medium text-rose-600 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300 cursor-pointer"
+                    @click="clearDramaTasks"
+                  >
+                    清空全部（{{ dramaTaskUids.length }}）
+                  </button>
+                </div>
                 <div class="max-h-40 overflow-y-auto rounded-md border border-[hsl(var(--border))] p-2 space-y-1">
-                  <div v-if="!dramaTasks?.length" class="text-xs text-[hsl(var(--muted-foreground))] py-2 text-center">
+                  <div v-if="!dramaTasks?.length && orphanDramaUids.length === 0" class="text-xs text-[hsl(var(--muted-foreground))] py-2 text-center">
                     暂无追剧任务
+                  </div>
+                  <div
+                    v-for="orphanUid in orphanDramaUids"
+                    :key="orphanUid"
+                    class="flex items-center justify-between gap-2 rounded bg-rose-500/5 px-2 py-1"
+                  >
+                    <span class="flex items-center gap-1.5 min-w-0 text-xs text-[hsl(var(--foreground))]">
+                      <span class="truncate font-mono">{{ orphanUid }}</span>
+                      <span class="shrink-0 rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-600 dark:text-rose-400">
+                        已删除
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      class="rounded p-0.5 text-rose-600 hover:bg-rose-500/15 dark:text-rose-400 cursor-pointer"
+                      title="移除（解绑）"
+                      @click="removeDramaTask(orphanUid)"
+                    >
+                      <X class="h-3.5 w-3.5" />
+                    </button>
                   </div>
                   <label
                     v-for="dt in dramaTasks"

@@ -5,7 +5,10 @@ export function useCreateSyncTaskMutation() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: createSyncTask,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['sync-tasks'] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['sync-tasks'] })
+      queryClient.invalidateQueries({ queryKey: ['tasks'] })
+    },
   })
 }
 
@@ -14,7 +17,10 @@ export function useUpdateSyncTaskMutation() {
   return useMutation({
     mutationFn: ({ syncTaskId, payload }: { syncTaskId: number; payload: Parameters<typeof updateSyncTask>[1] }) =>
       updateSyncTask(syncTaskId, payload),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['sync-tasks'] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['sync-tasks'] })
+      queryClient.invalidateQueries({ queryKey: ['tasks'] })
+    },
   })
 }
 
@@ -22,7 +28,10 @@ export function useDeleteSyncTaskMutation() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: deleteSyncTask,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['sync-tasks'] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['sync-tasks'] })
+      queryClient.invalidateQueries({ queryKey: ['tasks'] })
+    },
   })
 }
 

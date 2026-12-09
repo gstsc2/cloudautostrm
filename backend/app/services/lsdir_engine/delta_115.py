@@ -1207,12 +1207,53 @@ def _refresh_queued_dirs(
             continue
         seen_fids.add(dir_fid)
         try:
+            from app.extensions.runtime.drive_op import ProtocolDriftError, infer_adapter_channel
+            from app.services.drive_account_lsdir_cache import normalize_lsdir_items
+            from app.services.lsdir_engine.cliff_guard import (
+                extract_listing_items_strict,
+                record_and_alert_protocol_drift,
+                should_freeze_cliff_drop,
+            )
+
             listing = adapter.ls_dir(dir_fid, max_items=0)
             if not isinstance(listing, dict) or int(listing.get("code", 1)) != 0:
                 failed_dirs += 1
                 errors.append(f"{dir_path}: {(listing or {}).get('message') or 'ls_dir failed'}")
                 continue
-            items = list(((listing.get("data") or {}).get("list")) or [])
+            ch = infer_adapter_channel(adapter, None)
+            try:
+                items = extract_listing_items_strict("ls_dir", listing, drive_type="115", channel=ch)
+            except ProtocolDriftError as drift_exc:
+                failed_dirs += 1
+                errors.append(f"{dir_path}: {drift_exc}")
+                record_and_alert_protocol_drift(
+                    account_key=f"delta115:{account_id}",
+                    drive_type="115",
+                    channel=ch,
+                    path=dir_path,
+                    reason=str(drift_exc),
+                )
+                continue
+            norm_items = normalize_lsdir_items(dir_path, items)
+            frozen, existing_cnt = should_freeze_cliff_drop(
+                db,
+                account_id=int(account_id),
+                parent_fid=dir_fid,
+                parent_path=dir_path,
+                incoming_count=len(norm_items),
+                force_empty_overwrite=False,
+            )
+            if frozen:
+                failed_dirs += 1
+                errors.append(f"{dir_path}: cliff_drop_frozen(existing={existing_cnt})")
+                record_and_alert_protocol_drift(
+                    account_key=f"delta115:{account_id}",
+                    drive_type="115",
+                    channel=ch,
+                    path=dir_path,
+                    reason=f"delta_115_cliff_drop_frozen:{dir_path}:existing={existing_cnt}",
+                )
+                continue
             upserted = upsert_drive_account_lsdir_items(
                 db,
                 account_id=int(account_id),

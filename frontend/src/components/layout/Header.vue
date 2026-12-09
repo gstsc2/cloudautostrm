@@ -11,6 +11,7 @@ import {
   Moon,
   RefreshCw,
   Search,
+  Send,
   Settings,
   Sun,
   X,
@@ -74,6 +75,8 @@ function safeExternalHttpUrl(raw: string | null | undefined): string | undefined
 }
 const buildSha = ref<string | null>(null)
 const githubUrl = ref<string>('https://github.com/hufangchao123/cloudautostrm')
+const telegramGroupUrl = ref<string>('')
+const telegramGroupHandle = ref<string>('')
 const versionCheck = ref<VersionCheckOut | null>(null)
 const checkingVersion = ref(false)
 const hasUpdate = computed(() => Boolean(versionCheck.value?.has_update))
@@ -253,6 +256,12 @@ onMounted(async () => {
     buildTag.value = health.build_tag || health.version || ''
     buildSha.value = health.build_sha || null
     if (health.github_url) githubUrl.value = health.github_url
+    if (typeof health.telegram_group_url === 'string') {
+      telegramGroupUrl.value = health.telegram_group_url
+    }
+    if (typeof health.telegram_group_handle === 'string') {
+      telegramGroupHandle.value = health.telegram_group_handle
+    }
   } catch {
     buildTag.value = ''
     buildSha.value = null
@@ -422,6 +431,19 @@ onBeforeUnmount(() => {
         <!-- Top-bar MP v2 Style Shortcuts Popover (replaces large HomePage toolbox card & hosts Ctrl+K entry) -->
         <HeaderShortcutsPopover v-if="canReadLogs" />
 
+        <!-- Telegram 交流群快捷入口 -->
+        <a
+          v-if="safeExternalHttpUrl(telegramGroupUrl)"
+          :href="safeExternalHttpUrl(telegramGroupUrl)"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="cinema-ghost-ico hidden sm:inline-flex"
+          :title="`加入 Telegram 交流群${telegramGroupHandle ? ` (${telegramGroupHandle})` : ''}`"
+          aria-label="Telegram 交流群"
+        >
+          <Send :size="16" class="text-sky-500 dark:text-[var(--apple-gold)]" />
+        </a>
+
         <!-- Daylight Warm Alabaster ↔ Dark Cinema Noir Gold Toggle -->
         <button
           type="button"
@@ -514,6 +536,21 @@ onBeforeUnmount(() => {
               >
                 <ExternalLink :size="14" class="text-[hsl(var(--muted-foreground))]" />
                 <span>GitHub 项目主页</span>
+              </a>
+
+              <a
+                v-if="safeExternalHttpUrl(telegramGroupUrl)"
+                :href="safeExternalHttpUrl(telegramGroupUrl)"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-[hsl(var(--foreground)/0.85)] transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))]"
+                @click="closeAllMenus"
+              >
+                <Send :size="14" class="text-sky-500 dark:text-[var(--apple-gold)]" />
+                <span class="flex-1 truncate">Telegram 交流群</span>
+                <span v-if="telegramGroupHandle" class="font-mono text-[10px] text-[hsl(var(--muted-foreground))]">
+                  {{ telegramGroupHandle }}
+                </span>
               </a>
 
               <button

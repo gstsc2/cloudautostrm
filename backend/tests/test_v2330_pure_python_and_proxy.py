@@ -86,7 +86,7 @@ def test_dl_compat_route_and_auto_drive_resolution(db_session):
                 params=q_params,
                 follow_redirects=False,
             )
-            assert r1.status_code == 307
+            assert r1.status_code == 302
             assert r1.headers["location"] == cdn_url
             assert r1.headers["x-dl2-drive"] == "189"
 
@@ -106,7 +106,16 @@ def test_dl_compat_route_and_auto_drive_resolution(db_session):
 
 
 def test_optional_python_reverse_proxy_default_off_and_helpers(tmp_path, monkeypatch):
+    # v2.60.0 Stage 2: 默认 auto（零有效 proxy_targets 时零线程零端口）；显式设 0 强制关闭
     monkeypatch.delenv("REVERSE_PROXY_302_ENABLED", raising=False)
+    assert dl2_reverse_proxy.get_reverse_proxy_env_mode() == "auto"
+    assert dl2_reverse_proxy.is_reverse_proxy_enabled() is True
+    st_auto = dl2_reverse_proxy.reload_reverse_proxy()
+    assert st_auto["enabled"] is True
+    assert st_auto["running"] is False
+    assert st_auto["listeners"] == []
+
+    monkeypatch.setenv("REVERSE_PROXY_302_ENABLED", "0")
     assert dl2_reverse_proxy.is_reverse_proxy_enabled() is False
     st = dl2_reverse_proxy.reload_reverse_proxy()
     assert st["enabled"] is False

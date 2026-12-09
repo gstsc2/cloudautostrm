@@ -316,6 +316,7 @@ def test_v2550_strm_scrape_sql_aggregation_list_items_and_dirs():
             "doubt": 1,
             "missing_nfo": 3,
             "locked": 1,
+            "ai_fallback": 0,
         }
 
         dirs = strm_scraper.list_dirs(db)

@@ -996,7 +996,16 @@ class UCAdapter(BaseCloudDriveAdapter):
                 if result.get("code") != 0:
                     return result
                 
-                file_list = (result.get("data") or {}).get("list") or []
+                data_obj = result.get("data")
+                if not isinstance(data_obj, dict) or "list" not in data_obj or not isinstance(data_obj.get("list"), list):
+                    return {
+                        "code": 1,
+                        "protocol_drift": True,
+                        "protocol_drift_reason": "missing_data_list",
+                        "message": f"protocol_drift: UC 网盘第 {page} 页响应缺少 data.list 列表字段",
+                        "data": {"list": []},
+                    }
+                file_list = data_obj["list"]
                 if not file_list:
                     break
                 added_in_page = 0

@@ -962,10 +962,37 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                     return None
                 return {"code": 1, "message": err_msg, "data": {"list": []}}
 
+            if "data" not in payload:
+                return {
+                    "code": 1,
+                    "protocol_drift": True,
+                    "protocol_drift_reason": "missing_data",
+                    "message": "protocol_drift: 115 OpenAPI 列目录响应缺少 data 字段",
+                    "data": {"list": []},
+                }
             raw_items = payload.get("data")
             if isinstance(raw_items, dict):
-                raw_items = raw_items.get("list") or raw_items.get("data") or []
-            if not isinstance(raw_items, list) or not raw_items:
+                if "list" in raw_items and isinstance(raw_items.get("list"), list):
+                    raw_items = raw_items["list"]
+                elif "data" in raw_items and isinstance(raw_items.get("data"), list):
+                    raw_items = raw_items["data"]
+                else:
+                    return {
+                        "code": 1,
+                        "protocol_drift": True,
+                        "protocol_drift_reason": "missing_data_list",
+                        "message": "protocol_drift: 115 OpenAPI 列目录 data 对象缺少 list/data 列表字段",
+                        "data": {"list": []},
+                    }
+            elif not isinstance(raw_items, list):
+                return {
+                    "code": 1,
+                    "protocol_drift": True,
+                    "protocol_drift_reason": "invalid_data_type",
+                    "message": "protocol_drift: 115 OpenAPI 列目录响应 data 字段类型非 list",
+                    "data": {"list": []},
+                }
+            if not raw_items:
                 break
             added_in_page = 0
             for item in raw_items:
@@ -1873,7 +1900,15 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                         "message": data.get("error", "获取目录列表失败"),
                         "data": {"list": []},
                     }
-                file_list = data.get("data", [])
+                if "data" not in data or not isinstance(data.get("data"), list):
+                    return {
+                        "code": 1,
+                        "protocol_drift": True,
+                        "protocol_drift_reason": "missing_data_list",
+                        "message": "protocol_drift: 115 Web 列目录响应缺少 data 列表字段",
+                        "data": {"list": []},
+                    }
+                file_list = data["data"]
                 if not file_list:
                     break
                 added_in_page = 0

@@ -15,6 +15,7 @@ from app.core.net_safety import humanize_adapter_error
 from app.extensions.runtime.account_manager import DatabaseAccountManager
 from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.models.drive_account import DriveAccount
+from app.models.sync_task import SyncTask
 from app.models.sync_task_drama_link import SyncTaskDramaLink
 from app.models.task import Task
 from app.models.task_savepath_snapshot import TaskSavepathSnapshot
@@ -234,6 +235,7 @@ def load_sync_task_uids_map(db: Session, items: list[object]) -> dict[str, list[
     rows = (
         db.execute(
             select(SyncTaskDramaLink.task_uid, SyncTaskDramaLink.sync_task_uid)
+            .join(SyncTask, SyncTaskDramaLink.sync_task_uid == SyncTask.uid)
             .where(SyncTaskDramaLink.task_uid.in_(task_uids))
             .order_by(SyncTaskDramaLink.task_uid.asc(), SyncTaskDramaLink.sort_order.asc(), SyncTaskDramaLink.sync_task_uid.asc())
         )
@@ -368,6 +370,7 @@ def task_out(
             str(x)
             for x in db.execute(
                 select(SyncTaskDramaLink.sync_task_uid)
+                .join(SyncTask, SyncTaskDramaLink.sync_task_uid == SyncTask.uid)
                 .where(SyncTaskDramaLink.task_uid == task_uid)
                 .order_by(SyncTaskDramaLink.sort_order.asc())
             ).scalars().all()
@@ -962,8 +965,20 @@ def build_drama_progress_summary(db: Session) -> dict[str, Any]:
     video_rows, acc_id_by_name = load_library_video_cache_rows_for_tasks(db, all_tasks, merged_payload_map)
     norm_fp_cache: dict[str, str] = {}
 
+    from app.services.drama_quality_policy import (
+        normalize_quality_state,
+        prune_quality_state,
+        resolve_effective_quality_policy,
+    )
+    from app.services.system_settings import get_drama_quality_policy
+
+    global_quality_policy = get_drama_quality_policy(db)
+
     items: list[dict[str, Any]] = []
     active_cnt = ended_cnt = disabled_cnt = total_saved = 0
+    quality_waiting_tasks = 0
+    quality_waiting_episodes = 0
+    quality_upgraded_episodes = 0
     for t in all_tasks:
         key = tmdb_cache_key(t)
         tmdb_status = tmdb_status_map.get(key) if key else None
@@ -1010,6 +1025,20 @@ def build_drama_progress_summary(db: Session) -> dict[str, Any]:
         else:
             active_cnt += 1
 
+        eff_qp = resolve_effective_quality_policy(
+            global_quality_policy,
+            task_or_data=t,
+            tmdb_genres=(tmdb_payload.get("genres") if isinstance(tmdb_payload, dict) else None),
+        )
+        q_state = prune_quality_state(normalize_quality_state(extra.get("quality_state")))
+        pending_wait_count = len(q_state.get("pending_episodes") or {})
+        upgraded_count = len(q_state.get("upgraded_episodes") or {})
+        hq_unavailable_hint = bool(q_state.get("high_quality_unavailable_hint"))
+        if pending_wait_count > 0:
+            quality_waiting_tasks += 1
+            quality_waiting_episodes += pending_wait_count
+        quality_upgraded_episodes += upgraded_count
+
         recent = execs[0] if execs else None
         items.append(
             {
@@ -1036,6 +1065,11 @@ def build_drama_progress_summary(db: Session) -> dict[str, Any]:
                 "last_run_status": getattr(recent, "status", None) if recent else None,
                 "last_run_at": recent.started_at.isoformat() if (recent and recent.started_at) else None,
                 "last_run_message": (getattr(recent, "message", None) or "")[:200] if recent else "",
+                "quality_policy_enabled": bool(eff_qp.enabled),
+                "quality_mode": eff_qp.mode if eff_qp.enabled else "fast",
+                "pending_wait_count": pending_wait_count,
+                "upgraded_count": upgraded_count,
+                "high_quality_unavailable_hint": hq_unavailable_hint,
             }
         )
 
@@ -1046,6 +1080,151 @@ def build_drama_progress_summary(db: Session) -> dict[str, Any]:
             "ended": ended_cnt,
             "disabled": disabled_cnt,
             "total_saved_files": total_saved,
+            "quality_waiting_tasks": quality_waiting_tasks,
+            "quality_waiting_episodes": quality_waiting_episodes,
+            "quality_upgraded_episodes": quality_upgraded_episodes,
         },
         "items": items,
+    }
+
+
+def flush_pending_quality_wait(
+    *,
+    task_id: int,
+    actor_user: Any,
+    client_ip: str | None,
+    user_agent: str | None = None,
+    session_factory: Any = None,
+    account_manager: DatabaseAccountManager | None = None,
+) -> dict[str, Any]:
+    """v2.59.0 Stage 1: 跳过等待高画质窗口立刻转存当前挂起版本（零长 DB 会话，严格透出失败/跳过态并按需触发联动）。"""
+    from app.db.session import SessionLocal
+    from app.extensions.runtime.execution_log import ExecutionLog
+    from app.extensions.runtime.task_executor import TaskExecutor
+    from app.services.background_jobs import background_job_manager
+    from app.services.drama_linked_pipeline import run_drama_linked_pipeline
+    from app.services.drama_quality_policy import normalize_quality_state
+    from app.services.sync_task_triggers import should_trigger_linked_sync_for_drama_execution
+
+    sf = session_factory or SessionLocal
+    with sf() as db:
+        task = get_task(db, task_id)
+        raw_extra: dict[str, Any] = {}
+        if getattr(task, "extra_json", None):
+            try:
+                parsed = json.loads(task.extra_json)
+                if isinstance(parsed, dict):
+                    raw_extra = parsed
+            except (TypeError, ValueError) as exc:
+                logger.debug("flush_pending_quality_wait parse extra_json failed task_id=%s: %s", task_id, exc)
+        q_state = normalize_quality_state(raw_extra.get("quality_state"))
+        pending_before = len(q_state.get("pending_episodes") or {})
+        is_drama = str(getattr(task, "task_type", "") or "") == "drama"
+        drama_uid = str(getattr(task, "task_uid", "") or "").strip()
+        task_account_name = str(getattr(task, "account_name", "") or "").strip()
+        task_savepath = str(getattr(task, "savepath", "") or "").strip()
+        db.expunge(task)
+
+    execution = TaskExecutor(None).run_task(
+        task,
+        keep_runtime_tree=is_drama,
+        repair_banned_after=True,
+        account_manager=account_manager,
+        audit_actor=actor_user,
+        audit_source=audit.SOURCE_MANUAL,
+        audit_ip=client_ip,
+        force_bypass_quality_wait=True,
+    )
+
+    exec_status = str(getattr(execution, "status", "") or "").strip().lower()
+    is_ok = exec_status in ("success", "partial")
+    exec_msg = str(getattr(execution, "message", "") or "").strip()
+    should_link = bool(is_drama and is_ok and should_trigger_linked_sync_for_drama_execution(execution))
+
+    remaining_pending = 0
+    linked_account_id: int | None = None
+    resolved_account_name = task_account_name or str(
+        getattr(getattr(execution, "_runtime_adapter", None), "account_name", "") or ""
+    ).strip()
+    resolved_savepath = task_savepath or str(
+        (getattr(execution, "_runtime_task_data", None) or {}).get("savepath") or ""
+    ).strip()
+    runtime_tree = getattr(execution, "_runtime_tree", None)
+    changed_dirs = getattr(runtime_tree, "_changed_relative_dirs", None) if runtime_tree is not None else None
+    changed_relative_dirs = list(changed_dirs) if isinstance(changed_dirs, list) else []
+
+    with sf() as db:
+        fresh = db.get(Task, int(task_id))
+        if fresh is not None and getattr(fresh, "extra_json", None):
+            try:
+                parsed2 = json.loads(fresh.extra_json)
+                if isinstance(parsed2, dict):
+                    remaining_pending = len(normalize_quality_state(parsed2.get("quality_state")).get("pending_episodes") or {})
+            except (TypeError, ValueError) as exc:
+                logger.debug("flush_pending_quality_wait parse updated extra_json failed task_id=%s: %s", task_id, exc)
+        if should_link and resolved_account_name:
+            found_acc_id = db.execute(
+                select(DriveAccount.id).where(DriveAccount.name == resolved_account_name)
+            ).scalars().first()
+            linked_account_id = int(found_acc_id) if found_acc_id else None
+        actor_uid = getattr(actor_user, "id", None)
+        audit.write_audit_log(
+            db,
+            actor_user_id=int(actor_uid) if actor_uid is not None else None,
+            action="task.quality.flush_pending",
+            target_type="task",
+            target_id=str(task_id),
+            ip=client_ip,
+            user_agent=user_agent,
+            success=is_ok,
+            detail=f"pending_before={pending_before} remaining_pending={remaining_pending} exec_status={exec_status}",
+        )
+        db.commit()
+
+    linked_triggered = False
+    if should_link and drama_uid and linked_account_id and resolved_savepath:
+        tid_for_link = int(task_id) or None
+        acc_id_for_link = int(linked_account_id)
+
+        def _linked_job(_ctx: Any) -> dict[str, Any]:
+            return run_drama_linked_pipeline(
+                drama_task_uid=drama_uid,
+                drama_task_id=tid_for_link,
+                drama_account_id=acc_id_for_link,
+                drama_savepath=resolved_savepath,
+                changed_relative_dirs=changed_relative_dirs,
+                source="api.tasks.quality.flush_pending",
+                log=ExecutionLog(),
+            )
+
+        background_job_manager.submit(
+            "sync_trigger",
+            _linked_job,
+            name=f"追剧联动:{drama_uid[:16]}",
+            max_concurrency=1,
+            stoppable=False,
+        )
+        linked_triggered = True
+
+    if is_ok:
+        if exec_status == "partial":
+            msg = (
+                f"已绕过等待窗口执行转存，但仅部分完成（{exec_msg or '部分文件受限'}；"
+                f"原挂起 {pending_before} 项，剩余挂起 {remaining_pending} 项）"
+            )
+        else:
+            msg = f"已绕过等待窗口执行转存（原挂起 {pending_before} 项，剩余挂起 {remaining_pending} 项）"
+    elif exec_status == "skipped":
+        msg = f"绕过等待窗口执行被跳过：{exec_msg or '不满足任务运行条件'}"
+    else:
+        msg = f"绕过等待窗口执行失败：{exec_msg or '任务执行异常'}"
+
+    return {
+        "ok": is_ok,
+        "task_id": int(task_id),
+        "flushed_pending_before": pending_before,
+        "remaining_pending": remaining_pending,
+        "linked_sync_triggered": linked_triggered,
+        "execution": execution_out(execution).model_dump(mode="json"),
+        "message": msg,
     }

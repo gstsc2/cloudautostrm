@@ -884,7 +884,15 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                     "data": {"list": []},
                 }
 
-            items = (data or {}).get("items") or []
+            if not isinstance(data, dict) or "items" not in data or not isinstance(data.get("items"), list):
+                return {
+                    "code": 1,
+                    "protocol_drift": True,
+                    "protocol_drift_reason": "missing_items",
+                    "message": "protocol_drift: 阿里云盘 OpenAPI 列目录响应缺少 items 列表字段",
+                    "data": {"list": []},
+                }
+            items = data["items"]
             added_in_page = 0
             for item in items:
                 if not isinstance(item, dict):
@@ -1018,7 +1026,15 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                         "data": {"list": []},
                     }
                 
-                items = data.get("items", [])
+                if not isinstance(data, dict) or "items" not in data or not isinstance(data.get("items"), list):
+                    return {
+                        "code": 1,
+                        "protocol_drift": True,
+                        "protocol_drift_reason": "missing_items",
+                        "message": "protocol_drift: 阿里云盘 v3 列目录响应缺少 items 列表字段",
+                        "data": {"list": []},
+                    }
+                items = data["items"]
                 added_in_page = 0
                 for item in items:
                     file_info = self._convert_item(item)

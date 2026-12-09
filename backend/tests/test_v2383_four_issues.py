@@ -301,7 +301,7 @@ def test_issue3_quark_wan_streaming_quality_and_dl2_url_token(db_session, tmp_pa
     assert r_unauth.json()["code"] == "DL2_TOKEN_INVALID"
 
     r_ok = client.get("/dl/quark/测试.mkv?token=tok_secure_2026", follow_redirects=False)
-    assert r_ok.status_code == 307
+    assert r_ok.status_code == 302
     assert r_ok.headers["location"] == "https://cdn.quark.cn/super.m3u8"
     assert r_ok.headers["x-dl2-mode"] == "redirect"
     assert r_ok.headers["x-dl2-quality"] == "super"

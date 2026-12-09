@@ -139,8 +139,8 @@ def refresh_media_for_strm_dirty_dirs(
     root_depth = 0 if root_norm == "/" else root_norm.count("/")
     batch_cap = max(1, int(max_dirs or DEFAULT_MAX_DIRTY_DIRS))
 
-    # 绝不上卷到 root_norm；Deleted 更严格保留至少 root_depth + 2，且禁止将批量删除上卷合并到未删除的分类父目录（由下方分批发送承载）
-    created_abs = collapse_dirty_dirs(root_norm, changed_dirs or (), max_dirs=batch_cap, allow_root=False, min_depth_offset=1)
+    # 绝不上卷到 root_norm 或账号顶层 /strm/<account>（AGENTS §8.4：min_depth_offset=2，超限由下方分批发送承载）
+    created_abs = collapse_dirty_dirs(root_norm, changed_dirs or (), max_dirs=batch_cap, allow_root=False, min_depth_offset=2)
     removed_list = list(removed_dirs or ())
     removed_abs_raw = collapse_dirty_dirs(
         root_norm,

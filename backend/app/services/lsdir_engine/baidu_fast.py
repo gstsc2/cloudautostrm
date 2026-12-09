@@ -37,8 +37,13 @@ def _persist_dir_groups(
     account_id: int,
     dir_groups: list[tuple[str, list[dict[str, Any]]]],
     batch_size: int = 12,
+    force_empty_overwrite: bool = False,
+    cliff_frozen_out: list[str] | None = None,
 ) -> tuple[int, int]:
-    """按小事务批量落库分组后的目录项，内置 SQLite 写锁退避重试，避免长事务锁表。"""
+    """按小事务批量落库分组后的目录项，内置 SQLite 写锁退避重试与归零断崖保护。"""
+    from app.services.drive_account_lsdir_cache import normalize_lsdir_items
+    from app.services.lsdir_engine.cliff_guard import should_freeze_cliff_drop
+
     scanned_dirs = 0
     cached_items = 0
     for idx in range(0, len(dir_groups), max(1, int(batch_size or 12))):
@@ -49,8 +54,28 @@ def _persist_dir_groups(
                 try:
                     batch_dirs = 0
                     batch_items = 0
+                    local_frozen: list[str] = []
                     for parent_dir, items in chunk:
                         norm_parent = _normalize_parent_path(parent_dir)
+                        norm_items = normalize_lsdir_items(norm_parent, items)
+                        if not norm_items:
+                            frozen, existing_cnt = should_freeze_cliff_drop(
+                                db,
+                                account_id=int(account_id),
+                                parent_fid=norm_parent,
+                                parent_path=norm_parent,
+                                incoming_count=0,
+                                force_empty_overwrite=bool(force_empty_overwrite),
+                            )
+                            if frozen:
+                                local_frozen.append(norm_parent)
+                                logger.warning(
+                                    "baidu fast listall cliff-drop froze empty overwrite account_id=%s path=%s existing=%s",
+                                    account_id,
+                                    norm_parent,
+                                    existing_cnt,
+                                )
+                                continue
                         upserted = upsert_drive_account_lsdir_items(
                             db,
                             account_id=int(account_id),
@@ -62,6 +87,10 @@ def _persist_dir_groups(
                         batch_dirs += 1
                         batch_items += len(upserted)
                     db.commit()
+                    if cliff_frozen_out is not None and local_frozen:
+                        for fp in local_frozen:
+                            if fp not in cliff_frozen_out:
+                                cliff_frozen_out.append(fp)
                     scanned_dirs += batch_dirs
                     cached_items += batch_items
                     last_exc = None
@@ -143,6 +172,7 @@ def scan_baidu_divided_listall(
     cancel_event: threading.Event | None = None,
     progress_hook: Callable[[dict[str, Any]], None] | None = None,
     session_factory: Callable[[], Any] | None = None,
+    force_empty_overwrite: bool = False,
 ) -> dict[str, Any]:
     """执行百度网盘二级目录分治 `listall` 扫描。
 
@@ -161,6 +191,7 @@ def scan_baidu_divided_listall(
         "scanned_dirs": 0,
         "cached_items": 0,
         "fallback_subtrees": [],
+        "cliff_frozen_paths": [],
         "paused": False,
         "error": "",
     }
@@ -208,7 +239,13 @@ def scan_baidu_divided_listall(
         result["fallback_subtrees"] = [norm_base]
         return result
     root_items = list(((root_res.get("data") or {}).get("list")) or [])
-    sd, ci = _persist_dir_groups(sf, account_id=account_id, dir_groups=[(norm_base, root_items)])
+    sd, ci = _persist_dir_groups(
+        sf,
+        account_id=account_id,
+        dir_groups=[(norm_base, root_items)],
+        force_empty_overwrite=bool(force_empty_overwrite),
+        cliff_frozen_out=result["cliff_frozen_paths"],
+    )
     result["scanned_dirs"] += sd
     result["cached_items"] += ci
 
@@ -234,7 +271,13 @@ def scan_baidu_divided_listall(
             result["fallback_subtrees"].append(l1_path)
             continue
         l1_items = list(((l1_res.get("data") or {}).get("list")) or [])
-        sd, ci = _persist_dir_groups(sf, account_id=account_id, dir_groups=[(l1_path, l1_items)])
+        sd, ci = _persist_dir_groups(
+            sf,
+            account_id=account_id,
+            dir_groups=[(l1_path, l1_items)],
+            force_empty_overwrite=bool(force_empty_overwrite),
+            cliff_frozen_out=result["cliff_frozen_paths"],
+        )
         result["scanned_dirs"] += sd
         result["cached_items"] += ci
         for it in l1_items:
@@ -267,7 +310,13 @@ def scan_baidu_divided_listall(
             raw_descendants,
             excluded_subtrees=excluded_subtrees,
         )
-        sd, ci = _persist_dir_groups(sf, account_id=account_id, dir_groups=dir_groups)
+        sd, ci = _persist_dir_groups(
+            sf,
+            account_id=account_id,
+            dir_groups=dir_groups,
+            force_empty_overwrite=bool(force_empty_overwrite),
+            cliff_frozen_out=result["cliff_frozen_paths"],
+        )
         result["scanned_dirs"] += sd
         result["cached_items"] += ci
         _emit_progress(l2_path, len(level2_dirs) - idx - 1)

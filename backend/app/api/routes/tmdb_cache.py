@@ -275,8 +275,9 @@ def post_tmdb_cache_refresh(
             db, media_type=mt, tmdb_id=payload.tmdb_id, force_refresh=bool(payload.force)  # type: ignore[arg-type]
         )
         db.commit()
-        if row is not None:
-            db.refresh(row)
+        row_id = getattr(row, "id", None) if row is not None else None
+        if row is not None and row_id is not None:
+            row = db.get(TMDBMediaCache, int(row_id)) or row
 
     audit.write_audit_log(
         db,

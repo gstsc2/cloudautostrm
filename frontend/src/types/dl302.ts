@@ -83,7 +83,17 @@ export type ProxyTarget = {
   path_offset: number
   strm_path_map?: string
   rewrite_playback_info?: boolean
+  bypass_intranet?: boolean
+  bypass_cidrs?: string[]
   enabled: boolean
+}
+
+export type ReverseProxyMetrics = {
+  hijack_302_hits: number
+  hijack_fallbacks: number
+  playbackinfo_rewrites: number
+  intranet_bypasses: number
+  upstream_errors: number
 }
 
 export type ReverseProxyListener = {
@@ -100,9 +110,11 @@ export type ReverseProxyListener = {
 
 export type ReverseProxyStatus = {
   enabled: boolean
+  env_mode?: 'auto' | 'on' | 'off' | string
   running: boolean
   mode: string
   listeners: ReverseProxyListener[]
+  metrics?: ReverseProxyMetrics
   last_error?: string | null
   note: string
 }

@@ -275,24 +275,7 @@ def _pick_datetime_value(value: str | None) -> int:
         return 0
 
 
-_RESOLUTION_4K_RE = re.compile(r"(?<![A-Za-z0-9])(2160p|4k|uhd)(?![A-Za-z0-9])", re.I)
-_RESOLUTION_1080_RE = re.compile(r"(?<![A-Za-z0-9])(1080p|1080i|fhd)(?![A-Za-z0-9])", re.I)
-_RESOLUTION_720_RE = re.compile(r"(?<![A-Za-z0-9])(720p|hd)(?![A-Za-z0-9])", re.I)
-_RESOLUTION_SD_RE = re.compile(r"(?<![A-Za-z0-9])(480p|576p|360p|sd)(?![A-Za-z0-9])", re.I)
-
-
-def detect_resolution_rank(text: str | None) -> tuple[int, str]:
-    """T4: 识别分辨率等级（4K/2160p=4, 1080p=3, 720p=2, unknown=1, SD=0）。"""
-    raw = str(text or "")
-    if _RESOLUTION_4K_RE.search(raw):
-        return 4, "4K"
-    if _RESOLUTION_1080_RE.search(raw):
-        return 3, "1080p"
-    if _RESOLUTION_720_RE.search(raw):
-        return 2, "720p"
-    if _RESOLUTION_SD_RE.search(raw):
-        return 0, "SD"
-    return 1, "unknown"
+from app.services.drama_quality_policy import detect_resolution_rank
 
 
 def _resolve_current_progress(current_preview: SharePreviewBatchItemOut | None) -> tuple[int | None, int | None]:
@@ -541,6 +524,8 @@ def _pick_suggestions_for_preview(
     current_season: int | None,
     current_episode: int | None,
     tv_seasons: list[dict[str, Any]] | None = None,
+    allow_same_episode_higher_quality: bool = False,
+    current_resolution_rank: int = 1,
 ) -> list[dict[str, Any]]:
     current_key = (int(current_season), int(current_episode)) if current_season is not None and current_episode is not None else None
     prepared_items: list[_PreparedSuggestion] = []
@@ -550,21 +535,45 @@ def _pick_suggestions_for_preview(
             prepared_items.append(prepared)
 
     parsed_candidates: list[_PreparedSuggestion] = []
+    same_ep_hq_candidates: list[_PreparedSuggestion] = []
     unknown_candidates: list[_PreparedSuggestion] = []
     for item in prepared_items:
         if item.season is not None and item.episode is not None:
             candidate_key = (int(item.season), int(item.episode))
-            if current_key is not None and candidate_key <= current_key:
+            if current_key is not None and candidate_key < current_key:
+                continue
+            if current_key is not None and candidate_key == current_key:
+                if allow_same_episode_higher_quality:
+                    cand_rank = detect_resolution_rank(item.taskname)[0]
+                    if cand_rank > int(current_resolution_rank or 1):
+                        same_ep_hq_candidates.append(item)
                 continue
             parsed_candidates.append(item)
         else:
             unknown_candidates.append(item)
 
+    if same_ep_hq_candidates:
+        same_ep_hq_candidates.sort(
+            key=lambda item: (detect_resolution_rank(item.taskname)[0], _pick_datetime_value(item.datetime_value)),
+            reverse=True,
+        )
+
     if parsed_candidates:
         best_progress = max((int(item.season), int(item.episode)) for item in parsed_candidates if item.season is not None and item.episode is not None)
         selected = [item for item in parsed_candidates if (int(item.season), int(item.episode)) == best_progress]
-        selected.sort(key=lambda item: _pick_datetime_value(item.datetime_value), reverse=True)
+        selected.sort(
+            key=lambda item: (detect_resolution_rank(item.taskname)[0], _pick_datetime_value(item.datetime_value)),
+            reverse=True,
+        )
+        if allow_same_episode_higher_quality and same_ep_hq_candidates:
+            top_hq = same_ep_hq_candidates[:3]
+            hq_urls = {item.shareurl for item in top_hq}
+            primary = [item for item in selected if item.shareurl not in hq_urls][: max(0, 10 - len(top_hq))]
+            return [item.suggestion for item in primary] + [item.suggestion for item in top_hq]
         return [item.suggestion for item in selected[:10]]
+
+    if same_ep_hq_candidates:
+        return [item.suggestion for item in same_ep_hq_candidates[:10]]
 
     unknown_candidates.sort(key=lambda item: _pick_datetime_value(item.datetime_value), reverse=True)
     return [item.suggestion for item in unknown_candidates[:3]]
@@ -838,6 +847,7 @@ def resolve_drama_shareurl_update(
     respect_toggle: bool = True,
     on_progress: Any = None,
     trigger: str = "scheduler",
+    quality_recheck: bool = False,
 ) -> dict[str, Any]:
     def _beat(
         stage: str,
@@ -1035,11 +1045,29 @@ def resolve_drama_shareurl_update(
             "db_changed": bool(current_preview_changed or suggestions_changed),
         }
 
+    allow_same_ep_hq = bool(quality_recheck)
+    if not allow_same_ep_hq:
+        try:
+            from app.services.drama_quality_policy import resolve_effective_quality_policy
+            from app.services.system_settings import get_drama_quality_policy
+
+            tmdb_genres_q = tmdb_context.detail.get("genres") if isinstance(tmdb_context.detail, dict) else None
+            eff_qp_cur = resolve_effective_quality_policy(
+                get_drama_quality_policy(db),
+                task_or_data=task,
+                tmdb_genres=tmdb_genres_q,
+            )
+            allow_same_ep_hq = bool(eff_qp_cur.enabled and eff_qp_cur.mode != "fast")
+        except Exception as qp_exc:
+            logger.debug("resolve_drama_shareurl_update quality policy lookup skipped: %s", qp_exc)
+
     preview_suggestions = _pick_suggestions_for_preview(
         suggestions,
         current_season=current_season,
         current_episode=current_episode,
         tv_seasons=tv_seasons if isinstance(tv_seasons, list) else None,
+        allow_same_episode_higher_quality=allow_same_ep_hq,
+        current_resolution_rank=int(current_metrics.get("resolution_rank") or 1),
     )
     if not preview_suggestions:
         logger.info(
@@ -1380,9 +1408,14 @@ def _is_in_auto_search_cooldown(
     cfg: dict[str, Any],
     *,
     now_utc: datetime,
+    override_interval_minutes: int | None = None,
 ) -> tuple[bool, int]:
     """检查已有正常链接的常规巡检是否仍处于冷却窗口内，返回 (in_cooldown, remaining_minutes)。"""
-    interval_minutes = _resolve_auto_search_interval_minutes(cfg)
+    interval_minutes = (
+        int(override_interval_minutes)
+        if override_interval_minutes is not None
+        else _resolve_auto_search_interval_minutes(cfg)
+    )
     if interval_minutes <= 0:
         return False, 0
     last_dt = _parse_iso_utc(cfg.get("last_auto_search_at"))
@@ -1396,6 +1429,101 @@ def _is_in_auto_search_cooldown(
         remaining = max(1, int((interval_seconds - elapsed_seconds + 59) // 60))
         return True, remaining
     return False, 0
+
+
+def _task_needs_quality_recheck(
+    db: Session,
+    task: Any,
+    *,
+    global_policy: dict[str, Any],
+    now_utc: datetime,
+) -> tuple[bool, str, bool]:
+    """v2.59.0 Stage 2: 判断任务是否因等待高画质（pending_episodes）或近 48h 入库未达 cutoff_quality 需要继续搜源复查。"""
+    from datetime import timedelta
+
+    from app.models.tmdb_media_cache import TMDBMediaCache
+    from app.services.drama_quality_policy import (
+        QUALITY_LABEL_TO_RANK,
+        normalize_quality_state,
+        prune_quality_state,
+        resolve_effective_quality_policy,
+    )
+    from app.services.library_episode_dedup import collect_library_existing_episodes_detailed
+
+    extra = _task_extra(task)
+    tmdb_genres: Any = None
+    tmdb_series_title: str | None = None
+    tid_q = int(getattr(task, "tmdb_id", 0) or 0)
+    mt_q = str(getattr(task, "tmdb_media_type", "") or "").strip().lower()
+    if tid_q > 0 and mt_q in ("tv", "movie"):
+        raw_tp = (
+            db.execute(
+                select(TMDBMediaCache.payload_json)
+                .where(TMDBMediaCache.media_type == mt_q, TMDBMediaCache.tmdb_id == tid_q)
+                .order_by(TMDBMediaCache.updated_at.desc())
+                .limit(1)
+            )
+            .scalars()
+            .first()
+        )
+        if raw_tp:
+            try:
+                parsed_tp = json.loads(raw_tp)
+                if isinstance(parsed_tp, dict):
+                    tmdb_genres = parsed_tp.get("genres")
+                    raw_title = parsed_tp.get("name") if mt_q == "tv" else parsed_tp.get("title")
+                    if not raw_title:
+                        raw_title = parsed_tp.get("name") or parsed_tp.get("title")
+                    tmdb_series_title = str(raw_title or "").strip() or None
+            except (TypeError, ValueError) as exc:
+                logger.debug("_task_needs_quality_recheck parse tmdb payload skipped: %s", exc)
+
+    eff_qp = resolve_effective_quality_policy(global_policy, task_or_data=task, tmdb_genres=tmdb_genres)
+    if not eff_qp.enabled or eff_qp.mode == "fast":
+        return False, "quality_policy_inactive", False
+
+    q_state = prune_quality_state(normalize_quality_state(extra.get("quality_state")), now_utc=now_utc)
+    unavailable_hint = bool(q_state.get("high_quality_unavailable_hint"))
+    pending = q_state.get("pending_episodes") or {}
+    if pending:
+        return True, f"quality_pending:{len(pending)}", unavailable_hint
+
+    if eff_qp.mode in ("upgrade", "wait_then_upgrade"):
+        cutoff_rank = QUALITY_LABEL_TO_RANK.get(eff_qp.cutoff_quality, 4)
+        recent_48h_cutoff = now_utc - timedelta(hours=48)
+        pref_accs = [
+            str(x or "").strip()
+            for x in (extra.get("preferred_accounts") if isinstance(extra.get("preferred_accounts"), list) else [])
+            if str(x or "").strip()
+        ]
+        detailed = collect_library_existing_episodes_detailed(
+            db,
+            account_name=getattr(task, "account_name", None),
+            account_names=pref_accs or None,
+            taskname=str(getattr(task, "taskname", "") or ""),
+            tmdb_series_title=tmdb_series_title,
+            tmdb_id=tid_q or None,
+            media_type=mt_q or None,
+        )
+        for ep_key, metas in detailed.items():
+            if not metas:
+                continue
+            best_meta = max(metas, key=lambda m: (int(m.resolution_rank), int(m.size or 0)))
+            if int(best_meta.resolution_rank) >= cutoff_rank:
+                continue
+            ing_dt = best_meta.ingested_at
+            if ing_dt is None:
+                continue
+            if ing_dt.tzinfo is None:
+                ing_dt = ing_dt.replace(tzinfo=timezone.utc)
+            if ing_dt >= recent_48h_cutoff:
+                return (
+                    True,
+                    f"under_cutoff_48h:{ep_key}:{best_meta.quality_label}<{eff_qp.cutoff_quality}",
+                    unavailable_hint,
+                )
+
+    return False, "quality_satisfied", unavailable_hint
 
 
 def _is_drama_task_caught_up_with_tmdb(
@@ -1500,29 +1628,35 @@ def _record_auto_search_timestamp(task: Any, *, now_utc: datetime) -> None:
     task.extra_json = json.dumps(extra, ensure_ascii=False)
 
 
-def run_auto_search_drama_tasks(db: Session) -> dict[str, int]:
-    """F-064: 定时为开启 extra.auto_search.enabled 的追剧任务自动搜源补全/换链。
+def run_auto_search_drama_tasks(db: Session, *, now_utc: datetime | None = None) -> dict[str, int]:
+    """F-064 + v2.59.0 Stage 2: 定时为开启 extra.auto_search.enabled 的追剧任务自动搜源补全/换链。
 
     触发策略与冷却规则：
     - `on_missing`：已有正常链接且未封禁时直接跳过；
-    - `when_outdated`：已有正常链接且未封禁时，先核对快照/媒体库进度与 TMDB 最新集，已追平直接跳过；
-    - 缺链接或链接已封禁时不受冷却窗口限制立即补救；已有正常链接的常规巡检遵守
-      `extra.auto_search.min_interval_minutes`（默认 180 分钟 / 3 小时，0 表示跟随 15 分钟全局巡检）。
+    - `when_outdated`：已有正常链接且未封禁时，先核对快照/媒体库进度与 TMDB 最新集，已追平且无待等/未达标高画质复查需求时跳过；
+    - 当画质策略开启且存在 `pending_episodes` 或近 48h 入库未达 `cutoff_quality` 的集数时，不因追平 TMDB 跳过搜源，按 2–2.5h 适度冷却复查（命中 `high_quality_unavailable_hint=True` 时放宽至 12h 防无效刷源）；
+    - 缺链接或链接已封禁时不受冷却窗口限制立即补救。
     """
     from app.models.task import Task
     from app.services.drama_update_progress import load_library_video_cache_rows
+    from app.services.system_settings import get_drama_quality_policy
 
     rows = (
         db.execute(select(Task).where(Task.enabled.is_(True), Task.task_type == "drama"))
         .scalars()
         .all()
     )
-    now_utc = datetime.now(timezone.utc)
+    eff_now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    if eff_now.tzinfo is None:
+        eff_now = eff_now.replace(tzinfo=timezone.utc)
+    global_quality_policy = get_drama_quality_policy(db)
+
     checked = 0
     updated = 0
     failed = 0
     skipped_cooldown = 0
     skipped_caught_up = 0
+    quality_rechecked = 0
     cached_video_rows: list[tuple[int, str, str]] | None = None
     cached_acc_map: dict[str, int] | None = None
 
@@ -1538,8 +1672,28 @@ def run_auto_search_drama_tasks(db: Session) -> dict[str, int]:
         if trigger == "on_missing" and has_healthy_url:
             continue
 
+        needs_quality_recheck = False
+        q_recheck_reason = ""
+        unavailable_hint = False
         if has_healthy_url:
-            in_cooldown, _rem = _is_in_auto_search_cooldown(cfg, now_utc=now_utc)
+            needs_quality_recheck, q_recheck_reason, unavailable_hint = _task_needs_quality_recheck(
+                db,
+                task,
+                global_policy=global_quality_policy,
+                now_utc=eff_now,
+            )
+            override_interval: int | None = None
+            if needs_quality_recheck:
+                base_iv = _resolve_auto_search_interval_minutes(cfg)
+                if unavailable_hint:
+                    override_interval = max(base_iv, 720)
+                else:
+                    override_interval = min(base_iv, 150) if base_iv > 0 else 0
+            in_cooldown, _rem = _is_in_auto_search_cooldown(
+                cfg,
+                now_utc=eff_now,
+                override_interval_minutes=override_interval,
+            )
             if in_cooldown:
                 skipped_cooldown += 1
                 continue
@@ -1553,19 +1707,33 @@ def run_auto_search_drama_tasks(db: Session) -> dict[str, int]:
                 video_rows=cached_video_rows,
                 acc_id_by_name=cached_acc_map,
             )
-            if caught_up:
+            if caught_up and not needs_quality_recheck:
                 skipped_caught_up += 1
                 continue
+            if caught_up and needs_quality_recheck:
+                quality_rechecked += 1
+                logger.info(
+                    "[shareurl_autoupdate] 集数已追平 TMDB 但触发高画质复查 task_id=%s reason=%s hint=%s",
+                    getattr(task, "id", None),
+                    q_recheck_reason,
+                    unavailable_hint,
+                )
 
         checked += 1
         try:
-            res = resolve_drama_shareurl_update(db, task, respect_toggle=True, trigger="scheduled_batch")
-            _record_auto_search_timestamp(task, now_utc=now_utc)
+            res = resolve_drama_shareurl_update(
+                db,
+                task,
+                respect_toggle=True,
+                trigger="scheduled_batch",
+                quality_recheck=needs_quality_recheck,
+            )
+            _record_auto_search_timestamp(task, now_utc=eff_now)
             if res.get("updated"):
                 updated += 1
         except Exception as exc:
             failed += 1
-            _record_auto_search_timestamp(task, now_utc=now_utc)
+            _record_auto_search_timestamp(task, now_utc=eff_now)
             logger.warning("追剧任务自动搜源失败 task_id=%s err=%s", getattr(task, "id", None), exc)
     return {
         "checked": checked,
@@ -1573,6 +1741,7 @@ def run_auto_search_drama_tasks(db: Session) -> dict[str, int]:
         "failed": failed,
         "skipped_cooldown": skipped_cooldown,
         "skipped_caught_up": skipped_caught_up,
+        "quality_rechecked": quality_rechecked,
     }
 
 

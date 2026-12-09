@@ -6,6 +6,33 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.60.0',
+    tag: 'STRM 首播秒开（MediaInfo 预探测 + :8097 深度升级）· 按账号自定义冗余目录 · 三波次开机编排 · CAS 404 自愈',
+    title: 'STRM 全平台客户端首播秒开优化（自动增量 MediaInfo 预探测 + :8097 反代默认 auto & WebSocket 转发 + 三层片头缓存）+ 按云盘账号自定义整理冗余目录 + 三波次轻量开机编排 + CAS 副本 404 自愈与防孤儿关联（OpenAPI 511 路由 · 吞错 0/0）',
+    highlights: [
+      'STRM 首播秒开三层协同：PostIngestPipeline 接入自动增量 MediaInfo 预探测（Emby/Jellyfin 双兼容）；:8097 反代默认升级 auto 并新增 bypass_intranet/bypass_cidrs 与 WebSocket 转发；/dl2/、:8097 与 /dav/ 统一 302 no-store 与 3 层片头缓存',
+      '按云盘账号自定义整理冗余目录 + CAS 404 自愈：支持分账号定制冗余根并四方联动防误伤；CAS 播放遇 404 触发 single-flight 按需重新秒传自愈；三波次开机编排让 Web/播放 1 秒就绪，同步/追剧双向防孤儿关联并清理 7 份前端孤立组件',
+    ],
+  },
+  {
+    version: 'v2.59.0',
+    tag: '追剧/电影高画质延迟等待窗口 · 四道护栏自动洗版升级 · TG Bot「⚡ 立刻转存」',
+    title: '追剧 / 电影高画质延迟等待窗口 + 四道安全护栏自动洗版升级（Cutoff）+ 10 盘先落地校验再安全回收 + 全栈 UI / 通知 / TG Bot「⚡ 立刻转存」闭环（OpenAPI 509 路由 · 吞错 0/0）',
+    highlights: [
+      '支持全局/分档/单任务三层画质策略与当日截止时刻等待窗口，同批次多分辨率择优去重；自动洗版配备封顶、冷却、近期入库窗与防假 4K 四道护栏，先落地校验再安全回收旧版',
+      '设置页新增「画质等待与洗版」面板，任务卡/预演弹窗展示等待与洗版胶囊，任务详情与 TG 通知附带「⚡ 立刻转存」按钮即时突破等待窗',
+    ],
+  },
+  {
+    version: 'v2.58.3',
+    tag: '官方交流群 @cloudautostrm 接入 · 重启就绪通知 · NFO 补全自动局部刷 Emby',
+    title: '网站与 TG 机器人接入交流群 @cloudautostrm + 重启启动通知 + NFO 补全后自动通知 Emby 局部刷新 + AI Top-3 别名核验与 SQLite 短会话隔离（OpenAPI 507 路由 · 吞错 0/0）',
+    highlights: [
+      'Web 顶栏/登录页与 TG Bot 启动通知//start/menu 统一接入官方交流群 @cloudautostrm；NFO 补全后按 100 目录分批局部刷新 Emby，绝不触发全库重扫',
+      'AI 别名核验扩至 Top-3 解决总集篇占位漏检，tmdb_cache/identify_cache 全面切短会话消除 SQLite 同线程写锁自死锁',
+    ],
+  },
+  {
     version: 'v2.57.5',
     tag: '多网盘新增首扫“伪绿”根治 · 夸克防崩/循环游标熔断 · 115 OpenAPI 限页与 CST 时间戳对齐',
     title: '多网盘新增首扫“伪绿”根治 + 审计 R1 F-M01–F-M04 全量闭环：夸克 data: null 防崩、阿里/迅雷/139 循环游标即时熔断、115 OpenAPI 限页对称与无时区 CST 时间戳对齐（零新迁移 · OpenAPI 503 路由 · 吞错 0/0）',
@@ -810,7 +837,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.57.5）
+                更新记录（最新 v2.60.0）
               </h2>
             </div>
             <button

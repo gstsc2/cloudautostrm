@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import logging
 from typing import Any
 
@@ -138,9 +139,13 @@ def apply_monitor_organize_jobs(scheduler: Any) -> None:
     for job_id, poll_seconds in desired.items():
         source_id = int(job_id[len(JOB_ID_PREFIX):])
         try:
+            trigger_kwargs: dict[str, Any] = {"seconds": poll_seconds}
+            # R3-2: 仅短间隔（<20s）才推迟 20s 首发，长间隔保持默认 now + poll_seconds 避免开机/reload 惊群
+            if poll_seconds < 20:
+                trigger_kwargs["start_date"] = datetime.now(timezone.utc) + timedelta(seconds=20)
             scheduler.add_job(
                 run_monitor_source,
-                trigger=IntervalTrigger(seconds=poll_seconds),
+                trigger=IntervalTrigger(**trigger_kwargs),
                 args=[source_id],
                 id=job_id,
                 replace_existing=True,

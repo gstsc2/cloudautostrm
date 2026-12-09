@@ -379,6 +379,7 @@ def _apply_incremental_strm_ops_body(
     changed_dirs: set[str] = set()
     removed_dirs: set[str] = set()
     sidecar_dirty_dirs: set[str] = set()
+    changed_strm_paths: list[str] = []
     prewarm_urls: list[str] = []
     added = 0
     updated = 0
@@ -418,7 +419,10 @@ def _apply_incremental_strm_ops_body(
                 updated += 1
             else:
                 added += 1
-            prewarm_urls.append(strm_url)
+            if len(changed_strm_paths) < 64:
+                changed_strm_paths.append(safe_rel)
+            if len(prewarm_urls) < 2048:
+                prewarm_urls.append(strm_url)
             pdir = posixpath.dirname(safe_rel).strip("/")
             changed_dirs.add(pdir or ".")
 
@@ -745,7 +749,7 @@ def _apply_incremental_strm_ops_body(
         except Exception as scrape_exc:
             logger.debug("O(1) 增量删 STRM 同步清理 StrmScrapeItem 跳过 err=%s", scrape_exc)
 
-    # v2.50.0 P0: 115 O(1) 增量同步统一汇入 PostIngestPipeline（与并发整理/转存按 cloud:account_id 合并防抖）
+    # v2.50.0 P0 / v2.60.0 (M-10): 115 O(1) 增量同步统一汇入 PostIngestPipeline，并透传 changed_strm_paths 供 MediaInfo 预探测
     post_hooks = strm._dispatch_strm_phase3_post_hooks(
         config=config,
         root_dir=str(root),
@@ -753,6 +757,9 @@ def _apply_incremental_strm_ops_body(
             "changed_dirs": sorted(changed_dirs),
             "removed_dirs": sorted(removed_dirs),
             "sidecar_dirty_dirs": sorted(sidecar_dirty_dirs),
+            "changed_strm_paths": changed_strm_paths,
+            "added_files": added,
+            "updated_files": updated,
             "prewarm_urls": prewarm_urls,
         },
         trigger=trigger,

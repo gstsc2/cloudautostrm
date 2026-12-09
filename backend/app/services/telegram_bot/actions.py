@@ -469,7 +469,16 @@ def _share_links_payload(task: Task) -> list[dict[str, Any]]:
 
 
 def _task_to_dict(db: Session, task: Task) -> dict[str, Any]:
-    sync_task_uids = db.execute(select(SyncTaskDramaLink.sync_task_uid).where(SyncTaskDramaLink.task_uid == str(task.task_uid))).scalars().all()
+    sync_task_uids = (
+        db.execute(
+            select(SyncTaskDramaLink.sync_task_uid)
+            .join(SyncTask, SyncTaskDramaLink.sync_task_uid == SyncTask.uid)
+            .where(SyncTaskDramaLink.task_uid == str(task.task_uid))
+            .order_by(SyncTaskDramaLink.sort_order.asc())
+        )
+        .scalars()
+        .all()
+    )
     sync_uid_list = [str(x) for x in sync_task_uids if x]
     sync_name_map: dict[str, str] = {}
     if sync_uid_list:
@@ -478,6 +487,13 @@ def _task_to_dict(db: Session, task: Task) -> dict[str, Any]:
     latest_execution = None
     if getattr(task, "executions", None):
         latest_execution = sorted(task.executions, key=lambda x: x.id, reverse=True)[0]
+    extra = _loads(task.extra_json)
+    from app.services.drama_quality_policy import normalize_quality_state, prune_quality_state
+
+    q_state = prune_quality_state(normalize_quality_state(extra.get("quality_state")))
+    pending_wait_count = len(q_state.get("pending_episodes") or {})
+    upgraded_count = len(q_state.get("upgraded_episodes") or {})
+    hq_unavailable_hint = bool(q_state.get("high_quality_unavailable_hint"))
     return {
         "id": int(task.id),
         "task_uid": str(task.task_uid),
@@ -499,7 +515,10 @@ def _task_to_dict(db: Session, task: Task) -> dict[str, Any]:
         "tmdb_media_type": task.tmdb_media_type,
         "enabled": bool(task.enabled),
         "addition": _loads(task.addition_json),
-        "extra": _loads(task.extra_json),
+        "extra": extra,
+        "pending_wait_count": pending_wait_count,
+        "upgraded_count": upgraded_count,
+        "high_quality_unavailable_hint": hq_unavailable_hint,
         "sync_task_uids": sync_uid_list,
         "sync_task_names": [sync_name_map.get(uid, uid) for uid in sync_uid_list],
         "latest_execution": _task_execution_summary(latest_execution),
@@ -509,7 +528,15 @@ def _task_to_dict(db: Session, task: Task) -> dict[str, Any]:
 
 
 def _sync_task_to_dict(db: Session, task: SyncTask) -> dict[str, Any]:
-    links = db.execute(select(SyncTaskDramaLink.task_uid).where(SyncTaskDramaLink.sync_task_uid == str(task.uid))).scalars().all()
+    links = (
+        db.execute(
+            select(SyncTaskDramaLink.task_uid)
+            .join(Task, SyncTaskDramaLink.task_uid == Task.task_uid)
+            .where(SyncTaskDramaLink.sync_task_uid == str(task.uid))
+        )
+        .scalars()
+        .all()
+    )
     drama_uid_list = [str(x) for x in links if x]
     drama_name_map: dict[str, str] = {}
     if drama_uid_list:
@@ -614,6 +641,22 @@ class TelegramBotActions:
             audit_source=audit.SOURCE_MANUAL,
         )
         return _task_execution_summary(execution) or {}
+
+    def flush_pending_quality_wait(self, task_id: int) -> dict[str, Any]:
+        """v2.59.0: 复用 task_drama_ops.flush_pending_quality_wait 立刻转存挂起集数并返回真实结果。"""
+        from sqlalchemy.orm import sessionmaker
+        from app.services.task_drama_ops import flush_pending_quality_wait as _flush_pending_quality_wait
+
+        bind = self.db.get_bind()
+        self.db.commit()
+        sf = sessionmaker(bind=bind, autoflush=False, autocommit=False)
+        return _flush_pending_quality_wait(
+            task_id=int(task_id),
+            actor_user=audit.SystemActor("Telegram 机器人"),
+            client_ip=None,
+            user_agent="telegram-bot",
+            session_factory=sf,
+        )
 
     def list_task_executions(self, task_id: int, *, limit: int = 5) -> list[dict[str, Any]]:
         rows = (

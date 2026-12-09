@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 SAVE_RULE_CONFIG_KEY = "save_rules"
 MONITOR_ORGANIZE_CONFIG_KEY = "monitor_organize"
+DRAMA_QUALITY_POLICY_CONFIG_KEY = "drama_quality_policy"
 
 
 def _load_json(payload: str | None) -> dict[str, Any]:
@@ -334,3 +335,79 @@ def update_naming_center_advanced_config(
     item.config_json = json.dumps(raw, ensure_ascii=False)
     db.flush()
     return get_naming_center_advanced_config(db)
+
+
+def get_drama_quality_policy(db: Session) -> dict[str, Any]:
+    """v2.59.0 Stage 1: 读取全局与分档画质策略（只读无副作用，缺失时返回默认关闭配置）。"""
+    from app.services.drama_quality_policy import normalize_drama_quality_policy
+
+    item = (
+        db.execute(select(SystemConfig).where(SystemConfig.config_key == DRAMA_QUALITY_POLICY_CONFIG_KEY).limit(1))
+        .scalars()
+        .first()
+    )
+    raw = _load_json(item.config_json) if item is not None else {}
+    return normalize_drama_quality_policy(raw, strict=False)
+
+
+def update_drama_quality_policy(db: Session, *, payload: dict[str, Any]) -> dict[str, Any]:
+    """v2.59.0 Stage 1: 校验并保存全局与分档画质策略（保留未触碰子字段，拒绝未知键/显式 null/非整型 float）。"""
+    from app.services.drama_quality_policy import VALID_PROFILES, normalize_drama_quality_policy
+
+    if not isinstance(payload, dict):
+        raise ValueError("drama_quality_policy 配置必须为 JSON 对象")
+
+    allowed_top = {"enabled", "scope", "defaults", "profiles"}
+    unknown_top = sorted(str(k) for k in payload.keys() if k not in allowed_top)
+    if unknown_top:
+        raise ValueError(f"drama_quality_policy 包含未知字段：{', '.join(unknown_top)}")
+
+    existing_item = (
+        db.execute(select(SystemConfig).where(SystemConfig.config_key == DRAMA_QUALITY_POLICY_CONFIG_KEY).limit(1))
+        .scalars()
+        .first()
+    )
+    current = normalize_drama_quality_policy(
+        _load_json(existing_item.config_json) if existing_item is not None else {},
+        strict=False,
+    )
+    merged: dict[str, Any] = dict(current)
+
+    for top_key in ("enabled", "scope"):
+        if top_key in payload:
+            merged[top_key] = payload[top_key]
+
+    if "defaults" in payload:
+        in_defaults = payload.get("defaults")
+        if not isinstance(in_defaults, dict):
+            raise ValueError("defaults 必须为 JSON 对象")
+        next_defaults = dict(current["defaults"])
+        for dk, dv in in_defaults.items():
+            if dk in ("upgrade_min_bytes_mb", "max_file_size_gb"):
+                if not isinstance(dv, dict):
+                    raise ValueError(f"defaults.{dk} 必须为 JSON 对象")
+                sub = dict(next_defaults.get(dk) or {})
+                sub.update(dv)
+                next_defaults[dk] = sub
+            else:
+                next_defaults[dk] = dv
+        merged["defaults"] = next_defaults
+
+    if "profiles" in payload:
+        in_profiles = payload.get("profiles")
+        if not isinstance(in_profiles, dict):
+            raise ValueError("profiles 必须为 JSON 对象")
+        next_profiles = {k: dict(v) for k, v in current["profiles"].items()}
+        for pk, pv in in_profiles.items():
+            if pk not in VALID_PROFILES:
+                raise ValueError(f"不支持的分档键：{pk!r}（允许：{', '.join(VALID_PROFILES)}）")
+            if not isinstance(pv, dict):
+                raise ValueError(f"profiles.{pk} 必须为 JSON 对象")
+            next_profiles[pk].update(pv)
+        merged["profiles"] = next_profiles
+
+    validated = normalize_drama_quality_policy(merged, strict=True)
+    item = existing_item or get_or_create_system_config(db, config_key=DRAMA_QUALITY_POLICY_CONFIG_KEY)
+    item.config_json = json.dumps(validated, ensure_ascii=False)
+    db.flush()
+    return validated

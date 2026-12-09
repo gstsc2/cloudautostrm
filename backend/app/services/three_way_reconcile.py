@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 import csv
 from datetime import datetime, timezone
 import io
@@ -11,13 +11,14 @@ from pathlib import Path, PurePosixPath
 import threading
 import time
 from typing import Any, Callable
+import unicodedata
 import uuid
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.settings import settings
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal, session_scope
 from app.extensions.adapters.adapter_factory import AdapterFactory
 from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.models.drive_account import DriveAccount
@@ -46,9 +47,45 @@ _JOBS: dict[str, dict[str, Any]] = {}
 _JOB_ORDER: deque[str] = deque(maxlen=20)
 _LATEST_DRIVE_SCAN_REPORT: dict[str, Any] | None = None
 
+# F-M12: 外部未纳管 .strm 归属校验有界 LRU 缓存，按 (root, rel_posix, prefix_url, mtime_ns, size) 缓存避免每次对账重读 3w+ 外部文件
+_OWNED_EXT_CACHE_LOCK = threading.Lock()
+_OWNED_EXT_CACHE: OrderedDict[tuple[str, str, str, int, int], bool] = OrderedDict()
+_OWNED_EXT_CACHE_MAX = 100_000
+
+
+def clear_external_strm_ownership_cache() -> None:
+    """清空外部 .strm 归属校验进程内缓存（供测试或配置变更后重置）。"""
+    with _OWNED_EXT_CACHE_LOCK:
+        _OWNED_EXT_CACHE.clear()
+
+
+def _is_owned_unmanaged_strm_cached(
+    root: Path,
+    rel_posix: str,
+    *,
+    prefix_url: str,
+    mtime_ns: int,
+    size: int,
+) -> bool:
+    key = (str(root), rel_posix, str(prefix_url or ""), int(mtime_ns), int(size))
+    with _OWNED_EXT_CACHE_LOCK:
+        cached = _OWNED_EXT_CACHE.get(key)
+        if cached is not None:
+            _OWNED_EXT_CACHE.move_to_end(key)
+            return cached
+    owned = bool(dl302_strm._is_owned_unmanaged_strm_file(root, rel_posix, prefix_url=prefix_url))
+    with _OWNED_EXT_CACHE_LOCK:
+        _OWNED_EXT_CACHE[key] = owned
+        _OWNED_EXT_CACHE.move_to_end(key)
+        while len(_OWNED_EXT_CACHE) > _OWNED_EXT_CACHE_MAX:
+            _OWNED_EXT_CACHE.popitem(last=False)
+    return owned
+
 
 def _norm_rel(raw: str) -> str:
-    return str(PurePosixPath(*[p for p in PurePosixPath(str(raw).replace("\\", "/")).parts if p not in ("", "/", ".", "..")]))
+    clean = unicodedata.normalize("NFC", str(raw).replace("\\", "/"))
+    parts = [p for p in PurePosixPath(clean).parts if p not in ("", "/", ".", "..")]
+    return str(PurePosixPath(*parts)) if parts else ""
 
 
 def _to_utc_ts(dt: datetime | None) -> float | None:
@@ -70,52 +107,30 @@ def _empty_drive_scan() -> dict[str, Any]:
     }
 
 
-def build_three_way_reconcile(db: Session, *, sample_limit: int = 80) -> dict[str, Any]:
-    """只读三方差集对账（默认同步快速模式，不改老字段，向后兼容）：
-    - A 侧：当前网盘目录缓存（drive_account_lsdir_cache）推导出的应有 .strm 集合；
-    - B 侧：本地 STRM 根目录实际存在的 .strm 文件集合（排除 .trash/）；
-    - C 侧：已启用外部媒体库目标（Emby/Plex/飞牛）最近一次成功刷新时间 vs B 侧文件修改时间。
-    """
-    lim = max(10, min(5000, int(sample_limit or 80)))
+def _snapshot_reconcile_db_inputs(db: Session) -> dict[str, Any]:
+    """短会话一次性读取配置、流式预期路径键（零 URL/HMAC 构造）与媒体库目标水位，随后立即释放 DB 连接。"""
+    from app.services.dl302_strm_parts.streaming_writer import collect_strm_safe_keys
+
     config = dl302_strm.load_effective_strm_config(db)
     strm_enabled = bool(config.get("strm_enabled"))
     root_dir = str(config.get("strm_root_dir") or "/strm")
-    root = Path(root_dir).resolve()
-
-    # --- A 侧：网盘目录缓存推导出的应有 STRM ---
-    expected_set: set[str] = set()
     accounts = dl302_strm.list_strm_source_accounts(db)
-    if strm_enabled:
-        effective_mode = str(config.get("strm_mode") or "auto")
-        prefix_url = str(config.get("strm_prefix_url") or "http://127.0.0.1").strip()
-        if effective_mode == "independent":
-            tree, _, _ = dl302_strm.build_independent_strm_tree(db, accounts, prefix_url, config)
-        else:
-            tree, _ = dl302_strm.build_auto_strm_tree(db, accounts, prefix_url, config)
-        expected_set = {_norm_rel(k) for k in tree.keys() if _norm_rel(k)}
+    effective_mode = str(config.get("strm_mode") or "auto")
+    raw_prefix_url = str(config.get("strm_prefix_url") or "").strip()
 
-    # --- B 侧：本地磁盘实有 STRM（含 mtime） ---
-    disk_map: dict[str, float] = {}
-    if root.exists() and root.is_dir():
-        for abs_path, rel_posix in dl302_strm._iter_safe_strm_files(root):
-            if rel_posix.startswith(".trash/") or "/.trash/" in rel_posix:
-                continue
-            try:
-                mtime = abs_path.stat().st_mtime
-            except OSError:
-                mtime = 0.0
-            disk_map[_norm_rel(rel_posix)] = mtime
+    expected_set: set[str] = set()
+    if strm_enabled and raw_prefix_url:
+        raw_keys = collect_strm_safe_keys(
+            db,
+            accounts,
+            config,
+            mode=effective_mode,
+            include_staging=False,
+        )
+        expected_set = {unicodedata.normalize("NFC", k) for k in raw_keys if k}
 
-    disk_set = set(disk_map.keys())
-    synced_set = expected_set & disk_set
-    missing_strm = sorted(expected_set - disk_set)
-    orphan_strm = sorted(disk_set - expected_set)
-
-    # --- C 侧：外部媒体库目标刷新滞后分析 ---
     targets = list(media_refresh.iter_enabled_targets(db))
-    target_rows: list[dict[str, Any]] = []
-    pending_refresh_paths: set[str] = set()
-
+    target_snapshots: list[dict[str, Any]] = []
     for t in targets:
         last_ok_log = (
             db.execute(
@@ -128,7 +143,98 @@ def build_three_way_reconcile(db: Session, *, sample_limit: int = 80) -> dict[st
             .first()
         )
         last_refreshed_at = getattr(last_ok_log, "created_at", None) or getattr(t, "last_refreshed_at", None)
-        last_ts = _to_utc_ts(last_refreshed_at)
+        target_snapshots.append(
+            {
+                "id": int(t.id),
+                "name": str(t.name or ""),
+                "kind": str(t.kind or ""),
+                "last_refreshed_at_iso": last_refreshed_at.isoformat() if last_refreshed_at else None,
+                "last_ts": _to_utc_ts(last_refreshed_at),
+                "last_error": getattr(t, "last_error", None),
+            }
+        )
+
+    return {
+        "strm_enabled": strm_enabled,
+        "root_dir": root_dir,
+        "effective_mode": effective_mode,
+        "prefix_url": raw_prefix_url,
+        "expected_set": expected_set,
+        "source_accounts_count": len(accounts),
+        "target_snapshots": target_snapshots,
+    }
+
+
+def build_three_way_reconcile(db: Session | None = None, *, sample_limit: int = 80) -> dict[str, Any]:
+    """只读三方差集对账（默认同步快速模式，零长 DB 会话、跳过冗余 URL/HMAC 签名、缓存外部文件归属判定）：
+    - A 侧：当前网盘目录缓存（drive_account_lsdir_cache）推导出的应有 .strm 集合；
+    - B 侧：本地 STRM 根目录实际存在的 .strm 文件集合（排除 .trash/）；
+    - C 侧：已启用外部媒体库目标（Emby/Plex/飞牛）最近一次成功刷新时间 vs B 侧文件修改时间。
+    """
+    lim = max(10, min(5000, int(sample_limit or 80)))
+
+    # --- Phase A & C (DB 短会话快照，磁盘遍历前释放连接) ---
+    if db is not None:
+        snap = _snapshot_reconcile_db_inputs(db)
+    else:
+        with session_scope(auto_commit=False) as rdb:
+            snap = _snapshot_reconcile_db_inputs(rdb)
+
+    strm_enabled: bool = bool(snap["strm_enabled"])
+    root_dir: str = str(snap["root_dir"])
+    root = Path(root_dir).resolve()
+    effective_mode: str = str(snap["effective_mode"])
+    prefix_url: str = str(snap["prefix_url"])
+    expected_set: set[str] = snap["expected_set"]
+    source_accounts_count: int = int(snap["source_accounts_count"])
+    target_snapshots: list[dict[str, Any]] = snap["target_snapshots"]
+
+    # --- B 侧：本地磁盘实有 STRM（含 mtime，并对齐 STAGING-B2 排除外部非 /dl2/ 归属文件 + 按 mtime_ns/size 缓存） ---
+    norm_mode = dl302_strm._normalize_strm_mode(effective_mode)
+    manifest_path = root / f"{dl302_strm._MANIFEST_PREFIX}{norm_mode}.json"
+    _has_manifest, loaded_manifest = dl302_strm._load_manifest_with_state(manifest_path)
+    manifest_files = {unicodedata.normalize("NFC", p) for p in loaded_manifest}
+
+    disk_map: dict[str, float] = {}
+    skipped_unmanaged_external = 0
+    if root.exists() and root.is_dir():
+        for abs_path, rel_posix in dl302_strm._iter_safe_strm_files(root):
+            if rel_posix.startswith(".trash/") or "/.trash/" in rel_posix:
+                continue
+            norm_rel = _norm_rel(rel_posix)
+            rel_nfc = unicodedata.normalize("NFC", rel_posix)
+            try:
+                st_info = abs_path.stat()
+                mtime = st_info.st_mtime
+                mtime_ns = st_info.st_mtime_ns
+                fsize = st_info.st_size
+            except OSError:
+                mtime = 0.0
+                mtime_ns = 0
+                fsize = -1
+            if norm_rel not in expected_set and rel_nfc not in manifest_files:
+                if not _is_owned_unmanaged_strm_cached(
+                    root,
+                    rel_posix,
+                    prefix_url=prefix_url,
+                    mtime_ns=mtime_ns,
+                    size=fsize,
+                ):
+                    skipped_unmanaged_external += 1
+                    continue
+            disk_map[norm_rel] = mtime
+
+    disk_set = set(disk_map.keys())
+    synced_set = expected_set & disk_set
+    missing_strm = sorted(expected_set - disk_set)
+    orphan_strm = sorted(disk_set - expected_set)
+
+    # --- C 侧：纯内存比对外部媒体库目标刷新滞后（无需持 DB 会话） ---
+    target_rows: list[dict[str, Any]] = []
+    pending_refresh_paths: set[str] = set()
+
+    for t in target_snapshots:
+        last_ts = t["last_ts"]
         if last_ts is None:
             newer_files = sorted(disk_set)
         else:
@@ -137,11 +243,11 @@ def build_three_way_reconcile(db: Session, *, sample_limit: int = 80) -> dict[st
             pending_refresh_paths.add(p)
         target_rows.append(
             {
-                "id": int(t.id),
-                "name": str(t.name or ""),
-                "kind": str(t.kind or ""),
-                "last_refreshed_at": last_refreshed_at.isoformat() if last_refreshed_at else None,
-                "last_error": getattr(t, "last_error", None),
+                "id": int(t["id"]),
+                "name": str(t["name"] or ""),
+                "kind": str(t["kind"] or ""),
+                "last_refreshed_at": t["last_refreshed_at_iso"],
+                "last_error": t["last_error"],
                 "pending_count": len(newer_files),
                 "pending_samples": newer_files[:20],
             }
@@ -163,9 +269,10 @@ def build_three_way_reconcile(db: Session, *, sample_limit: int = 80) -> dict[st
             "synced_count": len(synced_set),
             "missing_strm_count": len(missing_strm),
             "orphan_strm_count": len(orphan_strm),
+            "skipped_unmanaged_external": skipped_unmanaged_external,
             "enabled_targets_count": len(target_rows),
             "pending_media_refresh_count": len(pending_sorted),
-            "source_accounts_count": len(accounts),
+            "source_accounts_count": source_accounts_count,
             "drive_missing_count": 0,
             "drive_extra_count": 0,
             "size_mismatch_count": 0,

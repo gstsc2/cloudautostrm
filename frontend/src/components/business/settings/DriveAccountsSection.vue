@@ -46,6 +46,7 @@ import {
   Upload,
   SlidersHorizontal,
   Globe,
+  FileCode2,
 } from 'lucide-vue-next'
 import { useDriveAccountsQuery, useDriveTypesQuery, useDriveAccountProbeSchedulerQuery, useDriveAccountLsdirCacheStatusQuery } from '@/hooks/queries/extensions'
 import {
@@ -86,6 +87,7 @@ import Cloud115LifeDialog from './Cloud115LifeDialog.vue'
 import DriveFileTrashDialog from './DriveFileTrashDialog.vue'
 import DriveBulkImportModal from './DriveBulkImportModal.vue'
 import DriveBatchRoutingModal from './DriveBatchRoutingModal.vue'
+import DriveProtocolDiagnosticModal from './DriveProtocolDiagnosticModal.vue'
 import type { BulkDriveProbeStatus, DriveAccountItem, DriveAccountAuthChallenge, DriveAccountLsdirCacheStatus } from '@/types/extensions'
 
 const router = useRouter()
@@ -101,6 +103,14 @@ const fileTrashDialog = reactive<{ open: boolean; account: DriveAccountItem | nu
 function openFileTrashDialog(account: DriveAccountItem) {
   fileTrashDialog.account = account
   fileTrashDialog.open = true
+}
+const protocolDiagDialog = reactive<{ open: boolean; account: DriveAccountItem | null }>({
+  open: false,
+  account: null,
+})
+function openProtocolDiagDialog(account: DriveAccountItem) {
+  protocolDiagDialog.account = account
+  protocolDiagDialog.open = true
 }
 
 const { data: accounts, isLoading, isFetching, refetch: refetchAccounts } = useDriveAccountsQuery()
@@ -147,6 +157,7 @@ const deleteForceConfirm = ref(false)
 // --- Cache refresh dialog ---
 const cacheDialogOpen = ref(false)
 const cacheDialogAccount = ref<DriveAccountItem | null>(null)
+const cacheForceEmptyOverwrite = ref(false)
 
 // --- F-063: 网盘账号日志侧边抽屉（支持动作筛选 + 脱敏详情展开 + 底部跳转运行日志中心） ---
 const DRIVE_LOG_ACTION_LABELS: Record<string, string> = {
@@ -1076,16 +1087,23 @@ async function handleBatchAction(action: 'enable' | 'disable' | 'probe' | 'refre
 function openCacheDialog(account: DriveAccountItem) {
   if (!account.has_302_path) return
   cacheDialogAccount.value = account
+  cacheForceEmptyOverwrite.value = false
   cacheDialogOpen.value = true
 }
 async function confirmCacheRefresh(rescanStatic: boolean) {
   const account = cacheDialogAccount.value
   if (!account) return
+  const forceEmptyOverwrite = cacheForceEmptyOverwrite.value
   cacheDialogOpen.value = false
+  cacheForceEmptyOverwrite.value = false
   cacheRefreshingIds.value = new Set(cacheRefreshingIds.value).add(account.id)
   manualRefreshAccountIds.value = new Set(manualRefreshAccountIds.value).add(account.id)
   try {
-    const result = await refreshCacheMutation.mutateAsync({ accountId: account.id, rescanStatic })
+    const result = await refreshCacheMutation.mutateAsync({
+      accountId: account.id,
+      rescanStatic,
+      forceEmptyOverwrite,
+    })
     if (result.reason === 'running') {
       toast.info('缓存刷新任务已在后台执行中，完成后会自动触发 STRM 对账')
     } else if (result.static_requested && result.static_queued) {
@@ -1623,6 +1641,16 @@ async function saveScheduler() {
                   size="sm"
                   variant="ghost"
                   class="h-7 px-2 text-xs"
+                  title="导出脱敏协议诊断快照"
+                  @click="openProtocolDiagDialog(account)"
+                >
+                  <FileCode2 class="h-3.5 w-3.5" />
+                </Button>
+                <Button
+                  v-if="canWrite"
+                  size="sm"
+                  variant="ghost"
+                  class="h-7 px-2 text-xs"
                   title="编辑账号"
                   @click="openEditSheet(account)"
                 >
@@ -1984,6 +2012,17 @@ async function saveScheduler() {
                 日志
               </Button>
               <Button
+                v-if="canWrite"
+                variant="ghost"
+                size="sm"
+                class="h-7 px-2 text-xs"
+                title="采集脱敏后的接口骨架与白名单状态码（不含 Cookie/Token/文件名），用于快速排查网盘接口改版"
+                @click="openProtocolDiagDialog(account)"
+              >
+                <FileCode2 class="mr-1 h-3 w-3" />
+                协议诊断
+              </Button>
+              <Button
                 v-if="canWrite && supportsSmsLoginAuth(account.drive_type)"
                 variant="ghost"
                 size="sm"
@@ -2028,6 +2067,15 @@ async function saveScheduler() {
       :submitting="submitting"
       @close="closeSheet"
       @save="handleSave"
+    />
+
+    <!-- Protocol Diagnostic Snapshot Modal -->
+    <DriveProtocolDiagnosticModal
+      :open="protocolDiagDialog.open"
+      :account-id="protocolDiagDialog.account?.id ?? null"
+      :account-name="protocolDiagDialog.account?.name ?? ''"
+      :drive-type="protocolDiagDialog.account?.drive_type ?? ''"
+      @close="protocolDiagDialog.open = false"
     />
 
     <!-- Auth dialog -->
@@ -2301,7 +2349,7 @@ async function saveScheduler() {
     />
 
     <!-- Cache refresh dialog -->
-    <AlertDialog :open="cacheDialogOpen" @update:open="(v: boolean) => { if (!v) { cacheDialogOpen = false; cacheDialogAccount = null } }">
+    <AlertDialog :open="cacheDialogOpen" @update:open="(v: boolean) => { if (!v) { cacheDialogOpen = false; cacheDialogAccount = null; cacheForceEmptyOverwrite = false } }">
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle class="flex items-center gap-2">
@@ -2318,8 +2366,14 @@ async function saveScheduler() {
             </span>
           </AlertDialogDescription>
         </AlertDialogHeader>
+        <label class="mt-1 flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200 cursor-pointer">
+          <input v-model="cacheForceEmptyOverwrite" type="checkbox" class="mt-0.5 rounded" />
+          <span>
+            确认目录已手动清空，允许归零强制覆写重扫（放行本次「非空目录归零断崖保护」，如不确定请勿勾选，建议先点「协议诊断」）
+          </span>
+        </label>
         <AlertDialogFooter>
-          <AlertDialogCancel @click="cacheDialogOpen = false; cacheDialogAccount = null">取消</AlertDialogCancel>
+          <AlertDialogCancel @click="cacheDialogOpen = false; cacheDialogAccount = null; cacheForceEmptyOverwrite = false">取消</AlertDialogCancel>
           <Button variant="outline" size="sm" @click="confirmCacheRefresh(false)">仅刷新动态缓存</Button>
           <Button size="sm" @click="confirmCacheRefresh(true)">含静态媒体库重扫</Button>
         </AlertDialogFooter>

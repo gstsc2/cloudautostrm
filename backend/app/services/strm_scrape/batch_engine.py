@@ -30,13 +30,14 @@ from app.models.tmdb_media_cache import TMDBMediaCache
 from app.services.media_post import nfo as nfo_service
 from app.services.monitor_organize import identify
 from app.services.outbound_probe_coordinator import CircuitOpenError
+from app.services.tmdb_cache import classify_tmdb_detail_result
 from app.services.tmdb_settings import get_or_create_tmdb_setting, get_tmdb_runtime_config
 from app.thirdparty.tmdb_client import TmdbUpstreamError
 
 logger = logging.getLogger(__name__)
 
 _SEASON_DIR_RE = re.compile(
-    r"^(?:season[\s._-]*\d+|s\d{1,2}|specials?|sp|ova|oad|extras?|番外|特典|特别篇|第[0-9一二三四五六七八九十百]+季)$",
+    r"^(?:season[\s._-]*\d+(?:\s*\(\d{4}\))?|s\d{1,2}(?:\s*\(\d{4}\))?|specials?|sp|ova|oad|extras?|番外|特典|特别篇|第\s*[0-9一二三四五六七八九十百]+\s*季)$",
     re.IGNORECASE,
 )
 
@@ -102,6 +103,7 @@ class ScrapeItemOutcome:
     has_poster: bool | None = None
     error: str | None = None
     clear_error: bool = False
+    clear_tmdb_id: bool = False
     metadata_json: str | None = None
     scraped_at: datetime | None = None
     mutate_db: bool = True
@@ -274,6 +276,88 @@ def _extract_rate_limit_wait(exc: BaseException) -> float | None:
     return None
 
 
+def _extract_rate_limit_wait_from_text(err_text: str | None) -> float | None:
+    msg = str(err_text or "")
+    if not msg:
+        return None
+    low = msg.lower()
+    if ("429" in low and ("too many" in low or "rate" in low or "limit" in low or "http 429" in low)) or "熔断冷却" in msg:
+        return 15.0
+    return None
+
+
+def _resolve_stale_tmdb_fallback(
+    *,
+    it: ScrapeItemSnap,
+    eff_mtype: str,
+    eff_tid: int,
+    stale_fallback_cache: dict[tuple[str, int], tuple[str | None, int | None, str | None, int | None]],
+    global_words: list[dict[str, Any]] | None,
+    pacer: AdaptiveTmdbPacer,
+    stop_event: threading.Event,
+    with_db: Callable[[Callable[[Session], Any]], Any],
+) -> tuple[tuple[str | None, int | None, str | None, int | None], int, bool]:
+    """针对已确认 404 的失效 TMDB ID，按作品组共享执行 1 次片名+年份重搜（禁用 local_nfo_dir）。
+
+    返回 `((fb_mt, fb_tid, fb_title, fb_year), added_api_calls, stopped)`。
+    """
+    stale_key = (eff_mtype, int(eff_tid))
+    if stale_key in stale_fallback_cache:
+        return stale_fallback_cache[stale_key], 0, False
+
+    if stop_event.is_set() or not pacer.wait_slot(stop_event):
+        return (None, None, None, None), 0, True
+
+    fb_res: Any = None
+    fb_work_title = identify.work_title_from_parent(it.dir_rel)
+    for attempt in range(2):
+        try:
+            fb_res = with_db(
+                lambda sdb: identify.identify_file(
+                    sdb,
+                    file_name=it.file_name,
+                    parent_dir=it.dir_rel,
+                    directory_title=fb_work_title,
+                    media_type_hint=eff_mtype,
+                    use_tmdb=True,
+                    ai_enabled=False,
+                    global_words=global_words,
+                    local_nfo_dir="",
+                )
+            )
+            pacer.notify_success()
+            break
+        except Exception as exc:
+            wait_s = _extract_rate_limit_wait(exc)
+            if wait_s is not None and attempt == 0 and not stop_event.is_set():
+                pacer.notify_rate_limited(wait_s)
+                if not pacer.wait_slot(stop_event):
+                    return (None, None, None, None), 1, True
+                continue
+            logger.debug("stale tmdb fallback identify failed key=%s err=%s", stale_key, exc)
+            break
+
+    fb_mt: str | None = None
+    fb_tid: int | None = None
+    fb_title: str | None = None
+    fb_year: int | None = None
+    if fb_res is not None and getattr(fb_res, "tmdb_id", None):
+        cand_mt = fb_res.media_type if fb_res.media_type in ("movie", "tv") else eff_mtype
+        try:
+            cand_tid = int(fb_res.tmdb_id)
+        except (TypeError, ValueError) as exc:
+            logger.debug("stale tmdb fallback invalid id=%r err=%s", fb_res.tmdb_id, exc)
+            cand_tid = 0
+        if cand_tid > 0 and (cand_mt, cand_tid) != stale_key:
+            fb_mt = cand_mt
+            fb_tid = cand_tid
+            fb_title = str(getattr(fb_res, "title", "") or "").strip() or None
+            fb_year = getattr(fb_res, "year", None)
+    resolved = (fb_mt, fb_tid, fb_title, fb_year)
+    stale_fallback_cache[stale_key] = resolved
+    return resolved, 1, False
+
+
 def _is_tmdb_detail_cached_fresh(db: Session, *, media_type: str, tmdb_id: int) -> bool:
     """只读检查 TMDBMediaCache 是否已有可用 payload（有缓存时免走远程令牌桶延迟）。"""
     try:
@@ -373,25 +457,56 @@ def process_work_group(
         last_err: str | None = None
         for attempt in range(2):
             try:
-                configured, details, _uw, _ew, _cache = _with_db(
+                configured, details, _uw, _ew, cache_row = _with_db(
                     lambda sdb: get_detail_fn(sdb, media_type=mtype, tmdb_id=int(tid))
                 )
-                if not has_db_cache:
-                    pacer.notify_success()
-                if configured and isinstance(details, dict):
+                detail_status, detail_err, detail_exc = classify_tmdb_detail_result(bool(configured), details, cache_row)
+                if detail_status == "ok" and isinstance(details, dict):
+                    if not has_db_cache:
+                        pacer.notify_success()
                     with shared_lock:
                         if len(detail_mem_cache) >= _MAX_MEM_DETAIL_CACHE:
                             detail_mem_cache.clear()
                         detail_mem_cache[ckey] = (True, details)
                     return True, details, None
-                return bool(configured), None, None
+                if detail_status == "not_found":
+                    if not has_db_cache:
+                        pacer.notify_success()
+                    # v2.58.1: 仅确认 404 不存在的失效 TMDB ID 才写入本批内存缓存，避免同剧多集重复发 404 请求
+                    with shared_lock:
+                        if len(detail_mem_cache) >= _MAX_MEM_DETAIL_CACHE:
+                            detail_mem_cache.clear()
+                        detail_mem_cache[ckey] = (True, None)
+                    return True, None, None
+                if detail_status == "unconfigured":
+                    return False, None, None
+                # upstream_error / busy：严禁调 notify_success()，严禁缓存伪 404，严禁放行 404 回退
+                wait_s = (
+                    _extract_rate_limit_wait(detail_exc)
+                    if detail_exc is not None
+                    else _extract_rate_limit_wait_from_text(detail_err)
+                )
+                if wait_s is not None:
+                    pacer.notify_rate_limited(wait_s)
+                    if (
+                        attempt == 0
+                        and not stop_event.is_set()
+                        and not isinstance(detail_exc, CircuitOpenError)
+                        and wait_s <= 5.0
+                    ):
+                        if not pacer.wait_slot(stop_event):
+                            return False, None, "stopped"
+                        continue
+                last_err = f"获取 TMDB 详情失败：{detail_err or '上游异常或刷新忙'}"
+                break
             except Exception as exc:
                 wait_s = _extract_rate_limit_wait(exc)
                 if wait_s is not None and attempt == 0 and not stop_event.is_set():
                     pacer.notify_rate_limited(wait_s)
-                    if not pacer.wait_slot(stop_event):
-                        return False, None, "stopped"
-                    continue
+                    if not isinstance(exc, CircuitOpenError) and wait_s <= 5.0:
+                        if not pacer.wait_slot(stop_event):
+                            return False, None, "stopped"
+                        continue
                 last_err = f"获取 TMDB 详情失败：{exc}"
                 break
         return False, None, last_err
@@ -490,6 +605,8 @@ def process_work_group(
             group_resolved_year = getattr(rep_identify_res, "year", None) or None
 
     # 第二步：逐条落盘 NFO（同剧共享内存 details，零重复查库/解析/下海报）
+    # v2.58.1: 作品组级失效 TMDB ID 404 回退结果缓存（同剧多集仅按片名重搜 1 次）
+    stale_fallback_cache: dict[tuple[str, int], tuple[str | None, int | None, str | None, int | None]] = {}
     for idx, it in enumerate(group.items):
         if stop_event.is_set():
             return {"outcomes": outcomes, "cache_hits": cache_hits, "api_calls": api_calls, "stopped": True}
@@ -550,6 +667,38 @@ def process_work_group(
             )
             continue
 
+        stale_recovered = False
+        stale_orig_tid: int | None = None
+        if not it.locked and (eff_mtype, int(eff_tid)) in stale_fallback_cache:
+            fb_mt, fb_tid, fb_title, fb_year = stale_fallback_cache[(eff_mtype, int(eff_tid))]
+            stale_orig_tid = int(eff_tid)
+            cache_hits += 1
+            if fb_mt in ("movie", "tv") and fb_tid:
+                eff_mtype = fb_mt
+                eff_tid = int(fb_tid)
+                if fb_title:
+                    eff_title = fb_title[:500]
+                if fb_year:
+                    eff_year = fb_year
+                stale_recovered = True
+            else:
+                outcomes.append(
+                    ScrapeItemOutcome(
+                        item_id=it.id,
+                        rel_path=it.rel_path,
+                        outcome="failed",
+                        status="doubt",
+                        media_type=eff_mtype,
+                        clear_tmdb_id=True,
+                        title=eff_title,
+                        year=eff_year,
+                        season=eff_season,
+                        episode=eff_episode,
+                        error=f"原 TMDB ID #{stale_orig_tid} 在 TMDB 无效或已删除，按片名重搜仍未命中，请手动重匹配",
+                    )
+                )
+                continue
+
         configured, details, detail_err = _fetch_detail_shared(eff_mtype, int(eff_tid))
         if detail_err == "stopped":
             return {"outcomes": outcomes, "cache_hits": cache_hits, "api_calls": api_calls, "stopped": True}
@@ -566,7 +715,65 @@ def process_work_group(
                 )
             )
             continue
-        if not configured or not isinstance(details, dict):
+
+        # v2.58.1: 当 TMDB 已配置但该 ID 明确返回 404（已删除/无效旧 ID）：
+        # - 已锁定条目严禁覆盖用户锁定的 ID，直接给出明确报错；
+        # - 未锁定条目按片名+年份重搜 1 次（作品组内共享结果，禁用 local_nfo_dir 避免读回旧 NFO 失效 ID）。
+        if configured and not isinstance(details, dict):
+            if it.locked:
+                outcomes.append(
+                    ScrapeItemOutcome(
+                        item_id=it.id,
+                        rel_path=it.rel_path,
+                        outcome="failed",
+                        status="failed",
+                        media_type=eff_mtype,
+                        tmdb_id=int(eff_tid),
+                        error=f"已锁定的 TMDB ID #{int(eff_tid)} 在 TMDB 无效或已被删除，请手动重匹配",
+                    )
+                )
+                continue
+            if not stale_recovered:
+                stale_orig_tid = int(eff_tid)
+                (fb_mt, fb_tid, fb_title, fb_year), added_calls, fb_stopped = _resolve_stale_tmdb_fallback(
+                    it=it,
+                    eff_mtype=eff_mtype,
+                    eff_tid=stale_orig_tid,
+                    stale_fallback_cache=stale_fallback_cache,
+                    global_words=global_words,
+                    pacer=pacer,
+                    stop_event=stop_event,
+                    with_db=_with_db,
+                )
+                api_calls += added_calls
+                if fb_stopped:
+                    return {"outcomes": outcomes, "cache_hits": cache_hits, "api_calls": api_calls, "stopped": True}
+                if fb_mt in ("movie", "tv") and fb_tid:
+                    eff_mtype = fb_mt
+                    eff_tid = int(fb_tid)
+                    if fb_title:
+                        eff_title = fb_title[:500]
+                    if fb_year:
+                        eff_year = fb_year
+                    stale_recovered = True
+                    configured, details, detail_err = _fetch_detail_shared(eff_mtype, int(eff_tid))
+                    if detail_err == "stopped":
+                        return {"outcomes": outcomes, "cache_hits": cache_hits, "api_calls": api_calls, "stopped": True}
+                    if detail_err:
+                        outcomes.append(
+                            ScrapeItemOutcome(
+                                item_id=it.id,
+                                rel_path=it.rel_path,
+                                outcome="failed",
+                                status="failed",
+                                media_type=eff_mtype,
+                                tmdb_id=int(eff_tid),
+                                error=detail_err,
+                            )
+                        )
+                        continue
+
+        if not configured:
             outcomes.append(
                 ScrapeItemOutcome(
                     item_id=it.id,
@@ -575,7 +782,25 @@ def process_work_group(
                     status="failed",
                     media_type=eff_mtype,
                     tmdb_id=int(eff_tid),
-                    error="TMDB 未配置或无对应详情数据",
+                    error="TMDB 未配置，请前往「系统设置 → TMDB 设置」填写 API Key",
+                )
+            )
+            continue
+
+        if not isinstance(details, dict):
+            outcomes.append(
+                ScrapeItemOutcome(
+                    item_id=it.id,
+                    rel_path=it.rel_path,
+                    outcome="failed",
+                    status="doubt",
+                    media_type=eff_mtype,
+                    clear_tmdb_id=True,
+                    title=eff_title,
+                    year=eff_year,
+                    season=eff_season,
+                    episode=eff_episode,
+                    error=f"原 TMDB ID #{stale_orig_tid or int(eff_tid)} 在 TMDB 无效或已删除，按片名重搜仍未命中，请手动重匹配",
                 )
             )
             continue
@@ -629,12 +854,13 @@ def process_work_group(
             origin_name=it.file_name,
         )
 
+        eff_overwrite = overwrite or stale_recovered
         try:
             if eff_mtype == "movie":
                 # M-24 / P1-R11: 扁平多电影目录（movie_file:* 或磁盘同目录 >=2 个 .strm）写独立 <stem>.nfo，避免覆盖 movie.nfo
                 is_flat_multi = group.key.startswith("movie_file:") or _dir_has_multiple_strms(parent_dir)
                 nfo_path = (parent_dir / f"{stem}.nfo") if is_flat_multi else (parent_dir / "movie.nfo")
-                if overwrite or not nfo_path.exists():
+                if eff_overwrite or not nfo_path.exists():
                     nfo_path.parent.mkdir(parents=True, exist_ok=True)
                     nfo_path.write_bytes(nfo_service.render_movie_nfo(proxy_item, details))
                 if download_images:
@@ -648,7 +874,7 @@ def process_work_group(
                         nfo_service.download_artwork_for_dir(
                             parent_dir,
                             details,
-                            overwrite=overwrite,
+                            overwrite=eff_overwrite,
                             stem_prefix=stem if is_flat_multi else None,
                         )
             else:
@@ -665,11 +891,11 @@ def process_work_group(
                         need_tvshow = True
                 if need_tvshow:
                     tvshow_nfo = show_dir / "tvshow.nfo"
-                    if overwrite or not tvshow_nfo.exists():
+                    if eff_overwrite or not tvshow_nfo.exists():
                         tvshow_nfo.parent.mkdir(parents=True, exist_ok=True)
                         tvshow_nfo.write_bytes(nfo_service.render_tvshow_nfo(proxy_item, details))
                 ep_nfo = parent_dir / f"{stem}.nfo"
-                if overwrite or not ep_nfo.exists():
+                if eff_overwrite or not ep_nfo.exists():
                     ep_nfo.parent.mkdir(parents=True, exist_ok=True)
                     ep_nfo.write_bytes(nfo_service.render_episode_nfo(proxy_item, details))
                 if download_images:
@@ -680,12 +906,12 @@ def process_work_group(
                             artwork_done_dirs.add(art_key)
                             need_art = True
                     if need_art:
-                        nfo_service.download_artwork_for_dir(show_dir, details, overwrite=overwrite)
+                        nfo_service.download_artwork_for_dir(show_dir, details, overwrite=eff_overwrite)
                     if download_episode_thumbs:
                         nfo_service.download_artwork_for_dir(
                             parent_dir,
                             details,
-                            overwrite=overwrite,
+                            overwrite=eff_overwrite,
                             download_episode_thumb=True,
                             season=eff_season,
                             episode=eff_episode,

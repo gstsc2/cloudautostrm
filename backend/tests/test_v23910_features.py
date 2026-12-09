@@ -180,7 +180,7 @@ def test_dl2_route_all_streaming_lan_wan_and_tv_mp4_never_proxied(monkeypatch):
             )
         )
         assert isinstance(resp_lan, RedirectResponse)
-        assert resp_lan.status_code == 307
+        assert resp_lan.status_code == 302
         assert captured[-1]["quality"] == "4k"
 
         # 外网请求：应走 super 转码直链
@@ -198,7 +198,7 @@ def test_dl2_route_all_streaming_lan_wan_and_tv_mp4_never_proxied(monkeypatch):
             )
         )
         assert isinstance(resp_wan, RedirectResponse)
-        assert resp_wan.status_code == 307
+        assert resp_wan.status_code == 302
         assert captured[-1]["quality"] == "super"
     finally:
         db.close()

@@ -3,18 +3,20 @@ import { computed, ref } from 'vue'
 import type { TaskItem } from '@/types/tasks'
 import type { ResolvedTaskAccount } from '@/utils/taskAccount'
 import { getDriveTypeLabel } from '@/utils/driveType'
-import { previewTaskTransferPlan, triggerTaskAutoSearch, type TaskTransferPlanResult } from '@/api/opsCenter'
+import { previewTaskTransferPlan, triggerTaskAutoSearch, type DramaProgressItem, type TaskTransferPlanResult } from '@/api/opsCenter'
+import { flushTaskPendingQualityWait } from '@/api/tasks'
 import { formatBytes } from '@/lib/capacity'
 import { useToast } from '@/composables/useToast'
 import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import { useQueryClient } from '@tanstack/vue-query'
-import { Play, Pencil, Copy, Trash2, Power, Link2, FolderClosed, History, ShieldAlert, Camera, Search, Loader2, Eye, X, RefreshCw } from 'lucide-vue-next'
+import { Play, Pencil, Copy, Trash2, Power, Link2, FolderClosed, History, ShieldAlert, Camera, Search, Loader2, Eye, X, RefreshCw, Zap, Clock, Sparkles } from 'lucide-vue-next'
 
 const props = defineProps<{
   task: TaskItem
   /** 任务生效的网盘账号（由页面基于账号列表解析，自动任务解析为默认账号） */
   account?: ResolvedTaskAccount
+  progressInfo?: DramaProgressItem
   batchMode?: boolean
   selected?: boolean
 }>()
@@ -28,6 +30,7 @@ const emit = defineEmits<{
   'toggle-select': [task: TaskItem, ev: MouseEvent]
   'replace-link': [task: TaskItem]
   'view-logs': [task: TaskItem]
+  'quality-flushed': [task: TaskItem]
 }>()
 
 function truncate(str: string | undefined | null, len = 40) {
@@ -220,6 +223,7 @@ const syncCount = computed(() => (props.task.sync_task_uids || []).length)
 const autoSearchEnabled = computed(() => Boolean(props.task.extra?.auto_search?.enabled))
 const isZeroLinkPending = computed(() => !String(props.task.shareurl || '').trim())
 const searchingNow = ref(false)
+const flushingQuality = ref(false)
 const planningTransfer = ref(false)
 const transferPlanResult = ref<TaskTransferPlanResult | null>(null)
 const { toast } = useToast()
@@ -227,6 +231,96 @@ const auth = useAuthStore()
 const canWriteTask = computed(() => auth.permissions.includes(TASK_WRITE))
 const canRunTask = computed(() => auth.permissions.includes(TASK_RUN))
 const queryClient = useQueryClient()
+
+const qualityState = computed(() => {
+  const qs = props.task.extra?.quality_state
+  return qs && typeof qs === 'object' ? qs : null
+})
+
+const pendingWaitCount = computed(() => {
+  if (typeof props.progressInfo?.pending_wait_count === 'number') {
+    return props.progressInfo.pending_wait_count
+  }
+  const pending = qualityState.value?.pending_episodes
+  return pending && typeof pending === 'object' ? Object.keys(pending).length : 0
+})
+
+const upgradedCount = computed(() => {
+  if (typeof props.progressInfo?.upgraded_count === 'number') {
+    return props.progressInfo.upgraded_count
+  }
+  const upgraded = qualityState.value?.upgraded_episodes
+  return upgraded && typeof upgraded === 'object' ? Object.keys(upgraded).length : 0
+})
+
+const hqUnavailableHint = computed(() => {
+  if (typeof props.progressInfo?.high_quality_unavailable_hint === 'boolean') {
+    return props.progressInfo.high_quality_unavailable_hint
+  }
+  return Boolean(qualityState.value?.high_quality_unavailable_hint)
+})
+
+const earliestWaitDeadlineText = computed(() => {
+  const pending = qualityState.value?.pending_episodes
+  if (!pending || typeof pending !== 'object') return ''
+  const deadlines = Object.values(pending)
+    .map((entry) => String(entry?.wait_deadline || '').trim())
+    .filter(Boolean)
+    .sort()
+  if (!deadlines.length) return ''
+  return formatTime(deadlines[0])
+})
+
+function formatShortClock(isoStr?: string | null): string {
+  if (!isoStr) return ''
+  try {
+    const d = parseServerDate(isoStr)
+    if (!d) return isoStr
+    return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+  } catch {
+    return String(isoStr)
+  }
+}
+
+const transferPlanNonWaitSkipped = computed(() =>
+  (transferPlanResult.value?.skipped_items || []).filter((sk) => sk.action !== 'wait_higher_quality'),
+)
+
+function getSkipActionBadge(action?: string): { text: string; cls: string } | null {
+  switch (String(action || '')) {
+    case 'wait_higher_quality':
+      return { text: '等待高画质', cls: 'bg-amber-500/15 text-amber-600 dark:text-amber-300' }
+    case 'skip_cam_blocked':
+      return { text: '枪版拦截', cls: 'bg-rose-500/15 text-rose-600 dark:text-rose-300' }
+    case 'skip_oversize':
+      return { text: '超体积拦截', cls: 'bg-orange-500/15 text-orange-600 dark:text-orange-300' }
+    case 'skip_dv_excluded':
+      return { text: '纯DV拦截', cls: 'bg-purple-500/15 text-purple-600 dark:text-purple-300' }
+    case 'skip_existing_quality_ok':
+      return { text: '画质已达标', cls: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300' }
+    default:
+      return null
+  }
+}
+
+async function handleFlushPendingQuality() {
+  if (!canRunTask.value || flushingQuality.value) return
+  flushingQuality.value = true
+  try {
+    const res = await flushTaskPendingQualityWait(props.task.id)
+    if (res.ok) {
+      toast.success(res.message || '已绕过等待窗口执行立刻转存')
+    } else {
+      toast.error(res.message || '立刻转存未成功完成')
+    }
+    await queryClient.invalidateQueries({ queryKey: ['tasks'] })
+    emit('quality-flushed', props.task)
+  } catch (e: any) {
+    toast.error(e?.response?.data?.message || e?.message || '立刻转存请求失败')
+  } finally {
+    flushingQuality.value = false
+  }
+}
 
 async function handlePlanTransfer() {
   if (planningTransfer.value) return
@@ -282,7 +376,30 @@ async function handleAutoSearchNow() {
         />
         <h3 class="drama-card__title" :title="task.taskname">{{ task.taskname }}</h3>
       </div>
-      <div class="drama-card__tags">
+      <div class="drama-card__tags flex-wrap">
+        <span
+          v-if="pendingWaitCount > 0"
+          class="pill pill--warning inline-flex items-center gap-1"
+          :title="earliestWaitDeadlineText ? `当前有 ${pendingWaitCount} 集等待高画质，预计 ${earliestWaitDeadlineText} 兜底转存` : `当前有 ${pendingWaitCount} 集等待高画质`"
+        >
+          <Clock class="h-2.5 w-2.5" />
+          等待高画质 {{ pendingWaitCount }} 集
+        </span>
+        <span
+          v-if="upgradedCount > 0"
+          class="pill pill--teal inline-flex items-center gap-1"
+          :title="`近期已自动洗版升级 ${upgradedCount} 集`"
+        >
+          <Sparkles class="h-2.5 w-2.5" />
+          已洗版 {{ upgradedCount }} 集
+        </span>
+        <span
+          v-if="hqUnavailableHint"
+          class="pill pill--muted"
+          title="近期自动搜源暂未发现更高画质版本，已自动放缓重搜频率"
+        >
+          暂无更高画质源
+        </span>
         <span
           v-if="task.extra?.auto_delete_on_complete"
           class="pill pill--muted"
@@ -390,6 +507,20 @@ async function handleAutoSearchNow() {
         </span>
       </button>
       <div class="drama-card__actions flex flex-wrap items-center gap-1">
+        <!-- v2.59.0: 等待高画质时提供一键跳过窗口立刻转存 -->
+        <button
+          v-if="canRunTask && pendingWaitCount > 0"
+          type="button"
+          class="icon-action w-auto gap-1 px-2 text-[11px] border-amber-500/40 bg-amber-500/12 text-amber-700 hover:bg-amber-500/20 dark:text-amber-300 max-md:h-auto max-md:flex-col max-md:gap-0.5 max-md:px-1.5 max-md:py-1"
+          aria-label="立刻转存挂起集数"
+          title="跳过等待高画质窗口，立刻转存当前挂起版本"
+          :disabled="flushingQuality"
+          @click="handleFlushPendingQuality"
+        >
+          <Loader2 v-if="flushingQuality" class="h-3.5 w-3.5 animate-spin" />
+          <Zap v-else class="h-3.5 w-3.5" />
+          <span class="max-md:text-[10px] max-md:leading-none">立刻转存</span>
+        </button>
         <!-- F-064 / F-073 / R2-124: 立即执行一次全网盘自动搜源回填/换链 -->
         <button
           v-if="canWriteTask && (autoSearchEnabled || isZeroLinkPending)"
@@ -528,11 +659,29 @@ async function handleAutoSearchNow() {
               <X class="h-4 w-4" />
             </button>
           </div>
-          <div class="grid grid-cols-3 gap-2">
+          <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
             <div class="rounded-xl bg-[hsl(var(--muted)/0.45)] p-2.5">
               <div class="text-[11px] text-[hsl(var(--muted-foreground))]">本次将转存</div>
               <div class="mt-0.5 text-sm font-semibold text-[hsl(var(--foreground))]">
                 {{ transferPlanResult.transfer_count }} 个（{{ formatBytes(transferPlanResult.transfer_bytes) }}）
+              </div>
+              <div
+                v-if="(transferPlanResult.upgrade_count ?? 0) > 0"
+                class="mt-0.5 text-[10px] font-medium text-teal-600 dark:text-teal-300"
+              >
+                含洗版升级 {{ transferPlanResult.upgrade_count }} 项
+              </div>
+            </div>
+            <div class="rounded-xl bg-[hsl(var(--muted)/0.45)] p-2.5">
+              <div class="text-[11px] text-[hsl(var(--muted-foreground))]">等待高画质</div>
+              <div class="mt-0.5 text-sm font-semibold text-amber-600 dark:text-amber-400">
+                {{ transferPlanResult.waiting_count ?? 0 }} 个
+              </div>
+              <div
+                v-if="transferPlanResult.wait_deadline"
+                class="mt-0.5 text-[10px] text-[hsl(var(--muted-foreground))]"
+              >
+                兜底 {{ formatShortClock(transferPlanResult.wait_deadline) }}
               </div>
             </div>
             <div class="rounded-xl bg-[hsl(var(--muted)/0.45)] p-2.5">
@@ -544,7 +693,7 @@ async function handleAutoSearchNow() {
             <div class="rounded-xl bg-[hsl(var(--muted)/0.45)] p-2.5">
               <div class="text-[11px] text-[hsl(var(--muted-foreground))]">目标存在 / 过滤</div>
               <div class="mt-0.5 text-sm font-semibold text-amber-500">
-                {{ transferPlanResult.skipped_dest_count }} / {{ transferPlanResult.skipped_filter_count }}
+                {{ transferPlanResult.skipped_dest_count }} / {{ transferPlanResult.skipped_filter_count + (transferPlanResult.skipped_quality_count ?? 0) }}
               </div>
             </div>
           </div>
@@ -554,25 +703,71 @@ async function handleAutoSearchNow() {
               <div
                 v-for="it in transferPlanResult.items_to_transfer"
                 :key="it.fid || it.name"
-                class="flex items-center justify-between gap-2 px-2.5 py-1.5"
+                class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5"
               >
-                <span class="truncate">{{ it.rel_path || it.name }}</span>
+                <div class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                  <span class="truncate">{{ it.rel_path || it.name }}</span>
+                  <span
+                    v-if="it.action === 'upgrade_replace'"
+                    class="shrink-0 rounded-full bg-teal-500/15 px-1.5 py-0.5 text-[10px] font-medium text-teal-700 dark:text-teal-300"
+                    :title="it.replace_old_name ? `将替换旧文件：${it.replace_old_name}` : '高画质洗版升级'"
+                  >
+                    ✨ 洗版 {{ it.replace_old_quality || '旧版' }} → {{ it.quality_label || it.quality || '高画质' }}
+                  </span>
+                  <span
+                    v-else-if="(it.quality_label || it.quality) && (it.quality_label || it.quality) !== 'unknown'"
+                    class="shrink-0 rounded-full bg-[hsl(var(--primary)/0.12)] px-1.5 py-0.5 text-[10px] font-medium text-[hsl(var(--primary))]"
+                  >
+                    {{ it.quality_label || it.quality }}
+                  </span>
+                </div>
                 <span class="shrink-0 text-[hsl(var(--muted-foreground))]">{{ formatBytes(it.size) }}</span>
               </div>
             </div>
           </div>
-          <div v-else class="rounded-xl bg-emerald-500/10 px-3 py-2 text-emerald-600 dark:text-emerald-400">
+          <div v-else-if="!(transferPlanResult.waiting_items?.length)" class="rounded-xl bg-emerald-500/10 px-3 py-2 text-emerald-600 dark:text-emerald-400">
             所有集数均已入库或已存在，本次运行无需转存任何新文件。
           </div>
-          <div v-if="transferPlanResult.skipped_items.length" class="space-y-1">
-            <div class="font-medium text-[hsl(var(--muted-foreground))]">已跳过明细（前 {{ Math.min(transferPlanResult.skipped_items.length, 30) }} 项）</div>
+          <div v-if="transferPlanResult.waiting_items?.length" class="space-y-1">
+            <div class="font-medium text-amber-600 dark:text-amber-400">
+              等待高画质挂起（{{ transferPlanResult.waiting_items.length }} 项）
+            </div>
+            <div class="max-h-32 overflow-y-auto rounded-xl border border-amber-500/35 bg-amber-500/5 divide-y divide-amber-500/20">
+              <div
+                v-for="(wt, idx) in transferPlanResult.waiting_items.slice(0, 30)"
+                :key="`${wt.fid || wt.name}-${idx}`"
+                class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
+              >
+                <div class="flex min-w-0 flex-1 items-center gap-1.5">
+                  <span class="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                    等待高画质
+                  </span>
+                  <span class="truncate text-[hsl(var(--foreground))]">{{ wt.rel_path || wt.name }}</span>
+                </div>
+                <span class="shrink-0 text-[10px] text-amber-700 dark:text-amber-300">
+                  {{ wt.quality_label || wt.quality || '-' }}{{ wt.wait_deadline ? ` · 兜底 ${formatShortClock(wt.wait_deadline)}` : '' }}
+                </span>
+              </div>
+            </div>
+          </div>
+          <div v-if="transferPlanNonWaitSkipped.length" class="space-y-1">
+            <div class="font-medium text-[hsl(var(--muted-foreground))]">已跳过明细（前 {{ Math.min(transferPlanNonWaitSkipped.length, 30) }} 项）</div>
             <div class="max-h-32 overflow-y-auto rounded-xl border border-[hsl(var(--border)/0.6)] divide-y divide-[hsl(var(--border)/0.4)]">
               <div
-                v-for="(sk, idx) in transferPlanResult.skipped_items.slice(0, 30)"
+                v-for="(sk, idx) in transferPlanNonWaitSkipped.slice(0, 30)"
                 :key="`${sk.name}-${idx}`"
-                class="flex items-center justify-between gap-2 px-2.5 py-1 text-[11px]"
+                class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1 text-[11px]"
               >
-                <span class="truncate text-[hsl(var(--muted-foreground))]">{{ sk.name }}</span>
+                <div class="flex min-w-0 flex-1 items-center gap-1.5">
+                  <span
+                    v-if="getSkipActionBadge(sk.action)"
+                    class="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                    :class="getSkipActionBadge(sk.action)!.cls"
+                  >
+                    {{ getSkipActionBadge(sk.action)!.text }}
+                  </span>
+                  <span class="truncate text-[hsl(var(--muted-foreground))]">{{ sk.name }}</span>
+                </div>
                 <span class="shrink-0 text-amber-600 dark:text-amber-400">{{ sk.reason }}</span>
               </div>
             </div>

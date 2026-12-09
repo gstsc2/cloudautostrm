@@ -247,9 +247,9 @@ def test_f146_dl2_stats_cold_miss_samples_ring_and_hit_dedup(tmp_path: Path):
         tok_hdr = {"X-DL2-Token": dl2_tok} if dl2_tok else {}
         with patch("app.api.routes.dl2.resolve_for_redirect", side_effect=_fake_resolve):
             r1 = client.get("/dl2/189/tv/show/ep01.mkv", headers=tok_hdr, follow_redirects=False)
-            assert r1.status_code == 307
+            assert r1.status_code == 302
             r2 = client.get("/dl2/189/tv/show/ep01.mkv", headers=tok_hdr, follow_redirects=False)
-            assert r2.status_code == 307
+            assert r2.status_code == 302
 
         stats = client.get("/api/dl2/stats").json()
         samples = stats["cold_miss_samples"]

@@ -146,11 +146,19 @@ def _norm_path(raw: str | None) -> str:
     return "/" if norm in (".", "/") else norm
 
 
-def _is_protected_path(path: str | None) -> bool:
+def _is_protected_path(path: str | None, *, extra_protected_roots: set[str] | frozenset[str] | None = None) -> bool:
     if not path:
         return False
     norm = _norm_path(path)
-    return norm in _PROTECTED_ROOT_PATHS
+    if norm in _PROTECTED_ROOT_PATHS:
+        return True
+    if extra_protected_roots:
+        norm_low = norm.lower()
+        for r in extra_protected_roots:
+            r_norm = _norm_path(r)
+            if r_norm != "/" and norm_low == r_norm.lower():
+                return True
+    return False
 
 
 def _load_account_and_adapter(
@@ -557,6 +565,7 @@ def trash_drive_files(
     adapter_override: Any = None,
     sync_strm_delete: bool = True,
     require_safe_trash: bool = False,
+    path_hints: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """F-078 / R2-151 / R2-152: 按驱动删除语义安全删除网盘文件。
 
@@ -570,8 +579,13 @@ def trash_drive_files(
     if not raw_fids and not raw_paths:
         raise bad_request("DRIVE_TRASH_EMPTY", "请至少指定一个文件 fid 或路径")
 
+    from app.services.monitor_organize.redundant import get_effective_custom_redundant_root_for_account
+
+    custom_redundant_root = get_effective_custom_redundant_root_for_account(db, account_id)
+    extra_protected: set[str] = {custom_redundant_root} if custom_redundant_root else set()
+
     for p in raw_paths:
-        if _is_protected_path(p):
+        if _is_protected_path(p, extra_protected_roots=extra_protected):
             raise bad_request("DRIVE_TRASH_PROTECTED_PATH", f"安全限制：禁止删除受保护根目录 {p}")
 
     account, adapter = _load_account_and_adapter(db, account_id, adapter_override=adapter_override)
@@ -656,6 +670,13 @@ def trash_drive_files(
 
     # 2. 补充直接传入的 fids
     if raw_fids:
+        validated_hints: dict[str, str] = {}
+        if isinstance(path_hints, dict):
+            for hk, hv in path_hints.items():
+                hk_s = str(hk or "").strip()
+                hv_s = str(hv or "").strip()
+                if hk_s and hv_s:
+                    validated_hints[hk_s] = _validate_trash_path(hv_s)
         cache_by_fid = {
             str(r.fid): r
             for r in db.scalars(
@@ -671,14 +692,21 @@ def trash_drive_files(
             if fid_s in seen_fids:
                 continue
             row = cache_by_fid.get(fid_s)
-            if row is not None and _is_protected_path(row.full_path):
-                raise bad_request("DRIVE_TRASH_PROTECTED_PATH", f"安全限制：禁止删除受保护根目录 {row.full_path}")
+            hint_path = validated_hints.get(fid_s, "")
+            eff_path = str(row.full_path) if row is not None else hint_path
+            if eff_path and _is_protected_path(eff_path, extra_protected_roots=extra_protected):
+                raise bad_request("DRIVE_TRASH_PROTECTED_PATH", f"安全限制：禁止删除受保护根目录 {eff_path}")
+            eff_name = (
+                str(row.name)
+                if row is not None
+                else (posixpath.basename(hint_path) if hint_path else fid_s)
+            )
             seen_fids.add(fid_s)
             targets.append(
                 {
                     "fid": fid_s,
-                    "path": str(row.full_path) if row is not None else "",
-                    "name": str(row.name) if row is not None else fid_s,
+                    "path": eff_path,
+                    "name": eff_name,
                     "is_dir": bool(row.is_dir) if row is not None else False,
                     "size": int(row.size or 0) if row is not None else 0,
                 }

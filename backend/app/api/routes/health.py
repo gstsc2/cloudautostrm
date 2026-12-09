@@ -21,7 +21,14 @@ from app.core.deps import CurrentUser, get_current_user, require_permissions
 from app.core.net_safety import mask_secrets
 from app.core.outbound import build_proxies, load_outbound_proxy_config
 from app.core.permissions import TASK_READ
-from app.core.version import APP_BRAND, APP_VERSION, get_github_repo, get_github_url
+from app.core.version import (
+    APP_BRAND,
+    APP_VERSION,
+    get_github_repo,
+    get_github_url,
+    get_telegram_group_handle,
+    get_telegram_group_url,
+)
 from app.db.session import get_db, healthcheck_sql
 from app.models.drive_account import DriveAccount
 from app.models.media_post import ExternalMediaTarget
@@ -74,6 +81,8 @@ def health(db: Session = Depends(get_db)):
         "build_tag": build_tag,
         "github_repo": get_github_repo(),
         "github_url": get_github_url(),
+        "telegram_group_url": get_telegram_group_url(),
+        "telegram_group_handle": get_telegram_group_handle(),
     }
 
 

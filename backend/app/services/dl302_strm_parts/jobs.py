@@ -442,6 +442,7 @@ def submit_strm_sync_job(
     request_interval_sec: float | None = None,
     max_concurrency: int | None = None,
     skip_static_if_cached: bool | None = None,
+    force_empty_overwrite: bool = False,
     trigger: str = "manual",
 ) -> dict[str, Any]:
     """提交后台异步 STRM 全量/增量同步任务（彻底避免大库 HTTP 超时，支持实时进度条与安全暂停续扫）。"""
@@ -645,17 +646,19 @@ def submit_strm_sync_job(
                     cancel_event=cancel_event,
                     _lock_preacquired=True,
                     preview_prefix_url=prefix_url,
+                    force_empty_overwrite=bool(force_empty_overwrite),
                 )
                 bg_db.commit()
             is_paused = bool(res.get("paused"))
             ok = bool(res.get("ok"))
+            cliff_frozen_cnt = int(res.get("cliff_frozen_dirs") or 0)
             final_msg = str(res.get("message") or ("已暂停" if is_paused else ("同步完成" if ok else "同步失败")))
             _update_strm_sync_job(
                 job_id,
-                status="paused" if is_paused else ("success" if ok else "failed"),
+                status="paused" if is_paused else ("failed" if not ok else ("partial" if cliff_frozen_cnt > 0 else "success")),
                 finished=True,
                 paused=is_paused,
-                stage="paused" if is_paused else "done",
+                stage="paused" if is_paused else ("cliff_frozen" if cliff_frozen_cnt > 0 else "done"),
                 percent=job_record.get("percent", 0) if is_paused else (100 if ok else job_record.get("percent", 0)),
                 scanned_dirs=int(res.get("scanned_dirs", job_record.get("scanned_dirs", 0)) or 0),
                 pending_dirs=int(res.get("pending_dirs", 0) or 0),
@@ -675,6 +678,13 @@ def submit_strm_sync_job(
                     stage="done",
                     message=final_msg,
                     error=str(res.get("message") or "同步失败")[:500],
+                    result=res,
+                )
+            elif cliff_frozen_cnt > 0:
+                ctx.finish(
+                    status="partial",
+                    stage="cliff_frozen",
+                    message=final_msg,
                     result=res,
                 )
         except Exception as exc:

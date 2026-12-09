@@ -998,8 +998,16 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     "data": {"list": []},
                 }
 
-            data_obj = resp.get("data") or {}
-            file_list = data_obj.get("fileList") or []
+            data_obj = resp.get("data")
+            if not isinstance(data_obj, dict) or "fileList" not in data_obj or not isinstance(data_obj.get("fileList"), list):
+                return {
+                    "code": 1,
+                    "protocol_drift": True,
+                    "protocol_drift_reason": "missing_fileList",
+                    "message": f"protocol_drift: 123 OpenAPI V2 第 {page_idx} 页缺少 data.fileList 列表字段",
+                    "data": {"list": []},
+                }
+            file_list = data_obj["fileList"]
             for item in file_list:
                 if not isinstance(item, dict):
                     continue
@@ -1416,8 +1424,16 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     "data": {"list": []},
                 }
 
-            data_obj = resp.get("data") or {}
-            info_list = data_obj.get("InfoList") or []
+            data_obj = resp.get("data")
+            if not isinstance(data_obj, dict) or "InfoList" not in data_obj or not isinstance(data_obj.get("InfoList"), list):
+                return {
+                    "code": 1,
+                    "protocol_drift": True,
+                    "protocol_drift_reason": "missing_InfoList",
+                    "message": f"protocol_drift: 123 Web 第 {page_idx} 页缺少 data.InfoList 列表字段",
+                    "data": {"list": []},
+                }
+            info_list = data_obj["InfoList"]
             added_in_page = 0
             for item in info_list:
                 row = self._convert_dir_item(item)

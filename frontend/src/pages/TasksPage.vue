@@ -3,7 +3,7 @@ import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } 
 import { useRoute, useRouter } from 'vue-router'
 import { useQueryClient } from '@tanstack/vue-query'
 import { batchDramaTasksAction, cloneTask, updateTask } from '@/api/tasks'
-import { fetchDramaProgressSummary, fetchOfflineTasks, type DramaProgressSummaryResult } from '@/api/opsCenter'
+import { fetchDramaProgressSummary, fetchOfflineTasks, type DramaProgressItem, type DramaProgressSummaryResult } from '@/api/opsCenter'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -143,6 +143,13 @@ const selectedDriveType = ref('')
 const selectedAccountName = ref('')
 const showProgressBoard = ref(false)
 const dramaProgress = ref<DramaProgressSummaryResult | null>(null)
+const dramaProgressById = computed(() => {
+  const map = new Map<number, DramaProgressItem>()
+  for (const item of dramaProgress.value?.items || []) {
+    map.set(item.id, item)
+  }
+  return map
+})
 
 const TASKS_VIEW_MODE_KEY = 'cloudautostrm_tasks_view_mode'
 function readInitialViewMode(): 'card' | 'list' {
@@ -922,6 +929,12 @@ async function handleCloneTask(task: TaskItem) {
                   <span>总任务 {{ dramaProgress.summary.total }}</span>
                   <span class="text-emerald-500">追更中 {{ dramaProgress.summary.active }}</span>
                   <span class="text-[hsl(var(--primary))]">已完结 {{ dramaProgress.summary.ended }}</span>
+                  <span v-if="(dramaProgress.summary.quality_waiting_episodes ?? 0) > 0" class="text-amber-600 dark:text-amber-400">
+                    等待高画质 {{ dramaProgress.summary.quality_waiting_episodes }} 集（{{ dramaProgress.summary.quality_waiting_tasks ?? 0 }} 任务）
+                  </span>
+                  <span v-if="(dramaProgress.summary.quality_upgraded_episodes ?? 0) > 0" class="text-teal-600 dark:text-teal-400">
+                    已洗版 {{ dramaProgress.summary.quality_upgraded_episodes }} 集
+                  </span>
                   <span>累计入库 {{ dramaProgress.summary.total_saved_files }} 个文件</span>
                 </div>
               </div>
@@ -1122,6 +1135,7 @@ async function handleCloneTask(task: TaskItem) {
                     :key="task.id"
                     :task="task"
                     :account="getTaskAccount(task)"
+                    :progress-info="dramaProgressById.get(task.id)"
                     :batch-mode="batchMode"
                     :selected="selectedTaskSet.has(task.id)"
                     @toggle-select="handleToggleSelectTask"
@@ -1132,6 +1146,7 @@ async function handleCloneTask(task: TaskItem) {
                     @clone="handleCloneTask"
                     @delete="handleDeleteConfirm"
                     @toggle-status="handleToggleStatus"
+                    @quality-flushed="loadDramaProgress"
                   />
                 </div>
                 <div v-else class="glass-panel overflow-hidden">
@@ -1148,6 +1163,7 @@ async function handleCloneTask(task: TaskItem) {
                       :key="task.id"
                       :task="task"
                       :account="getTaskAccount(task)"
+                      :progress-info="dramaProgressById.get(task.id)"
                       :batch-mode="batchMode"
                       :selected="selectedTaskSet.has(task.id)"
                       @toggle-select="handleToggleSelectTask"
@@ -1158,6 +1174,7 @@ async function handleCloneTask(task: TaskItem) {
                       @clone="handleCloneTask"
                       @delete="handleDeleteConfirm"
                       @toggle-status="handleToggleStatus"
+                      @quality-flushed="loadDramaProgress"
                     />
                   </div>
                 </div>

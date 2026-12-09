@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Clock,
   FileSearch,
@@ -24,6 +25,7 @@ import {
 
 import { searchTMDB } from '@/api/media'
 import {
+  batchLockScrapeItems,
   cleanScrapeOrphans,
   fetchScrapeDirs,
   fetchScrapeItems,
@@ -37,9 +39,11 @@ import {
   toggleScrapeItemLock,
 } from '@/api/strmScrape'
 import MonitorModal from '@/components/business/monitor/MonitorModal.vue'
+import StrmScrapeAiPreviewModal from '@/components/business/scrape/StrmScrapeAiPreviewModal.vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
+import { Tooltip } from '@/components/ui/tooltip'
 import { useToast } from '@/composables/useToast'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
@@ -47,7 +51,15 @@ import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatTime, mediaTypeText } from '@/lib/monitorOrganize'
 import { useAuthStore } from '@/stores/auth'
 import type { TMDBBrief } from '@/types/media'
-import type { ScrapeMode, StrmScrapeDirItem, StrmScrapeItem, StrmScrapeOrphan, StrmScrapeProgress, StrmScrapeSummary } from '@/types/strmScrape'
+import type {
+  ScrapeMode,
+  StrmScrapeAiApplyResult,
+  StrmScrapeDirItem,
+  StrmScrapeItem,
+  StrmScrapeOrphan,
+  StrmScrapeProgress,
+  StrmScrapeSummary,
+} from '@/types/strmScrape'
 
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
@@ -56,12 +68,19 @@ const { toast } = useToast()
 const { confirm: confirmDialog } = useConfirmDialog()
 
 const items = ref<StrmScrapeItem[]>([])
+const totalCount = ref(0)
+const currentPage = ref(1)
+const PAGE_SIZE = 100
+const selectedIds = ref<number[]>([])
 const dirs = ref<StrmScrapeDirItem[]>([])
 const orphans = ref<StrmScrapeOrphan[]>([])
-const summary = ref<StrmScrapeSummary>({ total: 0, scraped: 0, pending: 0, failed: 0, doubt: 0, missing_nfo: 0, locked: 0 })
-const loading = ref(false)
+const summary = ref<StrmScrapeSummary>({ total: 0, scraped: 0, pending: 0, failed: 0, doubt: 0, missing_nfo: 0, locked: 0, ai_fallback: 0 })
+const loading = ref(true)
+const hasLoadedOnce = ref(false)
 const indexing = ref(false)
 const submittingScrape = ref(false)
+const batchLocking = ref(false)
+const aiPreviewOpen = ref(false)
 const pausing = ref(false)
 const progress = ref<StrmScrapeProgress | null>(null)
 const showFinishBanner = ref(false)
@@ -206,10 +225,200 @@ const filter = reactive({
   q: '',
   status: '',
   dir_prefix: '',
+  identify_source: '',
   only_missing_nfo: false,
+  locked_only: false,
   mode: 'missing_only' as ScrapeMode,
   download_images: true,
   download_episode_thumbs: false,
+  notify_emby: true,
+})
+
+// 仅在点击「搜索」/ 回车 / 清空时提交，避免输入一半尚未查询就让主按钮文案/载荷漂移
+const appliedQ = ref('')
+const rowBusy = reactive<Record<number, boolean>>({})
+let loadSeq = 0
+let loadAbort: AbortController | null = null
+
+function isAbortError(err: unknown): boolean {
+  const e = err as { code?: string; name?: string } | null | undefined
+  return Boolean(e && (e.code === 'ERR_CANCELED' || e.name === 'CanceledError' || e.name === 'AbortError'))
+}
+
+function commitSearch() {
+  appliedQ.value = filter.q.trim()
+  void loadAll({ resetPage: true })
+}
+
+function clearSearch() {
+  filter.q = ''
+  if (appliedQ.value) {
+    appliedQ.value = ''
+    void loadAll({ resetPage: true })
+  }
+}
+
+const selectedIdSet = computed(() => new Set(selectedIds.value))
+const allPageSelected = computed(
+  () => items.value.length > 0 && items.value.every((it) => selectedIdSet.value.has(it.id)),
+)
+const totalPages = computed(() => Math.max(1, Math.ceil(totalCount.value / PAGE_SIZE)))
+
+function toggleSelectAllPage() {
+  if (allPageSelected.value) {
+    const pageSet = new Set(items.value.map((it) => it.id))
+    selectedIds.value = selectedIds.value.filter((id) => !pageSet.has(id))
+  } else {
+    const merged = new Set(selectedIds.value)
+    for (const it of items.value) merged.add(it.id)
+    selectedIds.value = Array.from(merged)
+  }
+}
+
+function toggleSelectRow(id: number) {
+  if (selectedIdSet.value.has(id)) {
+    selectedIds.value = selectedIds.value.filter((x) => x !== id)
+  } else {
+    selectedIds.value = [...selectedIds.value, id]
+  }
+}
+
+function clearSelection() {
+  selectedIds.value = []
+}
+
+type KpiCardKey = 'all' | 'scraped' | 'pending' | 'doubt' | 'failed' | 'missing_nfo' | 'locked'
+
+const activeKpiKey = computed<KpiCardKey | null>(() => {
+  if (filter.locked_only) return 'locked'
+  if (filter.only_missing_nfo && !filter.status) return 'missing_nfo'
+  if (!filter.only_missing_nfo && !filter.status) return 'all'
+  if (filter.status === 'scraped') return 'scraped'
+  if (filter.status === 'pending') return 'pending'
+  if (filter.status === 'doubt') return 'doubt'
+  if (filter.status === 'failed') return 'failed'
+  return null
+})
+
+function selectKpiFilter(key: KpiCardKey) {
+  filter.status = ''
+  filter.only_missing_nfo = false
+  filter.locked_only = false
+  filter.identify_source = ''
+  if (key === 'missing_nfo') {
+    filter.only_missing_nfo = true
+  } else if (key === 'locked') {
+    filter.locked_only = true
+  } else if (key !== 'all') {
+    filter.status = key
+  }
+  currentPage.value = 1
+  clearSelection()
+  void loadAll()
+}
+
+const statusSelectValue = computed({
+  get(): string {
+    if (filter.locked_only) return 'locked'
+    if (filter.only_missing_nfo && !filter.status) return 'missing_nfo'
+    return filter.status
+  },
+  set(val: string) {
+    filter.locked_only = false
+    filter.only_missing_nfo = false
+    filter.status = ''
+    if (val === 'missing_nfo') {
+      filter.only_missing_nfo = true
+    } else if (val === 'locked') {
+      filter.locked_only = true
+    } else {
+      filter.status = val
+    }
+    currentPage.value = 1
+    clearSelection()
+    void loadAll()
+  },
+})
+
+const isLockedOnlyWithoutSelection = computed(() => filter.locked_only && selectedIds.value.length === 0)
+
+const topAiPreviewDisabledReason = computed(() => {
+  if (selectedIds.value.length > 0) return ''
+  if (filter.locked_only) return '已锁定条目不会自动经 AI 兜底覆盖，请在下方勾选条目或切换筛选'
+  if (filter.identify_source) return '来源筛选视图下请在下方勾选需要预览的条目，或切回全部来源'
+  return ''
+})
+
+const topAiPreviewDisabled = computed(
+  () => (loading.value && !hasLoadedOnce.value) || isRunning.value || Boolean(topAiPreviewDisabledReason.value),
+)
+
+function openTopAiPreview() {
+  if (topAiPreviewDisabled.value) return
+  aiPreviewOpen.value = true
+}
+
+const hasTargetedFilter = computed(() =>
+  Boolean(filter.status || filter.only_missing_nfo || filter.locked_only || filter.identify_source || appliedQ.value || filter.dir_prefix),
+)
+
+const aiPreviewStatuses = computed<string[] | undefined>(() => {
+  if (!filter.status) return undefined
+  const arr = filter.status.split(',').map((s) => s.trim()).filter(Boolean)
+  return arr.length > 0 ? arr : undefined
+})
+
+const currentSpeedPreset = computed(() => SPEED_PRESETS[speedPreset.value] || SPEED_PRESETS.balanced)
+
+function identifySourceLabel(src?: string | null): string {
+  if (src === 'ai_hit') return 'AI 救回'
+  if (src === 'ai_miss') return 'AI 未命中'
+  if (src === 'manual') return '手动'
+  if (src === 'tmdb') return 'TMDB'
+  return '规则'
+}
+
+function identifySourceClass(src?: string | null): string {
+  if (src === 'ai_hit') return 'border-violet-500/30 bg-violet-500/12 text-violet-700 dark:text-violet-300'
+  if (src === 'ai_miss') return 'border-amber-500/30 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+  if (src === 'manual') return 'border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+  if (src === 'tmdb') return 'border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+  return 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.55)] text-[hsl(var(--muted-foreground))]'
+}
+
+function handleAiApplied(res: StrmScrapeAiApplyResult) {
+  clearSelection()
+  if (res.scrape?.progress) {
+    progress.value = res.scrape.progress
+    hadObservedRunning = true
+    showFinishBanner.value = true
+    scheduleProgressPoll(700)
+    if (res.deferred_rescrape) {
+      void loadAll({ pruneSelection: true })
+    }
+  } else {
+    void loadAll({ pruneSelection: true })
+  }
+}
+
+const runButtonLabel = computed(() => {
+  if (filter.locked_only) {
+    return '已锁定（请在下方勾选操作）'
+  }
+  if (filter.identify_source) {
+    return '来源视图（请在下方勾选操作）'
+  }
+  if (isPaused.value && !hasTargetedFilter.value) {
+    return '继续刮削'
+  }
+  if (filter.status === 'doubt') return `补刮存疑 (${totalCount.value})`
+  if (filter.status === 'failed') return `补刮失败 (${totalCount.value})`
+  if (filter.status === 'doubt,failed') return `补刮存疑+失败 (${totalCount.value})`
+  if (filter.status === 'pending') return `补刮待刮削 (${totalCount.value})`
+  if (filter.only_missing_nfo) return `补刮缺 NFO (${totalCount.value})`
+  if (appliedQ.value) return `补刮搜索结果 (${totalCount.value})`
+  if (filter.dir_prefix) return `补刮所选目录 (${totalCount.value})`
+  return '开始刮削'
 })
 
 const rematchModal = reactive({
@@ -230,33 +439,73 @@ const rematchModal = reactive({
     episode: '' as string | number,
     lock: true,
     download_images: true,
+    apply_to_dir: false,
   },
 })
 
-async function loadAll(opts?: { silent?: boolean }) {
+watch(
+  () => rematchModal.form.media_type,
+  (nextType) => {
+    rematchModal.form.apply_to_dir = nextType === 'tv'
+  },
+)
+
+async function loadAll(opts?: { silent?: boolean; resetPage?: boolean; pruneSelection?: boolean }) {
+  if (opts?.resetPage) {
+    currentPage.value = 1
+    clearSelection()
+  }
+  const seq = ++loadSeq
+  if (loadAbort) {
+    loadAbort.abort()
+    loadAbort = null
+  }
+  const ctrl = new AbortController()
+  loadAbort = ctrl
   if (!opts?.silent) loading.value = true
   try {
     const [listRes, dirsRes] = await Promise.all([
-      fetchScrapeItems({
-        q: filter.q.trim() || undefined,
-        status: filter.status || undefined,
-        dir_prefix: filter.dir_prefix || undefined,
-        only_missing_nfo: filter.only_missing_nfo || undefined,
-        page: 1,
-        page_size: 100,
-      }),
-      fetchScrapeDirs(),
+      fetchScrapeItems(
+        {
+          q: appliedQ.value || undefined,
+          status: filter.status || undefined,
+          dir_prefix: filter.dir_prefix || undefined,
+          only_missing_nfo: filter.only_missing_nfo || undefined,
+          locked: filter.locked_only ? true : undefined,
+          identify_source: filter.identify_source || undefined,
+          page: currentPage.value,
+          page_size: PAGE_SIZE,
+        },
+        ctrl.signal,
+      ),
+      fetchScrapeDirs(ctrl.signal),
     ])
+    if (seq !== loadSeq || pollDisposed) return
     items.value = listRes.items
+    totalCount.value = listRes.total
     summary.value = listRes.summary
     dirs.value = dirsRes
+    hasLoadedOnce.value = true
+    if (opts?.pruneSelection && selectedIds.value.length > 0) {
+      const validIds = new Set(listRes.items.map((it) => it.id))
+      selectedIds.value = selectedIds.value.filter((id) => validIds.has(id))
+    }
   } catch (error) {
+    if (seq !== loadSeq || pollDisposed || isAbortError(error)) return
     if (!opts?.silent) {
       toast.error(extractErrorMessage(error, '加载 STRM 刮削列表失败'))
     }
   } finally {
-    if (!opts?.silent) loading.value = false
+    if (loadAbort === ctrl) loadAbort = null
+    if (seq === loadSeq && !opts?.silent) loading.value = false
   }
+}
+
+function goPage(nextPage: number) {
+  const clamped = Math.max(1, Math.min(totalPages.value, nextPage))
+  if (clamped === currentPage.value) return
+  currentPage.value = clamped
+  void loadAll()
 }
 
 async function handleRefreshIndex() {
@@ -264,7 +513,7 @@ async function handleRefreshIndex() {
   try {
     const res = await refreshScrapeIndex()
     toast.success(res.message || '索引刷新完成')
-    await loadAll()
+    await loadAll({ pruneSelection: true })
   } catch (error) {
     toast.error(extractErrorMessage(error, '刷新索引失败'))
   } finally {
@@ -272,20 +521,38 @@ async function handleRefreshIndex() {
   }
 }
 
-async function handleRunScrape(overrideMode?: ScrapeMode) {
+async function handleRunScrape(overrideMode?: ScrapeMode, explicitIds?: number[]) {
   if (submittingScrape.value || isRunning.value) return
+  // 顶部主按钮传 undefined 表示针对当前筛选范围；勾选批量条显式传 selectedIds 专做已勾选操作（二者分工明确不重复）
+  const idsToUse = explicitIds && explicitIds.length > 0 ? explicitIds : undefined
+  if (!idsToUse && filter.locked_only) {
+    toast.info('已锁定条目不会自动重刮，请在下方勾选需要补刮的条目或切换筛选')
+    return
+  }
+  if (!idsToUse && filter.identify_source) {
+    toast.info('来源筛选视图下请在下方勾选需要补刮的条目，或切回全部来源')
+    return
+  }
   submittingScrape.value = true
   pausing.value = false
   const preset = SPEED_PRESETS[speedPreset.value] || SPEED_PRESETS.balanced
   const effMode = overrideMode || filter.mode
+  const statusesList = !idsToUse && filter.status
+    ? filter.status.split(',').map((s) => s.trim()).filter(Boolean)
+    : undefined
   try {
     const res = await runScrape({
-      mode: effMode,
-      dir_prefix: filter.dir_prefix || null,
+      mode: idsToUse ? 'overwrite' : effMode,
+      dir_prefix: idsToUse ? null : (filter.dir_prefix || null),
+      item_ids: idsToUse,
+      statuses: statusesList,
+      only_missing_nfo: !idsToUse && filter.only_missing_nfo ? true : false,
+      q: !idsToUse && appliedQ.value ? appliedQ.value : null,
       download_images: filter.download_images,
       download_episode_thumbs: filter.download_episode_thumbs,
+      notify_emby: filter.notify_emby,
       async_mode: true,
-      auto_refresh_index: summary.value.total === 0,
+      auto_refresh_index: !idsToUse && summary.value.total === 0,
       concurrency: preset.concurrency,
       tmdb_qps: preset.tmdb_qps,
     })
@@ -293,6 +560,7 @@ async function handleRunScrape(overrideMode?: ScrapeMode) {
       toast.error(res.message || '启动 NFO 补全失败')
       return
     }
+    if (idsToUse) clearSelection()
     hadObservedRunning = true
     pollTicks = 0
     showFinishBanner.value = true
@@ -334,22 +602,47 @@ async function handlePauseScrape() {
 }
 
 async function handleScrapeOne(row: StrmScrapeItem) {
+  if (rowBusy[row.id]) return
+  rowBusy[row.id] = true
   try {
-    await scrapeSingleItem(row.id, filter.download_images)
+    await scrapeSingleItem(row.id, filter.download_images, filter.notify_emby)
     toast.success(`已重新刮削 ${row.file_name}`)
-    await loadAll()
+    await loadAll({ pruneSelection: true })
   } catch (error) {
     toast.error(extractErrorMessage(error, '刮削条目失败'))
+  } finally {
+    delete rowBusy[row.id]
   }
 }
 
 async function handleToggleLock(row: StrmScrapeItem) {
+  if (rowBusy[row.id]) return
+  rowBusy[row.id] = true
   try {
     await toggleScrapeItemLock(row.id, !row.locked)
     row.locked = !row.locked
     toast.success(row.locked ? '已锁定匹配' : '已解除锁定')
+    void loadAll({ silent: true, pruneSelection: true })
   } catch (error) {
     toast.error(extractErrorMessage(error, '切换锁定失败'))
+  } finally {
+    delete rowBusy[row.id]
+  }
+}
+
+async function handleBatchLock(locked: boolean) {
+  if (batchLocking.value || isRunning.value || selectedIds.value.length === 0) return
+  batchLocking.value = true
+  try {
+    const res = await batchLockScrapeItems([...selectedIds.value], locked)
+    const count = Number(res.updated || 0)
+    toast.success(locked ? `已批量锁定 ${count} 条匹配` : `已批量解锁 ${count} 条匹配`)
+    clearSelection()
+    await loadAll({ pruneSelection: true })
+  } catch (error) {
+    toast.error(extractErrorMessage(error, locked ? '批量锁定失败' : '批量解锁失败'))
+  } finally {
+    batchLocking.value = false
   }
 }
 
@@ -366,7 +659,8 @@ function openRematch(row: StrmScrapeItem) {
   rematchModal.tmdbSearched = false
   rematchModal.tmdbError = ''
   rematchModal.tmdbResults = []
-  rematchModal.form.media_type = row.media_type === 'tv' ? 'tv' : 'movie'
+  const initMediaType = row.media_type === 'tv' ? 'tv' : 'movie'
+  rematchModal.form.media_type = initMediaType
   rematchModal.form.tmdb_id = row.tmdb_id ?? ''
   rematchModal.form.title = row.title || ''
   rematchModal.form.year = row.year ?? ''
@@ -374,6 +668,7 @@ function openRematch(row: StrmScrapeItem) {
   rematchModal.form.episode = row.episode ?? ''
   rematchModal.form.lock = true
   rematchModal.form.download_images = filter.download_images
+  rematchModal.form.apply_to_dir = initMediaType === 'tv'
   rematchModal.open = true
 }
 
@@ -441,7 +736,7 @@ async function submitRematch() {
   }
   rematchModal.saving = true
   try {
-    await rematchScrapeItem(rematchModal.item.id, {
+    const updated = await rematchScrapeItem(rematchModal.item.id, {
       media_type: rematchModal.form.media_type,
       tmdb_id: Math.trunc(tid),
       title: rematchModal.form.title.trim() || null,
@@ -451,10 +746,27 @@ async function submitRematch() {
       lock: rematchModal.form.lock,
       rescrape: true,
       download_images: rematchModal.form.download_images,
+      apply_to_dir: rematchModal.form.media_type === 'tv' && rematchModal.form.apply_to_dir,
     })
-    toast.success('已重新匹配并写入 NFO')
+    const cnt = updated.applied_count ?? 1
+    if (updated.deferred_rescrape) {
+      toast.info(
+        `已更新同剧目录共 ${cnt} 集匹配信息，但当前已有刮削任务运行中，请待结束后再点击补刮剩余集数`,
+      )
+    } else {
+      toast.success(
+        cnt > 1
+          ? `已应用到同剧目录共 ${cnt} 集并写入 NFO${cnt > 31 ? '（其余集数已入队后台补刮）' : ''}`
+          : '已重新匹配并写入 NFO',
+      )
+    }
     rematchModal.open = false
-    await loadAll()
+    await loadAll({ pruneSelection: true })
+    if (cnt > 31 && !updated.deferred_rescrape) {
+      hadObservedRunning = true
+      showFinishBanner.value = true
+      scheduleProgressPoll(800)
+    }
   } catch (error) {
     toast.error(extractErrorMessage(error, '重新匹配失败'))
   } finally {
@@ -508,6 +820,10 @@ onMounted(() => {
 onBeforeUnmount(() => {
   pollDisposed = true
   stopProgressPoll()
+  if (loadAbort) {
+    loadAbort.abort()
+    loadAbort = null
+  }
 })
 </script>
 
@@ -700,55 +1016,124 @@ onBeforeUnmount(() => {
         {{ progress.message }}
       </div>
     </div>
-    <!-- 汇总卡片 -->
+    <!-- 汇总卡片（点击即按对应范围筛选，底部「开始刮削」按钮自动同步「所见即所刮」） -->
     <div class="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
-      <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3 py-2">
+      <button
+        type="button"
+        class="rounded-lg border px-3 py-2 text-left transition cursor-pointer"
+        :class="activeKpiKey === 'all' ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.07)] ring-1 ring-[hsl(var(--primary)/0.3)]' : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] hover:bg-[hsl(var(--muted)/0.3)]'"
+        @click="selectKpiFilter('all')"
+      >
         <div class="text-[11px] text-[hsl(var(--muted-foreground))]">全部 STRM</div>
-        <div class="mt-0.5 text-base font-semibold">{{ summary.total }}</div>
-      </div>
-      <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3 py-2">
+        <div class="mt-0.5 text-base font-semibold tabular-nums">{{ hasLoadedOnce ? summary.total : '…' }}</div>
+      </button>
+      <button
+        type="button"
+        class="rounded-lg border px-3 py-2 text-left transition cursor-pointer"
+        :class="activeKpiKey === 'scraped' ? 'border-emerald-500/70 bg-emerald-500/[0.08] ring-1 ring-emerald-500/30' : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] hover:bg-[hsl(var(--muted)/0.3)]'"
+        @click="selectKpiFilter('scraped')"
+      >
         <div class="text-[11px] text-[hsl(var(--muted-foreground))]">已刮削</div>
-        <div class="mt-0.5 text-base font-semibold text-emerald-600">{{ summary.scraped }}</div>
-      </div>
-      <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3 py-2">
+        <div class="mt-0.5 text-base font-semibold text-emerald-600 tabular-nums">{{ hasLoadedOnce ? summary.scraped : '…' }}</div>
+      </button>
+      <button
+        type="button"
+        class="rounded-lg border px-3 py-2 text-left transition cursor-pointer"
+        :class="activeKpiKey === 'pending' ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.07)] ring-1 ring-[hsl(var(--primary)/0.3)]' : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] hover:bg-[hsl(var(--muted)/0.3)]'"
+        @click="selectKpiFilter('pending')"
+      >
         <div class="text-[11px] text-[hsl(var(--muted-foreground))]">待刮削</div>
-        <div class="mt-0.5 text-base font-semibold">{{ summary.pending }}</div>
-      </div>
-      <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3 py-2">
+        <div class="mt-0.5 text-base font-semibold tabular-nums">{{ hasLoadedOnce ? summary.pending : '…' }}</div>
+      </button>
+      <button
+        type="button"
+        class="rounded-lg border px-3 py-2 text-left transition cursor-pointer"
+        :class="activeKpiKey === 'doubt' ? 'border-amber-500/70 bg-amber-500/[0.09] ring-1 ring-amber-500/30' : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] hover:bg-[hsl(var(--muted)/0.3)]'"
+        title="点击只看存疑项并定向补刮"
+        @click="selectKpiFilter('doubt')"
+      >
         <div class="text-[11px] text-[hsl(var(--muted-foreground))]">存疑</div>
-        <div class="mt-0.5 text-base font-semibold text-amber-600">{{ summary.doubt }}</div>
-      </div>
-      <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3 py-2">
+        <div class="mt-0.5 text-base font-semibold text-amber-600 tabular-nums">{{ hasLoadedOnce ? summary.doubt : '…' }}</div>
+      </button>
+      <button
+        type="button"
+        class="rounded-lg border px-3 py-2 text-left transition cursor-pointer"
+        :class="activeKpiKey === 'failed' ? 'border-rose-500/70 bg-rose-500/[0.09] ring-1 ring-rose-500/30' : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] hover:bg-[hsl(var(--muted)/0.3)]'"
+        title="点击只看失败项并定向补刮"
+        @click="selectKpiFilter('failed')"
+      >
         <div class="text-[11px] text-[hsl(var(--muted-foreground))]">失败</div>
-        <div class="mt-0.5 text-base font-semibold text-rose-600">{{ summary.failed }}</div>
-      </div>
-      <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3 py-2">
+        <div class="mt-0.5 text-base font-semibold text-rose-600 tabular-nums">{{ hasLoadedOnce ? summary.failed : '…' }}</div>
+      </button>
+      <button
+        type="button"
+        class="rounded-lg border px-3 py-2 text-left transition cursor-pointer"
+        :class="activeKpiKey === 'missing_nfo' ? 'border-sky-500/70 bg-sky-500/[0.09] ring-1 ring-sky-500/30' : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] hover:bg-[hsl(var(--muted)/0.3)]'"
+        title="点击只看缺 NFO 项并定向补刮"
+        @click="selectKpiFilter('missing_nfo')"
+      >
         <div class="text-[11px] text-[hsl(var(--muted-foreground))]">缺 NFO</div>
-        <div class="mt-0.5 text-base font-semibold">{{ summary.missing_nfo }}</div>
-      </div>
-      <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3 py-2">
+        <div class="mt-0.5 text-base font-semibold tabular-nums">{{ hasLoadedOnce ? summary.missing_nfo : '…' }}</div>
+      </button>
+      <button
+        type="button"
+        class="rounded-lg border px-3 py-2 text-left transition cursor-pointer"
+        :class="activeKpiKey === 'locked' ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.07)] ring-1 ring-[hsl(var(--primary)/0.3)]' : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] hover:bg-[hsl(var(--muted)/0.3)]'"
+        @click="selectKpiFilter('locked')"
+      >
         <div class="text-[11px] text-[hsl(var(--muted-foreground))]">已锁定</div>
-        <div class="mt-0.5 text-base font-semibold">{{ summary.locked }}</div>
-      </div>
+        <div class="mt-0.5 text-base font-semibold tabular-nums">{{ hasLoadedOnce ? summary.locked : '…' }}</div>
+      </button>
     </div>
 
     <!-- 工具栏 -->
     <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3">
       <div class="flex flex-wrap items-center gap-2">
-        <div class="relative w-56">
-          <Search class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
-          <Input v-model="filter.q" class="pl-9" placeholder="搜索标题 / 文件名" @keyup.enter="loadAll()" />
+        <div class="flex items-center gap-1.5">
+          <div class="relative w-52 sm:w-56">
+            <Search class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
+            <Input v-model="filter.q" class="pl-9 pr-7" placeholder="搜索标题 / 文件名" @keyup.enter="commitSearch" />
+            <button
+              v-if="filter.q || appliedQ"
+              type="button"
+              class="absolute right-2 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+              aria-label="清空搜索"
+              @click="clearSearch"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <Button variant="outline" size="sm" class="h-10 shrink-0 px-2.5 text-xs" :disabled="loading" @click="commitSearch">
+            搜索
+          </Button>
         </div>
-        <select v-model="filter.dir_prefix" class="h-10 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs" @change="loadAll()">
+        <select v-model="filter.dir_prefix" class="h-10 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs" @change="loadAll({ resetPage: true })">
           <option value="">全部目录</option>
           <option v-for="d in dirs" :key="d.dir" :value="d.dir">{{ d.label }} ({{ d.total }})</option>
         </select>
-        <select v-model="filter.status" class="h-10 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs" @change="loadAll()">
+        <select v-model="statusSelectValue" class="h-10 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs">
           <option value="">全部状态</option>
+          <option value="doubt,failed">存疑 + 失败</option>
+          <option value="doubt">仅存疑</option>
+          <option value="failed">仅失败</option>
+          <option value="missing_nfo">仅缺 NFO</option>
           <option value="pending">待刮削</option>
           <option value="scraped">已刮削</option>
-          <option value="doubt">存疑</option>
-          <option value="failed">失败</option>
+          <option value="locked">已锁定</option>
+        </select>
+        <select
+          v-model="filter.identify_source"
+          class="h-10 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs"
+          title="按识别来源筛选（支持仅看 AI 兜底记录）"
+          @change="loadAll({ resetPage: true })"
+        >
+          <option value="">全部来源</option>
+          <option value="ai">仅看 AI 兜底{{ (summary.ai_fallback || 0) > 0 ? ` (${summary.ai_fallback})` : '' }}</option>
+          <option value="ai_hit">AI 救回</option>
+          <option value="ai_miss">AI 未命中</option>
+          <option value="tmdb">TMDB</option>
+          <option value="rule">规则</option>
+          <option value="manual">手动重匹配</option>
         </select>
         <select v-model="filter.mode" class="h-10 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs" :disabled="isRunning">
           <option value="missing_only">仅补缺失 NFO</option>
@@ -772,13 +1157,19 @@ onBeforeUnmount(() => {
           <input v-model="filter.download_episode_thumbs" type="checkbox" class="h-3.5 w-3.5" :disabled="isRunning" />
           分集缩略图
         </label>
+        <label class="flex items-center gap-1.5 text-xs" title="补全成功后仅局部通知 Emby/Jellyfin/Plex 刷新本次写入 NFO 的作品目录，不触发全库重扫">
+          <input v-model="filter.notify_emby" type="checkbox" class="h-3.5 w-3.5" :disabled="isRunning" />
+          通知 Emby 刷新
+        </label>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <Button variant="outline" size="sm" :disabled="!canRun || indexing || isRunning" @click="handleRefreshIndex">
-          <Loader2 v-if="indexing" class="mr-1 h-3.5 w-3.5 animate-spin" />
-          <FolderOpen v-else class="mr-1 h-3.5 w-3.5" />
-          刷新索引
-        </Button>
+        <Tooltip text="重扫本地 /strm 目录同步索引（更新版本不会清空已有索引，日常无需重复点击；仅在外部手动拷入新文件时使用）">
+          <Button variant="outline" size="sm" :disabled="!canRun || (loading && !hasLoadedOnce) || indexing || isRunning" @click="handleRefreshIndex">
+            <Loader2 v-if="indexing" class="mr-1 h-3.5 w-3.5 animate-spin" />
+            <FolderOpen v-else class="mr-1 h-3.5 w-3.5" />
+            刷新索引
+          </Button>
+        </Tooltip>
         <Button
           v-if="isRunning"
           size="sm"
@@ -790,11 +1181,31 @@ onBeforeUnmount(() => {
           <Pause class="mr-1 h-3.5 w-3.5" />
           {{ pausing || progress?.pause_requested ? '暂停中...' : '安全暂停' }}
         </Button>
-        <Button v-else size="sm" :disabled="!canRun || submittingScrape" @click="handleRunScrape()">
+        <Button
+          v-else
+          size="sm"
+          :disabled="!canRun || (loading && !hasLoadedOnce) || submittingScrape || filter.locked_only || Boolean(filter.identify_source) || (hasTargetedFilter && totalCount === 0)"
+          :title="filter.locked_only ? '已锁定条目不会自动重刮，请在下方勾选需要补刮的条目或切换筛选' : (filter.identify_source ? '来源筛选视图下请在下方勾选需要补刮的条目，或切回全部来源' : undefined)"
+          @click="handleRunScrape()"
+        >
           <Loader2 v-if="submittingScrape" class="mr-1 h-3.5 w-3.5 animate-spin" />
           <Play v-else class="mr-1 h-3.5 w-3.5" />
-          {{ isPaused ? '继续刮削' : '开始刮削' }}
+          {{ runButtonLabel }}
         </Button>
+        <Tooltip :text="topAiPreviewDisabledReason || '纯只读预览 AI 对当前存疑/失败或已勾选作品的识别效果，确认满意后再一键同意写入 NFO'">
+          <Button
+            v-if="canRun"
+            variant="outline"
+            size="sm"
+            class="border-violet-500/35 text-violet-700 hover:bg-violet-500/10 dark:text-violet-300"
+            :disabled="topAiPreviewDisabled"
+            :title="topAiPreviewDisabledReason || undefined"
+            @click="openTopAiPreview"
+          >
+            <Sparkles class="mr-1 h-3.5 w-3.5" />
+            AI 兜底预览
+          </Button>
+        </Tooltip>
         <Button variant="outline" size="sm" :disabled="isRunning" @click="openOrphans">
           <Trash2 class="mr-1 h-3.5 w-3.5" />
           清理孤立元数据
@@ -802,16 +1213,98 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- 已锁定视图定向提示 -->
+    <div
+      v-if="isLockedOnlyWithoutSelection"
+      class="flex flex-wrap items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3.5 py-2 text-xs text-amber-700 dark:text-amber-300"
+    >
+      <Lock class="h-3.5 w-3.5 shrink-0" />
+      <span>已锁定条目不会自动重刮，请勾选需要补刮的条目或切换筛选。</span>
+    </div>
+
+    <!-- 已勾选批量条 -->
+    <div
+      v-if="selectedIds.length > 0"
+      class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[hsl(var(--primary)/0.35)] bg-[hsl(var(--primary)/0.07)] px-3.5 py-2 text-xs"
+    >
+      <span class="font-medium text-[hsl(var(--foreground))]">已勾选 {{ selectedIds.length }} 个 STRM 条目</span>
+      <div class="flex flex-wrap items-center gap-2">
+        <Button
+          v-if="canRun"
+          size="sm"
+          class="h-7 px-2.5 text-xs"
+          :disabled="isRunning || submittingScrape || batchLocking"
+          @click="handleRunScrape('overwrite', selectedIds)"
+        >
+          <Play class="mr-1 h-3 w-3" />
+          立即补刮已勾选 ({{ selectedIds.length }})
+        </Button>
+        <Tooltip v-if="canRun" text="用 AI 兜底预览已勾选作品的识别结果，同意后再写入 NFO">
+          <Button
+            size="sm"
+            variant="outline"
+            class="h-7 border-violet-500/35 px-2.5 text-xs text-violet-700 hover:bg-violet-500/10 dark:text-violet-300"
+            :disabled="isRunning || batchLocking"
+            @click="aiPreviewOpen = true"
+          >
+            <Sparkles class="mr-1 h-3 w-3" />
+            AI 预览已勾选
+          </Button>
+        </Tooltip>
+        <Tooltip v-if="canWrite" text="锁定后全量/补刮不会覆盖已勾选条目的 TMDB 匹配">
+          <Button
+            size="sm"
+            variant="outline"
+            class="h-7 px-2.5 text-xs"
+            :disabled="isRunning || batchLocking"
+            @click="handleBatchLock(true)"
+          >
+            <Loader2 v-if="batchLocking" class="mr-1 h-3 w-3 animate-spin" />
+            <Lock v-else class="mr-1 h-3 w-3" />
+            批量锁定
+          </Button>
+        </Tooltip>
+        <Tooltip v-if="canWrite" text="解除已勾选条目的锁定，使其重新参与自动刮削">
+          <Button
+            size="sm"
+            variant="outline"
+            class="h-7 px-2.5 text-xs"
+            :disabled="isRunning || batchLocking"
+            @click="handleBatchLock(false)"
+          >
+            <Unlock class="mr-1 h-3 w-3" />
+            批量解锁
+          </Button>
+        </Tooltip>
+        <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" :disabled="batchLocking" @click="clearSelection">
+          清空勾选
+        </Button>
+      </div>
+    </div>
+
     <!-- 列表 -->
     <div class="overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
-      <div v-if="!items.length" class="px-4 py-14 text-center text-sm text-[hsl(var(--muted-foreground))]">
+      <div v-if="loading && !items.length" class="px-4 py-14 text-center text-sm text-[hsl(var(--muted-foreground))]">
+        <Loader2 class="mx-auto mb-2.5 h-7 w-7 animate-spin text-[hsl(var(--primary))]" />
+        正在加载 STRM 索引，请稍候…
+      </div>
+      <div v-else-if="!items.length" class="px-4 py-14 text-center text-sm text-[hsl(var(--muted-foreground))]">
         <FileSearch class="mx-auto mb-2 h-8 w-8 opacity-60" />
-        暂无 STRM 条目；若本地 STRM 目录已有文件，请先点「刷新索引」扫盘入库。
+        暂无符合条件的 STRM 条目；若本地 STRM 目录已有文件，请先点「刷新索引」或切换顶部状态筛选。
       </div>
       <div v-else class="overflow-x-auto">
         <table class="mp-table-lg w-full text-xs">
           <thead class="bg-[hsl(var(--muted))]/60 text-left text-[hsl(var(--muted-foreground))]">
             <tr>
+              <th v-if="canRun || canWrite" class="w-9 px-2.5 py-2.5">
+                <input
+                  type="checkbox"
+                  class="h-3.5 w-3.5 cursor-pointer"
+                  :checked="allPageSelected"
+                  title="全选/取消本页"
+                  @change="toggleSelectAllPage"
+                />
+              </th>
               <th class="px-3 py-2.5">路径 / 文件名</th>
               <th class="px-3 py-2.5">类型</th>
               <th class="px-3 py-2.5">识别结果</th>
@@ -823,6 +1316,14 @@ onBeforeUnmount(() => {
           </thead>
           <tbody>
             <tr v-for="row in items" :key="row.id" class="border-t border-[hsl(var(--border))] hover:bg-[hsl(var(--muted))]/25">
+              <td v-if="canRun || canWrite" class="px-2.5 py-2 align-top">
+                <input
+                  type="checkbox"
+                  class="mt-0.5 h-3.5 w-3.5 cursor-pointer"
+                  :checked="selectedIdSet.has(row.id)"
+                  @change="toggleSelectRow(row.id)"
+                />
+              </td>
               <td class="max-w-[210px] truncate px-2.5 py-2 font-mono" :title="row.rel_path">{{ row.rel_path }}</td>
               <td class="whitespace-nowrap px-2 py-2">{{ mediaTypeText(row.media_type) }}</td>
               <td class="max-w-[160px] truncate px-2.5 py-2">
@@ -843,29 +1344,45 @@ onBeforeUnmount(() => {
                 </div>
               </td>
               <td class="whitespace-nowrap px-2 py-2">
-                <span
-                  class="pill"
-                  :class="row.status === 'scraped' ? 'pill--success' : row.status === 'failed' ? 'pill--danger' : row.status === 'doubt' ? 'pill--warning' : 'pill--muted'"
-                  :title="row.error || ''"
-                >
-                  {{ scrapeStatusText(row.status) }}
-                </span>
-                <div v-if="row.scraped_at" class="mt-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
+                <div class="flex flex-wrap items-center gap-1">
+                  <span
+                    class="pill"
+                    :class="row.status === 'scraped' ? 'pill--success' : row.status === 'failed' ? 'pill--danger' : row.status === 'doubt' ? 'pill--warning' : 'pill--muted'"
+                    :title="row.error || ''"
+                  >
+                    {{ scrapeStatusText(row.status) }}
+                  </span>
+                  <span
+                    class="inline-flex items-center gap-0.5 rounded-full border px-1.5 py-0.2 text-[10px] font-medium"
+                    :class="identifySourceClass(row.identify_source)"
+                    :title="`识别来源：${identifySourceLabel(row.identify_source)}`"
+                  >
+                    <Sparkles v-if="row.identify_source === 'ai_hit'" class="h-2.5 w-2.5" />
+                    {{ identifySourceLabel(row.identify_source) }}
+                  </span>
+                </div>
+                <div v-if="row.error && (row.status === 'doubt' || row.status === 'failed')" class="mt-0.5 max-w-[180px] truncate text-[10px] text-rose-500/90" :title="row.error">
+                  {{ row.error }}
+                </div>
+                <div v-else-if="row.scraped_at" class="mt-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
                   {{ formatTime(row.scraped_at) }}
                 </div>
               </td>
               <td class="whitespace-nowrap px-2.5 py-2 text-right">
                 <div class="inline-flex items-center gap-1">
-                  <Button v-if="canWrite" variant="ghost" size="sm" @click="handleToggleLock(row)">
-                    <Lock v-if="row.locked" class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
-                    <Unlock v-else class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
-                  </Button>
-                  <Button v-if="canWrite" variant="ghost" size="sm" @click="openRematch(row)">
+                  <Tooltip v-if="canWrite" :text="row.locked ? '已锁定（点此解除锁定）' : '未锁定（点此锁定当前匹配，全量刮削时不覆盖）'">
+                    <Button variant="ghost" size="sm" :disabled="Boolean(rowBusy[row.id])" @click="handleToggleLock(row)">
+                      <Loader2 v-if="rowBusy[row.id]" class="h-3.5 w-3.5 animate-spin" />
+                      <Lock v-else-if="row.locked" class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
+                      <Unlock v-else class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+                    </Button>
+                  </Tooltip>
+                  <Button v-if="canWrite" variant="ghost" size="sm" :disabled="Boolean(rowBusy[row.id])" @click="openRematch(row)">
                     <Pencil class="mr-1 h-3 w-3" />
                     重匹配
                   </Button>
-                  <Button v-if="canRun" variant="ghost" size="sm" @click="handleScrapeOne(row)">
-                    <RefreshCw class="mr-1 h-3 w-3" />
+                  <Button v-if="canRun" variant="ghost" size="sm" :disabled="Boolean(rowBusy[row.id]) || isRunning" @click="handleScrapeOne(row)">
+                    <RefreshCw class="mr-1 h-3 w-3" :class="rowBusy[row.id] ? 'animate-spin' : ''" />
                     刮削
                   </Button>
                 </div>
@@ -873,6 +1390,24 @@ onBeforeUnmount(() => {
             </tr>
           </tbody>
         </table>
+      </div>
+      <!-- 分页栏 -->
+      <div
+        v-if="totalCount > 0"
+        class="flex flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border))] px-3.5 py-2.5 text-xs text-[hsl(var(--muted-foreground))]"
+      >
+        <span class="tabular-nums">共 {{ totalCount }} 条 · 每页 {{ PAGE_SIZE }} 条</span>
+        <div class="flex items-center gap-1.5">
+          <Button size="sm" variant="outline" class="h-7 px-2 text-xs" :disabled="currentPage <= 1 || loading" @click="goPage(currentPage - 1)">
+            <ChevronLeft class="h-3.5 w-3.5" />
+            上一页
+          </Button>
+          <span class="px-2 tabular-nums text-[hsl(var(--foreground))]">{{ currentPage }} / {{ totalPages }}</span>
+          <Button size="sm" variant="outline" class="h-7 px-2 text-xs" :disabled="currentPage >= totalPages || loading" @click="goPage(currentPage + 1)">
+            下一页
+            <ChevronRight class="h-3.5 w-3.5" />
+          </Button>
+        </div>
       </div>
     </div>
 
@@ -992,7 +1527,7 @@ onBeforeUnmount(() => {
             <Input v-model="rematchModal.form.episode" type="number" min="0" />
           </label>
         </div>
-        <div class="flex items-center gap-6">
+        <div class="flex flex-wrap items-center gap-x-6 gap-y-2.5">
           <div class="flex items-center gap-2 text-xs">
             <ToggleSwitch v-model="rematchModal.form.lock" />
             <span>锁定（全量刮削时不覆盖此匹配）</span>
@@ -1001,11 +1536,15 @@ onBeforeUnmount(() => {
             <ToggleSwitch v-model="rematchModal.form.download_images" />
             <span>同时下载海报/背景图</span>
           </div>
+          <div v-if="rematchModal.form.media_type === 'tv'" class="flex items-center gap-2 text-xs">
+            <ToggleSwitch v-model="rematchModal.form.apply_to_dir" />
+            <span>应用到同剧目录全部集数（保留各自季/集号）</span>
+          </div>
         </div>
       </div>
       <template #footer>
         <Button variant="outline" size="sm" @click="rematchModal.open = false">取消</Button>
-        <Button size="sm" :disabled="rematchModal.saving" @click="submitRematch">
+        <Button size="sm" :disabled="rematchModal.saving || !canWrite" @click="submitRematch">
           {{ rematchModal.saving ? '处理中…' : '保存并写入 NFO' }}
         </Button>
       </template>
@@ -1039,5 +1578,23 @@ onBeforeUnmount(() => {
         </Button>
       </template>
     </MonitorModal>
+
+    <!-- AI 兜底预览与确认补全弹窗 -->
+    <StrmScrapeAiPreviewModal
+      :open="aiPreviewOpen"
+      :can-write="canWrite"
+      :item-ids="selectedIds.length > 0 ? selectedIds : undefined"
+      :dir-prefix="filter.dir_prefix || undefined"
+      :statuses="aiPreviewStatuses"
+      :only-missing-nfo="filter.only_missing_nfo"
+      :q="appliedQ || undefined"
+      :download-images="filter.download_images"
+      :download-episode-thumbs="filter.download_episode_thumbs"
+      :notify-emby="filter.notify_emby"
+      :concurrency="currentSpeedPreset.concurrency"
+      :tmdb-qps="currentSpeedPreset.tmdb_qps"
+      @close="aiPreviewOpen = false"
+      @applied="handleAiApplied"
+    />
   </div>
 </template>

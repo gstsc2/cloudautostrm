@@ -222,9 +222,16 @@ def _prune_stale_rows_after_complete_flat_scan(
     excluded_subtrees: tuple[str, ...],
     seen_file_fids: set[str],
     seen_dir_fids: set[str],
+    force_empty_overwrite: bool = False,
+    cliff_frozen_out: list[str] | None = None,
 ) -> int:
-    """仅在从 offset=0 完整跑完且零错误零截断时，清理作用域内已不存在于远端的旧缓存行（严格保护 excluded_subtrees）。"""
-    stale_ids: list[int] = []
+    """仅在从 offset=0 完整跑完且零错误零截断时，清理作用域内已不存在于远端的旧缓存行（严格保护 excluded_subtrees 与归零断崖目录）。"""
+    import posixpath
+    from app.services.lsdir_engine.cliff_guard import CLIFF_DROP_MIN_EXISTING_ITEMS
+
+    candidate_stale: list[tuple[int, str, bool]] = []
+    existing_files_by_parent: dict[str, int] = {}
+    kept_files_by_parent: dict[str, int] = {}
     last_id = 0
     norm_excluded = tuple(
         _normalize_parent_path(ex)
@@ -259,14 +266,46 @@ def _prune_stale_rows_after_complete_flat_scan(
                 if fp in excluded_exact or is_path_excluded(fp, norm_excluded):
                     continue
                 f_str = str(fid or "").strip()
+                parent_dir = _normalize_parent_path(posixpath.dirname(fp) or "/")
                 if bool(is_dir):
                     if f_str and f_str not in seen_dir_fids:
-                        stale_ids.append(last_id)
+                        candidate_stale.append((last_id, fp, True))
                 else:
+                    existing_files_by_parent[parent_dir] = existing_files_by_parent.get(parent_dir, 0) + 1
                     if f_str and f_str not in seen_file_fids:
-                        stale_ids.append(last_id)
+                        candidate_stale.append((last_id, parent_dir, False))
+                    else:
+                        kept_files_by_parent[parent_dir] = kept_files_by_parent.get(parent_dir, 0) + 1
             if len(rows) < _PRUNE_CURSOR_BATCH:
                 break
+
+        # F-M06: 115 扁平扫描局部子目录归零断崖保护（原 >= 10 个文件突变为 0 个保留文件时，冻结该目录陈旧行清理）
+        frozen_parents: set[str] = set()
+        if not force_empty_overwrite:
+            for p_dir, exist_cnt in existing_files_by_parent.items():
+                if exist_cnt >= CLIFF_DROP_MIN_EXISTING_ITEMS and kept_files_by_parent.get(p_dir, 0) == 0:
+                    frozen_parents.add(p_dir)
+                    logger.warning(
+                        "115 flat scan cliff-drop froze stale prune account_id=%s dir=%s existing_files=%s",
+                        account_id,
+                        p_dir,
+                        exist_cnt,
+                    )
+        if cliff_frozen_out is not None and frozen_parents:
+            for fp in sorted(frozen_parents):
+                if fp not in cliff_frozen_out:
+                    cliff_frozen_out.append(fp)
+
+        stale_ids: list[int] = []
+        for row_id, scope_dir, is_dir_row in candidate_stale:
+            if frozen_parents:
+                if scope_dir in frozen_parents or any(
+                    scope_dir.startswith(f"{fp.rstrip('/')}/") or fp.startswith(f"{scope_dir.rstrip('/')}/")
+                    for fp in frozen_parents
+                    if fp != "/"
+                ):
+                    continue
+            stale_ids.append(row_id)
 
         deleted = 0
         for start in range(0, len(stale_ids), 500):
@@ -304,6 +343,7 @@ def scan_115_flat_subtree(
     progress_hook: Callable[[dict[str, Any]], None] | None = None,
     session_factory: Callable[[], Any] | None = None,
     resume_checkpoint: bool = True,
+    force_empty_overwrite: bool = False,
 ) -> dict[str, Any]:
     """执行 115 PB 级流式扁平拉取全量建库；支持页级断点续扫，任何截断/风控均 Fail-Closed 返回 `fallback_subtrees=[base_path]`。"""
     norm_base = _normalize_parent_path(base_path)
@@ -319,6 +359,7 @@ def scan_115_flat_subtree(
         "pruned_stale": 0,
         "resumed_offset": 0,
         "fallback_subtrees": [],
+        "cliff_frozen_paths": [],
         "paused": False,
         "error": "",
     }
@@ -729,6 +770,8 @@ def scan_115_flat_subtree(
                     excluded_subtrees=norm_excluded,
                     seen_file_fids=seen_file_fids,
                     seen_dir_fids=seen_dir_fids,
+                    force_empty_overwrite=bool(force_empty_overwrite),
+                    cliff_frozen_out=result.setdefault("cliff_frozen_paths", []),
                 )
             except Exception as prune_exc:
                 logger.warning("115 flat scan stale prune skipped account_id=%s err=%s", account_id, prune_exc)

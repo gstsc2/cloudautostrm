@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   GitCompareArrows,
   RefreshCw,
@@ -12,22 +12,29 @@ import {
   HardDrive,
   ChevronLeft,
   ChevronRight,
+  ShieldCheck,
+  Wrench,
 } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
+import { Tooltip } from '@/components/ui/tooltip'
 import {
   downloadThreeWayReconcileExport,
   fetchThreeWayReconcile,
   fetchThreeWayReconcileJob,
   repairThreeWayReconcile,
+  runStrmHealthCheck,
   startThreeWayDriveScan,
+  type StrmHealthCheckResult,
   type ThreeWayReconcileResult,
 } from '@/api/opsCenter'
 import { useToast } from '@/composables/useToast'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useAuthStore } from '@/stores/auth'
 import { TASK_WRITE } from '@/constants/permissions'
 import { formatTime } from '@/lib/monitorOrganize'
 import { formatBytes } from '@/lib/capacity'
+import { extractErrorMessage } from '@/lib/driveAuth'
 
 const props = withDefaults(
   defineProps<{
@@ -37,6 +44,7 @@ const props = withDefaults(
 )
 
 const { toast } = useToast()
+const { confirm: confirmDialog } = useConfirmDialog()
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 
@@ -48,32 +56,71 @@ const jobStatusText = ref('')
 const exporting = ref(false)
 const repairingAction = ref<string | null>(null)
 const data = ref<ThreeWayReconcileResult | null>(null)
+const healthChecking = ref(false)
+const healthHealing = ref(false)
+const healthResult = ref<StrmHealthCheckResult | null>(null)
 
 type DiffTabKey = 'drive_missing' | 'drive_extra' | 'size_mismatch' | 'missing_strm' | 'orphan_strm'
-const activeDiffTab = ref<DiffTabKey>('drive_missing')
+const activeDiffTab = ref<DiffTabKey>('missing_strm')
 const page = ref(1)
 const PAGE_SIZE = 50
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null
+let pollAbort: AbortController | null = null
+let loadAbort: AbortController | null = null
+let loadSeq = 0
+let disposed = false
+
+function isAbortError(err: unknown): boolean {
+  const e = err as { code?: string; name?: string } | null | undefined
+  return Boolean(e && (e.code === 'ERR_CANCELED' || e.name === 'CanceledError' || e.name === 'AbortError'))
+}
 
 function stopPoll() {
   if (pollTimer) {
     clearTimeout(pollTimer)
     pollTimer = null
   }
+  if (pollAbort) {
+    pollAbort.abort()
+    pollAbort = null
+  }
 }
 
-onBeforeUnmount(() => stopPoll())
+onBeforeUnmount(() => {
+  disposed = true
+  stopPoll()
+  if (loadAbort) {
+    loadAbort.abort()
+    loadAbort = null
+  }
+})
 
 async function pollJob(jobId: string) {
   stopPoll()
+  if (disposed) return
+  const ctrl = new AbortController()
+  pollAbort = ctrl
   try {
-    const state = await fetchThreeWayReconcileJob(jobId)
-    if (state.status === 'completed' && state.report) {
+    const state = await fetchThreeWayReconcileJob(jobId, ctrl.signal)
+    if (disposed) return
+    if ((state.status === 'completed' || state.status === 'partial') && state.report) {
       data.value = state.report
       scanningDrive.value = false
       jobStatusText.value = ''
-      toast.success('含网盘实时扫描的三方对账已完成')
+      if (state.status === 'partial' || state.report.ok === false) {
+        toast.info('含网盘实时扫描的三方对账已完成（部分告警）', {
+          description: state.report.warnings?.[0] || state.message || '部分账号已跳过或存在告警，请查看下方详情',
+        })
+      } else {
+        toast.success('含网盘实时扫描的三方对账已完成')
+      }
+      return
+    }
+    if (state.status === 'partial') {
+      scanningDrive.value = false
+      jobStatusText.value = ''
+      toast.info(state.message || '网盘实时对账部分完成，未生成完整报告')
       return
     }
     if (state.status === 'failed') {
@@ -84,39 +131,60 @@ async function pollJob(jobId: string) {
     }
     jobStatusText.value = state.status === 'running' ? '正在扫描网盘目录（只读不删）...' : '排队中...'
     pollTimer = setTimeout(() => void pollJob(jobId), 2000)
-  } catch (e: any) {
+  } catch (e: unknown) {
+    if (disposed || isAbortError(e)) return
     scanningDrive.value = false
     jobStatusText.value = ''
-    toast.error(e?.message || '轮询对账任务状态失败')
+    toast.error(extractErrorMessage(e, '轮询对账任务状态失败'))
+  } finally {
+    if (pollAbort === ctrl) pollAbort = null
   }
 }
 
 async function loadReconcile() {
+  stopPoll()
+  if (loadAbort) {
+    loadAbort.abort()
+    loadAbort = null
+  }
+  const seq = ++loadSeq
+  const ctrl = new AbortController()
+  loadAbort = ctrl
   page.value = 1
   if (includeDriveScan.value) {
     scanningDrive.value = true
     jobStatusText.value = '正在提交后台网盘扫描任务...'
     try {
-      const queued = await startThreeWayDriveScan(500)
+      const queued = await startThreeWayDriveScan(500, ctrl.signal)
+      if (disposed || seq !== loadSeq) return
       activeJobId.value = queued.job_id
       toast.info('已启动后台三方对账（含网盘实时扫描）')
       void pollJob(queued.job_id)
-    } catch (e: any) {
+    } catch (e: unknown) {
+      if (disposed || seq !== loadSeq || isAbortError(e)) return
       scanningDrive.value = false
       jobStatusText.value = ''
-      toast.error(e?.message || '启动含网盘扫描的三方对账失败')
+      toast.error(extractErrorMessage(e, '启动含网盘扫描的三方对账失败'))
+    } finally {
+      if (loadAbort === ctrl) loadAbort = null
     }
     return
   }
 
+  scanningDrive.value = false
+  jobStatusText.value = ''
   loading.value = true
   activeJobId.value = null
   try {
-    data.value = await fetchThreeWayReconcile(500)
-  } catch (e: any) {
-    toast.error(e?.message || '获取三方差集对账失败')
+    const res = await fetchThreeWayReconcile(500, ctrl.signal)
+    if (disposed || seq !== loadSeq) return
+    data.value = res
+  } catch (e: unknown) {
+    if (disposed || seq !== loadSeq || isAbortError(e)) return
+    toast.error(extractErrorMessage(e, '获取三方差集对账失败'))
   } finally {
-    loading.value = false
+    if (loadAbort === ctrl) loadAbort = null
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -137,14 +205,56 @@ async function handleExportCsv() {
     a.remove()
     URL.revokeObjectURL(url)
     toast.success('对账报告 CSV 已导出')
-  } catch (e: any) {
-    toast.error(e?.message || '导出对账 CSV 失败')
+  } catch (e: unknown) {
+    toast.error(extractErrorMessage(e, '导出对账 CSV 失败'))
   } finally {
     exporting.value = false
   }
 }
 
+async function handleHealthCheck(autoHeal = false) {
+  if (healthChecking.value || healthHealing.value) return
+  if (autoHeal) {
+    const ok = await confirmDialog({
+      title: '确认重建修复异常 .strm',
+      description: `检测到 ${healthResult.value?.broken ?? 0} 个异常 .strm（空文件/非法链接/缓存已缺失），将按当前本地网盘缓存重新生成覆盖修复，不触碰 .trash/ 回收区与外部工具文件。`,
+      confirmText: '开始重建修复',
+    })
+    if (!ok) return
+    healthHealing.value = true
+  } else {
+    healthChecking.value = true
+  }
+  try {
+    const res = await runStrmHealthCheck({ auto_heal: autoHeal, limit: 500 })
+    healthResult.value = res
+    if (res.broken === 0) {
+      toast.success('坏链检查通过', { description: res.message })
+    } else if (autoHeal && res.healed) {
+      toast.success('已完成重建修复', { description: res.message })
+      await loadReconcile()
+    } else {
+      toast.info(res.message || `检查发现 ${res.broken} 个异常 .strm`)
+    }
+  } catch (e: unknown) {
+    toast.error(extractErrorMessage(e, autoHeal ? '重建修复失败' : '检查坏链失败'))
+  } finally {
+    healthChecking.value = false
+    healthHealing.value = false
+  }
+}
+
 async function handleRepair(action: 'generate_missing_strm' | 'trash_orphans' | 'refresh_targets') {
+  if (action === 'trash_orphans') {
+    const orphanCount = data.value?.summary?.orphan_strm_count ?? 0
+    const ok = await confirmDialog({
+      title: '确认将孤儿 .strm 移入 .trash/ 回收区',
+      description: `共 ${orphanCount} 个本系统归属的孤儿 .strm 将安全移至 ${data.value?.strm_root_dir || '/strm'}/.trash/（可随时手工恢复，外部非 /dl2/ 文件自动跳过不触碰）。`,
+      confirmText: `移入 .trash/ (${orphanCount})`,
+      variant: 'destructive',
+    })
+    if (!ok) return
+  }
   repairingAction.value = action
   try {
     const res = await repairThreeWayReconcile(action)
@@ -155,23 +265,51 @@ async function handleRepair(action: 'generate_missing_strm' | 'trash_orphans' | 
     }
     includeDriveScan.value = false
     await loadReconcile()
-  } catch (e: any) {
-    toast.error(e?.message || '执行修复失败')
+  } catch (e: unknown) {
+    toast.error(extractErrorMessage(e, '执行修复失败'))
   } finally {
     repairingAction.value = null
   }
 }
 
-const fiveCards = computed(() => {
+const showDriveScanCards = computed(() => Boolean(includeDriveScan.value || data.value?.drive_scan?.enabled))
+const driveScanCompleted = computed(() => Boolean(data.value?.drive_scan?.enabled))
+
+const visibleDiffCards = computed(() => {
   const s = data.value?.summary
+  const localCards = [
+    { key: 'missing_strm' as DiffTabKey, label: '缺 STRM', fullLabel: '缺 STRM（缓存有/磁盘无）', count: s?.missing_strm_count ?? 0, tone: 'text-sky-600 dark:text-sky-400', pending: false },
+    { key: 'orphan_strm' as DiffTabKey, label: '孤儿 STRM', fullLabel: '孤儿 STRM（磁盘多余，仅统计本系统归属）', count: s?.orphan_strm_count ?? 0, tone: 'text-amber-600 dark:text-amber-400', pending: false },
+  ]
+  if (!showDriveScanCards.value) {
+    return localCards
+  }
+  const drivePending = !driveScanCompleted.value
   return [
-    { key: 'drive_missing' as DiffTabKey, label: '网盘缺失', fullLabel: '网盘缺失（缓存有/网盘无）', count: s?.drive_missing_count ?? 0, tone: 'text-rose-600 dark:text-rose-400' },
-    { key: 'drive_extra' as DiffTabKey, label: '网盘新增', fullLabel: '网盘新增（网盘有/缓存无）', count: s?.drive_extra_count ?? 0, tone: 'text-indigo-600 dark:text-indigo-400' },
-    { key: 'size_mismatch' as DiffTabKey, label: '大小不一致', fullLabel: '文件大小不一致', count: s?.size_mismatch_count ?? 0, tone: 'text-orange-600 dark:text-orange-400' },
-    { key: 'missing_strm' as DiffTabKey, label: '缺 STRM', fullLabel: '缺 STRM（缓存有/磁盘无）', count: s?.missing_strm_count ?? 0, tone: 'text-sky-600 dark:text-sky-400' },
-    { key: 'orphan_strm' as DiffTabKey, label: '孤儿 STRM', fullLabel: '孤儿 STRM（磁盘多余）', count: s?.orphan_strm_count ?? 0, tone: 'text-amber-600 dark:text-amber-400' },
+    { key: 'drive_missing' as DiffTabKey, label: '网盘缺失', fullLabel: '网盘缺失（缓存有/网盘无）', count: s?.drive_missing_count ?? 0, tone: 'text-rose-600 dark:text-rose-400', pending: drivePending },
+    { key: 'drive_extra' as DiffTabKey, label: '网盘新增', fullLabel: '网盘新增（网盘有/缓存无）', count: s?.drive_extra_count ?? 0, tone: 'text-indigo-600 dark:text-indigo-400', pending: drivePending },
+    { key: 'size_mismatch' as DiffTabKey, label: '大小不一致', fullLabel: '文件大小不一致', count: s?.size_mismatch_count ?? 0, tone: 'text-orange-600 dark:text-orange-400', pending: drivePending },
+    ...localCards,
   ]
 })
+
+const activeCardPending = computed(() =>
+  Boolean(visibleDiffCards.value.find((c) => c.key === activeDiffTab.value)?.pending),
+)
+
+watch(
+  () => [showDriveScanCards.value, data.value?.summary?.missing_strm_count, data.value?.summary?.orphan_strm_count] as const,
+  ([showFull, missCnt, orphCnt]) => {
+    const allowedKeys = visibleDiffCards.value.map((c) => c.key)
+    if (!allowedKeys.includes(activeDiffTab.value)) {
+      activeDiffTab.value = (orphCnt ?? 0) > 0 && (missCnt ?? 0) === 0 ? 'orphan_strm' : 'missing_strm'
+      page.value = 1
+    } else if (!showFull && (missCnt ?? 0) === 0 && (orphCnt ?? 0) > 0 && activeDiffTab.value === 'missing_strm') {
+      activeDiffTab.value = 'orphan_strm'
+      page.value = 1
+    }
+  },
+)
 
 const currentRows = computed<Array<{ path: string; sizeDb?: number | null; sizeDrive?: number | null; detail: string }>>(() => {
   if (!data.value) return []
@@ -251,21 +389,89 @@ onMounted(() => {
         <span v-if="data?.drive_scan?.enabled" class="ml-1.5 text-emerald-600 dark:text-emerald-400">
           · 实扫 {{ data.drive_scan.account_count }} 号 / {{ data.drive_scan.scanned_files }} 文件（{{ (data.drive_scan.duration_ms / 1000).toFixed(1) }}s）
         </span>
+        <span v-if="data?.summary?.skipped_unmanaged_external" class="ml-1.5 text-[hsl(var(--muted-foreground))]">
+          · 已保护外部未纳管 {{ data.summary.skipped_unmanaged_external }}
+        </span>
       </div>
       <div class="flex flex-wrap items-center gap-1.5">
-        <label class="inline-flex items-center gap-1.5 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 px-2 py-1 text-[11px]">
-          <HardDrive class="h-3 w-3 text-[hsl(var(--muted-foreground))]" />
-          <span>含网盘实扫</span>
-          <ToggleSwitch v-model="includeDriveScan" :disabled="scanningDrive" />
-        </label>
-        <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="loading || scanningDrive" @click="loadReconcile">
-          <RefreshCw class="mr-1 h-3 w-3" :class="loading || scanningDrive ? 'animate-spin' : ''" />
-          {{ scanningDrive ? '扫描中...' : (includeDriveScan ? '三方实扫' : '重新对账') }}
-        </Button>
-        <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="exporting || !data" @click="handleExportCsv">
-          <Download class="mr-1 h-3 w-3" />
-          CSV
-        </Button>
+        <Tooltip text="开启后会直接连网盘拉取最新文件列表参与核对（耗时较长，只读不删）">
+          <label class="inline-flex items-center gap-1.5 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 px-2 py-1 text-[11px] cursor-pointer">
+            <HardDrive class="h-3 w-3 text-[hsl(var(--muted-foreground))]" />
+            <span>含网盘实扫</span>
+            <ToggleSwitch v-model="includeDriveScan" :disabled="scanningDrive" />
+          </label>
+        </Tooltip>
+        <Tooltip text="对比网盘缓存、本地 /strm 与 Emby 清单，找出漏生成或多余的文件（只查不改）">
+          <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="loading || scanningDrive" @click="loadReconcile">
+            <RefreshCw class="mr-1 h-3 w-3" :class="loading || scanningDrive ? 'animate-spin' : ''" />
+            {{ scanningDrive ? '扫描中...' : (includeDriveScan ? '联盘核对缺漏' : '核对缺漏') }}
+          </Button>
+        </Tooltip>
+        <Tooltip text="抽查前 500 个本系统 .strm 里的播放网址，排查空文件、非法链接或已失效文件（只查不改，自动跳过回收区）">
+          <Button
+            size="sm"
+            variant="outline"
+            class="h-7 px-2.5 text-xs"
+            :disabled="!canWrite || healthChecking || healthHealing"
+            @click="handleHealthCheck(false)"
+          >
+            <ShieldCheck class="mr-1 h-3 w-3" :class="healthChecking ? 'animate-spin' : ''" />
+            {{ healthChecking ? '检查中...' : '检查坏链' }}
+          </Button>
+        </Tooltip>
+        <Tooltip text="将本次核对出的差异明细导出为 CSV 表格文件，方便离线排查">
+          <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="exporting || !data" @click="handleExportCsv">
+            <Download class="mr-1 h-3 w-3" />
+            导出 CSV
+          </Button>
+        </Tooltip>
+      </div>
+    </div>
+
+    <!-- 坏链检查结果条（仅点击检查后显示，仅异常 > 0 时浮现重建修复） -->
+    <div v-if="healthResult" class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] p-2.5 space-y-1.5 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="font-medium">坏链检查</span>
+          <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10.5px] tabular-nums">已查 {{ healthResult.checked }}</span>
+          <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] text-emerald-600 dark:text-emerald-400 tabular-nums">正常 {{ healthResult.healthy }}</span>
+          <span
+            class="rounded-full px-2 py-0.5 text-[10.5px] tabular-nums"
+            :class="healthResult.broken > 0 ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400' : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'"
+          >
+            异常 {{ healthResult.broken }}
+          </span>
+          <span class="text-[11px] text-[hsl(var(--muted-foreground))]">{{ healthResult.message }}</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <Tooltip
+            v-if="healthResult.broken > 0 && canWrite"
+            text="按当前本地网盘缓存重新生成并覆盖修复异常 .strm（不触碰 .trash/ 回收区与外部工具文件）"
+          >
+            <Button
+              size="sm"
+              class="h-6 px-2.5 text-[11px]"
+              :disabled="healthHealing || healthChecking"
+              @click="handleHealthCheck(true)"
+            >
+              <Wrench class="mr-1 h-3 w-3" />
+              {{ healthHealing ? '修复中...' : '重建修复' }}
+            </Button>
+          </Tooltip>
+          <button
+            type="button"
+            class="text-[11px] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+            @click="healthResult = null"
+          >
+            收起
+          </button>
+        </div>
+      </div>
+      <div v-if="healthResult.broken_items?.length" class="max-h-32 overflow-auto rounded-lg border border-rose-500/30 bg-rose-500/5 px-2.5 py-1.5 space-y-1">
+        <div v-for="bi in healthResult.broken_items" :key="bi.rel_path" class="flex justify-between gap-2 text-[11px]">
+          <span class="truncate font-mono">{{ bi.rel_path }}</span>
+          <span class="shrink-0 text-rose-500">{{ bi.reason }}</span>
+        </div>
       </div>
     </div>
 
@@ -286,10 +492,13 @@ onMounted(() => {
     </div>
 
     <div v-if="data" class="space-y-2.5">
-      <!-- 紧凑 5 项差集胶囊行 -->
-      <div class="grid grid-cols-2 gap-1.5 sm:grid-cols-5">
+      <!-- 差集胶囊行（未开网盘实扫仅展示 2 张核心卡，开启后展开完整 5 张卡） -->
+      <div
+        class="grid gap-1.5"
+        :class="showDriveScanCards ? 'grid-cols-2 sm:grid-cols-5' : 'grid-cols-2'"
+      >
         <button
-          v-for="card in fiveCards"
+          v-for="card in visibleDiffCards"
           :key="card.key"
           type="button"
           class="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left transition cursor-pointer"
@@ -302,8 +511,11 @@ onMounted(() => {
           @click="switchDiffTab(card.key)"
         >
           <span class="truncate text-[11px] text-[hsl(var(--muted-foreground))]">{{ card.label }}</span>
-          <span class="text-sm font-bold tabular-nums shrink-0" :class="card.count > 0 ? card.tone : 'text-emerald-600 dark:text-emerald-400'">
-            {{ card.count }}
+          <span
+            class="text-sm font-bold tabular-nums shrink-0"
+            :class="card.pending ? 'text-[hsl(var(--muted-foreground))]' : (card.count > 0 ? card.tone : 'text-emerald-600 dark:text-emerald-400')"
+          >
+            {{ card.pending ? '—' : card.count }}
           </span>
         </button>
       </div>
@@ -312,15 +524,15 @@ onMounted(() => {
       <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/18 px-2.5 py-2 space-y-2 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-1.5 text-[11px]">
-            <CheckCircle2 v-if="!pagedRows.length" class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <CheckCircle2 v-if="!pagedRows.length && !activeCardPending" class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
             <span class="font-medium text-[hsl(var(--foreground))]">
-              {{ fiveCards.find((c) => c.key === activeDiffTab)?.fullLabel }}（{{ currentRows.length }}）
+              {{ visibleDiffCards.find((c) => c.key === activeDiffTab)?.fullLabel }}（{{ activeCardPending ? '待实扫' : currentRows.length }}）
             </span>
             <span
               v-if="!pagedRows.length"
               class="text-[hsl(var(--muted-foreground))]"
             >
-              — {{ !data.drive_scan?.enabled && ['drive_missing', 'drive_extra', 'size_mismatch'].includes(activeDiffTab) ? '需开启「含网盘实扫」核对' : '无差异' }}
+              — {{ activeCardPending ? '请点击「联盘核对缺漏」开始核对' : '无差异' }}
             </span>
           </div>
           <div class="flex items-center gap-1.5">
@@ -350,7 +562,7 @@ onMounted(() => {
         </div>
 
         <div v-if="pagedRows.length" class="max-h-56 overflow-auto rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
-          <table class="w-full text-left text-[11px]">
+          <table class="w-full min-w-[640px] text-left text-[11px]">
             <thead class="sticky top-0 bg-[hsl(var(--muted))]/80 text-[hsl(var(--muted-foreground))]">
               <tr>
                 <th class="px-2.5 py-1.5">路径</th>

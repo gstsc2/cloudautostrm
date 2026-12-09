@@ -10,7 +10,13 @@ import time
 
 from app.core.errors import ApiError, bad_request, not_found
 from app.core.net_safety import get_client_ip
-from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.deps import (
+    CurrentUser,
+    get_current_user,
+    get_current_user_scoped,
+    require_permissions,
+    require_permissions_scoped,
+)
 from app.core.permissions import DRIVE_ACCOUNT_READ, DRIVE_ACCOUNT_WRITE
 from app.db.session import get_db
 from app.schemas.drive_account import (
@@ -26,6 +32,8 @@ from app.schemas.drive_account import (
     DriveAccountPreviewBrowseOut,
     DriveAccountStatusIn,
     DriveAccountUpdateIn,
+    DriveProtocolDiagnosticIn,
+    DriveProtocolDiagnosticOut,
     DriveTypeOut,
 )
 from app.schemas.drive_account_auth import (
@@ -73,6 +81,7 @@ from app.services.drive_account_lsdir_cache import (
 )
 from app.services import drive_account_lsdir_refresh_status as refresh_status
 from app.services.drive_account_lsdir_scan import rebuild_drive_account_lsdir_cache_for_current_302_path
+from app.services.drive_protocol_diagnostic import capture_drive_protocol_diagnostic_snapshot
 from app.services.drive_account_lsdir_static_state import clear_lsdir_scan_state, clear_static_scan_state
 from app.services.dl302_settings import (
     extract_dl302_cache_base_path,
@@ -783,6 +792,7 @@ def post_batch_lsdir_cache_refresh(
     paths = [p for p in paths if p]
     target_account_id = payload.get("account_id")
     rescan_static = bool(payload.get("rescan_static", False))
+    force_empty_overwrite = bool(payload.get("force_empty_overwrite", False))
     async_mode = bool(payload.get("async", True))
     accounts = list_drive_accounts(db)
     if target_account_id is not None:
@@ -812,10 +822,18 @@ def post_batch_lsdir_cache_refresh(
 
     db.commit()
     if async_mode:
-        return submit_batch_lsdir_cache_refresh_job(plan, rescan_static=rescan_static)
+        return submit_batch_lsdir_cache_refresh_job(
+            plan,
+            rescan_static=rescan_static,
+            force_empty_overwrite=force_empty_overwrite,
+        )
     # P1-3 (M-14): 同步模式在耗时网盘扫描前先归还 DB 连接，避免长时间占用连接池
     db.close()
-    results = execute_batch_lsdir_cache_refresh_plan(plan, rescan_static=rescan_static)
+    results = execute_batch_lsdir_cache_refresh_plan(
+        plan,
+        rescan_static=rescan_static,
+        force_empty_overwrite=force_empty_overwrite,
+    )
     return {"ok": True, "async": False, "refreshed": results, "total_accounts": len(results)}
 
 
@@ -1108,6 +1126,7 @@ def post_account_lsdir_cache_refresh(
         source="api.drive_accounts.lsdir_cache_refresh",
         rebuild_dynamic=True,
         rescan_static=bool(payload.rescan_static),
+        force_empty_overwrite=bool(payload.force_empty_overwrite),
     )
     result["refresh_status"] = refresh_status.get_status(int(account_id))
     audit.write_audit_log(
@@ -1129,6 +1148,29 @@ def post_account_lsdir_cache_refresh(
     )
     db.commit()
     return DriveAccountLsdirCacheRefreshOut(**result)
+
+
+@router.post(
+    '/{account_id}/protocol-diagnostic',
+    response_model=DriveProtocolDiagnosticOut,
+    dependencies=[Depends(require_permissions_scoped(DRIVE_ACCOUNT_WRITE))],
+)
+def post_account_protocol_diagnostic(
+    request: Request,
+    account_id: int,
+    payload: DriveProtocolDiagnosticIn | None = Body(default=None),
+    current: CurrentUser = Depends(get_current_user_scoped),
+):
+    """v2.58.0 (API-2): 导出白名单 Schema 骨架脱敏协议诊断快照（零长 DB 会话、60s 冷却、后台低优隔离）。"""
+    req_body = payload or DriveProtocolDiagnosticIn()
+    return capture_drive_protocol_diagnostic_snapshot(
+        int(account_id),
+        sample_path=req_body.sample_path,
+        include_download_probe=bool(req_body.include_download_probe),
+        actor_user_id=int(current.user.id),
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+    )
 
 
 @router.get('/{account_id}/references', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_READ))])

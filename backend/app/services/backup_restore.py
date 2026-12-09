@@ -94,7 +94,10 @@ _DECLARATIVE_DL302_KEYS: tuple[str, ...] = (
 _DECLARATIVE_ALLOWED_SYSTEM_CONFIG_KEYS: frozenset[str] = frozenset(
     {
         "save_rules",
+        "drama_quality_policy",
+        "playback_first_play_config",
         "monitor_organize",
+        "monitor_organize.redundant_account_dirs",
         "quota_scheduler_config",
         "backup_schedule",
         "cas_automation_config",
@@ -629,6 +632,35 @@ def import_declarative_config(
                 incoming_obj = json.loads(val_str)
             except (TypeError, ValueError):
                 incoming_obj = None
+            if key == "drama_quality_policy":
+                from app.services.drama_quality_policy import normalize_drama_quality_policy
+
+                if not isinstance(incoming_obj, dict):
+                    raise ValueError("system_configs.drama_quality_policy 必须为 JSON 对象")
+                incoming_obj = normalize_drama_quality_policy(incoming_obj, strict=True)
+                val_str = json.dumps(incoming_obj, ensure_ascii=False)
+            elif key == "playback_first_play_config":
+                from app.services.mediainfo_sync import normalize_playback_first_play_config
+
+                if not isinstance(incoming_obj, dict):
+                    raise ValueError("system_configs.playback_first_play_config 必须为 JSON 对象")
+                incoming_obj = normalize_playback_first_play_config(incoming_obj, strict=True)
+                val_str = json.dumps(incoming_obj, ensure_ascii=False)
+            elif key == "monitor_organize.redundant_account_dirs":
+                from app.services.monitor_organize.redundant import validate_account_redundant_settings
+
+                if not isinstance(incoming_obj, dict):
+                    raise ValueError("system_configs.monitor_organize.redundant_account_dirs 必须为 JSON 对象")
+                raw_custom_enabled = incoming_obj.get("custom_enabled", False)
+                if not isinstance(raw_custom_enabled, bool):
+                    raise ValueError("system_configs.monitor_organize.redundant_account_dirs.custom_enabled 必须为布尔值")
+                incoming_obj = validate_account_redundant_settings(
+                    db,
+                    custom_enabled=raw_custom_enabled,
+                    accounts=incoming_obj.get("accounts") if "accounts" in incoming_obj else {},
+                    check_conflicts=True,
+                )
+                val_str = json.dumps(incoming_obj, ensure_ascii=False)
             if key in existing_sc:
                 old_raw = existing_sc[key].config_json or ""
                 final_val = val_str

@@ -1661,7 +1661,7 @@ export interface paths {
         };
         /**
          * Export Dl302 Reconcile Report
-         * @description F-070: 导出三方差集对账报告（CSV UTF-8 BOM / JSON 附件下载）。
+         * @description F-070 / F-M12: 导出三方差集对账报告（CSV UTF-8 BOM / JSON 附件下载，零长 DB 会话）。
          */
         get: operations["export_dl302_reconcile_report_api_dl302_reconcile_export_get"];
         put?: never;
@@ -1721,7 +1721,7 @@ export interface paths {
         };
         /**
          * Get Dl302 Three Way Reconcile
-         * @description v2.9.0 / F-070: 三方差集只读对账。
+         * @description v2.9.0 / F-070 / F-M12: 三方差集只读对账（短会话解耦，磁盘遍历零持 DB 连接）。
          *     - 默认（include_drive_scan=false）：保持同步快速返回（缓存 ↔ STRM ↔ 外部媒体库，<1s）。
          *     - include_drive_scan=true：启动后台网盘实时列举任务并立即 HTTP 202 返回 job_id。
          *     - 传 job_id：查询指定后台对账任务的进度与报告。
@@ -2691,6 +2691,26 @@ export interface paths {
         put?: never;
         /** Post Account Probe */
         post: operations["post_account_probe_api_drive_accounts__account_id__probe_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/drive-accounts/{account_id}/protocol-diagnostic": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Account Protocol Diagnostic
+         * @description v2.58.0 (API-2): 导出白名单 Schema 骨架脱敏协议诊断快照（零长 DB 会话、60s 冷却、后台低优隔离）。
+         */
+        post: operations["post_account_protocol_diagnostic_api_drive_accounts__account_id__protocol_diagnostic_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4721,6 +4741,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/monitor-organize/redundant/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Redundant Settings Endpoint */
+        get: operations["get_redundant_settings_endpoint_api_monitor_organize_redundant_settings_get"];
+        /** Update Redundant Settings Endpoint */
+        put: operations["update_redundant_settings_endpoint_api_monitor_organize_redundant_settings_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/monitor-organize/redundant/stats": {
         parameters: {
             query?: never;
@@ -6094,6 +6132,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/playback/first-play-config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get First Play Config
+         * @description v2.60.0: 获取首播秒开 / 新入库自动增量 MediaInfo 预探测配置。
+         */
+        get: operations["get_first_play_config_api_playback_first_play_config_get"];
+        /**
+         * Put First Play Config
+         * @description v2.60.0: 保存首播秒开 / 新入库自动增量 MediaInfo 预探测配置（严格校验，非法参数返回 400 并记录审计日志）。
+         */
+        put: operations["put_first_play_config_api_playback_first_play_config_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/playback/ingest": {
         parameters: {
             query?: never;
@@ -6252,7 +6314,7 @@ export interface paths {
         };
         /**
          * Get Stream Cache Stats
-         * @description F-054: 查询片头首段 LRU 缓存命中率与磁盘占用。
+         * @description F-054 / v2.60.0: 查询片头首段 LRU 缓存命中率、磁盘占用与 :8097 反代指标（双进程模式聚合 :8001 真实数据）。
          */
         get: operations["get_stream_cache_stats_api_playback_stream_cache_stats_get"];
         put?: never;
@@ -6997,6 +7059,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/settings/drama-quality-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Drama Quality Policy Settings
+         * @description v2.59.0 Stage 1: 读取全局与分档追剧/电影画质策略。
+         */
+        get: operations["get_drama_quality_policy_settings_api_settings_drama_quality_policy_get"];
+        /**
+         * Put Drama Quality Policy Settings
+         * @description v2.59.0 Stage 1: 更新全局与分档追剧/电影画质策略（严格边界校验 + 审计）。
+         */
+        put: operations["put_drama_quality_policy_settings_api_settings_drama_quality_policy_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/setup/admin": {
         parameters: {
             query?: never;
@@ -7025,6 +7111,46 @@ export interface paths {
         get: operations["get_status_api_setup_status_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/strm-scrape/ai-apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Ai Apply
+         * @description v2.58.2: 将用户在 AI 兜底预览中明确同意的作品写入索引并排队补全 NFO 与海报。
+         */
+        post: operations["post_ai_apply_api_strm_scrape_ai_apply_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/strm-scrape/ai-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Ai Preview
+         * @description v2.58.2: 纯只读 AI 兜底预览（零长 DB 会话、按作品目录聚合、不改任何本地 NFO 与数据库行）。
+         */
+        post: operations["post_ai_preview_api_strm_scrape_ai_preview_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -7110,6 +7236,23 @@ export interface paths {
         put?: never;
         /** Post Scrape One */
         post: operations["post_scrape_one_api_strm_scrape_items__item_id__scrape_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/strm-scrape/items/batch-lock": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Batch Lock Items */
+        post: operations["post_batch_lock_items_api_strm_scrape_items_batch_lock_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -8318,6 +8461,26 @@ export interface paths {
          * @description F-087: 订阅/追剧任务只读转存预演（不落盘、不建目录，返回拟转存清单、总大小与判重跳过统计）。
          */
         post: operations["post_task_plan_transfer_api_tasks__task_id__plan_transfer_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tasks/{task_id}/quality/flush-pending": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Flush Pending Quality Wait
+         * @description v2.59.0 Stage 1: 不等高画质延迟窗口，立刻转存当前挂起版本（force_bypass_quality_wait=True）。
+         */
+        post: operations["post_flush_pending_quality_wait_api_tasks__task_id__quality_flush_pending_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -11616,6 +11779,11 @@ export interface components {
              */
             dry_run: boolean;
             /**
+             * Force Empty Overwrite
+             * @default false
+             */
+            force_empty_overwrite: boolean;
+            /**
              * Include Staging
              * @default false
              */
@@ -12120,6 +12288,11 @@ export interface components {
         };
         /** DriveAccountLsdirCacheRefreshIn */
         DriveAccountLsdirCacheRefreshIn: {
+            /**
+             * Force Empty Overwrite
+             * @default false
+             */
+            force_empty_overwrite: boolean;
             /**
              * Rescan Static
              * @default false
@@ -12648,6 +12821,51 @@ export interface components {
             confirm: boolean;
             /** Record Ids */
             record_ids?: string[] | null;
+        };
+        /** DriveProtocolDiagnosticIn */
+        DriveProtocolDiagnosticIn: {
+            /**
+             * Include Download Probe
+             * @default true
+             */
+            include_download_probe: boolean;
+            /** Sample Path */
+            sample_path?: string | null;
+        };
+        /** DriveProtocolDiagnosticOut */
+        DriveProtocolDiagnosticOut: {
+            /** Account Id */
+            account_id: number;
+            /** Active Overrides */
+            active_overrides?: {
+                [key: string]: unknown;
+            };
+            /** Captured At */
+            captured_at: string;
+            /** Channel */
+            channel: string;
+            /** Diagnosis */
+            diagnosis?: {
+                [key: string]: unknown;
+            };
+            /** Drive Type */
+            drive_type: string;
+            /** Http Traces */
+            http_traces?: {
+                [key: string]: unknown;
+            }[];
+            /** Privacy Guarantee */
+            privacy_guarantee: string;
+            /** Profile */
+            profile?: {
+                [key: string]: unknown;
+            };
+            /** Schema Version */
+            schema_version: string;
+            /** Steps */
+            steps?: {
+                [key: string]: unknown;
+            };
         };
         /** DriveTrashIn */
         DriveTrashIn: {
@@ -15716,6 +15934,8 @@ export interface components {
         OperationLogListOut: {
             /** Items */
             items?: components["schemas"]["OperationLogOut"][];
+            /** Module Options */
+            module_options?: components["schemas"]["OperationLogModuleOptionOut"][];
             /** Modules */
             modules?: string[];
             /** Page */
@@ -15724,6 +15944,13 @@ export interface components {
             page_size: number;
             /** Total */
             total: number;
+        };
+        /** OperationLogModuleOptionOut */
+        OperationLogModuleOptionOut: {
+            /** Code */
+            code: string;
+            /** Label */
+            label: string;
         };
         /** OperationLogOut */
         OperationLogOut: {
@@ -16284,6 +16511,64 @@ export interface components {
             /** Prefetch Chunks */
             prefetch_chunks: number;
         };
+        /**
+         * PlaybackFirstPlayConfigIn
+         * @description v2.60.0: 首播秒开 / 增量 MediaInfo 预探测配置写入模型（交由 normalize_playback_first_play_config 严格校验转 400）。
+         */
+        PlaybackFirstPlayConfigIn: {
+            /**
+             * Delay Seconds
+             * @description 入库刷新后延迟等待秒数（0-120）
+             */
+            delay_seconds?: unknown;
+            /**
+             * Interval 115 Seconds
+             * @description 115 盘串行预探测最小间隔秒数（3-30）
+             */
+            interval_115_seconds?: unknown;
+            /**
+             * Interval Other Seconds
+             * @description 其他网盘串行预探测最小间隔秒数（2-30）
+             */
+            interval_other_seconds?: unknown;
+            /**
+             * Max Batch Items
+             * @description 单批最多预探测条数（1-30）
+             */
+            max_batch_items?: unknown;
+            /**
+             * Max Changed Strm Trigger
+             * @description 单次最多允许多少条变更 .strm 触发自动预探测（1-500）
+             */
+            max_changed_strm_trigger?: unknown;
+            /**
+             * Mediainfo Preprobe Enabled
+             * @description 是否启用新入库 .strm 自动增量 MediaInfo 预探测
+             */
+            mediainfo_preprobe_enabled?: unknown;
+            /**
+             * Write Sidecar Json
+             * @description 预探测成功后是否零额外流量顺手落盘 *-mediainfo.json
+             */
+            write_sidecar_json?: unknown;
+        };
+        /** PlaybackFirstPlayConfigOut */
+        PlaybackFirstPlayConfigOut: {
+            /** Delay Seconds */
+            delay_seconds: number;
+            /** Interval 115 Seconds */
+            interval_115_seconds: number;
+            /** Interval Other Seconds */
+            interval_other_seconds: number;
+            /** Max Batch Items */
+            max_batch_items: number;
+            /** Max Changed Strm Trigger */
+            max_changed_strm_trigger: number;
+            /** Mediainfo Preprobe Enabled */
+            mediainfo_preprobe_enabled: boolean;
+            /** Write Sidecar Json */
+            write_sidecar_json: boolean;
+        };
         /** PlaybackHotItemOut */
         PlaybackHotItemOut: {
             /** Avg Ms */
@@ -16744,6 +17029,13 @@ export interface components {
         };
         /** ProxyTargetIn */
         ProxyTargetIn: {
+            /** Bypass Cidrs */
+            bypass_cidrs?: string[];
+            /**
+             * Bypass Intranet
+             * @default false
+             */
+            bypass_intranet: boolean;
             /**
              * Enabled
              * @default true
@@ -16780,6 +17072,13 @@ export interface components {
         };
         /** ProxyTargetOut */
         ProxyTargetOut: {
+            /** Bypass Cidrs */
+            bypass_cidrs?: string[];
+            /**
+             * Bypass Intranet
+             * @default false
+             */
+            bypass_intranet: boolean;
             /**
              * Enabled
              * @default true
@@ -16905,6 +17204,18 @@ export interface components {
             mode: "record_only" | "record_and_media" | "thorough";
             /** Record Ids */
             record_ids?: string[];
+        };
+        /** RedundantAccountSettingsIn */
+        RedundantAccountSettingsIn: {
+            /** Accounts */
+            accounts?: {
+                [key: string]: string;
+            };
+            /**
+             * Custom Enabled
+             * @default false
+             */
+            custom_enabled: boolean;
         };
         /** RedundantPurgeIn */
         RedundantPurgeIn: {
@@ -17811,6 +18122,305 @@ export interface components {
              */
             tmdb_qps: number;
         };
+        /** StrmScrapeAiApplyIn */
+        StrmScrapeAiApplyIn: {
+            /** Approvals */
+            approvals: components["schemas"]["StrmScrapeAiApprovalIn"][];
+            /**
+             * Concurrency
+             * @default 3
+             */
+            concurrency: number;
+            /**
+             * Download Episode Thumbs
+             * @default false
+             */
+            download_episode_thumbs: boolean;
+            /**
+             * Download Images
+             * @default true
+             */
+            download_images: boolean;
+            /** Missed Item Ids */
+            missed_item_ids?: number[];
+            /**
+             * Notify Emby
+             * @default true
+             */
+            notify_emby: boolean;
+            /**
+             * Start Scrape
+             * @default true
+             */
+            start_scrape: boolean;
+            /**
+             * Tmdb Qps
+             * @default 5
+             */
+            tmdb_qps: number;
+        };
+        /** StrmScrapeAiApplyOut */
+        StrmScrapeAiApplyOut: {
+            /**
+             * Applied Items
+             * @default 0
+             */
+            applied_items: number;
+            /**
+             * Applied Works
+             * @default 0
+             */
+            applied_works: number;
+            /**
+             * Deferred Rescrape
+             * @default false
+             */
+            deferred_rescrape: boolean;
+            /** Item Ids */
+            item_ids?: number[];
+            /**
+             * Marked Missed
+             * @default 0
+             */
+            marked_missed: number;
+            /**
+             * Message
+             * @default
+             */
+            message: string;
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Scrape */
+            scrape?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Skipped Locked
+             * @default 0
+             */
+            skipped_locked: number;
+        };
+        /** StrmScrapeAiApprovalIn */
+        StrmScrapeAiApprovalIn: {
+            /** Item Ids */
+            item_ids: number[];
+            /**
+             * Lock
+             * @default true
+             */
+            lock: boolean;
+            /**
+             * Media Type
+             * @enum {string}
+             */
+            media_type: "movie" | "tv";
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Source
+             * @default ai_hit
+             * @enum {string}
+             */
+            source: "ai_hit" | "tmdb_hit" | "ai" | "tmdb";
+            /** Title */
+            title?: string | null;
+            /** Tmdb Id */
+            tmdb_id: number;
+            /** Year */
+            year?: number | null;
+        };
+        /** StrmScrapeAiPreviewIn */
+        StrmScrapeAiPreviewIn: {
+            /** Dir Prefix */
+            dir_prefix?: string | null;
+            /** Item Ids */
+            item_ids?: number[] | null;
+            /**
+             * Max Works
+             * @default 10
+             */
+            max_works: number;
+            /**
+             * Only Missing Nfo
+             * @default false
+             */
+            only_missing_nfo: boolean;
+            /** Q */
+            q?: string | null;
+            /** Statuses */
+            statuses?: ("pending" | "scraped" | "failed" | "doubt")[] | null;
+        };
+        /** StrmScrapeAiPreviewOut */
+        StrmScrapeAiPreviewOut: {
+            /**
+             * Ai Configured
+             * @default true
+             */
+            ai_configured: boolean;
+            /**
+             * Ai Hit Works
+             * @default 0
+             */
+            ai_hit_works: number;
+            /**
+             * Ai Model
+             * @default
+             */
+            ai_model: string;
+            /**
+             * Elapsed Ms
+             * @default 0
+             */
+            elapsed_ms: number;
+            /** Items */
+            items?: components["schemas"]["StrmScrapeAiPreviewWorkOut"][];
+            /**
+             * Matched Works
+             * @default 0
+             */
+            matched_works: number;
+            /**
+             * Message
+             * @default
+             */
+            message: string;
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /**
+             * Skipped Locked
+             * @default 0
+             */
+            skipped_locked: number;
+            /**
+             * Tmdb Hit Works
+             * @default 0
+             */
+            tmdb_hit_works: number;
+            /**
+             * Total Items
+             * @default 0
+             */
+            total_items: number;
+            /**
+             * Total Works
+             * @default 0
+             */
+            total_works: number;
+            /**
+             * Truncated Works
+             * @default 0
+             */
+            truncated_works: number;
+            /**
+             * Unmatched Works
+             * @default 0
+             */
+            unmatched_works: number;
+        };
+        /** StrmScrapeAiPreviewWorkOut */
+        StrmScrapeAiPreviewWorkOut: {
+            /**
+             * Ai Status
+             * @default ai_miss
+             * @enum {string}
+             */
+            ai_status: "ai_hit" | "tmdb_hit" | "ai_miss";
+            /**
+             * Confidence
+             * @default 0
+             */
+            confidence: number;
+            /**
+             * Current Error
+             * @default
+             */
+            current_error: string;
+            /** Current Status */
+            current_status: string;
+            /**
+             * Default Approved
+             * @default false
+             */
+            default_approved: boolean;
+            /** Dir Rel */
+            dir_rel: string;
+            /**
+             * Elapsed Ms
+             * @default 0
+             */
+            elapsed_ms: number;
+            /** File Name */
+            file_name: string;
+            /**
+             * Item Count
+             * @default 0
+             */
+            item_count: number;
+            /** Item Ids */
+            item_ids?: number[];
+            /** Media Type */
+            media_type?: string | null;
+            /** Poster Path */
+            poster_path?: string | null;
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
+            /** Rel Path */
+            rel_path: string;
+            /** Sample Item Id */
+            sample_item_id: number;
+            /**
+             * Stage
+             * @default none
+             */
+            stage: string;
+            /** Title */
+            title?: string | null;
+            /** Tmdb Id */
+            tmdb_id?: number | null;
+            /**
+             * Verified
+             * @default false
+             */
+            verified: boolean;
+            /** Work Key */
+            work_key: string;
+            /** Year */
+            year?: number | null;
+        };
+        /** StrmScrapeBatchLockIn */
+        StrmScrapeBatchLockIn: {
+            /** Item Ids */
+            item_ids: number[];
+            /** Locked */
+            locked: boolean;
+        };
+        /** StrmScrapeBatchLockOut */
+        StrmScrapeBatchLockOut: {
+            /**
+             * Locked
+             * @default false
+             */
+            locked: boolean;
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /**
+             * Updated
+             * @default 0
+             */
+            updated: number;
+        };
         /** StrmScrapeCleanOrphansIn */
         StrmScrapeCleanOrphansIn: {
             /** Rel Paths */
@@ -17831,6 +18441,10 @@ export interface components {
         };
         /** StrmScrapeItemOut */
         StrmScrapeItemOut: {
+            /** Applied Count */
+            applied_count?: number | null;
+            /** Deferred Rescrape */
+            deferred_rescrape?: boolean | null;
             /** Dir Rel */
             dir_rel: string;
             /** Episode */
@@ -17851,6 +18465,8 @@ export interface components {
             has_poster: boolean;
             /** Id */
             id: number;
+            /** Identify Source */
+            identify_source?: string | null;
             /**
              * Locked
              * @default false
@@ -18033,6 +18649,11 @@ export interface components {
         /** StrmScrapeRematchIn */
         StrmScrapeRematchIn: {
             /**
+             * Apply To Dir
+             * @default false
+             */
+            apply_to_dir: boolean;
+            /**
              * Download Images
              * @default true
              */
@@ -18101,6 +18722,20 @@ export interface components {
              */
             mode: "missing_only" | "overwrite";
             /**
+             * Notify Emby
+             * @default true
+             */
+            notify_emby: boolean;
+            /**
+             * Only Missing Nfo
+             * @default false
+             */
+            only_missing_nfo: boolean;
+            /** Q */
+            q?: string | null;
+            /** Statuses */
+            statuses?: ("pending" | "scraped" | "failed" | "doubt")[] | null;
+            /**
              * Tmdb Qps
              * @default 5
              */
@@ -18108,6 +18743,11 @@ export interface components {
         };
         /** StrmScrapeSummaryOut */
         StrmScrapeSummaryOut: {
+            /**
+             * Ai Fallback
+             * @default 0
+             */
+            ai_fallback: number;
             /**
              * Doubt
              * @default 0
@@ -24743,6 +25383,41 @@ export interface operations {
             };
         };
     };
+    post_account_protocol_diagnostic_api_drive_accounts__account_id__protocol_diagnostic_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DriveProtocolDiagnosticIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DriveProtocolDiagnosticOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_account_references_api_drive_accounts__account_id__references_get: {
         parameters: {
             query?: never;
@@ -28519,6 +29194,59 @@ export interface operations {
             };
         };
     };
+    get_redundant_settings_endpoint_api_monitor_organize_redundant_settings_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    update_redundant_settings_endpoint_api_monitor_organize_redundant_settings_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RedundantAccountSettingsIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_redundant_stats_endpoint_api_monitor_organize_redundant_stats_get: {
         parameters: {
             query?: never;
@@ -30857,6 +31585,7 @@ export interface operations {
             query?: {
                 account_name?: string;
                 group_by?: "item" | "work";
+                identify_source?: "all" | "ai" | "ai_hit" | "ai_miss" | "tmdb" | "rule" | "manual";
                 page?: number;
                 page_size?: number;
                 q?: string;
@@ -31160,6 +31889,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PlaybackStatsOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_first_play_config_api_playback_first_play_config_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlaybackFirstPlayConfigOut"];
+                };
+            };
+        };
+    };
+    put_first_play_config_api_playback_first_play_config_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PlaybackFirstPlayConfigIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlaybackFirstPlayConfigOut"];
                 };
             };
             /** @description Validation Error */
@@ -32723,6 +33505,65 @@ export interface operations {
             };
         };
     };
+    get_drama_quality_policy_settings_api_settings_drama_quality_policy_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    put_drama_quality_policy_settings_api_settings_drama_quality_policy_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     post_admin_api_setup_admin_post: {
         parameters: {
             query?: never;
@@ -32776,6 +33617,72 @@ export interface operations {
             };
         };
     };
+    post_ai_apply_api_strm_scrape_ai_apply_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StrmScrapeAiApplyIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StrmScrapeAiApplyOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_ai_preview_api_strm_scrape_ai_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StrmScrapeAiPreviewIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StrmScrapeAiPreviewOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_scrape_dirs_api_strm_scrape_dirs_get: {
         parameters: {
             query?: never;
@@ -32800,6 +33707,8 @@ export interface operations {
         parameters: {
             query?: {
                 dir_prefix?: string | null;
+                identify_source?: string | null;
+                locked?: boolean | null;
                 media_type?: string | null;
                 only_missing_nfo?: boolean;
                 page?: number;
@@ -32908,6 +33817,7 @@ export interface operations {
             query?: {
                 download_episode_thumbs?: boolean;
                 download_images?: boolean;
+                notify_emby?: boolean;
             };
             header?: never;
             path: {
@@ -32924,6 +33834,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StrmScrapeItemOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_batch_lock_items_api_strm_scrape_items_batch_lock_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StrmScrapeBatchLockIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StrmScrapeBatchLockOut"];
                 };
             };
             /** @description Validation Error */
@@ -35557,6 +36500,37 @@ export interface operations {
         };
     };
     post_task_plan_transfer_api_tasks__task_id__plan_transfer_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                task_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_flush_pending_quality_wait_api_tasks__task_id__quality_flush_pending_post: {
         parameters: {
             query?: never;
             header?: never;

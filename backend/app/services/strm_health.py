@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -12,13 +13,38 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.dl302_setting import DL302Setting
-from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.services import operation_logs
 from app.services.dl302_settings import load_dl302_config
-from app.services.dl302_strm import rebuild_dl302_strm
+from app.services.dl302_strm import is_cloudautostrm_owned_strm_url, rebuild_dl302_strm
 
 logger = logging.getLogger(__name__)
+
+
+_IGNORED_DIR_NAMES = frozenset({"_artifacts-backup"})
+
+
+def _iter_active_strm_files(root: Path, *, max_limit: int) -> list[Path]:
+    """遍历有效 STRM 文件，自动跳过 `.trash/`、`_artifacts-backup/`、所有隐藏目录及软链。"""
+    collected: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if not d.startswith(".")
+            and d.lower() not in _IGNORED_DIR_NAMES
+            and not (Path(dirpath) / d).is_symlink()
+        )
+        for fname in sorted(filenames):
+            if not fname.lower().endswith(".strm") or fname.startswith("."):
+                continue
+            cand = Path(dirpath) / fname
+            if cand.is_symlink():
+                continue
+            collected.append(cand)
+            if len(collected) >= max_limit:
+                return collected
+    return collected
 
 
 def _extract_media_rel_from_url(raw_url: str) -> str:
@@ -92,9 +118,12 @@ def run_strm_health_check(
         if len(batch) < batch_size:
             break
 
-    strm_files = sorted(root.rglob("*.strm"))[: max(1, min(5000, int(limit)))]
+    max_limit = max(1, min(5000, int(limit)))
+    prefix_url = str(cfg.get("strm_prefix_url") or "").strip()
+    strm_files = _iter_active_strm_files(root, max_limit=max_limit)
     checked = 0
     healthy = 0
+    skipped_external = 0
     broken_items: list[dict[str, Any]] = []
 
     for sf in strm_files:
@@ -116,6 +145,12 @@ def run_strm_health_check(
             broken_items.append({"rel_path": rel, "strm_path": rel, "url": target_url[:200], "reason": "非法目标 URL"})
             continue
 
+        # 仅对本系统 /dl2/（或历史 /dl/）归属的 .strm 做本地网盘缓存核对，避免误报共存 OpenList/CD2 等外部工具文件
+        if not is_cloudautostrm_owned_strm_url(target_url, prefix_url=prefix_url):
+            skipped_external += 1
+            healthy += 1
+            continue
+
         url_path = _extract_media_rel_from_url(target_url)
         fname = url_path.rsplit("/", 1)[-1].lower() if url_path else ""
         if use_cache_check and fname and fname not in cached_names:
@@ -124,7 +159,7 @@ def run_strm_health_check(
                     "rel_path": rel,
                     "strm_path": rel,
                     "url": target_url[:200],
-                    "reason": "lsdir 缓存中未找到对应网盘文件（可能已删除或缓存过期）",
+                    "reason": "网盘目录缓存中未找到对应文件（可能已在网盘删除或尚未刷新缓存）",
                 }
             )
             continue
@@ -164,15 +199,18 @@ def run_strm_health_check(
             heal_result = {"ok": False, "message": str(exc)}
 
     status = "success" if not broken_items else ("partial" if healed else "failed")
+    ext_note = f"（已跳过 {skipped_external} 个外部工具 .strm）" if skipped_external > 0 else ""
     msg = (
-        f"STRM 巡检完成：共检查 {checked} 个，正常 {healthy} 个，异常 {len(broken_items)} 个"
-        + ("（已触发自动重建自愈）" if healed else "")
+        f"STRM 坏链检查完成：共检查 {checked} 个，正常 {healthy} 个，异常 {len(broken_items)} 个"
+        + ext_note
+        + ("（已触发重建修复）" if healed else "")
     )
     out = {
         "ok": True,
         "strm_root": str(root),
         "checked": checked,
         "healthy": healthy,
+        "skipped_external": skipped_external,
         "broken": len(broken_items),
         "broken_items": broken_items[:100],
         "healed": healed,

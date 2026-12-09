@@ -89,7 +89,13 @@ class TaskHandlerMixin:
             chat_id,
             task_detail_message(item),
             message_id=message_id,
-            reply_markup=task_detail_keyboard(task_id, bool(item.get("enabled")), back_page=back_page, task_type=task_type),
+            reply_markup=task_detail_keyboard(
+                task_id,
+                bool(item.get("enabled")),
+                back_page=back_page,
+                task_type=task_type,
+                pending_wait_count=int(item.get("pending_wait_count") or 0),
+            ),
         )
         save_session_data(
             db,
@@ -708,6 +714,59 @@ class TaskHandlerMixin:
         elif action == "run":
             task_id = int(parts[1])
             self._run_async(chat_id, message_id, f"任务 #{task_id} 执行中...", lambda adb: self._actions(adb).run_task(task_id), "任务执行完成")
+        elif action == "qflush":
+            if len(parts) < 2 or not str(parts[1]).isdigit():
+                raise ValueError("任务编号无效")
+            task_id = int(parts[1])
+            is_detail_scene = str(session.scene or "") == "task_detail" and int(ctx.get("task_id") or 0) == task_id
+            back_page = int(ctx.get("page") or 1)
+            task_type = str(ctx.get("task_type") or "") or None
+            if is_detail_scene:
+                self._edit_or_send(
+                    chat_id,
+                    f"⏳ 任务 #{task_id} 正在立刻转存挂起集数，请稍候...",
+                    message_id=message_id,
+                    reply_markup=keyboard([[button("📌 返回任务详情", "tsk", "detail", task_id), button("🏠 首页", "home")]]),
+                )
+            else:
+                self._send(
+                    chat_id,
+                    f"⏳ 任务 #{task_id} 正在立刻转存挂起集数，完成后将发送结果...",
+                    reply_markup=keyboard([[button("📌 查看任务详情", "tsk", "detail", task_id), button("🏠 首页", "home")]]),
+                )
+
+            def _qflush_worker() -> None:
+                with self._open_session() as adb:
+                    try:
+                        result = self._actions(adb).flush_pending_quality_wait(task_id)
+                        ok = bool(result.get("ok"))
+                        msg = str(result.get("message") or ("已立刻转存" if ok else "立刻转存失败"))
+                        icon = "✅" if ok else "❌"
+                        self._send(
+                            chat_id,
+                            f"{icon} 任务 #{task_id} 立刻转存结果\n{msg}",
+                            reply_markup=keyboard([[button("📌 查看任务详情", "tsk", "detail", task_id), button("🏠 首页", "home")]]),
+                        )
+                        if is_detail_scene:
+                            self._show_task_detail(
+                                adb,
+                                chat_id,
+                                task_id,
+                                message_id=message_id,
+                                back_page=back_page,
+                                task_type=task_type,
+                            )
+                    except Exception as exc:
+                        logger.warning("telegram qflush worker failed task_id=%s err=%s", task_id, exc)
+                        self._send(
+                            chat_id,
+                            f"❌ 任务 #{task_id} 立刻转存失败\n{exc}",
+                            reply_markup=keyboard([[button("📌 查看任务详情", "tsk", "detail", task_id), button("🏠 首页", "home")]]),
+                        )
+
+            from app.services.background_jobs import background_job_manager
+
+            background_job_manager.submit_ephemeral(_qflush_worker, name=f"tg-qflush-{task_id}")
         elif action == "toggle":
             item = self._actions(db).toggle_task(int(parts[1]))
             self._show_task_detail(

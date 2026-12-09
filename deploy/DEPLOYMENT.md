@@ -1,16 +1,45 @@
 # cloudautostrm 容器镜像打包与生产部署工作文档
 
-> 适用版本：**cloudautostrm v2.57.5（多网盘新增首扫伪绿根治 + 审计 R1 `F-M01`–`F-M04` 全量闭环 + 123 云盘 >500 项大目录翻页截断根治 + 外部 `/strm` 防误删纵深守卫 STAGING-B1/B2 + 新建网盘保存前实时选目录 + 文件管理按名称/时间排序与移动端排版修复；零新迁移，Alembic Schema Head：`20261208_mysql_dedup_unique_indexes`，OpenAPI 503 路由，吞错基线 `0/0`，6 道静态与 LF 门禁全 `0`，PWA `sw.js` `v2.57.5`，SQLite / MySQL 8.0 双数据库兼容）**  
+> 适用版本：**cloudautostrm v2.60.0（STRM 全平台客户端首播秒开优化〔自动增量 MediaInfo 预探测 + `:8097` 反代默认 `auto` 深度升级 + 302 `no-store` / 片头缓存三层协同〕+ 按云盘账号自定义整理冗余区目录 + 三波次轻量开机编排与 4 大守护防锁退；零新迁移，Alembic Schema Head：`20261208_mysql_dedup_unique_indexes`，OpenAPI 511 路由，吞错基线 `0/0`，5 道后端静态门禁全 `0`，PWA `sw.js` `v2.60.0-r1`，SQLite / MySQL 8.0 双数据库兼容）**  
 > 镜像架构：`linux/amd64`、`linux/arm64`（100% 纯 Python FastAPI 控制面 :8000 + 独立播放数据面 :8001 + Nginx 三进程物理隔离，支持 `DUAL_PROCESS_PLAYBACK=0` 退回低内存单进程，内置 `telethon==1.38.1` 与 `watchdog==6.0.0`；支持 `docker build --target test` 跑全量测试）  
-> 提示：配置 `StrmPrefixURL` 时请指向 Nginx `WEB_PORT`（如 `http://<宿主机IP>:5115` 或宿主机映射端口 `5116`）；可选纯 Python 播放器反代 302 插件默认关闭（`REVERSE_PROXY_302_ENABLED=0` 零开销），需对接 Emby/Jellyfin 透明反代时可设 `REVERSE_PROXY_302_ENABLED=1` 并在「反代设置」配置目标。  
+> 提示：配置 `StrmPrefixURL` 时请指向 Nginx `WEB_PORT`（如 `http://<宿主机IP>:5115` 或宿主机映射端口 `5116`）；可选纯 Python 播放器反代 302 插件默认采用 **`REVERSE_PROXY_302_ENABLED=auto`**（零目标零开销，在「反代设置」添加有效 Emby/Jellyfin 目标后即自动热启监听 `:8097`；设 `0` 可强制关闭）。  
 > 时间与发布门禁约定：全站时间**一律 UTC 存储、`Z` 后缀输出、前端统一使用 `parseServerDate()` 解析**；发布前必跑 `sh scripts/run_tests.sh`（自动初始化独立临时 `APP_DATA_DIR` + `alembic upgrade head`，串联 `pytest -q`、`check_static_f823.py`、`check_error_catalog.py`、`check_cross_module_calls.py`、`check_swallow.py --baseline`、`check_architecture_bounds.py` 与 `pnpm build`）。  
 > 完整版本变更记录请参见同目录 **`CHANGELOG.md`**（源码内同步维护于 `fork-full/CHANGELOG.md`）。  
-> **当前发布节奏与路线图**：`v2.57.5` 正式补丁发布（在 `v2.57.4` 基础上闭环审计 R1 `F-M01`–`F-M04` 并根治多网盘新增首扫伪绿，经 Priority 1 严格 4-Job Linux + MySQL 8.0 CI 全绿后打 `v2.57.5` Tag 触发多架构 GHCR 构建并同步部署生产 NAS）；后续按工作区 `待改清单.md` 推进 Priority 2 / Priority 3（瘦身与按需拆解）。  
+> **当前发布节奏与路线图**：`v2.60.0` 在 `v2.59.0` 基础上交付 STRM 全平台首播秒开优化（自动增量 MediaInfo 预探测 + `:8097` 反代深度升级 + 3 层片头缓存）、按云盘账号自定义整理冗余区目录、三波次轻量开机编排与 4 大常驻守护防 SQLite 锁退出（零新迁移、100% 向后兼容），通过 5 道后端静态门禁全 `0`、隔离库全量回归与前端 `511` 路由零漂移构建；后续按工作区 `待改清单.md` 推进。  
 > **生产宿主机部署规范**：在生产 NAS / 宿主机执行构建与部署时，请将全部编排文件与卷隔离在独立应用部署目录（如 `<DEPLOY_DIR>`）内，严禁覆盖 `data/`（线上数据库 `app.db` 与 `secrets.json`）或在仓库/脚本中落盘明文密码。
 
 ---
 
-## 0. 最新版本变更摘要（v2.57.5 / v2.57.4 / v2.57.3 / v2.57.2 / v2.57.1 / v2.57.0 / v2.56.1 / v2.56.0 / v2.55.0 / v2.54.0 ...）
+## 0. 最新版本变更摘要（v2.60.0 / v2.59.0 / v2.58.3 / v2.58.2 / v2.58.1 / v2.58.0 / v2.57.5 / v2.57.4 / v2.57.3 / v2.57.2 / v2.57.1 / v2.57.0 ...）
+
+- **v2.60.0 STRM 全平台客户端首播秒开优化 + 按云盘账号自定义整理冗余区目录 + 三波次轻量开机编排与 4 大守护防锁退 + 前端清理与操作日志动态映射（零新迁移，Alembic Head `20261208_mysql_dedup_unique_indexes`，OpenAPI 511 路由〔新增 `GET/PUT /api/monitor-organize/redundant/settings`、`GET/PUT /api/playback/first-play-config`〕，吞错基线 `0/0`，5 道后端静态门禁全 `0`，PWA `sw.js` `v2.60.0-r1`）**：
+  - **STRM 全平台客户端首播秒开优化**：新增 Emby + Jellyfin 双兼容自动增量 MediaInfo 预探测（接入 `PostIngestPipeline` 与 115 实时增量口，按变更父目录局部检索防跨剧投毒，受 `<=50` 触发上限/单批 `<=15`/115 `>=3s`/其他 `>=2s` 单并发避让护栏控制，零额外流量顺手落盘 `*-mediainfo.json`）；`:8097` 反代默认 `REVERSE_PROXY_302_ENABLED=auto`（配目标即热启、零目标零开销，同步对齐 `deploy/` 模板），新增 `bypass_intranet`（默认关闭内外网统一 302）/ `bypass_cidrs`、按 Token 隔离的 0-RTT `PlaybackInfo` 热缓存、WebSocket 透传、浏览器 CORS/Mixed Content 单跳代理兜底（透传客户端 UA）与 115 真实流 UA 记忆抢跑；全端 `/dl2/`、`:8097`、`/dav/` 统一 `302 Found` + `Cache-Control: no-store`、Nginx `32k` 头缓冲、`playback_accel` `(drive_key, fid, file_size)` 3 层片头缓存与双进程 `accel_only` 轻失效，控制面 `GET /api/playback/stream-cache-stats` 实时聚合 `:8001` 片头命中率与 `:8097` 指标并在 302 设置页完整展示与可配；
+  - **按云盘账号自定义整理冗余区目录与前端清理**：新增 `GET/PUT /api/monitor-organize/redundant/settings`（默认关闭零影响、防路径重叠与冲突 Fail-Closed，四方联动 `drive_trash`/`library_dedup`/`library_episode_dedup`/`backup_restore` 及前端 `RedundantSection`/`OrganizeTasksSection`）；零迁移清理 7 份前端确认 0 引用废弃组件并补齐操作日志动态模块映射；
+  - **三波次轻量开机编排器与 4 大守护防锁退**：新增 `services/startup_sequencer.py`（Wave 0 迁移/脏锁清理即 `yield` → Wave 1 T+3~8s 轻守护与 APScheduler → Wave 2 T+20~45s 重写库恢复，支持 `RLock` 防重入与 `queued` 0ms 取消；仅 `<20s` 短间隔延迟首发），加固 4 大常驻守护冷启 SQLite 锁重试、TG 个人号指数退避防 FloodWait、反代仅无运行监听暂态读库错指数退避自愈及停机立即 `break`。
+
+- **v2.59.0 追剧 / 电影高画质延迟等待窗口 + 四道安全护栏自动洗版升级 + 10 盘先落地校验再安全回收 + 全栈 UI / 通知 / TG Bot「⚡ 立刻转存」闭环（零新迁移，Alembic Head `20261208_mysql_dedup_unique_indexes`，OpenAPI 509 路由〔新增 `GET/PUT /api/settings/drama-quality-policy`、`POST /api/tasks/{task_id}/quality/flush-pending`〕，吞错基线 `0/0`，5 道后端静态门禁全 `0`，15 套隔离库回归 `129 passed`，PWA `sw.js` `v2.59.0`）**：
+  - **画质策略引擎与黄金观影等待窗口**：新增 `drama_quality_policy.py`（统一分辨率/HDR·DV/两层防误杀枪版解析、全局 `scope` → `tv`/`movie`/`anime`/`variety` 四档 → 单任务覆盖三层继承、`min(first_seen + wait_max_hours, 当天本地 wait_cutoff_time)` 等待窗口与 `quality_state` TTL 自动裁剪），同步接入 `backup_restore` 声明式白名单与零长 DB 会话立刻转存接口；
+  - **四道洗版安全护栏与 10 盘安全回收**：`library_episode_dedup.collect_library_existing_episodes_detailed()` 零外网 API 汇总库内画质/体积元数据；实施封顶 Cutoff、冷却期、近期入库时间窗与防假 4K/无分辨率旧片保护四道护栏；洗版先落地校验新文件、防自删与同名延迟改名、暂存目录分流、跨账号隔离，并前置阻断迅雷/光鸭物理强删，其余 8 盘统一走 `drive_trash` 软删/回收站并即时同步本地 STRM 与缓存新鲜度；自动搜源支持等待/未达封顶任务 2–2.5h 复查与 12h 慢速冷却；
+  - **Web UI、通知与 TG Bot 闭环**：在「系统设置 → 识别与命名中心 → 4. 画质等待与洗版」落地全局+四分档+折叠护栏面板，新建/编辑追剧任务弹窗新增默认折叠「画质策略覆盖」并完整保留后端 `extra` 运行态键；任务卡片/列表/预演弹窗展示等待高画质/已洗版胶囊、洗版旧→新与拦截徽标及受 `TASK_RUN` 保护的「立刻转存」按钮；`task_notify` 汇总洗版升级明细与等待数量，TG Bot 任务详情卡与等待通知附带鉴权「⚡ 立刻转存」回调按钮复用 `flush_pending_quality_wait` 返回真实结果。
+
+- **v2.58.3 网站与 TG 机器人接入交流群 `@cloudautostrm` + 重启启动通知 + NFO 补全后通知 Emby 局部刷新 + 增量审计 P0/P1/P2 全量加固（零新迁移，Alembic Head `20261208_mysql_dedup_unique_indexes`，OpenAPI 507 路由，吞错基线 `0/0`，5 道后端静态门禁全 `0`，`schemas -> services = 0`，15 套隔离库回归 `150 passed`，PWA `sw.js` `v2.58.3-r2`）**：
+  - **网站与 TG 机器人交流群**：`version.py` 统一维护 `https://t.me/cloudautostrm` / `@cloudautostrm`（支持 `APP_TELEGRAM_GROUP_URL` 严格 `urlparse` 校验覆盖或 `none` 关闭）并随 `/api/health` 下发；Web 顶栏快捷入口、用户下拉菜单与登录页底部均动态读取 `/api/health` 经 `safeExternalHttpUrl` 安全渲染（初始置空消短闪）；TG 机器人重启初始化完成后向管理员发送带 HTML 转义 **`💬 TG 交流群: @cloudautostrm`** 尾注的启动就绪消息（状态锁防代理变更重复刷屏、失败有限退避重试），并在 `/start` `/menu` 同步附带；
+  - **NFO 补全自动通知 Emby 局部刷新 + 增量审计 P0/P0-R/P1/P2 全量闭环**：NFO 补全、单条重刮、同剧重匹配与 AI 同意落盘统一支持「通知 Emby 刷新」开关（100 目录分批入队、`min_depth_offset=2` 绝不上卷账号顶层、`want_strm=False` 跳过全表死链巡检）；TMDB 429/5xx/熔断/刷新锁忙与真 404 彻底区分防误清 `tmdb_id`；`ai-preview`/`ai-apply`/`_apply_outcomes_to_db` 全链守住 `locked=True` 保护、LLM 零长 DB 会话、并发限流与 `deferred_rescrape=True` 反伪绿；抽取共享 `isolated_short_session` 与 `sqlite_session_holds_write_lock` 彻底根治缓存写锁污染与 SQLite 同线程自死锁；AI 熔断器加锁、轻量单次详情核验与候选白名单防幻觉；前端 `StrmScrapeSection`/`StrmScrapeAiPreviewModal`/`OrganizeRecordsPage` 收口所见即所操作禁用态、`canWrite` 写权限门禁、`reqSeq`+`AbortController`+`X-Silent-Toast` 防竞态双 Toast 与移动端换行，后端消除 `schemas -> services` 反向依赖与死 `LIKE` 条件。
+
+- **v2.58.2 STRM 刮削两步式「AI 兜底预览 → 勾选同意并补全」+「整理记录 / STRM 刮削」识别来源标签与「仅看 AI 兜底」筛选（零新迁移，Alembic Head `20261208_mysql_dedup_unique_indexes`，OpenAPI 507 路由〔新增 `POST /api/strm-scrape/ai-preview`、`POST /api/strm-scrape/ai-apply`〕，吞错基线 `0/0`，5 道后端静态门禁全 `0`，目标隔离库回归 `86 passed`，PWA `sw.js` `v2.58.2`）**：
+  - **两步式 AI 兜底预览与确认补全**：新增 `POST /api/strm-scrape/ai-preview`（`require_permissions_scoped` 零长 DB 会话、按作品合并每剧仅调 1 次 AI、单批上限 5/10/20 部、纯只读零写入）与 `POST /api/strm-scrape/ai-apply`（仅落盘用户明确勾选同意的作品并自动排队写 NFO 与海报、支持写入后自动锁定）；同步增强 AI 输出双语 `search_queries` + TMDB 别名表二次交叉核验，前端新增居中毛玻璃弹窗 `StrmScrapeAiPreviewModal.vue` 展示本批战绩汇总与逐部对照表；
+  - **「整理记录」与「STRM 刮削」来源标签与「仅看 AI 兜底」筛选**：两页统一展示 `规则` / `TMDB` / `AI 救回` / `AI 未命中` / `手动` 来源徽章，并支持「仅看 AI 兜底」一键筛选（零数据库迁移，STRM 刮削经 `metadata_json` 持久保留粘性来源标记，来源筛选视图未勾选时禁点主刮削按钮防退化全库）。
+
+- **v2.58.1 STRM 刮削失效 404 TMDB ID 自动回退按片名重搜 + 刮削列表一键批量锁定/解锁（零新迁移，Alembic Head `20261208_mysql_dedup_unique_indexes`，OpenAPI 505 路由〔新增 `POST /api/strm-scrape/items/batch-lock`〕，吞错基线 `0/0`，5 道后端静态门禁全 `0`，目标隔离库回归 `84 passed`，PWA `sw.js` `v2.58.1`）**：
+  - **失效 / 已删除 404 TMDB ID 自动回退重搜与报错拆分**：`identify._apply_locked_tmdb_id()` 精准区分未配置、临时网络异常与确认 404，对目录显式 `[tmdb=...]` 或本地 `.nfo` 中已失效的旧 TMDB ID 自动放弃硬锁并回退按片名+年份检索；`batch_engine.process_work_group()` 与 `_scrape_single()` 对未锁定条目按作品组仅重搜 1 次并覆盖更新旧 NFO，无法恢复时清空死 ID 转 `doubt` 提示手动重匹配，对已锁定条目严格保护原 ID 不覆写，并将「TMDB 未配置」与「ID 404 无效/已删除」彻底拆清报错文案；
+  - **刮削列表一键「批量锁定 / 批量解锁」**：新增 `POST /api/strm-scrape/items/batch-lock`（`TASK_WRITE`、`1–500` 条正整数严格校验防空参数全表误改、单 SQL 批量更新并登记审计日志 `strm_scrape.items.batch_lock`），前端勾选批量条内置「批量锁定」「批量解锁」与毛玻璃悬停提示并补齐行级锁按钮说明。
+
+- **v2.58.0 多网盘 API 变动防护 Wave 1 + 两大核心巨石薄拆 + STRM 三方对账极简合一与口径对齐 + 元数据刮削「所见即所刮」定向补刮（零新迁移，Alembic Head `20261208_mysql_dedup_unique_indexes`，OpenAPI 504 路由〔新增 `POST /api/drive-accounts/{account_id}/protocol-diagnostic`〕，吞错基线 `0/0`，5 道后端静态门禁全 `0`，隔离库回归全绿，PWA `sw.js` `v2.58.0-r2`）**：
+  - **`API-1` 协议漂移感知与非空大目录归零断崖保护**：扩展 `DriveErrorKind.PROTOCOL_DRIFT`、`ProtocolDriftError` 与 `AccountHealthGatekeeper` 按 `(drive_type, channel)` 6h 合并告警并透出 `/api/diagnostics/status`；`extract_listing_items_strict` 严格区分合法空列表与缺核心键 Fail-Closed；`cliff_guard` 对原缓存 `>=10` 条突变为 0 条的目录自动冻结清空并在 `run_strm_sync` 强制 `prune_orphans=False`（`prune_downgraded_reason="cliff_drop_frozen"`），同时保留 `force_empty_overwrite=True` 人工放行口；
+  - **`API-2` 白名单骨架式一键脱敏协议诊断快照**：新增 `POST /api/drive-accounts/{account_id}/protocol-diagnostic`（`DRIVE_ACCOUNT_WRITE`、`*_scoped` 零长 DB 会话、先验账号合法性再扣 60s 冷却 `429`、`PRIORITY_BACKGROUND` 独立临时实例且合法保留生产账号旋转 `refresh_token` 持久化，仅导出接口路径骨架、JSON 结构类型与白名单状态码，绝不含 Cookie/Token/私网 IP/文件名/直链参数）及前端「协议诊断」毛玻璃弹窗（递增序号 + `AbortController` 切号防串味、局域网 HTTP 复制回退与下载）；
+  - **`API-3` OpenList 驱动变动哨兵 + `P3-1` 两大巨石薄拆**：新增 `.github/workflows/openlist-driver-sentinel.yml`（最小权限 `permissions: {}`、超时与并发护栏、全失败非零退出反伪绿、Markdown 转义与 `https://` Webhook 校验）定时巡检 OpenList 13 个网盘驱动目录提交动态；将 `drive_account_lsdir_scan._refresh_account_paths`（`1,110L → 101L`）与 `dl302_strm.run_strm_sync`（`1,117L → 201L`）按天然阶段薄拆至 `lsdir_engine/{cliff_guard,scan_checkpoint_state,wave_runner}.py` 与 `dl302_strm_parts/sync_stages.py`；
+  - **STRM 三方对账极简合一与路径口径对齐 + 性能解耦**：`three_way_reconcile.py` 对齐 `_safe_strm_path_parts()` 与 `collect_strm_safe_keys()` 根治路径口径冲突并消除 3w+ 冗余签名开销，外部未纳管 `.strm` 校验增加 `(rel_path, mtime_ns, size)` 进程内缓存，路由切 `require_permissions_scoped` 零长 DB 会话；修复 `strm_health.py` 自动跳过 `.trash/`、`_artifacts-backup/`、隐藏目录及非 `/dl2/` 外部 `.strm`；前端去掉冗余 5 按钮与套娃折叠，未实扫不提前亮绿 `0`、完整覆盖 `partial` 终态与 `AbortController` 防僵尸轮询，按钮大白话化并全量补齐毛玻璃悬停说明气泡（`核对缺漏` / `检查坏链` / `重建修复` / `导出 CSV`），高危清理补居中确认弹窗；
+  - **STRM 元数据刮削「所见即所刮」定向补刮 + 多选 + 同剧整目录重匹配 + TMDB 识别增强**：7 张 KPI 卡片可点击筛选（首次加载态防误触全盘重扫），支持「存疑 + 失败 / 仅缺 NFO / 已锁定」与 SQL 下推定向补刮（含空/非法状态 Fail-Closed、扁平电影/账号根/已锁定异作品防护、同步重匹配 NFO/海报去重与 `is_season_dir_name` 对齐）；增强 TMDB 识别支持冒号副标题降级检索、异语候选 `alternative_titles`/`translations` 别名表核验及季包压制目录清洗并继承父目录中文名；前端对「已锁定」视图未勾选时禁用主按钮防误触全库、`loadAll()` 递增序号防竞态、搜索按提交态同步、行级防连点并补全多选批量补刮与 100 条分页。
 
 - **v2.57.5 多网盘新增首扫伪绿根治 + 审计 R1 `F-M01`–`F-M04` 全量闭环（零新迁移，Alembic Head `20261208_mysql_dedup_unique_indexes`，OpenAPI 503 路由，吞错基线 `0/0`，6 道静态/LF 门禁全 `0`，PWA `sw.js` `v2.57.5`）**：
   - **多网盘新增首扫“伪绿”根治（`dl302_strm.py` + `Dl302StrmOpsPanel.vue` + `api/opsCenter.ts`）**：后端 `run_strm_sync` 显式捕获 `DriveAccountLsdirScanBusyError` 给出清晰的后台首扫占锁超时与重跑引导，并将部分账号 `refresh_errors` 与本地写盘 `skipped_os_errors > 0` 纳入 `warn_notes` / `message`；前端核验横幅改为严格由 `syncIntegrityIncomplete` 派生（综合 `integrity.complete` / `failed_dirs` / `refresh_errors` / `empty_cache_accounts` / `missing_count` / `skipped_os_errors`），彻底杜绝仅因 `failed_dirs === 0` 即显示绿色「完整性核验通过：0 遗漏」，支持展开 `refresh_errors` 明细并一键重新全量同步；
@@ -775,7 +804,7 @@
 ```text
 客户端 / 浏览器 / Emby / Infuse / 播放器
        │
-       ├── :5115 (Nginx, keepalive 32)
+       ├── :5115 (Nginx, control keepalive 32 / playback keepalive 64)
        │     ├── /           ──► 前端静态资源 (Vue 3 + Tailwind)
        │     ├── /api/*      ──► Control 进程 (:8000) + APScheduler 调度器（封堵 /api/*/internal/* 返回 404）
        │     ├── /dl/* /dl2/* /api/dl2/* ──► Playback 进程 (:8001) 真 302 / 窗口流式反代 / 负缓存 / CAS 透明切源
@@ -1047,7 +1076,7 @@ docker exec cloudautostrm supervisorctl status
 # 2. 查看后端实时日志
 docker logs -f --tail 200 cloudautostrm
 
-# 3. 检查数据库迁移版本（应为 20261207_drive_probe_signin_opt (head)）
+# 3. 检查数据库迁移版本（应为 20261208_mysql_dedup_unique_indexes (head)）
 docker exec cloudautostrm sh -c "cd /app/backend && python -m alembic current"
 
 # 4. 检查 302 播放遥测日志是否正常落盘

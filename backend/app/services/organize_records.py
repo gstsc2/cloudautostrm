@@ -127,6 +127,28 @@ def _normalize_status_bucket(raw_status: str) -> str:
     return "skipped"
 
 
+def derive_identify_source(
+    identify_stage: str | None,
+    reason: str | None,
+    *,
+    is_override: bool = False,
+    tmdb_id: int | None = None,
+    error: str | None = None,
+) -> str:
+    """将整理记录归一为前端可展示的识别来源标签：ai_hit | ai_miss | manual | tmdb | rule。"""
+    stage = str(identify_stage or "").strip().lower()
+    rsn = "\n".join(part for part in (str(reason or "").strip(), str(error or "").strip()) if part)
+    if is_override:
+        return "manual"
+    if stage == "ai" or "AI 命中" in rsn or "AI 兜底识别" in rsn:
+        return "ai_hit"
+    if "AI 未给出可信结果" in rsn or "AI 置信度不足" in rsn:
+        return "ai_miss"
+    if stage == "tmdb" or (tmdb_id is not None and int(tmdb_id) > 0 and stage in ("", "none")):
+        return "tmdb"
+    return "rule"
+
+
 def _collect_unified_records(db: Session, *, limit_per_table: int = 1200) -> list[dict[str, Any]]:
     """聚合 `monitor_organize_plan_items` 与 `task_execution_files` 为统一时间倒序记录流。"""
     accounts_by_name = {
@@ -208,6 +230,14 @@ def _collect_unified_records(db: Session, *, limit_per_table: int = 1200) -> lis
                 "tmdb_id": item.tmdb_id,
                 "category": str(item.category or ""),
                 "file_size": 0,
+                "identify_stage": str(getattr(item, "identify_stage", "") or ""),
+                "identify_source": derive_identify_source(
+                    getattr(item, "identify_stage", None),
+                    str(item.reason or ""),
+                    is_override=bool(getattr(item, "is_override", False)),
+                    tmdb_id=item.tmdb_id,
+                    error=str(item.error or ""),
+                ),
                 "reason": str(item.error or item.reason or ""),
                 "created_at": _to_utc_iso(created_dt),
                 "_sort_ts": created_dt.timestamp() if created_dt is not None else 0.0,
@@ -271,6 +301,13 @@ def _collect_unified_records(db: Session, *, limit_per_table: int = 1200) -> lis
                 "tmdb_id": int(tmdb_id_val) if tmdb_id_val else None,
                 "category": "追剧转存",
                 "file_size": int(row.file_size or 0),
+                "identify_stage": "tmdb" if tmdb_id_val else "rule",
+                "identify_source": derive_identify_source(
+                    "tmdb" if tmdb_id_val else "rule",
+                    str(row.reason or ""),
+                    is_override=False,
+                    tmdb_id=int(tmdb_id_val) if tmdb_id_val else None,
+                ),
                 "reason": str(row.reason or ""),
                 "created_at": _to_utc_iso(created_dt),
                 "_sort_ts": created_dt.timestamp() if created_dt is not None else 0.0,
@@ -289,11 +326,12 @@ def list_organize_records(
     account_name: str = "",
     source: str = "all",
     status: str = "all",
+    identify_source: str = "all",
     group_by: str = "item",
     page: int = 1,
     page_size: int = 30,
 ) -> dict[str, Any]:
-    """查询全站统一整理记录（支持通配符搜索、云盘/本地分栏、来源/状态快筛、单条/按作品分组）。"""
+    """查询全站统一整理记录（支持通配符搜索、云盘/本地分栏、来源/状态/识别来源快筛、单条/按作品分组）。"""
     all_rows = _collect_unified_records(db)
     today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
@@ -304,6 +342,9 @@ def list_organize_records(
         "needs_confirm": sum(1 for r in all_rows if r["status"] == "needs_confirm"),
         "failed": sum(1 for r in all_rows if r["status"] == "failed"),
         "today": sum(1 for r in all_rows if str(r.get("created_at") or "").startswith(today_prefix)),
+        "ai_fallback": sum(1 for r in all_rows if r.get("identify_source") in ("ai_hit", "ai_miss")),
+        "ai_hit": sum(1 for r in all_rows if r.get("identify_source") == "ai_hit"),
+        "ai_miss": sum(1 for r in all_rows if r.get("identify_source") == "ai_miss"),
     }
     accounts = sorted({r["account_name"] for r in all_rows if r.get("account_name")})
 
@@ -320,6 +361,12 @@ def list_organize_records(
                 continue
         elif status in ("success", "needs_confirm", "failed", "skipped") and r["status"] != status:
             continue
+        if identify_source == "ai":
+            if r.get("identify_source") not in ("ai_hit", "ai_miss"):
+                continue
+        elif identify_source in ("ai_hit", "ai_miss", "tmdb", "rule", "manual"):
+            if r.get("identify_source") != identify_source:
+                continue
         if q and not _wildcard_match(
             q,
             r["title"],
@@ -360,6 +407,9 @@ def list_organize_records(
                     "total_size": 0,
                     "needs_confirm_count": 0,
                     "failed_count": 0,
+                    "ai_hit_count": 0,
+                    "ai_miss_count": 0,
+                    "identify_sources": [],
                     "latest_at": row["created_at"],
                     "source_labels": [],
                     "record_ids": [],
@@ -373,6 +423,13 @@ def list_organize_records(
                 g["needs_confirm_count"] += 1
             if row["status"] == "failed":
                 g["failed_count"] += 1
+            id_src = str(row.get("identify_source") or "rule")
+            if id_src == "ai_hit":
+                g["ai_hit_count"] += 1
+            elif id_src == "ai_miss":
+                g["ai_miss_count"] += 1
+            if id_src not in g["identify_sources"]:
+                g["identify_sources"].append(id_src)
             if row["source_label"] not in g["source_labels"]:
                 g["source_labels"].append(row["source_label"])
             g["record_ids"].append(row["record_id"])

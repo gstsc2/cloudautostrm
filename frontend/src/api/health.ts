@@ -9,6 +9,8 @@ export type HealthOut = {
   build_tag?: string | null
   github_repo?: string | null
   github_url?: string | null
+  telegram_group_url?: string | null
+  telegram_group_handle?: string | null
 }
 
 export type VersionCheckOut = {

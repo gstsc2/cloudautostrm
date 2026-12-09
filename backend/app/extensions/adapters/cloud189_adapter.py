@@ -2633,10 +2633,14 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                         )
                         raise RuntimeError(f"获取天翼根目录列表失败: {err_detail}")
                     data = j.get("data")
-                    if data is None:
-                        data = []
                     if not isinstance(data, list):
-                        raise RuntimeError("获取天翼根目录列表失败: data 字段格式异常")
+                        return {
+                            "code": 1,
+                            "protocol_drift": True,
+                            "protocol_drift_reason": "invalid_root_data_type",
+                            "message": "protocol_drift: 天翼根目录列表响应 data 字段缺失或非 list",
+                            "data": {"list": []},
+                        }
                     added_in_page = 0
                     for it in data:
                         if not isinstance(it, dict):
@@ -2712,8 +2716,24 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     )
                     raise RuntimeError(f"获取天翼子目录列表失败: {err_detail}")
                 ao = j["fileListAO"]
-                folder_list = ao.get("folderList") or []
-                file_list = ao.get("fileList") or []
+                has_folder_key = "folderList" in ao
+                has_file_key = "fileList" in ao
+                raw_folders = ao.get("folderList")
+                raw_files = ao.get("fileList")
+                if (
+                    (not has_folder_key and not has_file_key)
+                    or (raw_folders is not None and not isinstance(raw_folders, list))
+                    or (raw_files is not None and not isinstance(raw_files, list))
+                ):
+                    return {
+                        "code": 1,
+                        "protocol_drift": True,
+                        "protocol_drift_reason": "missing_fileListAO_lists",
+                        "message": "protocol_drift: 天翼子目录 fileListAO 缺少 folderList/fileList 列表字段",
+                        "data": {"list": []},
+                    }
+                folder_list = raw_folders or []
+                file_list = raw_files or []
                 batch = []
                 if isinstance(folder_list, list):
                     batch.extend(folder_list)

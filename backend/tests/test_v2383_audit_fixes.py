@@ -260,9 +260,11 @@ def test_p2_and_p3_security_and_robustness(db_session, tmp_path, monkeypatch):
 
     monkeypatch.setattr(outbound.requests, "get", _fake_get)
     monkeypatch.setattr(outbound, "validate_outbound_url", lambda u, **kw: u)
+    masked_cfg = outbound.mask_outbound_proxy_config(outbound.load_outbound_proxy_config(db_session))
+    assert masked_cfg["url"] == "http://***:***@192.168.9.10:7890"
     probe = outbound.test_outbound_proxy(
         db_session,
-        override={"enabled": True, "url": "http://alice:***@192.168.9.10:7890"},
+        override={"enabled": True, "url": masked_cfg["url"]},
     )
     assert probe["ok"] is True
     assert used_proxies and used_proxies[0]["https"] == "http://alice:realpass@192.168.9.10:7890"

@@ -166,9 +166,25 @@ def merge_preserved_secrets(
     return merged
 
 
+_SENSITIVE_KEY_ALT = (
+    r"SSON|COOKIE_LOGIN_USER|access_token|refresh_token|client_secret|sessionSecret|sessionKey|"
+    r"auth_key|api_key|b-user-id|signature|password|passwd|authorization|secret|token|cookie|"
+    r"sign|key|UID|CID|SEID|KID|__pus|__puus|BDUSS|STOKEN"
+)
 _CREDENTIAL_INLINE_RE = re.compile(
-    r"(SSON|COOKIE_LOGIN_USER|access_token|refresh_token|password|passwd|authorization|token|cookie)=([^;\s\"']+)",
+    rf"(?<![A-Za-z0-9_-])({_SENSITIVE_KEY_ALT})\s*=\s*([^;\s\"'&,}}]+)",
     re.I,
+)
+_CREDENTIAL_COLON_RE = re.compile(
+    rf"(?<![A-Za-z0-9_-])([\"']?(?:{_SENSITIVE_KEY_ALT})[\"']?\s*:\s*)([\"']?)([^\"',\s;}}]+)\2",
+    re.I,
+)
+_HEADER_SECRET_LINE_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(Cookie|Set-Cookie|Authorization)\s*:\s*([^\r\n\"']+)",
+    re.I,
+)
+_PRIVATE_IPV4_RE = re.compile(
+    r"(?<![0-9.])(?:10(?:\.\d{1,3}){3}|127(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?![0-9.])"
 )
 _URL_USER_PASS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@:\"']*):([^/\s@\"']+)@")
 _URL_USER_ONLY_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@:\"']+)@")
@@ -176,16 +192,16 @@ _HTTP_URL_IN_ERR_RE = re.compile(r"(?:https?|socks(?:4a?|5h?))://(?:[^\s/@\"']+@
 
 
 def mask_url_credentials(text: Any) -> str:
-    """将文本或 URL 中内嵌的 scheme://user:pass@ 或 scheme://user@ 凭据脱敏（兼容 http(s)/socks*）。"""
+    """将文本或 URL 中内嵌的 scheme://user:pass@ 或 scheme://user@ 凭据脱敏（含用户名，兼容 http(s)/socks*）。"""
     raw = str(text or "")
     if not raw or "://" not in raw or "@" not in raw:
         return raw
-    masked = _URL_USER_PASS_RE.sub(r"\1\2:***@", raw)
+    masked = _URL_USER_PASS_RE.sub(r"\1***:***@", raw)
     return _URL_USER_ONLY_RE.sub(r"\1***@", masked)
 
 
 def scrub_sensitive_text(text: str | None, *, max_len: int = 240) -> str:
-    """F-063 N.4 / M-08: 清洗错误文本里的凭据片段与 URL user:pass@，确保零明文落日志。"""
+    """F-063 N.4 / M-08 / F-M03: 清洗错误文本里的多盘凭据、Header/JSON 键值、URL 账密与私网 IP，确保零明文落日志。"""
     raw = str(text or "").strip()
     if not raw:
         return ""
@@ -193,8 +209,14 @@ def scrub_sensitive_text(text: str | None, *, max_len: int = 240) -> str:
     cleaned = _CREDENTIAL_INLINE_RE.sub(r"\1=***", cleaned)
     # Bearer / Basic 认证头脱敏
     cleaned = re.sub(r"\b(Bearer|Basic)\s+[A-Za-z0-9_\-./+=]{6,}", r"\1 ***", cleaned, flags=re.I)
+    # Cookie / Authorization 整行 Header 脱敏（保留已脱敏字段外其余段）
+    cleaned = _HEADER_SECRET_LINE_RE.sub(r"\1: ***", cleaned)
+    # JSON / Header 冒号形式敏感键值脱敏
+    cleaned = _CREDENTIAL_COLON_RE.sub(r"\1\2***\2", cleaned)
     # JWT / base64 cookiejar 片段脱敏
     cleaned = re.sub(r"eyJ[A-Za-z0-9_\-]{12,}\.?[A-Za-z0-9_\-.]*", "***", cleaned)
+    # 内网/回环 IPv4 脱敏
+    cleaned = _PRIVATE_IPV4_RE.sub("<private_ip>", cleaned)
     return cleaned[:max_len]
 
 

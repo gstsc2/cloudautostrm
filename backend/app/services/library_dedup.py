@@ -107,10 +107,15 @@ def _is_valid_content_hash(raw: str | None) -> bool:
     return True
 
 
-def _is_excluded_media_path(full_path: str) -> bool:
+def _is_excluded_media_path(full_path: str, *, custom_redundant_root: str | None = None) -> bool:
     norm = _norm_cloud_path(full_path)
     if is_staging_path(norm):
         return True
+    if custom_redundant_root:
+        from app.services.monitor_organize.redundant import is_path_in_custom_redundant_root
+
+        if is_path_in_custom_redundant_root(norm, custom_redundant_root):
+            return True
     parts = [p.lower() for p in norm.strip("/").split("/") if p]
     if not parts:
         return True
@@ -318,6 +323,10 @@ def scan_duplicate_cloud_media(
     strm_mode = str(strm_cfg.get("strm_mode") or "auto")
     strm_layout = str(strm_cfg.get("strm_layout") or "account")
 
+    from app.services.monitor_organize.redundant import get_effective_custom_redundant_roots_map
+
+    custom_redundant_by_acc = get_effective_custom_redundant_roots_map(db)
+
     scanned_files = 0
     hashed_files = 0
     unhashed_files = 0
@@ -326,6 +335,7 @@ def scan_duplicate_cloud_media(
 
     for acc in accounts:
         acc_id = int(acc.id)
+        acc_custom_redundant = custom_redundant_by_acc.get(acc_id)
         acc_name = str(acc.name or f"account-{acc_id}")
         drive_type = str(acc.drive_type or "")
         can_safe_trash, delete_semantics, _supports_move = drive_trash.get_drive_safe_trash_capability(drive_type)
@@ -375,7 +385,7 @@ def scan_duplicate_cloud_media(
                 sz = int(size or 0)
                 if sz < eff_min_bytes:
                     continue
-                if _is_excluded_media_path(fp):
+                if _is_excluded_media_path(fp, custom_redundant_root=acc_custom_redundant):
                     continue
 
                 acc_scanned += 1
@@ -687,7 +697,12 @@ def _validate_dedup_delete_plan(
     seen_row_ids: set[int] = set()
     planned_bytes = 0
 
+    from app.services.monitor_organize.redundant import get_effective_custom_redundant_roots_map
+
+    custom_redundant_by_acc = get_effective_custom_redundant_roots_map(db)
+
     for acc_id, keep_id, delete_ids in parsed_groups:
+        acc_custom_redundant = custom_redundant_by_acc.get(acc_id)
         all_ids = [keep_id, *delete_ids]
         rows = {
             int(r.id): r
@@ -709,7 +724,7 @@ def _validate_dedup_delete_plan(
         keep_name = str(keep_row.name or posixpath.basename(keep_path)).strip()
         keep_ext = posixpath.splitext(keep_name)[1].lower()
         keep_size = int(keep_row.size or 0)
-        if _is_excluded_media_path(keep_path):
+        if _is_excluded_media_path(keep_path, custom_redundant_root=acc_custom_redundant):
             raise bad_request(
                 "LIBRARY_DEDUP_SAFETY_BLOCKED",
                 f"安全拦截：保留项位于受保护/回收目录（{keep_path}），拒绝以其为依据删除正式库文件",
@@ -731,7 +746,7 @@ def _validate_dedup_delete_plan(
             dr_name = str(dr.name or posixpath.basename(dr_path)).strip()
             dr_ext = posixpath.splitext(dr_name)[1].lower()
             sz = int(dr.size or 0)
-            if _is_excluded_media_path(dr_path):
+            if _is_excluded_media_path(dr_path, custom_redundant_root=acc_custom_redundant):
                 raise bad_request("LIBRARY_DEDUP_SAFETY_BLOCKED", f"安全拦截：禁止删除受保护路径 {dr.full_path}")
             if dr_ext not in _CLOUD_MEDIA_EXTS or sz <= 0 or sz != keep_size:
                 raise bad_request(

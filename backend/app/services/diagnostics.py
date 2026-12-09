@@ -339,6 +339,7 @@ def _snapshot_drive_runtime_safe() -> dict[str, Any]:
         "app_role": get_app_role(),
         "dual_process_playback": is_dual_process_enabled(),
         "account_health": account_health_gatekeeper.snapshot(),
+        "protocol_drift": account_health_gatekeeper.snapshot_protocol_drift(),
         "probe_shield": playback_probe_shield.stats(),
         "life_115_realtime": life_115_realtime_daemon.status(),
         "local_watcher": local_monitor_watch_manager.status(),

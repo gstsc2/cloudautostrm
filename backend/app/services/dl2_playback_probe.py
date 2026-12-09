@@ -491,10 +491,19 @@ def collect_playback_diagnostics_hints(
             _add(
                 "PROBE_115_UA_OR_COOKIE",
                 "error",
-                "115 上游 CDN 返回 403/401（UA 强绑定或 Cookie 失效）",
-                "115 直链强绑定获取时的 User-Agent，且高并发/异地 IP 易触发风控；请确保播放器与解析端 UA 一致并检查 115 登录态。",
+                "115 上游 CDN 返回 403/401（UA/出口 IP 强绑定或 Cookie 失效）",
+                "115 直链强绑定获取时的 User-Agent 与出口 IP；请核对播放器与解析端 UA 一致、115 登录态有效，并排查 NAS 与播放器之间是否存在 IPv4/IPv6 双栈出口不一致（例如服务端走 IPv4 取链而播放器走 IPv6 直连 CDN，或开启了旁路由/代理分流导致 IP 漂移引发 403）。",
                 fix_route="/drives",
                 fix_label="检查 115 账号",
+            )
+        if drive_k in ("quark", "uc") and stage4 and not stage4.get("ok") and stage4.get("http_status") in (403, 401):
+            _add(
+                "PROBE_QUARK_IPV4_IPV6_OR_HEADER_403",
+                "error",
+                f"{drive_k.upper()} 上游 CDN 返回 403/401（双栈出口不一致或 Cookie/Referer 校验）",
+                "夸克/UC CDN 除校验 Cookie/Referer 外，对出口 IP 变化同样敏感；请优先走「自动（窗口反代）」模式，并排查服务端与播放器是否存在 IPv4/IPv6 双栈出口不一致（服务端 IPv4 取链、客户端 IPv6 拉流）或代理分流导致的 403。",
+                fix_route="/settings?section=dl302",
+                fix_label="检查 302 与双栈策略",
             )
 
     return hints
@@ -726,13 +735,16 @@ def probe_playback_chain(
 
 
 def build_internal_playback_stats_snapshot() -> dict[str, Any]:
-    """构造进程内实时播放与 302 汇总快照（供控制面 :8000 /api/diagnostics/status 回环聚合）。"""
+    """构造进程内实时播放与 302 汇总快照（供控制面 :8000 /api/diagnostics/status 与 /api/playback/stream-cache-stats 回环聚合）。"""
+    from app.services import playback_accel
     from app.services.playback_sync import get_app_role
 
     snap = dl2_stats.snapshot()
     snap["router"] = dl2_account_router.snapshot()
     snap["probe_shield"] = playback_probe_shield.stats()
     snap["reverse_proxy"] = dl2_reverse_proxy.get_reverse_proxy_status()
+    snap["reverse_proxy_metrics"] = dl2_reverse_proxy.snapshot_reverse_proxy_metrics()
+    snap["head_cache"] = playback_accel.get_cache_stats()
     snap["edge_gateway"] = snapshot_edge_gateway_telemetry()
     snap["app_role"] = get_app_role()
     return snap

@@ -40,7 +40,7 @@ services:
     ports:
       # 管理后台 + API + 302 直链（/dl/）；默认宿主 5116 防冲突，独立部署可在 .env 改为 5115
       - "${WEB_PORT:-5116}:5115"
-      # 可选纯 Python 透明反代 302 端口（开启 REVERSE_PROXY_302_ENABLED=1 时监听 8097）
+      # 可选纯 Python 透明反代 302 端口（默认 auto 模式：配置反代目标即自动热启监听 8097；设 0 强制关闭）
       - "${PROXY_PORT:-8097}:8097"
     extra_hosts:
       # 方便容器内通过 host.docker.internal 访问宿主机上的 Emby / MoviePilot / AI 网关
@@ -60,9 +60,9 @@ services:
       CREDENTIAL_ENCRYPTION_KEY: "${CREDENTIAL_ENCRYPTION_KEY:-}"
       DRIVE_CREDENTIALS_ENCRYPT_ALL: "${DRIVE_CREDENTIALS_ENCRYPT_ALL:-1}"
 
-      # 双进程播放隔离与可选 :8097 302 透明反代
+      # 双进程播放隔离与可选 :8097 302 透明反代（auto=配目标即自动热启、零目标零开销；0=强制关闭）
       DUAL_PROCESS_PLAYBACK: "${DUAL_PROCESS_PLAYBACK:-1}"
-      REVERSE_PROXY_302_ENABLED: "${REVERSE_PROXY_302_ENABLED:-0}"
+      REVERSE_PROXY_302_ENABLED: "${REVERSE_PROXY_302_ENABLED:-auto}"
 
       # 追剧与扫描防风控限流
       DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY: "${DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY:-2}"

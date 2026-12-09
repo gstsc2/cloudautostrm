@@ -109,7 +109,7 @@ def test_d3_d4_dl2_head_200_and_resolve_privacy_and_expiry(db_session):
                 "/dl2/189/%E5%AA%92%E4%BD%93%E5%BA%93/%E7%94%B5%E8%A7%86%E5%89%A7/%E5%86%AC%E5%AD%A3.S01E01.mkv",
                 follow_redirects=False,
             )
-            assert r_get.status_code == 307
+            assert r_get.status_code == 302
             assert "x-dl2-account" not in r_get.headers
             assert "x-dl2-account-id" not in r_get.headers
 

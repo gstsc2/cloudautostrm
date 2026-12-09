@@ -1,6 +1,7 @@
 export type OrganizeStorageKind = 'cloud' | 'local'
 export type OrganizeSourceKind = 'drama' | 'monitor'
 export type OrganizeRecordStatus = 'success' | 'needs_confirm' | 'failed' | 'skipped'
+export type OrganizeIdentifySource = 'rule' | 'tmdb' | 'ai_hit' | 'ai_miss' | 'manual'
 export type ThoroughDeleteMode = 'record_only' | 'record_and_media' | 'thorough'
 
 export interface OrganizeRecordItem {
@@ -33,6 +34,8 @@ export interface OrganizeRecordItem {
   tmdb_id: number | null
   category: string
   file_size: number
+  identify_stage?: string
+  identify_source?: OrganizeIdentifySource
   reason: string
   created_at: string | null
 }
@@ -52,6 +55,9 @@ export interface OrganizeWorkGroup {
   total_size: number
   needs_confirm_count: number
   failed_count: number
+  ai_hit_count?: number
+  ai_miss_count?: number
+  identify_sources?: OrganizeIdentifySource[]
   latest_at: string | null
   source_labels: string[]
   record_ids: string[]
@@ -66,6 +72,9 @@ export interface OrganizeRecordsCounts {
   needs_confirm: number
   failed: number
   today: number
+  ai_fallback?: number
+  ai_hit?: number
+  ai_miss?: number
 }
 
 export interface OrganizeRecordsResponse {

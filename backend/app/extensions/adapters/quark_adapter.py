@@ -1255,7 +1255,16 @@ class QuarkAdapter(BaseCloudDriveAdapter):
             for rname in self._extract_risk_file_names(response):
                 if rname not in risk_names:
                     risk_names.append(rname)
-            batch = (response.get("data") or {}).get("list") or []
+            data_obj = response.get("data")
+            if not isinstance(data_obj, dict) or "list" not in data_obj or not isinstance(data_obj.get("list"), list):
+                return {
+                    "code": 1,
+                    "protocol_drift": True,
+                    "protocol_drift_reason": "missing_data_list",
+                    "message": f"protocol_drift: 夸克网盘第 {page} 页响应缺少 data.list 列表字段",
+                    "data": {"list": []},
+                }
+            batch = data_obj["list"]
             if not batch:
                 break
             added_in_page = 0

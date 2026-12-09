@@ -505,7 +505,10 @@ def telegram_bot(title: str, content: str) -> dict[str, object]:
     proxies = {"http": global_proxy_url, "https": global_proxy_url} if global_proxy_url else None
 
     url = f"{tg_api_host}/bot{token}/sendMessage"
-    data = {"chat_id": chat_id, "text": f"{title}\n\n{content}"}
+    data: dict[str, object] = {"chat_id": chat_id, "text": f"{title}\n\n{content}"}
+    raw_markup = push_config.get("TG_REPLY_MARKUP")
+    if isinstance(raw_markup, dict) and raw_markup:
+        data["reply_markup"] = json.dumps(raw_markup, ensure_ascii=False)
     try:
         response = requests.post(url=url, data=data, proxies=proxies, timeout=15, allow_redirects=False).json()
     except Exception as exc:

@@ -17,7 +17,10 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import asyncio
+import hashlib
+import inspect
 import ipaddress
 import json
 import logging
@@ -27,26 +30,42 @@ import re
 import socket
 import threading
 import time
-from typing import Any
-from urllib.parse import quote, unquote, urlsplit
+from typing import Any, Callable
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 
 import httpx
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import RedirectResponse, Response, StreamingResponse
-from starlette.routing import Route
+from starlette.routing import Route, WebSocketRoute
+from starlette.websockets import WebSocket, WebSocketDisconnect
 import uvicorn
 
 logger = logging.getLogger(__name__)
 
 _EMBY_STREAM_RE = re.compile(
-    r"^(?:/emby|/jellyfin)?/(?:Videos|Items)/([^/]+)/(?:stream(?:\.[^/]+)?|original(?:\.[^/]+)?|Download)$",
+    r"^(?:/emby|/jellyfin)?/(?:Videos|Items)/([^/]+)/(?:stream(?:\.[^/]+)?|original(?:\.[^/]+)?|Download|File)$",
     re.IGNORECASE,
 )
 _EMBY_PLAYBACK_INFO_RE = re.compile(
     r"^(?:/emby|/jellyfin)?/Items/([^/]+)/PlaybackInfo$",
     re.IGNORECASE,
 )
+_VALID_VIDEO_EXTS = frozenset({
+    ".mkv", ".mp4", ".m4v", ".ts", ".m2ts", ".avi", ".mov",
+    ".webm", ".flv", ".wmv", ".mpg", ".mpeg", ".rmvb", ".rm", ".iso",
+})
+_NON_CORS_CDN_DRIVES = frozenset({"115", "189", "139", "quark", "uc", "guangya", "aliyun", "123"})
+_NATIVE_PLAYER_UA_TOKENS = (
+    "infuse", "vidhub", "senplayer", "fileball", "afusekt", "kodi",
+    "vlc", "mpv", "lavf", "ffmpeg", "exoplayer", "dalvik", "potplayer",
+    "iina", "nplayer", "emby/", "jellyfin/", "cfnetwork", "darwin",
+)
+_AUTH_KV_RE = re.compile(r'([A-Za-z0-9_]+)="([^"]*)"')
+_WS_SKIP_HEADERS = frozenset({
+    "host", "connection", "upgrade", "sec-websocket-key", "sec-websocket-version",
+    "sec-websocket-extensions", "sec-websocket-protocol", "content-length",
+})
 _STRM_DL_RE = re.compile(r"/dl2?/([^/]+)/([^?#]+)")
 _REQ_HOP_BY_HOP = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -66,11 +85,116 @@ _LOOP: asyncio.AbstractEventLoop | None = None
 _THREAD: threading.Thread | None = None
 _SERVERS: dict[int, dict[str, Any]] = {}
 _LAST_ERROR: str = ""
+_LAST_ERROR_TRANSIENT: bool = False
+
+
+_REAL_STREAM_UA_LOCK = threading.Lock()
+_REAL_STREAM_UA_LRU: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
+_REAL_STREAM_UA_MAX = 512
+_REAL_STREAM_UA_TTL = 6.0 * 3600.0  # 6 小时有界 LRU
+
+_PB_PREWARM_LOCK = threading.Lock()
+_PB_PREWARM_RECENT: OrderedDict[tuple[str, str, str], float] = OrderedDict()
+_PB_PREWARM_MAX = 1024
+_PB_PREWARM_DEBOUNCE_SECONDS = 30.0
+
+_PB_SOURCE_CACHE_EPOCH_LOCK = threading.Lock()
+_PB_SOURCE_CACHE_EPOCH = 0
+
+
+def _get_pb_source_cache_epoch() -> int:
+    with _PB_SOURCE_CACHE_EPOCH_LOCK:
+        return _PB_SOURCE_CACHE_EPOCH
+
+
+def clear_pb_source_cache() -> None:
+    """使所有活跃反代实例的 PlaybackInfo 0-RTT 热缓存立即失效（供播放热失效调用）。"""
+    global _PB_SOURCE_CACHE_EPOCH
+    with _PB_SOURCE_CACHE_EPOCH_LOCK:
+        _PB_SOURCE_CACHE_EPOCH += 1
+
+
+def has_reverse_proxy_error() -> bool:
+    """只读检查反代最近一次加载/监听是否残留错误（供诊断与自愈判断）。"""
+    with _STATE_LOCK:
+        return bool(str(_LAST_ERROR or "").strip())
+
+
+def is_reverse_proxy_transient_error() -> bool:
+    """R3-4: 仅当无运行中监听且最近错误为冷启/读库暂态错误时返回 True，避免自愈踢断健康端口或无限重试配置错误。"""
+    st = get_reverse_proxy_status()
+    if not st.get("enabled") or st.get("running"):
+        return False
+    err = str(st.get("last_error") or "").strip()
+    if not err:
+        return False
+    with _STATE_LOCK:
+        if _LAST_ERROR_TRANSIENT:
+            return True
+    return err.startswith("读取反代配置失败")
+
+
+def remember_real_stream_ua(client_ip: str, device_key: str, user_agent: str) -> None:
+    """按 (client_ip, device_id_or_client) 记忆非探针真实拉流 UA（maxsize=512, ttl=6h），赋能 115 抢跑预热。"""
+    ua = str(user_agent or "").strip()
+    if not ua:
+        return
+    from app.extensions.runtime.drive_op import is_media_scanner_probe_ua
+
+    if is_media_scanner_probe_ua(ua):
+        return
+    ip_norm = str(client_ip or "").strip()
+    dev_norm = str(device_key or "").strip().lower()
+    if not ip_norm and not dev_norm:
+        return
+    now_m = time.monotonic()
+    with _REAL_STREAM_UA_LOCK:
+        for key in ((ip_norm, dev_norm), (ip_norm, "")):
+            if not key[0] and not key[1]:
+                continue
+            _REAL_STREAM_UA_LRU[key] = (now_m + _REAL_STREAM_UA_TTL, ua)
+            _REAL_STREAM_UA_LRU.move_to_end(key)
+        while len(_REAL_STREAM_UA_LRU) > _REAL_STREAM_UA_MAX:
+            _REAL_STREAM_UA_LRU.popitem(last=False)
+
+
+def get_remembered_stream_ua(client_ip: str, device_key: str = "") -> str:
+    ip_norm = str(client_ip or "").strip()
+    dev_norm = str(device_key or "").strip().lower()
+    now_m = time.monotonic()
+    with _REAL_STREAM_UA_LOCK:
+        for key in ((ip_norm, dev_norm), (ip_norm, "")):
+            ent = _REAL_STREAM_UA_LRU.get(key)
+            if ent is None:
+                continue
+            exp_m, ua = ent
+            if now_m < exp_m and ua:
+                _REAL_STREAM_UA_LRU.move_to_end(key)
+                return ua
+            _REAL_STREAM_UA_LRU.pop(key, None)
+    return ""
+
+
+def clear_reverse_proxy_runtime_caches() -> None:
+    with _REAL_STREAM_UA_LOCK:
+        _REAL_STREAM_UA_LRU.clear()
+    with _PB_PREWARM_LOCK:
+        _PB_PREWARM_RECENT.clear()
+    clear_pb_source_cache()
+
+
+def get_reverse_proxy_env_mode() -> str:
+    """解析 REVERSE_PROXY_302_ENABLED 环境变量：默认 auto，仅显式设 0/false/no/off 强制关闭。"""
+    raw = str(os.environ.get("REVERSE_PROXY_302_ENABLED", "auto") or "auto").strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return "off"
+    if raw in {"1", "true", "yes", "on"}:
+        return "on"
+    return "auto"
 
 
 def is_reverse_proxy_enabled() -> bool:
-    raw = str(os.environ.get("REVERSE_PROXY_302_ENABLED", "0") or "0").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+    return get_reverse_proxy_env_mode() != "off"
 
 
 def _parse_cidrs(raw_list: list[str] | None) -> list[Any]:
@@ -367,6 +491,89 @@ def _detect_emby_path_prefix(request_path: str) -> str:
     return ""
 
 
+def _infer_video_container_ext(rel_path: str, ms: dict[str, Any]) -> str:
+    dot_idx = str(rel_path or "").rfind(".")
+    if dot_idx >= 0:
+        ext = str(rel_path)[dot_idx:].strip().lower()
+        if ext in _VALID_VIDEO_EXTS:
+            return ext
+    raw_container = str(ms.get("Container") or "").split(",", 1)[0].strip().lower().lstrip(".")
+    if raw_container:
+        cand = f".{raw_container}"
+        if cand in _VALID_VIDEO_EXTS:
+            return cand
+        if raw_container == "matroska":
+            return ".mkv"
+    return ".mp4"
+
+
+def _complete_direct_stream_url(
+    existing_ds_url: str,
+    *,
+    path_prefix: str,
+    item_id: str,
+    ms_id: str,
+    ext: str,
+    play_session_id: str,
+    token: str,
+) -> str:
+    """无论原 DirectStreamUrl 是否相对路径，统一补全合法视频容器后缀、MediaSourceId 与 api_key。"""
+    cleaned = str(existing_ds_url or "").strip()
+    if not cleaned or cleaned.lower().startswith(("http://", "https://")):
+        qs_pairs: list[tuple[str, str]] = [("Static", "true"), ("MediaSourceId", ms_id)]
+        if play_session_id:
+            qs_pairs.append(("PlaySessionId", play_session_id))
+        if token:
+            qs_pairs.append(("api_key", token))
+        return f"{path_prefix}/Videos/{quote(str(item_id), safe='')}/stream{ext}?{urlencode(qs_pairs)}"
+
+    parts = urlsplit(cleaned)
+    ds_path = parts.path or f"{path_prefix}/Videos/{quote(str(item_id), safe='')}/stream{ext}"
+    if not ds_path.startswith("/"):
+        ds_path = f"/{ds_path}"
+    last_seg = ds_path.rsplit("/", 1)[-1]
+    low_last = last_seg.lower()
+    if low_last in ("stream", "original"):
+        ds_path = f"{ds_path}{ext}"
+    elif low_last.startswith(("stream.", "original.")):
+        cur_ext = "." + low_last.split(".", 1)[1]
+        if cur_ext not in _VALID_VIDEO_EXTS:
+            ds_path = ds_path[: len(ds_path) - len(cur_ext)] + ext
+
+    pairs = list(parse_qsl(parts.query, keep_blank_values=True))
+
+    def _upsert_param(
+        pair_list: list[tuple[str, str]],
+        key: str,
+        value: str,
+        *,
+        aliases: set[str] | None = None,
+    ) -> None:
+        check_keys = {key.lower()} | ({a.lower() for a in aliases} if aliases else set())
+        if any(k.lower() in check_keys and str(v or "").strip() for k, v in pair_list):
+            return
+        replaced = False
+        next_list: list[tuple[str, str]] = []
+        for k, v in pair_list:
+            if k.lower() in check_keys and not str(v or "").strip():
+                if not replaced:
+                    next_list.append((key, value))
+                    replaced = True
+                continue
+            next_list.append((k, v))
+        if not replaced:
+            next_list.append((key, value))
+        pair_list[:] = next_list
+
+    _upsert_param(pairs, "Static", "true")
+    _upsert_param(pairs, "MediaSourceId", ms_id)
+    if play_session_id:
+        _upsert_param(pairs, "PlaySessionId", play_session_id)
+    if token:
+        _upsert_param(pairs, "api_key", token, aliases={"x-emby-token", "token"})
+    return f"{ds_path}?{urlencode(pairs)}"
+
+
 def rewrite_emby_playback_info_payload(
     payload: Any,
     *,
@@ -375,23 +582,32 @@ def rewrite_emby_playback_info_payload(
     token: str = "",
     strm_path_map: Any = None,
     fallback_strm_root: str = "",
+    on_media_source_discovered: Callable[[str, str, str], None] | None = None,
+    stats: dict[str, int] | None = None,
 ) -> tuple[Any, int]:
-    """改写外网 Emby/Jellyfin `PlaybackInfo` JSON 中 `.strm` 媒体的播放路径。
+    """改写 Emby/Jellyfin `PlaybackInfo` JSON 中 `.strm` 媒体的播放路径。
 
-    将指向本服务内网 `/dl2/` 的 `MediaSources` 强制切换为走本反代 `/Videos/{id}/stream`
-    （`SupportsDirectPlay=False`、`SupportsDirectStream=True`、`Protocol="File"`、`IsRemote=False`），
-    让外网客户端不再直连 `.strm` 里的内网 IP，而是经由反代流接口无缝 307 跳转到网盘 CDN。
+    1. 尊重 Emby/Jellyfin 转码与 HLS Remux 判定：仅当原 MediaSource 支持直连/直传，或无 TranscodingUrl 时才改写 DirectStreamUrl；
+    2. 无论原 DirectStreamUrl 是否为相对路径，统一补全合法视频容器后缀（.mkv/.mp4 等）、MediaSourceId 与 api_key；
+    3. 始终脱敏内网 `/dl2/` Path（即使纯转码也记录 path_sanitized 确保写回脱敏 JSON），并经回调缓存供拉流 0-RTT 直取。
     """
     if not isinstance(payload, dict):
+        if stats is not None:
+            stats["rewritten"] = 0
+            stats["path_sanitized"] = 0
         return payload, 0
     media_sources = payload.get("MediaSources")
     if not isinstance(media_sources, list) or not media_sources:
+        if stats is not None:
+            stats["rewritten"] = 0
+            stats["path_sanitized"] = 0
         return payload, 0
 
     path_map = parse_strm_path_map(strm_path_map)
     path_prefix = _detect_emby_path_prefix(request_path)
     play_session_id = str(payload.get("PlaySessionId") or "").strip()
     rewritten = 0
+    path_sanitized = 0
 
     for ms in media_sources:
         if not isinstance(ms, dict):
@@ -407,29 +623,52 @@ def rewrite_emby_playback_info_payload(
 
         _drive_key, rel_path = dl_target
         ms_id = str(ms.get("Id") or item_id).strip() or item_id
+        if callable(on_media_source_discovered):
+            on_media_source_discovered(str(item_id), ms_id, ms_path)
+
+        # 脱敏：绝不把 `.strm` 里的内网 IP 或播放防盗链 ?token= 暴露给客户端
+        if ms_path.lower().startswith(("http://", "https://")):
+            ms["Path"] = f"/{rel_path.lstrip('/')}"
+            path_sanitized += 1
+
+        orig_direct_play = bool(ms.get("SupportsDirectPlay"))
+        orig_direct_stream = bool(ms.get("SupportsDirectStream"))
+        orig_direct_stream_url = str(ms.get("DirectStreamUrl") or "").strip()
+        has_transcoding_url = bool(str(ms.get("TranscodingUrl") or "").strip())
+        if has_transcoding_url and not orig_direct_play and (not orig_direct_stream or not orig_direct_stream_url):
+            # 尊重 Emby/Jellyfin 转码或 HLS Remux 决定（含仅音频转码/Remux），仅保留上方 Path 脱敏、不强行合成 DirectStreamUrl
+            continue
+
         ms["SupportsDirectPlay"] = False
         ms["SupportsDirectStream"] = True
         ms["IsRemote"] = False
         ms["Protocol"] = "File"
 
-        # 脱敏：绝不把 `.strm` 里的内网 IP 或播放防盗链 ?token= 暴露给外网客户端
-        if ms_path.lower().startswith(("http://", "https://")):
-            ms["Path"] = f"/{rel_path.lstrip('/')}"
-
-        existing_ds_url = str(ms.get("DirectStreamUrl") or "").strip()
-        if not existing_ds_url or existing_ds_url.lower().startswith(("http://", "https://")):
-            qs_parts = ["Static=true", f"MediaSourceId={quote(ms_id, safe='')}"]
-            if play_session_id:
-                qs_parts.append(f"PlaySessionId={quote(play_session_id, safe='')}")
-            if token:
-                qs_parts.append(f"api_key={quote(token, safe='')}")
-            ms["DirectStreamUrl"] = f"{path_prefix}/Videos/{quote(str(item_id), safe='')}/stream?{'&'.join(qs_parts)}"
-
+        ext = _infer_video_container_ext(rel_path, ms)
+        ms["DirectStreamUrl"] = _complete_direct_stream_url(
+            orig_direct_stream_url,
+            path_prefix=path_prefix,
+            item_id=str(item_id),
+            ms_id=ms_id,
+            ext=ext,
+            play_session_id=play_session_id,
+            token=token,
+        )
         rewritten += 1
 
+    if stats is not None:
+        stats["rewritten"] = rewritten
+        stats["path_sanitized"] = path_sanitized
     if rewritten > 0:
         _record_rp_metric("playbackinfo_rewrites", rewritten)
     return payload, rewritten
+
+
+def _hash_emby_token(token: str) -> str:
+    clean = str(token or "").strip()
+    if not clean:
+        return ""
+    return hashlib.sha256(clean.encode("utf-8", errors="ignore")).hexdigest()[:32]
 
 
 def _extract_emby_token(request: Request) -> str:
@@ -437,13 +676,92 @@ def _extract_emby_token(request: Request) -> str:
         val = str(request.headers.get(key) or "").strip()
         if val:
             return val
-    for qk in ("api_key", "X-Emby-Token", "Token"):
-        val = str(request.query_params.get(qk) or "").strip()
+    for qk in ("api_key", "x-emby-token", "token"):
+        val = _extract_query_param_ci(request, qk)
         if val:
             return val
     auth = str(request.headers.get("authorization") or "")
     m = re.search(r'Token="([^"]+)"', auth, re.IGNORECASE)
     return m.group(1).strip() if m else ""
+
+
+def _ensure_upstream_user_agent(
+    headers: tuple[tuple[str, str], ...] | list[tuple[str, str]] | None,
+    ua: str,
+) -> tuple[tuple[str, str], ...]:
+    """B-2: 单跳反代未显式带 User-Agent 时自动透传客户端 UA，防 115 CDN 403 与误逐出健康账号。"""
+    out = [(str(k), str(v)) for k, v in (headers or ()) if str(k or "").strip()]
+    clean_ua = str(ua or "").strip()
+    if clean_ua and not any(k.lower() == "user-agent" for k, _ in out):
+        out.append(("User-Agent", clean_ua))
+    return tuple(out)
+
+
+def _is_explicit_false_flag(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw is False
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in {"false", "0"}
+
+
+def _is_playback_info_browse_only(request: Request, body: bytes | None) -> bool:
+    """M-6: 解析 query 与 POST JSON body 中的 IsPlayback / AutoOpenLiveStream，显式为 false 时判定仅详情浏览跳过抢跑预热。"""
+    for qk in ("isplayback", "autoopenlivestream"):
+        qv = _extract_query_param_ci(request, qk)
+        if qv and _is_explicit_false_flag(qv):
+            return True
+    if body:
+        try:
+            parsed_body = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            parsed_body = None
+        if isinstance(parsed_body, dict):
+            for k, v in parsed_body.items():
+                if str(k or "").strip().lower() in {"isplayback", "autoopenlivestream"} and _is_explicit_false_flag(v):
+                    return True
+    return False
+
+
+def _extract_client_device_id(request: Request) -> str:
+    for qk in ("DeviceId", "deviceId", "device_id"):
+        val = str(request.query_params.get(qk) or "").strip()
+        if val:
+            return val
+    for hk in ("x-emby-device-id", "x-mediabrowser-device-id"):
+        val = str(request.headers.get(hk) or "").strip()
+        if val:
+            return val
+    auth = str(request.headers.get("authorization") or "")
+    auth_map = {k.lower(): v.strip() for k, v in _AUTH_KV_RE.findall(auth) if v.strip()}
+    for key in ("deviceid", "client"):
+        if auth_map.get(key):
+            return auth_map[key]
+    return str(request.headers.get("x-emby-client") or "").strip()
+
+
+def is_browser_web_client(request: Request) -> bool:
+    """精准识别浏览器 Web 播放器（用于无 CORS CDN 单跳反代兜底），绝不误伤原生播放器。"""
+    ua = str(request.headers.get("user-agent") or "").strip()
+    low_ua = ua.lower()
+    if any(tok in low_ua for tok in _NATIVE_PLAYER_UA_TOKENS):
+        return False
+    if str(request.headers.get("origin") or "").strip():
+        return True
+    sfd = str(request.headers.get("sec-fetch-dest") or "").strip().lower()
+    sfm = str(request.headers.get("sec-fetch-mode") or "").strip().lower()
+    if sfd in ("video", "audio", "empty") or sfm in ("cors", "no-cors"):
+        return True
+    if "mozilla/5.0" in low_ua and any(tok in low_ua for tok in ("chrome/", "firefox/", "safari/", "edg/")):
+        return True
+    return False
+
+
+def is_https_client_request(request: Request) -> bool:
+    xfp = str(request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if xfp:
+        return xfp == "https"
+    return str(getattr(request.url, "scheme", "") or "").strip().lower() == "https"
 
 
 def _extract_query_param_ci(request: Request, name: str) -> str:
@@ -465,6 +783,10 @@ def _build_proxy_asgi_app(
     target_type = str(norm.get("type") or "generic").strip().lower()
     strm_path_map = parse_strm_path_map(norm.get("strm_path_map"))
     rewrite_playback_info = bool(norm.get("rewrite_playback_info", True))
+    bypass_intranet = bool(norm.get("bypass_intranet", False))
+    target_bypass_nets = _parse_cidrs(norm.get("bypass_cidrs"))
+    effective_bypass_nets = target_bypass_nets if target_bypass_nets else (networks if bypass_intranet else [])
+
     raw_max_conn = str(os.getenv("REVERSE_PROXY_MAX_CONNECTIONS") or "").strip()
     max_conns = max(64, min(1024, int(raw_max_conn))) if raw_max_conn.isdigit() else 256
     client = httpx.AsyncClient(
@@ -472,17 +794,160 @@ def _build_proxy_asgi_app(
         follow_redirects=False,
         limits=httpx.Limits(max_connections=max_conns, max_keepalive_connections=min(64, max_conns // 2)),
     )
-    # v2.54.0: 30s 有界 LRU 缓存 Emby/Jellyfin Items 元数据，消除 50 并发每次 Range/Seek 重复打 Emby /Items 接口
-    from collections import OrderedDict as _OrderedDict
-    import hashlib as _hashlib
-
-    _emby_item_cache: _OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = _OrderedDict()
+    # 30s 有界 LRU 缓存 Emby/Jellyfin Items 元数据；60s 有界 LRU 缓存 PlaybackInfo MediaSources.Path（按用户 token 隔离，0-RTT）
+    _emby_item_cache: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
     _EMBY_ITEM_CACHE_MAX = 4096
     _EMBY_ITEM_CACHE_TTL = 30.0
+    _pb_source_cache: OrderedDict[tuple[str, str, str], tuple[float, str]] = OrderedDict()
+    _pb_source_epoch = _get_pb_source_cache_epoch()
+    _PB_SOURCE_CACHE_MAX = 4096
+    _PB_SOURCE_CACHE_TTL = 60.0
+    _bg_prewarm_tasks: set[asyncio.Task[Any]] = set()
+
+    def _sync_pb_source_epoch() -> None:
+        nonlocal _pb_source_epoch
+        cur_epoch = _get_pb_source_cache_epoch()
+        if cur_epoch != _pb_source_epoch:
+            _pb_source_cache.clear()
+            _emby_item_cache.clear()
+            _pb_source_epoch = cur_epoch
+
+    def _put_pb_source_cache(
+        token: str,
+        item_id: str,
+        ms_id: str,
+        raw_ms_path: str,
+        *,
+        is_primary: bool = False,
+    ) -> None:
+        _sync_pb_source_epoch()
+        tok_sig = _hash_emby_token(token)
+        if not tok_sig or not item_id or not raw_ms_path:
+            return
+        now_m = time.monotonic()
+        exp_m = now_m + _PB_SOURCE_CACHE_TTL
+        keys_to_put = [(tok_sig, str(item_id), str(ms_id))]
+        if is_primary:
+            keys_to_put.append((tok_sig, str(item_id), ""))
+        for k in keys_to_put:
+            _pb_source_cache[k] = (exp_m, raw_ms_path)
+            _pb_source_cache.move_to_end(k)
+        while len(_pb_source_cache) > _PB_SOURCE_CACHE_MAX:
+            _pb_source_cache.popitem(last=False)
+
+    def _get_pb_source_cache(token: str, item_id: str, media_source_id: str) -> str | None:
+        _sync_pb_source_epoch()
+        tok_sig = _hash_emby_token(token)
+        if not tok_sig or not item_id:
+            return None
+        now_m = time.monotonic()
+        key = (tok_sig, str(item_id), str(media_source_id)) if media_source_id else (tok_sig, str(item_id), "")
+        ent = _pb_source_cache.get(key)
+        if ent is None:
+            return None
+        exp_m, raw_path = ent
+        if now_m < exp_m and raw_path:
+            _pb_source_cache.move_to_end(key)
+            return raw_path
+        _pb_source_cache.pop(key, None)
+        return None
+
+    def _schedule_playbackinfo_prewarm(
+        discovered: list[tuple[str, str, dict[str, str]]],
+        *,
+        client_ip: str,
+        device_id: str,
+        request_ua: str,
+        is_intranet: bool,
+    ) -> None:
+        """PlaybackInfo 命中后异步防抖抢跑预热直链（支持 115 记忆真实流 UA）。"""
+        if not discovered:
+            return
+        if os.getenv("XXM_TESTING") == "1" and os.getenv("REVERSE_PROXY_TEST_PREWARM") != "1":
+            return
+        from app.extensions.runtime.drive_op import is_media_scanner_probe_ua
+        from app.services import dl2_redirect
+        from app.services.dl2_redirect_parts.pool_cache import run_in_dl2_playback_pool
+        from app.services.dl2_redirect_parts.router import get_cached_dl2_playback_options_fast
+
+        if not dl2_redirect.is_dl2_enabled() or not dl2_redirect.is_dl2_prewarm_enabled():
+            return
+        remembered_ua = get_remembered_stream_ua(client_ip, device_id)
+        fallback_ua = "" if is_media_scanner_probe_ua(request_ua) else request_ua
+        eff_ua = remembered_ua or fallback_ua
+        ua_bucket = hashlib.sha1(eff_ua.encode("utf-8", errors="ignore")).hexdigest()[:12] if eff_ua else "default"
+
+        drive_key, rel_path, anchors = discovered[0]
+        spec = dl2_redirect.DL2_DRIVE_SPECS.get(drive_key)
+        if spec is None:
+            return
+        # 115 强 UA 绑定盘：仅在记住真实流 UA（或非探针请求 UA）时才抢跑预热，避免浪费 quota
+        if spec.ua_bound and not eff_ua:
+            return
+
+        now_m = time.monotonic()
+        dedup_key = (drive_key, rel_path, ua_bucket)
+        with _PB_PREWARM_LOCK:
+            last_ts = _PB_PREWARM_RECENT.get(dedup_key)
+            if last_ts is not None and (now_m - last_ts) < _PB_PREWARM_DEBOUNCE_SECONDS:
+                return
+            _PB_PREWARM_RECENT[dedup_key] = now_m
+            _PB_PREWARM_RECENT.move_to_end(dedup_key)
+            cutoff = now_m - 120.0
+            while _PB_PREWARM_RECENT:
+                oldest_k, oldest_ts = next(iter(_PB_PREWARM_RECENT.items()))
+                if len(_PB_PREWARM_RECENT) > _PB_PREWARM_MAX or oldest_ts < cutoff:
+                    _PB_PREWARM_RECENT.popitem(last=False)
+                else:
+                    break
+
+        hint_aid = int(anchors["aid"]) if str(anchors.get("aid") or "").isdigit() else None
+        hint_sz = int(anchors["sz"]) if str(anchors.get("sz") or "").isdigit() else 0
+
+        async def _prewarm_task() -> None:
+            try:
+                from app.db.session import engine as db_engine, session_scope
+
+                def _run_sync() -> None:
+                    pb_opts = get_cached_dl2_playback_options_fast()
+                    if pb_opts is None:
+                        with session_scope(auto_commit=False) as db:
+                            pb_opts = dl2_redirect.get_dl2_playback_options(db)
+                    eff_q = dl2_redirect.resolve_effective_quark_quality(
+                        drive_key,
+                        pb_opts,
+                        client_ip=client_ip,
+                        force_wan=(not is_intranet),
+                    )
+                    dl2_redirect.resolve_for_redirect_in_fresh_session(
+                        db_engine,
+                        drive_key,
+                        rel_path,
+                        user_agent=eff_ua,
+                        client_ip=client_ip,
+                        is_head=False,
+                        quality=eff_q,
+                        already_decoded=True,
+                        hint_fid=anchors.get("fid"),
+                        hint_pick_code=anchors.get("pc", ""),
+                        hint_account_id=hint_aid,
+                        hint_size=hint_sz,
+                        hint_sig=anchors.get("sig"),
+                        from_prewarm=True,
+                    )
+
+                await run_in_dl2_playback_pool(_run_sync)
+            except Exception as exc:
+                logger.debug("reverse_proxy playbackinfo prewarm skipped drive=%s err=%s", drive_key, exc)
+
+        task = asyncio.create_task(_prewarm_task())
+        _bg_prewarm_tasks.add(task)
+        task.add_done_callback(_bg_prewarm_tasks.discard)
 
     async def _fetch_emby_item_cached(item_id: str, token: str) -> dict[str, Any] | None:
-        # m-07: 使用 sha256[:32] 摘要避免 sha1[:8] 碰撞，且优先经 Header 传递 Token 避免泄露进日志 URL query
-        tok_sig = _hashlib.sha256(token.encode("utf-8", errors="ignore")).hexdigest()[:32]
+        _sync_pb_source_epoch()
+        # m-07: 使用 sha256[:32] 摘要避免 sha1[:8] 碰撞；双带 X-Emby-Token + Authorization 兼容非管理员家人账号
+        tok_sig = hashlib.sha256(token.encode("utf-8", errors="ignore")).hexdigest()[:32]
         ck = (item_id, tok_sig)
         now_m = time.monotonic()
         cached_ent = _emby_item_cache.get(ck)
@@ -492,13 +957,28 @@ def _build_proxy_asgi_app(
                 _emby_item_cache.move_to_end(ck)
                 return obj
             _emby_item_cache.pop(ck, None)
-        info_resp = await client.get(
-            f"{target_url}/Items",
-            params={"Ids": item_id, "Fields": "Path,MediaSources"},
-            headers={"X-Emby-Token": token},
-            timeout=8.0,
+
+        dual_headers = {
+            "X-Emby-Token": token,
+            "Authorization": f'MediaBrowser Token="{token}"',
+        }
+        candidate_urls = (
+            [f"{target_url}/Items"]
+            if target_url.lower().endswith("/emby")
+            else [f"{target_url}/emby/Items", f"{target_url}/Items"]
         )
-        if info_resp.status_code != 200:
+        info_resp: httpx.Response | None = None
+        for idx, endpoint in enumerate(candidate_urls):
+            resp = await client.get(
+                endpoint,
+                params={"Ids": item_id, "Fields": "Path,MediaSources"},
+                headers=dual_headers,
+                timeout=8.0,
+            )
+            info_resp = resp
+            if resp.status_code != 404 or idx == len(candidate_urls) - 1:
+                break
+        if info_resp is None or info_resp.status_code != 200:
             return None
         items = (info_resp.json() or {}).get("Items") or []
         item_obj = (items[0] or {}) if items else {}
@@ -510,59 +990,81 @@ def _build_proxy_asgi_app(
             return item_obj
         return None
 
-    async def _try_hijack_emby_302(request: Request, item_id: str, *, client_ip: str) -> Response | None:
+    async def _try_hijack_emby_302(
+        request: Request,
+        item_id: str,
+        *,
+        client_ip: str,
+        is_intranet: bool,
+    ) -> Response | None:
         token = _extract_emby_token(request)
         if not token:
             return None
         try:
-            item_obj = await _fetch_emby_item_cached(item_id, token)
-            if not item_obj:
-                return None
             media_source_id = _extract_query_param_ci(request, "MediaSourceId")
-
             dl_target: tuple[str, str, dict[str, str]] | None = None
-            media_sources = item_obj.get("MediaSources") or []
-            matched_explicit_source = False
-            if media_source_id and isinstance(media_sources, list):
-                for ms in media_sources:
-                    if isinstance(ms, dict) and str(ms.get("Id") or "").strip() == media_source_id:
-                        matched_explicit_source = True
-                        dl_target = extract_dl_target_with_anchors_from_media_path(
-                            str(ms.get("Path") or ""),
-                            strm_path_map=strm_path_map,
-                            fallback_strm_root=default_strm_root,
-                        )
-                        break
-                # P2-2 (M-19): 客户端明确指定 MediaSourceId 且该版本非 .strm 时直接透传 Emby，严禁劫持其他版本
-                if matched_explicit_source and dl_target is None:
-                    return None
-            if dl_target is None and not matched_explicit_source:
-                media_path = str(item_obj.get("Path") or "")
+
+            # 1) 0-RTT 热缓存优先：按用户 token 隔离复用 PlaybackInfo 刚写入的 (tok_sig, item_id, media_source_id) -> Path
+            hot_path = _get_pb_source_cache(token, item_id, media_source_id)
+            if hot_path:
                 dl_target = extract_dl_target_with_anchors_from_media_path(
-                    media_path,
+                    hot_path,
                     strm_path_map=strm_path_map,
                     fallback_strm_root=default_strm_root,
                 )
-            if dl_target is None and not matched_explicit_source and isinstance(media_sources, list):
-                for ms in media_sources:
-                    if isinstance(ms, dict):
-                        dl_target = extract_dl_target_with_anchors_from_media_path(
-                            str(ms.get("Path") or ""),
-                            strm_path_map=strm_path_map,
-                            fallback_strm_root=default_strm_root,
-                        )
-                        if dl_target is not None:
+
+            # 2) 冷未命中：回查 Emby/Jellyfin /emby/Items -> /Items（双带鉴权头兼容非管理员家人账号）
+            if dl_target is None:
+                item_obj = await _fetch_emby_item_cached(item_id, token)
+                if not item_obj:
+                    return None
+                media_sources = item_obj.get("MediaSources") or []
+                matched_explicit_source = False
+                if media_source_id and isinstance(media_sources, list):
+                    for ms in media_sources:
+                        if isinstance(ms, dict) and str(ms.get("Id") or "").strip() == media_source_id:
+                            matched_explicit_source = True
+                            dl_target = extract_dl_target_with_anchors_from_media_path(
+                                str(ms.get("Path") or ""),
+                                strm_path_map=strm_path_map,
+                                fallback_strm_root=default_strm_root,
+                            )
                             break
+                    # P2-2 (M-19): 客户端明确指定 MediaSourceId 且该版本非 .strm 时直接透传 Emby，严禁劫持其他版本
+                    if matched_explicit_source and dl_target is None:
+                        return None
+                if dl_target is None and not matched_explicit_source:
+                    media_path = str(item_obj.get("Path") or "")
+                    dl_target = extract_dl_target_with_anchors_from_media_path(
+                        media_path,
+                        strm_path_map=strm_path_map,
+                        fallback_strm_root=default_strm_root,
+                    )
+                if dl_target is None and not matched_explicit_source and isinstance(media_sources, list):
+                    for ms in media_sources:
+                        if isinstance(ms, dict):
+                            dl_target = extract_dl_target_with_anchors_from_media_path(
+                                str(ms.get("Path") or ""),
+                                strm_path_map=strm_path_map,
+                                fallback_strm_root=default_strm_root,
+                            )
+                            if dl_target is not None:
+                                break
             if dl_target is None:
                 return None
+
             drive_key, rel_path, anchors = dl_target
             from app.db.session import engine as db_engine, session_scope
             from app.services import dl2_redirect
             from app.services.dl2_redirect_parts.pool_cache import async_probe_gate, run_in_dl2_playback_pool
             from app.services.dl2_redirect_parts.router import get_cached_dl2_playback_options_fast
+            from app.services.dl2_stream_proxy import proxy_stream_response
 
             ua = str(request.headers.get("user-agent") or "")
             is_head = request.method.upper() == "HEAD"
+            if not is_head and ua:
+                remember_real_stream_ua(client_ip, _extract_client_device_id(request), ua)
+
             hint_aid = int(anchors["aid"]) if str(anchors.get("aid") or "").isdigit() else None
             hint_sz = int(anchors["sz"]) if str(anchors.get("sz") or "").isdigit() else 0
 
@@ -575,7 +1077,7 @@ def _build_proxy_asgi_app(
                     drive_key,
                     pb_opts,
                     client_ip=client_ip,
-                    force_wan=True,
+                    force_wan=(not is_intranet),
                 )
                 res = dl2_redirect.resolve_for_redirect_in_fresh_session(
                     db_engine,
@@ -592,52 +1094,272 @@ def _build_proxy_asgi_app(
                     hint_size=hint_sz,
                     hint_sig=anchors.get("sig"),
                 )
-                return res, pb_opts
+                return res, pb_opts, eff_quality
 
             async with async_probe_gate(ua, is_head=is_head):
-                (link, _cache_state, _res_ms, _hop_ms), pb_opts = await run_in_dl2_playback_pool(_resolve_sync)
-            if link.mode == "redirect":
-                if is_head:
-                    total_size, ct = await run_in_dl2_playback_pool(
-                        lambda: dl2_redirect.probe_redirect_head_meta(
-                            link.url,
-                            cached_size=link.size,
-                            clean_path=rel_path,
-                            user_agent=ua,
+                (link, _cache_state, _res_ms, _hop_ms), pb_opts, eff_quality = await run_in_dl2_playback_pool(_resolve_sync)
+
+            link_account_id = int(getattr(link, "account_id", 0) or 0)
+            link_fid = str(getattr(link, "fid", "") or "")
+            link_size = int(getattr(link, "size", 0) or 0)
+            link_url = str(getattr(link, "url", "") or "")
+            link_mode = str(getattr(link, "mode", "redirect") or "redirect")
+
+            if not is_head and link_account_id > 0:
+                dl2_redirect.schedule_next_episode_prewarm(
+                    drive_key=drive_key,
+                    clean_path=rel_path,
+                    account_id=link_account_id,
+                    user_agent=ua,
+                    quality=eff_quality,
+                    client_ip=client_ip,
+                )
+
+            if is_head and link_mode == "redirect":
+                total_size, ct = await run_in_dl2_playback_pool(
+                    lambda: dl2_redirect.probe_redirect_head_meta(
+                        link_url,
+                        cached_size=link_size,
+                        clean_path=rel_path,
+                        user_agent=ua,
+                        drive_key=drive_key,
+                        fid=link_fid,
+                    )
+                )
+                hdrs = {
+                    "Accept-Ranges": "bytes",
+                    "Content-Type": ct,
+                    "Cache-Control": "no-store, no-cache, must-revalidate",
+                    "Pragma": "no-cache",
+                    "X-CloudAutoStrm-Proxy": "302-head",
+                }
+                req_origin = str(request.headers.get("origin") or "").strip()
+                if req_origin:
+                    hdrs["Access-Control-Allow-Origin"] = req_origin
+                    hdrs["Vary"] = "Origin"
+                    hdrs["Access-Control-Expose-Headers"] = "Content-Length, Content-Range, Accept-Ranges"
+                if total_size and total_size > 0:
+                    hdrs["Content-Length"] = str(total_size)
+                return Response(status_code=200, headers=hdrs)
+
+            # 判定是否需 :8097 同进程单跳直出反代（避免回退 Emby 双跳）
+            is_streaming_link = dl2_redirect.is_streaming_direct_link(link)
+            use_single_hop_proxy = link_mode == "proxy"
+            proxy_reason = "drive-proxy" if use_single_hop_proxy else ""
+            if not use_single_hop_proxy and (
+                drive_key == "quark" or "quark.cn" in urlsplit(link_url).netloc.lower()
+            ):
+                force_px, _ = dl2_redirect.should_force_quark_windowed_proxy(
+                    request.headers.get("range"),
+                    is_head=is_head,
+                    transport_mode=str(pb_opts.get("quark_intranet_transport") or "auto"),
+                    is_m3u8=is_streaming_link,
+                )
+                if force_px:
+                    use_single_hop_proxy = True
+                    proxy_reason = "quark-windowed"
+            if not use_single_hop_proxy and not is_head:
+                if is_https_client_request(request) and link_url.lower().startswith("http://"):
+                    use_single_hop_proxy = True
+                    proxy_reason = "https-mixed-content"
+                elif is_browser_web_client(request) and drive_key in _NON_CORS_CDN_DRIVES:
+                    use_single_hop_proxy = True
+                    proxy_reason = "browser-cors"
+
+            if use_single_hop_proxy:
+                active_account = {
+                    "id": link_account_id,
+                    "name": str(getattr(link, "account_name", "") or ""),
+                }
+
+                def _evict_on_auth() -> None:
+                    aid = int(active_account["id"] or 0)
+                    if aid > 0:
+                        from app.services.dl2_redirect_parts.pool_cache import evict_account_adapter_everywhere
+
+                        spec = dl2_redirect.DL2_DRIVE_SPECS.get(drive_key)
+                        eff_dt = spec.drive_type if spec is not None else drive_key
+                        evict_account_adapter_everywhere(
+                            aid,
+                            drive_type=eff_dt,
+                            account_name=active_account["name"] or None,
                         )
-                    )
-                    hdrs = {"Accept-Ranges": "bytes", "Content-Type": ct, "X-CloudAutoStrm-Proxy": "302-head"}
-                    if total_size and total_size > 0:
-                        hdrs["Content-Length"] = str(total_size)
-                    return Response(status_code=200, headers=hdrs)
-                # 夸克无界 Range 307 直连会被限速 ~100KB/s，回退走 Emby→/dl2/ 8MiB 窗口反代；
-                # 转码流（.m3u8 / tv_streaming MP4）与 /dl2/ 主路由保持一致，直接放行 307
-                if drive_key == "quark" or "quark.cn" in urlsplit(str(link.url or "")).netloc.lower():
-                    force_px, _ = dl2_redirect.should_force_quark_windowed_proxy(
-                        request.headers.get("range"),
+                        dl2_redirect.record_dl2_auth_failure(aid, active_account["name"], drive_key, "rp_single_hop_401_403")
+                        dl2_redirect.dl2_link_cache.evict_account_path(aid, rel_path)
+
+                def _refresh_upstream() -> tuple[str, tuple[tuple[str, str], ...]]:
+                    old_id = int(active_account["id"] or 0)
+                    if old_id > 0:
+                        dl2_redirect.dl2_link_cache.evict_account_path(old_id, rel_path)
+                    refreshed, _, _, _ = dl2_redirect.resolve_for_redirect_in_fresh_session(
+                        db_engine,
+                        drive_key,
+                        rel_path,
+                        user_agent=ua,
+                        client_ip=client_ip,
+                        nocache=True,
                         is_head=False,
-                        transport_mode=str(pb_opts.get("quark_intranet_transport") or "auto"),
-                        is_m3u8=dl2_redirect.is_streaming_direct_link(link),
+                        quality=eff_quality,
+                        already_decoded=True,
+                        hint_fid=anchors.get("fid"),
+                        hint_pick_code=anchors.get("pc", ""),
+                        hint_account_id=hint_aid,
+                        hint_size=hint_sz,
+                        hint_sig=anchors.get("sig"),
                     )
-                    if force_px:
-                        _record_rp_metric("hijack_fallbacks")
-                        return None
+                    active_account["id"] = int(getattr(refreshed, "account_id", 0) or 0)
+                    active_account["name"] = str(getattr(refreshed, "account_name", "") or "")
+                    return str(refreshed.url), _ensure_upstream_user_agent(
+                        getattr(refreshed, "upstream_headers", ()),
+                        ua,
+                    )
+
+                extra_px_hdrs: dict[str, str] = {
+                    "Cache-Control": "no-store, no-cache, must-revalidate",
+                    "Pragma": "no-cache",
+                    "X-CloudAutoStrm-Proxy": f"single-hop-proxy:{proxy_reason}",
+                }
+                req_origin = str(request.headers.get("origin") or "").strip()
+                if req_origin:
+                    extra_px_hdrs["Access-Control-Allow-Origin"] = req_origin
+                    extra_px_hdrs["Vary"] = "Origin"
+                if not is_streaming_link:
+                    extra_px_hdrs["Content-Disposition"] = dl2_redirect.build_rfc5987_content_disposition(rel_path)
+
                 _record_rp_metric("hijack_302_hits")
-                return RedirectResponse(url=link.url, status_code=307, headers={"X-CloudAutoStrm-Proxy": "302-hijack"})
+                return await proxy_stream_response(
+                    request,
+                    drive_key=drive_key,
+                    clean_path=rel_path,
+                    fid=link_fid,
+                    account_id=link_account_id,
+                    upstream_url=link_url,
+                    upstream_headers=_ensure_upstream_user_agent(
+                        getattr(link, "upstream_headers", ()),
+                        ua,
+                    ),
+                    extra_headers=extra_px_hdrs,
+                    is_head=is_head,
+                    file_size=link_size,
+                    on_auth_error=_evict_on_auth,
+                    refresh_upstream=_refresh_upstream,
+                    proxy_url=str(getattr(link, "proxy_url", "") or ""),
+                )
+
+            _record_rp_metric("hijack_302_hits")
+            redirect_headers: dict[str, str] = {
+                "Cache-Control": "no-store, no-cache, must-revalidate",
+                "Pragma": "no-cache",
+                "X-CloudAutoStrm-Proxy": "302-hijack",
+            }
+            if not is_streaming_link:
+                redirect_headers["Content-Disposition"] = dl2_redirect.build_rfc5987_content_disposition(rel_path)
+            return RedirectResponse(url=link_url, status_code=302, headers=redirect_headers)
         except Exception as exc:
             _record_rp_metric("hijack_fallbacks")
             logger.debug("reverse_proxy hijack fallback to upstream item=%s err=%s", item_id, exc)
         return None
 
+    async def _ws_proxy_handler(websocket: WebSocket) -> None:
+        """Starlette WebSocketRoute 双工透明转发（/embywebsocket、/socket 等）。"""
+        import websockets
+
+        path = websocket.url.path or "/"
+        query = websocket.url.query
+        if target_url.lower().startswith("https://"):
+            ws_base = "wss://" + target_url[8:]
+        elif target_url.lower().startswith("http://"):
+            ws_base = "ws://" + target_url[7:]
+        else:
+            ws_base = target_url
+        upstream_ws_url = f"{ws_base}{path}" + (f"?{query}" if query else "")
+
+        fwd_headers: dict[str, str] = {}
+        for k, v in websocket.headers.items():
+            if k.lower() not in _WS_SKIP_HEADERS:
+                fwd_headers[k] = v
+        raw_subprotos = str(websocket.headers.get("sec-websocket-protocol") or "").strip()
+        subprotocols = [p.strip() for p in raw_subprotos.split(",") if p.strip()] or None
+
+        conn_sig = inspect.signature(websockets.connect)
+        conn_kwargs: dict[str, Any] = {"open_timeout": 10}
+        if subprotocols:
+            conn_kwargs["subprotocols"] = subprotocols
+        if "additional_headers" in conn_sig.parameters:
+            conn_kwargs["additional_headers"] = fwd_headers
+        elif "extra_headers" in conn_sig.parameters:
+            conn_kwargs["extra_headers"] = fwd_headers
+        if "proxy" in conn_sig.parameters:
+            conn_kwargs["proxy"] = None
+
+        try:
+            async with websockets.connect(upstream_ws_url, **conn_kwargs) as upstream_ws:
+                await websocket.accept(subprotocol=getattr(upstream_ws, "subprotocol", None))
+
+                async def _client_to_upstream() -> None:
+                    while True:
+                        msg = await websocket.receive()
+                        msg_type = msg.get("type")
+                        if msg_type == "websocket.disconnect":
+                            break
+                        if msg.get("text") is not None:
+                            await upstream_ws.send(msg["text"])
+                        elif msg.get("bytes") is not None:
+                            await upstream_ws.send(msg["bytes"])
+
+                async def _upstream_to_client() -> None:
+                    async for payload in upstream_ws:
+                        if isinstance(payload, bytes):
+                            await websocket.send_bytes(payload)
+                        else:
+                            await websocket.send_text(str(payload))
+
+                t1 = asyncio.create_task(_client_to_upstream())
+                t2 = asyncio.create_task(_upstream_to_client())
+                done: set[asyncio.Task[Any]] = set()
+                pending: set[asyncio.Task[Any]] = {t1, t2}
+                try:
+                    done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for p in pending:
+                        if not p.done():
+                            p.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                for d in done:
+                    try:
+                        d.result()
+                    except (WebSocketDisconnect, asyncio.CancelledError) as ws_done_exc:
+                        logger.debug("reverse_proxy ws relay closed: %s", type(ws_done_exc).__name__)
+                    except Exception as inner_exc:
+                        logger.debug("reverse_proxy ws relay ended: %s", inner_exc)
+        except (WebSocketDisconnect, asyncio.CancelledError) as ws_outer_exc:
+            logger.debug("reverse_proxy ws disconnected: %s", type(ws_outer_exc).__name__)
+        except Exception as exc:
+            logger.debug("reverse_proxy ws upstream error target=%s err=%s", target_url, exc)
+            try:
+                await websocket.close(code=1011)
+            except Exception as close_exc:
+                logger.debug("reverse_proxy ws close ignored: %s", close_exc)
+
     async def _proxy_handler(request: Request) -> Response:
         client_ip = resolve_proxy_client_ip(request, networks)
         path = request.url.path or "/"
         query = request.url.query
-        is_wan_emby = target_type in ("emby", "jellyfin") and not is_client_intranet(client_ip, networks)
-        if is_wan_emby:
+        is_intranet = is_client_intranet(client_ip, networks)
+        should_bypass = bool(effective_bypass_nets and is_client_intranet(client_ip, effective_bypass_nets))
+        if should_bypass:
+            _record_rp_metric("intranet_bypasses")
+        is_emby_hijack_active = target_type in ("emby", "jellyfin") and not should_bypass
+        if is_emby_hijack_active and request.method.upper() in ("GET", "HEAD"):
             m = _EMBY_STREAM_RE.match(path)
             if m:
-                hijacked = await _try_hijack_emby_302(request, m.group(1), client_ip=client_ip)
+                hijacked = await _try_hijack_emby_302(
+                    request,
+                    m.group(1),
+                    client_ip=client_ip,
+                    is_intranet=is_intranet,
+                )
                 if hijacked is not None:
                     return hijacked
 
@@ -666,13 +1388,14 @@ def _build_proxy_asgi_app(
         try:
             up_resp = await client.send(req, stream=True)
         except Exception as exc:
+            _record_rp_metric("upstream_errors")
             logger.warning("reverse_proxy upstream error target=%s err=%s", target_url, exc)
             return Response(content=f"Bad Gateway: {type(exc).__name__}", status_code=502)
 
-        # v2.45.1: 外网 Emby/Jellyfin PlaybackInfo JSON 改写（保持 .strm 内网地址不变也能外网 302 播放）
+        # v2.45.1 / v2.60.0: Emby/Jellyfin PlaybackInfo JSON 改写 + 60s MediaSources 热缓存 + 异步防抖抢跑预热
         pb_match = (
             _EMBY_PLAYBACK_INFO_RE.match(path)
-            if (is_wan_emby and rewrite_playback_info and request.method.upper() in ("GET", "POST"))
+            if (is_emby_hijack_active and rewrite_playback_info and request.method.upper() in ("GET", "POST"))
             else None
         )
         if (
@@ -700,17 +1423,55 @@ def _build_proxy_asgi_app(
                     }
                     try:
                         parsed = json.loads(raw_buf.decode("utf-8"))
+                        pb_token = _extract_emby_token(request)
+                        discovered_targets: list[tuple[str, str, dict[str, str]]] = []
+                        primary_written = False
+
+                        def _on_discovered(iid: str, msid: str, raw_p: str) -> None:
+                            nonlocal primary_written
+                            _put_pb_source_cache(
+                                pb_token,
+                                iid,
+                                msid,
+                                raw_p,
+                                is_primary=(not primary_written),
+                            )
+                            primary_written = True
+                            dt_parsed = extract_dl_target_with_anchors_from_media_path(
+                                raw_p,
+                                strm_path_map=strm_path_map,
+                                fallback_strm_root=default_strm_root,
+                            )
+                            if dt_parsed is not None:
+                                discovered_targets.append(dt_parsed)
+
+                        pb_stats: dict[str, int] = {}
                         new_payload, rewritten_cnt = rewrite_emby_playback_info_payload(
                             parsed,
                             item_id=pb_match.group(1),
                             request_path=path,
-                            token=_extract_emby_token(request),
+                            token=pb_token,
                             strm_path_map=strm_path_map,
                             fallback_strm_root=default_strm_root,
+                            on_media_source_discovered=_on_discovered,
+                            stats=pb_stats,
                         )
-                        if rewritten_cnt > 0:
+                        if discovered_targets and not _is_playback_info_browse_only(request, body):
+                            _schedule_playbackinfo_prewarm(
+                                discovered_targets,
+                                client_ip=client_ip,
+                                device_id=_extract_client_device_id(request),
+                                request_ua=str(request.headers.get("user-agent") or ""),
+                                is_intranet=is_intranet,
+                            )
+                        sanitized_cnt = int(pb_stats.get("path_sanitized") or 0)
+                        if rewritten_cnt > 0 or sanitized_cnt > 0:
                             out_bytes = json.dumps(new_payload, ensure_ascii=False).encode("utf-8")
-                            resp_headers["X-CloudAutoStrm-Proxy"] = f"playbackinfo-rewrite:{rewritten_cnt}"
+                            resp_headers["X-CloudAutoStrm-Proxy"] = (
+                                f"playbackinfo-rewrite:{rewritten_cnt}"
+                                if rewritten_cnt > 0
+                                else f"playbackinfo-sanitize:{sanitized_cnt}"
+                            )
                             resp_headers["Content-Length"] = str(len(out_bytes))
                             return Response(
                                 content=out_bytes,
@@ -765,10 +1526,17 @@ def _build_proxy_asgi_app(
         return StreamingResponse(_stream(), status_code=up_resp.status_code, headers=resp_headers)
 
     async def _on_shutdown() -> None:
+        for t in list(_bg_prewarm_tasks):
+            t.cancel()
+        if _bg_prewarm_tasks:
+            await asyncio.gather(*list(_bg_prewarm_tasks), return_exceptions=True)
         await client.aclose()
 
     return Starlette(
-        routes=[Route("/{path:path}", _proxy_handler, methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])],
+        routes=[
+            WebSocketRoute("/{path:path}", _ws_proxy_handler),
+            Route("/{path:path}", _proxy_handler, methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]),
+        ],
         on_shutdown=[_on_shutdown],
     )
 
@@ -880,6 +1648,24 @@ def normalize_proxy_target(target: dict[str, Any]) -> dict[str, Any]:
     out["strm_path_map"] = str(target.get("strm_path_map") or "").strip()
     raw_rewrite = target.get("rewrite_playback_info")
     out["rewrite_playback_info"] = True if raw_rewrite is None else bool(raw_rewrite)
+    raw_bypass = target.get("bypass_intranet")
+    if isinstance(raw_bypass, bool):
+        out["bypass_intranet"] = raw_bypass
+    elif isinstance(raw_bypass, str):
+        out["bypass_intranet"] = raw_bypass.strip().lower() in {"1", "true", "yes", "on"}
+    else:
+        out["bypass_intranet"] = bool(raw_bypass) if raw_bypass is not None else False
+    raw_bypass_cidrs = target.get("bypass_cidrs")
+    if isinstance(raw_bypass_cidrs, (list, tuple)):
+        out["bypass_cidrs"] = [str(c or "").strip() for c in raw_bypass_cidrs if str(c or "").strip()]
+    elif isinstance(raw_bypass_cidrs, str) and raw_bypass_cidrs.strip():
+        out["bypass_cidrs"] = [
+            c.strip()
+            for c in raw_bypass_cidrs.replace("\r\n", "\n").replace("\n", ",").split(",")
+            if c.strip()
+        ]
+    else:
+        out["bypass_cidrs"] = []
     return out
 
 
@@ -945,21 +1731,27 @@ def stop_reverse_proxy() -> None:
 
 def reload_reverse_proxy() -> dict[str, Any]:
     """按配置热重载可选纯 Python 反代 302 插件（默认关闭时零开销立即返回）。"""
-    global _LOOP, _THREAD, _LAST_ERROR
+    global _LOOP, _THREAD, _LAST_ERROR, _LAST_ERROR_TRANSIENT
     with _STATE_LOCK:
         _stop_all_locked()
         _LAST_ERROR = ""
+        _LAST_ERROR_TRANSIENT = False
         if not is_reverse_proxy_enabled():
             return get_reverse_proxy_status()
 
         try:
+            from sqlalchemy import select
             from app.db.session import session_scope
-            from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
+            from app.models.dl302_setting import DL302Setting
+            from app.services.dl302_settings import load_dl302_config
 
+            # M-2: 纯只读加载配置，严禁调用 get_or_create 触发写锁
             with session_scope(auto_commit=False) as db:
-                cfg = load_dl302_config(get_or_create_dl302_setting(db))
+                row = db.execute(select(DL302Setting).order_by(DL302Setting.id.asc())).scalars().first()
+                cfg = load_dl302_config(row) if row is not None else {}
         except Exception as exc:
             _LAST_ERROR = f"读取反代配置失败：{exc}"
+            _LAST_ERROR_TRANSIENT = True
             logger.warning("reverse_proxy load config failed: %s", exc)
             return get_reverse_proxy_status()
 
@@ -1138,7 +1930,8 @@ def snapshot_reverse_proxy_metrics() -> dict[str, int]:
 
 
 def get_reverse_proxy_status() -> dict[str, Any]:
-    enabled = is_reverse_proxy_enabled()
+    env_mode = get_reverse_proxy_env_mode()
+    enabled = env_mode != "off"
     with _STATE_LOCK:
         thread_alive = bool(_THREAD is not None and _THREAD.is_alive())
         last_error = _LAST_ERROR
@@ -1174,21 +1967,26 @@ def get_reverse_proxy_status() -> dict[str, Any]:
     running = bool(enabled and verified_count > 0)
     return {
         "enabled": enabled,
+        "env_mode": env_mode,
         "running": running,
         "mode": "python_plugin",
         "listeners": listeners,
         "metrics": snapshot_reverse_proxy_metrics(),
         "last_error": last_error or None,
         "note": (
-            f"可选纯 Python 反代 302 插件运行中（已校验监听 {verified_count}/{len(listeners)} 个端口）"
+            f"纯 Python 反代 302 运行中（模式={env_mode}，已校验监听 {verified_count}/{len(listeners)} 个端口）"
             if running
             else (
                 f"反代启动异常：{last_error}"
                 if (enabled and last_error)
                 else (
-                    "已启用但尚未配置有效 proxy_targets"
-                    if enabled
-                    else "默认关闭（零资源占用；按需设 REVERSE_PROXY_302_ENABLED=1 开启）"
+                    "自动就绪（未配置有效 proxy_targets，零线程零端口开销）"
+                    if (enabled and env_mode == "auto")
+                    else (
+                        "已启用但尚未配置有效 proxy_targets"
+                        if enabled
+                        else "已通过 REVERSE_PROXY_302_ENABLED=0 强制关闭（零资源占用）"
+                    )
                 )
             )
         ),

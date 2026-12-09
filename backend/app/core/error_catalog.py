@@ -231,6 +231,11 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
         "请检查 Cookie 是否失效、网络连通性或出站代理配置。",
         retryable=True,
     ),
+    "DRIVE_PROTOCOL_DIAG_COOLDOWN": _entry(
+        "协议诊断快照触发过于频繁",
+        "单账号协议诊断有 60 秒冷却保护以防触发上游风控，请稍候片刻再试。",
+        retryable=True,
+    ),
     "TASK_DUPLICATE_SHAREURL": _entry(
         "已存在相同分享链接的转存任务",
         "请直接编辑现有任务，或在需要独立配置时使用「克隆任务」。",
@@ -613,6 +618,7 @@ _KNOWN_CODES: tuple[str, ...] = (
     "OPERATION_LOG_NOT_FOUND",
     "OUTBOUND_PROXY_INVALID",
     "PERMISSION_NOT_FOUND",
+    "PLAYBACK_FIRST_PLAY_CONFIG_INVALID",
     "PLAYBACK_LOG_PATH_FORBIDDEN",
     "PLUGIN_CONFIG_NOT_FOUND",
     "PLUGIN_CONFIG_PATH_INVALID",
@@ -637,6 +643,8 @@ _KNOWN_CODES: tuple[str, ...] = (
     "SESSION_NOT_FOUND",
     "SETUP_ALREADY_INITIALIZED",
     "SETUP_TOKEN_INVALID",
+    "STRM_SCRAPE_AI_EMPTY_APPROVALS",
+    "STRM_SCRAPE_INVALID_IDS",
     "STRM_SCRAPE_ITEM_NOT_FOUND",
     "SUBREQ_CHANNEL_DISABLED",
     "SUBREQ_NOT_FOUND",

@@ -22,9 +22,11 @@ import time
 from typing import Any
 
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.settings import get_settings
+from app.db.session import isolated_short_session, sqlite_session_holds_write_lock
 from app.models.identify_cache import IdentifyCache
 
 logger = logging.getLogger(__name__)
@@ -137,27 +139,39 @@ def lookup_identify_cache(
     cache_key: str,
     ttl_days: int | None = None,
 ) -> IdentifyCacheHit | None:
-    """按 cache_key 先查进程内存再查 DB；仅返回未过期且 stage=='tmdb' 的命中，命中则 hits += 1。"""
+    """按 cache_key 先查进程内存再查 DB；仅返回未过期且 stage=='tmdb' 的命中，命中则通过独立短会话递增 hits。"""
     eff_ttl = get_cache_ttl_days() if ttl_days is None else max(0, int(ttl_days))
     if db is None or eff_ttl <= 0 or not cache_key:
         return None
 
-    # 1. 优先命中进程内存缓存，同时轻量回写 DB hits 计数（验证 DB 仍存在该记录，防止跨库测试串库）
+    # 1. 优先命中进程内存缓存，同时通过独立只读短会话核验 DB 仍存在该记录（防跨库测试串库）；
+    #    遇锁错或临时 DB 异常时保留有效内存缓存，绝不误删，并绝不在调用方 Session 上做 begin_nested()
     mem_hit = _mem_get(cache_key)
     if mem_hit is not None:
         meta, payload = mem_hit
-        db_synced = False
+        row_id: int | None = None
+        db_check_ok = False
         try:
-            res = db.execute(
-                update(IdentifyCache)
-                .where(IdentifyCache.cache_key == cache_key)
-                .values(hits=IdentifyCache.hits + 1)
-            )
-            db.flush()
-            db_synced = int(res.rowcount or 0) > 0
-        except Exception as exc:
-            logger.warning("identify_cache 内存命中回写 hits 失败 key=%s: %s", cache_key[:10], exc)
-        if db_synced:
+            with isolated_short_session(db) as rdb:
+                found_id = rdb.scalar(select(IdentifyCache.id).where(IdentifyCache.cache_key == cache_key))
+                row_id = int(found_id) if found_id is not None else None
+                db_check_ok = True
+        except SQLAlchemyError as exc:
+            logger.debug("identify_cache 内存命中核验跳过(保留内存缓存) key=%s: %s", cache_key[:10], exc)
+            row_id = -1  # 锁错/瞬时 DB 错：不剔除有效内存缓存
+
+        if not db_check_ok or row_id is not None:
+            if db_check_ok and row_id is not None and row_id > 0 and not sqlite_session_holds_write_lock(db):
+                try:
+                    with isolated_short_session(db) as wdb:
+                        wdb.execute(
+                            update(IdentifyCache)
+                            .where(IdentifyCache.id == row_id)
+                            .values(hits=func.coalesce(IdentifyCache.hits, 0) + 1)
+                        )
+                        wdb.commit()
+                except SQLAlchemyError as exc:
+                    logger.debug("identify_cache 内存命中回写 hits 跳过 key=%s: %s", cache_key[:10], exc)
             with _STATS_LOCK:
                 _SESSION_STATS["hits"] += 1
             logger.info(
@@ -177,13 +191,17 @@ def lookup_identify_cache(
                 payload=payload,
                 source="memory",
             )
-        # DB 中该行已被清理或位于不同库，剔除内存条目后回落 DB 查询
+        # DB 确认已不存在该行（已清理或位于不同测试库），剔除内存条目后回落 DB 查询
         with _MEM_LOCK:
             _MEM_CACHE.pop(cache_key, None)
 
-    # 2. 数据库持久层查询
+    # 2. 数据库持久层查询（独立短会话，绝不触碰调用方事务）
+    row: IdentifyCache | None = None
     try:
-        row = db.scalars(select(IdentifyCache).where(IdentifyCache.cache_key == cache_key)).first()
+        with isolated_short_session(db) as rdb:
+            row = rdb.scalars(select(IdentifyCache).where(IdentifyCache.cache_key == cache_key)).first()
+            if row is not None:
+                rdb.expunge(row)
     except Exception as exc:
         logger.warning("identify_cache 查询失败 key=%s: %s", cache_key[:10], exc)
         return None
@@ -211,11 +229,18 @@ def lookup_identify_cache(
             logger.warning("identify_cache payload 解析失败 key=%s: %s", cache_key[:10], exc)
             payload = {}
 
-    try:
-        row.hits = int(row.hits or 0) + 1
-        db.flush()
-    except Exception as exc:
-        logger.warning("identify_cache 更新 hits 失败 key=%s: %s", cache_key[:10], exc)
+    next_hits = int(row.hits or 0) + 1
+    if not sqlite_session_holds_write_lock(db):
+        try:
+            with isolated_short_session(db) as wdb:
+                wdb.execute(
+                    update(IdentifyCache)
+                    .where(IdentifyCache.id == int(row.id))
+                    .values(hits=func.coalesce(IdentifyCache.hits, 0) + 1)
+                )
+                wdb.commit()
+        except SQLAlchemyError as exc:
+            logger.debug("identify_cache 更新 hits 跳过 key=%s: %s", cache_key[:10], exc)
 
     remaining_s = float(eff_ttl * 86400)
     if updated_at is not None:
@@ -238,7 +263,7 @@ def lookup_identify_cache(
         cache_key[:10],
         row.title,
         row.tmdb_id,
-        row.hits,
+        next_hits,
     )
     return IdentifyCacheHit(
         media_type=meta["media_type"],
@@ -267,19 +292,22 @@ def save_identify_cache(
     payload: dict[str, Any] | None = None,
     ttl_days: int | None = None,
 ) -> IdentifyCache | None:
-    """写入或刷新缓存：仅接受 stage == 'tmdb' 且 tmdb_id 非空的结果。"""
+    """写入或刷新缓存：仅接受 stage == 'tmdb' 且 tmdb_id 非空的结果；通过独立短会话原子提交成功后再写内存层。"""
     eff_ttl = get_cache_ttl_days() if ttl_days is None else max(0, int(ttl_days))
     if db is None or eff_ttl <= 0 or not cache_key:
         return None
     if stage != "tmdb" or not str(tmdb_id or "").strip():
+        return None
+    if sqlite_session_holds_write_lock(db):
+        logger.debug("identify_cache 写入跳过（调用方持有 SQLite 写锁）key=%s", cache_key[:10])
         return None
 
     now = _utcnow()
     payload_dict = dict(payload or {})
     encoded_payload = json.dumps(payload_dict, ensure_ascii=False, default=str) if payload is not None else None
     try:
-        with db.begin_nested():
-            row = db.scalars(select(IdentifyCache).where(IdentifyCache.cache_key == cache_key)).first()
+        with isolated_short_session(db) as wdb:
+            row = wdb.scalars(select(IdentifyCache).where(IdentifyCache.cache_key == cache_key)).first()
             if row is None:
                 row = IdentifyCache(
                     cache_key=cache_key,
@@ -295,7 +323,7 @@ def save_identify_cache(
                     created_at=now,
                     updated_at=now,
                 )
-                db.add(row)
+                wdb.add(row)
             else:
                 row.media_type = str(media_type or "")[:16]
                 row.title = str(title or "")[:255]
@@ -306,7 +334,8 @@ def save_identify_cache(
                 row.confidence = float(confidence or 0.0)
                 row.payload_json = encoded_payload
                 row.updated_at = now
-            db.flush()
+            wdb.commit()
+            wdb.expunge(row)
         _mem_set(
             cache_key,
             {

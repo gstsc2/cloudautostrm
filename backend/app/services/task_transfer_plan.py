@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import logging
 import math
@@ -31,6 +32,7 @@ from app.models.task import Task
 from app.services import operation_logs
 from app.services.library_episode_dedup import (
     collect_library_existing_episodes,
+    collect_library_existing_episodes_detailed,
     is_transfer_junk,
     should_skip_by_episode_dedup,
 )
@@ -194,6 +196,8 @@ def plan_drama_task_transfer(
     *,
     adapter_override: Any = None,
     dest_file_names_override: list[str] | None = None,
+    now_utc: datetime | None = None,
+    force_bypass_quality_wait: bool = False,
 ) -> dict[str, Any]:
     """F-087: 只读计算追剧/订阅任务本次运行将转存的文件与体积（不落盘、不建目录、不调用 save_file）。"""
     shareurl = sanitize_shareurl(getattr(task, "shareurl", ""))
@@ -244,19 +248,92 @@ def plan_drama_task_transfer(
         preview_adapter = mgr.get_adapter_for_task(task_spec, allow_inactive=True)
         resolved_account_name = str(getattr(preview_adapter, "account_name", None) or account_name or drive_type)
 
-    # 先收集目标媒体库已入库集数与电影签名（纯 DB 查缓存 + 本地 .nfo，放网络 I/O 之前）
+    # v2.59.0 Stage 1+2-R: 事务内纯 DB 解析 TMDB 标题/genres、首选账号列表与全局+分档+单任务画质策略
+    from app.models.tmdb_media_cache import TMDBMediaCache
+    from app.services.drama_quality_policy import (
+        derive_episode_key,
+        evaluate_episode_quality_decision,
+        normalize_quality_state,
+        quality_candidate_sort_key,
+        resolve_effective_quality_policy,
+    )
+    from app.services.system_settings import get_drama_quality_policy
+
     task_tmdb_id = getattr(task, "tmdb_id", None)
     task_media_type = getattr(task, "tmdb_media_type", None)
+    mt_norm = str(task_media_type or "").strip().lower()
+    tmdb_genres: Any = None
+    tmdb_series_title: str | None = None
+    if task_tmdb_id and mt_norm in ("tv", "movie"):
+        raw_tmdb_payload = (
+            db.execute(
+                select(TMDBMediaCache.payload_json)
+                .where(
+                    TMDBMediaCache.media_type == mt_norm,
+                    TMDBMediaCache.tmdb_id == int(task_tmdb_id),
+                )
+                .order_by(TMDBMediaCache.updated_at.desc())
+                .limit(1)
+            )
+            .scalars()
+            .first()
+        )
+        if raw_tmdb_payload:
+            try:
+                parsed_tp = json.loads(raw_tmdb_payload)
+                if isinstance(parsed_tp, dict):
+                    tmdb_genres = parsed_tp.get("genres")
+                    raw_title = parsed_tp.get("name") if mt_norm == "tv" else parsed_tp.get("title")
+                    if not raw_title:
+                        raw_title = parsed_tp.get("name") or parsed_tp.get("title")
+                    tmdb_series_title = str(raw_title or "").strip() or None
+            except (TypeError, ValueError) as exc:
+                logger.debug("task_transfer_plan parse tmdb payload skipped: %s", exc)
+
+    pref_accs = [
+        str(x or "").strip()
+        for x in (extra.get("preferred_accounts") if isinstance(extra.get("preferred_accounts"), list) else [])
+        if str(x or "").strip()
+    ]
+
+    # 先收集目标媒体库已入库集数与电影签名（纯 DB 查缓存 + 本地 .nfo，与 TaskExecutor 100% 同源）
     existing_keys = (
         collect_library_existing_episodes(
             db,
             account_name=resolved_account_name,
+            account_names=pref_accs or None,
             taskname=str(getattr(task, "taskname", "") or ""),
+            tmdb_series_title=tmdb_series_title,
             tmdb_id=task_tmdb_id,
             media_type=task_media_type,
         )
         if dedup_enabled
         else set()
+    )
+
+    effective_quality_policy = resolve_effective_quality_policy(
+        get_drama_quality_policy(db),
+        task_or_data=task,
+        tmdb_genres=tmdb_genres,
+    )
+    preview_quality_state = normalize_quality_state(extra.get("quality_state"))
+    manual_full_upgrade = bool(extra.get("manual_full_upgrade"))
+    upgrade_policy_active = bool(
+        effective_quality_policy.enabled
+        and effective_quality_policy.mode in ("upgrade", "wait_then_upgrade")
+    )
+    existing_detailed = (
+        collect_library_existing_episodes_detailed(
+            db,
+            account_name=resolved_account_name,
+            account_names=pref_accs or None,
+            taskname=str(getattr(task, "taskname", "") or ""),
+            tmdb_series_title=tmdb_series_title,
+            tmdb_id=task_tmdb_id,
+            media_type=task_media_type,
+        )
+        if dedup_enabled and upgrade_policy_active
+        else {}
     )
 
     # 释放事务后再发起网盘初始化与只读列表查询（遵循红线：事务内禁止网络 I/O）
@@ -338,13 +415,19 @@ def plan_drama_task_transfer(
     filter_only = bool(pattern_conv.strip()) and not bool(replace_conv.strip())
 
     to_transfer: list[dict[str, Any]] = []
+    waiting_items: list[dict[str, Any]] = []
     skipped_items: list[dict[str, Any]] = []
+    quality_video_candidates: list[dict[str, Any]] = []
     skipped_library = 0
     skipped_dest = 0
     skipped_filter = 0
     skipped_junk = 0
+    skipped_quality = 0
+    upgrade_count = 0
     total_share_bytes = 0
     transfer_bytes = 0
+    taskname_str = str(getattr(task, "taskname", "") or "")
+    eff_media_type = task_media_type or ("movie" if effective_quality_policy.profile == "movie" else "tv")
 
     for f in share_files:
         name = f["name"]
@@ -352,13 +435,101 @@ def plan_drama_task_transfer(
         total_share_bytes += size
         if compiled_pat and not compiled_pat.search(name):
             skipped_filter += 1
-            skipped_items.append({"name": name, "size": size, "reason": "未命中筛选正则", "category": "filter"})
+            skipped_items.append({"name": name, "size": size, "reason": "未命中筛选正则", "category": "filter", "action": "skip_filter"})
             continue
         if is_transfer_junk(name, allow_archives=allow_archives):
             skipped_junk += 1
-            skipped_items.append({"name": name, "size": size, "reason": "过滤非媒体/归档垃圾文件", "category": "junk"})
+            skipped_items.append({"name": name, "size": size, "reason": "过滤非媒体/归档垃圾文件", "category": "junk", "action": "skip_junk"})
             continue
         target_name = name if filter_only else (mr.sub(pattern_conv, replace_conv, name) if pattern_conv else name)
+        ext = os.path.splitext(name)[1].lower()
+        is_video = ext in _VIDEO_EXTS
+
+        # v2.59.0 Stage 2: 洗版模式且库内存在详细元数据时，先守 only_after_episode，再交由画质洗版引擎决策
+        if is_video and upgrade_policy_active and existing_detailed:
+            if only_after_int is not None:
+                skip_after, after_reason = should_skip_by_episode_dedup(
+                    name,
+                    existing_keys=set(),
+                    only_after_episode=only_after_int,
+                    file_size=size,
+                    task_tmdb_id=task_tmdb_id,
+                    media_type=task_media_type,
+                    taskname=taskname_str,
+                )
+                if skip_after:
+                    skipped_library += 1
+                    skipped_items.append(
+                        {
+                            "name": name,
+                            "size": size,
+                            "reason": after_reason or "集号小于设定起点",
+                            "category": "library_dedup",
+                            "action": "skip_existing",
+                        }
+                    )
+                    continue
+            ep_key = derive_episode_key(name, media_type=eff_media_type, taskname=taskname_str)
+            ep_existing_metas = existing_detailed.get(ep_key) or []
+            if ep_existing_metas:
+                if mr.is_exists(name, dest_names, ignore_ext):
+                    skipped_dest += 1
+                    skipped_items.append({"name": name, "size": size, "reason": "目标目录已存在同名文件", "category": "dest_exists", "action": "skip_existing"})
+                    continue
+                q_dec = evaluate_episode_quality_decision(
+                    name,
+                    file_size=size,
+                    policy=effective_quality_policy,
+                    quality_state=preview_quality_state,
+                    now_utc=now_utc,
+                    existing_in_library=True,
+                    existing_metas=ep_existing_metas,
+                    manual_full_upgrade=manual_full_upgrade,
+                    force_bypass_quality_wait=force_bypass_quality_wait,
+                    ep_key=ep_key,
+                    media_type=task_media_type,
+                    taskname=taskname_str,
+                    mutate_state=False,
+                )
+                if q_dec.action in ("skip_cam_blocked", "skip_oversize", "skip_dv_excluded"):
+                    skipped_quality += 1
+                    skipped_items.append(
+                        {
+                            "name": name,
+                            "size": size,
+                            "reason": q_dec.reason,
+                            "category": "quality_filter",
+                            "action": q_dec.action,
+                            "ep_key": q_dec.ep_key,
+                            "quality": q_dec.quality.label,
+                            "quality_label": q_dec.quality.label,
+                        }
+                    )
+                    continue
+                if q_dec.action in ("skip_existing", "skip_existing_quality_ok"):
+                    skipped_library += 1
+                    skipped_items.append(
+                        {
+                            "name": name,
+                            "size": size,
+                            "reason": q_dec.reason,
+                            "category": "library_dedup",
+                            "action": q_dec.action,
+                            "ep_key": q_dec.ep_key,
+                            "quality": q_dec.quality.label,
+                            "quality_label": q_dec.quality.label,
+                        }
+                    )
+                    continue
+                quality_video_candidates.append(
+                    {
+                        "file": f,
+                        "target_name": target_name,
+                        "decision": q_dec,
+                    }
+                )
+                continue
+
         if dedup_enabled or only_after_int is not None:
             skip_ep, reason = should_skip_by_episode_dedup(
                 name,
@@ -367,17 +538,60 @@ def plan_drama_task_transfer(
                 file_size=size,
                 task_tmdb_id=task_tmdb_id,
                 media_type=task_media_type,
-                taskname=str(getattr(task, "taskname", "") or ""),
+                taskname=taskname_str,
             )
             if skip_ep:
                 skipped_library += 1
-                skipped_items.append({"name": name, "size": size, "reason": reason or "目标媒体库已存在", "category": "library_dedup"})
+                skipped_items.append(
+                    {
+                        "name": name,
+                        "size": size,
+                        "reason": reason or "目标媒体库已存在",
+                        "category": "library_dedup",
+                        "action": "skip_existing",
+                    }
+                )
                 continue
         if mr.is_exists(target_name, dest_names, ignore_ext):
             skipped_dest += 1
-            skipped_items.append({"name": name, "size": size, "reason": "目标目录已存在同名文件", "category": "dest_exists"})
+            skipped_items.append({"name": name, "size": size, "reason": "目标目录已存在同名文件", "category": "dest_exists", "action": "skip_existing"})
             continue
-        ext = os.path.splitext(name)[1].lower()
+        if is_video and effective_quality_policy.enabled:
+            q_dec = evaluate_episode_quality_decision(
+                name,
+                file_size=size,
+                policy=effective_quality_policy,
+                quality_state=preview_quality_state,
+                now_utc=now_utc,
+                existing_in_library=False,
+                force_bypass_quality_wait=force_bypass_quality_wait,
+                media_type=task_media_type,
+                taskname=taskname_str,
+                mutate_state=False,
+            )
+            if q_dec.action in ("skip_cam_blocked", "skip_oversize", "skip_dv_excluded"):
+                skipped_quality += 1
+                skipped_items.append(
+                    {
+                        "name": name,
+                        "size": size,
+                        "reason": q_dec.reason,
+                        "category": "quality_filter",
+                        "action": q_dec.action,
+                        "ep_key": q_dec.ep_key,
+                        "quality": q_dec.quality.label,
+                        "quality_label": q_dec.quality.label,
+                    }
+                )
+                continue
+            quality_video_candidates.append(
+                {
+                    "file": f,
+                    "target_name": target_name,
+                    "decision": q_dec,
+                }
+            )
+            continue
         transfer_bytes += size
         to_transfer.append(
             {
@@ -386,9 +600,106 @@ def plan_drama_task_transfer(
                 "target_name": target_name,
                 "rel_path": f["rel_path"],
                 "size": size,
-                "is_video": ext in _VIDEO_EXTS,
+                "is_video": is_video,
+                "action": "save",
+                "ep_key": None,
+                "quality": None,
+                "quality_label": None,
             }
         )
+
+    if quality_video_candidates:
+        grouped_by_ep: dict[str, list[dict[str, Any]]] = {}
+        ep_order: list[str] = []
+        for entry in quality_video_candidates:
+            ek = str(entry["decision"].ep_key)
+            if ek not in grouped_by_ep:
+                grouped_by_ep[ek] = []
+                ep_order.append(ek)
+            grouped_by_ep[ek].append(entry)
+
+        for ek in ep_order:
+            group = grouped_by_ep[ek]
+            winner = max(
+                group,
+                key=lambda item: quality_candidate_sort_key(
+                    item["decision"].quality,
+                    hdr_preference=effective_quality_policy.hdr_preference,
+                ),
+            )
+            winner_dec = winner["decision"]
+            for cand in group:
+                if cand is winner:
+                    continue
+                cf = cand["file"]
+                cdec = cand["decision"]
+                skipped_quality += 1
+                skipped_items.append(
+                    {
+                        "name": cf["name"],
+                        "size": int(cf["size"] or 0),
+                        "reason": f"同集已择优保留更高画质版本（{winner_dec.quality.label}）",
+                        "category": "quality_dedup",
+                        "action": "skip_lower_quality_dup",
+                        "ep_key": ek,
+                        "quality": cdec.quality.label,
+                        "quality_label": cdec.quality.label,
+                    }
+                )
+
+            wf = winner["file"]
+            w_size = int(wf["size"] or 0)
+            w_target = winner["target_name"]
+            if winner_dec.action == "wait_higher_quality":
+                wait_entry = {
+                    "fid": wf["fid"],
+                    "name": wf["name"],
+                    "target_name": w_target,
+                    "rel_path": wf["rel_path"],
+                    "size": w_size,
+                    "action": "wait_higher_quality",
+                    "category": "quality_wait",
+                    "ep_key": winner_dec.ep_key,
+                    "quality": winner_dec.quality.label,
+                    "quality_label": winner_dec.quality.label,
+                    "wait_deadline": winner_dec.wait_deadline,
+                    "reason": winner_dec.reason,
+                }
+                waiting_items.append(wait_entry)
+                skipped_items.append(wait_entry)
+            else:
+                transfer_bytes += w_size
+                item_payload: dict[str, Any] = {
+                    "fid": wf["fid"],
+                    "name": wf["name"],
+                    "target_name": w_target,
+                    "rel_path": wf["rel_path"],
+                    "size": w_size,
+                    "is_video": True,
+                    "action": winner_dec.action,
+                    "ep_key": winner_dec.ep_key,
+                    "quality": winner_dec.quality.label,
+                    "quality_label": winner_dec.quality.label,
+                }
+                if winner_dec.action == "upgrade_replace":
+                    upgrade_count += 1
+                    rt = winner_dec.replace_target
+                    item_payload["replace_old_name"] = rt.file_name if rt is not None else None
+                    item_payload["replace_old_quality"] = rt.quality_label if rt is not None else None
+                to_transfer.append(item_payload)
+
+    transfer_ep_keys = {str(it.get("ep_key")) for it in to_transfer if it.get("ep_key")}
+    if transfer_ep_keys and waiting_items:
+        waiting_items = [w for w in waiting_items if str(w.get("ep_key")) not in transfer_ep_keys]
+        skipped_items = [
+            s for s in skipped_items
+            if not (s.get("action") == "wait_higher_quality" and str(s.get("ep_key")) in transfer_ep_keys)
+        ]
+
+    earliest_wait_deadline = min(
+        (str(w["wait_deadline"]) for w in waiting_items if w.get("wait_deadline")),
+        default=None,
+    )
 
     risk_file_count = int(risk_counter[0])
     # v2.20 Q3: 预演阶段剩余空间前置校验（计划总量 * 1.05 > 账号剩余空间 → ok=false, reason="insufficient_space"）
@@ -408,10 +719,13 @@ def plan_drama_task_transfer(
             f"本次需要 {_format_bytes_human(required_bytes)}（含 5% 余量）"
         )
     else:
+        wait_note = f" / 等待高画质 {len(waiting_items)}" if waiting_items else ""
+        qual_note = f" / 画质过滤 {skipped_quality}" if skipped_quality else ""
+        upgrade_note = f"（含洗版升级 {upgrade_count}）" if upgrade_count else ""
         message = (
-            f"预演完成：源分享 {len(share_files)} 个文件 → 将转存 {len(to_transfer)} 个"
+            f"预演完成：源分享 {len(share_files)} 个文件 → 将转存 {len(to_transfer)} 个{upgrade_note}"
             f"（约 {round(transfer_bytes / (1024 ** 3), 2)} GiB），跳过 {len(skipped_items)} 个"
-            f"（库内已入库 {skipped_library} / 过滤非媒体归档 {skipped_junk} / 目标已存在 {skipped_dest} / 规则过滤 {skipped_filter}）"
+            f"（库内已入库 {skipped_library} / 过滤非媒体归档 {skipped_junk} / 目标已存在 {skipped_dest} / 规则过滤 {skipped_filter}{wait_note}{qual_note}）"
         )
 
     # v2.20 Q5: 风控文件计数 > 0 时追加 reason 并记录 monitor_organize partial 操作日志
@@ -463,7 +777,19 @@ def plan_drama_task_transfer(
         "skipped_dest_count": skipped_dest,
         "skipped_filter_count": skipped_filter,
         "skipped_junk_count": skipped_junk,
+        "skipped_quality_count": skipped_quality,
+        "waiting_count": len(waiting_items),
+        "upgrade_count": upgrade_count,
+        "wait_deadline": earliest_wait_deadline,
+        "quality_policy": {
+            "enabled": effective_quality_policy.enabled,
+            "profile": effective_quality_policy.profile,
+            "source": effective_quality_policy.source,
+            "mode": effective_quality_policy.mode,
+            "target_quality": effective_quality_policy.target_quality,
+        },
         "items_to_transfer": to_transfer[:200],
+        "waiting_items": waiting_items[:200],
         "skipped_items": skipped_items[:200],
         "message": message,
     }

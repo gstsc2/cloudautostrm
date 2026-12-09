@@ -15,8 +15,10 @@ from dataclasses import dataclass
 from datetime import datetime
 import json
 import logging
+import math
 import os
 import re
+import threading
 import time
 from typing import Any
 
@@ -45,6 +47,7 @@ _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.S)
 
 # v2.39.11: 单次整理运行级 AI 熔断器（连续失败 >= 3 次即在本轮跳过后续 AI 调用，不影响规则/TMDB 正常入库）
 _AI_CIRCUIT_THRESHOLD = 3
+_AI_CIRCUIT_LOCK = threading.Lock()
 _AI_CONSECUTIVE_FAILURES = 0
 _AI_CIRCUIT_OPEN = False
 
@@ -110,24 +113,32 @@ _VISION_REFUSAL_TEXT_MARKERS = (
 def reset_ai_circuit_breaker() -> None:
     """每轮整理任务开始时重置 AI 熔断计数。"""
     global _AI_CONSECUTIVE_FAILURES, _AI_CIRCUIT_OPEN
-    _AI_CONSECUTIVE_FAILURES = 0
-    _AI_CIRCUIT_OPEN = False
+    with _AI_CIRCUIT_LOCK:
+        _AI_CONSECUTIVE_FAILURES = 0
+        _AI_CIRCUIT_OPEN = False
 
 
 def is_ai_circuit_open() -> bool:
-    return _AI_CIRCUIT_OPEN
+    with _AI_CIRCUIT_LOCK:
+        return _AI_CIRCUIT_OPEN
 
 
 def _record_ai_result(ok: bool) -> None:
     global _AI_CONSECUTIVE_FAILURES, _AI_CIRCUIT_OPEN
-    if ok:
-        _AI_CONSECUTIVE_FAILURES = 0
-        _AI_CIRCUIT_OPEN = False
-        return
-    _AI_CONSECUTIVE_FAILURES += 1
-    if _AI_CONSECUTIVE_FAILURES >= _AI_CIRCUIT_THRESHOLD and not _AI_CIRCUIT_OPEN:
-        _AI_CIRCUIT_OPEN = True
-        logger.warning("AI 兜底连续失败 %d 次，已触发本轮熔断（规则与 TMDB 识别继续不受影响）", _AI_CONSECUTIVE_FAILURES)
+    opened_now = False
+    fail_cnt = 0
+    with _AI_CIRCUIT_LOCK:
+        if ok:
+            _AI_CONSECUTIVE_FAILURES = 0
+            _AI_CIRCUIT_OPEN = False
+            return
+        _AI_CONSECUTIVE_FAILURES += 1
+        fail_cnt = _AI_CONSECUTIVE_FAILURES
+        if _AI_CONSECUTIVE_FAILURES >= _AI_CIRCUIT_THRESHOLD and not _AI_CIRCUIT_OPEN:
+            _AI_CIRCUIT_OPEN = True
+            opened_now = True
+    if opened_now:
+        logger.warning("AI 兜底连续失败 %d 次，已触发本轮熔断（规则与 TMDB 识别继续不受影响）", fail_cnt)
 
 
 def is_known_text_only_model(model: str | None) -> bool:
@@ -1545,9 +1556,9 @@ SYSTEM_PROMPT = """你是影视文件名识别助手。用户会给你一个网�
 3) 剧集：识别 SxxExx / 第N集 / 纯数字集号；若是整季合集（只有 Sxx 或 COMPLETE 而无集号），kind="season_pack"，season=Sxx，episode=null。
 4) 中文名和英文名混在一起时，取能对上候选的那个；简称要展开成候选里的正名。
 5) 中文网盘防和谐谐音/插符号反推：若目录名或文件名是防和谐谐音、拆段目录或夹杂斜杠/横杠（特别是带「去符号合并为完整谐音词：XXX」提示时，例如「厚毁/油期-」合并为「厚毁油期」→真实综艺名「后会友期」、「庆-鱼-年」→「庆余年」、「疯神」→「封神」），务必结合全部字音整体反推真实中文影视正名填入 title，绝不可只看末尾半段乱猜！若 TMDB 候选为空或没有真正对得上的作品，请保留你反推的真实中文正名且 tmdb_id=null（系统会自动拿你的 title 二次检索 TMDB），严禁硬凑无关候选或编造 tmdb_id。
-6) 若候选中没有匹配的，tmdb_id=null，并在 reason 说明。
+6) 若候选中没有匹配的，tmdb_id=null，并在 reason 说明；可额外提供 1~2 个最可能命中 TMDB 的 search_queries（如中文官译名 + 英文/原名）。
 只输出一个 JSON 对象，不要 markdown、不要解释。字段：
-{"kind":"movie|episode|season_pack|show|unknown","title":"正名","tmdb_id":"字符串或null","season":null,"episode":null,"year":null,"confidence":0.0,"reason":"一句话"}"""
+{"kind":"movie|episode|season_pack|show|unknown","title":"正名","search_queries":["主检索词","英文或原名(可选)"],"tmdb_id":"字符串或null","season":null,"episode":null,"year":null,"confidence":0.0,"reason":"一句话"}"""
 
 # AI 输出里的 kind → 我们内部的 media_type / is_pack 映射
 AI_KINDS = ("movie", "episode", "season_pack", "show", "unknown")
@@ -1626,8 +1637,11 @@ def identify_with_ai(
         return None
 
     try:
-        confidence = float(parsed.get("confidence") or 0)
+        raw_conf = parsed.get("confidence")
+        confidence = 0.0 if isinstance(raw_conf, bool) else float(raw_conf or 0)
     except (TypeError, ValueError):
+        confidence = 0.0
+    if not math.isfinite(confidence):
         confidence = 0.0
     if confidence < cfg.min_confidence:
         logger.info("AI 置信度不足（%.2f < %.2f），保持原识别结果", confidence, cfg.min_confidence)
@@ -1640,10 +1654,13 @@ def identify_with_ai(
 
     def _int_or_none(key: str) -> int | None:
         value = parsed.get(key)
-        if value in (None, "", "null", "None"):
+        if isinstance(value, bool) or value in (None, "", "null", "None"):
             return None
         try:
-            return int(float(value))
+            fval = float(value)
+            if not math.isfinite(fval):
+                return None
+            return int(fval)
         except (TypeError, ValueError) as exc:
             logger.debug("AI 识别整数解析跳过 %r: %s", value, exc)
             return None
@@ -1661,6 +1678,26 @@ def identify_with_ai(
     else:
         media_type = None
 
+    raw_queries = parsed.get("search_queries")
+    search_queries: list[str] = []
+    if isinstance(raw_queries, list):
+        for q_item in raw_queries:
+            q_str = str(q_item or "").strip()
+            if q_str and q_str not in search_queries:
+                search_queries.append(q_str[:120])
+            if len(search_queries) >= 3:
+                break
+
+    raw_reason = parsed.get("reason")
+    if isinstance(raw_reason, str):
+        clean_reason = raw_reason.strip()
+    elif isinstance(raw_reason, list):
+        clean_reason = "；".join(str(x).strip() for x in raw_reason if str(x or "").strip())
+    elif raw_reason is None:
+        clean_reason = ""
+    else:
+        clean_reason = str(raw_reason).strip()
+
     return {
         "kind": kind,
         "media_type": media_type,
@@ -1671,8 +1708,9 @@ def identify_with_ai(
         "episode": _int_or_none("episode"),
         "confidence": confidence,
         "title": _str_or_none("title"),
+        "search_queries": search_queries,
         "year": _int_or_none("year"),
-        "reason": (parsed.get("reason") or "").strip(),
+        "reason": clean_reason,
     }
 
 

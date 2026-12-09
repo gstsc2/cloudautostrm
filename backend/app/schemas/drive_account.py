@@ -160,6 +160,7 @@ class DriveAccountLsdirCacheRefreshOut(BaseModel):
 
 class DriveAccountLsdirCacheRefreshIn(BaseModel):
     rescan_static: bool = False
+    force_empty_overwrite: bool = False
 
 
 class DriveAccountPreviewBrowseIn(BaseModel):
@@ -182,3 +183,22 @@ class DriveAccountPreviewBrowseOut(BaseModel):
     breadcrumbs: list[dict[str, str]] = Field(default_factory=list)
     items: list[DriveAccountPreviewBrowseItemOut] = Field(default_factory=list)
     truncated: bool = False
+
+
+class DriveProtocolDiagnosticIn(BaseModel):
+    sample_path: str | None = Field(default=None, max_length=512)
+    include_download_probe: bool = True
+
+
+class DriveProtocolDiagnosticOut(BaseModel):
+    schema_version: str
+    captured_at: str
+    account_id: int
+    drive_type: str
+    channel: str
+    profile: dict[str, Any] = Field(default_factory=dict)
+    active_overrides: dict[str, Any] = Field(default_factory=dict)
+    privacy_guarantee: str
+    diagnosis: dict[str, Any] = Field(default_factory=dict)
+    steps: dict[str, Any] = Field(default_factory=dict)
+    http_traces: list[dict[str, Any]] = Field(default_factory=list)

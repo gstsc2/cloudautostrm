@@ -4,6 +4,7 @@ import os
 import random
 import time
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -18,7 +19,11 @@ from app.models.drive_account import DriveAccount
 from app.models.task import Task
 from app.services.notifications.sender import send_runtime, send_runtime_async
 from app.services import audit
-from app.services.notifications.task_notify import DRAMA_NOTIFY_TITLE, build_task_section
+from app.services.notifications.task_notify import (
+    DRAMA_NOTIFY_TITLE,
+    build_scheduled_quality_tg_reply_markup,
+    build_task_section,
+)
 from app.services.task_scheduler import get_or_create_task_scheduler_setting
 from app.services.drama_share_repair import repair_banned_drama_tasks
 from app.services.tmdb_cache import purge_cold_cache, refresh_expired_cache, refresh_linked_tasks
@@ -97,15 +102,16 @@ class TaskSchedulerManager:
                 misfire_grace_time=60,
                 jitter=20,
             )
+            # P2-0 / R3-2: 仅短间隔（<20s）的 IntervalTrigger 延迟 20s 首发，jitter 直接传入 trigger 生效
+            interval_start_at = datetime.now(timezone.utc) + timedelta(seconds=20)
             self.scheduler.add_job(
                 run_playback_log_ingest,
-                trigger=IntervalTrigger(seconds=10),
+                trigger=IntervalTrigger(seconds=10, start_date=interval_start_at, jitter=3),
                 id="playback_log_ingest",
                 replace_existing=True,
                 max_instances=1,
                 coalesce=True,
                 misfire_grace_time=10,
-                jitter=3,
             )
             self.scheduler.add_job(
                 run_subscriptions_auto_sync,
@@ -350,13 +356,12 @@ class TaskSchedulerManager:
         minutes = max(30, min(10080, int(cfg.get("interval_minutes", 360) or 360)))
         self.scheduler.add_job(
             run_static_library_mtime_probe_job,
-            trigger=IntervalTrigger(minutes=minutes),
+            trigger=IntervalTrigger(minutes=minutes, jitter=45),
             id=job_id,
             replace_existing=True,
             max_instances=1,
             coalesce=True,
             misfire_grace_time=1800,
-            jitter=45,
         )
 
     def apply_scheduled_plugin_jobs(self) -> None:
@@ -629,6 +634,7 @@ def _run_drama_tasks_body() -> None:
             account_manager = None
 
     sections: list[str] = []
+    waiting_quality_tasks: list[tuple[int, str]] = []
     linked_candidates: list[DramaLinkedBatchItem] = []
     auto_delete_candidates: list[tuple[int, Any]] = []
 
@@ -674,6 +680,10 @@ def _run_drama_tasks_body() -> None:
                     section, should_notify = build_task_section(task, execution)
                     if should_notify and section:
                         sections.append(section)
+                    if int(getattr(execution, "_quality_waiting_count", 0) or 0) > 0:
+                        wtid = int(getattr(task, "id", 0) or 0)
+                        if wtid > 0:
+                            waiting_quality_tasks.append((wtid, str(getattr(task, "taskname", "") or f"任务#{wtid}")))
                 except Exception as sec_exc:
                     logger.debug("构建追剧通知分段略过: %s", sec_exc)
                 try:
@@ -725,6 +735,7 @@ def _run_drama_tasks_body() -> None:
     if sections:
         try:
             joined = "\n\n".join(sections)
+            tg_markup = build_scheduled_quality_tg_reply_markup(waiting_quality_tasks)
             send_runtime_async(
                 DRAMA_NOTIFY_TITLE,
                 joined,
@@ -736,6 +747,7 @@ def _run_drama_tasks_body() -> None:
                     "reason": joined,
                 },
                 job_name="追剧定时汇总通知",
+                tg_reply_markup=tg_markup,
             )
         except Exception as notify_exc:
             logger.debug("追剧定时汇总通知入队跳过: %s", notify_exc)

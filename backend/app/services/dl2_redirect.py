@@ -75,6 +75,8 @@ from app.services.dl2_redirect_parts.primitives import (
     is_dl2_prewarm_enabled,
     is_streaming_direct_link,
     normalize_dl2_path,
+    build_rfc5987_content_disposition,
+    clear_head_meta_cache,
     probe_redirect_head_meta,
     resolve_effective_quark_quality,
     resolve_dl2_drive_key,
@@ -1013,16 +1015,23 @@ def _resolve_cas_manifest_link(
     blocked_by_allowlist = False
     manifest_size = int(manifest.get("size") or 0)
 
-    def _load_cas_source_metas(sdb: Session) -> list[tuple[str, Any, str, str | None]]:
+    def _load_cas_source_metas_for(
+        sdb: Session,
+        source_list: list[dict[str, Any]],
+        target_manifest: dict[str, Any],
+        *,
+        track_allowlist: bool = True,
+    ) -> list[tuple[str, Any, str, str | None, dict[str, Any]]]:
         nonlocal blocked_by_allowlist
-        prepared: list[tuple[str, Any, str, str | None]] = []
-        for src in ordered:
+        prepared: list[tuple[str, Any, str, str | None, dict[str, Any]]] = []
+        for src in source_list:
             dkey = str(src.get("drive") or "").strip().lower()
             dkey = DL2_DRIVE_TYPE_TO_KEY.get(dkey, dkey)
             if dkey not in DL2_DRIVE_SPECS:
                 continue
             if allowed_drive_keys is not None and dkey not in allowed_drive_keys:
-                blocked_by_allowlist = True
+                if track_allowlist:
+                    blocked_by_allowlist = True
                 continue
             acc_id = int(src.get("account_id") or 0)
             if acc_id > 0:
@@ -1034,14 +1043,17 @@ def _resolve_cas_manifest_link(
                 acc_orm = cand_accs[0] if cand_accs else None
             if acc_orm is None or not bool(getattr(acc_orm, "enabled", False)) or int(acc_orm.id) in excluded_set:
                 continue
-            src_path = str(src.get("path") or manifest.get("rel_path") or "").strip().lstrip("/")
+            src_path = str(src.get("path") or target_manifest.get("rel_path") or "").strip().lstrip("/")
             src_fid = str(src.get("fid") or "").strip() or None
             if not src_path and not src_fid:
                 continue
-            prepared.append((dkey, build_account_play_meta(acc_orm) if db is None else acc_orm, src_path, src_fid))
+            prepared.append((dkey, build_account_play_meta(acc_orm) if db is None else acc_orm, src_path, src_fid, src))
         return prepared
 
-    for dkey, acc, src_path, src_fid in _cas_short_db(_load_cas_source_metas):
+    failed_not_found_sources: list[dict[str, Any]] = []
+    for dkey, acc, src_path, src_fid, src in _cas_short_db(
+        lambda sdb: _load_cas_source_metas_for(sdb, ordered, manifest, track_allowlist=True)
+    ):
         try:
             return _resolve_drive_link(
                 db,
@@ -1056,10 +1068,67 @@ def _resolve_cas_manifest_link(
                 quark_download_api=quark_download_api if dkey == "quark" else "",
                 session_bind=session_bind,
             )
+        except Dl2PathNotFoundError as exc:
+            last_err = exc
+            failed_not_found_sources.append(src)
+            logger.warning("dl2 cas source not found drive=%s acc=%s err=%s", dkey, acc.id, _format_exc(exc))
+            continue
         except Exception as exc:
             last_err = exc
             logger.warning("dl2 cas source failover drive=%s acc=%s err=%s", dkey, acc.id, _format_exc(exc))
             continue
+
+    # 仅当所有可尝试 source 均失败且存在 Dl2PathNotFoundError 时，利用清单内 hashes 按需重新秒传自愈（绝不在 401/403/429/超时等非缺失错误时误触发）
+    if failed_not_found_sources:
+        remat_res = _cas_short_db(
+            lambda sdb: native_cas.rematerialize_cas_manifest_sources(
+                sdb,
+                lookup_path,
+                manifest,
+                cas_root_dir=cas_root_dir,
+                preferred_drive=preferred_drive,
+                allowed_drive_keys=allowed_drive_keys,
+                exclude_account_ids=excluded_set,
+                failed_sources=failed_not_found_sources,
+            )
+        )
+        if isinstance(remat_res, dict) and remat_res.get("ok"):
+            healed_manifest = remat_res.get("manifest") if isinstance(remat_res.get("manifest"), dict) else manifest
+            healed_sources = [s for s in (remat_res.get("new_sources") or []) if isinstance(s, dict)]
+            if not healed_sources:
+                healed_sources = [s for s in (healed_manifest.get("sources") or []) if isinstance(s, dict)]
+            healed_ordered = sorted(healed_sources, key=_source_rank)
+            healed_size = int(healed_manifest.get("size") or manifest_size or 0)
+            for dkey, acc, src_path, src_fid, _src in _cas_short_db(
+                lambda sdb: _load_cas_source_metas_for(sdb, healed_ordered, healed_manifest, track_allowlist=False)
+            ):
+                try:
+                    return _resolve_drive_link(
+                        db,
+                        acc,
+                        dkey,
+                        src_path or str(healed_manifest.get("name") or "media"),
+                        user_agent=user_agent,
+                        cached_fid=src_fid,
+                        cached_size=healed_size,
+                        candidates=[f"/{src_path}"] if src_path else [],
+                        quality=quality if dkey == "quark" else "",
+                        quark_download_api=quark_download_api if dkey == "quark" else "",
+                        session_bind=session_bind,
+                    )
+                except Exception as exc:
+                    last_err = exc
+                    logger.warning(
+                        "dl2 cas rematerialized source resolve failed drive=%s acc=%s err=%s",
+                        dkey,
+                        acc.id,
+                        _format_exc(exc),
+                    )
+                    continue
+        else:
+            remat_reason = str((remat_res or {}).get("reason") or "").strip() if isinstance(remat_res, dict) else ""
+            if isinstance(last_err, Dl2PathNotFoundError) and remat_reason:
+                raise Dl2PathNotFoundError(f"{last_err.message}（CAS 自动重新秒传自愈未命中：{remat_reason}）")
 
     if isinstance(last_err, Dl2Error):
         raise last_err

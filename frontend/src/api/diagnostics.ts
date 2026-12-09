@@ -124,6 +124,43 @@ export interface EdgeGatewayTelemetry {
   nonce_cache_size: number
 }
 
+export interface DriveRuntimeAccountHealthItem {
+  state: 'healthy' | 'rate_limited' | 'risk_control' | 'protocol_drift' | string
+  cooldown_remaining_sec: number
+  rate_limit_hits: number
+  risk_hits: number
+  protocol_drift_hits: number
+  drive_type: string
+  channel: string
+  last_reason: string
+}
+
+export interface DriveRuntimeProtocolDriftItem {
+  drive_type: string
+  channel: string
+  hits: number
+  active: boolean
+  cooldown_remaining_sec: number
+  last_reason: string
+  last_seen_at: string
+}
+
+export interface DriveRuntimeStats {
+  app_role: string
+  dual_process_playback: boolean
+  account_health: Record<string, DriveRuntimeAccountHealthItem>
+  protocol_drift: DriveRuntimeProtocolDriftItem[]
+  probe_shield: {
+    throttled_probe_requests: number
+    max_concurrent_per_drive: number
+    probe_rps: number
+  }
+  life_115_realtime?: Record<string, unknown>
+  local_watcher?: Record<string, unknown>
+  internal_hook?: Record<string, unknown>
+  sidecar_mirror?: Record<string, unknown>
+}
+
 export interface DiagnosticStatus {
   enabled: boolean
   current_level: string
@@ -143,6 +180,7 @@ export interface DiagnosticStatus {
   background_jobs?: BackgroundJobsStats
   outbound_probes?: OutboundProbesStats
   edge_gateway?: EdgeGatewayTelemetry
+  drive_runtime?: DriveRuntimeStats
   dl2_playback?: {
     source: 'playback_process' | 'local' | 'unreachable' | string
     enabled?: boolean

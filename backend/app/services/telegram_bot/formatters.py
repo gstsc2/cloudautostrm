@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import html
 from typing import Any
 
-from app.services.telegram_bot.callbacks import cb
+from app.core.version import APP_VERSION, get_telegram_group_handle, get_telegram_group_url
+from app.services.telegram_bot.callbacks import cb, task_quality_flush_cb
 
 
 def keyboard(rows: list[list[dict[str, str]]]) -> dict[str, Any]:
@@ -116,12 +118,40 @@ def _sync_stats_line(stats: dict[str, Any]) -> str | None:
     return f"📈 统计: 已处理 {done} / 总计 {total} · 变更 {changed} · 删除 {deleted}"
 
 
+def telegram_community_footer(*, html_mode: bool = False) -> str:
+    """返回附在机器人启动通知与首页消息尾部的 TG 交流群提示行（支持 HTML 安全转义）。"""
+    handle = get_telegram_group_handle()
+    url = get_telegram_group_url()
+    if not handle and not url:
+        return ""
+    display = handle if handle.startswith("@") else url
+    # 防御性剔除任何控制符，HTML 模式强制转义
+    display = "".join(ch for ch in str(display) if ord(ch) >= 32 and ord(ch) != 127)
+    if not display:
+        return ""
+    if html_mode:
+        display = html.escape(display, quote=True)
+    return f"\n\n💬 TG 交流群: {display}"
+
+
+def bot_startup_message(version: str | None = None) -> str:
+    ver = "".join(ch for ch in str(version or APP_VERSION).strip() if ord(ch) >= 32 and ord(ch) != 127)
+    return (
+        f"🤖 cloudautostrm 机器人已启动就绪（{ver}）\n\n"
+        "• 直接发送自然语言或 /ai <问题>：调用 AI 智能体查状态、搜片追剧、触发 STRM/巡检；\n"
+        "• 直接发送磁力（magnet:?）或网盘分享链接：自动离线下载 / 转存；\n"
+        "• 发送 /menu 打开快捷控制台，或 /status 查看系统状态。"
+        + telegram_community_footer()
+    )
+
+
 def home_message() -> str:
     return (
         "🤖 cloudautostrm TG 控制台已就绪\n\n"
         "• 直接发送自然语言文字（或 /ai <问题>）：直接与 AI 智能体多轮对话，查状态、搜片追剧、触发 STRM/巡检并支持内联审批；\n"
         "• 直接发送磁力（magnet:?）或 115/夸克/天翼分享链接：秒级自动提交离线下载或网盘转存；\n"
         "• 点击下方快捷菜单或发送 /tasks /accounts /settings /strm /health 可管理对应功能（随时 /cancel 返回）。"
+        + telegram_community_footer()
     )
 
 
@@ -227,6 +257,16 @@ def task_detail_message(item: dict[str, Any]) -> str:
     tmdb_id = item.get("tmdb_id") or "-"
     exec_status = str(execution.get("status") or "-")
     exec_message = _short_text(execution.get("message") or "-", 72)
+    pending_wait_count = int(item.get("pending_wait_count") or 0)
+    upgraded_count = int(item.get("upgraded_count") or 0)
+    hq_unavailable_hint = bool(item.get("high_quality_unavailable_hint"))
+    quality_lines: list[str] = []
+    if pending_wait_count > 0:
+        quality_lines.append(f"⏳ 等待高画质: {pending_wait_count} 集（可点下方「⚡ 立刻转存」提前放行）")
+    if upgraded_count > 0:
+        quality_lines.append(f"✨ 已洗版升级: {upgraded_count} 集")
+    if hq_unavailable_hint:
+        quality_lines.append("ℹ️ 画质提示: 近期搜源暂未发现更高画质版本")
     lines = [
         f"📌 任务详情 · #{item.get('id')}",
         f"📝 {_short_text(item.get('taskname') or '-', 72)}",
@@ -236,6 +276,7 @@ def task_detail_message(item: dict[str, Any]) -> str:
         f"👤 执行账号: {item.get('account_name') or '-'}",
         f"🎬 TMDB: {tmdb_media_type} / {tmdb_id}",
         f"🔗 关联同步: {_short_text(', '.join(linked_sync) or '-', 88)}",
+        *(["", *quality_lines] if quality_lines else []),
         "",
         f"🚦 最近执行: {exec_status}",
         f"📣 执行说明: {exec_message}",
@@ -245,18 +286,39 @@ def task_detail_message(item: dict[str, Any]) -> str:
     return truncate("\n".join(lines))
 
 
-def task_detail_keyboard(task_id: int, enabled: bool, *, back_page: int = 1, task_type: str | None = None) -> dict[str, Any]:
-    toggle_text = "⏸️ 停用" if enabled else "▶️ 启用"
-    list_button = button("📋 返回列表", "tsk", "list", task_type or "all", back_page) if task_type else button("📋 返回列表", "tsk", "list", back_page)
+def task_quality_flush_keyboard(task_id: int) -> dict[str, Any]:
+    """v2.59.0: 等待高画质通知附加的「⚡ 立刻转存」内联按钮。"""
     return keyboard(
         [
-            [button("▶️ 运行", "tsk", "run", task_id), button(toggle_text, "tsk", "toggle", task_id)],
+            [{"text": "⚡ 立刻转存", "callback_data": task_quality_flush_cb(int(task_id))}],
+        ]
+    )
+
+
+def task_detail_keyboard(
+    task_id: int,
+    enabled: bool,
+    *,
+    back_page: int = 1,
+    task_type: str | None = None,
+    pending_wait_count: int = 0,
+) -> dict[str, Any]:
+    toggle_text = "⏸️ 停用" if enabled else "▶️ 启用"
+    list_button = button("📋 返回列表", "tsk", "list", task_type or "all", back_page) if task_type else button("📋 返回列表", "tsk", "list", back_page)
+    rows: list[list[dict[str, str]]] = [
+        [button("▶️ 运行", "tsk", "run", task_id), button(toggle_text, "tsk", "toggle", task_id)],
+    ]
+    if int(pending_wait_count or 0) > 0:
+        rows.append([{"text": "⚡ 立刻转存", "callback_data": task_quality_flush_cb(int(task_id))}])
+    rows.extend(
+        [
             [button("✏️ 编辑", "tsk", "edit", task_id), button("🔎 搜索换链", "tsk", "search", task_id)],
             [button("🔗 校验链接", "tsk", "checklinks", task_id), button("🧾 执行记录", "tsk", "execs", task_id)],
             [button("🗑️ 删除", "tsk", "delete", task_id)],
             [list_button, button("🏠 首页", "home")],
         ]
     )
+    return keyboard(rows)
 
 
 def sync_tasks_message(payload: dict[str, Any]) -> str:

@@ -41,7 +41,63 @@ class DriveErrorKind(str, Enum):
     RISK_CONTROL = "risk_control"
     NOT_FOUND = "not_found"
     TRANSIENT = "transient"
+    PROTOCOL_DRIFT = "protocol_drift"
     UNKNOWN = "unknown"
+
+
+class ProtocolDriftError(RuntimeError):
+    """上游网盘疑似协议/字段结构改版（HTTP 200 但缺核心键、非 JSON 或类型突变），强制 Fail-Closed。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        drive_type: str = "",
+        channel: str = "",
+        reason: str = "schema_drift",
+        detail: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.drive_type = str(drive_type or "").strip().lower()
+        self.channel = str(channel or "").strip().lower()
+        self.reason = str(reason or "schema_drift").strip()
+        self.detail = str(detail or "").strip()
+
+
+def infer_adapter_channel(adapter: Any, runtime_config: dict[str, Any] | None = None) -> str:
+    """推断适配器当前运行通道（openapi / web），与真实适配器 ls_dir() 通道优先级保持一致。"""
+    if adapter is not None:
+        has_open_fn = getattr(adapter, "_has_openapi_credentials", None)
+        if callable(has_open_fn):
+            try:
+                return "openapi" if bool(has_open_fn()) else "web"
+            except Exception as exc:
+                logger.debug("infer_adapter_channel _has_openapi_credentials skipped: %s", exc)
+        get_open_tok_fn = getattr(adapter, "_get_open_access_token", None)
+        if callable(get_open_tok_fn):
+            try:
+                return "openapi" if bool(str(get_open_tok_fn() or "").strip()) else "web"
+            except Exception as exc:
+                logger.debug("infer_adapter_channel _get_open_access_token skipped: %s", exc)
+        for attr in ("_use_openapi", "use_openapi", "_openapi_mode", "is_openapi"):
+            if bool(getattr(adapter, attr, False)):
+                return "openapi"
+        auth_mode = str(getattr(adapter, "auth_mode", "") or getattr(adapter, "_auth_mode", "") or "").strip().lower()
+        if "open" in auth_mode:
+            return "openapi"
+    cfg = runtime_config if isinstance(runtime_config, dict) else getattr(adapter, "config", None)
+    if isinstance(cfg, dict):
+        has_open_token = any(
+            str(cfg.get(k) or "").strip()
+            for k in ("open_access_token", "openapi_access_token", "open_refresh_token")
+        )
+        has_open_pair = bool(
+            str(cfg.get("open_client_id") or "").strip()
+            and str(cfg.get("open_client_secret") or "").strip()
+        )
+        if has_open_token or has_open_pair:
+            return "openapi"
+    return "web"
 
 
 @dataclass(frozen=True)
@@ -122,6 +178,18 @@ _TRANSIENT_TOKENS = (
     "remote disconnected",
 )
 
+_PROTOCOL_DRIFT_TOKENS = (
+    "protocol_drift",
+    "schema_drift",
+    "item_schema_drift",
+    "missing list",
+    "missing or non-dict",
+    "missing or non-list",
+    "invalid response type",
+    "invalid list payload",
+    "unexpected html",
+)
+
 
 def parse_retry_after(raw_value: Any, *, max_seconds: float = 300.0) -> float | None:
     """解析 HTTP Retry-After 响应头（支持秒数与 HTTP-date 格式）。"""
@@ -174,6 +242,16 @@ def classify_drive_error(
     parsed_ra = parse_retry_after(retry_after)
     code = int(status_code) if status_code is not None else None
 
+    if isinstance(exc_or_msg, ProtocolDriftError):
+        return ClassifiedDriveError(
+            DriveErrorKind.PROTOCOL_DRIFT,
+            msg,
+            status_code=code,
+            retry_after=parsed_ra or 300.0,
+            retryable=False,
+        )
+    if type(exc_or_msg).__name__ == "DriveAuthRequired":
+        return ClassifiedDriveError(DriveErrorKind.AUTH, msg, status_code=code or 401, retryable=False)
     if code == 401 or any(tok in lower for tok in _AUTH_TOKENS):
         return ClassifiedDriveError(DriveErrorKind.AUTH, msg, status_code=code, retryable=False)
     if any(tok in lower for tok in _RISK_TOKENS):
@@ -192,8 +270,6 @@ def classify_drive_error(
             retry_after=parsed_ra,
             retryable=True,
         )
-    if code == 404 or any(tok in lower for tok in _NOT_FOUND_TOKENS):
-        return ClassifiedDriveError(DriveErrorKind.NOT_FOUND, msg, status_code=code, retryable=False)
     if code in (500, 502, 503, 504) or any(tok in lower for tok in _TRANSIENT_TOKENS):
         return ClassifiedDriveError(
             DriveErrorKind.TRANSIENT,
@@ -201,6 +277,16 @@ def classify_drive_error(
             status_code=code,
             retry_after=parsed_ra,
             retryable=True,
+        )
+    if code == 404 or any(tok in lower for tok in _NOT_FOUND_TOKENS):
+        return ClassifiedDriveError(DriveErrorKind.NOT_FOUND, msg, status_code=code, retryable=False)
+    if code != 400 and any(tok in lower for tok in _PROTOCOL_DRIFT_TOKENS):
+        return ClassifiedDriveError(
+            DriveErrorKind.PROTOCOL_DRIFT,
+            msg,
+            status_code=code,
+            retry_after=parsed_ra or 300.0,
+            retryable=False,
         )
     return ClassifiedDriveError(DriveErrorKind.UNKNOWN, msg, status_code=code, retryable=False)
 
@@ -387,19 +473,25 @@ def reset_drive_pacers() -> None:
 @dataclass
 class _AccountHealthState:
     cooldown_until: float = 0.0
-    state: str = "healthy"  # healthy | rate_limited | risk_control
+    state: str = "healthy"  # healthy | rate_limited | risk_control | protocol_drift
     last_reason: str = ""
     rate_limit_hits: int = 0
     risk_hits: int = 0
+    protocol_drift_hits: int = 0
+    drive_type: str = ""
+    channel: str = ""
     updated_at: float = 0.0
 
 
 class AccountHealthGatekeeper:
-    """全进程共享账号风控熔断器：任一模块触发限流/风控，协同冷却后台任务防连环封号。"""
+    """全进程共享账号风控与协议漂移熔断器：任一模块触发限流/风控/协议漂移，协同冷却后台任务防连环封号或误删。"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._states: dict[str, _AccountHealthState] = {}
+        # 按 (drive_type, channel) 去重协议漂移告警窗口（哨兵用 None 而非 0.0，规避新开机容器 monotonic 偏移）
+        self._drift_alert_last_sent: dict[tuple[str, str], float | None] = {}
+        self._drift_events: dict[tuple[str, str], dict[str, Any]] = {}
 
     def record_rate_limit(self, account_key: str, *, cooldown_sec: float = 30.0, reason: str = "") -> None:
         key = str(account_key or "").strip()
@@ -410,9 +502,11 @@ class AccountHealthGatekeeper:
         with self._lock:
             st = self._states.setdefault(key, _AccountHealthState())
             st.rate_limit_hits += 1
-            st.state = "risk_control" if st.state == "risk_control" and st.cooldown_until > now else "rate_limited"
+            keep_higher = st.state in ("risk_control", "protocol_drift") and st.cooldown_until > now
+            if not keep_higher:
+                st.state = "rate_limited"
+                st.last_reason = str(reason or "rate_limited")[:200]
             st.cooldown_until = max(st.cooldown_until, now + wait)
-            st.last_reason = str(reason or "rate_limited")[:200]
             st.updated_at = now
 
     def record_risk_control(self, account_key: str, *, cooldown_sec: float = 180.0, reason: str = "") -> None:
@@ -428,6 +522,84 @@ class AccountHealthGatekeeper:
             st.cooldown_until = max(st.cooldown_until, now + wait)
             st.last_reason = str(reason or "risk_control")[:200]
             st.updated_at = now
+
+    def record_protocol_drift(
+        self,
+        account_key: str,
+        *,
+        drive_type: str = "",
+        channel: str = "web",
+        cooldown_sec: float = 300.0,
+        reason: str = "",
+        alert_window_sec: float = 21600.0,
+    ) -> bool:
+        """记录网盘协议漂移并按 (drive_type, channel) 在 6–12h 窗口内合并告警。
+
+        返回 True 表示本窗口内首次命中，调用方应发送一次异步管理员告警；False 表示窗口内已告警应抑制轰炸。
+        """
+        key = str(account_key or "").strip()
+        dt = str(drive_type or "unknown").strip().lower() or "unknown"
+        ch = str(channel or "web").strip().lower() or "web"
+        from app.core.net_safety import scrub_sensitive_text
+
+        safe_reason = scrub_sensitive_text(str(reason or "protocol_drift"), max_len=200) or "protocol_drift"
+        now = time.monotonic()
+        wait = max(60.0, min(1800.0, float(cooldown_sec or 300.0)))
+        window = max(60.0, float(alert_window_sec or 21600.0))
+        bucket = (dt, ch)
+        with self._lock:
+            if key:
+                st = self._states.setdefault(key, _AccountHealthState())
+                st.protocol_drift_hits += 1
+                st.state = "protocol_drift"
+                st.drive_type = dt
+                st.channel = ch
+                st.cooldown_until = max(st.cooldown_until, now + wait)
+                st.last_reason = safe_reason
+                st.updated_at = now
+            prev_alert = self._drift_alert_last_sent.get(bucket)
+            should_alert = prev_alert is None or (now - prev_alert) >= window
+            if should_alert:
+                self._drift_alert_last_sent[bucket] = now
+            ev = self._drift_events.setdefault(
+                bucket,
+                {
+                    "drive_type": dt,
+                    "channel": ch,
+                    "hits": 0,
+                    "last_reason": "",
+                    "last_account_key": "",
+                    "last_seen_at": "",
+                    "cooldown_until_mono": 0.0,
+                },
+            )
+            ev["hits"] = int(ev.get("hits") or 0) + 1
+            ev["last_reason"] = safe_reason
+            ev["last_account_key"] = key[:80]
+            ev["last_seen_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            ev["cooldown_until_mono"] = max(float(ev.get("cooldown_until_mono") or 0.0), now + wait)
+            return should_alert
+
+    def snapshot_protocol_drift(self) -> list[dict[str, Any]]:
+        """输出当前进程内按 (drive_type, channel) 汇总的协议漂移遥测，供 /api/diagnostics/status 展示。"""
+        now = time.monotonic()
+        items: list[dict[str, Any]] = []
+        with self._lock:
+            for ev in self._drift_events.values():
+                rem = max(0.0, float(ev.get("cooldown_until_mono") or 0.0) - now)
+                items.append(
+                    {
+                        "drive_type": ev.get("drive_type") or "",
+                        "channel": ev.get("channel") or "web",
+                        "hits": int(ev.get("hits") or 0),
+                        "active": rem > 0,
+                        "cooldown_remaining_sec": round(rem, 1),
+                        "last_reason": ev.get("last_reason") or "",
+                        "last_seen_at": ev.get("last_seen_at") or "",
+                    }
+                )
+        items.sort(key=lambda x: (not x["active"], -x["hits"], x["drive_type"], x["channel"]))
+        return items
 
     def record_success(self, account_key: str) -> None:
         key = str(account_key or "").strip()
@@ -467,6 +639,9 @@ class AccountHealthGatekeeper:
                     "cooldown_remaining_sec": round(rem, 2),
                     "rate_limit_hits": st.rate_limit_hits,
                     "risk_hits": st.risk_hits,
+                    "protocol_drift_hits": st.protocol_drift_hits,
+                    "drive_type": st.drive_type,
+                    "channel": st.channel,
                     "last_reason": st.last_reason,
                 }
         return out
@@ -474,6 +649,8 @@ class AccountHealthGatekeeper:
     def reset(self) -> None:
         with self._lock:
             self._states.clear()
+            self._drift_alert_last_sent.clear()
+            self._drift_events.clear()
 
 
 account_health_gatekeeper = AccountHealthGatekeeper()

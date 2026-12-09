@@ -11,16 +11,13 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
-  Eye,
   FolderOpen,
-  GitCompareArrows,
   Globe,
   Pause,
   Play,
   RefreshCw,
   ShieldAlert,
   SlidersHorizontal,
-  Trash2,
   X,
   Zap,
 } from 'lucide-vue-next'
@@ -30,7 +27,10 @@ import StrmPlatformMigrateCard from './StrmPlatformMigrateCard.vue'
 import StrmControlCard from './StrmControlCard.vue'
 import StrmSidecarMirrorPanel from './StrmSidecarMirrorPanel.vue'
 import { fetchStrmDeleteSyncStatus, type StrmDeleteSyncStatus } from '@/api/dl302'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useDl302Context } from './useDl302State'
+
+const { confirm: confirmDialog } = useConfirmDialog()
 
 type ActiveToolKey = 'preview' | 'maintenance' | 'migrate' | null
 
@@ -39,12 +39,6 @@ const {
   canWrite,
   activeTab,
   strmSubTab,
-  healthChecking,
-  strmHealthResult,
-  handleStrmHealthCheck,
-  reconcilingOrphans,
-  strmReconcileResult,
-  handleStrmReconcile,
   loading,
   form,
   strmSummary,
@@ -63,6 +57,7 @@ const {
   rewriteLoading,
   rewriteForm,
   rewriteResult,
+  strmHealthResult,
   lastMigrationSnapshot,
   newPrefixValidation,
   loadPrefixAudit,
@@ -98,7 +93,6 @@ const deleteSyncLoading = ref(false)
 const syncParamsOpen = ref(false)
 const sidecarControlsOpen = ref(false)
 const missedDirsExpanded = ref(false)
-const reconcileEmbeddedOpen = ref(false)
 const previewRenderKey = ref(0)
 
 function handleControlCardExpandedChange(nextVal: boolean) {
@@ -188,7 +182,14 @@ const liveSyncEtaLabel = computed(() => {
 })
 
 const refreshErrorsExpanded = ref(false)
+const cliffFrozenExpanded = ref(false)
 const syncIntegrity = computed(() => strmSyncResult.value?.integrity || null)
+const syncCliffFrozenDirs = computed(() => {
+  return Number(syncIntegrity.value?.cliff_frozen_dirs ?? strmSyncResult.value?.cliff_frozen_dirs ?? 0)
+})
+const syncCliffFrozenPaths = computed(() => {
+  return syncIntegrity.value?.cliff_frozen_paths || strmSyncResult.value?.cliff_frozen_paths || []
+})
 const syncMissedPaths = computed(() => {
   return syncIntegrity.value?.failed_dir_paths || strmSyncResult.value?.failed_dir_paths || []
 })
@@ -202,7 +203,9 @@ const syncRefreshErrors = computed(() => {
   return Array.isArray(syncIntegrity.value?.refresh_errors) ? syncIntegrity.value.refresh_errors.filter(Boolean) : []
 })
 const syncNonFailedDirRefreshErrors = computed(() => {
-  return syncRefreshErrors.value.filter((msg) => !String(msg).includes('经 2 轮回炉仍失败'))
+  return syncRefreshErrors.value.filter(
+    (msg) => !String(msg).includes('经 2 轮回炉仍失败') && !String(msg).includes('触发归零断崖保护'),
+  )
 })
 const syncEmptyCacheAccounts = computed(() => {
   return Array.isArray(strmSyncResult.value?.empty_cache_accounts) ? strmSyncResult.value.empty_cache_accounts : []
@@ -216,6 +219,7 @@ const syncSkippedOsErrors = computed(() => {
 const syncIntegrityIncomplete = computed(() => {
   return (
     syncIntegrity.value?.complete === false ||
+    syncCliffFrozenDirs.value > 0 ||
     syncFailedDirsCount.value > 0 ||
     syncRefreshErrors.value.length > 0 ||
     syncEmptyCacheAccounts.value.length > 0 ||
@@ -225,6 +229,9 @@ const syncIntegrityIncomplete = computed(() => {
 })
 const syncIncompleteReasons = computed(() => {
   const reasons: string[] = []
+  if (syncCliffFrozenDirs.value > 0) {
+    reasons.push(`归零断崖保护（${syncCliffFrozenDirs.value} 个原非空目录已冻结防误删）`)
+  }
   if (syncFailedDirsCount.value > 0) {
     reasons.push(`经 2 轮回炉仍有 ${syncFailedDirsCount.value} 个遗漏目录`)
   }
@@ -250,25 +257,33 @@ const syncIncompleteReasons = computed(() => {
   return reasons
 })
 
+async function handleForceEmptyOverwriteSync() {
+  if (!canWrite.value || strmSyncing.value) return
+  const ok = await confirmDialog({
+    title: '确认强制覆写已归零目录？',
+    description:
+      '系统检测到原本包含 ≥10 项文件的目录本次扫描突变为 0 项。请先确认这些目录确实已在网盘中手动清空（而非网盘接口改版或风控导致）；点击确认后本次全量重扫将放行归零覆写。',
+    confirmText: '确认目录已手动清空，强制覆写重扫',
+    cancelText: '取消',
+    variant: 'destructive',
+  })
+  if (!ok) return
+  await handleStrmSync('full', undefined, { forceEmptyOverwrite: true })
+}
+
 function toggleTool(key: Exclude<ActiveToolKey, null>) {
   if (activeTool.value === key) {
     activeTool.value = null
     return
   }
   activeTool.value = key
-  if (key === 'maintenance' && strmSubTab.value === 'reconcile') {
-    reconcileEmbeddedOpen.value = true
-  }
   void nextTick(() => {
     toolWorkspaceRef.value?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
   })
 }
 
-function openTool(key: Exclude<ActiveToolKey, null>, { expandReconcile = false } = {}) {
+function openTool(key: Exclude<ActiveToolKey, null>) {
   activeTool.value = key
-  if (key === 'maintenance' && expandReconcile) {
-    reconcileEmbeddedOpen.value = true
-  }
   void nextTick(() => {
     toolWorkspaceRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   })
@@ -298,9 +313,7 @@ watch(
       openControlCard({ scroll: false })
     } else if (sub === 'preview') {
       openTool('preview')
-    } else if (sub === 'reconcile') {
-      openTool('maintenance', { expandReconcile: true })
-    } else if (sub === 'health') {
+    } else if (sub === 'reconcile' || sub === 'health') {
       openTool('maintenance')
     } else if (sub === 'migrate') {
       openTool('migrate')
@@ -317,7 +330,7 @@ const activeToolMeta = computed(() => {
     case 'preview':
       return { title: '各网盘目录缓存状态', subtitle: '核对各盘缓存条数与单盘一键刷新（查看 /strm 文件请直达文件管理）', icon: FolderOpen }
     case 'maintenance':
-      return { title: 'STRM 巡检、孤儿回收与三方对账', subtitle: '死链自愈、孤儿安全移入 .trash/ 与缓存/磁盘/媒体库差集核对', icon: ShieldAlert }
+      return { title: '三方对账与坏链检查', subtitle: '核对缺漏或多余 STRM 并一键补齐/移入回收区，支持检查坏链与重建修复', icon: ShieldAlert }
     case 'migrate':
       return { title: '跨平台迁移与播放地址切换', subtitle: '原地改写他平台 .strm 保留 NFO、只读导入元数据或批量换前缀', icon: Globe }
     default:
@@ -724,6 +737,33 @@ const activeToolMeta = computed(() => {
               </div>
               <div v-if="syncIntegrityIncomplete" class="flex flex-wrap items-center gap-2">
                 <button
+                  v-if="syncCliffFrozenPaths.length"
+                  type="button"
+                  class="underline cursor-pointer"
+                  @click="cliffFrozenExpanded = !cliffFrozenExpanded"
+                >
+                  {{ cliffFrozenExpanded ? '收起冻结目录' : `查看 ${syncCliffFrozenPaths.length} 个冻结目录` }}
+                </button>
+                <Button
+                  v-if="syncCliffFrozenDirs > 0"
+                  size="sm"
+                  variant="outline"
+                  class="h-6 px-2 text-[11px]"
+                  @click="router.push('/drives')"
+                >
+                  协议诊断
+                </Button>
+                <Button
+                  v-if="syncCliffFrozenDirs > 0"
+                  size="sm"
+                  variant="outline"
+                  class="h-6 border-amber-500/50 px-2 text-[11px] text-amber-800 dark:text-amber-200"
+                  :disabled="!canWrite || strmSyncing"
+                  @click="handleForceEmptyOverwriteSync"
+                >
+                  确认目录已清空，强制覆写重扫
+                </Button>
+                <button
                   v-if="syncMissedPaths.length"
                   type="button"
                   class="underline cursor-pointer"
@@ -740,7 +780,7 @@ const activeToolMeta = computed(() => {
                   {{ refreshErrorsExpanded ? '收起刷新异常' : `查看 ${syncRefreshErrors.length} 条刷新明细` }}
                 </button>
                 <Button
-                  v-if="syncFailedDirsCount > 0 || syncRefreshErrors.length > 0 || syncEmptyCacheAccounts.length > 0 || syncMissingCount > 0 || syncSkippedOsErrors > 0"
+                  v-if="syncFailedDirsCount > 0 || syncNonFailedDirRefreshErrors.length > 0 || syncEmptyCacheAccounts.length > 0 || syncMissingCount > 0 || syncSkippedOsErrors > 0"
                   size="sm"
                   variant="outline"
                   class="h-6 px-2 text-[11px]"
@@ -751,6 +791,16 @@ const activeToolMeta = computed(() => {
                   {{ syncFailedDirsCount > 0 ? '一键补扫遗漏' : '重新全量同步' }}
                 </Button>
               </div>
+            </div>
+
+            <div
+              v-if="cliffFrozenExpanded && syncCliffFrozenPaths.length"
+              class="max-h-28 overflow-auto rounded-lg border border-amber-500/25 bg-amber-500/10 p-2 font-mono text-[10.5px] text-amber-800 dark:text-amber-200 space-y-0.5"
+            >
+              <div class="font-sans text-[10.5px] font-medium mb-1">
+                归零断崖保护（{{ syncCliffFrozenDirs }} 个原非空目录已冻结清空，未改动存量缓存与 .strm）：
+              </div>
+              <div v-for="cp in syncCliffFrozenPaths" :key="cp" class="truncate">{{ cp }}</div>
             </div>
 
             <div
@@ -856,12 +906,12 @@ const activeToolMeta = computed(() => {
           </span>
           <div class="min-w-0 flex-1">
             <div class="flex items-center justify-between gap-1 text-xs font-semibold text-[hsl(var(--foreground))]">
-              <span class="truncate">巡检、孤儿与对账</span>
+              <span class="truncate">三方对账与坏链检查</span>
               <ChevronDown v-if="activeTool === 'maintenance'" class="h-3.5 w-3.5 shrink-0 text-[hsl(var(--primary))]" />
               <ChevronRight v-else class="h-3.5 w-3.5 shrink-0 opacity-45 group-hover:opacity-90" />
             </div>
             <p class="mt-0.5 line-clamp-1 text-[11px] text-[hsl(var(--muted-foreground))]">
-              死链自愈 · 孤儿回收 · 三方差集对账
+              核对缺漏修复 · 检查坏链重建
             </p>
           </div>
         </button>
@@ -939,90 +989,9 @@ const activeToolMeta = computed(() => {
           />
         </div>
 
-        <!-- 工具 2：巡检、孤儿回收与三方对账 -->
-        <div v-else-if="activeTool === 'maintenance'" class="p-4 space-y-3 text-xs">
-          <div class="flex flex-wrap items-center gap-2">
-            <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="!canWrite || healthChecking" @click="handleStrmHealthCheck(false)">
-              <RefreshCw class="mr-1 h-3 w-3" :class="healthChecking ? 'animate-spin' : ''" />
-              {{ healthChecking ? '巡检中...' : '扫描死链' }}
-            </Button>
-            <Button size="sm" class="h-7 px-2.5 text-xs" :disabled="!canWrite || healthChecking" @click="handleStrmHealthCheck(true)">
-              一键自愈
-            </Button>
-            <span class="mx-0.5 hidden h-4 w-px bg-[hsl(var(--border))] sm:inline-block" />
-            <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="!canWrite || reconcilingOrphans" @click="handleStrmReconcile(true)">
-              <Eye class="mr-1 h-3 w-3" />
-              {{ reconcilingOrphans ? '对账中...' : '预览孤儿' }}
-            </Button>
-            <Button size="sm" variant="destructive" class="h-7 px-2.5 text-xs" :disabled="!canWrite || reconcilingOrphans" @click="handleStrmReconcile(false)">
-              <Trash2 class="mr-1 h-3 w-3" />
-              移入 .trash/
-            </Button>
-            <span class="mx-0.5 hidden h-4 w-px bg-[hsl(var(--border))] sm:inline-block" />
-            <Button
-              size="sm"
-              :variant="reconcileEmbeddedOpen ? 'secondary' : 'outline'"
-              class="h-7 px-2.5 text-xs"
-              @click="reconcileEmbeddedOpen = !reconcileEmbeddedOpen"
-            >
-              <GitCompareArrows class="mr-1 h-3 w-3" />
-              {{ reconcileEmbeddedOpen ? '收起三方对账' : '展开三方对账' }}
-            </Button>
-          </div>
-
-          <div v-if="strmHealthResult" class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] p-3 space-y-1.5">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="font-medium">死链巡检</span>
-                <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10.5px] tabular-nums">检查 {{ strmHealthResult.checked }}</span>
-                <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] text-emerald-600 dark:text-emerald-400 tabular-nums">健康 {{ strmHealthResult.healthy }}</span>
-                <span
-                  class="rounded-full px-2 py-0.5 text-[10.5px] tabular-nums"
-                  :class="strmHealthResult.broken > 0 ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400' : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'"
-                >
-                  异常 {{ strmHealthResult.broken }}
-                </span>
-                <span class="text-[11px] text-[hsl(var(--muted-foreground))]">{{ strmHealthResult.message }}</span>
-              </div>
-              <button type="button" class="text-[11px] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer" @click="strmHealthResult = null">
-                收起
-              </button>
-            </div>
-            <div v-if="strmHealthResult.broken_items.length" class="max-h-32 overflow-auto rounded-lg border border-rose-500/30 bg-rose-500/5 px-2.5 py-1.5 space-y-1">
-              <div v-for="bi in strmHealthResult.broken_items" :key="bi.rel_path" class="flex justify-between gap-2 text-[11px]">
-                <span class="truncate font-mono">{{ bi.rel_path }}</span>
-                <span class="shrink-0 text-rose-500">{{ bi.reason }}</span>
-              </div>
-            </div>
-          </div>
-
-          <div v-if="strmReconcileResult" class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] p-3 space-y-1.5">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="font-medium">孤儿对账</span>
-                <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10.5px] tabular-nums">应有 {{ strmReconcileResult.expected_count }}</span>
-                <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10.5px] tabular-nums">磁盘 {{ strmReconcileResult.disk_count }}</span>
-                <span class="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] text-amber-600 dark:text-amber-400 tabular-nums">孤儿 {{ strmReconcileResult.orphan_count }}</span>
-                <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] text-emerald-600 dark:text-emerald-400 tabular-nums">已移入 {{ strmReconcileResult.trashed_count }}</span>
-                <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                  {{ strmReconcileResult.message }}
-                  <span v-if="strmReconcileResult.trash_dir" class="font-mono">（{{ strmReconcileResult.trash_dir }}）</span>
-                </span>
-              </div>
-              <button type="button" class="text-[11px] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer" @click="strmReconcileResult = null">
-                收起
-              </button>
-            </div>
-            <div v-if="strmReconcileResult.orphans.length" class="max-h-32 overflow-auto rounded-lg border border-amber-500/30 bg-amber-500/5 px-2.5 py-1.5 space-y-1">
-              <div v-for="op in strmReconcileResult.orphans" :key="op" class="truncate font-mono text-[11px] text-amber-800 dark:text-amber-200">
-                {{ op }}
-              </div>
-            </div>
-          </div>
-
-          <div v-if="reconcileEmbeddedOpen" class="border-t border-[hsl(var(--border)/0.7)] pt-3">
-            <ThreeWayReconcileCard embedded />
-          </div>
+        <!-- 工具 2：三方对账与死链巡检（直出主体，消除顶部 5 冗余按钮与折叠套折叠） -->
+        <div v-else-if="activeTool === 'maintenance'" class="p-4">
+          <ThreeWayReconcileCard embedded />
         </div>
 
         <!-- 工具 4：跨平台迁移与前缀替换 -->

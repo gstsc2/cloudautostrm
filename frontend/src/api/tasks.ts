@@ -6,6 +6,7 @@ export type OpenApiTaskOut = components['schemas']['TaskOut']
 export type OpenApiTasksListResponse = paths['/api/tasks']['get']['responses'][200]['content']['application/json']
 import type {
   DriveBrowseResponse,
+  FlushPendingQualityWaitResponse,
   MagicRegexResponse,
   RepairBannedTasksResponse,
   SharePreviewBatchResponse,
@@ -89,6 +90,15 @@ export async function setTaskStatus(taskId: number, enabled: boolean) {
 
 export async function runTask(taskId: number) {
   const { data } = await http.post<TaskExecutionItem>(`/tasks/${taskId}/run`)
+  return data
+}
+
+export async function flushTaskPendingQualityWait(taskId: number) {
+  const { data } = await http.post<FlushPendingQualityWaitResponse>(
+    `/tasks/${taskId}/quality/flush-pending`,
+    null,
+    { timeout: 120000, headers: { 'X-Silent-Toast': '1' } },
+  )
   return data
 }
 

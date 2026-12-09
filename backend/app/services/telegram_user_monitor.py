@@ -638,44 +638,82 @@ class TelegramUserMonitorManager:
             "proxy_summary": proxy_summary,
         }
 
+    def _load_config_with_retry(self) -> dict[str, Any]:
+        from sqlalchemy.exc import OperationalError
+        from app.db.session import is_lock_error
+
+        for attempt in range(4):
+            try:
+                with SessionLocal() as db:
+                    return _load_raw_user_monitor_config(db)
+            except OperationalError as exc:
+                if is_lock_error(exc) and attempt < 3:
+                    if self._stop.wait(0.3 * (2 ** attempt)):
+                        raise
+                    continue
+                raise
+        return default_user_monitor_config()
+
     def _run(self) -> None:
+        backoff = 2.0
         while not self._stop.is_set():
             self._reload_ev.clear()
             try:
-                with SessionLocal() as db:
-                    cfg = _load_raw_user_monitor_config(db)
+                cfg = self._load_config_with_retry()
             except Exception as exc:
+                if self._stop.is_set():
+                    break
                 from app.core.net_safety import mask_secrets, scrub_sensitive_text
 
                 safe_err = mask_secrets(scrub_sensitive_text(str(exc), max_len=200))
-                self._last_error = f"读取配置失败: {safe_err}"
-                self._stop.wait(10.0)
-                continue
-
-            active_chats = [c for c in (cfg.get("monitored_chats") or []) if c.get("enabled", True)]
-            self._monitored_count = len(active_chats)
-            if not (
-                cfg.get("enabled")
-                and str(cfg.get("api_id") or "").isdigit()
-                and cfg.get("api_hash")
-                and cfg.get("session_string")
-                and active_chats
-                and is_telethon_available()
-            ):
                 self._connected = False
-                self._reload_ev.wait(timeout=8.0)
+                self._last_error = f"读取配置失败: {safe_err}"
+                logger.warning("telegram user monitor config load error (retry in %.1fs): %s", backoff, safe_err)
+                if self._stop.wait(backoff):
+                    break
+                backoff = min(backoff * 2.0, 30.0)
                 continue
 
             try:
+                active_chats = [c for c in (cfg.get("monitored_chats") or []) if c.get("enabled", True)]
+                self._monitored_count = len(active_chats)
+                if not (
+                    cfg.get("enabled")
+                    and str(cfg.get("api_id") or "").isdigit()
+                    and cfg.get("api_hash")
+                    and cfg.get("session_string")
+                    and active_chats
+                    and is_telethon_available()
+                ):
+                    self._connected = False
+                    backoff = 2.0
+                    if self._stop.is_set():
+                        break
+                    self._reload_ev.wait(timeout=8.0)
+                    continue
+
                 asyncio.run(self._listen_loop(cfg, active_chats))
+                if self._stop.is_set():
+                    break
+                # R3-5: 仅在成功建连并正常返回后重置指数退避，防止断线/失效会话每 2 秒重连触发 FloodWait
+                if not self._last_error:
+                    backoff = 2.0
+                else:
+                    self._reload_ev.wait(timeout=backoff)
+                    backoff = min(backoff * 2.0, 30.0)
             except Exception as exc:
+                if self._stop.is_set():
+                    break
                 from app.core.net_safety import mask_secrets, scrub_sensitive_text
 
                 safe_err = mask_secrets(scrub_sensitive_text(str(exc), max_len=200))
                 self._connected = False
                 self._last_error = f"{type(exc).__name__}: {safe_err}"
-                logger.warning("telegram user monitor loop error: %s", safe_err)
-                self._reload_ev.wait(timeout=15.0)
+                logger.warning("telegram user monitor loop error (retry in %.1fs): %s", backoff, safe_err)
+                if self._stop.is_set():
+                    break
+                self._reload_ev.wait(timeout=backoff)
+                backoff = min(backoff * 2.0, 30.0)
 
     async def _listen_loop(self, cfg: dict[str, Any], active_chats: list[dict[str, Any]]) -> None:
         TelegramClient, events, StringSession, _ = _require_telethon()

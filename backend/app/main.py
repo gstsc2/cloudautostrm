@@ -111,18 +111,19 @@ def create_app(app_role: str | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         if role == "playback":
-            # v2.46.1: 纯播放数据面（:8001）不跑迁移/定时调度/扫盘/STRM，仅等待 DB 就绪并启动播放反代与 5s 轻量配置监听
+            # v2.46.1 / v2.60.0 (M-2): 纯播放数据面（:8001）不跑迁移/定时调度/扫盘/STRM，
+            # 显式等待 dl302_settings 表就绪（而非仅 SELECT 1），再只读启动播放反代与 5s 轻量配置监听
             import time as _time
             from sqlalchemy import text as _sa_text
 
-            deadline = _time.monotonic() + 15.0
+            deadline = _time.monotonic() + 20.0
             while _time.monotonic() < deadline:
                 try:
                     with SessionLocal() as _pdb:
-                        _pdb.execute(_sa_text("SELECT 1"))
+                        _pdb.execute(_sa_text("SELECT id FROM dl302_settings LIMIT 1"))
                     break
                 except Exception as _wait_exc:
-                    logger.debug("playback role waiting for DB ready: %s", _wait_exc)
+                    logger.debug("playback role waiting for dl302_settings ready: %s", _wait_exc)
                     _time.sleep(0.5)
             try:
                 from app.services import dl2_reverse_proxy
@@ -131,6 +132,12 @@ def create_app(app_role: str | None = None) -> FastAPI:
                     dl2_reverse_proxy.reload_reverse_proxy()
             except Exception as e:
                 logger.warning("播放面反代 302 插件启动失败: %s", e)
+            try:
+                from app.services import playback_accel
+
+                playback_accel.refresh_accel_config_from_db()
+            except Exception as e:
+                logger.debug("播放面预加载 playback_accel 配置跳过: %s", e)
             playback_state_watcher.start()
             yield
             playback_state_watcher.stop()
@@ -155,6 +162,7 @@ def create_app(app_role: str | None = None) -> FastAPI:
                 logger.debug("播放面后台作业管理器关闭异常: %s", e)
             return
 
+        # Wave 0 (T=0s, yield 前): 仅执行迁移、权限/遗留脱敏、脏锁/中断态清理与纯只读反代加载
         _run_db_migrations_if_needed()
         try:
             with SessionLocal() as db:
@@ -174,40 +182,11 @@ def create_app(app_role: str | None = None) -> FastAPI:
         except Exception as e:
             logger.warning("权限初始化失败: %s", e, exc_info=True)
         try:
-            recover_incomplete_drive_account_lsdir_scans()
-        except Exception as e:
-            logger.warning("lsdir 扫描恢复失败: %s", e, exc_info=True)
-        try:
-            recover_incomplete_drive_account_static_scans()
-        except Exception as e:
-            logger.warning("静态 lsdir 扫描恢复失败: %s", e, exc_info=True)
-        try:
             from app.services.library_repair.service import recover_library_repair_jobs_on_startup
 
             recover_library_repair_jobs_on_startup(mark_running_interrupted=True)
         except Exception as e:
             logger.warning("库内重整历史任务恢复失败: %s", e, exc_info=True)
-        if bool(getattr(settings, "scheduler_enabled", True)):
-            task_scheduler_manager.start()
-        telegram_bot_manager.start()
-        try:
-            from app.services.telegram_user_monitor import telegram_user_monitor_manager
-
-            telegram_user_monitor_manager.start()
-        except Exception as e:
-            logger.warning("Telegram 个人账号群组监控器启动失败: %s", e)
-        try:
-            from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
-
-            local_monitor_watch_manager.sync_watches()
-        except Exception as e:
-            logger.warning("本地监控源实时监听器启动失败: %s", e)
-        try:
-            from app.services.lsdir_engine.life_115_daemon import life_115_realtime_daemon
-
-            life_115_realtime_daemon.start()
-        except Exception as e:
-            logger.warning("115 生活事件高频实时监听器启动失败: %s", e)
         if not split_playback:
             try:
                 from app.services import dl2_reverse_proxy
@@ -216,7 +195,57 @@ def create_app(app_role: str | None = None) -> FastAPI:
                     dl2_reverse_proxy.reload_reverse_proxy()
             except Exception as e:
                 logger.warning("可选纯 Python 反代 302 插件启动失败: %s", e)
+
+        # Wave 1 (T+3~8s) & Wave 2 (T+20~45s): 经轻量开机编排器错峰启动，彻底消除冷启前 60s SQLite 写锁惊群
+        from app.services.startup_sequencer import StartupStep, startup_sequencer
+
+        def _start_tg_user_monitor() -> None:
+            from app.services.telegram_user_monitor import telegram_user_monitor_manager
+
+            telegram_user_monitor_manager.start()
+
+        def _start_local_monitor_watcher() -> None:
+            from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
+
+            local_monitor_watch_manager.sync_watches()
+
+        def _start_life_115_daemon() -> None:
+            from app.services.lsdir_engine.life_115_daemon import life_115_realtime_daemon
+
+            life_115_realtime_daemon.start()
+
+        wave_steps: list[StartupStep] = [
+            StartupStep(name="telegram_bot_manager", wave=1, delay_seconds=3.0, fn=telegram_bot_manager.start),
+            StartupStep(name="telegram_user_monitor", wave=1, delay_seconds=4.0, fn=_start_tg_user_monitor),
+            StartupStep(name="local_monitor_watcher", wave=1, delay_seconds=5.0, fn=_start_local_monitor_watcher),
+        ]
+        if bool(getattr(settings, "scheduler_enabled", True)):
+            wave_steps.append(
+                StartupStep(name="task_scheduler", wave=1, delay_seconds=8.0, fn=task_scheduler_manager.start)
+            )
+        wave_steps.extend(
+            [
+                StartupStep(name="life_115_realtime_daemon", wave=2, delay_seconds=20.0, fn=_start_life_115_daemon),
+                StartupStep(
+                    name="recover_lsdir_scans",
+                    wave=2,
+                    delay_seconds=30.0,
+                    fn=recover_incomplete_drive_account_lsdir_scans,
+                ),
+                StartupStep(
+                    name="recover_static_scans",
+                    wave=2,
+                    delay_seconds=45.0,
+                    fn=recover_incomplete_drive_account_static_scans,
+                ),
+            ]
+        )
+        startup_sequencer.start(wave_steps)
         yield
+        try:
+            startup_sequencer.stop(wait_seconds=1.0)
+        except Exception as e:
+            logger.debug("开机错峰编排器停止异常: %s", e)
         if not split_playback:
             try:
                 from app.services import dl2_reverse_proxy

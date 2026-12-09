@@ -1,22 +1,30 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
+import { useQueryClient } from '@tanstack/vue-query'
 import type { TaskItem } from '@/types/tasks'
+import type { DramaProgressItem } from '@/api/opsCenter'
+import { flushTaskPendingQualityWait } from '@/api/tasks'
 import type { ResolvedTaskAccount } from '@/utils/taskAccount'
 import { getDriveTypeLabel } from '@/utils/driveType'
 import { parseServerDate } from '@/lib/datetime'
 import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
+import { useToast } from '@/composables/useToast'
 import {
-  Play, Pencil, Copy, Trash2, Power, FolderClosed, ShieldAlert, RefreshCw,
+  Play, Pencil, Copy, Trash2, Power, FolderClosed, ShieldAlert, RefreshCw, Zap, Loader2, Clock, Sparkles,
 } from 'lucide-vue-next'
 
 const auth = useAuthStore()
 const canWriteTask = computed(() => auth.permissions.includes(TASK_WRITE))
 const canRunTask = computed(() => auth.permissions.includes(TASK_RUN))
+const { toast } = useToast()
+const queryClient = useQueryClient()
+const flushingQuality = ref(false)
 
 const props = defineProps<{
   task: TaskItem
   account?: ResolvedTaskAccount
+  progressInfo?: DramaProgressItem
   batchMode?: boolean
   selected?: boolean
 }>()
@@ -30,6 +38,7 @@ const emit = defineEmits<{
   'toggle-select': [task: TaskItem, ev: MouseEvent]
   'replace-link': [task: TaskItem]
   'view-logs': [task: TaskItem]
+  'quality-flushed': [task: TaskItem]
 }>()
 
 function formatTime(dateStr: string | undefined | null) {
@@ -154,6 +163,53 @@ const preferredAccountsTitle = computed(() =>
 )
 
 const backupCount = computed(() => Math.max(0, (props.task.shareurls || []).filter((x) => !x.is_active).length))
+
+const qualityState = computed(() => {
+  const qs = props.task.extra?.quality_state
+  return qs && typeof qs === 'object' ? qs : null
+})
+
+const pendingWaitCount = computed(() => {
+  if (typeof props.progressInfo?.pending_wait_count === 'number') {
+    return props.progressInfo.pending_wait_count
+  }
+  const pending = qualityState.value?.pending_episodes
+  return pending && typeof pending === 'object' ? Object.keys(pending).length : 0
+})
+
+const upgradedCount = computed(() => {
+  if (typeof props.progressInfo?.upgraded_count === 'number') {
+    return props.progressInfo.upgraded_count
+  }
+  const upgraded = qualityState.value?.upgraded_episodes
+  return upgraded && typeof upgraded === 'object' ? Object.keys(upgraded).length : 0
+})
+
+const hqUnavailableHint = computed(() => {
+  if (typeof props.progressInfo?.high_quality_unavailable_hint === 'boolean') {
+    return props.progressInfo.high_quality_unavailable_hint
+  }
+  return Boolean(qualityState.value?.high_quality_unavailable_hint)
+})
+
+async function handleFlushPendingQuality() {
+  if (!canRunTask.value || flushingQuality.value) return
+  flushingQuality.value = true
+  try {
+    const res = await flushTaskPendingQualityWait(props.task.id)
+    if (res.ok) {
+      toast.success(res.message || '已绕过等待窗口执行立刻转存')
+    } else {
+      toast.error(res.message || '立刻转存未成功完成')
+    }
+    await queryClient.invalidateQueries({ queryKey: ['tasks'] })
+    emit('quality-flushed', props.task)
+  } catch (e: any) {
+    toast.error(e?.response?.data?.message || e?.message || '立刻转存请求失败')
+  } finally {
+    flushingQuality.value = false
+  }
+}
 </script>
 
 <template>
@@ -184,7 +240,30 @@ const backupCount = computed(() => Math.max(0, (props.task.shareurls || []).filt
       >
         {{ task.taskname }}
       </button>
-      <div class="flex shrink-0 items-center gap-1">
+      <div class="flex shrink-0 flex-wrap items-center gap-1">
+        <span
+          v-if="pendingWaitCount > 0"
+          class="inline-flex items-center gap-0.5 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-300"
+          :title="`当前有 ${pendingWaitCount} 集等待高画质`"
+        >
+          <Clock class="h-2.5 w-2.5" />
+          等待高画质 {{ pendingWaitCount }} 集
+        </span>
+        <span
+          v-if="upgradedCount > 0"
+          class="inline-flex items-center gap-0.5 rounded-full bg-teal-500/15 px-1.5 py-0.5 text-[10px] font-medium text-teal-600 dark:text-teal-300"
+          :title="`已自动洗版升级 ${upgradedCount} 集`"
+        >
+          <Sparkles class="h-2.5 w-2.5" />
+          已洗版 {{ upgradedCount }} 集
+        </span>
+        <span
+          v-if="hqUnavailableHint"
+          class="rounded-full bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]"
+          title="近期自动搜源暂未发现更高画质版本"
+        >
+          暂无更高画质源
+        </span>
         <button
           v-if="task.shareurl_ban && canWriteTask"
           type="button"
@@ -294,7 +373,19 @@ const backupCount = computed(() => Math.max(0, (props.task.shareurls || []).filt
     </button>
 
     <!-- 5. 快捷操作 -->
-    <div class="flex shrink-0 items-center justify-end gap-1">
+    <div class="flex shrink-0 flex-wrap items-center justify-end gap-1">
+      <button
+        v-if="canRunTask && pendingWaitCount > 0"
+        type="button"
+        class="inline-flex h-7 items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/12 px-2 text-[11px] font-medium text-amber-700 transition hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300 cursor-pointer"
+        title="跳过等待高画质窗口，立刻转存当前挂起版本"
+        :disabled="flushingQuality"
+        @click="handleFlushPendingQuality"
+      >
+        <Loader2 v-if="flushingQuality" class="h-3 w-3 animate-spin" />
+        <Zap v-else class="h-3 w-3" />
+        <span>立刻转存</span>
+      </button>
       <button
         v-if="canRunTask"
         type="button"

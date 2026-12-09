@@ -153,3 +153,25 @@ class PlaybackAccelConfigOut(BaseModel):
     head_cache_max_total_mb: int
     prefetch_chunks: int
     nginx_zero_buffering: bool = True
+
+
+class PlaybackFirstPlayConfigIn(BaseModel):
+    """v2.60.0: 首播秒开 / 增量 MediaInfo 预探测配置写入模型（交由 normalize_playback_first_play_config 严格校验转 400）。"""
+
+    mediainfo_preprobe_enabled: Any = Field(default=None, description="是否启用新入库 .strm 自动增量 MediaInfo 预探测")
+    max_changed_strm_trigger: Any = Field(default=None, description="单次最多允许多少条变更 .strm 触发自动预探测（1-500）")
+    max_batch_items: Any = Field(default=None, description="单批最多预探测条数（1-30）")
+    delay_seconds: Any = Field(default=None, description="入库刷新后延迟等待秒数（0-120）")
+    interval_115_seconds: Any = Field(default=None, description="115 盘串行预探测最小间隔秒数（3-30）")
+    interval_other_seconds: Any = Field(default=None, description="其他网盘串行预探测最小间隔秒数（2-30）")
+    write_sidecar_json: Any = Field(default=None, description="预探测成功后是否零额外流量顺手落盘 *-mediainfo.json")
+
+
+class PlaybackFirstPlayConfigOut(BaseModel):
+    mediainfo_preprobe_enabled: bool
+    max_changed_strm_trigger: int
+    max_batch_items: int
+    delay_seconds: float
+    interval_115_seconds: float
+    interval_other_seconds: float
+    write_sidecar_json: bool

@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import inspect
 import logging
-import re
 import os
+import posixpath
+import re
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -257,10 +258,16 @@ class DramaPlanItem:
     fid_token: str | None
     origin_name: str
     target_name: str
+    ep_key: str | None = None
+    quality_fallback: bool = False
+    replace_target: Any = None
+    quality_label: str = ""
 
 
 class DramaTaskExecutor:
     def __init__(self, *, adapter: Any, task_data: dict[str, Any], log: ExecutionLog | None = None):
+        from app.services.drama_quality_policy import EffectiveQualityPolicy, normalize_quality_state
+
         self.adapter = adapter
         self.task_data = task_data
         self.log = log
@@ -275,6 +282,27 @@ class DramaTaskExecutor:
         self.missing_episodes: list[str] = []
         self.risk_file_count: int = 0
         self.risk_file_names: list[str] = []
+        # v2.59.0 Stage 1+2: 画质策略、等待窗口与自动洗版运行态
+        raw_qp = task_data.get("effective_quality_policy")
+        self.quality_policy: EffectiveQualityPolicy | None = raw_qp if isinstance(raw_qp, EffectiveQualityPolicy) else None
+        self.quality_state: dict[str, Any] = normalize_quality_state(task_data.get("quality_state"))
+        self.quality_state_dirty: bool = False
+        init_saved_eps = task_data.get("quality_saved_ep_keys")
+        self.quality_saved_ep_keys: set[str] = (
+            {str(k).strip() for k in init_saved_eps if str(k or "").strip()}
+            if isinstance(init_saved_eps, (set, list, tuple))
+            else set()
+        )
+        self.quality_waiting_ep_keys: set[str] = set()
+        self.quality_waiting_count: int = 0
+        self.quality_now_utc: datetime | None = task_data.get("quality_now_utc") if isinstance(task_data.get("quality_now_utc"), datetime) else None
+        raw_detailed = task_data.get("library_existing_episodes_detailed")
+        self.library_existing_episodes_detailed: dict[str, list[Any]] = raw_detailed if isinstance(raw_detailed, dict) else {}
+        self.manual_full_upgrade: bool = bool(task_data.get("manual_full_upgrade"))
+        self.quality_upgrade_count: int = 0
+        self.quality_upgraded_details: list[dict[str, Any]] = []
+        self._last_renamed_fid: str = ""
+        self._renamed_fids_map: dict[str, str] = {}
 
     @staticmethod
     def _is_quota_or_space_error(payload: Any, message: str = "") -> bool:
@@ -428,6 +456,473 @@ class DramaTaskExecutor:
                 normalized = self._history_name_key(value)
                 if normalized:
                     self.history_name_set.add(normalized)
+            if item.ep_key:
+                self._record_quality_saved_episode(item.ep_key, was_fallback=bool(item.quality_fallback))
+
+    def _record_quality_saved_episode(self, ep_key: str, *, was_fallback: bool = False) -> None:
+        """真实转存落地后再更新 quality_state（避免转存失败或配额耗尽提前清空 pending_episodes）。"""
+        key = str(ep_key or "").strip()
+        if not key:
+            return
+        self.quality_saved_ep_keys.add(key)
+        self.quality_waiting_ep_keys.discard(key)
+        self.quality_waiting_count = len(self.quality_waiting_ep_keys - self.quality_saved_ep_keys)
+        pending = self.quality_state.setdefault("pending_episodes", {})
+        if key in pending:
+            pending.pop(key, None)
+            self.quality_state_dirty = True
+        if was_fallback:
+            streak = int(self.quality_state.get("miss_high_streak") or 0) + 1
+            self.quality_state["miss_high_streak"] = streak
+            if streak >= 3:
+                self.quality_state["high_quality_unavailable_hint"] = True
+            self.quality_state_dirty = True
+        elif self.quality_policy is not None and self.quality_policy.enabled:
+            if int(self.quality_state.get("miss_high_streak") or 0) != 0:
+                self.quality_state["miss_high_streak"] = 0
+                self.quality_state_dirty = True
+
+    @staticmethod
+    def _coerce_quality_file_size(file_size: Any) -> int | None:
+        if file_size is None or isinstance(file_size, bool):
+            return None
+        try:
+            return int(file_size)
+        except (TypeError, ValueError) as exc:
+            logger.debug("coerce_quality_file_size invalid value=%r: %s", file_size, exc)
+            return None
+
+    def _is_upgrade_policy_active(self) -> bool:
+        return bool(
+            self.quality_policy is not None
+            and self.quality_policy.enabled
+            and self.quality_policy.mode in ("upgrade", "wait_then_upgrade")
+        )
+
+    def _lookup_library_existing_metas(self, origin_name: str) -> list[Any]:
+        if not self._is_upgrade_policy_active() or not self.library_existing_episodes_detailed:
+            return []
+        if not _is_video_name(origin_name):
+            return []
+        from app.services.drama_quality_policy import derive_episode_key
+
+        eff_mt = self.task_data.get("tmdb_media_type") or (
+            "movie" if (self.quality_policy and self.quality_policy.profile == "movie") else "tv"
+        )
+        ep_key = derive_episode_key(
+            origin_name,
+            media_type=eff_mt,
+            taskname=str(self.task_data.get("taskname") or ""),
+        )
+        return list(self.library_existing_episodes_detailed.get(ep_key) or [])
+
+    def _precheck_quality_gate(
+        self,
+        *,
+        origin_name: str,
+        file_size: Any,
+        context_label: str = "",
+        existing_metas: list[Any] | None = None,
+    ) -> Any:
+        """只读预判画质硬过滤（枪版/超体积/纯DV）、自动洗版四道护栏及本轮已转存同集跳过，不写 pending_episodes。"""
+        if self.quality_policy is None or not self.quality_policy.enabled:
+            return None
+        if not _is_video_name(origin_name):
+            return None
+        from app.services.drama_quality_policy import QualityDecision, evaluate_episode_quality_decision
+
+        size_int = self._coerce_quality_file_size(file_size)
+        has_existing = bool(existing_metas)
+        decision = evaluate_episode_quality_decision(
+            origin_name,
+            file_size=size_int,
+            policy=self.quality_policy,
+            quality_state=self.quality_state,
+            now_utc=self.quality_now_utc,
+            existing_in_library=has_existing,
+            existing_metas=existing_metas or None,
+            manual_full_upgrade=self.manual_full_upgrade,
+            force_bypass_quality_wait=bool(self.task_data.get("force_bypass_quality_wait")),
+            media_type=self.task_data.get("tmdb_media_type"),
+            taskname=str(self.task_data.get("taskname") or ""),
+            mutate_state=False,
+        )
+        label = context_label or origin_name
+        if decision.action in (
+            "skip_cam_blocked",
+            "skip_oversize",
+            "skip_dv_excluded",
+            "skip_existing",
+            "skip_existing_quality_ok",
+        ):
+            self._line(f"跳过: {decision.reason} file={label}")
+            return decision
+        if decision.ep_key in self.quality_saved_ep_keys:
+            self._line(f"跳过: 本轮已转存同集版本（ep={decision.ep_key}） file={label}")
+            return QualityDecision(
+                action="skip_already_saved_ep",
+                reason="本轮已转存同集版本",
+                ep_key=decision.ep_key,
+                quality=decision.quality,
+            )
+        return decision
+
+    def _select_best_quality_entries(
+        self,
+        entries: list[dict[str, Any]],
+        *,
+        label_fn: Callable[[dict[str, Any]], str],
+    ) -> list[dict[str, Any]]:
+        """同批次存在多个非过滤候选命中同一 ep_key 时，按 (rank, prefer_hdr_bonus, file_size) 仅保留最高画质候选。"""
+        if self.quality_policy is None or not self.quality_policy.enabled or len(entries) <= 1:
+            return entries
+        from app.services.drama_quality_policy import quality_candidate_sort_key
+
+        best_idx_by_ep: dict[str, tuple[tuple[int, int, int], int, str]] = {}
+        for idx, entry in enumerate(entries):
+            dec = entry.get("q_decision")
+            if dec is None:
+                continue
+            ek = str(dec.ep_key or "")
+            if not ek:
+                continue
+            score = quality_candidate_sort_key(dec.quality, hdr_preference=self.quality_policy.hdr_preference)
+            prev = best_idx_by_ep.get(ek)
+            if prev is None or score > prev[0]:
+                best_idx_by_ep[ek] = (score, idx, str(dec.quality.label))
+
+        kept: list[dict[str, Any]] = []
+        for idx, entry in enumerate(entries):
+            dec = entry.get("q_decision")
+            if dec is None or not str(dec.ep_key or ""):
+                kept.append(entry)
+                continue
+            ek = str(dec.ep_key)
+            _score, win_idx, win_label = best_idx_by_ep[ek]
+            if idx == win_idx:
+                kept.append(entry)
+            else:
+                self._line(f"跳过: 同集择优保留更高画质版本（{win_label}） file={label_fn(entry)}")
+        return kept
+
+    def _commit_quality_decision(
+        self,
+        decision: Any,
+        *,
+        origin_name: str,
+        file_size: Any,
+        context_label: str = "",
+    ) -> bool:
+        """对择优后的单集候选提交等待态或放行（返回 True=继续转存，False=挂起/跳过）。"""
+        if decision is None:
+            return True
+        label = context_label or origin_name
+        if decision.action in (
+            "skip_cam_blocked",
+            "skip_oversize",
+            "skip_dv_excluded",
+            "skip_already_saved_ep",
+            "skip_existing",
+            "skip_existing_quality_ok",
+        ):
+            return False
+        if decision.ep_key in self.quality_saved_ep_keys:
+            self._line(f"跳过: 本轮已转存同集版本（ep={decision.ep_key}） file={label}")
+            return False
+        if decision.action == "upgrade_replace":
+            self._line(f"画质洗版放行: {decision.reason} file={label}")
+            return True
+        if decision.action == "wait_higher_quality":
+            from app.services.drama_quality_policy import evaluate_episode_quality_decision
+
+            size_int = self._coerce_quality_file_size(file_size)
+            evaluate_episode_quality_decision(
+                origin_name,
+                file_size=size_int,
+                policy=self.quality_policy,  # type: ignore[arg-type]
+                quality_state=self.quality_state,
+                now_utc=self.quality_now_utc,
+                existing_in_library=False,
+                force_bypass_quality_wait=False,
+                ep_key=decision.ep_key,
+                media_type=self.task_data.get("tmdb_media_type"),
+                taskname=str(self.task_data.get("taskname") or ""),
+                mutate_state=True,
+            )
+            self.quality_state_dirty = True
+            self.quality_waiting_ep_keys.add(decision.ep_key)
+            self.quality_waiting_count = len(self.quality_waiting_ep_keys - self.quality_saved_ep_keys)
+            self._line(f"等待高画质: {decision.reason} file={label}")
+            return False
+        if decision.action == "save_wait_fallback":
+            self._line(f"画质兜底放行: {decision.reason} file={label}")
+        return True
+
+    def _evaluate_quality_gate(
+        self,
+        *,
+        origin_name: str,
+        file_size: Any,
+        context_label: str = "",
+    ) -> Any:
+        """v2.59.0 Stage 1: 对候选视频执行枪版/体积/纯DV过滤与等待高画质窗口判定。"""
+        decision = self._precheck_quality_gate(
+            origin_name=origin_name,
+            file_size=file_size,
+            context_label=context_label,
+        )
+        if decision is None:
+            return None
+        self._commit_quality_decision(
+            decision,
+            origin_name=origin_name,
+            file_size=file_size,
+            context_label=context_label,
+        )
+        return decision
+
+    @staticmethod
+    def _norm_cloud_path(raw: str | None) -> str:
+        text = str(raw or "").strip().replace("\\", "/")
+        if not text:
+            return ""
+        stripped = text.strip("/")
+        return "/" if not stripped else "/" + stripped
+
+    def _compose_saved_full_path(self, *, dest_relative_path: str, file_name: str) -> tuple[str, str]:
+        base_save = self._norm_cloud_path(self.task_data.get("savepath") or "/") or "/"
+        rel_clean = str(dest_relative_path or "").strip().strip("/")
+        if rel_clean:
+            dir_path = f"{base_save.rstrip('/')}/{rel_clean}" if base_save != "/" else f"/{rel_clean}"
+        else:
+            dir_path = base_save
+        fn = str(file_name or "").strip().lstrip("/")
+        full_path = f"{dir_path.rstrip('/')}/{fn}" if (dir_path != "/" and fn) else (f"/{fn}" if fn else dir_path)
+        return dir_path, full_path
+
+    def _would_collide_with_replace_target(
+        self,
+        *,
+        target_name: str,
+        dest_relative_path: str,
+        replace_target: Any,
+    ) -> bool:
+        if replace_target is None or not target_name:
+            return False
+        old_full_path = self._norm_cloud_path(getattr(replace_target, "full_path", None))
+        if not old_full_path:
+            return False
+        _dir_p, cand_full_path = self._compose_saved_full_path(
+            dest_relative_path=dest_relative_path,
+            file_name=target_name,
+        )
+        return cand_full_path.lower() == old_full_path.lower()
+
+    def _handle_post_save_upgrade_replace(
+        self,
+        *,
+        saved_fid: str,
+        final_name: str,
+        dest_relative_path: str,
+        ep_key: str,
+        new_quality_label: str,
+        replace_target: Any,
+    ) -> tuple[bool, str]:
+        """v2.59.0 Stage 2: 先落地校验、再安全删旧闭环（防自删、暂存目录分流、跨账号保护、10盘安全回收、迅雷/光鸭物理强删前置阻断）。"""
+        from app.db import session as _db_session
+        from app.models.drive_account import DriveAccount
+        from app.services import drive_trash
+        from app.services.cache_freshness_coordinator import notify_mutation
+        from app.services.dl302_strm import is_staging_path
+        from app.services.dl302_strm_parts.delete_sync import apply_instant_cloud_delete_strm_sync
+        from app.services.drama_quality_policy import record_upgraded_episode
+
+        eff_fid = str(saved_fid or "").strip()
+        if not eff_fid or replace_target is None:
+            self._line(f"WARN: 洗版安全拦截：未拿到新文件有效 fid，保留旧文件不删 ep={ep_key}")
+            return False, eff_fid
+
+        old_fid = str(getattr(replace_target, "fid", "") or "").strip()
+        old_full_path = self._norm_cloud_path(getattr(replace_target, "full_path", None))
+        old_file_name = str(getattr(replace_target, "file_name", "") or "").strip()
+        old_quality = str(getattr(replace_target, "quality_label", "") or "unknown")
+        old_acc_id = getattr(replace_target, "account_id", None)
+        old_acc_name = str(getattr(replace_target, "account_name", "") or "").strip()
+        old_drive_type = str(getattr(replace_target, "drive_type", "") or "").strip().lower()
+        if old_drive_type == "189":
+            old_drive_type = "cloud189"
+
+        savepath_raw = str(self.task_data.get("savepath") or "").strip()
+        new_dir_path, new_full_path = self._compose_saved_full_path(
+            dest_relative_path=dest_relative_path,
+            file_name=final_name,
+        )
+
+        # 1. 防自删核验：必须存在有效旧定位，且新落地 fid 与路径均不得与旧文件相同
+        if not old_fid and not old_full_path:
+            self._line(f"WARN: 洗版安全拦截：旧文件缺少 fid 与路径信息，保留旧文件不删 ep={ep_key}")
+            return False, eff_fid
+        if (old_fid and eff_fid == old_fid) or (old_full_path and new_full_path.lower() == old_full_path.lower()):
+            self._line(
+                f"WARN: 洗版安全拦截：新落地文件与旧文件 fid/路径一致（防误删刚落盘新文件），已保留 fid={eff_fid} path={new_full_path}"
+            )
+            return False, eff_fid
+
+        def _record_outcome(old_deleted: bool, skip_reason: str = "") -> None:
+            record_upgraded_episode(
+                self.quality_state,
+                ep_key,
+                from_quality=old_quality,
+                to_quality=new_quality_label,
+                old_name=old_file_name,
+                new_name=final_name,
+                old_deleted=old_deleted,
+                now_utc=self.quality_now_utc,
+            )
+            self.quality_state_dirty = True
+            self.quality_upgrade_count += 1
+            self.quality_upgraded_details.append(
+                {
+                    "ep_key": ep_key,
+                    "from_quality": old_quality,
+                    "to_quality": new_quality_label,
+                    "old_path": old_full_path,
+                    "old_fid": old_fid,
+                    "new_path": new_full_path,
+                    "new_fid": eff_fid,
+                    "old_deleted": bool(old_deleted),
+                    "skip_delete_reason": skip_reason,
+                }
+            )
+
+        # 2. 暂存目录分流：转存到暂存目录时，媒体库旧文件交由后续监控整理替换，不在此处提前删旧
+        if is_staging_path(savepath_raw) or is_staging_path(new_dir_path):
+            self._line(
+                f"INFO: 洗版转存落点为暂存目录（{new_dir_path}），不在此处删除媒体库旧文件（{old_full_path or old_fid}），交由后续监控整理替换"
+            )
+            _record_outcome(False, "staging_path")
+            return False, eff_fid
+
+        # 3. 策略为保留旧文件（old_file_action == "keep"）
+        if self.quality_policy is None or self.quality_policy.old_file_action != "recycle":
+            self._line(
+                f"INFO: 洗版升级完成（{ep_key}: {old_quality} → {new_quality_label}），策略为保留旧文件（keep）：{old_full_path or old_fid}"
+            )
+            _record_outcome(False, "keep_policy")
+            return False, eff_fid
+
+        # 4. 跨账号保护：严禁拿当前账号适配器去删其他账号的旧文件 fid
+        cur_acc_name = str(
+            self.task_data.get("_runtime_account_name")
+            or getattr(self.adapter, "account_name", None)
+            or self.task_data.get("account_name")
+            or ""
+        ).strip()
+        cur_acc_id = self.task_data.get("_runtime_account_id")
+        cur_drive_type = str(
+            self.task_data.get("_runtime_drive_type")
+            or getattr(self.adapter, "DRIVE_TYPE", None)
+            or ""
+        ).strip().lower()
+        if cur_drive_type == "189":
+            cur_drive_type = "cloud189"
+
+        if (
+            not cur_acc_name
+            or not old_acc_name
+            or cur_acc_name != old_acc_name
+            or cur_acc_id is None
+            or old_acc_id is None
+            or int(cur_acc_id) <= 0
+            or int(old_acc_id) <= 0
+            or int(cur_acc_id) != int(old_acc_id)
+            or (old_drive_type and cur_drive_type and old_drive_type != cur_drive_type)
+        ):
+            self._line(
+                f"WARN: 洗版安全拦截（跨账号保护）：旧文件归属账号 {old_acc_name}(id={old_acc_id}) "
+                f"与当前账号 {cur_acc_name}(id={cur_acc_id}) 不一致，保留旧文件不删"
+            )
+            _record_outcome(False, "cross_account")
+            return False, eff_fid
+
+        # 5. 10 盘安全回收能力校验：前置阻断迅雷/光鸭等无回收站且无软删隔离区的物理强删（AGENTS §8.4）
+        eff_drive = old_drive_type or cur_drive_type
+        can_safe, semantics, _supports_move = drive_trash.get_drive_safe_trash_capability(eff_drive)
+        if not can_safe:
+            self._line(
+                f"WARN: 洗版安全拦截：网盘 {eff_drive or 'unknown'}（删除语义={semantics}）不支持回收站或 /_回收 软删隔离区，"
+                f"严格阻断物理强删并保留旧文件：{old_full_path or old_fid}"
+            )
+            _record_outcome(False, "unsafe_drive_blocked")
+            return False, eff_fid
+
+        # 6. 执行可恢复删除（native 回收站或 /_回收 隔离区，永不物理强删）并联动缓存 + STRM/Emby 局部刷新
+        try:
+            with _db_session.SessionLocal() as db:
+                trash_res = drive_trash.trash_drive_files(
+                    db,
+                    account_id=int(cur_acc_id),
+                    fids=[old_fid] if old_fid else None,
+                    paths=[old_full_path] if (not old_fid and old_full_path) else None,
+                    dry_run=False,
+                    confirm=True,
+                    permanent=False,
+                    deleted_by="drama_quality_upgrade",
+                    reason=f"自动洗版升级 {ep_key}（{old_quality} → {new_quality_label}）",
+                    trigger="drama_quality_upgrade",
+                    adapter_override=self.adapter,
+                    sync_strm_delete=False,
+                    require_safe_trash=True,
+                    path_hints={old_fid: old_full_path} if (old_fid and old_full_path) else None,
+                )
+                if not isinstance(trash_res, dict) or not bool(trash_res.get("ok")) or int(trash_res.get("trashed_count") or 0) <= 0:
+                    msg = str((trash_res or {}).get("message") or "未删除任何文件") if isinstance(trash_res, dict) else "返回异常"
+                    self._line(f"WARN: 洗版旧文件安全删除未生效（新文件已保留）：{msg}")
+                    _record_outcome(False, "trash_noop")
+                    return False, eff_fid
+
+                acc_row = db.get(DriveAccount, int(cur_acc_id))
+                parent_dir = posixpath.dirname(old_full_path) or "/" if old_full_path else new_dir_path
+                try:
+                    notify_mutation(
+                        acc_row if acc_row is not None else {"id": int(cur_acc_id), "name": cur_acc_name, "drive_type": eff_drive},
+                        [parent_dir],
+                        write_through_done=True,
+                        invalidate_adapter_cache=False,
+                        source=f"drama_quality_upgrade:task_id={int(self.task_data.get('task_id') or 0)}",
+                        wake_monitor=False,
+                    )
+                except Exception as mut_exc:
+                    logger.warning("drama_quality_upgrade notify_mutation skipped: %s", mut_exc)
+
+                if acc_row is not None and old_full_path:
+                    res_targets = trash_res.get("targets") if isinstance(trash_res, dict) else None
+                    synced_fid = (
+                        str(res_targets[0].get("fid") or "").strip()
+                        if isinstance(res_targets, list) and res_targets and isinstance(res_targets[0], dict)
+                        else ""
+                    ) or old_fid
+                    try:
+                        apply_instant_cloud_delete_strm_sync(
+                            db,
+                            account=acc_row,
+                            deleted_items=[{"fid": synced_fid, "path": old_full_path, "is_dir": False}],
+                            trigger="drama_quality_upgrade",
+                        )
+                    except Exception as strm_exc:
+                        logger.warning("drama_quality_upgrade strm delete sync skipped: %s", strm_exc)
+
+            self._line(
+                f"OK: 洗版升级完成并安全移旧入回收站/隔离区 {ep_key}（{old_quality} → {new_quality_label}）：{old_full_path or old_fid}"
+            )
+            _record_outcome(True, "")
+            return True, eff_fid
+        except Exception as trash_exc:
+            err_text = str(trash_exc).strip() or type(trash_exc).__name__
+            self._line(f"WARN: 洗版旧文件安全删除失败（新文件已保留）：{err_text}")
+            logger.warning("drama_quality_upgrade safe trash failed ep=%s old=%s err=%s", ep_key, old_full_path or old_fid, trash_exc)
+            _record_outcome(False, f"trash_error:{err_text[:80]}")
+            return False, eff_fid
 
     def _check_library_episode_dedup(
         self,
@@ -435,6 +930,7 @@ class DramaTaskExecutor:
         target_name: str | None = None,
         *,
         file_size: int | None = None,
+        only_after_only: bool = False,
     ) -> tuple[bool, str | None]:
         """F-078 + R2-125: 按「作品 + 季/集/期号」及电影三级退化比对目标媒体库已有条目，并检查 extra.only_after_episode。"""
         extra = self.task_data.get("extra") if isinstance(self.task_data.get("extra"), dict) else {}
@@ -456,7 +952,7 @@ class DramaTaskExecutor:
                     only_after_sn = val
             except Exception as exc:
                 logger.debug("解析 only_after_season 失败: %s", exc)
-        existing_keys = self.task_data.get("library_existing_episodes")
+        existing_keys = set() if only_after_only else self.task_data.get("library_existing_episodes")
         if not existing_keys and only_after_ep is None:
             return False, None
         from app.services.library_episode_dedup import should_skip_by_episode_dedup
@@ -1057,38 +1553,17 @@ class DramaTaskExecutor:
                 dir_node_attached = True
             return cur_node_id
 
-        for raw in natsorted(share_items, key=lambda x: _get_name(x)):
+        sorted_items = natsorted(share_items, key=lambda x: _get_name(x))
+        dir_raws: list[dict[str, Any]] = []
+        staged_files: list[dict[str, Any]] = []
+
+        for raw in sorted_items:
             name = _get_name(raw)
             fid = _get_fid(raw)
             if not name or not fid:
                 continue
             if _is_dir(raw):
-                # 嵌套目录需命中 update_subdir 才继续递归/转存
-                if subdir_pattern and not subdir_pattern.search(name):
-                    self._line(f"跳过: 子目录未命中 update_subdir {share_dir_name}/{name}")
-                    continue
-                existing_dest_fid = dest_dir_map.get(name)
-                child_relative = self._join_relative_dir(dest_relative_path, name)
-                child_node_id = f"dir-{'exist' if existing_dest_fid else 'new'}-{dest_dir_name}-{fid}"
-                # R2-108: 始终按文件递归筛选（过滤归档/广告杂文件并走按集判重），且仅在真有文件转存时延迟创建目标子目录
-                self._sync_share_dir(
-                    pwd_id=pwd_id,
-                    stoken=stoken,
-                    share_dir_fid=fid,
-                    share_dir_name=name,
-                    dest_dir_fid=existing_dest_fid,
-                    dest_dir_name=name,
-                    ignore_extension=ignore_extension,
-                    tree=tree,
-                    parent_node=cur_node_id if dir_node_attached else parent_node,
-                    depth=depth + 1,
-                    dest_relative_path=child_relative,
-                    file_pattern=file_pattern,
-                    subdir_pattern=subdir_pattern,
-                    dir_label=f"📁{name}",
-                    dir_node_id=child_node_id,
-                    bypass_library_dedup=bypass_library_dedup,
-                )
+                dir_raws.append(raw)
                 continue
             # 子目录内文件按 pattern 过滤，若绑定了 TMDB 且未禁用 guessit 兜底则同步按 TMDB 标题规范重命名
             if file_pattern and not file_pattern.search(name):
@@ -1122,21 +1597,87 @@ class DramaTaskExecutor:
                 if is_video_or_archive
                 else name
             )
-            if (
-                _normalize_name(name, ignore_extension) in dest_file_names
-                or _normalize_name(target_name, ignore_extension) in dest_file_names
+            existing_metas = [] if bypass_library_dedup else self._lookup_library_existing_metas(name)
+            if existing_metas:
+                if _normalize_name(name, ignore_extension) in dest_file_names:
+                    continue
+                if self._is_history_transferred(origin_name=name, target_name=""):
+                    self._line(f"跳过: 历史已转存 origin={name}")
+                    continue
+                skip_after, after_reason = self._check_library_episode_dedup(
+                    name, target_name, file_size=raw.get("size"), only_after_only=True
+                )
+                if skip_after:
+                    self._line(f"跳过: {after_reason} file={share_dir_name}/{name}")
+                    continue
+            else:
+                if (
+                    _normalize_name(name, ignore_extension) in dest_file_names
+                    or _normalize_name(target_name, ignore_extension) in dest_file_names
+                ):
+                    continue
+                if not bypass_library_dedup:
+                    if self._is_history_transferred(origin_name=name, target_name=target_name):
+                        self._line(f"跳过: 历史已转存 origin={name} target={target_name}")
+                        continue
+                    skip_ep, skip_ep_reason = self._check_library_episode_dedup(
+                        name, target_name, file_size=raw.get("size")
+                    )
+                    if skip_ep:
+                        self._line(f"跳过: {skip_ep_reason} file={share_dir_name}/{name}")
+                        continue
+            q_decision = self._precheck_quality_gate(
+                origin_name=name,
+                file_size=raw.get("size"),
+                context_label=f"{share_dir_name}/{name}",
+                existing_metas=existing_metas or None,
+            )
+            if q_decision is not None and q_decision.action in (
+                "skip_cam_blocked",
+                "skip_oversize",
+                "skip_dv_excluded",
+                "skip_already_saved_ep",
+                "skip_existing",
+                "skip_existing_quality_ok",
             ):
                 continue
-            if not bypass_library_dedup:
-                if self._is_history_transferred(origin_name=name, target_name=target_name):
-                    self._line(f"跳过: 历史已转存 origin={name} target={target_name}")
-                    continue
-                skip_ep, skip_ep_reason = self._check_library_episode_dedup(
-                    name, target_name, file_size=raw.get("size")
-                )
-                if skip_ep:
-                    self._line(f"跳过: {skip_ep_reason} file={share_dir_name}/{name}")
-                    continue
+            staged_files.append(
+                {
+                    "raw": raw,
+                    "name": name,
+                    "fid": fid,
+                    "target_name": target_name,
+                    "q_decision": q_decision,
+                }
+            )
+
+        selected_files = self._select_best_quality_entries(
+            staged_files,
+            label_fn=lambda e: f"{share_dir_name}/{e['name']}",
+        )
+
+        for entry in selected_files:
+            raw = entry["raw"]
+            name = entry["name"]
+            fid = entry["fid"]
+            target_name = entry["target_name"]
+            q_decision = entry["q_decision"]
+            is_upgrade_replace = bool(
+                q_decision is not None
+                and q_decision.action == "upgrade_replace"
+                and q_decision.replace_target is not None
+            )
+            if _normalize_name(name, ignore_extension) in dest_file_names or (
+                not is_upgrade_replace and _normalize_name(target_name, ignore_extension) in dest_file_names
+            ):
+                continue
+            if not self._commit_quality_decision(
+                q_decision,
+                origin_name=name,
+                file_size=raw.get("size"),
+                context_label=f"{share_dir_name}/{name}",
+            ):
+                continue
             if self.partial_reason == "quota_exhausted":
                 label = str(target_name or name or "").strip()
                 if label and label not in self.missing_episodes:
@@ -1160,12 +1701,43 @@ class DramaTaskExecutor:
                 continue
             if self.partial_reason == "quota_exhausted":
                 continue
+            if q_decision is not None and q_decision.ep_key:
+                self._record_quality_saved_episode(
+                    q_decision.ep_key,
+                    was_fallback=(q_decision.action == "save_wait_fallback"),
+                )
             saved_fid = str(self._last_saved_fids[0] or "").strip() if getattr(self, "_last_saved_fids", None) else ""
             final_name = name
-            if target_name != name and saved_fid:
+            deferred_collision = bool(
+                is_upgrade_replace
+                and target_name != name
+                and self._would_collide_with_replace_target(
+                    target_name=target_name,
+                    dest_relative_path=dest_relative_path,
+                    replace_target=q_decision.replace_target,
+                )
+            )
+            if not deferred_collision and target_name != name and saved_fid:
                 if self._rename_one(fid=saved_fid, origin=name, target=target_name):
+                    if self._last_renamed_fid:
+                        saved_fid = self._last_renamed_fid
                     final_name = target_name
                     self._line(f"重命名: {name} → {target_name}")
+            if is_upgrade_replace and saved_fid:
+                old_deleted, saved_fid = self._handle_post_save_upgrade_replace(
+                    saved_fid=saved_fid,
+                    final_name=final_name,
+                    dest_relative_path=dest_relative_path,
+                    ep_key=str(q_decision.ep_key or ""),
+                    new_quality_label=str(q_decision.quality.label if q_decision.quality else "unknown"),
+                    replace_target=q_decision.replace_target,
+                )
+                if deferred_collision and old_deleted and saved_fid:
+                    if self._rename_one(fid=saved_fid, origin=name, target=target_name):
+                        if self._last_renamed_fid:
+                            saved_fid = self._last_renamed_fid
+                        final_name = target_name
+                        self._line(f"重命名: {name} → {target_name}")
             dest_file_names.add(_normalize_name(final_name, ignore_extension))
             self._line(
                 f"转存: {share_dir_name}/{name}" + (f" → {final_name}" if final_name != name else "")
@@ -1184,6 +1756,36 @@ class DramaTaskExecutor:
                 f"file-{dest_dir_name or 'root'}-{fid}",
                 parent=target_parent,
                 data=node_data,
+            )
+
+        for raw in dir_raws:
+            name = _get_name(raw)
+            fid = _get_fid(raw)
+            # 嵌套目录需命中 update_subdir 才继续递归/转存
+            if subdir_pattern and not subdir_pattern.search(name):
+                self._line(f"跳过: 子目录未命中 update_subdir {share_dir_name}/{name}")
+                continue
+            existing_dest_fid = dest_dir_map.get(name)
+            child_relative = self._join_relative_dir(dest_relative_path, name)
+            child_node_id = f"dir-{'exist' if existing_dest_fid else 'new'}-{dest_dir_name}-{fid}"
+            # R2-108: 始终按文件递归筛选（过滤归档/广告杂文件并走按集判重），且仅在真有文件转存时延迟创建目标子目录
+            self._sync_share_dir(
+                pwd_id=pwd_id,
+                stoken=stoken,
+                share_dir_fid=fid,
+                share_dir_name=name,
+                dest_dir_fid=existing_dest_fid,
+                dest_dir_name=name,
+                ignore_extension=ignore_extension,
+                tree=tree,
+                parent_node=cur_node_id if dir_node_attached else parent_node,
+                depth=depth + 1,
+                dest_relative_path=child_relative,
+                file_pattern=file_pattern,
+                subdir_pattern=subdir_pattern,
+                dir_label=f"📁{name}",
+                dir_node_id=child_node_id,
+                bypass_library_dedup=bypass_library_dedup,
             )
 
     def _compile_subdir_file_pattern(self) -> re.Pattern[str] | None:
@@ -1387,17 +1989,56 @@ class DramaTaskExecutor:
                         file_name_re = mr.sub(pattern, replace, origin_name)
                 else:
                     file_name_re = mr.sub(pattern, replace, origin_name)
+            existing_metas = (
+                self._lookup_library_existing_metas(origin_name)
+                if selected_fids is None and not _is_dir(raw)
+                else []
+            )
             if selected_fids is None:
-                if self._is_history_transferred(origin_name=origin_name, target_name=file_name_re):
-                    self._line(f"跳过: 历史已转存 origin={origin_name} target={file_name_re}")
-                    continue
-                skip_ep, skip_ep_reason = self._check_library_episode_dedup(origin_name, file_name_re, file_size=raw.get("size"))
-                if skip_ep:
-                    self._line(f"跳过: {skip_ep_reason} origin={origin_name}")
-                    continue
-            if mr.is_exists(file_name_re, dest_filename_list, ignore_extension and not _is_dir(raw)):
-                if selected_fids is not None:
+                if existing_metas:
+                    if self._is_history_transferred(origin_name=origin_name, target_name=""):
+                        self._line(f"跳过: 历史已转存 origin={origin_name}")
+                        continue
+                    skip_after, after_reason = self._check_library_episode_dedup(
+                        origin_name, file_name_re, file_size=raw.get("size"), only_after_only=True
+                    )
+                    if skip_after:
+                        self._line(f"跳过: {after_reason} origin={origin_name}")
+                        continue
+                    if mr.is_exists(origin_name, dest_filename_list, ignore_extension and not _is_dir(raw)):
+                        continue
+                else:
+                    if self._is_history_transferred(origin_name=origin_name, target_name=file_name_re):
+                        self._line(f"跳过: 历史已转存 origin={origin_name} target={file_name_re}")
+                        continue
+                    skip_ep, skip_ep_reason = self._check_library_episode_dedup(origin_name, file_name_re, file_size=raw.get("size"))
+                    if skip_ep:
+                        self._line(f"跳过: {skip_ep_reason} origin={origin_name}")
+                        continue
+                    if mr.is_exists(file_name_re, dest_filename_list, ignore_extension and not _is_dir(raw)):
+                        continue
+            else:
+                if mr.is_exists(file_name_re, dest_filename_list, ignore_extension and not _is_dir(raw)):
                     self._line(f"跳过: 目标目录已存在同名文件 {file_name_re}")
+                    continue
+            q_decision = (
+                self._precheck_quality_gate(
+                    origin_name=origin_name,
+                    file_size=raw.get("size"),
+                    context_label=origin_name,
+                    existing_metas=existing_metas or None,
+                )
+                if selected_fids is None and not _is_dir(raw)
+                else None
+            )
+            if q_decision is not None and q_decision.action in (
+                "skip_cam_blocked",
+                "skip_oversize",
+                "skip_dv_excluded",
+                "skip_already_saved_ep",
+                "skip_existing",
+                "skip_existing_quality_ok",
+            ):
                 continue
             candidates.append(
                 {
@@ -1408,8 +2049,37 @@ class DramaTaskExecutor:
                     "updated_at": updated_at,
                     "size": raw.get("size"),
                     "dir": False,
+                    "q_decision": q_decision,
+                    "ep_key": q_decision.ep_key if q_decision is not None else None,
+                    "quality_fallback": bool(q_decision is not None and q_decision.action == "save_wait_fallback"),
+                    "replace_target": (
+                        q_decision.replace_target
+                        if (q_decision is not None and q_decision.action == "upgrade_replace")
+                        else None
+                    ),
+                    "quality_label": (
+                        str(q_decision.quality.label)
+                        if (q_decision is not None and q_decision.quality is not None)
+                        else ""
+                    ),
                 }
             )
+
+        if selected_fids is None and self.quality_policy is not None and self.quality_policy.enabled and candidates:
+            candidates = self._select_best_quality_entries(
+                candidates,
+                label_fn=lambda item: str(item.get("file_name") or ""),
+            )
+            committed_candidates: list[dict[str, Any]] = []
+            for item in candidates:
+                if self._commit_quality_decision(
+                    item.get("q_decision"),
+                    origin_name=str(item.get("file_name") or ""),
+                    file_size=item.get("size"),
+                    context_label=str(item.get("file_name") or ""),
+                ):
+                    committed_candidates.append(item)
+            candidates = committed_candidates
 
         def _to_size(v):
             try:
@@ -1446,6 +2116,10 @@ class DramaTaskExecutor:
                     fid_token=(str(f.get("fid_token")) if f.get("fid_token") is not None else None),
                     origin_name=str(f["file_name"]),
                     target_name=str(f["file_name_re"]),
+                    ep_key=f.get("ep_key"),
+                    quality_fallback=bool(f.get("quality_fallback") or False),
+                    replace_target=f.get("replace_target"),
+                    quality_label=str(f.get("quality_label") or ""),
                 )
             )
         return plan
@@ -1454,14 +2128,22 @@ class DramaTaskExecutor:
         fid = str(fid or "").strip()
         origin = str(origin or "")
         target = str(target or "")
+        self._last_renamed_fid = fid
         if not fid or not origin or not target or origin == target:
             return True
         try:
-            self._retry(
+            resp = self._retry(
                 action="rename",
                 fn=lambda: self.adapter.rename(fid, target),
                 validate=lambda r: _validate_code_status("rename", r),
             )
+            if isinstance(resp, dict):
+                data_obj = resp.get("data")
+                if isinstance(data_obj, dict):
+                    new_fid = str(data_obj.get("fid") or data_obj.get("file_id") or "").strip()
+                    if new_fid:
+                        self._last_renamed_fid = new_fid
+                        self._renamed_fids_map[fid] = new_fid
             return True
         except Exception as exc:
             self._line(f"FAIL: 重命名失败 {origin} → {target} err={str(exc).strip() or type(exc).__name__}")
@@ -1723,20 +2405,58 @@ class DramaTaskExecutor:
             self._remember_saved_history(saved_fids=saved_fids, plan=plan)
             self._set_stage("rename")
             self._section("重命名")
-            self._rename_by_fids(saved_fids=saved_fids, plan=plan, dest_root_fid=dest_root_fid)
             limit = min(len(plan), len(saved_fids))
+            normal_fids: list[str] = []
+            normal_plan: list[DramaPlanItem] = []
+            deferred_indices: set[int] = set()
+            for i in range(limit):
+                item = plan[i]
+                sfid = str(saved_fids[i] or "").strip()
+                if (
+                    item.replace_target is not None
+                    and item.origin_name != item.target_name
+                    and self._would_collide_with_replace_target(
+                        target_name=item.target_name,
+                        dest_relative_path="",
+                        replace_target=item.replace_target,
+                    )
+                ):
+                    deferred_indices.add(i)
+                else:
+                    normal_fids.append(sfid)
+                    normal_plan.append(item)
+            self._renamed_fids_map.clear()
+            if normal_plan:
+                self._rename_by_fids(saved_fids=normal_fids, plan=normal_plan, dest_root_fid=dest_root_fid)
             for i in range(limit):
                 item = plan[i]
                 saved_fid = str(saved_fids[i] or "").strip()
+                eff_fid = self._renamed_fids_map.get(saved_fid, saved_fid)
+                final_name = item.origin_name if i in deferred_indices else item.target_name
+                if item.replace_target is not None and eff_fid:
+                    old_deleted, eff_fid = self._handle_post_save_upgrade_replace(
+                        saved_fid=eff_fid,
+                        final_name=final_name,
+                        dest_relative_path="",
+                        ep_key=str(item.ep_key or ""),
+                        new_quality_label=str(item.quality_label or "unknown"),
+                        replace_target=item.replace_target,
+                    )
+                    if i in deferred_indices and old_deleted and eff_fid:
+                        if self._rename_one(fid=eff_fid, origin=item.origin_name, target=item.target_name):
+                            if self._last_renamed_fid:
+                                eff_fid = self._last_renamed_fid
+                            final_name = item.target_name
+                            self._line(f"重命名: {item.origin_name} → {item.target_name}")
                 data = {
-                    "fid": saved_fid,
+                    "fid": eff_fid,
                     "pdir_fid": str(dest_root_fid or ""),
                     "file_name": item.origin_name,
-                    "file_name_re": item.target_name,
+                    "file_name_re": final_name,
                     "is_dir": False,
                     "relative_dir": "",
                 }
-                tree.create_node(f"{i + 1}. {item.origin_name} -> {item.target_name}", f"item-{i + 1}", parent="root", data=data)
+                tree.create_node(f"{i + 1}. {item.origin_name} -> {final_name}", f"item-{i + 1}", parent="root", data=data)
 
         if compiled_subdir:
             self._set_stage("subdir_sync")
@@ -1836,9 +2556,14 @@ class DramaTaskExecutor:
                 if self.transfer_count == 0 and tree.size() <= 1:
                     raise RuntimeError(f"子目录转存全部失败（失败 {self._subdir_sync_failures} 项，详见日志）")
 
+        effective_waiting_eps = self.quality_waiting_ep_keys - self.quality_saved_ep_keys
+        self.quality_waiting_count = len(effective_waiting_eps)
+
         if tree.size() <= 1:
             if self.partial_reason == "quota_exhausted":
                 empty_msg = f"空间/配额不足（quota_exhausted）：{self.partial_message or '已停止后续转存'}"
+            elif self.quality_waiting_count > 0:
+                empty_msg = f"已挂起 {self.quality_waiting_count} 项等待高画质"
             elif plan:
                 empty_msg = "落点目录不可写/未创建"
             else:
@@ -1857,6 +2582,13 @@ class DramaTaskExecutor:
                 )
         if self.partial_reason == "quota_exhausted" and self.missing_episodes:
             self._line(f"未转存缺失项（missing_episodes={len(self.missing_episodes)}）: {', '.join(self.missing_episodes[:20])}")
+        from app.services.drama_quality_policy import prune_quality_state
+
+        pruned_q_state = prune_quality_state(
+            self.quality_state,
+            saved_ep_keys=self.quality_saved_ep_keys,
+            now_utc=self.quality_now_utc,
+        )
         setattr(tree, "_changed_relative_dirs", sorted(self.changed_relative_dirs))
         setattr(tree, "_transferred_history_entries", list(self.saved_history_entries))
         setattr(tree, "_partial_reason", self.partial_reason)
@@ -1864,5 +2596,12 @@ class DramaTaskExecutor:
         setattr(tree, "_missing_episodes", list(self.missing_episodes))
         setattr(tree, "_risk_file_count", int(self.risk_file_count))
         setattr(tree, "_risk_file_names", list(self.risk_file_names))
+        setattr(tree, "_quality_state", pruned_q_state)
+        setattr(tree, "_quality_state_dirty", bool(self.quality_state_dirty or self.quality_saved_ep_keys))
+        setattr(tree, "_quality_waiting_count", int(self.quality_waiting_count))
+        setattr(tree, "_quality_waiting_ep_keys", sorted(effective_waiting_eps))
+        setattr(tree, "_quality_saved_ep_keys", sorted(self.quality_saved_ep_keys))
+        setattr(tree, "_quality_upgrade_count", int(self.quality_upgrade_count))
+        setattr(tree, "_quality_upgraded_details", list(self.quality_upgraded_details))
         self._set_stage("end")
         return tree

@@ -72,8 +72,19 @@ export function useRefreshDriveAccountProfilesMutation() {
 export function useRefreshDriveAccountLsdirCacheMutation() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: ({ accountId, rescanStatic }: { accountId: number; rescanStatic: boolean }) =>
-      refreshDriveAccountLsdirCache(accountId, { rescan_static: rescanStatic }),
+    mutationFn: ({
+      accountId,
+      rescanStatic,
+      forceEmptyOverwrite,
+    }: {
+      accountId: number
+      rescanStatic: boolean
+      forceEmptyOverwrite?: boolean
+    }) =>
+      refreshDriveAccountLsdirCache(accountId, {
+        rescan_static: rescanStatic,
+        force_empty_overwrite: Boolean(forceEmptyOverwrite),
+      }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['drive-accounts'] }),
   })
 }

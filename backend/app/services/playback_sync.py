@@ -48,6 +48,7 @@ def apply_local_playback_invalidation(
     *,
     reload_reverse_proxy: bool = False,
     clear_dl2_cache: bool = False,
+    accel_only: bool = False,
     account_id: int | None = None,
     drive_type: str | None = None,
     account_name: str | None = None,
@@ -58,6 +59,13 @@ def apply_local_playback_invalidation(
     accounts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """在当前进程内执行播放缓存/路由策略/适配器缓存与可选反代热同步（M-11: 必清负缓存、支持改名双清、删号清路由、批量合并失效）。"""
+    from app.services import playback_accel
+
+    if accel_only:
+        # R3-3: 仅失效片头加速配置缓存，绝不误重启 :8097 或清空全量 302 直链/反代缓存
+        playback_accel.invalidate_accel_config_cache()
+        return {"ok": True, "role": get_app_role(), "reverse_proxy_reloaded": False}
+
     from app.extensions.adapters.adapter_factory import AdapterFactory
     from app.services import dl2_redirect, dl2_reverse_proxy
     from app.services.dl2_redirect_parts.pool_cache import (
@@ -66,6 +74,17 @@ def apply_local_playback_invalidation(
         evict_account_adapter_everywhere,
     )
     from app.services.dl2_redirect_parts.router import dl2_account_router
+    from app.services.dl2_redirect_parts.primitives import clear_head_meta_cache
+
+    # B-1 & M-5: 全局播放失效时同步清空反代 PlaybackInfo 0-RTT 热缓存与 HEAD 缓存
+    dl2_reverse_proxy.clear_pb_source_cache()
+    if reload_reverse_proxy or clear_dl2_cache:
+        playback_accel.invalidate_accel_config_cache()
+    if clear_dl2_cache:
+        clear_head_meta_cache()
+        from app.services import native_cas
+
+        native_cas.clear_rematerialize_cooldown()
 
     def _evict_single_account(
         aid: int,
@@ -158,6 +177,7 @@ def notify_playback_sync(
     *,
     reload_reverse_proxy: bool = False,
     clear_dl2_cache: bool = False,
+    accel_only: bool = False,
     account_id: int | None = None,
     drive_type: str | None = None,
     account_name: str | None = None,
@@ -167,6 +187,23 @@ def notify_playback_sync(
     accounts: list[dict[str, Any]] | None = None,
 ) -> bool:
     """控制面写配置/改账号后通知播放面热失效（单进程模式直接本地执行，双进程模式走单次合并回环推送）。"""
+    if accel_only:
+        # R3-3: 单进程模式下 save_accel_config 已刷新进程缓存，严禁反向清空；双进程仅轻量通知 :8001 失效 accel 缓存
+        if not is_control_with_split_playback():
+            return True
+        url = f"{get_playback_internal_url()}/api/dl2/internal/sync"
+        try:
+            resp = requests.post(
+                url,
+                json={"accel_only": True},
+                timeout=(0.6, 1.5),
+                proxies={"http": None, "https": None},
+            )
+            return 200 <= resp.status_code < 300
+        except Exception as exc:
+            logger.warning("回环通知播放面 :8001 失效播放加速缓存失败（播放面将在 5s 内自动轮询收敛）: %s", exc)
+            return False
+
     if clear_dl2_cache or reload_reverse_proxy:
         try:
             from app.services.edge_gateway import schedule_edge_invalidation
@@ -340,6 +377,10 @@ def get_playback_account_runtime_overlay(account_id: int) -> dict[str, Any]:
     return dict(next_map.get(aid) or _empty_runtime_overlay())
 
 
+_RP_HEAL_MAX_ATTEMPTS = 5
+_RP_HEAL_BASE_BACKOFF = 10.0
+
+
 class PlaybackStateWatcher:
     """播放面（:8001）5 秒轻量 DB 时间戳监听：即使控制面回环推送丢失，也保证 5 秒内自动收敛。"""
 
@@ -349,86 +390,152 @@ class PlaybackStateWatcher:
         self._thread: threading.Thread | None = None
         self._initialized: bool = False
         self._last_dl302_ts: str = ""
+        self._last_accel_sig: str = ""
         self._last_accounts_sig: str = ""
         # v2.54.0: 按账号细粒度指纹 {account_id: (name, drive_type, enabled, priority, cred_sig)}
         self._last_account_map: dict[int, tuple[str, str, int, int, str]] = {}
         self._last_poll_at: float = 0.0
         self._sync_count: int = 0
+        self._last_rp_heal_at: float = 0.0
+        self._rp_heal_attempts: int = 0
 
-    def _read_db_stamps(self) -> tuple[str, dict[int, tuple[str, str, int, int, str]]]:
+    def _read_db_stamps(self) -> tuple[str, dict[int, tuple[str, str, int, int, str]], str]:
         """v2.54.0: 分账号内容指纹（排除探活 updated_at 抖动），单号刷新令牌仅精准失效该号，彻底消灭 50 号全库雪崩。"""
-        from app.db.session import SessionLocal
+        from sqlalchemy.exc import OperationalError
+        from app.db.session import SessionLocal, is_lock_error
         from app.models.dl302_setting import DL302Setting
         from app.models.drive_account import DriveAccount
+        from app.models.system_config import SystemConfig
+        from app.services.playback_accel import ACCEL_CONFIG_KEY
 
-        with SessionLocal() as db:
-            dl_rows = db.execute(
-                select(
-                    DL302Setting.id,
-                    DL302Setting.updated_at,
-                    DL302Setting.config_kv,
-                    DL302Setting.proxy_targets_json,
-                ).order_by(DL302Setting.id.asc())
-            ).all()
-            dl_hash = hashlib.sha1()
-            for row in dl_rows:
-                dl_hash.update(f"{row[0]}|{row[1] or ''}|{row[2] or ''}|{row[3] or ''}\n".encode("utf-8", errors="ignore"))
-            dl_sig = f"{len(dl_rows)}:{dl_hash.hexdigest()[:16]}"
+        for attempt in range(4):
+            try:
+                with SessionLocal() as db:
+                    dl_rows = db.execute(
+                        select(
+                            DL302Setting.id,
+                            DL302Setting.updated_at,
+                            DL302Setting.config_kv,
+                            DL302Setting.proxy_targets_json,
+                        ).order_by(DL302Setting.id.asc())
+                    ).all()
+                    dl_hash = hashlib.sha1()
+                    for row in dl_rows:
+                        dl_hash.update(f"{row[0]}|{row[1] or ''}|{row[2] or ''}|{row[3] or ''}\n".encode("utf-8", errors="ignore"))
+                    dl_sig = f"{len(dl_rows)}:{dl_hash.hexdigest()[:16]}"
 
-            acc_rows = db.execute(
-                select(
-                    DriveAccount.id,
-                    DriveAccount.name,
-                    DriveAccount.drive_type,
-                    DriveAccount.enabled,
-                    DriveAccount.priority,
-                    DriveAccount._cookie_stored,
-                    DriveAccount._config_json_stored,
-                ).order_by(DriveAccount.id.asc())
-            ).all()
-            acc_map: dict[int, tuple[Any, ...]] = {}
-            for row in acc_rows:
-                aid = int(row[0])
-                name_s = str(row[1] or "")
-                dt_s = str(row[2] or "")
-                en_i = int(bool(row[3]))
-                prio_i = int(row[4] or 0)
-                c_raw = str(row[5] or "")
-                cfg_raw = str(row[6] or "")
-                cred_sig = hashlib.sha1(f"{len(c_raw)}:{c_raw}|{len(cfg_raw)}:{cfg_raw}".encode("utf-8", errors="ignore")).hexdigest()[:12]
-                # M-11: 单独计算不含高频轮换 OAuth 令牌的 Cookie/代理稳定指纹，既保证 2h 令牌续期不引发直链雪崩，又在换 Cookie/改代理时及时逐出热直链
-                stable_parts: list[str] = []
-                try:
-                    from app.core.crypto import decrypt_secret
-                    import json as _json
+                    # R3-3: 独立跟踪 playback_accel_config 指纹，不混入 dl_sig，避免修改片头加速误重启 :8097 与清空全量 302 缓存
+                    accel_row = db.execute(
+                        select(SystemConfig.updated_at, SystemConfig.config_json).where(
+                            SystemConfig.config_key == ACCEL_CONFIG_KEY
+                        )
+                    ).first()
+                    accel_sig = (
+                        hashlib.sha1(f"{accel_row[0] or ''}|{accel_row[1] or ''}".encode("utf-8", errors="ignore")).hexdigest()[:16]
+                        if accel_row is not None
+                        else ""
+                    )
 
-                    plain_cfg = decrypt_secret(cfg_raw) if cfg_raw else ""
-                    parsed_cfg = _json.loads(plain_cfg) if plain_cfg and plain_cfg.lstrip().startswith("{") else {}
-                    if isinstance(parsed_cfg, dict):
-                        for sk in sorted(parsed_cfg.keys()):
-                            if sk in {"open_access_token", "open_refresh_token", "open_token_expires_at", "access_token", "refresh_token", "expires_at"}:
-                                continue
-                            stable_parts.append(f"{sk}={parsed_cfg.get(sk)}")
-                except Exception as sig_exc:
-                    logger.debug("playback watcher parse stable config sig skipped aid=%s err=%s", aid, sig_exc)
-                    stable_parts.append(f"raw:{len(cfg_raw)}")
-                stable_sig = hashlib.sha1("|".join(stable_parts).encode("utf-8", errors="ignore")).hexdigest()[:12]
-                acc_map[aid] = (name_s, dt_s, en_i, prio_i, cred_sig, stable_sig)
-            return dl_sig, acc_map
+                    acc_rows = db.execute(
+                        select(
+                            DriveAccount.id,
+                            DriveAccount.name,
+                            DriveAccount.drive_type,
+                            DriveAccount.enabled,
+                            DriveAccount.priority,
+                            DriveAccount._cookie_stored,
+                            DriveAccount._config_json_stored,
+                        ).order_by(DriveAccount.id.asc())
+                    ).all()
+                    acc_map: dict[int, tuple[Any, ...]] = {}
+                    for row in acc_rows:
+                        aid = int(row[0])
+                        name_s = str(row[1] or "")
+                        dt_s = str(row[2] or "")
+                        en_i = int(bool(row[3]))
+                        prio_i = int(row[4] or 0)
+                        c_raw = str(row[5] or "")
+                        cfg_raw = str(row[6] or "")
+                        cred_sig = hashlib.sha1(f"{len(c_raw)}:{c_raw}|{len(cfg_raw)}:{cfg_raw}".encode("utf-8", errors="ignore")).hexdigest()[:12]
+                        # M-11: 单独计算不含高频轮换 OAuth 令牌的 Cookie/代理稳定指纹，既保证 2h 令牌续期不引发直链雪崩，又在换 Cookie/改代理时及时逐出热直链
+                        stable_parts: list[str] = []
+                        try:
+                            from app.core.crypto import decrypt_secret
+                            import json as _json
+
+                            plain_cfg = decrypt_secret(cfg_raw) if cfg_raw else ""
+                            parsed_cfg = _json.loads(plain_cfg) if plain_cfg and plain_cfg.lstrip().startswith("{") else {}
+                            if isinstance(parsed_cfg, dict):
+                                for sk in sorted(parsed_cfg.keys()):
+                                    if sk in {"open_access_token", "open_refresh_token", "open_token_expires_at", "access_token", "refresh_token", "expires_at"}:
+                                        continue
+                                    stable_parts.append(f"{sk}={parsed_cfg.get(sk)}")
+                        except Exception as sig_exc:
+                            logger.debug("playback watcher parse stable config sig skipped aid=%s err=%s", aid, sig_exc)
+                            stable_parts.append(f"raw:{len(cfg_raw)}")
+                        stable_sig = hashlib.sha1("|".join(stable_parts).encode("utf-8", errors="ignore")).hexdigest()[:12]
+                        acc_map[aid] = (name_s, dt_s, en_i, prio_i, cred_sig, stable_sig)
+                    return dl_sig, acc_map, accel_sig
+            except OperationalError as exc:
+                if is_lock_error(exc) and attempt < 3:
+                    if self._stop_event.wait(0.25 * (2 ** attempt)):
+                        raise
+                    continue
+                raise
+        return "", {}, ""
+
+    def _maybe_heal_reverse_proxy(self) -> None:
+        """R3-4: 仅在无运行中监听（running=False）且为冷启/读库暂态错误时指数退避自愈，绝不踢断健康端口在播流与 WS。"""
+        from app.services import dl2_reverse_proxy
+
+        if not dl2_reverse_proxy.is_reverse_proxy_enabled():
+            return
+        if not dl2_reverse_proxy.is_reverse_proxy_transient_error():
+            self._rp_heal_attempts = 0
+            return
+        if self._rp_heal_attempts >= _RP_HEAL_MAX_ATTEMPTS:
+            return
+        now_m = time.monotonic()
+        if self._rp_heal_attempts > 0:
+            wait_s = min(300.0, _RP_HEAL_BASE_BACKOFF * (2 ** (self._rp_heal_attempts - 1)))
+            if self._last_rp_heal_at > 0.0 and (now_m - self._last_rp_heal_at) < wait_s:
+                return
+        self._last_rp_heal_at = now_m
+        self._rp_heal_attempts += 1
+        logger.info(
+            "playback watcher detected reverse_proxy transient cold-start error, attempting auto-heal reload (%d/%d)",
+            self._rp_heal_attempts,
+            _RP_HEAL_MAX_ATTEMPTS,
+        )
+        try:
+            dl2_reverse_proxy.reload_reverse_proxy()
+            self._sync_count += 1
+            if not dl2_reverse_proxy.is_reverse_proxy_transient_error():
+                self._rp_heal_attempts = 0
+        except Exception as exc:
+            logger.warning("playback watcher reverse_proxy auto-heal failed: %s", exc)
 
     def poll_once(self) -> dict[str, bool]:
-        """v2.54.0: 按账号精准差分失效；仅全局 DL302 配置变更时才清全库直链缓存。"""
-        dl_ts, acc_map = self._read_db_stamps()
+        """v2.54.0: 按账号精准差分失效；仅全局 DL302 配置变更时才清全库直链缓存；accel 变更仅轻失效片头加速配置。"""
+        stamps = self._read_db_stamps()
+        if len(stamps) == 3:
+            dl_ts, acc_map, accel_sig = stamps
+        else:
+            dl_ts, acc_map = stamps  # 兼容历史单测 2-tuple monkeypatch
+            accel_sig = self._last_accel_sig
         self._last_poll_at = time.time()
         acc_sig = f"{len(acc_map)}:{hashlib.sha1(repr(sorted(acc_map.items())).encode('utf-8', errors='ignore')).hexdigest()[:16]}"
         if not self._initialized:
             self._last_dl302_ts = dl_ts
+            self._last_accel_sig = accel_sig
             self._last_accounts_sig = acc_sig
             self._last_account_map = dict(acc_map)
             self._initialized = True
+            self._maybe_heal_reverse_proxy()
             return {"dl_changed": False, "acc_changed": False}
 
         dl_changed = dl_ts != self._last_dl302_ts
+        accel_changed = accel_sig != self._last_accel_sig
         changed_ids: list[tuple[int, str, str, str | None, bool, bool]] = []
         all_ids = set(self._last_account_map.keys()) | set(acc_map.keys())
         for aid in sorted(all_ids):
@@ -451,30 +558,41 @@ class PlaybackStateWatcher:
         acc_changed = bool(changed_ids)
         if dl_changed:
             logger.info("playback watcher detected global dl302 config change, refreshing caches")
+            self._rp_heal_attempts = 0
+            self._last_rp_heal_at = 0.0
             apply_local_playback_invalidation(
                 reload_reverse_proxy=True,
                 clear_dl2_cache=True,
             )
             self._sync_count += 1
-        elif acc_changed:
-            logger.info(
-                "playback watcher detected per-account change count=%d ids=%s",
-                len(changed_ids),
-                [x[0] for x in changed_ids[:10]],
-            )
-            for aid, dt_s, name_s, old_name_s, evict_links, is_deleted in changed_ids:
-                apply_local_playback_invalidation(
-                    reload_reverse_proxy=False,
-                    clear_dl2_cache=False,
-                    account_id=aid,
-                    drive_type=dt_s,
-                    account_name=name_s,
-                    old_account_name=old_name_s,
-                    evict_account_links=evict_links,
-                    account_deleted=is_deleted,
+        else:
+            if accel_changed:
+                from app.services import playback_accel
+
+                logger.info("playback watcher detected playback_accel config change, invalidating accel cache only")
+                playback_accel.invalidate_accel_config_cache()
+                self._sync_count += 1
+            if acc_changed:
+                logger.info(
+                    "playback watcher detected per-account change count=%d ids=%s",
+                    len(changed_ids),
+                    [x[0] for x in changed_ids[:10]],
                 )
-            self._sync_count += 1
+                for aid, dt_s, name_s, old_name_s, evict_links, is_deleted in changed_ids:
+                    apply_local_playback_invalidation(
+                        reload_reverse_proxy=False,
+                        clear_dl2_cache=False,
+                        account_id=aid,
+                        drive_type=dt_s,
+                        account_name=name_s,
+                        old_account_name=old_name_s,
+                        evict_account_links=evict_links,
+                        account_deleted=is_deleted,
+                    )
+                self._sync_count += 1
+            self._maybe_heal_reverse_proxy()
         self._last_dl302_ts = dl_ts
+        self._last_accel_sig = accel_sig
         self._last_accounts_sig = acc_sig
         self._last_account_map = dict(acc_map)
         return {"dl_changed": dl_changed, "acc_changed": acc_changed}
@@ -488,6 +606,18 @@ class PlaybackStateWatcher:
             "last_poll_at": round(self._last_poll_at, 3) if self._last_poll_at > 0 else None,
         }
 
+    def _run_loop(self) -> None:
+        backoff = self._interval
+        while not self._stop_event.is_set():
+            try:
+                self.poll_once()
+                backoff = self._interval
+            except Exception as exc:
+                logger.warning("playback watcher poll error (will retry in %.1fs): %s", backoff, exc)
+                backoff = min(max(self._interval, backoff * 2.0), 30.0)
+            if self._stop_event.wait(backoff):
+                break
+
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
@@ -498,14 +628,7 @@ class PlaybackStateWatcher:
         except Exception as exc:
             logger.debug("playback watcher initial stamp read failed: %s", exc)
 
-        def _loop() -> None:
-            while not self._stop_event.wait(self._interval):
-                try:
-                    self.poll_once()
-                except Exception as exc:
-                    logger.debug("playback watcher poll error: %s", exc)
-
-        self._thread = threading.Thread(target=_loop, name="playback-state-watcher", daemon=True)
+        self._thread = threading.Thread(target=self._run_loop, name="playback-state-watcher", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:

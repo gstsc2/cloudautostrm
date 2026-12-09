@@ -1642,18 +1642,31 @@ def execute_plan(
     move_sidecars = bool(getattr(ctx.task, "move_sidecars", False))
     sidecar_exts = applier.normalize_sidecar_exts(getattr(ctx.task, "sidecar_exts", None))
     source_entries_cache: dict[str, list[dict[str, Any]]] = {}
-    redundant_cfg = redundant_service.parse_redundant_config(ctx.task)
-    task_wash_rules = wash_rules_service.parse_task_wash_rules(ctx.task)
-    eff_conflict_policy = str(ctx.task.conflict_policy or "skip").strip().lower()
-    effective_redundant_root = (
-        str(redundant_cfg.get("root") or applier.default_redundant_root(apply_root))
-        if eff_conflict_policy in ("redundant", "upgrade")
-        else None
-    )
-
     _acc_id_meta, _acc_name_meta, drive_type = _resolve_source_drive_account_meta(
         db, ctx.source, is_local=bool(ctx.is_local)
     )
+    redundant_cfg = redundant_service.parse_redundant_config(ctx.task)
+    task_wash_rules = wash_rules_service.parse_task_wash_rules(ctx.task)
+    eff_conflict_policy = str(ctx.task.conflict_policy or "skip").strip().lower()
+    source_root_str = str(getattr(ctx.source, "dir_path", "") or "")
+    effective_redundant_root: str | None = None
+    redundant_block_reason = ""
+    if eff_conflict_policy in ("redundant", "upgrade"):
+        try:
+            effective_redundant_root = redundant_service.resolve_effective_redundant_root(
+                db,
+                _acc_id_meta,
+                redundant_cfg.get("root"),
+                apply_root,
+                source_root=source_root_str,
+                local=bool(ctx.is_local),
+                validate=True,
+            )
+        except ValueError as exc:
+            redundant_block_reason = f"安全拦截：冗余区路径运行期复核失败，已阻断移入防自循环（{exc}）"
+            log.append(redundant_block_reason)
+            logger.warning("monitor_organize run_id=%s task_id=%s %s", run.id, ctx.task.id, redundant_block_reason)
+            effective_redundant_root = None
     pace_range = (
         None
         if ctx.is_local
@@ -1705,9 +1718,21 @@ def execute_plan(
 
             target_key = applier.norm_join(item.target_dir or "", item.target_name or "")
             force_redundant = item.action == "redundant"
+            if force_redundant and not effective_redundant_root and redundant_block_reason:
+                item.status = "skipped"
+                item.reason = redundant_block_reason
+                stats["skipped"] += 1
+                db.commit()
+                continue
             if target_key in claimed and not force_redundant:
                 if eff_conflict_policy in ("redundant", "upgrade") and effective_redundant_root:
                     force_redundant = True
+                elif eff_conflict_policy in ("redundant", "upgrade") and not effective_redundant_root and redundant_block_reason:
+                    item.status = "skipped"
+                    item.reason = redundant_block_reason
+                    stats["skipped"] += 1
+                    db.commit()
+                    continue
                 else:
                     item.status = "skipped"
                     item.reason = (
@@ -1758,6 +1783,7 @@ def execute_plan(
                 force_redundant=force_redundant,
                 wash_rules=task_wash_rules,
                 existing_origin_name=existing_origin_name,
+                source_root=source_root_str,
             )
             ops_done += 1
             failed_this = _record_item_apply_outcome(

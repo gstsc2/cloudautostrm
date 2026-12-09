@@ -738,7 +738,15 @@ class XunleiAdapter(BaseCloudDriveAdapter):
                     msg = self._get_error_message(result)
                     return {"code": 1, "message": msg, "data": {"list": []}}
 
-                files = result.get("files", [])
+                if not isinstance(result, dict) or "files" not in result or not isinstance(result.get("files"), list):
+                    return {
+                        "code": 1,
+                        "protocol_drift": True,
+                        "protocol_drift_reason": "missing_files",
+                        "message": "protocol_drift: 迅雷云盘列目录响应缺少 files 列表字段",
+                        "data": {"list": []},
+                    }
+                files = result["files"]
                 added_in_page = 0
                 for item in files:
                     row = self._convert_xunlei_item(item)

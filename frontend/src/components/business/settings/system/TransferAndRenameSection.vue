@@ -14,11 +14,13 @@ import {
   Trash2,
   Wand2,
   X,
+  Zap,
 } from 'lucide-vue-next'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
+import DramaQualityPolicyPanel from '@/components/business/settings/system/DramaQualityPolicyPanel.vue'
 import IdentifyWordsSection from '@/components/business/settings/system/IdentifyWordsSection.vue'
 import MagicRegexSection from '@/components/business/settings/system/MagicRegexSection.vue'
 import SettingsSubRail, { type SettingsSubRailItem } from '@/components/business/settings/SettingsSubRail.vue'
@@ -42,18 +44,20 @@ const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const { toast } = useToast()
 
-type CenterTab = 'identify_words' | 'naming_style' | 'specials_policy'
+type CenterTab = 'identify_words' | 'naming_style' | 'specials_policy' | 'quality_policy'
 
 const CENTER_TABS: SettingsSubRailItem[] = [
   { key: 'identify_words', label: '1. 片名纠正 & 试认', description: '自定义识别词表与实时试认', icon: Sparkles },
   { key: 'naming_style', label: '2. 输出命名风格', description: '电影 / 剧集与多版本命名模板', icon: Wand2 },
   { key: 'specials_policy', label: '3. 分版与特别篇', description: '综艺槽位、S00 与高级正则', icon: SlidersHorizontal },
+  { key: 'quality_policy', label: '4. 画质等待与洗版', description: '高画质延迟窗口与自动洗版护栏', icon: Zap },
 ]
 
 function resolveInitialTab(): CenterTab {
   const s = String(route.query.sub || '')
   if (s === 'naming_style') return 'naming_style'
   if (s === 'specials_policy') return 'specials_policy'
+  if (s === 'quality_policy') return 'quality_policy'
   if (s === 'magic_regex') return 'specials_policy'
   return 'identify_words'
 }
@@ -66,6 +70,7 @@ watch(
   (val) => {
     if (val === 'naming_style') activeTab.value = 'naming_style'
     else if (val === 'specials_policy') activeTab.value = 'specials_policy'
+    else if (val === 'quality_policy') activeTab.value = 'quality_policy'
     else if (val === 'magic_regex') {
       activeTab.value = 'specials_policy'
       showLegacyRegex.value = true
@@ -477,6 +482,9 @@ onMounted(() => void loadPolicies())
     >
       <!-- Step 1: 片名纠正 + 试认沙盒 -->
       <IdentifyWordsSection v-if="activeTab === 'identify_words'" />
+
+      <!-- Step 4: 全局画质等待与自动洗版策略 -->
+      <DramaQualityPolicyPanel v-else-if="activeTab === 'quality_policy'" />
 
     <!-- Step 2: 输出命名风格（3 张人话卡片 + 3 条实时中文预览） -->
     <div v-else-if="activeTab === 'naming_style'" class="space-y-4">

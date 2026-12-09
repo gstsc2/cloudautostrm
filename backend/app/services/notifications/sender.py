@@ -731,6 +731,7 @@ def send_runtime(
     bypass_dedup: bool = False,
     bypass_quiet_hours: bool = False,
     now_dt: datetime | None = None,
+    tg_reply_markup: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     templates = load_notify_templates(db)
 
@@ -801,6 +802,8 @@ def send_runtime(
         logger.debug("warmup outbound proxy before send_runtime failed: %s", exc)
     merged = dict(legacy_notify.DEFAULT_PUSH_CONFIG)
     merged.update(config or {})
+    if isinstance(tg_reply_markup, dict) and tg_reply_markup:
+        merged["TG_REPLY_MARKUP"] = tg_reply_markup
     try:
         want_webpush = channels is None or any(str(c).strip().lower() == "webpush" for c in channels)
         legacy_channels = (
@@ -864,6 +867,7 @@ def send_runtime_async(
     bypass_quiet_hours: bool = False,
     bind: Any = None,
     job_name: str | None = None,
+    tg_reply_markup: dict[str, Any] | None = None,
 ) -> bool:
     """将非交互式后台任务结果通知投入有界异步派发队列（BackgroundJobManager `notify_dispatch`）。
 
@@ -879,6 +883,7 @@ def send_runtime_async(
     content_str = str(content or "")
     channels_copy = list(channels) if channels is not None else None
     ctx_copy = dict(ctx) if isinstance(ctx, dict) else None
+    markup_copy = dict(tg_reply_markup) if isinstance(tg_reply_markup, dict) else None
     ev_key = str(event_key or "").strip() or None
     label = str(job_name or f"通知:{ev_key or title_str[:32]}")[:120]
 
@@ -894,6 +899,7 @@ def send_runtime_async(
                 ctx=ctx_copy,
                 bypass_dedup=bool(bypass_dedup),
                 bypass_quiet_hours=bool(bypass_quiet_hours),
+                tg_reply_markup=markup_copy,
             )
             sess.commit()
             return {"ok": True, "count": len(res or [])}

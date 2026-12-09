@@ -16,13 +16,66 @@ logger = logging.getLogger(__name__)
 
 
 def _tool_list_drama_tasks(db: Session, _current: CurrentUser, _args: dict[str, Any]) -> dict[str, Any]:
+    import json
+
+    from sqlalchemy import select
+
+    from app.models.tmdb_media_cache import TMDBMediaCache
+    from app.services.drama_quality_policy import (
+        normalize_quality_state,
+        prune_quality_state,
+        resolve_effective_quality_policy,
+    )
+    from app.services.system_settings import get_drama_quality_policy
     from app.services.tasks import list_tasks
 
     rows = list_tasks(db)
-    return {
-        "ok": True,
-        "total": len(rows),
-        "tasks": [
+    global_qp = get_drama_quality_policy(db)
+    slice_rows = rows[:50]
+
+    tmdb_ids = sorted({int(t.tmdb_id) for t in slice_rows if getattr(t, "tmdb_id", None)})
+    genres_by_key: dict[tuple[str, int], Any] = {}
+    if tmdb_ids:
+        cache_rows = db.execute(
+            select(TMDBMediaCache.media_type, TMDBMediaCache.tmdb_id, TMDBMediaCache.payload_json)
+            .where(TMDBMediaCache.tmdb_id.in_(tmdb_ids))
+            .order_by(TMDBMediaCache.updated_at.desc())
+        ).all()
+        for mt_val, tid_val, raw_payload in cache_rows:
+            ckey = (str(mt_val or "").strip().lower(), int(tid_val))
+            if ckey in genres_by_key or not raw_payload:
+                continue
+            try:
+                parsed = json.loads(raw_payload)
+                if isinstance(parsed, dict):
+                    genres_by_key[ckey] = parsed.get("genres")
+            except (TypeError, ValueError) as exc:
+                logger.debug("_tool_list_drama_tasks parse tmdb genres skipped: %s", exc)
+
+    task_items: list[dict[str, Any]] = []
+    waiting_tasks_cnt = 0
+    for t in slice_rows:
+        extra: dict[str, Any] = {}
+        if getattr(t, "extra_json", None):
+            try:
+                parsed_ex = json.loads(t.extra_json)
+                if isinstance(parsed_ex, dict):
+                    extra = parsed_ex
+            except (TypeError, ValueError) as exc:
+                logger.debug("_tool_list_drama_tasks parse extra_json skipped task_id=%s: %s", getattr(t, "id", None), exc)
+        mt_s = str(getattr(t, "tmdb_media_type", "") or "").strip().lower()
+        tid_i = int(getattr(t, "tmdb_id", 0) or 0)
+        eff_qp = resolve_effective_quality_policy(
+            global_qp,
+            task_or_data=t,
+            tmdb_genres=genres_by_key.get((mt_s, tid_i)) if tid_i > 0 else None,
+        )
+        q_state = prune_quality_state(normalize_quality_state(extra.get("quality_state")))
+        pending_cnt = len(q_state.get("pending_episodes") or {})
+        upgraded_cnt = len(q_state.get("upgraded_episodes") or {})
+        if pending_cnt > 0:
+            waiting_tasks_cnt += 1
+        task_items.append(
             {
                 "id": int(t.id),
                 "taskname": str(t.taskname),
@@ -31,9 +84,18 @@ def _tool_list_drama_tasks(db: Session, _current: CurrentUser, _args: dict[str, 
                 "savepath": t.savepath,
                 "enabled": bool(getattr(t, "enabled", True)),
                 "shareurl": (t.shareurl or "")[:120],
+                "quality_mode": eff_qp.mode if eff_qp.enabled else "fast",
+                "pending_wait_count": pending_cnt,
+                "upgraded_count": upgraded_cnt,
+                "high_quality_unavailable_hint": bool(q_state.get("high_quality_unavailable_hint")),
             }
-            for t in rows[:50]
-        ],
+        )
+
+    return {
+        "ok": True,
+        "total": len(rows),
+        "quality_waiting_tasks": waiting_tasks_cnt,
+        "tasks": task_items,
     }
 
 def _tool_run_drama_task(db: Session, current: CurrentUser, args: dict[str, Any]) -> dict[str, Any]:
@@ -161,7 +223,7 @@ def build_tool_specs() -> list[AgentToolSpec]:
                     category="tasks_workflow",
                     category_label="任务与工作流",
                     label="查看追剧与转存任务",
-                    description="列出所有追剧/转存任务的 ID、名称、所属网盘、保存目录与启用状态（只读）。",
+                    description="列出所有追剧/转存任务的 ID、名称、所属网盘、保存目录、启用状态及画质等待/洗版汇总（只读）。",
                     default_risk="read",
                     required_permission=TASK_READ,
                     parameters={"type": "object", "properties": {}},

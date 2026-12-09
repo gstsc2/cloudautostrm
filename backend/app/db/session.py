@@ -6,8 +6,8 @@ import logging
 import time
 from typing import TypeVar
 
-from sqlalchemy.exc import OperationalError, PendingRollbackError
-from sqlalchemy.orm import Session
+from sqlalchemy.exc import OperationalError, PendingRollbackError, SQLAlchemyError
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.runtime import SessionLocal, driver, engine, session_scope
 from app.db.uow import UnitOfWork, unit_of_work
@@ -128,6 +128,61 @@ def session_from_db(
         yield isolated_db
 
 
+@contextmanager
+def isolated_short_session(db: Session) -> Iterator[Session]:
+    """基于调用方 Session 所属引擎打开独立短会话（expire_on_commit=False），严禁触碰调用方事务。"""
+    bind = db.get_bind()
+    target_bind = getattr(bind, "engine", bind)
+    factory = sessionmaker(
+        bind=target_bind,
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+        future=True,
+    )
+    sdb = factory()
+    try:
+        yield sdb
+    finally:
+        sdb.close()
+
+
+def sqlite_session_holds_write_lock(db: Session) -> bool:
+    """仅在 SQLite 方言且调用方 Session 处于事务中时，检查已借出连接是否已持有写事务（raw_conn.in_transaction）。
+
+    绝不触发 autoflush、绝不新开连接；MySQL 等非 SQLite 方言直接返回 False。
+    """
+    try:
+        bind = db.get_bind()
+    except (AttributeError, RuntimeError, SQLAlchemyError) as exc:
+        logger.debug("sqlite_session_holds_write_lock bind check skipped: %s", exc)
+        return False
+    target_bind = getattr(bind, "engine", bind)
+    dialect = getattr(target_bind, "dialect", None)
+    if getattr(dialect, "name", "") != "sqlite":
+        return False
+    if not db.in_transaction():
+        return False
+    tx = db.get_transaction()
+    visited: set[int] = set()
+    while tx is not None and id(tx) not in visited:
+        visited.add(id(tx))
+        conns = getattr(tx, "_connections", None)
+        if isinstance(conns, dict):
+            for entry in conns.values():
+                conn = entry[0] if isinstance(entry, tuple) and entry else entry
+                dbapi_conn = getattr(conn, "connection", None)
+                raw_conn = (
+                    getattr(dbapi_conn, "driver_connection", None)
+                    or getattr(dbapi_conn, "dbapi_connection", None)
+                    or dbapi_conn
+                )
+                if getattr(raw_conn, "in_transaction", False) is True:
+                    return True
+        tx = getattr(tx, "parent", None)
+    return False
+
+
 def get_uow() -> Generator[UnitOfWork, None, None]:
     with unit_of_work() as uow:
         yield uow
@@ -143,8 +198,10 @@ __all__ = [
     "healthcheck_sql",
     "is_lock_error",
     "is_sqlite_locked_error",
+    "isolated_short_session",
     "session_from_db",
     "session_scope",
+    "sqlite_session_holds_write_lock",
     "unit_of_work",
     "with_db_retry",
 ]

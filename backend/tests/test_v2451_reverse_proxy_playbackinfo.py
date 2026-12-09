@@ -197,6 +197,7 @@ def test_playback_info_rewrite_wan_vs_lan_and_stream_307_hijack(tmp_path: Path, 
                 "type": "emby",
                 "strm_path_map": f"/emby-media/strm => {local_root.as_posix()}",
                 "rewrite_playback_info": True,
+                "bypass_intranet": True,
             },
             networks=nets,
             default_strm_root=local_root.as_posix(),
@@ -240,7 +241,7 @@ def test_playback_info_rewrite_wan_vs_lan_and_stream_307_hijack(tmp_path: Path, 
         assert ms_strm["IsRemote"] is False
         assert "192.168.9.117" not in ms_strm["Path"]
         assert "secret_tok" not in ms_strm["Path"]
-        assert ms_strm["DirectStreamUrl"].startswith("/emby/Videos/42/stream?Static=true&MediaSourceId=ms-strm-url")
+        assert ms_strm["DirectStreamUrl"].startswith("/emby/Videos/42/stream.mkv?Static=true&MediaSourceId=ms-strm-url")
         assert "api_key=embytok" in ms_strm["DirectStreamUrl"]
         # 本地非 STRM 文件不被误改
         assert ms_local["SupportsDirectPlay"] is True
@@ -251,8 +252,8 @@ def test_playback_info_rewrite_wan_vs_lan_and_stream_307_hijack(tmp_path: Path, 
         assert "x-cloudautostrm-proxy" not in {k.lower() for k in r_lan.headers.keys()}
         assert r_lan.json()["MediaSources"][0]["SupportsDirectPlay"] is True
 
-        # 3) WAN /emby/Videos/42/stream 命中 strm_path_map 后直接 307 跳网盘 CDN
-        assert r_stream.status_code == 307
+        # 3) WAN /emby/Videos/42/stream 命中 strm_path_map 后直接 302 跳网盘 CDN
+        assert r_stream.status_code == 302
         assert r_stream.headers.get("location") == "https://cdn.189.example/video.mkv?sig=ok"
         assert r_stream.headers.get("x-cloudautostrm-proxy") == "302-hijack"
     finally:

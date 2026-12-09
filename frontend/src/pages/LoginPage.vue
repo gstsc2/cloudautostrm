@@ -17,6 +17,7 @@ import {
 
 import { useAuthStore } from '@/stores/auth'
 import { useTheme } from '@/composables/useTheme'
+import { getHealth } from '@/api/health'
 import { fetchPublicLoginBackground, type LoginBackgroundPublic } from '@/api/systemSettings'
 import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import Button from '@/components/ui/button/Button.vue'
@@ -38,6 +39,26 @@ const activeIndex = ref(0)
 const failedUrls = ref<Set<string>>(new Set())
 const imageLoaded = ref(false)
 let rotateTimer: ReturnType<typeof setInterval> | null = null
+let disposed = false
+
+const telegramGroupUrl = ref('')
+const telegramGroupHandle = ref('')
+
+function safeExternalHttpUrl(raw: string | null | undefined): string | undefined {
+  const s = String(raw || '').trim()
+  if (!s) return undefined
+  try {
+    const parsed = new URL(s)
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href
+    }
+  } catch {
+    return undefined
+  }
+  return undefined
+}
+
+const safeTelegramGroupUrl = computed(() => safeExternalHttpUrl(telegramGroupUrl.value))
 
 const validItems = computed(() => {
   const cfg = bgConfig.value
@@ -118,11 +139,26 @@ async function loadLoginBackground() {
   }
 }
 
+async function loadPublicCommunityInfo() {
+  try {
+    const health = await getHealth()
+    if (disposed) return
+    telegramGroupUrl.value = typeof health.telegram_group_url === 'string' ? health.telegram_group_url : ''
+    telegramGroupHandle.value = typeof health.telegram_group_handle === 'string' ? health.telegram_group_handle : ''
+  } catch {
+    if (disposed) return
+    telegramGroupUrl.value = ''
+    telegramGroupHandle.value = ''
+  }
+}
+
 onMounted(() => {
   void loadLoginBackground()
+  void loadPublicCommunityInfo()
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   stopRotate()
 })
 
@@ -365,8 +401,19 @@ async function handleLogin() {
         </div>
 
         <div class="px-6 pb-5 pt-0.5 text-center">
-          <p class="text-[11px] font-medium text-[hsl(var(--muted-foreground)/0.85)]">
-            cloudautostrm · Self-Hosted Media Automation
+          <p class="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[11px] font-medium text-[hsl(var(--muted-foreground)/0.85)]">
+            <span>cloudautostrm · Self-Hosted Media Automation</span>
+            <template v-if="safeTelegramGroupUrl">
+              <span class="opacity-45">·</span>
+              <a
+                :href="safeTelegramGroupUrl"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="text-sky-600 transition hover:underline dark:text-[hsl(var(--cinema-gold))]"
+              >
+                TG 交流群{{ telegramGroupHandle ? ` ${telegramGroupHandle}` : '' }}
+              </a>
+            </template>
           </p>
         </div>
       </PageFrame>

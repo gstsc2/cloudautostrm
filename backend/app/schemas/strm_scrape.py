@@ -3,12 +3,40 @@
 from __future__ import annotations
 
 from datetime import datetime
+import json
+import logging
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+logger = logging.getLogger(__name__)
 
 ScrapeMode = Literal["missing_only", "overwrite"]
 ScrapeMediaType = Literal["movie", "tv"]
+ScrapeStatus = Literal["pending", "scraped", "failed", "doubt"]
+VALID_IDENTIFY_SOURCES = frozenset({"rule", "tmdb", "ai_hit", "ai_miss", "manual"})
+
+
+def extract_identify_source(
+    metadata_json: str | None,
+    *,
+    status: str | None = None,
+    tmdb_id: int | None = None,
+) -> str:
+    """从 StrmScrapeItem.metadata_json 解析识别来源标签；老数据平滑推断。"""
+    if metadata_json:
+        try:
+            data = json.loads(metadata_json)
+            if isinstance(data, dict):
+                raw = str(data.get("identify_source") or "").strip().lower()
+                if raw in VALID_IDENTIFY_SOURCES:
+                    return raw
+        except (TypeError, ValueError) as exc:
+            logger.debug("parse strm_scrape metadata_json identify_source skipped: %s", exc)
+    st = str(status or "").strip().lower()
+    if st == "scraped" and tmdb_id:
+        return "tmdb"
+    return "rule"
 
 
 class _Out(BaseModel):
@@ -33,8 +61,21 @@ class StrmScrapeItemOut(_Out):
     has_poster: bool = False
     error: str | None = None
     metadata_json: str | None = None
+    identify_source: str | None = None
     scraped_at: datetime | None = None
     updated_at: datetime | None = None
+    applied_count: int | None = None
+    deferred_rescrape: bool | None = None
+
+    @model_validator(mode="after")
+    def _populate_identify_source(self) -> "StrmScrapeItemOut":
+        if not self.identify_source:
+            self.identify_source = extract_identify_source(
+                self.metadata_json,
+                status=self.status,
+                tmdb_id=self.tmdb_id,
+            )
+        return self
 
 
 class StrmScrapeSummaryOut(BaseModel):
@@ -45,6 +86,7 @@ class StrmScrapeSummaryOut(BaseModel):
     doubt: int = 0
     missing_nfo: int = 0
     locked: int = 0
+    ai_fallback: int = 0
 
 
 class StrmScrapeListOut(BaseModel):
@@ -67,8 +109,12 @@ class StrmScrapeRunIn(BaseModel):
     mode: ScrapeMode = "missing_only"
     dir_prefix: str | None = None
     item_ids: list[int] | None = None
+    statuses: list[ScrapeStatus] | None = None
+    only_missing_nfo: bool = False
+    q: str | None = Field(default=None, max_length=200)
     download_images: bool = True
     download_episode_thumbs: bool = False
+    notify_emby: bool = True
     async_mode: bool = False
     auto_refresh_index: bool = False
     concurrency: int = Field(default=3, ge=1, le=6)
@@ -85,10 +131,106 @@ class StrmScrapeRematchIn(BaseModel):
     lock: bool = True
     rescrape: bool = True
     download_images: bool = True
+    apply_to_dir: bool = False
 
 
 class StrmScrapeLockIn(BaseModel):
     locked: bool
+
+
+class StrmScrapeBatchLockIn(BaseModel):
+    item_ids: list[int] = Field(..., min_length=1, max_length=500)
+    locked: bool
+
+
+class StrmScrapeBatchLockOut(BaseModel):
+    ok: bool = True
+    updated: int = 0
+    locked: bool = False
+
+
+class StrmScrapeAiPreviewIn(BaseModel):
+    item_ids: list[int] | None = Field(default=None, max_length=2000)
+    dir_prefix: str | None = None
+    statuses: list[ScrapeStatus] | None = None
+    only_missing_nfo: bool = False
+    q: str | None = Field(default=None, max_length=200)
+    max_works: int = Field(default=10, ge=1, le=20)
+
+
+class StrmScrapeAiPreviewWorkOut(BaseModel):
+    work_key: str
+    sample_item_id: int
+    item_ids: list[int] = Field(default_factory=list)
+    item_count: int = 0
+    rel_path: str
+    dir_rel: str
+    file_name: str
+    current_status: str
+    current_error: str = ""
+    stage: str = "none"
+    ai_status: Literal["ai_hit", "tmdb_hit", "ai_miss"] = "ai_miss"
+    verified: bool = False
+    media_type: str | None = None
+    tmdb_id: int | None = None
+    title: str | None = None
+    year: int | None = None
+    poster_path: str | None = None
+    confidence: float = 0.0
+    reason: str = ""
+    elapsed_ms: int = 0
+    default_approved: bool = False
+
+
+class StrmScrapeAiPreviewOut(BaseModel):
+    ok: bool = True
+    ai_configured: bool = True
+    ai_model: str = ""
+    elapsed_ms: int = 0
+    total_works: int = 0
+    total_items: int = 0
+    matched_works: int = 0
+    ai_hit_works: int = 0
+    tmdb_hit_works: int = 0
+    unmatched_works: int = 0
+    truncated_works: int = 0
+    skipped_locked: int = 0
+    message: str = ""
+    items: list[StrmScrapeAiPreviewWorkOut] = Field(default_factory=list)
+
+
+class StrmScrapeAiApprovalIn(BaseModel):
+    item_ids: list[int] = Field(..., min_length=1, max_length=2000)
+    media_type: ScrapeMediaType
+    tmdb_id: int = Field(ge=1)
+    title: str | None = Field(default=None, max_length=500)
+    year: int | None = Field(default=None, ge=1870, le=2200)
+    lock: bool = True
+    source: Literal["ai_hit", "tmdb_hit", "ai", "tmdb"] = "ai_hit"
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class StrmScrapeAiApplyIn(BaseModel):
+    approvals: list[StrmScrapeAiApprovalIn] = Field(..., min_length=1, max_length=50)
+    missed_item_ids: list[int] = Field(default_factory=list, max_length=500)
+    download_images: bool = True
+    download_episode_thumbs: bool = False
+    notify_emby: bool = True
+    concurrency: int = Field(default=3, ge=1, le=6)
+    tmdb_qps: float = Field(default=5.0, ge=0.5, le=12.0)
+    start_scrape: bool = True
+
+
+class StrmScrapeAiApplyOut(BaseModel):
+    ok: bool = True
+    applied_works: int = 0
+    applied_items: int = 0
+    skipped_locked: int = 0
+    marked_missed: int = 0
+    deferred_rescrape: bool = False
+    item_ids: list[int] = Field(default_factory=list)
+    scrape: dict[str, Any] | None = None
+    message: str = ""
 
 
 class StrmScrapeOrphanOut(BaseModel):
@@ -132,6 +274,15 @@ class StrmScrapeProgressOut(BaseModel):
 __all__ = [
     "ScrapeMediaType",
     "ScrapeMode",
+    "ScrapeStatus",
+    "StrmScrapeAiApplyIn",
+    "StrmScrapeAiApplyOut",
+    "StrmScrapeAiApprovalIn",
+    "StrmScrapeAiPreviewIn",
+    "StrmScrapeAiPreviewOut",
+    "StrmScrapeAiPreviewWorkOut",
+    "StrmScrapeBatchLockIn",
+    "StrmScrapeBatchLockOut",
     "StrmScrapeCleanOrphansIn",
     "StrmScrapeDirOut",
     "StrmScrapeItemOut",
@@ -142,4 +293,6 @@ __all__ = [
     "StrmScrapeRematchIn",
     "StrmScrapeRunIn",
     "StrmScrapeSummaryOut",
+    "VALID_IDENTIFY_SOURCES",
+    "extract_identify_source",
 ]

@@ -304,7 +304,7 @@ class TMDBClient:
         language: str | None = None,
         raise_on_error: bool | None = None,
     ) -> Optional[dict[str, Any]]:
-        params: dict[str, Any] = {"append_to_response": "credits"}
+        params: dict[str, Any] = {"append_to_response": "credits,alternative_titles,translations"}
         if language:
             params["language"] = language
         return self._make_request(f"/tv/{tv_id}", params, raise_on_error=raise_on_error)
@@ -332,7 +332,7 @@ class TMDBClient:
         language: str | None = None,
         raise_on_error: bool | None = None,
     ) -> Optional[dict[str, Any]]:
-        params: dict[str, Any] = {"append_to_response": "credits"}
+        params: dict[str, Any] = {"append_to_response": "credits,alternative_titles,translations"}
         if language:
             params["language"] = language
         return self._make_request(f"/movie/{movie_id}", params, raise_on_error=raise_on_error)

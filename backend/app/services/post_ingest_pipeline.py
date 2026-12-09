@@ -36,7 +36,15 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_DEBOUNCE_SECONDS = 10.0
 RECENT_RUNS_MAX = 20
-STAGE_ORDER: tuple[str, ...] = ("strm", "sidecar", "nfo", "media_refresh", "cas", "prewarm")
+STAGE_ORDER: tuple[str, ...] = (
+    "strm",
+    "sidecar",
+    "nfo",
+    "media_refresh",
+    "cas",
+    "prewarm",
+    "mediainfo_preprobe",
+)
 
 
 def _utc_now_iso() -> str:
@@ -123,6 +131,7 @@ class PostIngestRequest:
     want_sidecar: bool = True
     want_nfo: bool = True
     want_media_refresh: bool = True
+    want_mediainfo_preprobe: bool = True
     want_cas: bool = True
     want_prewarm: bool = True
     # Optional metadata for direct/sync execution
@@ -134,6 +143,8 @@ class PostIngestRequest:
     changed_dirs: list[str] = field(default_factory=list)
     removed_dirs: list[str] = field(default_factory=list)
     sidecar_dirty_dirs: list[str] = field(default_factory=list)
+    changed_strm_paths: list[str] = field(default_factory=list)
+    changed_strm_count: int = 0
     sidecar_full_library: bool = False
     force_prewarm_in_testing: bool = False
 
@@ -148,6 +159,8 @@ class _PendingBatch:
     changed_dirs: list[str] = field(default_factory=list)
     removed_dirs: list[str] = field(default_factory=list)
     sidecar_dirty_dirs: list[str] = field(default_factory=list)
+    changed_strm_paths: list[str] = field(default_factory=list)
+    changed_strm_count: int = 0
     prewarm_urls: list[str] = field(default_factory=list)
     cas_file_paths: list[str] = field(default_factory=list)
     triggers: list[str] = field(default_factory=list)
@@ -156,6 +169,7 @@ class _PendingBatch:
     want_sidecar: bool = False
     want_nfo: bool = False
     want_media_refresh: bool = False
+    want_mediainfo_preprobe: bool = False
     want_cas: bool = False
     want_prewarm: bool = False
     sidecar_full_library: bool = False
@@ -173,6 +187,7 @@ class PostIngestPipeline:
         self._lock = threading.Lock()
         self._pending_batches: dict[tuple[str, int], _PendingBatch] = {}
         self._shutting_down = False
+        self._shutdown_event = threading.Event()
         self._active_runs = 0
         self._idle_event = threading.Event()
         self._idle_event.set()
@@ -204,8 +219,10 @@ class PostIngestPipeline:
             want_sidecar=bool(req.want_sidecar),
             want_nfo=bool(req.want_nfo),
             want_media_refresh=bool(req.want_media_refresh),
+            want_mediainfo_preprobe=bool(req.want_mediainfo_preprobe),
             want_cas=bool(req.want_cas),
             want_prewarm=bool(req.want_prewarm),
+            changed_strm_count=max(0, int(req.changed_strm_count or 0)),
             sidecar_full_library=bool(req.sidecar_full_library),
             force_prewarm_in_testing=bool(req.force_prewarm_in_testing),
         )
@@ -214,6 +231,7 @@ class PostIngestPipeline:
         _extend_unique(batch.changed_dirs, req.changed_dirs, normalizer=_norm_rel_dir)
         _extend_unique(batch.removed_dirs, req.removed_dirs, normalizer=_norm_rel_dir)
         _extend_unique(batch.sidecar_dirty_dirs, req.sidecar_dirty_dirs, normalizer=_norm_rel_dir)
+        _extend_unique(batch.changed_strm_paths, req.changed_strm_paths, normalizer=_norm_rel_dir)
         _extend_unique(batch.prewarm_urls, req.prewarm_urls)
         _extend_unique(batch.cas_file_paths, req.cas_file_paths, normalizer=_norm_posix_path)
         trig = str(req.trigger or "storage_mutation").strip() or "storage_mutation"
@@ -234,6 +252,8 @@ class PostIngestPipeline:
         _extend_unique(norm_rdirs, req.removed_dirs, normalizer=_norm_rel_dir)
         norm_sdirs = []
         _extend_unique(norm_sdirs, req.sidecar_dirty_dirs, normalizer=_norm_rel_dir)
+        norm_strm_paths = []
+        _extend_unique(norm_strm_paths, req.changed_strm_paths, normalizer=_norm_rel_dir)
         norm_urls = []
         _extend_unique(norm_urls, req.prewarm_urls)
         norm_cas_files = []
@@ -245,6 +265,7 @@ class PostIngestPipeline:
             or norm_cdirs
             or norm_rdirs
             or norm_sdirs
+            or norm_strm_paths
             or req.want_strm
             or req.want_nfo
             or (req.want_sidecar and req.sidecar_full_library)
@@ -272,6 +293,8 @@ class PostIngestPipeline:
                 _extend_unique(existing.changed_dirs, norm_cdirs)
                 _extend_unique(existing.removed_dirs, norm_rdirs)
                 _extend_unique(existing.sidecar_dirty_dirs, norm_sdirs)
+                _extend_unique(existing.changed_strm_paths, norm_strm_paths)
+                existing.changed_strm_count += max(0, int(req.changed_strm_count or 0))
                 _extend_unique(existing.prewarm_urls, norm_urls)
                 _extend_unique(existing.cas_file_paths, norm_cas_files)
                 trig = str(req.trigger or "storage_mutation").strip() or "storage_mutation"
@@ -283,6 +306,7 @@ class PostIngestPipeline:
                 existing.want_sidecar = existing.want_sidecar or bool(req.want_sidecar)
                 existing.want_nfo = existing.want_nfo or bool(req.want_nfo)
                 existing.want_media_refresh = existing.want_media_refresh or bool(req.want_media_refresh)
+                existing.want_mediainfo_preprobe = existing.want_mediainfo_preprobe or bool(req.want_mediainfo_preprobe)
                 existing.want_cas = existing.want_cas or bool(req.want_cas)
                 existing.want_prewarm = existing.want_prewarm or bool(req.want_prewarm)
                 existing.sidecar_full_library = existing.sidecar_full_library or bool(req.sidecar_full_library)
@@ -399,13 +423,16 @@ class PostIngestPipeline:
         changed_dirs_set: set[str] = {d for d in batch.changed_dirs if d}
         removed_dirs_set: set[str] = {d for d in batch.removed_dirs if d}
         sidecar_dirty_set: set[str] = {d for d in batch.sidecar_dirty_dirs if d}
+        changed_strm_paths_list: list[str] = list(batch.changed_strm_paths)
+        changed_strm_count = max(0, int(batch.changed_strm_count or 0))
         prewarm_urls: list[str] = list(batch.prewarm_urls)
-        has_strm_writes = False
+        has_strm_writes = bool(changed_strm_paths_list or changed_strm_count > 0)
         strm_rebuilt = False
         scrape_pruned = 0
         sidecar_mirrored = False
         nfo_backfilled = False
         media_refreshed = False
+        mediainfo_preprobed = 0
         cas_submitted = False
         prewarm_warmed = 0
 
@@ -479,9 +506,14 @@ class PostIngestPipeline:
                             if isinstance(strm_res, dict):
                                 strm_rebuilt = bool(strm_res.get("ok", True))
                                 eff_root_dir = str(strm_res.get("strm_root_dir") or eff_root_dir).strip() or eff_root_dir
-                                has_strm_writes = (
-                                    int(strm_res.get("added_files") or 0) > 0
-                                    or int(strm_res.get("updated_files") or 0) > 0
+                                added_cnt = int(strm_res.get("added_files") or 0)
+                                updated_cnt = int(strm_res.get("updated_files") or 0)
+                                has_strm_writes = has_strm_writes or added_cnt > 0 or updated_cnt > 0
+                                changed_strm_count += added_cnt + updated_cnt
+                                _extend_unique(
+                                    changed_strm_paths_list,
+                                    list(strm_res.get("changed_strm_paths") or []),
+                                    normalizer=_norm_rel_dir,
                                 )
                                 for d in strm_res.get("changed_dirs") or ():
                                     nd = _norm_rel_dir(d)
@@ -495,9 +527,15 @@ class PostIngestPipeline:
                                     nd = _norm_rel_dir(d)
                                     if nd:
                                         sidecar_dirty_set.add(nd)
-                                _extend_unique(prewarm_urls, list(strm_res.get("changed_urls") or []))
-                                _extend_unique(prewarm_urls, list(strm_res.get("all_urls") or []))
+                                # v2.60.0 Stage 2: 优先预热本次新增/变更 .strm URL，排在存量 all_urls 之前
+                                newly_changed_urls: list[str] = []
+                                _extend_unique(newly_changed_urls, list(strm_res.get("changed_urls") or []))
+                                if newly_changed_urls:
+                                    prioritized = list(newly_changed_urls)
+                                    _extend_unique(prioritized, prewarm_urls)
+                                    prewarm_urls = prioritized
                                 _extend_unique(prewarm_urls, list(strm_res.get("prewarm_urls") or []))
+                                _extend_unique(prewarm_urls, list(strm_res.get("all_urls") or []))
                                 stage_statuses["strm"] = "ok"
                             else:
                                 stage_statuses["strm"] = "skipped"
@@ -512,16 +550,21 @@ class PostIngestPipeline:
                         except Exception as prune_exc:
                             logger.debug("post_ingest prune scrape index failed: %s", prune_exc)
                 else:
-                    with self._stage_db(db) as wdb:
-                        try:
-                            from app.services.media_sync_hooks import prune_dead_strm_scrape_items
+                    # F-M03: 纯 NFO 局部刷库（如 strm_scrape_nfo / strm_scrape_one / strm_scrape_rematch）不删 STRM，跳过全表扫盘 prune
+                    is_pure_nfo_refresh = bool(batch.triggers) and all(
+                        str(t or "").startswith("strm_scrape") for t in batch.triggers
+                    )
+                    if not is_pure_nfo_refresh:
+                        with self._stage_db(db) as wdb:
+                            try:
+                                from app.services.media_sync_hooks import prune_dead_strm_scrape_items
 
-                            pruned = int(prune_dead_strm_scrape_items(wdb) or 0)
-                            scrape_pruned += pruned
-                            if pruned > 0 and db is None:
-                                wdb.commit()
-                        except Exception as prune_exc:
-                            logger.debug("post_ingest prune scrape index skipped: %s", prune_exc)
+                                pruned = int(prune_dead_strm_scrape_items(wdb) or 0)
+                                scrape_pruned += pruned
+                                if pruned > 0 and db is None:
+                                    wdb.commit()
+                            except Exception as prune_exc:
+                                logger.debug("post_ingest prune scrape index skipped: %s", prune_exc)
                     stage_statuses["strm"] = "skipped"
             except Exception as exc:
                 stage_statuses["strm"] = "failed"
@@ -698,7 +741,7 @@ class PostIngestPipeline:
                 self._running_stage = "cas"
             try:
                 if ctx is not None:
-                    ctx.update(stage="cas", message=f"Stage 5/6 CAS ({key_str})")
+                    ctx.update(stage="cas", message=f"Stage 5/7 CAS ({key_str})")
                 if batch.want_cas and batch.account_id > 0 and (batch.changed_paths or batch.cas_file_paths):
                     from app.services import cas_automation
 
@@ -733,7 +776,7 @@ class PostIngestPipeline:
                 self._running_stage = "prewarm"
             try:
                 if ctx is not None:
-                    ctx.update(stage="prewarm", message=f"Stage 6/6 Prewarm ({key_str})")
+                    ctx.update(stage="prewarm", message=f"Stage 6/7 Prewarm ({key_str})")
                 if batch.want_prewarm and prewarm_urls:
                     from app.services import dl2_redirect as _dl2
                     from app.services.dl2_redirect_parts.prewarm import (
@@ -784,6 +827,53 @@ class PostIngestPipeline:
             finally:
                 stage_ms["prewarm"] = max(0, int((time.monotonic() - st_mono) * 1000))
 
+            # ------------------------------------------------------------------
+            # Stage 7: Incremental MediaInfo Preprobe (Emby + Jellyfin, 后置于 cas/prewarm 防堵热链预热)
+            # ------------------------------------------------------------------
+            st_mono = time.monotonic()
+            with self._lock:
+                self._running_stage = "mediainfo_preprobe"
+            try:
+                if ctx is not None:
+                    ctx.update(stage="mediainfo_preprobe", message=f"Stage 7/7 MediaInfo Preprobe ({key_str})")
+                if (
+                    not self._shutdown_event.is_set()
+                    and batch.want_mediainfo_preprobe
+                    and has_strm_writes
+                    and (changed_strm_paths_list or changed_dirs_set)
+                ):
+                    from app.services import mediainfo_sync
+
+                    probe_kw: dict[str, Any] = {
+                        "changed_strm_paths": changed_strm_paths_list or None,
+                        "changed_dirs": sorted(changed_dirs_set) if changed_dirs_set else None,
+                        "changed_count": max(changed_strm_count, len(changed_strm_paths_list)),
+                        "strm_root_dir": eff_root_dir,
+                        "trigger": f"post_ingest:{primary_trigger}",
+                    }
+                    probe_sig = inspect.signature(mediainfo_sync.preprobe_recent_strm_items)
+                    if "cancel_event" in probe_sig.parameters:
+                        probe_kw["cancel_event"] = self._shutdown_event
+                    probe_res = mediainfo_sync.preprobe_recent_strm_items(db, **probe_kw)
+                    if isinstance(probe_res, dict) and probe_res.get("skipped"):
+                        stage_statuses["mediainfo_preprobe"] = "skipped"
+                    elif isinstance(probe_res, dict) and probe_res.get("ok") is False:
+                        stage_statuses["mediainfo_preprobe"] = "failed"
+                        stage_errors["mediainfo_preprobe"] = str(
+                            probe_res.get("message") or "mediainfo preprobe failed"
+                        )[:300]
+                    else:
+                        mediainfo_preprobed = int((probe_res or {}).get("probed_success") or 0)
+                        stage_statuses["mediainfo_preprobe"] = "ok"
+                else:
+                    stage_statuses["mediainfo_preprobe"] = "skipped"
+            except Exception as exc:
+                stage_statuses["mediainfo_preprobe"] = "failed"
+                stage_errors["mediainfo_preprobe"] = str(exc)[:300]
+                logger.warning("post_ingest Stage 7 (mediainfo_preprobe) failed key=%s: %s", key_str, exc)
+            finally:
+                stage_ms["mediainfo_preprobe"] = max(0, int((time.monotonic() - st_mono) * 1000))
+
             total_ms = max(0, int((time.monotonic() - started_mono) * 1000))
             finished_iso = _utc_now_iso()
             failed_count = sum(1 for st in stage_statuses.values() if st == "failed")
@@ -818,6 +908,7 @@ class PostIngestPipeline:
                 "sidecar_mirrored": sidecar_mirrored,
                 "nfo_backfilled": nfo_backfilled,
                 "media_refreshed": media_refreshed,
+                "mediainfo_preprobed": mediainfo_preprobed,
                 "cas_submitted": cas_submitted,
                 "prewarm_warmed": prewarm_warmed,
             }
@@ -856,6 +947,7 @@ class PostIngestPipeline:
     def shutdown(self, wait_seconds: float = 5.0) -> None:
         with self._lock:
             self._shutting_down = True
+            self._shutdown_event.set()
             batches = list(self._pending_batches.values())
             self._pending_batches.clear()
         for b in batches:
@@ -870,6 +962,7 @@ class PostIngestPipeline:
     def reset_state(self) -> None:
         with self._lock:
             self._shutting_down = False
+            self._shutdown_event.clear()
             batches = list(self._pending_batches.values())
             self._pending_batches.clear()
             self._running_stage = None

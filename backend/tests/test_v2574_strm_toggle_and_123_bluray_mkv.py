@@ -1951,13 +1951,17 @@ def test_v2574_audit_f_m01_to_f_m04_pagination_and_file_manager_timestamps(tmp_p
     from app.services import file_manager
     from app.services.drive_account_lsdir_cache import _parse_remote_datetime
 
-    # F-M01: Quark data=None 不崩溃
+    # F-M01 + v2.58.0 F-B04: Quark data=None 不抛 TypeError，且 Fail-Closed 标为 protocol_drift（不伪装合法空目录）
+    from app.extensions.runtime.drive_op import ProtocolDriftError
+    from app.services.lsdir_engine.cliff_guard import extract_listing_items_strict
+
     qk = QuarkAdapter(cookie="__puus=test", no_login=True)
     with patch.object(qk, "_send_request", return_value=SimpleNamespace(json=lambda: {"code": 0, "data": None})):
         res_qk_null = qk.ls_dir("0")
-    assert res_qk_null["code"] == 0
-    assert res_qk_null["data"]["list"] == []
-    assert res_qk_null["data"]["risk_file_count"] == 0
+    assert res_qk_null["code"] != 0
+    assert res_qk_null.get("protocol_drift") is True
+    with pytest.raises(ProtocolDriftError):
+        extract_listing_items_strict("ls_dir", res_qk_null, drive_type="quark", channel="web")
 
     # F-M02 (1): Aliyun OpenAPI 循环游标 m1 -> m2 -> m1 在第 3 页前停止（不空转 500 次）
     ali = AliyunAdapter(config={"open_access_token": "tok"}, no_login=True)

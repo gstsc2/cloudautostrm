@@ -15,10 +15,14 @@ from collections import defaultdict
 from datetime import datetime, timezone
 import json
 import logging
+import math
 import os
 from pathlib import Path
+import re
+import secrets
+import threading
 import time
-from typing import Any
+from typing import Any, Sequence
 
 import requests
 from sqlalchemy import select
@@ -26,6 +30,7 @@ from sqlalchemy.orm import Session
 
 from app.core.net_safety import mask_secrets, validate_outbound_url
 from app.models.media_post import ExternalMediaTarget
+from app.models.system_config import SystemConfig
 from app.services import operation_logs
 from app.services.dl302_strm import load_effective_strm_config
 from app.services.emby_drift import emby_libraries, local_strm_paths, suffix_index, text
@@ -35,6 +40,182 @@ logger = logging.getLogger(__name__)
 _ITEM_TYPES = "Movie,Episode"
 _PAGE = 500
 _PROBE_INTERVAL_SECONDS = 1.5
+PLAYBACK_FIRST_PLAY_CONFIG_KEY = "playback_first_play_config"
+DEFAULT_PLAYBACK_FIRST_PLAY_CONFIG: dict[str, Any] = {
+    "mediainfo_preprobe_enabled": True,
+    "max_changed_strm_trigger": 50,
+    "max_batch_items": 15,
+    "delay_seconds": 10.0,
+    "interval_115_seconds": 3.0,
+    "interval_other_seconds": 2.0,
+    "write_sidecar_json": True,
+}
+_PREPROBE_LOCK = threading.Lock()
+_GENERIC_SEASON_DIR_RE = re.compile(r"^(?:season\s*\d*|s\d{1,3}|specials?|sp|ova|oad|extras?)$", re.IGNORECASE)
+_NAME_MAX_BYTES = 255
+
+
+def normalize_playback_first_play_config(raw: Any, *, strict: bool = False) -> dict[str, Any]:
+    """规整并校验首播秒开 / 增量 MediaInfo 预探测配置（落 SystemConfig，零迁移）。"""
+    out = dict(DEFAULT_PLAYBACK_FIRST_PLAY_CONFIG)
+    if raw is None:
+        return out
+    if not isinstance(raw, dict):
+        if strict:
+            raise ValueError("playback_first_play_config 必须为 JSON 对象")
+        return out
+
+    def _parse_bool(key: str) -> bool:
+        if key not in raw:
+            return bool(out[key])
+        val = raw[key]
+        if isinstance(val, bool):
+            return val
+        if strict:
+            raise ValueError(f"playback_first_play_config.{key} 必须为布尔值")
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in {"1", "true", "yes", "on"}:
+                return True
+            if low in {"0", "false", "no", "off"}:
+                return False
+        return bool(out[key])
+
+    def _parse_int(key: str, lo: int, hi: int) -> int:
+        if key not in raw or raw[key] is None:
+            return int(out[key])
+        val = raw[key]
+        if isinstance(val, bool) or (strict and not isinstance(val, int)):
+            if strict:
+                raise ValueError(f"playback_first_play_config.{key} 必须为 {lo}-{hi} 之间的整数")
+            return int(out[key])
+        try:
+            iv = int(val)
+        except (TypeError, ValueError) as exc:
+            if strict:
+                raise ValueError(f"playback_first_play_config.{key} 必须为整数") from exc
+            logger.debug("playback_first_play_config invalid int %s=%r: %s", key, val, exc)
+            return int(out[key])
+        if strict and (iv < lo or iv > hi):
+            raise ValueError(f"playback_first_play_config.{key} 必须在 {lo}-{hi} 之间")
+        return max(lo, min(hi, iv))
+
+    def _parse_float(key: str, lo: float, hi: float) -> float:
+        if key not in raw or raw[key] is None:
+            return float(out[key])
+        val = raw[key]
+        if isinstance(val, bool) or (strict and not isinstance(val, (int, float))):
+            if strict:
+                raise ValueError(f"playback_first_play_config.{key} 必须为 {lo}-{hi} 之间的数值")
+            return float(out[key])
+        try:
+            fv = float(val)
+        except (TypeError, ValueError) as exc:
+            if strict:
+                raise ValueError(f"playback_first_play_config.{key} 必须为数值") from exc
+            logger.debug("playback_first_play_config invalid float %s=%r: %s", key, val, exc)
+            return float(out[key])
+        if not math.isfinite(fv):
+            if strict:
+                raise ValueError(f"playback_first_play_config.{key} 必须为有限数值")
+            return float(out[key])
+        if strict and (fv < lo or fv > hi):
+            raise ValueError(f"playback_first_play_config.{key} 必须在 {lo}-{hi} 之间")
+        return round(max(lo, min(hi, fv)), 2)
+
+    out["mediainfo_preprobe_enabled"] = _parse_bool("mediainfo_preprobe_enabled")
+    out["write_sidecar_json"] = _parse_bool("write_sidecar_json")
+    out["max_changed_strm_trigger"] = _parse_int("max_changed_strm_trigger", 1, 500)
+    out["max_batch_items"] = _parse_int("max_batch_items", 1, 30)
+    out["delay_seconds"] = _parse_float("delay_seconds", 0.0, 120.0)
+    out["interval_115_seconds"] = _parse_float("interval_115_seconds", 3.0, 30.0)
+    out["interval_other_seconds"] = _parse_float("interval_other_seconds", 2.0, 30.0)
+    return out
+
+
+def load_playback_first_play_config(db: Session) -> dict[str, Any]:
+    row = db.execute(
+        select(SystemConfig).where(SystemConfig.config_key == PLAYBACK_FIRST_PLAY_CONFIG_KEY)
+    ).scalar_one_or_none()
+    if row is None or not str(row.config_json or "").strip():
+        return dict(DEFAULT_PLAYBACK_FIRST_PLAY_CONFIG)
+    try:
+        parsed = json.loads(row.config_json)
+    except (TypeError, ValueError) as exc:
+        logger.debug("load_playback_first_play_config invalid json: %s", exc)
+        return dict(DEFAULT_PLAYBACK_FIRST_PLAY_CONFIG)
+    return normalize_playback_first_play_config(parsed, strict=False)
+
+
+def save_playback_first_play_config(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+    current = load_playback_first_play_config(db)
+    merged = {**current, **(payload if isinstance(payload, dict) else {})}
+    normalized = normalize_playback_first_play_config(merged, strict=True)
+    serialized = json.dumps(normalized, ensure_ascii=False)
+    row = db.execute(
+        select(SystemConfig).where(SystemConfig.config_key == PLAYBACK_FIRST_PLAY_CONFIG_KEY)
+    ).scalar_one_or_none()
+    if row is None:
+        db.add(SystemConfig(config_key=PLAYBACK_FIRST_PLAY_CONFIG_KEY, config_json=serialized))
+    else:
+        row.config_json = serialized
+    db.flush()
+    return normalized
+
+
+def _build_media_server_auth_headers(token: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+    tok = str(token or "").strip()
+    headers: dict[str, str] = {}
+    if tok:
+        headers["X-Emby-Token"] = tok
+        headers["Authorization"] = f'MediaBrowser Token="{tok}"'
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def _emby_or_jellyfin_request(
+    method: str,
+    base_url: str,
+    sub_path: str,
+    *,
+    token: str,
+    params: dict[str, Any] | None = None,
+    json_body: Any = None,
+    timeout: tuple[float, float] | float = (8, 15),
+) -> requests.Response:
+    """Emby + Jellyfin 双兼容请求封装：优先请求 `/emby{sub_path}`，遇 404 自动回退 `{sub_path}`，双带鉴权头。"""
+    base = str(base_url or "").strip().rstrip("/")
+    path_part = "/" + str(sub_path or "").strip().lstrip("/")
+    headers = _build_media_server_auth_headers(token)
+
+    candidates: list[str] = []
+    if base.lower().endswith("/emby"):
+        candidates.append(f"{base}{path_part}")
+        stripped = base[:-5].rstrip("/")
+        if stripped:
+            candidates.append(f"{stripped}{path_part}")
+    else:
+        candidates.append(f"{base}/emby{path_part}")
+        candidates.append(f"{base}{path_part}")
+
+    last_resp: requests.Response | None = None
+    verb = str(method or "GET").strip().upper()
+    for idx, full_url in enumerate(candidates):
+        resp = requests.request(
+            verb,
+            full_url,
+            params=params,
+            json=json_body,
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=False,
+        )
+        last_resp = resp
+        if resp.status_code != 404 or idx == len(candidates) - 1:
+            return resp
+    assert last_resp is not None
+    return last_resp
 
 
 def _try_int_pos(val: Any) -> int | None:
@@ -91,11 +272,12 @@ def _emby_items_with_media_sources(url: str, token: str, library_id: str, timeou
 
 
 def _emby_pick_admin_user_id(url: str, token: str, timeout: int) -> str | None:
-    resp = requests.get(
-        f"{url}/emby/Users",
-        headers={"X-Emby-Token": token},
+    resp = _emby_or_jellyfin_request(
+        "GET",
+        url,
+        "/Users",
+        token=token,
         timeout=(min(8, timeout), timeout),
-        allow_redirects=False,
     )
     resp.raise_for_status()
     rows = resp.json()
@@ -121,13 +303,20 @@ def _emby_probe_item_media_sources(
     item_id: str,
     timeout: int,
 ) -> list[dict[str, Any]]:
-    resp = requests.post(
-        f"{url}/emby/Items/{item_id}/PlaybackInfo",
+    resp = _emby_or_jellyfin_request(
+        "POST",
+        url,
+        f"/Items/{item_id}/PlaybackInfo",
+        token=token,
         params={"UserId": user_id},
-        json={"AutoOpenLiveStream": False, "IsPlayback": False},
-        headers={"X-Emby-Token": token},
+        json_body={
+            "AutoOpenLiveStream": False,
+            "IsPlayback": False,
+            "EnableDirectPlay": True,
+            "EnableDirectStream": True,
+            "EnableTranscoding": False,
+        },
         timeout=(min(8, timeout), max(timeout, 25)),
-        allow_redirects=False,
     )
     resp.raise_for_status()
     payload = resp.json() if resp.text else {}
@@ -135,13 +324,14 @@ def _emby_probe_item_media_sources(
     if isinstance(sources, list) and sources:
         return [s for s in sources if isinstance(s, dict)]
 
-    # 部分 Emby 版本 PlaybackInfo 后需回查条目详情取更新后的 MediaSources
-    r2 = requests.get(
-        f"{url}/emby/Users/{user_id}/Items/{item_id}",
+    # 部分 Emby / Jellyfin 版本 PlaybackInfo 后需回查条目详情取更新后的 MediaSources
+    r2 = _emby_or_jellyfin_request(
+        "GET",
+        url,
+        f"/Users/{user_id}/Items/{item_id}",
+        token=token,
         params={"Fields": "MediaSources,MediaStreams"},
-        headers={"X-Emby-Token": token},
         timeout=(min(8, timeout), timeout),
-        allow_redirects=False,
     )
     r2.raise_for_status()
     d2 = r2.json() if r2.text else {}
@@ -365,13 +555,27 @@ def _merge_mediainfo_fields(existing: dict[str, Any] | None, incoming: dict[str,
 
 
 def _atomic_write_json(target_path: Path, payload: dict[str, Any], *, strm_root_resolved: Path) -> None:
+    if len(target_path.name.encode("utf-8")) > _NAME_MAX_BYTES:
+        raise ValueError(f"侧车文件名超过 {_NAME_MAX_BYTES} 字节上限：{target_path.name[:80]}")
     resolved_target = target_path.resolve()
     if not resolved_target.is_relative_to(strm_root_resolved):
         raise ValueError(f"目标路径越界：{target_path}")
-    tmp_path = target_path.with_name(f".{target_path.name}.tmp.{os.getpid()}")
+    tmp_path = target_path.with_name(f".strmtmp.{secrets.token_hex(6)}")
     data = json.dumps(payload, ensure_ascii=False, indent=2)
-    tmp_path.write_text(data, encoding="utf-8")
-    os.replace(tmp_path, target_path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(tmp_path), flags, 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(data)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError as unlink_exc:
+            logger.debug("_atomic_write_json cleanup tmp failed: %s", unlink_exc)
+        raise
 
 
 def sync_mediainfo_from_emby(
@@ -790,4 +994,599 @@ def sync_mediainfo_from_emby(
         "unprobed_samples": unprobed_rels[:10],
         "planned_samples": planned_samples,
         "message": msg,
+    }
+
+
+def _emby_or_jellyfin_libraries(url: str, token: str, timeout: int) -> list[dict[str, Any]]:
+    resp = _emby_or_jellyfin_request(
+        "GET",
+        url,
+        "/Library/VirtualFolders",
+        token=token,
+        timeout=(min(8, timeout), timeout),
+    )
+    resp.raise_for_status()
+    raw = resp.json()
+    rows = raw if isinstance(raw, list) else (raw.get("Items") if isinstance(raw, dict) else [])
+    libs: list[dict[str, Any]] = []
+    for item in rows or []:
+        if not isinstance(item, dict):
+            continue
+        lid = text(item.get("ItemId") or item.get("Id"))
+        if not lid:
+            continue
+        libs.append(
+            {
+                "id": lid,
+                "name": text(item.get("Name")),
+                "locations": [text(p) for p in (item.get("Locations") or []) if text(p)],
+            }
+        )
+    return libs
+
+
+def _detect_strm_drive_key(strm_file: Path) -> str:
+    """读取本地 .strm 首行识别网盘类型（用于 115 >=3s / 其他 >=2s 节奏分档）。"""
+    try:
+        if not strm_file.exists() or not strm_file.is_file():
+            return ""
+        raw = strm_file.read_text(encoding="utf-8", errors="ignore").strip().splitlines()
+        first = raw[0].strip() if raw else ""
+        if not first:
+            return ""
+        low = first.lower()
+        for prefix in ("/dl2/", "/dl/"):
+            idx = low.find(prefix)
+            if idx >= 0:
+                rest = low[idx + len(prefix) :]
+                drive = rest.split("/", 1)[0].strip()
+                if drive:
+                    return drive
+    except OSError as exc:
+        logger.debug("preprobe detect strm drive skipped path=%s err=%s", strm_file, exc)
+    return ""
+
+
+def _collect_changed_strm_rels(
+    strm_root: Path,
+    *,
+    changed_strm_paths: Sequence[str] | None,
+    changed_dirs: Sequence[str] | None,
+    hard_cap: int,
+) -> list[str]:
+    """收集本次变更的相对 .strm 路径，严格限于变更文件或变更父目录（绝不扫描全库）。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    root_resolved = strm_root.resolve()
+    scan_limit = max(1, int(hard_cap)) + 1
+
+    if changed_strm_paths:
+        for raw in changed_strm_paths:
+            rel = str(raw or "").strip().replace("\\", "/").lstrip("/")
+            if not rel or not rel.lower().endswith(".strm"):
+                continue
+            cand = strm_root / rel
+            try:
+                cand_resolved = cand.resolve()
+                if not cand_resolved.is_relative_to(root_resolved):
+                    continue
+                norm_rel = cand_resolved.relative_to(root_resolved).as_posix()
+            except (OSError, ValueError) as exc:
+                logger.debug("preprobe skip invalid strm rel=%s err=%s", rel, exc)
+                continue
+            if norm_rel in seen:
+                continue
+            seen.add(norm_rel)
+            out.append(norm_rel)
+            if len(out) >= scan_limit:
+                return out
+        return out
+
+    if not changed_dirs or not strm_root.exists():
+        return out
+
+    for raw_dir in changed_dirs:
+        rel_dir = str(raw_dir or "").strip().replace("\\", "/").strip("/")
+        target_dir = strm_root if (not rel_dir or rel_dir == ".") else (strm_root / rel_dir)
+        try:
+            resolved_dir = target_dir.resolve()
+            if not resolved_dir.is_relative_to(root_resolved) or not resolved_dir.exists() or not resolved_dir.is_dir():
+                continue
+            for child in sorted(resolved_dir.iterdir(), key=lambda p: p.name.lower()):
+                if not child.is_file() or child.suffix.lower() != ".strm":
+                    continue
+                try:
+                    child_resolved = child.resolve()
+                    if not child_resolved.is_relative_to(root_resolved):
+                        continue
+                    rel = child_resolved.relative_to(root_resolved).as_posix()
+                except (OSError, ValueError) as child_exc:
+                    logger.debug("preprobe skip unsafe strm child=%s err=%s", child, child_exc)
+                    continue
+                if rel in seen:
+                    continue
+                seen.add(rel)
+                out.append(rel)
+                if len(out) >= scan_limit:
+                    return out
+        except OSError as exc:
+            logger.debug("preprobe scan changed_dir=%s skipped: %s", rel_dir, exc)
+    return out
+
+
+def _derive_local_search_terms(changed_rels: list[str], *, max_terms: int = 15) -> list[str]:
+    """M-8: 优先按去重后的剧集/影片父目录生成有界局部搜索词，再补充文件 stem，避免多剧批次被单剧集名挤占配额。"""
+    dir_terms: list[str] = []
+    stem_terms: list[str] = []
+    seen_dirs: set[str] = set()
+    seen_stems: set[str] = set()
+
+    for rel in changed_rels:
+        parts = [p for p in rel.split("/") if p]
+        if not parts:
+            continue
+        if len(parts) >= 2:
+            parent = parts[-2]
+            show_or_movie_dir = parts[-3] if (_GENERIC_SEASON_DIR_RE.match(parent) and len(parts) >= 3) else parent
+            cleaned_dir = show_or_movie_dir.strip()
+            if cleaned_dir and not _GENERIC_SEASON_DIR_RE.match(cleaned_dir):
+                low_d = cleaned_dir.lower()
+                if low_d not in seen_dirs:
+                    seen_dirs.add(low_d)
+                    dir_terms.append(cleaned_dir)
+        stem = Path(parts[-1]).stem.strip()
+        if stem:
+            low_s = stem.lower()
+            if low_s not in seen_stems:
+                seen_stems.add(low_s)
+                stem_terms.append(stem)
+
+    terms: list[str] = []
+    seen_all: set[str] = set()
+    for cand in (*dir_terms, *stem_terms):
+        low = cand.lower()
+        if low in seen_all:
+            continue
+        seen_all.add(low)
+        terms.append(cand)
+        if len(terms) >= max_terms:
+            break
+    return terms
+
+
+def _is_safe_full_rel_suffix(rel: str) -> bool:
+    """判断相对路径是否自带剧名/影片目录上下文（拒绝裸文件名或仅 Season XX/S01E01.strm 退化匹配）。"""
+    parts = [p for p in str(rel or "").split("/") if p]
+    if len(parts) >= 3:
+        return True
+    if len(parts) == 2:
+        return not bool(_GENERIC_SEASON_DIR_RE.match(parts[0]))
+    return False
+
+
+def _match_emby_path_to_changed_strm_strict(
+    emby_path: str,
+    locs: list[str],
+    rel_set: set[str],
+) -> str | None:
+    """M-8: 增量预探测严格路径匹配，彻底阻断跨剧 Season XX/S01E01.strm 或裸文件名侧车投毒。"""
+    norm = str(emby_path or "").replace("\\", "/")
+    if not norm.lower().endswith(".strm"):
+        return None
+    rel_lower_map: dict[str, list[str]] = defaultdict(list)
+    for rel in rel_set:
+        rel_lower_map[rel.lower()].append(rel)
+
+    # 1) 去除 Emby/Jellyfin 媒体库根路径前缀后精确命中 rel_set
+    sorted_locs = sorted(
+        (str(loc or "").replace("\\", "/").rstrip("/") for loc in locs if str(loc or "").strip()),
+        key=len,
+        reverse=True,
+    )
+    for loc_norm in sorted_locs:
+        if loc_norm and norm.startswith(loc_norm + "/"):
+            rel = norm[len(loc_norm) + 1 :]
+            if rel in rel_set:
+                return rel
+            ci_hits = rel_lower_map.get(rel.lower()) or []
+            if len(ci_hits) == 1:
+                return ci_hits[0]
+
+    # 2) 容器挂载前缀不同时，仅允许完整匹配含剧名/影片目录在内的 rel 路径段（严禁退化到 basename_idx / parent_name_idx）
+    norm_low = norm.lower()
+    matched_cands: list[str] = []
+    for rel in rel_set:
+        if not _is_safe_full_rel_suffix(rel):
+            continue
+        rel_low = rel.lower()
+        if norm_low == rel_low or norm_low.endswith("/" + rel_low):
+            matched_cands.append(rel)
+    if len(matched_cands) == 1:
+        return matched_cands[0]
+    if len(matched_cands) > 1:
+        # 最长完整路径段优先，且要求唯一最长
+        matched_cands.sort(key=len, reverse=True)
+        if len(matched_cands[0]) > len(matched_cands[1]):
+            return matched_cands[0]
+    return None
+
+
+def _find_emby_items_locally(
+    url: str,
+    token: str,
+    *,
+    changed_rels: list[str],
+    locations: list[str],
+    timeout: int,
+    max_queries: int = 15,
+) -> list[tuple[str, dict[str, Any]]]:
+    """按变更父目录局部查询 Emby/Jellyfin 条目（严禁全库分页拉取 2 万条；严禁退化到 Season/basename 跨剧投毒）。"""
+    rel_set = set(changed_rels)
+    matched: list[tuple[str, dict[str, Any]]] = []
+    matched_rels: set[str] = set()
+    terms = _derive_local_search_terms(changed_rels, max_terms=max_queries)
+
+    for term in terms:
+        if len(matched_rels) >= len(rel_set):
+            break
+        resp = _emby_or_jellyfin_request(
+            "GET",
+            url,
+            "/Items",
+            token=token,
+            params={
+                "Recursive": "true",
+                "IncludeItemTypes": _ITEM_TYPES,
+                "Fields": "Path,MediaSources,MediaStreams",
+                "EnableImages": "false",
+                "SortBy": "DateCreated",
+                "SortOrder": "Descending",
+                "SearchTerm": term,
+                "Limit": 60,
+            },
+            timeout=(min(8, timeout), timeout),
+        )
+        resp.raise_for_status()
+        raw = resp.json() if resp.text else {}
+        rows = raw.get("Items") if isinstance(raw, dict) else []
+        for item in rows or []:
+            if not isinstance(item, dict):
+                continue
+            emby_path = text(item.get("Path"))
+            if not emby_path:
+                continue
+            rel = _match_emby_path_to_changed_strm_strict(emby_path, locations, rel_set)
+            if not rel or rel in matched_rels:
+                continue
+            matched_rels.add(rel)
+            matched.append((rel, item))
+    return matched
+
+
+def preprobe_recent_strm_items(
+    db: Session | None,
+    *,
+    changed_strm_paths: Sequence[str] | None = None,
+    changed_dirs: Sequence[str] | None = None,
+    changed_count: int | None = None,
+    strm_root_dir: str | None = None,
+    trigger: str = "post_ingest",
+    timeout: int = 15,
+    session_bind: Any = None,
+    config_override: dict[str, Any] | None = None,
+    skip_delay: bool | None = None,
+    skip_sleep: bool | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """v2.60.0 Stage 2: STRM 入库后自动增量 MediaInfo 预探测（Emby + Jellyfin 双兼容，支持 cancel_event 0ms 取消）。"""
+    from app.db.session import session_scope
+    from app.extensions.runtime.drive_op import PRIORITY_BACKGROUND, drive_op_priority
+
+    def _read_db_snapshot(sess: Session) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
+        p_cfg = (
+            normalize_playback_first_play_config(config_override, strict=False)
+            if isinstance(config_override, dict)
+            else load_playback_first_play_config(sess)
+        )
+        strm_cfg = load_effective_strm_config(sess)
+        eff_root = str(strm_root_dir or strm_cfg.get("strm_root_dir") or "/strm").strip() or "/strm"
+        rows = list(
+            sess.execute(
+                select(ExternalMediaTarget).where(
+                    ExternalMediaTarget.enabled.is_(True),
+                    ExternalMediaTarget.kind.in_(("emby", "jellyfin")),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        t_snap = [
+            {
+                "id": int(t.id),
+                "kind": str(t.kind or "emby").strip().lower(),
+                "name": text(t.name) or f"{t.kind}-{t.id}",
+                "url": text(t.url).rstrip("/"),
+                "token": text(t.token),
+            }
+            for t in rows
+        ]
+        return p_cfg, eff_root, t_snap
+
+    if db is not None:
+        cfg, eff_root_str, targets_snap = _read_db_snapshot(db)
+        try:
+            db.commit()
+        except Exception as exc:
+            logger.debug("preprobe_recent_strm_items pre-net commit skipped: %s", mask_secrets(str(exc)))
+    elif session_bind is not None:
+        with Session(session_bind) as tmp_db:
+            cfg, eff_root_str, targets_snap = _read_db_snapshot(tmp_db)
+    else:
+        with session_scope(auto_commit=False) as tmp_db:
+            cfg, eff_root_str, targets_snap = _read_db_snapshot(tmp_db)
+
+    if not cfg.get("mediainfo_preprobe_enabled", True):
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "disabled",
+            "probed": 0,
+            "probed_success": 0,
+            "sidecars_written": 0,
+            "targets": [],
+        }
+
+    if not targets_snap:
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "no_media_target",
+            "probed": 0,
+            "probed_success": 0,
+            "sidecars_written": 0,
+            "targets": [],
+        }
+
+    max_trigger = max(1, int(cfg.get("max_changed_strm_trigger") or 50))
+    max_batch = max(1, min(30, int(cfg.get("max_batch_items") or 15)))
+    raw_delay = cfg.get("delay_seconds")
+    delay_sec = max(0.0, float(10.0 if raw_delay is None else raw_delay))
+    raw_i115 = cfg.get("interval_115_seconds")
+    interval_115 = max(3.0, float(3.0 if raw_i115 is None else raw_i115))
+    raw_iother = cfg.get("interval_other_seconds")
+    interval_other = max(2.0, float(2.0 if raw_iother is None else raw_iother))
+    write_sidecar = bool(cfg.get("write_sidecar_json", True))
+
+    strm_root = Path(eff_root_str)
+    strm_root_resolved = strm_root.resolve()
+    candidate_rels = _collect_changed_strm_rels(
+        strm_root,
+        changed_strm_paths=changed_strm_paths,
+        changed_dirs=changed_dirs,
+        hard_cap=max_trigger,
+    )
+    eff_changed_count = max(int(changed_count or 0), len(candidate_rels))
+    if eff_changed_count <= 0 or not candidate_rels:
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "no_changed_strm",
+            "probed": 0,
+            "probed_success": 0,
+            "sidecars_written": 0,
+            "targets": [],
+        }
+    if eff_changed_count > max_trigger:
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "too_many_changed_strm",
+            "changed_count": eff_changed_count,
+            "max_changed_strm_trigger": max_trigger,
+            "probed": 0,
+            "probed_success": 0,
+            "sidecars_written": 0,
+            "targets": [],
+        }
+
+    batch_rels = candidate_rels[:max_batch]
+    in_testing = os.getenv("XXM_TESTING") == "1"
+    eff_skip_delay = in_testing if skip_delay is None else bool(skip_delay)
+    eff_skip_sleep = in_testing if skip_sleep is None else bool(skip_sleep)
+
+    if delay_sec > 0 and not eff_skip_delay:
+        if cancel_event is not None:
+            if cancel_event.wait(delay_sec):
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": "cancelled",
+                    "probed": 0,
+                    "probed_success": 0,
+                    "sidecars_written": 0,
+                    "targets": [],
+                }
+        else:
+            time.sleep(delay_sec)
+
+    if cancel_event is not None and cancel_event.is_set():
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "cancelled",
+            "probed": 0,
+            "probed_success": 0,
+            "sidecars_written": 0,
+            "targets": [],
+        }
+
+    probed_total = 0
+    probed_success = 0
+    sidecars_written = 0
+    target_reports: list[dict[str, Any]] = []
+    synced_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    cancelled_midway = False
+
+    with _PREPROBE_LOCK:
+        with drive_op_priority(PRIORITY_BACKGROUND):
+            for tgt in targets_snap:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled_midway = True
+                    break
+                t_rep: dict[str, Any] = {
+                    "target_id": tgt["id"],
+                    "kind": tgt["kind"],
+                    "name": tgt["name"],
+                    "ok": True,
+                    "matched": 0,
+                    "probed": 0,
+                    "probed_success": 0,
+                    "sidecars_written": 0,
+                    "message": "",
+                }
+                url = tgt["url"]
+                token = tgt["token"]
+                if not url or not token:
+                    t_rep.update({"ok": False, "message": "缺少媒体库地址或 API Token"})
+                    target_reports.append(t_rep)
+                    continue
+
+                try:
+                    validate_outbound_url(url)
+                    libs = _emby_or_jellyfin_libraries(url, token, timeout)
+                    locs: list[str] = []
+                    for lib in libs:
+                        for loc in lib.get("locations") or []:
+                            cleaned = str(loc or "").rstrip("/")
+                            if cleaned and cleaned not in locs:
+                                locs.append(cleaned)
+                    matched_items = _find_emby_items_locally(
+                        url,
+                        token,
+                        changed_rels=batch_rels,
+                        locations=locs,
+                        timeout=timeout,
+                        max_queries=max_batch,
+                    )
+                except Exception as exc:
+                    t_rep.update({"ok": False, "message": f"局部检索失败：{mask_secrets(str(exc))[:140]}"})
+                    target_reports.append(t_rep)
+                    continue
+
+                t_rep["matched"] = len(matched_items)
+                admin_uid: str | None = None
+                admin_loaded = False
+
+                for rel, item in matched_items:
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled_midway = True
+                        break
+                    # M-8: 每个媒体库 target 独立按 max_batch 计数，避免首个 target 耗尽配额饿死第二个 target
+                    if t_rep["probed"] >= max_batch:
+                        break
+                    item_id = text(item.get("Id"))
+                    if not item_id:
+                        continue
+
+                    mi = _extract_emby_mediainfo(item)
+                    needs_probe = mi is None or not (_try_float_pos(mi.get("bit_rate")) or 0)
+                    strm_file = strm_root / rel
+
+                    if needs_probe:
+                        if not admin_loaded:
+                            admin_loaded = True
+                            try:
+                                admin_uid = _emby_pick_admin_user_id(url, token, timeout)
+                            except Exception as exc:
+                                logger.debug("preprobe pick user failed target=%s err=%s", tgt["name"], mask_secrets(str(exc)))
+                                admin_uid = None
+                        if not admin_uid:
+                            continue
+
+                        drive_key = _detect_strm_drive_key(strm_file)
+                        step_interval = interval_115 if drive_key == "115" else interval_other
+                        if t_rep["probed"] > 0 and not eff_skip_sleep:
+                            if cancel_event is not None:
+                                if cancel_event.wait(step_interval):
+                                    cancelled_midway = True
+                                    break
+                            else:
+                                time.sleep(step_interval)
+
+                        probed_total += 1
+                        t_rep["probed"] += 1
+                        try:
+                            probed_sources = _emby_probe_item_media_sources(url, token, admin_uid, item_id, timeout)
+                            probed_mi = _extract_emby_mediainfo(item, media_sources_override=probed_sources)
+                            if probed_mi is not None:
+                                mi = probed_mi
+                                probed_success += 1
+                                t_rep["probed_success"] += 1
+                        except Exception as exc:
+                            logger.debug("preprobe PlaybackInfo failed target=%s item=%s err=%s", tgt["name"], item_id, mask_secrets(str(exc)))
+                            continue
+
+                    if write_sidecar and mi is not None and strm_file.exists():
+                        sidecar_path = strm_file.with_name(f"{strm_file.stem}-mediainfo.json")
+                        if len(sidecar_path.name.encode("utf-8")) > _NAME_MAX_BYTES:
+                            logger.debug("preprobe sidecar name exceeds %d bytes, skipped: %s", _NAME_MAX_BYTES, sidecar_path.name[:80])
+                            continue
+                        existing_dict: dict[str, Any] | None = None
+                        existing_complete = False
+                        if sidecar_path.exists():
+                            existing_dict, existing_complete = _inspect_existing_sidecar(sidecar_path)
+                        if not existing_complete:
+                            mi["target_name"] = tgt["name"]
+                            mi["item_id"] = item_id
+                            mi["synced_at"] = synced_at
+                            if existing_dict is not None:
+                                final_payload, filled = _merge_mediainfo_fields(existing_dict, mi)
+                                should_write = bool(filled)
+                            else:
+                                final_payload = mi
+                                should_write = True
+                            if should_write:
+                                try:
+                                    _atomic_write_json(sidecar_path, final_payload, strm_root_resolved=strm_root_resolved)
+                                    sidecars_written += 1
+                                    t_rep["sidecars_written"] += 1
+                                except Exception as exc:
+                                    logger.debug("preprobe write sidecar skipped path=%s err=%s", sidecar_path, mask_secrets(str(exc)))
+
+                t_rep["message"] = (
+                    f"局部匹配 {t_rep['matched']} 项，预探测 {t_rep['probed_success']}/{t_rep['probed']} 项，"
+                    f"落盘侧车 {t_rep['sidecars_written']} 项"
+                )
+                target_reports.append(t_rep)
+
+    if cancelled_midway and not target_reports:
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "cancelled",
+            "probed": probed_total,
+            "probed_success": probed_success,
+            "sidecars_written": sidecars_written,
+            "targets": target_reports,
+        }
+
+    any_ok = any(bool(t.get("ok")) for t in target_reports)
+    if not any_ok:
+        err_msgs = [str(t.get("message") or "").strip() for t in target_reports if not t.get("ok") and str(t.get("message") or "").strip()]
+        top_message = "；".join(err_msgs[:3]) or "全部媒体库 MediaInfo 预探测失败"
+    else:
+        top_message = f"完成 {probed_success}/{probed_total} 项预探测，落盘侧车 {sidecars_written} 项"
+
+    return {
+        "ok": any_ok,
+        "skipped": False,
+        "reason": "cancelled" if cancelled_midway else "",
+        "message": top_message,
+        "trigger": trigger,
+        "total_candidates": len(candidate_rels),
+        "batch_limit": max_batch,
+        "probed": probed_total,
+        "probed_success": probed_success,
+        "sidecars_written": sidecars_written,
+        "targets": target_reports,
     }

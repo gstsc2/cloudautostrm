@@ -308,17 +308,90 @@ def _compute_link_expires_at(url: str, ttl_seconds: float, *, now_ts: float | No
     return ttl_exp
 
 
+_HEAD_META_LOCK = threading.Lock()
+_HEAD_META_CACHE: OrderedDict[tuple[str, str], tuple[float, int, str]] = OrderedDict()
+_HEAD_META_CACHE_MAX = 4096
+_HEAD_META_CACHE_TTL = 600.0
+
+
+def clear_head_meta_cache() -> None:
+    with _HEAD_META_LOCK:
+        _HEAD_META_CACHE.clear()
+
+
+def build_rfc5987_content_disposition(filename: str | None) -> str:
+    """构造安全 RFC 5987 Content-Disposition（ASCII 回退 + UTF-8 filename*），阻断 CRLF/引号头注入。"""
+    from urllib.parse import quote
+
+    raw = str(filename or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
+    cleaned = "".join(ch for ch in raw if ord(ch) >= 0x20 and ch not in ('"', "\r", "\n")).strip()
+    if not cleaned:
+        cleaned = "video"
+    dot = cleaned.rfind(".")
+    if dot > 0:
+        raw_stem, raw_ext = cleaned[:dot], cleaned[dot:]
+    else:
+        raw_stem, raw_ext = cleaned, ""
+    ascii_stem = "".join(
+        ch if (32 <= ord(ch) < 127 and ch not in ('"', "\\", ";")) else "_"
+        for ch in raw_stem
+    ).strip("_ .")
+    ascii_ext = (
+        raw_ext
+        if (raw_ext and all(32 <= ord(c) < 127 and c not in ('"', "\\", ";") for c in raw_ext))
+        else ""
+    )
+    if not ascii_stem:
+        ascii_stem = "video"
+    ascii_fallback = f"{ascii_stem}{ascii_ext}"
+    encoded = quote(cleaned, safe="")
+    return f'inline; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
+
+
+_HEAD_META_FORBIDDEN_CT = frozenset({"application/json", "application/xml", "text/xml", "application/xhtml+xml"})
+
+
 def probe_redirect_head_meta(
     url: str,
     *,
     cached_size: int = 0,
     clean_path: str = "",
     user_agent: str = "",
+    drive_key: str = "",
+    fid: str = "",
 ) -> tuple[int | None, str]:
-    """D-3 / M-14: 真 302 驱动收到 HEAD 时在服务端手动逐跳 SSRF 校验并探测 Content-Length / Content-Type。"""
+    """D-3 / M-14 / v2.60.0: 真 302 驱动收到 HEAD 时在服务端手动逐跳 SSRF 校验并探测 Content-Length / Content-Type，
+    命中带界进程缓存 `(drive_key, fid_or_path) -> (total_size, content_type)` 时零额外上游请求。
+    """
     content_type = guess_media_content_type(clean_path)
     if int(cached_size or 0) > 0:
         return int(cached_size), content_type
+    dk = str(drive_key or "").strip().lower()
+    fid_clean = str(fid or "").strip()
+    if fid_clean.lower() == "unknown":
+        fid_clean = ""
+    fid_or_path = fid_clean or str(clean_path or "").strip()
+    cache_key = (dk, fid_or_path) if (dk or fid_or_path) else None
+    now_m = time.monotonic()
+    if cache_key is not None:
+        with _HEAD_META_LOCK:
+            ent = _HEAD_META_CACHE.get(cache_key)
+            if ent is not None:
+                exp_m, c_size, c_ct = ent
+                if now_m < exp_m and c_size > 0:
+                    _HEAD_META_CACHE.move_to_end(cache_key)
+                    return c_size, c_ct
+                _HEAD_META_CACHE.pop(cache_key, None)
+
+    def _remember(total_val: int, ct_val: str) -> tuple[int, str]:
+        if cache_key is not None and total_val > 0:
+            with _HEAD_META_LOCK:
+                _HEAD_META_CACHE[cache_key] = (time.monotonic() + _HEAD_META_CACHE_TTL, int(total_val), ct_val)
+                _HEAD_META_CACHE.move_to_end(cache_key)
+                while len(_HEAD_META_CACHE) > _HEAD_META_CACHE_MAX:
+                    _HEAD_META_CACHE.popitem(last=False)
+        return int(total_val), ct_val
+
     base_headers: dict[str, str] = {"Range": "bytes=0-0"}
     if user_agent:
         base_headers["User-Agent"] = user_agent
@@ -364,19 +437,24 @@ def probe_redirect_head_meta(
                     return None, content_type
                 cur_url = urljoin(cur_url, loc)
                 continue
+            if status_code not in (200, 206):
+                break
             ct = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip()
-            if ct and ct != "application/octet-stream":
+            ct_low = ct.lower()
+            if ct_low and (ct_low.startswith("text/") or ct_low in _HEAD_META_FORBIDDEN_CT):
+                break
+            if ct and ct_low != "application/octet-stream":
                 content_type = ct
             cr = str(resp.headers.get("Content-Range") or "").strip()
             m = _CONTENT_RANGE_TOTAL_RE.search(cr)
             if m:
                 total = int(m.group(1))
                 if total > 0:
-                    return total, content_type
+                    return _remember(total, content_type)
             if status_code == 200:
                 cl = str(resp.headers.get("Content-Length") or "").strip()
                 if cl.isdigit() and int(cl) > 0:
-                    return int(cl), content_type
+                    return _remember(int(cl), content_type)
             break
     except Exception as exc:
         logger.debug("dl2 head fallback range probe failed: %s", f"{type(exc).__name__}: {exc}")

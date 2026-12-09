@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.deps.long_task import long_task
-from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.deps import CurrentUser, get_current_user, require_permissions, require_permissions_scoped
 from app.core.net_safety import get_client_ip
 from app.core.errors import bad_request, unauthorized
 from app.core.permissions import DRIVE_ACCOUNT_WRITE, TASK_READ, TASK_WRITE
@@ -74,7 +74,7 @@ from app.services.dl302_strm import (
     submit_strm_sync_job,
 )
 from app.services.dl302_settings import get_or_create_dl302_setting, list_supported_dl302_drivers, load_dl302_config, update_dl302_setting
-from app.thirdparty.dl302_grpc_client import reload_dl302
+from app.thirdparty.dl302_grpc_client import reload_dl302  # noqa: F401
 
 
 router = APIRouter()
@@ -140,11 +140,9 @@ def patch_dl302_config(
     )
     db.commit()
     db.refresh(item)
-    ok, msg = reload_dl302()
-    if not ok:
-        logger.warning("dl302 reload failed after config update: %s", msg)
     from app.services.playback_sync import notify_playback_sync
 
+    # M-2: 统一由 notify_playback_sync 负责热重载反代（避免单进程模式与 reload_dl302 重复停启 :8097）
     notify_playback_sync(
         reload_reverse_proxy=True,
         clear_dl2_cache=("dl2_url_token" in payload.model_fields_set),
@@ -371,6 +369,7 @@ class DL302StrmSyncIn(BaseModel):
     request_interval_sec: float | None = Field(default=None, ge=0.2, le=30.0)
     max_concurrency: int | None = Field(default=None, ge=1, le=4)
     skip_static_if_cached: bool | None = None
+    force_empty_overwrite: bool = False
 
 
 @router.get("/strm/prefix-audit", dependencies=[Depends(require_permissions(TASK_READ))])
@@ -693,15 +692,33 @@ def post_dl302_strm_reconcile(
     return res
 
 
-@router.get("/reconcile/three-way", dependencies=[Depends(require_permissions(TASK_READ))])
+def _run_reconcile_with_optional_override(request: Request, *, sample_limit: int) -> dict:
+    """F-M12: 生产环境零长 DB 会话执行三方对账；若测试显式 override get_db 则透传测试会话。"""
+    from app.services.three_way_reconcile import build_three_way_reconcile
+
+    overrides = getattr(getattr(request, "app", None), "dependency_overrides", None) or {}
+    override_fn = overrides.get(get_db)
+    if callable(override_fn):
+        res = override_fn()
+        if hasattr(res, "__next__"):
+            test_db = next(res)
+            try:
+                return build_three_way_reconcile(test_db, sample_limit=sample_limit)
+            finally:
+                next(res, None)
+        return build_three_way_reconcile(res, sample_limit=sample_limit)
+    return build_three_way_reconcile(None, sample_limit=sample_limit)
+
+
+@router.get("/reconcile/three-way", dependencies=[Depends(require_permissions_scoped(TASK_READ))])
 def get_dl302_three_way_reconcile(
+    request: Request,
     sample_limit: int = Query(80, ge=10, le=5000),
     limit: int | None = Query(None, ge=10, le=5000),
     include_drive_scan: bool = Query(False),
     job_id: str | None = Query(None),
-    db: Session = Depends(get_db),
 ):
-    """v2.9.0 / F-070: 三方差集只读对账。
+    """v2.9.0 / F-070 / F-M12: 三方差集只读对账（短会话解耦，磁盘遍历零持 DB 连接）。
     - 默认（include_drive_scan=false）：保持同步快速返回（缓存 ↔ STRM ↔ 外部媒体库，<1s）。
     - include_drive_scan=true：启动后台网盘实时列举任务并立即 HTTP 202 返回 job_id。
     - 传 job_id：查询指定后台对账任务的进度与报告。
@@ -709,7 +726,6 @@ def get_dl302_three_way_reconcile(
     from fastapi.responses import JSONResponse
     from app.core.errors import not_found
     from app.services.three_way_reconcile import (
-        build_three_way_reconcile,
         get_three_way_reconcile_job,
         start_three_way_drive_scan_job,
     )
@@ -723,10 +739,10 @@ def get_dl302_three_way_reconcile(
     if include_drive_scan:
         queued = start_three_way_drive_scan_job(limit=effective_limit)
         return JSONResponse(status_code=202, content=queued)
-    return build_three_way_reconcile(db, sample_limit=effective_limit)
+    return _run_reconcile_with_optional_override(request, sample_limit=effective_limit)
 
 
-@router.get("/reconcile/jobs/{job_id}", dependencies=[Depends(require_permissions(TASK_READ))])
+@router.get("/reconcile/jobs/{job_id}", dependencies=[Depends(require_permissions_scoped(TASK_READ))])
 def get_dl302_reconcile_job(job_id: str):
     """F-070: 查询后台网盘实时三方对账任务进度与结果。"""
     from app.core.errors import not_found
@@ -738,20 +754,19 @@ def get_dl302_reconcile_job(job_id: str):
     return job
 
 
-@router.get("/reconcile/export", dependencies=[Depends(require_permissions(TASK_READ))])
+@router.get("/reconcile/export", dependencies=[Depends(require_permissions_scoped(TASK_READ))])
 def export_dl302_reconcile_report(
+    request: Request,
     format: str = Query("csv", pattern="^(csv|json)$"),
     include_drive_scan: bool = Query(False),
     job_id: str | None = Query(None),
-    db: Session = Depends(get_db),
 ):
-    """F-070: 导出三方差集对账报告（CSV UTF-8 BOM / JSON 附件下载）。"""
+    """F-070 / F-M12: 导出三方差集对账报告（CSV UTF-8 BOM / JSON 附件下载，零长 DB 会话）。"""
     import json as _json
     from datetime import datetime, timezone
     from fastapi.responses import Response
     from app.core.errors import not_found
     from app.services.three_way_reconcile import (
-        build_three_way_reconcile,
         export_three_way_reconcile_csv,
         get_latest_drive_scan_report,
         get_three_way_reconcile_job,
@@ -766,9 +781,9 @@ def export_dl302_reconcile_report(
     elif include_drive_scan:
         report = get_latest_drive_scan_report()
         if report is None:
-            report = build_three_way_reconcile(db, sample_limit=5000)
+            report = _run_reconcile_with_optional_override(request, sample_limit=5000)
     else:
-        report = build_three_way_reconcile(db, sample_limit=5000)
+        report = _run_reconcile_with_optional_override(request, sample_limit=5000)
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     if format == "json":
@@ -837,6 +852,7 @@ def post_dl302_strm_sync(
         request_interval_sec=body.request_interval_sec,
         max_concurrency=body.max_concurrency,
         skip_static_if_cached=body.skip_static_if_cached,
+        force_empty_overwrite=bool(body.force_empty_overwrite),
         trigger="manual",
     )
     audit.write_audit_log(
@@ -875,6 +891,7 @@ def post_dl302_strm_sync_job(
         request_interval_sec=body.request_interval_sec,
         max_concurrency=body.max_concurrency,
         skip_static_if_cached=body.skip_static_if_cached,
+        force_empty_overwrite=bool(body.force_empty_overwrite),
         trigger="manual",
     )
     audit.write_audit_log(

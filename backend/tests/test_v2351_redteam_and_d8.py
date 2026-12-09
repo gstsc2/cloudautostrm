@@ -268,5 +268,5 @@ def test_p2_dl2_endpoint_offloads_resolve_via_to_thread_without_shadowing(monkey
     )
     assert called["in_thread"] is True
     assert called["fresh_resolve"] is True
-    assert resp.status_code == 307
+    assert resp.status_code == 302
     assert resp.headers["location"] == "https://cdn.example/video.mkv"

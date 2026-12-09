@@ -33,7 +33,12 @@ from app.services import audit
 from app.services.drama_linked_pipeline import run_drama_linked_pipeline
 from app.services.drama_update_progress import maybe_auto_delete_completed_drama_task
 from app.services.notifications.sender import send_runtime_async
-from app.services.notifications.task_notify import DRAMA_NOTIFY_TITLE, build_task_section
+from app.services.notifications.task_notify import (
+    DRAMA_NOTIFY_TITLE,
+    build_quality_sections,
+    build_task_quality_tg_reply_markup,
+    build_task_section,
+)
 from app.services.sync_task_triggers import (
     should_trigger_linked_sync_for_drama_execution,
     trigger_sync_tasks_by_sync_uids,
@@ -389,11 +394,19 @@ def run_single_task(
                 section, should_notify = build_task_section(task, execution)
                 saved_cnt = int(getattr(execution, "saved_count", 0) or 0)
                 ex_status = str(getattr(execution, "status", "") or "success").lower()
-                if should_notify and (saved_cnt > 0 or ex_status != "success"):
-                    ev_key = "drama_saved" if (ex_status == "success" and saved_cnt > 0) else "task_partial"
+                quality_waiting_cnt = int(getattr(execution, "_quality_waiting_count", 0) or 0)
+                tg_markup = build_task_quality_tg_reply_markup(task, execution)
+                if should_notify and (saved_cnt > 0 or ex_status != "success" or quality_waiting_cnt > 0):
+                    ev_key = (
+                        "drama_saved"
+                        if (ex_status == "success" and saved_cnt > 0)
+                        else (None if (ex_status == "success" and quality_waiting_cnt > 0) else "task_partial")
+                    )
                     tname = str(getattr(task, "taskname", "") or "")
                     mt_val = str(getattr(task, "tmdb_media_type", "") or "").lower()
                     mt_lbl = "电影" if mt_val == "movie" else ("剧集" if mt_val == "tv" else "追剧")
+                    upgrade_sec, waiting_sec = build_quality_sections(task, execution)
+                    file_preview = _append_quality_sections_to_preview(section[:260], upgrade_sec, waiting_sec)
                     send_runtime_async(
                         DRAMA_NOTIFY_TITLE,
                         section,
@@ -411,10 +424,11 @@ def run_single_task(
                             "account": str(getattr(task, "account_name", "") or ""),
                             "storage_label": str(getattr(task, "account_name", "") or "云盘"),
                             "save_path": str(getattr(task, "savepath", "") or ""),
-                            "file_list_preview": section[:260],
+                            "file_list_preview": file_preview,
                         },
                         bind=bind_engine or adb.get_bind(),
                         job_name=f"追剧通知:{tname[:24]}",
+                        tg_reply_markup=tg_markup,
                     )
             except Exception as notify_exc:
                 logger.debug("manual task run notify skipped: %s", notify_exc)
@@ -483,6 +497,19 @@ def run_single_task(
     return execution_out(execution)
 
 
+def _append_quality_sections_to_preview(base_preview: str, upgrade_section: str, waiting_section: str) -> str:
+    """将完整的洗版升级与等待高画质明细追加到 file_list_preview，避免被前缀截断或模板丢弃。"""
+    parts: list[str] = []
+    base = str(base_preview or "").strip()
+    if base:
+        parts.append(base)
+    if upgrade_section and upgrade_section not in base:
+        parts.append(upgrade_section)
+    if waiting_section and waiting_section not in base:
+        parts.append(waiting_section)
+    return "\n".join(parts)
+
+
 def _send_drama_run_notification(db: Session, task: Any, execution: Any) -> None:
     """v2.41.4: 统一追剧执行（同步/流式/运行一次）富文本通知，透出片名、新增文件与转存/入库状态。"""
     from app.services.dl302_strm import is_staging_path
@@ -492,9 +519,15 @@ def _send_drama_run_notification(db: Session, task: Any, execution: Any) -> None
     ex_status = str(getattr(execution, "status", "") or "success").lower()
     new_files = extract_root_new_files(getattr(execution, "tree_summary", None))
     saved_cnt = max(int(getattr(execution, "saved_count", 0) or 0), len(new_files))
-    if not should_notify or (saved_cnt <= 0 and ex_status == "success"):
+    quality_waiting_cnt = int(getattr(execution, "_quality_waiting_count", 0) or 0)
+    tg_markup = build_task_quality_tg_reply_markup(task, execution)
+    if not should_notify or (saved_cnt <= 0 and ex_status == "success" and quality_waiting_cnt <= 0):
         return
-    ev_key = "drama_saved" if (ex_status == "success" and saved_cnt > 0) else "task_partial"
+    ev_key = (
+        "drama_saved"
+        if (ex_status == "success" and saved_cnt > 0)
+        else (None if (ex_status == "success" and quality_waiting_cnt > 0) else "task_partial")
+    )
     tname = str(getattr(task, "taskname", "") or "")
     mt_val = str(getattr(task, "tmdb_media_type", "") or "").lower()
     mt_lbl = "电影" if mt_val == "movie" else ("剧集" if mt_val == "tv" else "追剧")
@@ -505,6 +538,8 @@ def _send_drama_run_notification(db: Session, task: Any, execution: Any) -> None
         preview_lines = f"{preview_lines}\n状态：{ingest_note}"
     else:
         preview_lines = f"{section[:220]}\n状态：{ingest_note}"
+    upgrade_sec, waiting_sec = build_quality_sections(task, execution)
+    preview_lines = _append_quality_sections_to_preview(preview_lines, upgrade_sec, waiting_sec)
     send_runtime_async(
         DRAMA_NOTIFY_TITLE,
         section,
@@ -526,6 +561,7 @@ def _send_drama_run_notification(db: Session, task: Any, execution: Any) -> None
         },
         bind=db.get_bind(),
         job_name=f"追剧通知:{tname[:24]}",
+        tg_reply_markup=tg_markup,
     )
 
 

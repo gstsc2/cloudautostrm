@@ -98,41 +98,51 @@ class Cloud115LifeRealtimeDaemon:
         self._wake_event.set()
 
     def _load_realtime_accounts(self) -> list[dict[str, Any]]:
-        from app.db.session import SessionLocal
+        from sqlalchemy.exc import OperationalError
+        from app.db.session import SessionLocal, is_lock_error
         from app.services import quota_scheduler
 
-        items: list[dict[str, Any]] = []
-        with SessionLocal() as db:
-            if quota_scheduler.is_scheduler_paused(db):
-                return []
-            rows = db.scalars(
-                select(DriveAccount).where(
-                    DriveAccount.enabled.is_(True),
-                    DriveAccount.drive_type == "115",
-                )
-            ).all()
-            for acc in rows:
-                cfg = AdapterRegistry.parse_config_json(acc.drive_type, acc.config_json, acc.cookie)
-                if not _parse_bool_flag(cfg.get("life_realtime_enabled"), default=False):
-                    continue
-                if not _has_real_115_web_cookie(cfg, acc.cookie):
-                    continue
-                raw_ck = str(cfg.get("cookie") or acc.cookie or "").strip()
-                import hashlib as _hashlib
+        for attempt in range(4):
+            try:
+                items: list[dict[str, Any]] = []
+                with SessionLocal() as db:
+                    if quota_scheduler.is_scheduler_paused(db):
+                        return []
+                    rows = db.scalars(
+                        select(DriveAccount).where(
+                            DriveAccount.enabled.is_(True),
+                            DriveAccount.drive_type == "115",
+                        )
+                    ).all()
+                    for acc in rows:
+                        cfg = AdapterRegistry.parse_config_json(acc.drive_type, acc.config_json, acc.cookie)
+                        if not _parse_bool_flag(cfg.get("life_realtime_enabled"), default=False):
+                            continue
+                        if not _has_real_115_web_cookie(cfg, acc.cookie):
+                            continue
+                        raw_ck = str(cfg.get("cookie") or acc.cookie or "").strip()
+                        import hashlib as _hashlib
 
-                ck_hash = _hashlib.sha256(raw_ck.encode("utf-8", errors="ignore")).hexdigest()[:12]
-                iv_sec = parse_realtime_interval_seconds(cfg.get("life_realtime_interval_seconds"))
-                del_sync = _parse_bool_flag(cfg.get("life_delete_sync_strm"), default=False)
-                items.append(
-                    {
-                        "account_id": int(acc.id),
-                        "account_name": str(acc.name or ""),
-                        "cookie_hash": ck_hash,
-                        "interval_seconds": iv_sec,
-                        "delete_sync_strm": del_sync,
-                    }
-                )
-        return items
+                        ck_hash = _hashlib.sha256(raw_ck.encode("utf-8", errors="ignore")).hexdigest()[:12]
+                        iv_sec = parse_realtime_interval_seconds(cfg.get("life_realtime_interval_seconds"))
+                        del_sync = _parse_bool_flag(cfg.get("life_delete_sync_strm"), default=False)
+                        items.append(
+                            {
+                                "account_id": int(acc.id),
+                                "account_name": str(acc.name or ""),
+                                "cookie_hash": ck_hash,
+                                "interval_seconds": iv_sec,
+                                "delete_sync_strm": del_sync,
+                            }
+                        )
+                return items
+            except OperationalError as exc:
+                if is_lock_error(exc) and attempt < 3:
+                    if self._stop_event.wait(0.3 * (2 ** attempt)):
+                        raise
+                    continue
+                raise
+        return []
 
     def poll_once(self, *, now_mono: float | None = None) -> dict[str, Any]:
         """执行一轮高频巡检（同步可单测），返回下次建议等待秒数与本轮统计。"""
@@ -195,18 +205,25 @@ class Cloud115LifeRealtimeDaemon:
         return {"ran": ran, "watched": len(accounts), "next_wait": max(2.0, min(min_wait, _IDLE_SLEEP_SECONDS))}
 
     def _run_loop(self) -> None:
-        # 启动后稍等 8 秒让主服务初始化完毕
+        # 启动后稍等 8 秒让主服务初始化完毕；整段包裹防初始化/锁异常静默退出
         if self._stop_event.wait(8.0):
             return
+        err_backoff = 5.0
         while not self._stop_event.is_set():
             self._wake_event.clear()
             next_wait = _IDLE_SLEEP_SECONDS
             try:
                 out = self.poll_once()
                 next_wait = float(out.get("next_wait") or _IDLE_SLEEP_SECONDS)
+                err_backoff = 5.0
             except Exception as exc:
-                logger.warning("115 realtime life daemon loop error: %s", exc)
-                next_wait = 15.0
+                if self._stop_event.is_set():
+                    break
+                logger.warning("115 realtime life daemon loop error (retry in %.1fs): %s", err_backoff, exc)
+                next_wait = err_backoff
+                err_backoff = min(err_backoff * 2.0, 60.0)
+            if self._stop_event.is_set():
+                break
             self._wake_event.wait(timeout=next_wait)
 
     def status(self) -> dict[str, Any]:

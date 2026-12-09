@@ -117,6 +117,7 @@ AUDIT_ACTIONS: dict[str, tuple[str, str]] = {
     "drive_account.probe_scheduler.update": ("drive_account", "更新探测调度"),
     "drive_account.refresh_profiles": ("drive_account", "刷新账号资料"),
     "drive_account.lsdir_cache_refresh": ("drive_account", "刷新目录缓存"),
+    "drive_account.protocol_diagnostic": ("drive_account", "导出网盘协议诊断快照"),
     "drive_account.sign_in": ("drive_account", "账号签到"),
     "drive_account.sign_in.submit": ("drive_account", "提交签到"),
     "drive_account.auth_start": ("drive_account", "开始登录"),
@@ -141,6 +142,9 @@ AUDIT_ACTIONS: dict[str, tuple[str, str]] = {
     "system_settings.save_rules.update": ("system_settings", "更新保存规则"),
     "monitor_organize.ai_config.update": ("system_settings", "更新 AI 兜底识别配置"),
     "monitor_organize.identify_words.update": ("system_settings", "更新全局自定义识别词"),
+    "monitor_organize.redundant.settings.update": ("system_settings", "更新整理冗余区目录配置"),
+    "monitor_organize.redundant.restore": ("task", "还原整理冗余区文件"),
+    "monitor_organize.redundant.purge": ("task", "清理整理冗余区文件"),
     "tmdb.config.update": ("tmdb", "更新 TMDB 配置"),
     "tmdb.cache.refresh": ("tmdb", "刷新 TMDB 缓存"),
     "tmdb.cache.refresh_linked_tasks": ("tmdb", "刷新关联任务缓存"),
@@ -165,6 +169,13 @@ AUDIT_ACTIONS: dict[str, tuple[str, str]] = {
     "dl302.strm.platform_migrate.start": ("dl302", "启动跨平台 STRM/元数据迁移"),
     "dl302.strm.platform_migrate.pause": ("dl302", "暂停跨平台 STRM/元数据迁移"),
     "dl302.strm.platform_migrate.rollback": ("dl302", "回滚跨平台 STRM 改写备份"),
+    "playback.first_play_config.update": ("dl302", "更新首播秒开与 MediaInfo 预探测配置"),
+    # STRM 刮削
+    "strm_scrape.item.lock": ("task", "切换刮削条目锁定状态"),
+    "strm_scrape.items.batch_lock": ("task", "批量锁定/解锁刮削条目"),
+    "strm_scrape.item.rematch": ("task", "手动重匹配刮削条目"),
+    "strm_scrape.ai.apply": ("task", "同意并应用 AI 兜底刮削结果"),
+    "strm_scrape.orphans.clean": ("task", "清理孤立元数据"),
 }
 
 

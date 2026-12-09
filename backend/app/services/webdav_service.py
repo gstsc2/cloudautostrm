@@ -42,6 +42,7 @@ from app.services.dl2_redirect import (
     DL2_DRIVE_SPECS,
     DL2_SUPPORTED,
     Dl2Error,
+    build_rfc5987_content_disposition,
     dl2_adapter_cache,
     dl2_link_cache,
     dl2_stats,
@@ -608,6 +609,8 @@ def build_virtual_video_head_response(entry: WebDavEntry) -> Response:
     headers = {
         "Content-Type": entry.content_type,
         "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store, no-cache, must-revalidate",
+        "Pragma": "no-cache",
         "ETag": entry.etag,
         "Last-Modified": format_datetime(entry.mtime_utc, usegmt=True),
         "X-WebDAV-Source": "strm-virtual",
@@ -744,6 +747,7 @@ async def build_virtual_video_get_response(
                     cand_dk,
                     cand_path,
                     user_agent=ua,
+                    client_ip=client_ip,
                     nocache=False,
                     is_head=False,
                     quality=cand_quality,
@@ -756,6 +760,7 @@ async def build_virtual_video_get_response(
                         dk,
                         cp,
                         user_agent=ua,
+                        client_ip=client_ip,
                         nocache=False,
                         is_head=False,
                         quality=q,
@@ -808,6 +813,7 @@ async def build_virtual_video_get_response(
             account_id=link.account_id,
             user_agent=ua,
             quality=eff_quality,
+            client_ip=client_ip,
         )
     dl2_stats.record_success(
         drive=drive_key,
@@ -850,6 +856,7 @@ async def build_virtual_video_get_response(
                 drive_key,
                 clean_path,
                 user_agent=ua,
+                client_ip=client_ip,
                 nocache=True,
                 is_head=False,
                 quality=eff_quality,
@@ -868,11 +875,14 @@ async def build_virtual_video_get_response(
             upstream_url=link.url,
             upstream_headers=link.upstream_headers,
             extra_headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate",
+                "Pragma": "no-cache",
                 "X-WebDAV-Mode": "proxy",
                 "X-WebDAV-Drive": drive_key,
                 "X-WebDAV-Cache": cache_state,
             },
             is_head=False,
+            file_size=link.size,
             on_auth_error=_evict_on_auth,
             refresh_upstream=_refresh_upstream,
             proxy_url=str(getattr(link, "proxy_url", "") or ""),
@@ -880,11 +890,14 @@ async def build_virtual_video_get_response(
 
     # 真 302 直连：统一返回 302 Found（兼容 Infuse / VidHub / SenPlayer / Fileball / Kodi / AfuseKt / PotPlayer / RaiDrive）
     resp_headers = {
-        "Cache-Control": "no-store",
+        "Cache-Control": "no-store, no-cache, must-revalidate",
+        "Pragma": "no-cache",
         "X-WebDAV-Mode": "302-cas-backup" if cas_promoted else "302",
         "X-WebDAV-Drive": drive_key,
         "X-WebDAV-Cache": cache_state,
     }
+    if not is_streaming_link:
+        resp_headers["Content-Disposition"] = build_rfc5987_content_disposition(clean_path)
     return RedirectResponse(url=link.url, status_code=302, headers=resp_headers)
 
 

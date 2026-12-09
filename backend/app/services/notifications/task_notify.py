@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
 from app.models.task import Task
 from app.models.task_execution import TaskExecution
+
+logger = logging.getLogger(__name__)
 
 
 DRAMA_NOTIFY_TITLE = "【智能追剧平台】"
@@ -74,6 +77,139 @@ def build_invalid_links_section(task: Task, execution: TaskExecution) -> str:
     return "\n".join(lines)
 
 
+def _extract_quality_runtime_meta(execution: TaskExecution) -> tuple[int, list[str], list[dict[str, Any]], dict[str, str]]:
+    """提取本次执行的画质等待与洗版升级明细（兼容 execution 直挂属性与 _runtime_tree 回退）。"""
+    rt_tree = getattr(execution, "_runtime_tree", None)
+    waiting_count = int(
+        getattr(execution, "_quality_waiting_count", None)
+        or (getattr(rt_tree, "_quality_waiting_count", 0) if rt_tree is not None else 0)
+        or 0
+    )
+    raw_eps = getattr(execution, "_quality_waiting_ep_keys", None)
+    if not isinstance(raw_eps, list) and rt_tree is not None:
+        raw_eps = getattr(rt_tree, "_quality_waiting_ep_keys", None)
+    waiting_eps = [str(x).strip() for x in (raw_eps or []) if str(x or "").strip()]
+    if waiting_eps and waiting_count < len(waiting_eps):
+        waiting_count = len(waiting_eps)
+
+    raw_upgrades = getattr(execution, "_quality_upgraded_details", None)
+    if not isinstance(raw_upgrades, list) and rt_tree is not None:
+        raw_upgrades = getattr(rt_tree, "_quality_upgraded_details", None)
+    upgraded_details = [dict(x) for x in (raw_upgrades or []) if isinstance(x, dict)]
+
+    raw_deadlines = getattr(execution, "_quality_pending_deadlines", None)
+    deadlines: dict[str, str] = {}
+    if isinstance(raw_deadlines, dict):
+        deadlines = {str(k): str(v) for k, v in raw_deadlines.items() if k and v}
+    elif rt_tree is not None and isinstance(getattr(rt_tree, "_quality_state", None), dict):
+        pm = (getattr(rt_tree, "_quality_state", None) or {}).get("pending_episodes")
+        if isinstance(pm, dict):
+            deadlines = {
+                str(k): str(v.get("wait_deadline"))
+                for k, v in pm.items()
+                if isinstance(v, dict) and v.get("wait_deadline")
+            }
+    return waiting_count, waiting_eps, upgraded_details, deadlines
+
+
+def _format_wait_deadline_short(iso_text: str) -> str:
+    raw = str(iso_text or "").strip()
+    if not raw:
+        return ""
+    try:
+        from datetime import datetime, timezone
+        from app.services.drama_quality_policy import resolve_local_timezone
+
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        local_dt = dt.astimezone(resolve_local_timezone())
+        return local_dt.strftime("%H:%M")
+    except (TypeError, ValueError) as exc:
+        logger.debug("format wait_deadline failed raw=%r: %s", raw, exc)
+        return raw[:16]
+
+
+def build_quality_sections(task: Task, execution: TaskExecution) -> tuple[str, str]:
+    """构建画质洗版升级明细段与等待高画质挂起段（无对应事件时返回空串）。"""
+    waiting_count, waiting_eps, upgraded_details, deadlines = _extract_quality_runtime_meta(execution)
+
+    upgrade_section = ""
+    if upgraded_details:
+        lines = [f"✨ 画质洗版升级（{len(upgraded_details)} 项）："]
+        for item in upgraded_details[:10]:
+            ep = str(item.get("ep_key") or "").strip() or "文件"
+            old_q = str(item.get("from_quality") or item.get("old_quality") or "旧版").strip()
+            new_q = str(item.get("to_quality") or item.get("new_quality") or "新版").strip()
+            old_deleted = item.get("old_deleted")
+            suffix = ""
+            if old_deleted is True:
+                suffix = "（旧版已安全移入回收站）"
+            elif item.get("skip_delete_reason") == "staging_path":
+                suffix = "（落入暂存目录，待整理替换）"
+            elif item.get("skip_delete_reason"):
+                suffix = "（已保留旧版）"
+            lines.append(f"• {ep} {old_q} → {new_q}{suffix}")
+        if len(upgraded_details) > 10:
+            lines.append(f"… 等共 {len(upgraded_details)} 项")
+        upgrade_section = "\n".join(lines)
+
+    waiting_section = ""
+    if waiting_count > 0:
+        ep_preview = "、".join(waiting_eps[:6])
+        if len(waiting_eps) > 6:
+            ep_preview += f" 等 {len(waiting_eps)} 项"
+        earliest_raw = min((deadlines.get(ep, "") for ep in (waiting_eps or list(deadlines.keys())) if deadlines.get(ep)), default="")
+        hm = _format_wait_deadline_short(earliest_raw)
+        deadline_note = f"（预计 {hm} 兜底转存）" if hm else ""
+        if ep_preview:
+            waiting_section = f"⏳ 等待高画质（{waiting_count} 项）：{ep_preview}{deadline_note}"
+        else:
+            waiting_section = f"⏳ 等待高画质：{waiting_count} 项已暂缓转存{deadline_note}"
+
+    return upgrade_section, waiting_section
+
+
+def build_task_quality_tg_reply_markup(task: Task, execution: TaskExecution) -> dict[str, Any] | None:
+    """若本次执行存在挂起等待高画质集数，返回 TG 内联「⚡ 立刻转存」键盘。"""
+    waiting_count, _eps, _ups, _dl = _extract_quality_runtime_meta(execution)
+    task_id = int(getattr(task, "id", 0) or 0)
+    if waiting_count <= 0 or task_id <= 0:
+        return None
+    from app.services.telegram_bot.formatters import task_quality_flush_keyboard
+
+    return task_quality_flush_keyboard(task_id)
+
+
+def build_scheduled_quality_tg_reply_markup(
+    waiting_tasks: list[tuple[int, str]],
+) -> dict[str, Any] | None:
+    """v2.59.0 Stage 3-R: 定时追剧汇总通知存在挂起等待高画质任务时，组装 TG「⚡ 立刻转存」内联键盘（最多 5 行）。"""
+    seen_ids: set[int] = set()
+    normalized: list[tuple[int, str]] = []
+    for raw_id, raw_name in waiting_tasks or []:
+        tid = int(raw_id or 0)
+        if tid <= 0 or tid in seen_ids:
+            continue
+        seen_ids.add(tid)
+        name = str(raw_name or "").strip() or f"任务#{tid}"
+        normalized.append((tid, name))
+    if not normalized:
+        return None
+    from app.services.telegram_bot.callbacks import task_quality_flush_cb
+    from app.services.telegram_bot.formatters import keyboard
+
+    if len(normalized) == 1:
+        tid, _name = normalized[0]
+        return keyboard([[{"text": "⚡ 立刻转存", "callback_data": task_quality_flush_cb(tid)}]])
+
+    rows: list[list[dict[str, str]]] = []
+    for tid, name in normalized[:5]:
+        short_name = name if len(name) <= 16 else (name[:15] + "…")
+        rows.append([{"text": f"⚡ 立刻转存《{short_name}》", "callback_data": task_quality_flush_cb(tid)}])
+    return keyboard(rows)
+
+
 def build_task_section(task: Task, execution: TaskExecution) -> tuple[str, bool]:
     status = str(getattr(execution, "status", "") or "")
     taskname = str(getattr(task, "taskname", "") or "")
@@ -81,18 +217,41 @@ def build_task_section(task: Task, execution: TaskExecution) -> tuple[str, bool]
     # 多链接场景：部分链接失效但其他链接成功时任务整体仍为 success，
     # 必须单独抛出失效链接，否则链接逐条死掉而用户全程无感知
     invalid_section = build_invalid_links_section(task, execution)
+    upgrade_section, waiting_section = build_quality_sections(task, execution)
 
     if status == "success":
         names = extract_root_new_files(getattr(execution, "tree_summary", None))
         if not names:
-            # 无新增文件本不通知，但有链接失效时仍需告知
-            return (invalid_section, True) if invalid_section else ("", False)
+            parts: list[str] = []
+            if upgrade_section:
+                parts.append(f"✨《{taskname}》画质洗版完成：\n{upgrade_section}")
+            if waiting_section:
+                parts.append(f"⏳《{taskname}》暂缓转存：\n{waiting_section}")
+            if invalid_section:
+                parts.append(invalid_section)
+            if not parts:
+                return "", False
+            return "\n\n".join(parts), True
         savepath = _normalize_savepath(str(getattr(task, "savepath", "") or ""))
         tree = format_root_file_tree(names)
-        section = f"✅《{taskname}》添加追更：\n{savepath}\n{tree}"
+        parts = [f"✅《{taskname}》添加追更：\n{savepath}\n{tree}"]
+        if upgrade_section:
+            parts.append(upgrade_section)
+        if waiting_section:
+            parts.append(waiting_section)
         if invalid_section:
-            section = f"{section}\n\n{invalid_section}"
-        return section, True
+            parts.append(invalid_section)
+        return "\n\n".join(parts), True
+
+    if status == "partial":
+        parts = [f"⚠️《{taskname}》部分完成：\n{message or '部分文件未能转存'}"]
+        if upgrade_section:
+            parts.append(upgrade_section)
+        if waiting_section:
+            parts.append(waiting_section)
+        if invalid_section:
+            parts.append(invalid_section)
+        return "\n\n".join(parts), True
 
     if status == "skipped":
         return (invalid_section, True) if invalid_section else ("", False)

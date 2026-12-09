@@ -58,6 +58,7 @@ from app.services.task_drama_ops import (
     derive_is_ended as _derive_is_ended,
     execution_out as _execution_out,
     fetch_task_suggestions_view,
+    flush_pending_quality_wait,
     get_active_account as _get_active_account,
     list_tasks_enriched,
     mkdir_for_task_drive,
@@ -277,6 +278,22 @@ def post_task_auto_search(
     )
     db.commit()
     return res
+
+
+@router.post("/{task_id:int}/quality/flush-pending", dependencies=[Depends(require_permissions_scoped(TASK_RUN))])
+def post_flush_pending_quality_wait(
+    request: Request,
+    task_id: int,
+    current: CurrentUser = Depends(get_current_user_scoped),
+):
+    """v2.59.0 Stage 1: 不等高画质延迟窗口，立刻转存当前挂起版本（force_bypass_quality_wait=True）。"""
+    return flush_pending_quality_wait(
+        task_id=task_id,
+        actor_user=current.user,
+        client_ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        session_factory=_custom_session_factory(),
+    )
 
 
 @router.post("/{task_id:int}/plan-transfer", dependencies=[Depends(require_permissions(TASK_READ))])

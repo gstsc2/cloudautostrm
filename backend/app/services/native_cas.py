@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import contextlib
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -21,7 +23,7 @@ import re
 import sqlite3
 import threading
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 import uuid
 
 import requests
@@ -1020,6 +1022,12 @@ def build_cas_manifest(
 
 _LEGACY_CAS_LOCKS_GUARD = threading.Lock()
 _LEGACY_CAS_LOCKS: dict[str, threading.Lock] = {}
+_HELD_LEGACY_CAS_LOCKS = threading.local()
+
+_REMATERIALIZE_COOLDOWN_LOCK = threading.Lock()
+_REMATERIALIZE_FAIL_COOLDOWN: OrderedDict[str, tuple[float | None, str]] = OrderedDict()
+_REMATERIALIZE_FAIL_COOLDOWN_SEC = 60.0
+_REMATERIALIZE_COOLDOWN_MAX = 2048
 
 
 def _get_legacy_cas_lock(norm_key: str) -> threading.Lock:
@@ -1036,10 +1044,81 @@ def _get_legacy_cas_lock(norm_key: str) -> threading.Lock:
         return lock
 
 
+@contextlib.contextmanager
+def _acquire_legacy_cas_lock(norm_key: str) -> Iterator[None]:
+    """基于 _get_legacy_cas_lock 的同线程可重入 single-flight 上下文（防回退重拉云端 .cas 时自锁）。"""
+    key = str(norm_key or "").strip().lower()
+    held: set[str] | None = getattr(_HELD_LEGACY_CAS_LOCKS, "keys", None)
+    if held is None:
+        held = set()
+        _HELD_LEGACY_CAS_LOCKS.keys = held
+    if key in held:
+        yield
+        return
+    lock = _get_legacy_cas_lock(key)
+    lock.acquire()
+    held.add(key)
+    try:
+        yield
+    finally:
+        held.discard(key)
+        lock.release()
+
+
+def clear_rematerialize_cooldown() -> None:
+    """清空 CAS 秒传自愈失败冷却表（供测试与手工清缓存联动）。"""
+    with _REMATERIALIZE_COOLDOWN_LOCK:
+        _REMATERIALIZE_FAIL_COOLDOWN.clear()
+
+
+def _rematerialize_cooldown_key(
+    lock_key: str,
+    allowed_drive_keys: set[str] | None,
+    excluded_set: set[int],
+) -> str:
+    norm_key = str(lock_key or "").strip().lower()
+    allow_sig = "*" if allowed_drive_keys is None else ",".join(sorted(str(x).strip().lower() for x in allowed_drive_keys if str(x).strip()))
+    excl_sig = ",".join(str(x) for x in sorted(excluded_set)) if excluded_set else ""
+    return f"{norm_key}|a={allow_sig}|e={excl_sig}"
+
+
+def _check_rematerialize_cooldown(cd_key: str) -> tuple[bool, float, str]:
+    now = time.monotonic()
+    with _REMATERIALIZE_COOLDOWN_LOCK:
+        entry = _REMATERIALIZE_FAIL_COOLDOWN.get(cd_key)
+        if entry is None:
+            return False, 0.0, ""
+        expires_at, reason = entry
+        if expires_at is None or now >= expires_at:
+            _REMATERIALIZE_FAIL_COOLDOWN.pop(cd_key, None)
+            return False, 0.0, ""
+        _REMATERIALIZE_FAIL_COOLDOWN.move_to_end(cd_key)
+        return True, max(0.0, expires_at - now), reason
+
+
+def _record_rematerialize_cooldown(
+    cd_key: str,
+    reason: str,
+    *,
+    ttl_sec: float = _REMATERIALIZE_FAIL_COOLDOWN_SEC,
+) -> None:
+    expires_at: float | None = time.monotonic() + max(1.0, float(ttl_sec))
+    with _REMATERIALIZE_COOLDOWN_LOCK:
+        _REMATERIALIZE_FAIL_COOLDOWN[cd_key] = (expires_at, str(reason or "")[:300])
+        _REMATERIALIZE_FAIL_COOLDOWN.move_to_end(cd_key)
+        while len(_REMATERIALIZE_FAIL_COOLDOWN) > _REMATERIALIZE_COOLDOWN_MAX:
+            _REMATERIALIZE_FAIL_COOLDOWN.popitem(last=False)
+
+
+def _clear_rematerialize_cooldown_entry(cd_key: str) -> None:
+    with _REMATERIALIZE_COOLDOWN_LOCK:
+        _REMATERIALIZE_FAIL_COOLDOWN.pop(cd_key, None)
+
+
 def _atomic_write_json_file(target: Path, payload: dict[str, Any]) -> None:
     """同目录临时文件 + os.replace 原子写入 JSON，避免并发写坏 .cas 清单。"""
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_name = f".{target.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    tmp_name = f".castmp.{uuid.uuid4().hex[:12]}"
     tmp_path = target.parent / tmp_name
     text = json.dumps(payload, ensure_ascii=False, indent=2)
     try:
@@ -1085,17 +1164,18 @@ def _safe_local_cas_path(cas_root_dir: str, rel_path: str) -> Path:
     return target
 
 
-def read_local_cas_manifest(clean_path: str, *, cas_root_dir: str = "") -> dict[str, Any] | None:
-    """供 `/dl2/` 播放通路读取本地 `.cas` 多源聚合清单（毫秒级，零网络延迟）。
-
-    兼容传入带 `.cas` 或不带 `.cas` 后缀的路径，以及是否携带 `cas_root_dir` 前缀（如 `cas/` / `CAS/`）。
-    """
+def _locate_local_cas_manifest_file(
+    clean_path: str,
+    *,
+    cas_root_dir: str = "",
+) -> tuple[Path | None, dict[str, Any] | None]:
+    """定位本地 `.cas` 清单的精确磁盘路径与解析内容，供读取与自愈原地覆写共用单一真相源。"""
     store = get_local_cas_store_dir(create=False)
     if not store.exists():
-        return None
+        return None, None
     norm = str(clean_path or "").strip().strip("/")
     if not norm:
-        return None
+        return None, None
     if not norm.lower().endswith(".cas"):
         norm = f"{norm}.cas"
     candidates: list[Path] = []
@@ -1128,10 +1208,19 @@ def read_local_cas_manifest(clean_path: str, *, cas_root_dir: str = "") -> dict[
             if resolved.is_file():
                 data = json.loads(resolved.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and isinstance(data.get("sources"), list):
-                    return data
+                    return resolved, data
         except Exception as exc:
             logger.debug("read local cas manifest failed path=%s err=%s", cand, exc)
-    return None
+    return None, None
+
+
+def read_local_cas_manifest(clean_path: str, *, cas_root_dir: str = "") -> dict[str, Any] | None:
+    """供 `/dl2/` 播放通路读取本地 `.cas` 多源聚合清单（毫秒级，零网络延迟）。
+
+    兼容传入带 `.cas` 或不带 `.cas` 后缀的路径，以及是否携带 `cas_root_dir` 前缀（如 `cas/` / `CAS/`）。
+    """
+    _path, data = _locate_local_cas_manifest_file(clean_path, cas_root_dir=cas_root_dir)
+    return data
 
 
 def _collect_target_files(
@@ -2610,22 +2699,33 @@ def resolve_or_convert_legacy_cas_from_cloud(
     known_account_id: int | None = None,
     known_fid: str = "",
     known_full_path: str = "",
+    force_refresh: bool = False,
+    allowed_drive_keys: set[str] | None = None,
+    exclude_account_ids: Iterable[int] | None = None,
 ) -> dict[str, Any]:
-    """当本地 cas_store 缺失时，拉取云端 `.cas` 并兼容解析标准清单或旧版 CASX 哈希侧车（支持同盘/跨盘秒传生成可播放 sources）。"""
+    """当本地 cas_store 缺失或强制刷新时，拉取云端 `.cas` 并兼容解析标准清单或旧版 CASX 哈希侧车（支持同盘/跨盘秒传生成可播放 sources）。"""
     eff_cas_root = str(cas_root_dir or "cas").strip().strip("/") or "cas"
     lock_key = _strip_cas_root_prefix(clean_path, eff_cas_root) or str(clean_path or "").strip().strip("/")
-    path_lock = _get_legacy_cas_lock(lock_key)
+    if lock_key.lower().endswith(".cas"):
+        lock_key = lock_key[:-4]
+    excluded_set = {int(x) for x in (exclude_account_ids or ()) if x is not None and int(x) > 0}
+    norm_allowed = (
+        {dl2_redirect.DL2_DRIVE_TYPE_TO_KEY.get(str(x).strip().lower(), str(x).strip().lower()) for x in allowed_drive_keys if str(x).strip()}
+        if allowed_drive_keys is not None
+        else None
+    )
 
-    with path_lock:
-        # 锁内二次检查本地清单：防止并发 HEAD + Range 重复触发秒传建副本
-        existing_manifest = read_local_cas_manifest(lock_key, cas_root_dir=eff_cas_root)
-        if existing_manifest is not None:
-            return {
-                "ok": True,
-                "format": "local_manifest_cached",
-                "manifest": existing_manifest,
-                "sources_count": len(existing_manifest.get("sources") or []),
-            }
+    with _acquire_legacy_cas_lock(lock_key):
+        # 锁内二次检查本地清单：防止并发 HEAD + Range 重复触发秒传建副本（force_refresh=True 时跳过缓存直拉云端）
+        if not force_refresh:
+            existing_manifest = read_local_cas_manifest(lock_key, cas_root_dir=eff_cas_root)
+            if existing_manifest is not None:
+                return {
+                    "ok": True,
+                    "format": "local_manifest_cached",
+                    "manifest": existing_manifest,
+                    "sources_count": len(existing_manifest.get("sources") or []),
+                }
 
         download_errors: list[str] = []
         if _download_small_cloud_cas_bytes is _DEFAULT_DOWNLOAD_SMALL_CLOUD_CAS_BYTES:
@@ -2662,19 +2762,21 @@ def resolve_or_convert_legacy_cas_from_cloud(
         norm_rel = _strip_cas_root_prefix(stripped_acc, eff_cas_root) or stripped_acc
 
         # 剥离账号媒体前缀后再查一次本地清单，保证完全幂等
-        existing_after_strip = read_local_cas_manifest(norm_rel, cas_root_dir=eff_cas_root)
-        if existing_after_strip is not None:
-            return {
-                "ok": True,
-                "format": "local_manifest_cached",
-                "manifest": existing_after_strip,
-                "sources_count": len(existing_after_strip.get("sources") or []),
-            }
+        if not force_refresh:
+            existing_after_strip = read_local_cas_manifest(norm_rel, cas_root_dir=eff_cas_root)
+            if existing_after_strip is not None:
+                return {
+                    "ok": True,
+                    "format": "local_manifest_cached",
+                    "manifest": existing_after_strip,
+                    "sources_count": len(existing_after_strip.get("sources") or []),
+                }
 
         if parsed["format"] == "native_manifest":
             manifest = parsed["manifest"]
             try:
-                local_file = _safe_local_cas_path(eff_cas_root, norm_rel)
+                existing_file, _ = _locate_local_cas_manifest_file(clean_path, cas_root_dir=cas_root_dir)
+                local_file = existing_file or _safe_local_cas_path(eff_cas_root, norm_rel)
                 _atomic_write_json_file(local_file, manifest)
             except OSError as exc:
                 logger.debug("cache cloud native cas manifest locally skipped path=%s err=%s", norm_rel, exc)
@@ -2729,38 +2831,57 @@ def resolve_or_convert_legacy_cas_from_cloud(
             t_dtype = str(acc.drive_type or "").strip()
             if t_dtype not in cas_rapid_upload.RAPID_UPLOAD_DRIVES:
                 continue
+            dkey = dl2_redirect.DL2_DRIVE_TYPE_TO_KEY.get(t_dtype, t_dtype)
+            if norm_allowed is not None and dkey not in norm_allowed:
+                continue
+            aid = int(acc.id)
+            if aid in excluded_set:
+                continue
             req_hashes = cas_rapid_upload._DRIVE_REQUIRED_HASHES.get(t_dtype, ())
             if not req_hashes or any(not getattr(hashes, h, "") for h in req_hashes):
                 continue
-            tried_drives.append(f"{acc.name}({t_dtype})")
+            acc_name = str(acc.name or "")
+            tried_drives.append(f"{acc_name}({t_dtype})")
             try:
-                aid = int(acc.id)
                 ad = adapter_cache.get(aid) if adapter_cache is not None else None
                 if ad is None:
                     t_cfg = AdapterRegistry.parse_config_json(t_dtype, acc.config_json, acc.cookie)
-                    ad = AdapterFactory.create_adapter(t_dtype, config=t_cfg, account_name=str(acc.name or ""))
+                    ad = AdapterFactory.create_adapter(t_dtype, config=t_cfg, account_name=acc_name)
                     if not getattr(ad, "is_active", False):
                         init_fn = getattr(ad, "init", None)
                         if callable(init_fn):
                             init_fn()
                     if adapter_cache is not None:
                         adapter_cache[aid] = ad
-                r_res = cas_rapid_upload.attempt_rapid_upload(
-                    ad,
-                    t_dtype,
-                    parent_path=dst_dir,
-                    file_name=file_name,
-                    hashes=hashes,
-                )
+                try:
+                    if force_refresh:
+                        r_res = cas_rapid_upload.attempt_rapid_upload(
+                            ad,
+                            t_dtype,
+                            parent_path=dst_dir,
+                            file_name=file_name,
+                            hashes=hashes,
+                            dedupe=False,
+                        )
+                    else:
+                        r_res = cas_rapid_upload.attempt_rapid_upload(
+                            ad,
+                            t_dtype,
+                            parent_path=dst_dir,
+                            file_name=file_name,
+                            hashes=hashes,
+                        )
+                finally:
+                    if force_refresh:
+                        AdapterFactory.clear_cache(drive_type=t_dtype, account_name=acc_name)
                 # 仅收录秒传落地后的真实视频文件（严禁把 572B 的 .cas 侧车本身塞入 sources）
                 if r_res.matched and r_res.file_id:
-                    dkey = dl2_redirect.DL2_DRIVE_TYPE_TO_KEY.get(t_dtype, t_dtype)
                     sources.append(
                         {
                             "drive": dkey,
                             "drive_type": t_dtype,
                             "account_id": aid,
-                            "account_name": str(acc.name or ""),
+                            "account_name": acc_name,
                             "fid": str(r_res.file_id),
                             "path": str(r_res.remote_path or f"{dst_dir.rstrip('/')}/{file_name}"),
                             "rapid_uploaded": True,
@@ -2768,10 +2889,10 @@ def resolve_or_convert_legacy_cas_from_cloud(
                         }
                     )
                     break
-                tried_details.append(f"{acc.name}({t_dtype}): {str(r_res.reason or '未命中秒传')[:200]}")
+                tried_details.append(f"{acc_name}({t_dtype}): {str(r_res.reason or '未命中秒传')[:200]}")
             except Exception as exc:
                 logger.debug("legacy casx rapid materialize failed acc=%s drive=%s err=%s", acc.id, t_dtype, exc)
-                tried_details.append(f"{acc.name}({t_dtype}): {str(exc).strip()[:200] or type(exc).__name__}")
+                tried_details.append(f"{acc_name}({t_dtype}): {str(exc).strip()[:200] or type(exc).__name__}")
 
         if not sources:
             detail_suffix = ("；详情：" + " | ".join(tried_details[:5])) if tried_details else ""
@@ -2802,8 +2923,11 @@ def resolve_or_convert_legacy_cas_from_cloud(
             sources=sources,
         )
         manifest["legacy_casx_source"] = cloud_path
+        if force_refresh:
+            manifest["rematerialized_at"] = f"{_now_iso()}#{uuid.uuid4().hex[:8]}"
         try:
-            local_file = _safe_local_cas_path(eff_cas_root, norm_rel)
+            existing_file, _ = _locate_local_cas_manifest_file(clean_path, cas_root_dir=cas_root_dir)
+            local_file = existing_file or _safe_local_cas_path(eff_cas_root, norm_rel)
             _atomic_write_json_file(local_file, manifest)
         except OSError as exc:
             logger.warning("写入转换后的 CAS 清单失败 path=%s err=%s", norm_rel, exc)
@@ -2812,6 +2936,352 @@ def resolve_or_convert_legacy_cas_from_cloud(
             "format": "legacy_casx_converted",
             "manifest": manifest,
             "sources_count": len(sources),
+        }
+
+
+def _cas_source_identity(src: dict[str, Any]) -> tuple[str, int, str, str]:
+    raw_d = str(src.get("drive") or src.get("drive_type") or "").strip().lower()
+    dkey = dl2_redirect.DL2_DRIVE_TYPE_TO_KEY.get(raw_d, raw_d)
+    aid = int(src.get("account_id") or 0)
+    fid = str(src.get("fid") or "").strip()
+    raw_p = str(src.get("path") or "").strip().strip("/")
+    path = f"/{raw_p}" if raw_p else ""
+    return (dkey, aid, fid, path)
+
+
+def _source_matches_scope(
+    src: dict[str, Any],
+    *,
+    allowed_drive_keys: set[str] | None,
+    excluded_set: set[int],
+) -> bool:
+    dkey, aid, fid, path = _cas_source_identity(src)
+    if not dkey or dkey not in dl2_redirect.DL2_DRIVE_SPECS:
+        return False
+    if allowed_drive_keys is not None and dkey not in allowed_drive_keys:
+        return False
+    if aid > 0 and aid in excluded_set:
+        return False
+    return bool(fid or path)
+
+
+def _extract_file_hashes_from_manifest(manifest: dict[str, Any] | None) -> cas_rapid_upload.FileHashes | None:
+    if not isinstance(manifest, dict):
+        return None
+    raw_hashes = manifest.get("hashes")
+    if not isinstance(raw_hashes, dict):
+        return None
+    try:
+        size = int(manifest.get("size") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    if size <= 0:
+        return None
+    hashes = cas_rapid_upload.FileHashes(
+        size=size,
+        md5=str(raw_hashes.get("md5") or "").strip().lower(),
+        sha1=str(raw_hashes.get("sha1") or "").strip().lower(),
+        sha256=str(raw_hashes.get("sha256") or "").strip().lower(),
+        pre_sha1=str(raw_hashes.get("pre_sha1") or "").strip().lower(),
+        pre_md5=str(raw_hashes.get("pre_md5") or "").strip().lower(),
+        slice_md5=str(raw_hashes.get("slice_md5") or "").strip().lower(),
+    )
+    if not any(_hashes_cover_drive(hashes, dt) for dt in cas_rapid_upload.RAPID_UPLOAD_DRIVES):
+        return None
+    return hashes
+
+
+def rematerialize_cas_manifest_sources(
+    db,
+    clean_path: str,
+    manifest: dict[str, Any],
+    *,
+    cas_root_dir: str = "",
+    preferred_drive: str = "",
+    allowed_drive_keys: set[str] | None = None,
+    exclude_account_ids: Iterable[int] | None = None,
+    failed_sources: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """当本地 `.cas` 清单指向的云端副本被删（Dl2PathNotFoundError）时，按清单内 hashes 按需重新秒传自愈并原子刷新本地清单。"""
+    eff_cas_root = str(cas_root_dir or "cas").strip().strip("/") or "cas"
+    lock_key = _strip_cas_root_prefix(clean_path, eff_cas_root) or str(clean_path or "").strip().strip("/")
+    if lock_key.lower().endswith(".cas"):
+        lock_key = lock_key[:-4]
+
+    excluded_set = {int(x) for x in (exclude_account_ids or ()) if x is not None and int(x) > 0}
+    norm_allowed = (
+        {
+            dl2_redirect.DL2_DRIVE_TYPE_TO_KEY.get(str(x).strip().lower(), str(x).strip().lower())
+            for x in allowed_drive_keys
+            if str(x).strip()
+        }
+        if allowed_drive_keys is not None
+        else None
+    )
+    norm_preferred = dl2_redirect.DL2_DRIVE_TYPE_TO_KEY.get(
+        str(preferred_drive or "").strip().lower(),
+        str(preferred_drive or "").strip().lower(),
+    )
+    failed_list = [s for s in (failed_sources or []) if isinstance(s, dict)]
+    failed_ids = {_cas_source_identity(s) for s in failed_list}
+    cd_key = _rematerialize_cooldown_key(lock_key, norm_allowed, excluded_set)
+
+    with _acquire_legacy_cas_lock(lock_key):
+        # 1) 锁内二次读取本地清单：若并发请求（如 HEAD + GET Range）已刷新出可用新 fid/source，直接复用，绝不重复秒传
+        local_file, latest_manifest = _locate_local_cas_manifest_file(clean_path, cas_root_dir=cas_root_dir)
+        if local_file is None:
+            local_file, latest_manifest = _locate_local_cas_manifest_file(lock_key, cas_root_dir=eff_cas_root)
+
+        if isinstance(latest_manifest, dict):
+            latest_sources = [s for s in (latest_manifest.get("sources") or []) if isinstance(s, dict)]
+            latest_remat_stamp = str(latest_manifest.get("rematerialized_at") or "").strip()
+            caller_remat_stamp = str((manifest or {}).get("rematerialized_at") or "").strip()
+            refreshed_sources = [
+                s
+                for s in latest_sources
+                if _source_matches_scope(s, allowed_drive_keys=norm_allowed, excluded_set=excluded_set)
+                and (_cas_source_identity(s) not in failed_ids or (latest_remat_stamp and latest_remat_stamp != caller_remat_stamp))
+            ]
+            # 若存在此前未失败的新 source，或并发请求刚更新了 rematerialized_at 戳，直接复用
+            caller_ids = {_cas_source_identity(s) for s in ((manifest or {}).get("sources") or []) if isinstance(s, dict)}
+            has_new_source = any(_cas_source_identity(s) not in caller_ids for s in refreshed_sources)
+            if refreshed_sources and (has_new_source or (latest_remat_stamp and latest_remat_stamp != caller_remat_stamp)):
+                return {
+                    "ok": True,
+                    "reused_from_concurrent": True,
+                    "manifest": latest_manifest,
+                    "new_sources": refreshed_sources,
+                    "manifest_path": str(local_file) if local_file is not None else "",
+                }
+
+        # 2) 有界失败冷却：若近期该路径刚全盘秒传未命中，短路返回防播放器重试风暴
+        in_cooldown, remain_sec, prev_reason = _check_rematerialize_cooldown(cd_key)
+        if in_cooldown:
+            return {
+                "ok": False,
+                "cooled_down": True,
+                "cooldown_remaining_sec": round(remain_sec, 1),
+                "reason": f"秒传自愈冷却中（剩余 {int(max(1.0, remain_sec))}s）：{prev_reason or '此前各网盘均未命中秒传'}",
+            }
+
+        base_manifest = dict(latest_manifest) if isinstance(latest_manifest, dict) else dict(manifest or {})
+        hashes = _extract_file_hashes_from_manifest(base_manifest)
+
+        # 3) 若清单缺少有效 hashes，回退强制重拉云端 .cas（force_refresh=True）
+        if hashes is None:
+            cloud_res = resolve_or_convert_legacy_cas_from_cloud(
+                db,
+                clean_path,
+                cas_root_dir=eff_cas_root,
+                preferred_drive=norm_preferred,
+                allow_rapid_materialize=True,
+                force_refresh=True,
+                allowed_drive_keys=norm_allowed,
+                exclude_account_ids=excluded_set,
+            )
+            if cloud_res.get("ok") and isinstance(cloud_res.get("manifest"), dict):
+                refreshed_m = cloud_res["manifest"]
+                cand_sources = [
+                    s
+                    for s in (refreshed_m.get("sources") or [])
+                    if isinstance(s, dict)
+                    and _source_matches_scope(s, allowed_drive_keys=norm_allowed, excluded_set=excluded_set)
+                ]
+                if cand_sources:
+                    _clear_rematerialize_cooldown_entry(cd_key)
+                    return {
+                        "ok": True,
+                        "reused_from_concurrent": False,
+                        "refreshed_from_cloud": True,
+                        "manifest": refreshed_m,
+                        "new_sources": cand_sources,
+                    }
+            reason = str(cloud_res.get("reason") or "本地清单缺少有效 hashes 且强制重拉云端 .cas 失败")
+            _record_rematerialize_cooldown(cd_key, reason)
+            return {"ok": False, "cooled_down": False, "reason": reason}
+
+        # 4) 按现有优先级筛选支持该哈希的已启用网盘账号（先快照出纯字段，避免持 ORM 状态做长 I/O）
+        enabled_accounts = (
+            db.execute(
+                select(DriveAccount)
+                .where(DriveAccount.enabled.is_(True))
+                .order_by(DriveAccount.priority.asc(), DriveAccount.id.asc())
+            )
+            .scalars()
+            .all()
+        )
+        failed_account_ids = {int(s.get("account_id") or 0) for s in failed_list if int(s.get("account_id") or 0) > 0}
+        failed_path_by_acc: dict[int, str] = {}
+        failed_path_by_dtype: dict[str, str] = {}
+        for s in failed_list:
+            sp = str(s.get("path") or "").strip()
+            if not sp:
+                continue
+            s_aid = int(s.get("account_id") or 0)
+            s_dt = str(s.get("drive_type") or s.get("drive") or "").strip().lower()
+            if s_aid > 0 and s_aid not in failed_path_by_acc:
+                failed_path_by_acc[s_aid] = sp
+            if s_dt and s_dt not in failed_path_by_dtype:
+                failed_path_by_dtype[s_dt] = sp
+
+        from app.extensions.runtime.adapter_registry import AdapterRegistry
+
+        candidates_meta: list[dict[str, Any]] = []
+        for acc in enabled_accounts:
+            t_dtype = str(acc.drive_type or "").strip()
+            if t_dtype not in cas_rapid_upload.RAPID_UPLOAD_DRIVES:
+                continue
+            dkey = dl2_redirect.DL2_DRIVE_TYPE_TO_KEY.get(t_dtype, t_dtype)
+            if norm_allowed is not None and dkey not in norm_allowed:
+                continue
+            aid = int(acc.id)
+            if aid in excluded_set:
+                continue
+            if not _hashes_cover_drive(hashes, t_dtype):
+                continue
+            spec = dl2_redirect.DL2_DRIVE_SPECS.get(dkey)
+            mode_rank = 0 if (spec and spec.mode == "redirect") else 1
+            candidates_meta.append(
+                {
+                    "id": aid,
+                    "name": str(acc.name or ""),
+                    "drive_type": t_dtype,
+                    "drive_key": dkey,
+                    "priority": int(getattr(acc, "priority", 0) or 0),
+                    "mode_rank": mode_rank,
+                    "config": AdapterRegistry.parse_config_json(t_dtype, acc.config_json, acc.cookie),
+                }
+            )
+
+        candidates_meta.sort(
+            key=lambda c: (
+                c["mode_rank"],
+                0 if c["drive_key"] == norm_preferred else 1,
+                0 if c["id"] in failed_account_ids else 1,
+                c["priority"],
+                c["id"],
+            )
+        )
+
+        if not candidates_meta:
+            reason = "当前无满足哈希要求且允许使用的已启用网盘账号可供秒传自愈"
+            _record_rematerialize_cooldown(cd_key, reason)
+            return {"ok": False, "cooled_down": False, "reason": reason}
+
+        raw_rel = str(base_manifest.get("rel_path") or lock_key or clean_path).strip().strip("/")
+        if raw_rel.lower().endswith(".cas"):
+            raw_rel = raw_rel[:-4]
+        norm_rel = _strip_cas_root_prefix(raw_rel, eff_cas_root) or raw_rel
+        file_name = str(base_manifest.get("name") or PurePosixPath(norm_rel).name or "media.mkv").strip()
+        if file_name.lower().endswith(".cas"):
+            file_name = file_name[:-4]
+        rel_parent = str(PurePosixPath(norm_rel).parent).strip(".")
+        is_legacy_casx = bool(
+            base_manifest.get("legacy_casx_source")
+            or any(
+                isinstance(s, dict)
+                and (s.get("legacy_casx_converted") or "/_legacy_casx/" in str(s.get("path") or ""))
+                for s in (base_manifest.get("sources") or [])
+            )
+        )
+        default_dir_parts = [eff_cas_root, "_legacy_casx", rel_parent.strip("/")] if is_legacy_casx else [eff_cas_root, rel_parent.strip("/")]
+        default_dst_dir = "/" + "/".join(p for p in default_dir_parts if p)
+
+        new_source: dict[str, Any] | None = None
+        tried_details: list[str] = []
+        for cand in candidates_meta:
+            t_dtype = cand["drive_type"]
+            t_name = cand["name"]
+            aid = cand["id"]
+            dkey = cand["drive_key"]
+            prior_path = failed_path_by_acc.get(aid) or failed_path_by_dtype.get(t_dtype) or failed_path_by_dtype.get(dkey) or ""
+            dst_dir = default_dst_dir
+            if prior_path:
+                norm_prior = "/" + prior_path.strip().strip("/")
+                parent_str = str(PurePosixPath(norm_prior).parent)
+                if parent_str and parent_str not in (".", "/"):
+                    dst_dir = parent_str
+            try:
+                ad = AdapterFactory.create_adapter(t_dtype, config=cand["config"], account_name=t_name)
+                if not getattr(ad, "is_active", False):
+                    init_fn = getattr(ad, "init", None)
+                    if callable(init_fn):
+                        init_fn()
+                r_res = cas_rapid_upload.attempt_rapid_upload(
+                    ad,
+                    t_dtype,
+                    parent_path=dst_dir,
+                    file_name=file_name,
+                    hashes=hashes,
+                    dedupe=False,
+                )
+                if r_res.matched and r_res.file_id:
+                    new_path = str(r_res.remote_path or f"{dst_dir.rstrip('/')}/{file_name}")
+                    new_source = {
+                        "drive": dkey,
+                        "drive_type": t_dtype,
+                        "account_id": aid,
+                        "account_name": t_name,
+                        "fid": str(r_res.file_id),
+                        "path": new_path,
+                        "rapid_uploaded": True,
+                        "rematerialized": True,
+                    }
+                    if is_legacy_casx:
+                        new_source["legacy_casx_converted"] = True
+                    break
+                tried_details.append(f"{t_name}({t_dtype}): {str(r_res.reason or '未命中秒传')[:180]}")
+            except Exception as exc:
+                logger.warning("cas rematerialize rapid upload failed acc=%s drive=%s err=%s", aid, t_dtype, exc)
+                tried_details.append(f"{t_name}({t_dtype}): {str(exc).strip()[:180] or type(exc).__name__}")
+            finally:
+                AdapterFactory.clear_cache(drive_type=t_dtype, account_name=t_name)
+
+        if new_source is None:
+            reason = "；".join(tried_details[:5]) or "所有可用网盘秒传均未命中"
+            _record_rematerialize_cooldown(cd_key, reason)
+            return {
+                "ok": False,
+                "cooled_down": False,
+                "attempt_details": tried_details,
+                "reason": reason,
+            }
+
+        # 5) 剔除本次确认 404 的失效 source（保留未尝试/被白名单排除的其他 source），写入新 fid/path 并原子覆写原本地清单路径
+        existing_sources = [s for s in (base_manifest.get("sources") or []) if isinstance(s, dict)]
+        kept_sources = [s for s in existing_sources if _cas_source_identity(s) not in failed_ids]
+        new_sig = _cas_source_identity(new_source)
+        merged_sources = [new_source] + [s for s in kept_sources if _cas_source_identity(s) != new_sig]
+
+        updated_manifest = dict(base_manifest)
+        updated_manifest["sources"] = merged_sources
+        updated_manifest["updated_at"] = _now_iso()
+        updated_manifest["rematerialized_at"] = f"{_now_iso()}#{uuid.uuid4().hex[:8]}"
+
+        target_file = local_file if local_file is not None else _safe_local_cas_path(eff_cas_root, norm_rel)
+        store_root = get_local_cas_store_dir(create=True).resolve()
+        if not target_file.resolve().is_relative_to(store_root):
+            target_file = _safe_local_cas_path(eff_cas_root, norm_rel)
+        try:
+            _atomic_write_json_file(target_file, updated_manifest)
+        except OSError as exc:
+            logger.warning("cas rematerialize atomic write manifest failed path=%s err=%s", target_file, exc)
+
+        _clear_rematerialize_cooldown_entry(cd_key)
+        logger.info(
+            "cas rematerialize succeeded path=%s drive=%s acc=%s new_fid=%s manifest=%s",
+            lock_key[:120],
+            new_source["drive"],
+            new_source["account_id"],
+            new_source["fid"],
+            target_file.name,
+        )
+        return {
+            "ok": True,
+            "reused_from_concurrent": False,
+            "manifest": updated_manifest,
+            "new_sources": [new_source],
+            "manifest_path": str(target_file),
         }
 
 

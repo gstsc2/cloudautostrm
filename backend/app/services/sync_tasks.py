@@ -260,7 +260,32 @@ def _validate_drama_task_uids(db: Session, task_uids: list[str]) -> None:
 
 def _replace_drama_links(db: Session, *, sync_task_uid: str, drama_task_uids: list[str] | None) -> None:
     uids = _normalize_task_uids(drama_task_uids)
-    _validate_drama_task_uids(db, uids)
+    if uids:
+        existing_drama = {
+            str(x)
+            for x in db.execute(
+                select(Task.task_uid).where(Task.task_uid.in_(uids), Task.task_type == "drama")
+            )
+            .scalars()
+            .all()
+            if x
+        }
+        missing = [uid for uid in uids if uid not in existing_drama]
+        if missing:
+            current_linked = {
+                str(x)
+                for x in db.execute(
+                    select(SyncTaskDramaLink.task_uid).where(SyncTaskDramaLink.sync_task_uid == str(sync_task_uid))
+                )
+                .scalars()
+                .all()
+                if x
+            }
+            # 仅放行并自动剔除历史已挂在该同步任务上的孤儿追剧 UID，新传入的不存在伪造 UID 仍严格 400 拒绝
+            truly_invalid = [uid for uid in missing if uid not in current_linked]
+            if truly_invalid:
+                raise bad_request("SYNC_DRAMA_TASK_NOT_FOUND", "关联追剧任务不存在或不是追剧任务", detail=",".join(truly_invalid[:20]))
+            uids = [uid for uid in uids if uid in existing_drama]
     db.query(SyncTaskDramaLink).filter(SyncTaskDramaLink.sync_task_uid == str(sync_task_uid)).delete(synchronize_session=False)
     if uids:
         db.add_all([SyncTaskDramaLink(sync_task_uid=str(sync_task_uid), task_uid=str(uid)) for uid in uids])

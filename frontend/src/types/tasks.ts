@@ -1,3 +1,34 @@
+export type TaskQualityPolicyOverride = {
+  override?: 'inherit' | 'custom' | 'disabled'
+  mode?: 'fast' | 'wait_quality' | 'upgrade' | 'wait_then_upgrade'
+  target_quality?: '720p' | '1080p' | '4k'
+  cutoff_quality?: '720p' | '1080p' | '4k'
+  wait_max_hours?: number
+  wait_cutoff_time?: string
+  hdr_preference?: 'any' | 'prefer_hdr_dv' | 'exclude_dv_only'
+  block_cam_ts?: boolean
+  max_file_size_gb?: number
+  [key: string]: any
+}
+
+export type TaskQualityState = {
+  pending_episodes?: Record<string, {
+    first_seen_at?: string
+    wait_deadline?: string
+    best_seen_rank?: number
+    best_seen_label?: string
+    [key: string]: any
+  }>
+  upgraded_episodes?: Record<string, {
+    upgraded_at?: string
+    from_quality?: string
+    to_quality?: string
+    [key: string]: any
+  }>
+  high_quality_unavailable_hint?: boolean
+  [key: string]: any
+}
+
 export type TaskExtraConfig = Record<string, any> & {
   auto_update_115_shareurl?: boolean | null
   preferred_accounts?: string[] | null
@@ -17,6 +48,19 @@ export type TaskExtraConfig = Record<string, any> & {
   update_subdir_resave_mode?: string | null
   runweek?: number[] | null
   runweek_mode?: string | null
+  quality_policy?: TaskQualityPolicyOverride | null
+  quality_state?: TaskQualityState | null
+  manual_full_upgrade?: boolean | null
+}
+
+export type FlushPendingQualityWaitResponse = {
+  ok: boolean
+  task_id: number
+  flushed_pending_before: number
+  remaining_pending: number
+  linked_sync_triggered: boolean
+  execution?: TaskExecutionItem | null
+  message: string
 }
 
 export type TaskShareUrlItem = {

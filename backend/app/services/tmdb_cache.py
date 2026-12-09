@@ -9,15 +9,16 @@ from typing import Any, Literal
 logger = logging.getLogger(__name__)
 
 from sqlalchemy import and_, delete, exists, func, or_, select, update
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.db.session import SessionLocal, is_lock_error
+from app.db.session import SessionLocal, is_lock_error, isolated_short_session, sqlite_session_holds_write_lock
 from app.models.task import Task
 from app.models.tmdb_media_cache import TMDBMediaCache
+from app.models.tmdb_setting import TMDBSetting
 from app.services.background_jobs import BackgroundJobExecutorProxy, background_job_manager
 from app.services.outbound_probe_coordinator import outbound_probe_coordinator
-from app.services.tmdb_settings import get_or_create_tmdb_setting, get_tmdb_runtime_config
+from app.services.tmdb_settings import DEFAULT_TMDB_SETTING_ID, get_or_create_tmdb_setting, get_tmdb_runtime_config
 from app.thirdparty.tmdb_client import TMDBClient
 
 
@@ -369,7 +370,14 @@ def _extract_summary(details: dict[str, Any], *, media_type: MediaType) -> dict[
 
 
 def _get_runtime_tmdb_config(db: Session) -> tuple[bool, str, str, str]:
-    setting = get_or_create_tmdb_setting(db)
+    with isolated_short_session(db) as cfg_db:
+        setting = cfg_db.get(TMDBSetting, DEFAULT_TMDB_SETTING_ID)
+        if setting is not None:
+            cfg_db.expunge(setting)
+    if setting is None:
+        setting = db.get(TMDBSetting, DEFAULT_TMDB_SETTING_ID)
+    if setting is None:
+        return False, "", "", ""
     cfg = get_tmdb_runtime_config(setting)
     api_key = str(cfg.get("api_key") or "").strip()
     if not api_key:
@@ -472,6 +480,84 @@ def _fetch_tmdb_detail(
     )
 
 
+def _attach_detail_status(
+    row: TMDBMediaCache,
+    *,
+    status: str,
+    error: str | None = None,
+    exc: BaseException | None = None,
+) -> TMDBMediaCache:
+    setattr(row, "_detail_status", status)
+    setattr(row, "_detail_error", error)
+    setattr(row, "_detail_exc", exc)
+    return row
+
+
+def _make_ephemeral_status_row(
+    *,
+    media_type: MediaType,
+    tmdb_id: int,
+    language: str,
+    poster_language: str,
+    status: str,
+    error: str | None = None,
+    exc: BaseException | None = None,
+    fail_count: int = 0,
+    fetched_at: datetime | None = None,
+) -> TMDBMediaCache:
+    row = TMDBMediaCache(
+        media_type=media_type,
+        tmdb_id=tmdb_id,
+        language=language,
+        poster_language=poster_language,
+        fail_count=fail_count,
+        last_error=error,
+        fetched_at=fetched_at,
+    )
+    return _attach_detail_status(row, status=status, error=error, exc=exc)
+
+
+def classify_tmdb_detail_result(
+    configured: bool,
+    details: dict[str, Any] | None,
+    row: Any,
+) -> tuple[str, str | None, BaseException | None]:
+    """区分 TMDB 详情查询终态：unconfigured / ok / upstream_error / busy / not_found。
+
+    仅当 TMDB 已配置、返回空详情，且明确确认 404（fail_count==0、last_error 为空、未处于刷新锁忙状态）时
+    才判定为 `not_found`；任何 429/5xx/熔断/刷新锁冲突/DB 锁错一律归为 `upstream_error` 或 `busy`。
+    """
+    if not configured:
+        return "unconfigured", None, None
+    if isinstance(details, dict) and details:
+        return "ok", None, None
+    if row is None:
+        # 兼容既有单测 stub 返回 `(True, None, None, None, None)` 表示 404；真实 tmdb_cache 遇错必返带状态 row
+        return "not_found", None, None
+
+    explicit_status = str(getattr(row, "_detail_status", "") or "").strip().lower()
+    explicit_err = getattr(row, "_detail_error", None)
+    explicit_exc = getattr(row, "_detail_exc", None)
+    if explicit_status == "upstream_error":
+        err_msg = str(explicit_err or getattr(row, "last_error", None) or "TMDB 上游异常").strip()
+        return "upstream_error", err_msg, explicit_exc if isinstance(explicit_exc, BaseException) else None
+    if explicit_status == "busy":
+        err_msg = str(explicit_err or getattr(row, "last_error", None) or "TMDB 详情刷新忙，请稍后重试").strip()
+        return "busy", err_msg, explicit_exc if isinstance(explicit_exc, BaseException) else None
+    if explicit_status == "not_found":
+        return "not_found", None, None
+
+    fail_count = int(getattr(row, "fail_count", 0) or 0)
+    last_error = str(getattr(row, "last_error", None) or "").strip()
+    if fail_count > 0 or last_error:
+        return "upstream_error", last_error or "TMDB 上游异常", explicit_exc if isinstance(explicit_exc, BaseException) else None
+    if bool(getattr(row, "refresh_in_progress", False)):
+        return "busy", "TMDB 详情正在刷新中，请稍后重试", None
+    if getattr(row, "fetched_at", None) is not None:
+        return "not_found", None, None
+    return "busy", "TMDB 详情缓存尚未完成首次拉取", None
+
+
 def _get_cache_row(db: Session, *, media_type: MediaType, tmdb_id: int, language: str, poster_language: str) -> TMDBMediaCache | None:
     return (
         db.execute(
@@ -523,8 +609,111 @@ def _release_refresh_lock(db: Session, *, row_id: int) -> None:
             .where(TMDBMediaCache.id == row_id)
             .values(refresh_in_progress=False, refresh_started_at=None)
         )
+        db.commit()
 
     with_db_retry(db, _op, attempts=4, base_delay=0.2, module="tmdb_cache", action="release_lock")
+
+
+def _decode_row_payload(row: TMDBMediaCache, *, media_type: MediaType) -> tuple[dict[str, Any] | None, list[int], list[int]]:
+    payload = _load_json(row.payload_json)
+    stored = _load_json(row.update_weekdays_json) if row.update_weekdays_json else None
+    update_weekdays = stored if isinstance(stored, list) else []
+    episode_weekdays = (
+        infer_tv_episode_weekdays_from_details(payload) if isinstance(payload, dict) and media_type == "tv" else []
+    )
+    return (payload if isinstance(payload, dict) else None), update_weekdays, episode_weekdays
+
+
+def _fetch_detail_without_db_write(
+    db: Session,
+    *,
+    media_type: MediaType,
+    tmdb_id: int,
+    language: str,
+    poster_language: str,
+    force: bool,
+    now: datetime,
+) -> tuple[TMDBMediaCache | None, dict[str, Any] | None, list[int], list[int]]:
+    """SQLite 调用方已持有写锁时的无自锁旁路：只读缓存，未命中则直拉 TMDB 并返回带准确终态的临时行。"""
+    from app.core.net_safety import mask_secrets
+
+    existing_row: TMDBMediaCache | None = None
+    try:
+        with isolated_short_session(db) as read_db:
+            existing_row = _get_cache_row(
+                read_db,
+                media_type=media_type,
+                tmdb_id=tmdb_id,
+                language=language,
+                poster_language=poster_language,
+            )
+            if existing_row is not None:
+                read_db.expunge(existing_row)
+    except SQLAlchemyError as exc:
+        logger.debug("tmdb_cache lock-bypass read skipped %s:%s -> %s", media_type, tmdb_id, exc)
+        existing_row = None
+
+    if existing_row is not None and not force and existing_row.expires_at is not None and existing_row.expires_at > now and existing_row.payload_json:
+        payload, update_weekdays, episode_weekdays = _decode_row_payload(existing_row, media_type=media_type)
+        if isinstance(payload, dict):
+            _attach_detail_status(existing_row, status="ok")
+            return existing_row, payload, update_weekdays, episode_weekdays
+
+    configured, api_key, _, _ = _get_runtime_tmdb_config(db)
+    if not configured:
+        return existing_row, None, [], []
+    client = _new_tmdb_client(api_key=api_key, language=language)
+    try:
+        details, update_weekdays, episode_weekdays = _fetch_tmdb_detail(
+            client, media_type=media_type, tmdb_id=tmdb_id, language=language, poster_language=poster_language
+        )
+        if details is None:
+            nf_row = _make_ephemeral_status_row(
+                media_type=media_type,
+                tmdb_id=tmdb_id,
+                language=language,
+                poster_language=poster_language,
+                status="not_found",
+                fail_count=0,
+                fetched_at=now,
+            )
+            return nf_row, None, [], []
+        summary = _extract_summary(details, media_type=media_type)
+        ok_row = TMDBMediaCache(
+            media_type=media_type,
+            tmdb_id=tmdb_id,
+            language=language,
+            poster_language=poster_language,
+            payload_json=_dump_json(details),
+            update_weekdays_json=_dump_json(update_weekdays),
+            fetched_at=now,
+            expires_at=compute_expires_at(details, media_type=media_type, now=now, fail_count=0),
+            fail_count=0,
+            last_error=None,
+            refresh_in_progress=False,
+            refresh_started_at=None,
+            **summary,
+        )
+        _attach_detail_status(ok_row, status="ok")
+        return ok_row, details, update_weekdays, episode_weekdays
+    except Exception as e:
+        masked_err = mask_secrets(str(e))[:1000]
+        if existing_row is not None and existing_row.payload_json:
+            payload, update_weekdays, episode_weekdays = _decode_row_payload(existing_row, media_type=media_type)
+            if isinstance(payload, dict):
+                _attach_detail_status(existing_row, status="ok", error=masked_err, exc=e)
+                return existing_row, payload, update_weekdays, episode_weekdays
+        err_row = _make_ephemeral_status_row(
+            media_type=media_type,
+            tmdb_id=tmdb_id,
+            language=language,
+            poster_language=poster_language,
+            status="upstream_error",
+            error=masked_err,
+            exc=e,
+            fail_count=1,
+        )
+        return err_row, None, [], []
 
 
 def refresh_tmdb_detail_sync(
@@ -536,105 +725,246 @@ def refresh_tmdb_detail_sync(
     poster_language: str,
     force: bool = False,
 ) -> tuple[TMDBMediaCache | None, dict[str, Any] | None, list[int], list[int]]:
-    now = _now()
-    row = _get_cache_row(db, media_type=media_type, tmdb_id=tmdb_id, language=language, poster_language=poster_language)
-    if row is None:
-        row = TMDBMediaCache(media_type=media_type, tmdb_id=tmdb_id, language=language, poster_language=poster_language)
-        db.add(row)
-        db.flush()
+    from app.core.net_safety import mask_secrets
+    from app.db.session import with_db_retry
 
-    if not force and row.expires_at is not None and row.expires_at > now and row.payload_json:
-        payload = _load_json(row.payload_json)
-        stored = _load_json(row.update_weekdays_json) if row.update_weekdays_json else None
-        update_weekdays = stored if isinstance(stored, list) else []
-        episode_weekdays = (
-            infer_tv_episode_weekdays_from_details(payload) if isinstance(payload, dict) and media_type == "tv" else []
+    now = _now()
+    if sqlite_session_holds_write_lock(db):
+        return _fetch_detail_without_db_write(
+            db,
+            media_type=media_type,
+            tmdb_id=tmdb_id,
+            language=language,
+            poster_language=poster_language,
+            force=force,
+            now=now,
         )
-        return row, payload if isinstance(payload, dict) else None, update_weekdays, episode_weekdays
+
+    row_id: int | None = None
+
+    # 短会话 #1：确保缓存行存在并检查未过期缓存（严禁对调用方 db 执行 commit/rollback）
+    with isolated_short_session(db) as init_db:
+        row = _get_cache_row(init_db, media_type=media_type, tmdb_id=tmdb_id, language=language, poster_language=poster_language)
+        if row is None:
+            try:
+                row = TMDBMediaCache(
+                    media_type=media_type,
+                    tmdb_id=tmdb_id,
+                    language=language,
+                    poster_language=poster_language,
+                )
+                init_db.add(row)
+                init_db.commit()
+            except SQLAlchemyError as exc:
+                logger.debug("tmdb_cache insert race/lock skipped %s:%s -> %s", media_type, tmdb_id, exc)
+                try:
+                    init_db.rollback()
+                except Exception as rb_exc:
+                    logger.debug("tmdb_cache init rollback skipped: %s", rb_exc)
+                try:
+                    row = _get_cache_row(
+                        init_db, media_type=media_type, tmdb_id=tmdb_id, language=language, poster_language=poster_language
+                    )
+                except SQLAlchemyError as sel_exc:
+                    logger.debug("tmdb_cache re-select skipped %s:%s -> %s", media_type, tmdb_id, sel_exc)
+                    row = None
+                if row is None:
+                    err_row = _make_ephemeral_status_row(
+                        media_type=media_type,
+                        tmdb_id=tmdb_id,
+                        language=language,
+                        poster_language=poster_language,
+                        status="busy",
+                        error=mask_secrets(str(exc))[:500],
+                        exc=exc,
+                    )
+                    return err_row, None, [], []
+
+        if not force and row.expires_at is not None and row.expires_at > now and row.payload_json:
+            payload, update_weekdays, episode_weekdays = _decode_row_payload(row, media_type=media_type)
+            init_db.expunge(row)
+            _attach_detail_status(row, status="ok" if isinstance(payload, dict) else "busy")
+            return row, payload, update_weekdays, episode_weekdays
+
+        row_id = int(row.id)
+        init_db.expunge(row)
 
     configured, api_key, _, _ = _get_runtime_tmdb_config(db)
     if not configured:
         return row, None, [], []
     client = _new_tmdb_client(api_key=api_key, language=language)
 
-    if not _try_acquire_refresh_lock(db, row_id=row.id, now=now):
-        payload = _load_json(row.payload_json)
-        stored = _load_json(row.update_weekdays_json) if row.update_weekdays_json else None
-        update_weekdays = stored if isinstance(stored, list) else []
-        episode_weekdays = (
-            infer_tv_episode_weekdays_from_details(payload) if isinstance(payload, dict) and media_type == "tv" else []
-        )
-        return row, payload if isinstance(payload, dict) else None, update_weekdays, episode_weekdays
-
-    # R2-74: 拿到行级刷新标记后立即提交释放 SQLite 写锁，绝不在写事务内做 TMDB 网络 I/O
-    row_id = int(row.id)
+    # 短会话 #2：抢占行级刷新锁并立即提交释放连接，绝不在写事务内做 TMDB 网络 I/O
     try:
-        db.commit()
-    except Exception:
-        db.rollback()
+        with isolated_short_session(db) as lock_db:
+            acquired = _try_acquire_refresh_lock(lock_db, row_id=row_id, now=now)
+            if not acquired:
+                cur_row = lock_db.get(TMDBMediaCache, row_id)
+                if cur_row is None:
+                    err_row = _make_ephemeral_status_row(
+                        media_type=media_type,
+                        tmdb_id=tmdb_id,
+                        language=language,
+                        poster_language=poster_language,
+                        status="busy",
+                        error="TMDB 详情正在刷新中，请稍后重试",
+                    )
+                    return err_row, None, [], []
+                payload, update_weekdays, episode_weekdays = _decode_row_payload(cur_row, media_type=media_type)
+                lock_db.expunge(cur_row)
+                if isinstance(payload, dict):
+                    _attach_detail_status(cur_row, status="ok")
+                    return cur_row, payload, update_weekdays, episode_weekdays
+                _attach_detail_status(cur_row, status="busy", error="TMDB 详情正在刷新中，请稍后重试")
+                return cur_row, None, [], []
+    except SQLAlchemyError as lock_exc:
+        masked_lock_err = mask_secrets(str(lock_exc))[:500]
+        logger.warning("tmdb_cache acquire lock failed %s:%s -> %s", media_type, tmdb_id, masked_lock_err)
+        err_row = _make_ephemeral_status_row(
+            media_type=media_type,
+            tmdb_id=tmdb_id,
+            language=language,
+            poster_language=poster_language,
+            status="busy",
+            error=masked_lock_err,
+            exc=lock_exc,
+        )
+        return err_row, None, [], []
 
+    lock_released = False
     try:
         details, update_weekdays, episode_weekdays = _fetch_tmdb_detail(
             client, media_type=media_type, tmdb_id=tmdb_id, language=language, poster_language=poster_language
         )
-        row = db.get(TMDBMediaCache, row_id)
-        if row is None:
-            return None, details, update_weekdays, episode_weekdays
+
         if details is None:
-            row.last_error = None
-            row.fail_count = 0
-            row.fetched_at = now
-            row.expires_at = compute_expires_at({}, media_type=media_type, now=now, fail_count=0)
-            _release_refresh_lock(db, row_id=row_id)
-            db.commit()
-            return row, None, [], []
+            # 确认 HTTP 404：单条原子 UPDATE 同时写回 404 终态并释放刷新锁
+            exp_404 = compute_expires_at({}, media_type=media_type, now=now, fail_count=0)
+            with isolated_short_session(db) as write_db:
+                def _write_not_found() -> None:
+                    write_db.execute(
+                        update(TMDBMediaCache)
+                        .where(TMDBMediaCache.id == row_id)
+                        .values(
+                            last_error=None,
+                            fail_count=0,
+                            fetched_at=now,
+                            expires_at=exp_404,
+                            refresh_in_progress=False,
+                            refresh_started_at=None,
+                        )
+                    )
+                    write_db.commit()
 
+                with_db_retry(write_db, _write_not_found, attempts=4, base_delay=0.2, module="tmdb_cache", action="write_404")
+                lock_released = True
+                saved_row = write_db.get(TMDBMediaCache, row_id)
+                if saved_row is not None:
+                    write_db.expunge(saved_row)
+                    _attach_detail_status(saved_row, status="not_found")
+                    return saved_row, None, [], []
+            nf_row = _make_ephemeral_status_row(
+                media_type=media_type,
+                tmdb_id=tmdb_id,
+                language=language,
+                poster_language=poster_language,
+                status="not_found",
+                fail_count=0,
+                fetched_at=now,
+            )
+            return nf_row, None, [], []
+
+        # 成功拿到详情：在单次 with_db_retry 闭包内以单条 UPDATE 原子写入 payload_json + 摘要 + 解锁
         summary = _extract_summary(details, media_type=media_type)
-        row.payload_json = _dump_json(details)
-        row.update_weekdays_json = _dump_json(update_weekdays)
-        row.fetched_at = now
-        row.expires_at = compute_expires_at(details, media_type=media_type, now=now, fail_count=0)
-        row.fail_count = 0
-        row.last_error = None
-        for k, v in summary.items():
-            setattr(row, k, v)
-        _release_refresh_lock(db, row_id=row_id)
-        db.commit()
-        return row, details, update_weekdays, episode_weekdays
-    except Exception as e:
-        try:
-            db.rollback()
-        except Exception as rb_exc:
-            logger.debug("tmdb_cache rollback skipped: %s", rb_exc)
-        row = db.get(TMDBMediaCache, row_id)
-        if row is None:
-            return None, None, [], []
-        from app.core.net_safety import mask_secrets
+        payload_str = _dump_json(details)
+        uw_str = _dump_json(update_weekdays)
+        exp_ok = compute_expires_at(details, media_type=media_type, now=now, fail_count=0)
+        update_values: dict[str, Any] = {
+            "payload_json": payload_str,
+            "update_weekdays_json": uw_str,
+            "fetched_at": now,
+            "expires_at": exp_ok,
+            "fail_count": 0,
+            "last_error": None,
+            "refresh_in_progress": False,
+            "refresh_started_at": None,
+            **summary,
+        }
+        with isolated_short_session(db) as write_db:
+            def _write_ok() -> None:
+                write_db.execute(
+                    update(TMDBMediaCache)
+                    .where(TMDBMediaCache.id == row_id)
+                    .values(**update_values)
+                )
+                write_db.commit()
 
-        row.fail_count = int(row.fail_count or 0) + 1
-        row.last_error = mask_secrets(str(e))[:1000]
-        row.expires_at = compute_expires_at({}, media_type=media_type, now=now, fail_count=row.fail_count)
-        _release_refresh_lock(db, row_id=row_id)
+            with_db_retry(write_db, _write_ok, attempts=4, base_delay=0.2, module="tmdb_cache", action="write_detail")
+            lock_released = True
+            saved_row = write_db.get(TMDBMediaCache, row_id)
+            if saved_row is not None:
+                write_db.expunge(saved_row)
+                _attach_detail_status(saved_row, status="ok")
+                return saved_row, details, update_weekdays, episode_weekdays
+        return None, details, update_weekdays, episode_weekdays
+    except Exception as e:
+        masked_err = mask_secrets(str(e))[:1000]
+        saved_row: TMDBMediaCache | None = None
         try:
-            db.commit()
-        except Exception:
-            db.rollback()
-        payload = _load_json(row.payload_json)
-        stored = _load_json(row.update_weekdays_json) if row.update_weekdays_json else None
-        update_weekdays = stored if isinstance(stored, list) else []
-        episode_weekdays = (
-            infer_tv_episode_weekdays_from_details(payload) if isinstance(payload, dict) and media_type == "tv" else []
+            with isolated_short_session(db) as err_db:
+                def _write_err() -> None:
+                    cur = err_db.get(TMDBMediaCache, row_id)
+                    next_fail = int(getattr(cur, "fail_count", 0) or 0) + 1
+                    next_exp = compute_expires_at({}, media_type=media_type, now=now, fail_count=next_fail)
+                    err_db.execute(
+                        update(TMDBMediaCache)
+                        .where(TMDBMediaCache.id == row_id)
+                        .values(
+                            fail_count=next_fail,
+                            last_error=masked_err,
+                            expires_at=next_exp,
+                            refresh_in_progress=False,
+                            refresh_started_at=None,
+                        )
+                    )
+                    err_db.commit()
+
+                with_db_retry(err_db, _write_err, attempts=4, base_delay=0.2, module="tmdb_cache", action="write_error")
+                lock_released = True
+                saved_row = err_db.get(TMDBMediaCache, row_id)
+                if saved_row is not None:
+                    err_db.expunge(saved_row)
+        except Exception as db_exc:
+            logger.warning("tmdb_cache write error state failed %s:%s -> %s", media_type, tmdb_id, mask_secrets(str(db_exc)))
+
+        if saved_row is None:
+            err_row = _make_ephemeral_status_row(
+                media_type=media_type,
+                tmdb_id=tmdb_id,
+                language=language,
+                poster_language=poster_language,
+                status="upstream_error",
+                error=masked_err,
+                exc=e,
+                fail_count=1,
+            )
+            return err_row, None, [], []
+
+        payload, update_weekdays, episode_weekdays = _decode_row_payload(saved_row, media_type=media_type)
+        _attach_detail_status(
+            saved_row,
+            status="ok" if isinstance(payload, dict) else "upstream_error",
+            error=masked_err,
+            exc=e,
         )
-        return row, payload if isinstance(payload, dict) else None, update_weekdays, episode_weekdays
+        return saved_row, payload, update_weekdays, episode_weekdays
     finally:
-        try:
-            _release_refresh_lock(db, row_id=row_id)
-            db.commit()
-        except Exception:
+        if not lock_released and row_id is not None:
             try:
-                db.rollback()
-            except Exception as rb_exc:
-                logger.debug("tmdb_cache finalize rollback skipped: %s", rb_exc)
+                with isolated_short_session(db) as rel_db:
+                    _release_refresh_lock(rel_db, row_id=row_id)
+            except Exception as rel_exc:
+                logger.debug("tmdb_cache finalize unlock skipped row_id=%s: %s", row_id, rel_exc)
 
 
 def _refresh_tmdb_detail_background(media_type: MediaType, tmdb_id: int, language: str, poster_language: str) -> None:
@@ -668,6 +998,59 @@ def trigger_refresh_async(db: Session, *, media_type: MediaType, tmdb_id: int, l
         logger.debug("trigger_refresh_async skipped during shutdown: %s", exc)
 
 
+def fetch_tmdb_detail_lightweight(
+    db: Session,
+    *,
+    media_type: MediaType,
+    tmdb_id: int,
+) -> dict[str, Any] | None:
+    """轻量获取单条 TMDB 详情与别名表（仅 1 次 /movie|/tv 请求，绝不遍历拉取 TV 全部季详情，防别名核验请求放大）。"""
+    configured, api_key, language, poster_language = _get_runtime_tmdb_config(db)
+    if not configured:
+        return None
+    cached_payload: dict[str, Any] | None = None
+    try:
+        with isolated_short_session(db) as rdb:
+            row = _get_cache_row(
+                rdb,
+                media_type=media_type,
+                tmdb_id=int(tmdb_id),
+                language=language,
+                poster_language=poster_language,
+            )
+            if row is not None and row.payload_json:
+                parsed = _load_json(row.payload_json)
+                if isinstance(parsed, dict):
+                    cached_payload = parsed
+    except SQLAlchemyError as exc:
+        logger.debug("fetch_tmdb_detail_lightweight cache read skipped %s:%s -> %s", media_type, tmdb_id, exc)
+
+    if isinstance(cached_payload, dict) and (
+        "alternative_titles" in cached_payload or "translations" in cached_payload
+    ):
+        return cached_payload
+
+    client = _new_tmdb_client(api_key=api_key, language=language)
+    req_key = f"light:{media_type}:{int(tmdb_id)}:{language}"
+    try:
+        det = outbound_probe_coordinator.execute(
+            domain="tmdb",
+            source_key="tmdb",
+            request_key=req_key,
+            single_flight=True,
+            fn=lambda: (
+                client.get_movie_details(int(tmdb_id))
+                if media_type == "movie"
+                else client.get_tv_details(int(tmdb_id))
+            ),
+        )
+        if isinstance(det, dict) and det:
+            return det
+    except Exception as exc:
+        logger.debug("fetch_tmdb_detail_lightweight remote skipped %s:%s -> %s", media_type, tmdb_id, exc)
+    return cached_payload
+
+
 def get_tmdb_detail_cached(
     db: Session,
     *,
@@ -680,7 +1063,13 @@ def get_tmdb_detail_cached(
         return False, None, [], [], None
 
     now = _now()
-    row = _get_cache_row(db, media_type=media_type, tmdb_id=tmdb_id, language=language, poster_language=poster_language)
+    row: TMDBMediaCache | None = None
+    with isolated_short_session(db) as read_db:
+        row = _get_cache_row(read_db, media_type=media_type, tmdb_id=tmdb_id, language=language, poster_language=poster_language)
+        if row is not None:
+            read_db.expunge(row)
+    if row is None:
+        row = _get_cache_row(db, media_type=media_type, tmdb_id=tmdb_id, language=language, poster_language=poster_language)
     if row is not None:
         should_touch = _should_schedule_last_accessed_touch(current_value=getattr(row, "last_accessed_at", None), accessed_at=now)
         if should_touch:
@@ -696,22 +1085,16 @@ def get_tmdb_detail_cached(
             )
             return True, details, update_weekdays, episode_weekdays, row2
         if row.expires_at is not None and row.expires_at > now and row.payload_json:
-            payload = _load_json(row.payload_json)
-            stored = _load_json(row.update_weekdays_json) if row.update_weekdays_json else None
-            update_weekdays = stored if isinstance(stored, list) else []
-            episode_weekdays = (
-                infer_tv_episode_weekdays_from_details(payload) if isinstance(payload, dict) and media_type == "tv" else []
-            )
-            return True, payload if isinstance(payload, dict) else None, update_weekdays, episode_weekdays, row
+            payload, update_weekdays, episode_weekdays = _decode_row_payload(row, media_type=media_type)
+            if isinstance(payload, dict):
+                _attach_detail_status(row, status="ok")
+                return True, payload, update_weekdays, episode_weekdays, row
         if row.payload_json:
             trigger_refresh_async(db, media_type=media_type, tmdb_id=tmdb_id, language=language, poster_language=poster_language)
-            payload = _load_json(row.payload_json)
-            stored = _load_json(row.update_weekdays_json) if row.update_weekdays_json else None
-            update_weekdays = stored if isinstance(stored, list) else []
-            episode_weekdays = (
-                infer_tv_episode_weekdays_from_details(payload) if isinstance(payload, dict) and media_type == "tv" else []
-            )
-            return True, payload if isinstance(payload, dict) else None, update_weekdays, episode_weekdays, row
+            payload, update_weekdays, episode_weekdays = _decode_row_payload(row, media_type=media_type)
+            if isinstance(payload, dict):
+                _attach_detail_status(row, status="ok")
+                return True, payload, update_weekdays, episode_weekdays, row
 
     row2, details, update_weekdays, episode_weekdays = refresh_tmdb_detail_sync(
         db,

@@ -480,26 +480,97 @@ def default_redundant_root(target_root: str) -> str:
     return f"{parent.rstrip('/')}/冗余"
 
 
+_REDUNDANT_SYSTEM_RESERVED_PATHS: frozenset[str] = frozenset(
+    {
+        "/",
+        "/媒体库",
+        "/转存目录",
+        "/_回收",
+        "/来自：分享",
+        "/.trash",
+        "/etc",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/boot",
+        "/root",
+        "/app",
+    }
+)
+
+
+def _is_system_reserved_redundant_path(norm_path: str) -> bool:
+    low = str(norm_path or "").strip().lower().rstrip("/") or "/"
+    for reserved in _REDUNDANT_SYSTEM_RESERVED_PATHS:
+        r_low = reserved.lower()
+        if r_low == "/":
+            if low == "/":
+                return True
+        elif low == r_low or low.startswith(f"{r_low}/"):
+            return True
+    return False
+
+
 def validate_redundant_root(
     redundant_root: str,
     *,
     source_root: str,
     target_root: str,
     local: bool = False,
+    reject_reserved: bool = False,
 ) -> str:
-    """F-059 安全红线 1: 冗余根不得与源扫描根或目标根重叠或互为父子目录。"""
-    norm_red = str(redundant_root or "").replace("\\", "/").rstrip("/") or "/"
-    if not norm_red.startswith("/") or norm_red == "/":
-        raise ValueError("冗余区根目录必须是具体的绝对路径（如 /冗余），不能是根目录 /")
+    """F-059 / v2.60.0 安全红线 1: 冗余根不得含非法字符/穿越段、不得为根或系统保留路径，且不得与源扫描根或目标根重叠或互为父子目录。"""
+    raw = str(redundant_root or "").strip()
+    if not raw:
+        raise ValueError("冗余区根目录不能为空")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError("安全限制：冗余区路径不能包含控制字符")
+    slash_raw = raw.replace("\\", "/")
+    raw_segments = [seg for seg in slash_raw.split("/") if seg != ""]
+    if any(seg in ("..", ".") for seg in raw_segments):
+        raise ValueError(f"安全限制：冗余区路径（{raw}）禁止包含相对穿越段（. / ..）")
+    if local and os.name == "nt" and re.match(r"^[A-Za-z]:/", slash_raw):
+        norm_red = slash_raw.rstrip("/")
+    else:
+        if not slash_raw.startswith("/"):
+            raise ValueError(f"冗余区根目录必须是绝对路径（以 / 开头），收到：{raw}")
+        norm_red = "/" + "/".join(raw_segments) if raw_segments else "/"
+        if norm_red == "/":
+            raise ValueError("冗余区根目录必须是具体的绝对路径（如 /冗余），不能是根目录 /")
+        if reject_reserved and _is_system_reserved_redundant_path(norm_red):
+            raise ValueError(f"安全限制：冗余区路径（{norm_red}）不能使用系统或媒体库保留路径")
     for label, other in (("源扫描目录", source_root), ("目标根目录", target_root)):
-        norm_other = str(other or "").replace("\\", "/").rstrip("/")
+        raw_other = str(other or "").strip().replace("\\", "/")
+        if not raw_other:
+            continue
+        other_segments = [seg for seg in raw_other.split("/") if seg != ""]
+        if local and os.name == "nt" and re.match(r"^[A-Za-z]:/", raw_other):
+            norm_other = f"{raw_other[:2]}/{'/'.join(other_segments[1:])}" if len(other_segments) > 1 else raw_other[:2]
+        elif raw_other.startswith("/"):
+            norm_other = "/" + "/".join(other_segments) if other_segments else "/"
+        else:
+            norm_other = "/".join(other_segments)
         if not norm_other:
             continue
-        if (
-            norm_red == norm_other
-            or _path_inside(norm_red, norm_other, local=local)
-            or _path_inside(norm_other, norm_red, local=local)
-        ):
+        if not local:
+            cmp_red = norm_red.lower()
+            cmp_other = norm_other.lower()
+            overlapped = (
+                cmp_other == "/"
+                or cmp_red == cmp_other
+                or cmp_red.startswith(f"{cmp_other}/")
+                or cmp_other.startswith(f"{cmp_red}/")
+            )
+        else:
+            overlapped = (
+                norm_red == norm_other
+                or _path_inside(norm_red, norm_other, local=True)
+                or _path_inside(norm_other, norm_red, local=True)
+            )
+        if overlapped:
             raise ValueError(f"安全限制：冗余区路径（{norm_red}）不得与{label}（{norm_other}）重叠或嵌套")
     return norm_red
 
@@ -652,6 +723,7 @@ def execute_item(
     force_redundant: bool = False,
     wash_rules: dict[str, Any] | None = None,
     existing_origin_name: str | None = None,
+    source_root: str = "",
 ) -> ApplyOutcome:
     """执行单个计划项：确保目标目录 → 冲突判定 → rename → move。
 
@@ -662,6 +734,34 @@ def execute_item(
     target_dir = norm_join(target_root, rel_dir) if rel_dir else norm_join(target_root)
     final_name = target_name or origin_name
     dest_path = norm_join(target_dir, final_name)
+
+    # v2.60.0: 运行期二次复核冗余根目录，防止先改账号冗余目录/后改源或目标目录引发自循环
+    if redundant_root:
+        is_local_adapter = bool(
+            getattr(adapter, "is_local", False)
+            or str(getattr(adapter, "DRIVE_TYPE", "") or "").strip().lower() == "local"
+        )
+        try:
+            redundant_root = validate_redundant_root(
+                redundant_root,
+                source_root=source_root,
+                target_root=target_root,
+                local=is_local_adapter,
+            )
+        except ValueError as exc:
+            return ApplyOutcome(
+                status="skipped",
+                dest_path=dest_path,
+                message=f"安全拦截：冗余区路径复核失败，已阻断移入（{exc}）",
+                error=str(exc),
+            )
+
+    if force_redundant and not redundant_root:
+        return ApplyOutcome(
+            status="skipped",
+            dest_path=dest_path,
+            message="安全拦截：未解析到合法冗余区目录，已跳过冲突文件防误覆盖",
+        )
 
     if force_redundant and redundant_root:
         if dry_run:
@@ -822,6 +922,12 @@ def execute_item(
                 task_name=redundant_task_name,
                 dir_cache=cache,
                 retries=retries,
+            )
+        if conflict_policy in ("redundant", "upgrade") and not redundant_root:
+            return ApplyOutcome(
+                status="skipped",
+                dest_path=dest_path,
+                message="安全拦截：未解析到合法冗余区目录，已跳过冲突文件防误覆盖",
             )
         if conflict_policy == "skip":
             return ApplyOutcome(status="skipped", dest_path=dest_path, message=f"目标已存在同名文件，按策略跳过：{dest_path}")

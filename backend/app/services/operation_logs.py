@@ -21,8 +21,12 @@ logger = logging.getLogger(__name__)
 OPERATION_MODULES: tuple[tuple[str, str], ...] = (
     ("dl302_strm", "STRM 生成"),
     ("dl302_cas", "CAS 生成"),
+    ("dl2", "302 直链播放"),
+    ("edge_gateway", "外部边缘网关"),
     ("strm_scrape", "NFO 刮削"),
     ("lsdir_cache", "目录缓存"),
+    ("lsdir_scan", "网盘目录扫描"),
+    ("drive_lsdir_scan", "网盘全量扫描"),
     ("tmdb_cache", "TMDB 缓存"),
     ("notify", "通知推送"),
     ("subscription", "订阅同步"),
@@ -30,23 +34,36 @@ OPERATION_MODULES: tuple[tuple[str, str], ...] = (
     ("playback_ingest", "播放采集"),
     ("workflow", "工作流"),
     ("monitor_organize", "监控整理"),
+    ("organize_records", "整理记录"),
+    ("organize_redundant", "冗余区整理"),
+    ("drama", "追剧转存"),
+    ("drama_quality_policy", "画质与洗版策略"),
+    ("drama_auto_search", "任务自动追更"),
+    ("resource_search", "资源搜索"),
     ("backup", "备份与配置"),
     ("strm_health", "STRM 巡检"),
     ("strm_rewrite", "STRM 改址"),
     ("strm_sync", "STRM 同步"),
     ("strm_reconcile", "STRM 孤儿对账"),
-    ("organize_redundant", "冗余区整理"),
+    ("library_dedup", "媒体库精准去重"),
+    ("library_delete", "媒体库文件清理"),
     ("library_repair", "库内重整"),
+    ("bluray_migrate", "蓝光目录迁移"),
     ("drive_account", "网盘账号"),
+    ("drive_probe", "网盘账号探活"),
     ("account_select", "账号调度"),
     ("drive_trash", "网盘回收站"),
-    ("drama_auto_search", "任务自动追更"),
+    ("file_manager", "网盘文件管理"),
     ("keyword_sub", "关键词订阅"),
     ("rss_sub", "RSS 订阅"),
     ("tmdb_sub", "TMDB 榜单订阅"),
+    ("magnet_subscription", "磁力订阅"),
     ("offline", "离线监控"),
     ("offline_download", "磁力离线"),
+    ("offline_downloads", "离线下载任务"),
+    ("offline_ad_filter", "离线广告过滤"),
     ("outbound", "出站代理"),
+    ("emby_webhook", "Emby 回调联动"),
     ("maintenance", "保留期清理"),
     ("scheduler", "定时调度"),
     ("template", "任务模板"),
@@ -55,10 +72,40 @@ OPERATION_MODULES: tuple[tuple[str, str], ...] = (
     ("sync", "网盘同步"),
     ("selfcheck", "系统体检"),
     ("credentials", "凭据安全"),
+    ("auth", "登录与会话"),
+    ("plugins", "扩展插件"),
     ("webpush", "浏览器推送"),
     ("telegram", "Telegram 监控"),
+    ("telegram_capture", "TG 频道捕链"),
+    ("system", "系统运行"),
 )
 OPERATION_MODULE_LABELS = dict(OPERATION_MODULES)
+
+
+def get_operation_module_label(module: str) -> str:
+    key = str(module or "").strip()
+    return OPERATION_MODULE_LABELS.get(key, key)
+
+
+def list_operation_modules(db: Session | None = None) -> list[dict[str, str]]:
+    """返回完整运行日志模块下拉选项（静态注册表 + 数据库已出现模块动态合并，去重保序）。"""
+    seen: set[str] = set()
+    options: list[dict[str, str]] = []
+    for code, label in OPERATION_MODULES:
+        if code not in seen:
+            seen.add(code)
+            options.append({"code": code, "label": label})
+    if db is not None:
+        try:
+            db_mods = db.scalars(select(OperationLog.module).distinct().order_by(OperationLog.module.asc())).all()
+            for raw_mod in db_mods:
+                code = str(raw_mod or "").strip()
+                if code and code not in seen:
+                    seen.add(code)
+                    options.append({"code": code, "label": get_operation_module_label(code)})
+        except Exception as exc:
+            logger.debug("动态枚举 operation_logs 模块列表失败: %s", exc)
+    return options
 
 
 def _now() -> datetime:

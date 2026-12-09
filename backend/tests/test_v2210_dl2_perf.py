@@ -142,7 +142,7 @@ def test_r2136_hop_session_pool_headers_prewarm_and_stats(db_session, monkeypatc
                 headers=tok_hdr,
                 follow_redirects=False,
             )
-            assert r_warm.status_code == 307
+            assert r_warm.status_code == 302
             assert r_warm.headers["x-dl2-cache"] == "prewarm"
             assert "x-dl2-resolve-ms" in r_warm.headers
             assert "x-dl2-hop-ms" in r_warm.headers
@@ -155,7 +155,7 @@ def test_r2136_hop_session_pool_headers_prewarm_and_stats(db_session, monkeypatc
                 headers=tok_hdr,
                 follow_redirects=False,
             )
-            assert r_hit.status_code == 307
+            assert r_hit.status_code == 302
             assert r_hit.headers["x-dl2-cache"] == "hit"
             assert hop_calls == 1
 

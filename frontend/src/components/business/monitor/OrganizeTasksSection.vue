@@ -62,6 +62,10 @@ import {
   type VarietyExtraPolicy,
 } from '@/types/monitorOrganize'
 
+import {
+  fetchRedundantSettings,
+  type RedundantAccountSettingsResult,
+} from '@/api/opsCenter'
 import ConfirmDialog from './ConfirmDialog.vue'
 import MonitorModal from './MonitorModal.vue'
 import OrganizeRunDrawer from './OrganizeRunDrawer.vue'
@@ -615,6 +619,31 @@ const isInline115NormalDrive = computed(() => {
 const showRedundantPanel = computed(
   () => taskDialog.form.conflict_policy === 'redundant' || taskDialog.form.conflict_policy === 'upgrade',
 )
+const redundantSettings = ref<RedundantAccountSettingsResult | null>(null)
+const selectedAccountRedundantOverride = computed(() => {
+  const cfg = redundantSettings.value
+  if (!cfg || !cfg.custom_enabled) return null
+  if (taskDialog.sourceForm.source_type === 'local') return null
+  const accName = String(taskDialog.sourceForm.account_name || '').trim()
+  if (!accName) return null
+  const acc = (driveAccounts.value || []).find((a) => String(a.name || '').trim() === accName)
+  if (!acc) return null
+  const customRoot = String(cfg.accounts?.[String(acc.id)] || '').trim()
+  if (!customRoot) return null
+  return {
+    accountId: acc.id,
+    accountName: accName,
+    customRoot,
+  }
+})
+
+async function loadRedundantSettingsSafe() {
+  try {
+    redundantSettings.value = await fetchRedundantSettings()
+  } catch {
+    // 静默忽略权限或网络抖动，避免影响整理任务表单主流程
+  }
+}
 const showWashRulesPanel = computed(
   () => taskDialog.form.dedupe_policy === 'keep_best' || taskDialog.form.conflict_policy === 'upgrade',
 )
@@ -891,6 +920,7 @@ watch(
 )
 
 function openTaskDialog(row?: OrganizeTaskItem) {
+  void loadRedundantSettingsSafe()
   taskDialog.isEdit = Boolean(row)
   taskDialog.id = row?.id || 0
   const boundSource = row ? sourceById(row.source_id) : undefined
@@ -2065,6 +2095,15 @@ defineExpose({
                 ? '智能洗版冗余区设置（被替换的旧低画质版与洗版淘汰副本将安全移入此目录，绝不硬删，支持一键还原）'
                 : '冗余区设置（与目标库平级，不参与 STRM 生成；同名不同大小将标为待确认避免误移）'
             }}
+          </div>
+          <div
+            v-if="selectedAccountRedundantOverride"
+            class="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-700 dark:text-amber-300"
+          >
+            <span class="font-semibold">已由全局自定义冗余目录强接管：</span>
+            云盘账号「{{ selectedAccountRedundantOverride.accountName }}」当前已统一指定冗余根目录为
+            <code class="rounded bg-amber-500/15 px-1 py-0.5 font-mono">{{ selectedAccountRedundantOverride.customRoot }}</code>
+            ，本任务运行时将强制使用该路径（下方单任务根路径仅在关闭全局自定义开关后回退生效；如需修改请前往「整理 → 文件管理 → 整理冗余区」）。
           </div>
           <div class="grid gap-3 sm:grid-cols-3">
             <label class="block">

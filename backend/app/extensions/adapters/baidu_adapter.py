@@ -1163,7 +1163,15 @@ class BaiduAdapter(BaseCloudDriveAdapter):
                         "message": f"第 {page} 页列出目录失败: {self._get_error_message(errno)}",
                         "data": {"list": []},
                     }
-                batch = info.get("list") or []
+                if "list" not in info or not isinstance(info.get("list"), list):
+                    return {
+                        "code": 1,
+                        "protocol_drift": True,
+                        "protocol_drift_reason": "missing_list",
+                        "message": f"protocol_drift: 百度网盘第 {page} 页列目录响应缺少 list 列表字段",
+                        "data": {"list": []},
+                    }
+                batch = info["list"]
                 if not batch:
                     break
                 added_in_page = 0

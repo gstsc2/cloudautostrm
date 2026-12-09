@@ -1367,6 +1367,7 @@ def _probe_drive_account_snapshot(snapshot: DriveAccountSnapshot) -> DriveAccoun
     ok = False
     runtime_status = "error"
     last_error: str | None = "驱动实例创建失败"
+    raw_exc: Exception | None = None
     config_json_value = snapshot.config_json
     profile_json_value: str | None = None
     transient_failure = False
@@ -1376,6 +1377,10 @@ def _probe_drive_account_snapshot(snapshot: DriveAccountSnapshot) -> DriveAccoun
             ok = adapter.init()
             runtime_status = "active" if ok else "inactive"
             adapter_err = str(getattr(adapter, "last_init_error", "") or "").strip()
+            if adapter_err:
+                from app.core.net_safety import scrub_sensitive_text
+
+                adapter_err = scrub_sensitive_text(adapter_err, max_len=240)
             last_error = None if ok else (adapter_err or "驱动初始化失败")
             if ok:
                 config_snapshot = merge_runtime_account_config_values(
@@ -1423,6 +1428,7 @@ def _probe_drive_account_snapshot(snapshot: DriveAccountSnapshot) -> DriveAccoun
         except Exception as exc:
             from app.core.net_safety import humanize_adapter_error
 
+            raw_exc = exc
             ok = False
             runtime_status = "error"
             last_error = humanize_adapter_error(exc)
@@ -1432,6 +1438,29 @@ def _probe_drive_account_snapshot(snapshot: DriveAccountSnapshot) -> DriveAccoun
         probe_fail_count = 0
         enabled = snapshot.enabled
     else:
+        try:
+            from app.core.net_safety import scrub_sensitive_text
+            from app.extensions.runtime.drive_op import (
+                DriveErrorKind,
+                classify_drive_error,
+                infer_adapter_channel,
+            )
+            from app.services.lsdir_engine.cliff_guard import record_and_alert_protocol_drift
+
+            classified_probe = classify_drive_error(raw_exc or last_error or "", drive_type=snapshot.drive_type)
+            if classified_probe.kind == DriveErrorKind.PROTOCOL_DRIFT:
+                channel = infer_adapter_channel(adapter, runtime_config)
+                health_key = str(getattr(adapter, "_rate_limit_key", "") or f"probe:{snapshot.id}:{snapshot.drive_type}")
+                record_and_alert_protocol_drift(
+                    account_key=health_key,
+                    drive_type=snapshot.drive_type,
+                    channel=channel,
+                    account_name=snapshot.name,
+                    path="/",
+                    reason=f"probe:{scrub_sensitive_text(last_error or 'protocol_drift', max_len=200)}",
+                )
+        except Exception as drift_exc:
+            logger.debug("probe protocol_drift hook skipped account_id=%s err=%s", snapshot.id, drift_exc)
         probe_fail_count = int(snapshot.probe_fail_count or 0) + 1
         enabled = snapshot.enabled and probe_fail_count < PROBE_FAIL_DISABLE_THRESHOLD
         # 网络/服务端抖动在未达禁用阈值前不降级状态：

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.57.5"
+    "version": "v2.60.0"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -1424,7 +1424,7 @@
           "dl302"
         ],
         "summary": "Get Dl302 Three Way Reconcile",
-        "description": "v2.9.0 / F-070: 三方差集只读对账。\n- 默认（include_drive_scan=false）：保持同步快速返回（缓存 ↔ STRM ↔ 外部媒体库，<1s）。\n- include_drive_scan=true：启动后台网盘实时列举任务并立即 HTTP 202 返回 job_id。\n- 传 job_id：查询指定后台对账任务的进度与报告。",
+        "description": "v2.9.0 / F-070 / F-M12: 三方差集只读对账（短会话解耦，磁盘遍历零持 DB 连接）。\n- 默认（include_drive_scan=false）：保持同步快速返回（缓存 ↔ STRM ↔ 外部媒体库，<1s）。\n- include_drive_scan=true：启动后台网盘实时列举任务并立即 HTTP 202 返回 job_id。\n- 传 job_id：查询指定后台对账任务的进度与报告。",
         "operationId": "get_dl302_three_way_reconcile_api_dl302_reconcile_three_way_get",
         "security": [
           {
@@ -1563,7 +1563,7 @@
           "dl302"
         ],
         "summary": "Export Dl302 Reconcile Report",
-        "description": "F-070: 导出三方差集对账报告（CSV UTF-8 BOM / JSON 附件下载）。",
+        "description": "F-070 / F-M12: 导出三方差集对账报告（CSV UTF-8 BOM / JSON 附件下载，零长 DB 会话）。",
         "operationId": "export_dl302_reconcile_report_api_dl302_reconcile_export_get",
         "security": [
           {
@@ -4976,6 +4976,71 @@
         }
       }
     },
+    "/api/drive-accounts/{account_id}/protocol-diagnostic": {
+      "post": {
+        "tags": [
+          "drive-accounts"
+        ],
+        "summary": "Post Account Protocol Diagnostic",
+        "description": "v2.58.0 (API-2): 导出白名单 Schema 骨架脱敏协议诊断快照（零长 DB 会话、60s 冷却、后台低优隔离）。",
+        "operationId": "post_account_protocol_diagnostic_api_drive_accounts__account_id__protocol_diagnostic_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Account Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DriveProtocolDiagnosticIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DriveProtocolDiagnosticOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/drive-accounts/{account_id}/references": {
       "get": {
         "tags": [
@@ -7938,6 +8003,52 @@
         },
         "responses": {
           "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/tasks/{task_id}/quality/flush-pending": {
+      "post": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Post Flush Pending Quality Wait",
+        "description": "v2.59.0 Stage 1: 不等高画质延迟窗口，立刻转存当前挂起版本（force_bypass_quality_wait=True）。",
+        "operationId": "post_flush_pending_quality_wait_api_tasks__task_id__quality_flush_pending_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Task Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
@@ -12387,6 +12498,84 @@
         }
       }
     },
+    "/api/settings/drama-quality-policy": {
+      "get": {
+        "tags": [
+          "system-settings"
+        ],
+        "summary": "Get Drama Quality Policy Settings",
+        "description": "v2.59.0 Stage 1: 读取全局与分档追剧/电影画质策略。",
+        "operationId": "get_drama_quality_policy_settings_api_settings_drama_quality_policy_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Drama Quality Policy Settings Api Settings Drama Quality Policy Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "system-settings"
+        ],
+        "summary": "Put Drama Quality Policy Settings",
+        "description": "v2.59.0 Stage 1: 更新全局与分档追剧/电影画质策略（严格边界校验 + 审计）。",
+        "operationId": "put_drama_quality_policy_settings_api_settings_drama_quality_policy_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Payload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Put Drama Quality Policy Settings Api Settings Drama Quality Policy Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
     "/api/system/overview": {
       "get": {
         "tags": [
@@ -13581,7 +13770,8 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "string"
+                  "type": "string",
+                  "maxLength": 64
                 },
                 {
                   "type": "null"
@@ -13597,7 +13787,8 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "string"
+                  "type": "string",
+                  "maxLength": 32
                 },
                 {
                   "type": "null"
@@ -13613,7 +13804,8 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "string"
+                  "type": "string",
+                  "maxLength": 512
                 },
                 {
                   "type": "null"
@@ -13629,7 +13821,8 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "string"
+                  "type": "string",
+                  "maxLength": 200
                 },
                 {
                   "type": "null"
@@ -13646,6 +13839,39 @@
               "type": "boolean",
               "default": false,
               "title": "Only Missing Nfo"
+            }
+          },
+          {
+            "name": "locked",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Locked"
+            }
+          },
+          {
+            "name": "identify_source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 32
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Identify Source"
             }
           },
           {
@@ -13885,6 +14111,16 @@
               "default": false,
               "title": "Download Episode Thumbs"
             }
+          },
+          {
+            "name": "notify_emby",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Notify Emby"
+            }
           }
         ],
         "responses": {
@@ -13966,6 +14202,146 @@
             }
           }
         }
+      }
+    },
+    "/api/strm-scrape/ai-preview": {
+      "post": {
+        "tags": [
+          "strm-scrape"
+        ],
+        "summary": "Post Ai Preview",
+        "description": "v2.58.2: 纯只读 AI 兜底预览（零长 DB 会话、按作品目录聚合、不改任何本地 NFO 与数据库行）。",
+        "operationId": "post_ai_preview_api_strm_scrape_ai_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StrmScrapeAiPreviewIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StrmScrapeAiPreviewOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/strm-scrape/ai-apply": {
+      "post": {
+        "tags": [
+          "strm-scrape"
+        ],
+        "summary": "Post Ai Apply",
+        "description": "v2.58.2: 将用户在 AI 兜底预览中明确同意的作品写入索引并排队补全 NFO 与海报。",
+        "operationId": "post_ai_apply_api_strm_scrape_ai_apply_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StrmScrapeAiApplyIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StrmScrapeAiApplyOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/strm-scrape/items/batch-lock": {
+      "post": {
+        "tags": [
+          "strm-scrape"
+        ],
+        "summary": "Post Batch Lock Items",
+        "operationId": "post_batch_lock_items_api_strm_scrape_items_batch_lock_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StrmScrapeBatchLockIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StrmScrapeBatchLockOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
       }
     },
     "/api/strm-scrape/items/{item_id}/lock": {
@@ -14714,13 +15090,85 @@
         ]
       }
     },
+    "/api/playback/first-play-config": {
+      "get": {
+        "tags": [
+          "playback"
+        ],
+        "summary": "Get First Play Config",
+        "description": "v2.60.0: 获取首播秒开 / 新入库自动增量 MediaInfo 预探测配置。",
+        "operationId": "get_first_play_config_api_playback_first_play_config_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaybackFirstPlayConfigOut"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "playback"
+        ],
+        "summary": "Put First Play Config",
+        "description": "v2.60.0: 保存首播秒开 / 新入库自动增量 MediaInfo 预探测配置（严格校验，非法参数返回 400 并记录审计日志）。",
+        "operationId": "put_first_play_config_api_playback_first_play_config_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlaybackFirstPlayConfigIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaybackFirstPlayConfigOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
     "/api/playback/stream-cache-stats": {
       "get": {
         "tags": [
           "playback"
         ],
         "summary": "Get Stream Cache Stats",
-        "description": "F-054: 查询片头首段 LRU 缓存命中率与磁盘占用。",
+        "description": "F-054 / v2.60.0: 查询片头首段 LRU 缓存命中率、磁盘占用与 :8097 反代指标（双进程模式聚合 :8001 真实数据）。",
         "operationId": "get_stream_cache_stats_api_playback_stream_cache_stats_get",
         "responses": {
           "200": {
@@ -21053,6 +21501,72 @@
         ]
       }
     },
+    "/api/monitor-organize/redundant/settings": {
+      "get": {
+        "tags": [
+          "monitor-organize"
+        ],
+        "summary": "Get Redundant Settings Endpoint",
+        "operationId": "get_redundant_settings_endpoint_api_monitor_organize_redundant_settings_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "monitor-organize"
+        ],
+        "summary": "Update Redundant Settings Endpoint",
+        "operationId": "update_redundant_settings_endpoint_api_monitor_organize_redundant_settings_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RedundantAccountSettingsIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
     "/api/monitor-organize/redundant/stats": {
       "get": {
         "tags": [
@@ -21883,6 +22397,25 @@
               "type": "string",
               "default": "all",
               "title": "Status"
+            }
+          },
+          {
+            "name": "identify_source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "ai",
+                "ai_hit",
+                "ai_miss",
+                "tmdb",
+                "rule",
+                "manual"
+              ],
+              "type": "string",
+              "default": "all",
+              "title": "Identify Source"
             }
           },
           {
@@ -32462,6 +32995,11 @@
               }
             ],
             "title": "Skip Static If Cached"
+          },
+          "force_empty_overwrite": {
+            "type": "boolean",
+            "title": "Force Empty Overwrite",
+            "default": false
           }
         },
         "type": "object",
@@ -34077,6 +34615,11 @@
             "type": "boolean",
             "title": "Rescan Static",
             "default": false
+          },
+          "force_empty_overwrite": {
+            "type": "boolean",
+            "title": "Force Empty Overwrite",
+            "default": false
           }
         },
         "type": "object",
@@ -35374,6 +35917,95 @@
         },
         "type": "object",
         "title": "DriveNativeTrashCleanIn"
+      },
+      "DriveProtocolDiagnosticIn": {
+        "properties": {
+          "sample_path": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sample Path"
+          },
+          "include_download_probe": {
+            "type": "boolean",
+            "title": "Include Download Probe",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "DriveProtocolDiagnosticIn"
+      },
+      "DriveProtocolDiagnosticOut": {
+        "properties": {
+          "schema_version": {
+            "type": "string",
+            "title": "Schema Version"
+          },
+          "captured_at": {
+            "type": "string",
+            "title": "Captured At"
+          },
+          "account_id": {
+            "type": "integer",
+            "title": "Account Id"
+          },
+          "drive_type": {
+            "type": "string",
+            "title": "Drive Type"
+          },
+          "channel": {
+            "type": "string",
+            "title": "Channel"
+          },
+          "profile": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Profile"
+          },
+          "active_overrides": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Active Overrides"
+          },
+          "privacy_guarantee": {
+            "type": "string",
+            "title": "Privacy Guarantee"
+          },
+          "diagnosis": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Diagnosis"
+          },
+          "steps": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Steps"
+          },
+          "http_traces": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Http Traces"
+          }
+        },
+        "type": "object",
+        "required": [
+          "schema_version",
+          "captured_at",
+          "account_id",
+          "drive_type",
+          "channel",
+          "privacy_guarantee"
+        ],
+        "title": "DriveProtocolDiagnosticOut"
       },
       "DriveTrashIn": {
         "properties": {
@@ -43199,6 +43831,13 @@
             "type": "array",
             "title": "Modules"
           },
+          "module_options": {
+            "items": {
+              "$ref": "#/components/schemas/OperationLogModuleOptionOut"
+            },
+            "type": "array",
+            "title": "Module Options"
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/OperationLogOut"
@@ -43214,6 +43853,24 @@
           "page_size"
         ],
         "title": "OperationLogListOut"
+      },
+      "OperationLogModuleOptionOut": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "label"
+        ],
+        "title": "OperationLogModuleOptionOut"
       },
       "OperationLogOut": {
         "properties": {
@@ -45216,6 +45873,84 @@
         ],
         "title": "PlaybackAccelConfigOut"
       },
+      "PlaybackFirstPlayConfigIn": {
+        "properties": {
+          "mediainfo_preprobe_enabled": {
+            "title": "Mediainfo Preprobe Enabled",
+            "description": "是否启用新入库 .strm 自动增量 MediaInfo 预探测"
+          },
+          "max_changed_strm_trigger": {
+            "title": "Max Changed Strm Trigger",
+            "description": "单次最多允许多少条变更 .strm 触发自动预探测（1-500）"
+          },
+          "max_batch_items": {
+            "title": "Max Batch Items",
+            "description": "单批最多预探测条数（1-30）"
+          },
+          "delay_seconds": {
+            "title": "Delay Seconds",
+            "description": "入库刷新后延迟等待秒数（0-120）"
+          },
+          "interval_115_seconds": {
+            "title": "Interval 115 Seconds",
+            "description": "115 盘串行预探测最小间隔秒数（3-30）"
+          },
+          "interval_other_seconds": {
+            "title": "Interval Other Seconds",
+            "description": "其他网盘串行预探测最小间隔秒数（2-30）"
+          },
+          "write_sidecar_json": {
+            "title": "Write Sidecar Json",
+            "description": "预探测成功后是否零额外流量顺手落盘 *-mediainfo.json"
+          }
+        },
+        "type": "object",
+        "title": "PlaybackFirstPlayConfigIn",
+        "description": "v2.60.0: 首播秒开 / 增量 MediaInfo 预探测配置写入模型（交由 normalize_playback_first_play_config 严格校验转 400）。"
+      },
+      "PlaybackFirstPlayConfigOut": {
+        "properties": {
+          "mediainfo_preprobe_enabled": {
+            "type": "boolean",
+            "title": "Mediainfo Preprobe Enabled"
+          },
+          "max_changed_strm_trigger": {
+            "type": "integer",
+            "title": "Max Changed Strm Trigger"
+          },
+          "max_batch_items": {
+            "type": "integer",
+            "title": "Max Batch Items"
+          },
+          "delay_seconds": {
+            "type": "number",
+            "title": "Delay Seconds"
+          },
+          "interval_115_seconds": {
+            "type": "number",
+            "title": "Interval 115 Seconds"
+          },
+          "interval_other_seconds": {
+            "type": "number",
+            "title": "Interval Other Seconds"
+          },
+          "write_sidecar_json": {
+            "type": "boolean",
+            "title": "Write Sidecar Json"
+          }
+        },
+        "type": "object",
+        "required": [
+          "mediainfo_preprobe_enabled",
+          "max_changed_strm_trigger",
+          "max_batch_items",
+          "delay_seconds",
+          "interval_115_seconds",
+          "interval_other_seconds",
+          "write_sidecar_json"
+        ],
+        "title": "PlaybackFirstPlayConfigOut"
+      },
       "PlaybackHotItemOut": {
         "properties": {
           "title": {
@@ -46339,6 +47074,18 @@
             "title": "Rewrite Playback Info",
             "default": true
           },
+          "bypass_intranet": {
+            "type": "boolean",
+            "title": "Bypass Intranet",
+            "default": false
+          },
+          "bypass_cidrs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Bypass Cidrs"
+          },
           "enabled": {
             "type": "boolean",
             "title": "Enabled",
@@ -46396,6 +47143,18 @@
             "type": "boolean",
             "title": "Rewrite Playback Info",
             "default": true
+          },
+          "bypass_intranet": {
+            "type": "boolean",
+            "title": "Bypass Intranet",
+            "default": false
+          },
+          "bypass_cidrs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Bypass Cidrs"
           },
           "enabled": {
             "type": "boolean",
@@ -46704,6 +47463,24 @@
         },
         "type": "object",
         "title": "RecordDeletePreviewIn"
+      },
+      "RedundantAccountSettingsIn": {
+        "properties": {
+          "custom_enabled": {
+            "type": "boolean",
+            "title": "Custom Enabled",
+            "default": false
+          },
+          "accounts": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Accounts"
+          }
+        },
+        "type": "object",
+        "title": "RedundantAccountSettingsIn"
       },
       "RedundantPurgeIn": {
         "properties": {
@@ -49181,6 +49958,560 @@
         "type": "object",
         "title": "StrmBackfillNfoIn"
       },
+      "StrmScrapeAiApplyIn": {
+        "properties": {
+          "approvals": {
+            "items": {
+              "$ref": "#/components/schemas/StrmScrapeAiApprovalIn"
+            },
+            "type": "array",
+            "maxItems": 50,
+            "minItems": 1,
+            "title": "Approvals"
+          },
+          "missed_item_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "maxItems": 500,
+            "title": "Missed Item Ids"
+          },
+          "download_images": {
+            "type": "boolean",
+            "title": "Download Images",
+            "default": true
+          },
+          "download_episode_thumbs": {
+            "type": "boolean",
+            "title": "Download Episode Thumbs",
+            "default": false
+          },
+          "notify_emby": {
+            "type": "boolean",
+            "title": "Notify Emby",
+            "default": true
+          },
+          "concurrency": {
+            "type": "integer",
+            "maximum": 6.0,
+            "minimum": 1.0,
+            "title": "Concurrency",
+            "default": 3
+          },
+          "tmdb_qps": {
+            "type": "number",
+            "maximum": 12.0,
+            "minimum": 0.5,
+            "title": "Tmdb Qps",
+            "default": 5.0
+          },
+          "start_scrape": {
+            "type": "boolean",
+            "title": "Start Scrape",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "approvals"
+        ],
+        "title": "StrmScrapeAiApplyIn"
+      },
+      "StrmScrapeAiApplyOut": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "default": true
+          },
+          "applied_works": {
+            "type": "integer",
+            "title": "Applied Works",
+            "default": 0
+          },
+          "applied_items": {
+            "type": "integer",
+            "title": "Applied Items",
+            "default": 0
+          },
+          "skipped_locked": {
+            "type": "integer",
+            "title": "Skipped Locked",
+            "default": 0
+          },
+          "marked_missed": {
+            "type": "integer",
+            "title": "Marked Missed",
+            "default": 0
+          },
+          "deferred_rescrape": {
+            "type": "boolean",
+            "title": "Deferred Rescrape",
+            "default": false
+          },
+          "item_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Item Ids"
+          },
+          "scrape": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scrape"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "StrmScrapeAiApplyOut"
+      },
+      "StrmScrapeAiApprovalIn": {
+        "properties": {
+          "item_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "maxItems": 2000,
+            "minItems": 1,
+            "title": "Item Ids"
+          },
+          "media_type": {
+            "type": "string",
+            "enum": [
+              "movie",
+              "tv"
+            ],
+            "title": "Media Type"
+          },
+          "tmdb_id": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Tmdb Id"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "year": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 2200.0,
+                "minimum": 1870.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Year"
+          },
+          "lock": {
+            "type": "boolean",
+            "title": "Lock",
+            "default": true
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "ai_hit",
+              "tmdb_hit",
+              "ai",
+              "tmdb"
+            ],
+            "title": "Source",
+            "default": "ai_hit"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "item_ids",
+          "media_type",
+          "tmdb_id"
+        ],
+        "title": "StrmScrapeAiApprovalIn"
+      },
+      "StrmScrapeAiPreviewIn": {
+        "properties": {
+          "item_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array",
+                "maxItems": 2000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Item Ids"
+          },
+          "dir_prefix": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dir Prefix"
+          },
+          "statuses": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "pending",
+                    "scraped",
+                    "failed",
+                    "doubt"
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Statuses"
+          },
+          "only_missing_nfo": {
+            "type": "boolean",
+            "title": "Only Missing Nfo",
+            "default": false
+          },
+          "q": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Q"
+          },
+          "max_works": {
+            "type": "integer",
+            "maximum": 20.0,
+            "minimum": 1.0,
+            "title": "Max Works",
+            "default": 10
+          }
+        },
+        "type": "object",
+        "title": "StrmScrapeAiPreviewIn"
+      },
+      "StrmScrapeAiPreviewOut": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "default": true
+          },
+          "ai_configured": {
+            "type": "boolean",
+            "title": "Ai Configured",
+            "default": true
+          },
+          "ai_model": {
+            "type": "string",
+            "title": "Ai Model",
+            "default": ""
+          },
+          "elapsed_ms": {
+            "type": "integer",
+            "title": "Elapsed Ms",
+            "default": 0
+          },
+          "total_works": {
+            "type": "integer",
+            "title": "Total Works",
+            "default": 0
+          },
+          "total_items": {
+            "type": "integer",
+            "title": "Total Items",
+            "default": 0
+          },
+          "matched_works": {
+            "type": "integer",
+            "title": "Matched Works",
+            "default": 0
+          },
+          "ai_hit_works": {
+            "type": "integer",
+            "title": "Ai Hit Works",
+            "default": 0
+          },
+          "tmdb_hit_works": {
+            "type": "integer",
+            "title": "Tmdb Hit Works",
+            "default": 0
+          },
+          "unmatched_works": {
+            "type": "integer",
+            "title": "Unmatched Works",
+            "default": 0
+          },
+          "truncated_works": {
+            "type": "integer",
+            "title": "Truncated Works",
+            "default": 0
+          },
+          "skipped_locked": {
+            "type": "integer",
+            "title": "Skipped Locked",
+            "default": 0
+          },
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "default": ""
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/StrmScrapeAiPreviewWorkOut"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "title": "StrmScrapeAiPreviewOut"
+      },
+      "StrmScrapeAiPreviewWorkOut": {
+        "properties": {
+          "work_key": {
+            "type": "string",
+            "title": "Work Key"
+          },
+          "sample_item_id": {
+            "type": "integer",
+            "title": "Sample Item Id"
+          },
+          "item_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Item Ids"
+          },
+          "item_count": {
+            "type": "integer",
+            "title": "Item Count",
+            "default": 0
+          },
+          "rel_path": {
+            "type": "string",
+            "title": "Rel Path"
+          },
+          "dir_rel": {
+            "type": "string",
+            "title": "Dir Rel"
+          },
+          "file_name": {
+            "type": "string",
+            "title": "File Name"
+          },
+          "current_status": {
+            "type": "string",
+            "title": "Current Status"
+          },
+          "current_error": {
+            "type": "string",
+            "title": "Current Error",
+            "default": ""
+          },
+          "stage": {
+            "type": "string",
+            "title": "Stage",
+            "default": "none"
+          },
+          "ai_status": {
+            "type": "string",
+            "enum": [
+              "ai_hit",
+              "tmdb_hit",
+              "ai_miss"
+            ],
+            "title": "Ai Status",
+            "default": "ai_miss"
+          },
+          "verified": {
+            "type": "boolean",
+            "title": "Verified",
+            "default": false
+          },
+          "media_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Media Type"
+          },
+          "tmdb_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmdb Id"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "year": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Year"
+          },
+          "poster_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Poster Path"
+          },
+          "confidence": {
+            "type": "number",
+            "title": "Confidence",
+            "default": 0.0
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          },
+          "elapsed_ms": {
+            "type": "integer",
+            "title": "Elapsed Ms",
+            "default": 0
+          },
+          "default_approved": {
+            "type": "boolean",
+            "title": "Default Approved",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "work_key",
+          "sample_item_id",
+          "rel_path",
+          "dir_rel",
+          "file_name",
+          "current_status"
+        ],
+        "title": "StrmScrapeAiPreviewWorkOut"
+      },
+      "StrmScrapeBatchLockIn": {
+        "properties": {
+          "item_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "maxItems": 500,
+            "minItems": 1,
+            "title": "Item Ids"
+          },
+          "locked": {
+            "type": "boolean",
+            "title": "Locked"
+          }
+        },
+        "type": "object",
+        "required": [
+          "item_ids",
+          "locked"
+        ],
+        "title": "StrmScrapeBatchLockIn"
+      },
+      "StrmScrapeBatchLockOut": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "default": true
+          },
+          "updated": {
+            "type": "integer",
+            "title": "Updated",
+            "default": 0
+          },
+          "locked": {
+            "type": "boolean",
+            "title": "Locked",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "StrmScrapeBatchLockOut"
+      },
       "StrmScrapeCleanOrphansIn": {
         "properties": {
           "rel_paths": {
@@ -49370,6 +50701,17 @@
             ],
             "title": "Metadata Json"
           },
+          "identify_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Identify Source"
+          },
           "scraped_at": {
             "anyOf": [
               {
@@ -49393,6 +50735,28 @@
               }
             ],
             "title": "Updated At"
+          },
+          "applied_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Applied Count"
+          },
+          "deferred_rescrape": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deferred Rescrape"
           }
         },
         "type": "object",
@@ -49704,6 +51068,11 @@
             "type": "boolean",
             "title": "Download Images",
             "default": true
+          },
+          "apply_to_dir": {
+            "type": "boolean",
+            "title": "Apply To Dir",
+            "default": false
           }
         },
         "type": "object",
@@ -49749,6 +51118,43 @@
             ],
             "title": "Item Ids"
           },
+          "statuses": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "pending",
+                    "scraped",
+                    "failed",
+                    "doubt"
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Statuses"
+          },
+          "only_missing_nfo": {
+            "type": "boolean",
+            "title": "Only Missing Nfo",
+            "default": false
+          },
+          "q": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Q"
+          },
           "download_images": {
             "type": "boolean",
             "title": "Download Images",
@@ -49758,6 +51164,11 @@
             "type": "boolean",
             "title": "Download Episode Thumbs",
             "default": false
+          },
+          "notify_emby": {
+            "type": "boolean",
+            "title": "Notify Emby",
+            "default": true
           },
           "async_mode": {
             "type": "boolean",
@@ -49822,6 +51233,11 @@
           "locked": {
             "type": "integer",
             "title": "Locked",
+            "default": 0
+          },
+          "ai_fallback": {
+            "type": "integer",
+            "title": "Ai Fallback",
             "default": 0
           }
         },

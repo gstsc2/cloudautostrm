@@ -345,6 +345,28 @@ def validate_proxy_url(value: str | None) -> str | None:
 DL302_PROXY_TARGET_TYPES = ("fnos", "emby", "jellyfin", "generic")
 
 
+def _parse_proxy_bool_lenient(raw: object, *, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in {"1", "true", "yes", "on"}:
+            return True
+        if low in {"0", "false", "no", "off", ""}:
+            return False
+    return default
+
+
+def _parse_proxy_bool_strict(raw: object, *, field_name: str, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    raise bad_request("VALIDATION_ERROR", f"反代目标字段 {field_name} 必须为布尔值")
+
+
 def parse_proxy_targets_json(raw: str | None) -> list[dict]:
     text = str(raw or "").strip()
     if not text:
@@ -365,7 +387,19 @@ def parse_proxy_targets_json(raw: str | None) -> list[dict]:
             continue
         target_type = str(item.get("type") or "generic").strip()
         raw_rewrite = item.get("rewrite_playback_info")
-        rewrite_playback_info = True if raw_rewrite is None else bool(raw_rewrite)
+        rewrite_playback_info = _parse_proxy_bool_lenient(raw_rewrite, default=True)
+        raw_bypass_intranet = item.get("bypass_intranet")
+        bypass_intranet = _parse_proxy_bool_lenient(raw_bypass_intranet, default=False)
+        raw_bypass_cidrs = item.get("bypass_cidrs")
+        bypass_cidrs: list[str] = []
+        if isinstance(raw_bypass_cidrs, (list, tuple)):
+            bypass_cidrs = [str(c or "").strip() for c in raw_bypass_cidrs if str(c or "").strip()]
+        elif isinstance(raw_bypass_cidrs, str) and raw_bypass_cidrs.strip():
+            bypass_cidrs = [
+                c.strip()
+                for c in raw_bypass_cidrs.replace("\r\n", "\n").replace("\n", ",").split(",")
+                if c.strip()
+            ]
         out.append({
             "id": target_id,
             "name": str(item.get("name") or "").strip(),
@@ -375,6 +409,8 @@ def parse_proxy_targets_json(raw: str | None) -> list[dict]:
             "path_offset": int(item.get("path_offset") or 0),
             "strm_path_map": str(item.get("strm_path_map") or "").strip(),
             "rewrite_playback_info": rewrite_playback_info,
+            "bypass_intranet": bypass_intranet,
+            "bypass_cidrs": bypass_cidrs,
             "enabled": bool(item.get("enabled", True)),
         })
     return out
@@ -399,7 +435,10 @@ def validate_proxy_targets(targets: list[dict] | None) -> str | None:
         target_type = str(item.get("type") or "generic").strip().lower()
         if target_type not in DL302_PROXY_TARGET_TYPES:
             raise bad_request("DL302_PROXY_TARGET_TYPE_INVALID", f"反代目标类型不合法: {target_type}")
+        enabled = bool(item.get("enabled", True))
         target_url = str(item.get("target_url") or item.get("url") or "").strip()
+        if enabled and not target_url:
+            raise bad_request("DL302_PROXY_TARGET_URL_INVALID", "启用反代目标时目标地址不能为空")
         if target_url:
             from app.core.net_safety import validate_outbound_url
 
@@ -429,8 +468,29 @@ def validate_proxy_targets(targets: list[dict] | None) -> str | None:
         if len(strm_path_map) > 2000:
             raise bad_request("VALIDATION_ERROR", "STRM 路径映射长度不能超过 2000 字符")
         raw_rewrite = item.get("rewrite_playback_info")
-        rewrite_playback_info = True if raw_rewrite is None else bool(raw_rewrite)
-        enabled = bool(item.get("enabled", True))
+        rewrite_playback_info = _parse_proxy_bool_strict(raw_rewrite, field_name="rewrite_playback_info", default=True)
+        raw_bypass_intranet = item.get("bypass_intranet")
+        bypass_intranet = _parse_proxy_bool_strict(raw_bypass_intranet, field_name="bypass_intranet", default=False)
+        raw_bypass_cidrs = item.get("bypass_cidrs")
+        bypass_cidrs_raw: list[str] = []
+        if isinstance(raw_bypass_cidrs, (list, tuple)):
+            bypass_cidrs_raw = [str(c or "").strip() for c in raw_bypass_cidrs if str(c or "").strip()]
+        elif isinstance(raw_bypass_cidrs, str) and raw_bypass_cidrs.strip():
+            bypass_cidrs_raw = [
+                c.strip()
+                for c in raw_bypass_cidrs.replace("\r\n", "\n").replace("\n", ",").split(",")
+                if c.strip()
+            ]
+        bypass_cidrs: list[str] = []
+        seen_cidrs: set[str] = set()
+        for cidr_item in bypass_cidrs_raw:
+            try:
+                norm_net = str(ipaddress.ip_network(cidr_item, strict=False))
+            except ValueError as exc:
+                raise bad_request("VALIDATION_ERROR", f"反代旁路 CIDR 不合法: {cidr_item}") from exc
+            if norm_net not in seen_cidrs:
+                seen_cidrs.add(norm_net)
+                bypass_cidrs.append(norm_net)
         out.append({
             "id": target_id,
             "name": name,
@@ -440,6 +500,8 @@ def validate_proxy_targets(targets: list[dict] | None) -> str | None:
             "path_offset": path_offset,
             "strm_path_map": strm_path_map,
             "rewrite_playback_info": rewrite_playback_info,
+            "bypass_intranet": bypass_intranet,
+            "bypass_cidrs": bypass_cidrs,
             "enabled": enabled,
         })
     return json.dumps(out, ensure_ascii=False)

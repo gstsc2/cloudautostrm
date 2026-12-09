@@ -1327,9 +1327,16 @@ def test_p1r_r1_r2_r3_r4_r5_blockers(tmp_path: Path, monkeypatch: pytest.MonkeyP
             )
             ok, items, *_ = media_discovery.tmdb_search(db, q="Inception", search_type="movie", page=1)
             assert ok is True and len(items) == 1
+            # 调用方持 SQLite 写锁（未提交 flush）时：绝不 rollback 抹除前序 "matrix"，且缓存写入安全跳过防自锁
             queries_in_tx = set(db.scalars(select(TMDBSearchCache.query)).all())
             assert "matrix" in queries_in_tx
-            assert "inception" in queries_in_tx
+            # 释放写锁后再次查询：独立短会话可正常落库写入 "inception" 缓存
+            db.commit()
+            ok2, items2, *_ = media_discovery.tmdb_search(db, q="Inception", search_type="movie", page=1)
+            assert ok2 is True and len(items2) == 1
+            queries_after_commit = set(db.scalars(select(TMDBSearchCache.query)).all())
+            assert "matrix" in queries_after_commit
+            assert "inception" in queries_after_commit
     finally:
         eng_r1.dispose()
 

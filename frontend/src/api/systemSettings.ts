@@ -1,6 +1,6 @@
 import axios from 'axios'
 import { http } from '@/api/http'
-import type { SaveRuleConfig } from '@/types/systemSettings'
+import type { DramaQualityPolicyConfig, SaveRuleConfig } from '@/types/systemSettings'
 
 export interface LoginBackgroundItem {
   url: string
@@ -60,5 +60,15 @@ export async function previewLoginBackground(refresh = false) {
   const { data } = await http.get<LoginBackgroundPublic>('/system-settings/login-background/preview', {
     params: refresh ? { refresh: true } : undefined,
   })
+  return data
+}
+
+export async function fetchDramaQualityPolicy() {
+  const { data } = await http.get<DramaQualityPolicyConfig>('/settings/drama-quality-policy')
+  return data
+}
+
+export async function updateDramaQualityPolicy(payload: DramaQualityPolicyConfig) {
+  const { data } = await http.put<DramaQualityPolicyConfig>('/settings/drama-quality-policy', payload)
   return data
 }

@@ -726,6 +726,7 @@ def write_strm_files_streaming(
     changed_dirs: set[str] = set()
     removed_dirs: set[str] = set()
     changed_urls: list[str] = []
+    changed_strm_paths: list[str] = []
     all_urls: list[str] = []
 
     added_files = 0
@@ -792,11 +793,15 @@ def write_strm_files_streaming(
                     added_files += 1
                     if len(changed_urls) < _MAX_COLLECTED_PREWARM_URLS:
                         changed_urls.append(out.desired)
+                    if len(changed_strm_paths) < 64:
+                        changed_strm_paths.append(out.safe_rel)
                     changed_dirs.add(out.parent_rel or ".")
                 elif out.status == "updated":
                     updated_files += 1
                     if len(changed_urls) < _MAX_COLLECTED_PREWARM_URLS:
                         changed_urls.append(out.desired)
+                    if len(changed_strm_paths) < 64:
+                        changed_strm_paths.append(out.safe_rel)
                     changed_dirs.add(out.parent_rel or ".")
 
             if heartbeat_cb is not None:
@@ -977,6 +982,7 @@ def write_strm_files_streaming(
         "prune_downgraded_reason": writer_prune_downgraded_reason,
         "pruned_paths": pruned_paths[:50],
         "changed_urls": changed_urls,
+        "changed_strm_paths": changed_strm_paths,
         "all_urls": all_urls,
         "changed_dirs": sorted(changed_dirs),
         "removed_dirs": sorted(removed_dirs),

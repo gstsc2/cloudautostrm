@@ -48,7 +48,22 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   const activeAccounts = computed(() =>
     (accountsData.value || []).filter((a) => a.enabled && a.runtime_status === 'active'),
   )
+  const syncTasksLoaded = computed(() => syncTasksData.value !== undefined)
   const syncTasks = computed(() => syncTasksData.value || [])
+  const validSyncTaskUidSet = computed(() => new Set(syncTasks.value.map((s) => String(s.uid || '').trim()).filter(Boolean)))
+
+  function isSyncTaskMissing(uid: string): boolean {
+    if (!syncTasksLoaded.value) return false
+    return !validSyncTaskUidSet.value.has(String(uid || '').trim())
+  }
+
+  function removeSyncTask(uid: string) {
+    state.sync_task_uids = state.sync_task_uids.filter((u) => u !== uid)
+  }
+
+  function clearSyncTasks() {
+    state.sync_task_uids = []
+  }
 
   const isEditing = computed(() => Boolean(props.editTask?.id))
   const title = computed(() => (isEditing.value ? '编辑追剧任务' : '新建追剧任务'))
@@ -88,6 +103,15 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     startfid: '',
     update_subdir: '',
     update_subdir_resave_mode: 'none' as 'none' | 'resave' | 'resave_all',
+    quality_override: 'inherit' as 'inherit' | 'custom' | 'disabled',
+    quality_mode: 'wait_then_upgrade' as 'fast' | 'wait_quality' | 'upgrade' | 'wait_then_upgrade',
+    quality_target: '4k' as '720p' | '1080p' | '4k',
+    quality_cutoff: '4k' as '720p' | '1080p' | '4k',
+    quality_wait_max_hours: 10,
+    quality_wait_cutoff_time: '19:30',
+    quality_hdr_preference: 'any' as 'any' | 'prefer_hdr_dv' | 'exclude_dv_only',
+    quality_block_cam_ts: true,
+    quality_max_file_size_gb: 0,
     addition: {} as Record<string, Record<string, any>>,
   })
 
@@ -120,6 +144,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
 
   // UI state
   const advancedOpen = ref(false)
+  const qualityPolicyOpen = ref(false)
   const submitting = ref(false)
 
   // Auto-preview state
@@ -564,6 +589,30 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
         state.only_after_episode = rawOnlyAfter != null && Number(rawOnlyAfter) > 0 ? Number(rawOnlyAfter) : null
         state.auto_delete_on_complete = Boolean((task.extra as any)?.auto_delete_on_complete)
         state.update_subdir_resave_mode = String(task.extra?.update_subdir_resave_mode || 'none') as any
+        const qpRaw = (task.extra as any)?.quality_policy || {}
+        const qpOv = String(qpRaw?.override || 'inherit').trim().toLowerCase()
+        state.quality_override = (qpOv === 'custom' || qpOv === 'disabled' ? qpOv : 'inherit') as 'inherit' | 'custom' | 'disabled'
+        state.quality_mode = (['fast', 'wait_quality', 'upgrade', 'wait_then_upgrade'].includes(String(qpRaw?.mode || ''))
+          ? String(qpRaw.mode)
+          : 'wait_then_upgrade') as any
+        state.quality_target = (['720p', '1080p', '4k'].includes(String(qpRaw?.target_quality || ''))
+          ? String(qpRaw.target_quality)
+          : '4k') as any
+        state.quality_cutoff = (['720p', '1080p', '4k'].includes(String(qpRaw?.cutoff_quality || ''))
+          ? String(qpRaw.cutoff_quality)
+          : '4k') as any
+        state.quality_wait_max_hours = qpRaw?.wait_max_hours != null && Number.isFinite(Number(qpRaw.wait_max_hours))
+          ? Math.max(0, Math.min(72, Math.round(Number(qpRaw.wait_max_hours))))
+          : 10
+        state.quality_wait_cutoff_time = typeof qpRaw?.wait_cutoff_time === 'string' ? qpRaw.wait_cutoff_time : '19:30'
+        state.quality_hdr_preference = (['any', 'prefer_hdr_dv', 'exclude_dv_only'].includes(String(qpRaw?.hdr_preference || ''))
+          ? String(qpRaw.hdr_preference)
+          : 'any') as any
+        state.quality_block_cam_ts = qpRaw?.block_cam_ts !== undefined ? Boolean(qpRaw.block_cam_ts) : true
+        state.quality_max_file_size_gb = qpRaw?.max_file_size_gb != null && Number.isFinite(Number(qpRaw.max_file_size_gb))
+          ? Math.max(0, Math.min(500, Number(qpRaw.max_file_size_gb)))
+          : 0
+        qualityPolicyOpen.value = false
         const extra = task.extra || {}
         const rw = Array.isArray((extra as any).runweek) ? (extra as any).runweek : []
         state.runweek = rw.map((x: any) => Number(x)).filter((x: number) => x >= 1 && x <= 7)
@@ -581,7 +630,10 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
         }
         const taskUid = String(task.task_uid || '').trim()
         // Use the ordered sync_task_uids from the task response (backend returns them sorted by sort_order)
-        const savedSyncUids = Array.isArray(task.sync_task_uids) ? task.sync_task_uids.map((u: any) => String(u || '').trim()).filter(Boolean) : []
+        const rawSavedSyncUids = Array.isArray(task.sync_task_uids) ? task.sync_task_uids.map((u: any) => String(u || '').trim()).filter(Boolean) : []
+        const savedSyncUids = syncTasksLoaded.value
+          ? rawSavedSyncUids.filter((uid) => validSyncTaskUidSet.value.has(uid))
+          : rawSavedSyncUids
         if (savedSyncUids.length > 0) {
           state.sync_task_uids = savedSyncUids
         } else {
@@ -673,8 +725,18 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     state.startfid = ''
     state.update_subdir = ''
     state.update_subdir_resave_mode = 'none'
+    state.quality_override = 'inherit'
+    state.quality_mode = 'wait_then_upgrade'
+    state.quality_target = '4k'
+    state.quality_cutoff = '4k'
+    state.quality_wait_max_hours = 10
+    state.quality_wait_cutoff_time = '19:30'
+    state.quality_hdr_preference = 'any'
+    state.quality_block_cam_ts = true
+    state.quality_max_file_size_gb = 0
     state.addition = {}
     advancedOpen.value = false
+    qualityPolicyOpen.value = false
     backupLinks.value = []
     backupOpen.value = false
     backupInput.value = ''
@@ -1916,7 +1978,22 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     const accountName = state.account_choice !== '__AUTO__' ? state.account_choice : null
     const shareurlTrim = state.shareurl.trim()
     const effectiveAutoSearch = Boolean(state.auto_search_enabled) || !shareurlTrim
+    // 强制红线：编辑保存 extra 时完整保留后端存量 quality_state / manual_full_upgrade / ended / auto_search 运行态等未触碰键
+    const preservedExtra: Record<string, any> =
+      isEditing.value && props.editTask?.extra && typeof props.editTask.extra === 'object'
+        ? JSON.parse(JSON.stringify(props.editTask.extra))
+        : {}
+    const preservedAutoSearch =
+      preservedExtra.auto_search && typeof preservedExtra.auto_search === 'object'
+        ? { ...preservedExtra.auto_search }
+        : {}
+    const preservedQualityPolicy =
+      preservedExtra.quality_policy && typeof preservedExtra.quality_policy === 'object'
+        ? { ...preservedExtra.quality_policy }
+        : {}
+
     const extra: Record<string, any> = {
+      ...preservedExtra,
       runweek_mode: state.runweek_mode,
       runweek: state.runweek_mode === 'auto' ? [] : [...state.runweek],
       update_subdir_resave_mode: state.update_subdir_resave_mode,
@@ -1927,18 +2004,61 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       auto_unzip: Boolean(state.auto_unarchive_enable),
       auto_unzip_clean: Boolean(state.auto_unarchive_clean),
       auto_unzip_clean_dir: Boolean(state.auto_unarchive_clean_zipdir),
-      ...(state.preferred_accounts.length ? { preferred_accounts: [...state.preferred_accounts] } : {}),
-      ...(state.variety_episode_mode ? { variety_episode_mode: state.variety_episode_mode } : {}),
-      ...(state.variety_extra_policy ? { variety_extra_policy: state.variety_extra_policy } : {}),
-      ...(state.only_after_episode && Number(state.only_after_episode) > 0
-        ? { only_after_episode: Number(state.only_after_episode) }
-        : {}),
       auto_search: {
+        ...preservedAutoSearch,
         enabled: effectiveAutoSearch,
         keep_manual: Boolean(state.auto_search_keep_manual),
         trigger: state.auto_search_trigger,
         min_interval_minutes: Number(state.auto_search_min_interval_minutes),
       },
+    }
+
+    if (state.preferred_accounts.length) {
+      extra.preferred_accounts = [...state.preferred_accounts]
+    } else {
+      delete extra.preferred_accounts
+    }
+    if (state.variety_episode_mode) {
+      extra.variety_episode_mode = state.variety_episode_mode
+    } else {
+      delete extra.variety_episode_mode
+    }
+    if (state.variety_extra_policy) {
+      extra.variety_extra_policy = state.variety_extra_policy
+    } else {
+      delete extra.variety_extra_policy
+    }
+    if (state.only_after_episode && Number(state.only_after_episode) > 0) {
+      extra.only_after_episode = Number(state.only_after_episode)
+    } else {
+      delete extra.only_after_episode
+    }
+
+    if (state.quality_override === 'inherit') {
+      if ('quality_policy' in extra) {
+        extra.quality_policy = { override: 'inherit' }
+      }
+    } else if (state.quality_override === 'disabled') {
+      extra.quality_policy = { override: 'disabled' }
+    } else {
+      const waitHours = Number.isFinite(Number(state.quality_wait_max_hours))
+        ? Math.max(0, Math.min(72, Math.round(Number(state.quality_wait_max_hours))))
+        : 10
+      const maxGb = Number.isFinite(Number(state.quality_max_file_size_gb))
+        ? Math.max(0, Math.min(500, Math.round(Number(state.quality_max_file_size_gb) * 1000) / 1000))
+        : 0
+      extra.quality_policy = {
+        ...preservedQualityPolicy,
+        override: 'custom',
+        mode: state.quality_mode,
+        target_quality: state.quality_target,
+        cutoff_quality: state.quality_cutoff,
+        wait_max_hours: waitHours,
+        wait_cutoff_time: String(state.quality_wait_cutoff_time || '').trim(),
+        hdr_preference: state.quality_hdr_preference,
+        block_cam_ts: Boolean(state.quality_block_cam_ts),
+        max_file_size_gb: maxGb,
+      }
     }
     return {
       task_type: 'drama',
@@ -1946,7 +2066,9 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       shareurl: shareurlTrim,
       shareurls: [shareurlTrim, ...backupLinks.value.map((x) => x.url)].filter(Boolean),
       savepath: state.savepath.trim(),
-      sync_task_uids: [...state.sync_task_uids],
+      sync_task_uids: syncTasksLoaded.value
+        ? state.sync_task_uids.filter((uid) => validSyncTaskUidSet.value.has(uid))
+        : [...state.sync_task_uids],
       pattern: state.pattern.trim() || null,
       replace: state.replace.trim() || null,
       enddate: state.enddate.trim() || null,
@@ -1980,6 +2102,14 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     if (!state.savepath.trim()) {
       toast.error('请填写保存路径')
       return
+    }
+    if (state.quality_override === 'custom') {
+      const ct = String(state.quality_wait_cutoff_time || '').trim()
+      if (ct && !/^([01]\d|2[0-3]):([0-5]\d)$/.test(ct)) {
+        toast.error('画质策略黄金兜底时刻格式无效，请填写 HH:MM（如 19:30）或留空')
+        qualityPolicyOpen.value = true
+        return
+      }
     }
     if (!hasUrl) {
       state.auto_search_enabled = true
@@ -2016,6 +2146,14 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     if (!state.savepath.trim()) {
       toast.error('请填写保存路径')
       return
+    }
+    if (state.quality_override === 'custom') {
+      const ct = String(state.quality_wait_cutoff_time || '').trim()
+      if (ct && !/^([01]\d|2[0-3]):([0-5]\d)$/.test(ct)) {
+        toast.error('画质策略黄金兜底时刻格式无效，请填写 HH:MM（如 19:30）或留空')
+        qualityPolicyOpen.value = true
+        return
+      }
     }
     const payload: Record<string, any> = buildPayload()
     payload.extra = {
@@ -2241,6 +2379,10 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     plugins,
     activeAccounts,
     syncTasks,
+    syncTasksLoaded,
+    isSyncTaskMissing,
+    removeSyncTask,
+    clearSyncTasks,
     isEditing,
     title,
     state,
@@ -2264,6 +2406,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     startfidLoading,
     startfidError,
     advancedOpen,
+    qualityPolicyOpen,
     submitting,
     previewHint,
     preferredAccountPicker,
