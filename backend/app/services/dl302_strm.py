@@ -650,7 +650,7 @@ def _append_strm_anchor_params(
     绑定 (drive, clean_path, aid, fid, pc, sz) 彻底杜绝越权 IDOR、缓存投毒、多号串号与 size=0 失配。
     """
     from urllib.parse import unquote as _unquote
-    from app.services.dl2_redirect_parts.primitives import (
+    from app.core.playback_contract import (
         _STRM_DL_RE,
         normalize_dl2_path,
         resolve_dl2_drive_key,
@@ -706,11 +706,11 @@ def _append_strm_anchor_params(
 
 def _is_cas_file_playable_locally(full_path: str, relative_path: str, cas_root_dir: str) -> bool:
     """Issue 4: 检查 .cas 文件在本地 cas_store 中是否已存在有效多源清单，避免将旧 CASX 哈希侧车静默生成为 404 死链。"""
-    from app.services import native_cas
+    from app.services import core_client
 
     for cand in (relative_path, full_path):
         c = str(cand or "").strip().lstrip("/")
-        if c and native_cas.has_playable_local_cas_manifest(c, cas_root_dir=cas_root_dir):
+        if c and core_client.has_playable_cas_manifest(c, cas_root_dir=cas_root_dir):
             return True
     return False
 
@@ -1174,16 +1174,16 @@ def rebuild_dl302_strm(
                 trigger_async_strm_nfo_backfill(trigger=f"strm:{trigger}")
             except Exception as exc:
                 logger.debug("触发 STRM NFO 后台补齐失败 trigger=%s err=%s", trigger, exc)
-        # v2.21 R2-136 ③: .strm 写入完成后异步预热 /dl2/ 真 302 缓存（新增/变更优先，缺省补热未缓存项）
+        # v2.21 R2-136 ③ / v2.61.0: .strm 写入完成后经 core_client 异步预热 /dl2/ 真 302 缓存
         try:
-            from app.services.dl2_redirect import prewarm_dl2_urls_async
+            from app.services import core_client
 
             changed_urls = list(stats.get("changed_urls") or [])
             changed_set = set(changed_urls)
             all_urls = list(stats.get("all_urls") or [])
             prewarm_urls = changed_urls + [u for u in all_urls if u not in changed_set]
             if prewarm_urls:
-                prewarm_dl2_urls_async(prewarm_urls, trigger=f"rebuild:{trigger}")
+                core_client.submit_prewarm(prewarm_urls, sync=False, trigger=f"rebuild:{trigger}")
         except Exception as prewarm_exc:
             logger.debug("dl2 预热触发跳过 rebuild trigger=%s err=%s", trigger, prewarm_exc)
         # v2.50.0 P0: 统一投递至 PostIngestPipeline（Sidecar -> NFO -> 单次 Emby/Jellyfin 局部刷新 -> Prewarm）

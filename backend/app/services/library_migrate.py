@@ -400,10 +400,10 @@ _STREAM_USER_AGENT = (
 def _load_local_dl2_token() -> str:
     try:
         from app.db.session import SessionLocal
-        from app.services.dl2_redirect import get_dl2_playback_options
+        from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
 
         with SessionLocal() as s:
-            return str((get_dl2_playback_options(s) or {}).get("dl2_url_token") or "").strip()
+            return str((load_dl302_config(get_or_create_dl302_setting(s)) or {}).get("dl2_url_token") or "").strip()
     except Exception as exc:
         logger.debug("migrate load local dl2_url_token skipped: %s", exc)
         return ""
@@ -702,9 +702,9 @@ def _run_native_migrate_job(
             cached_hashes = None
             rapid_done = False
             try:
-                from app.services import native_cas
+                from app.services import core_client
 
-                cached_hashes = native_cas.lookup_cached_hashes(int(src_row.id), full_src, fid, size)
+                cached_hashes = core_client.lookup_cas_cached_hashes(int(src_row.id), full_src, fid, size)
                 if cached_hashes is not None:
                     with acquire_account_write(
                         dst_account_key,

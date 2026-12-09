@@ -36,7 +36,9 @@ TARGET_SUFFIXES: frozenset[str] = frozenset(
 TARGET_EXACT_NAMES: frozenset[str] = frozenset(
     {
         "Dockerfile",
+        "Dockerfile.oss",
         "default",
+        "default.oss",
         ".gitignore",
         ".dockerignore",
     }

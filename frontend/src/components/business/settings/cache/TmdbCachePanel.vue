@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
@@ -125,12 +125,41 @@ const deleteDialog = reactive({
 const listTotalPages = computed(() => Math.max(1, Math.ceil(list.total / list.pageSize)))
 const filterActive = computed(() => Boolean(query.mediaType || query.keyword || query.status || query.expiredOnly))
 
+let listAbort: AbortController | null = null
+let schedulerAbort: AbortController | null = null
+let listReqSeq = 0
+let schedulerReqSeq = 0
+let panelDisposed = false
+
+function isCancelError(err: any): boolean {
+  return Boolean(
+    err?.code === 'ERR_CANCELED' ||
+      err?.name === 'CanceledError' ||
+      err?.name === 'AbortError',
+  )
+}
+
 async function loadScheduler() {
+  if (schedulerAbort) {
+    schedulerAbort.abort()
+    schedulerAbort = null
+  }
+  const controller = new AbortController()
+  schedulerAbort = controller
+  const seq = ++schedulerReqSeq
   scheduler.loading = true
   try {
-    scheduler.data = await fetchTMDBCacheScheduler()
+    const data = await fetchTMDBCacheScheduler(controller.signal)
+    if (panelDisposed || seq !== schedulerReqSeq) return
+    scheduler.data = data
+  } catch (e: any) {
+    if (panelDisposed || controller.signal.aborted || isCancelError(e)) return
+    toast.error(e?.response?.data?.message || '加载 TMDB 缓存定时配置失败')
   } finally {
-    scheduler.loading = false
+    if (schedulerAbort === controller) schedulerAbort = null
+    if (!panelDisposed && seq === schedulerReqSeq) {
+      scheduler.loading = false
+    }
   }
 }
 
@@ -166,21 +195,38 @@ async function saveScheduler() {
 }
 
 async function loadList() {
+  if (listAbort) {
+    listAbort.abort()
+    listAbort = null
+  }
+  const controller = new AbortController()
+  listAbort = controller
+  const seq = ++listReqSeq
   list.loading = true
   try {
-    const data = await fetchTMDBCacheList({
-      page: list.page,
-      page_size: list.pageSize,
-      media_type: query.mediaType || undefined,
-      q: query.keyword || undefined,
-      status: query.status || undefined,
-      expired_only: query.expiredOnly || undefined,
-    })
+    const data = await fetchTMDBCacheList(
+      {
+        page: list.page,
+        page_size: list.pageSize,
+        media_type: query.mediaType || undefined,
+        q: query.keyword || undefined,
+        status: query.status || undefined,
+        expired_only: query.expiredOnly || undefined,
+      },
+      controller.signal,
+    )
+    if (panelDisposed || seq !== listReqSeq) return
     list.configured = Boolean(data.configured)
     list.total = Number(data.total || 0)
     list.items = data.items || []
+  } catch (e: any) {
+    if (panelDisposed || controller.signal.aborted || isCancelError(e)) return
+    toast.error(e?.response?.data?.message || '加载 TMDB 缓存列表失败')
   } finally {
-    list.loading = false
+    if (listAbort === controller) listAbort = null
+    if (!panelDisposed && seq === listReqSeq) {
+      list.loading = false
+    }
   }
 }
 
@@ -459,6 +505,18 @@ watch(
 )
 
 onMounted(refreshAll)
+
+onBeforeUnmount(() => {
+  panelDisposed = true
+  if (listAbort) {
+    listAbort.abort()
+    listAbort = null
+  }
+  if (schedulerAbort) {
+    schedulerAbort.abort()
+    schedulerAbort = null
+  }
+})
 </script>
 
 <template>

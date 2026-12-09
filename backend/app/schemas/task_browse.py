@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 
 class SharePreviewIn(BaseModel):
@@ -25,6 +25,8 @@ class SharePreviewIn(BaseModel):
     variety_episode_mode: str | None = Field(default=None, max_length=32)
     variety_extra_policy: str | None = Field(default=None, max_length=32)
     custom_naming_template_id: str | None = Field(default=None, max_length=64)
+    exclude_keywords: list[str] | str | None = None
+    tmdb_season_skip_unmatched: StrictBool = False
     allow_archives: bool = False
 
 

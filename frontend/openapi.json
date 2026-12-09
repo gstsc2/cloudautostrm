@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.60.2"
+    "version": "v2.61.0"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -12582,7 +12582,7 @@
           "system"
         ],
         "summary": "Get System Overview",
-        "description": "F-068 / P1-R5: 聚合系统总览接口（短会话查库并退出后执行 STRM 轻量审计，15s 内存缓存）。",
+        "description": "F-068 / P1-R5: 聚合系统总览接口（短会话查库并退出后执行 STRM 轻量审计与 Core 指标拉取，15s 内存缓存）。",
         "operationId": "get_system_overview_api_system_overview_get",
         "security": [
           {
@@ -15049,7 +15049,7 @@
           "playback"
         ],
         "summary": "Put Accel Config",
-        "description": "F-054: 保存播放加速参数配置。",
+        "description": "F-054 / v2.60.3: 保存播放加速参数配置并记审计日志。",
         "operationId": "put_accel_config_api_playback_accel_config_put",
         "requestBody": {
           "content": {
@@ -15168,7 +15168,7 @@
           "playback"
         ],
         "summary": "Get Stream Cache Stats",
-        "description": "F-054 / v2.60.0: 查询片头首段 LRU 缓存命中率、磁盘占用与 :8097 反代指标（双进程模式聚合 :8001 真实数据）。",
+        "description": "F-054 / v2.60.3 / v2.61.0: 查询片头首段 LRU 缓存命中率、磁盘占用与 :8097 反代指标（短会话释放 DB 后探测 Core，absent/不可达绝不伪造全零指标）。",
         "operationId": "get_stream_cache_stats_api_playback_stream_cache_stats_get",
         "responses": {
           "200": {
@@ -15193,7 +15193,7 @@
           "playback"
         ],
         "summary": "Post Clear Stream Cache",
-        "description": "F-054: 清空本地片头首段缓存目录。",
+        "description": "F-054 / v2.60.3 / v2.61.0: 清空 Tier-1 内存范围缓存与 Tier-2 磁盘片头缓存（双进程同步 :8001，absent 抛 503 CORE_ENGINE_UNAVAILABLE）。",
         "operationId": "post_clear_stream_cache_api_playback_stream_cache_clear_post",
         "responses": {
           "200": {
@@ -17405,7 +17405,7 @@
           "library-health"
         ],
         "summary": "Post Library Health Sync Mediainfo",
-        "description": "v2.37.13: 从已启用的 Emby 媒体库一键同步/补齐本地 .strm 同目录的 *-mediainfo.json 侧车文件。",
+        "description": "v2.37.13 / v2.60.3: 从已启用的 Emby/Jellyfin 媒体库一键同步/补齐 *-mediainfo.json（长 I/O 零长 DB 会话）。",
         "operationId": "post_library_health_sync_mediainfo_api_library_health_sync_mediainfo_post",
         "requestBody": {
           "content": {
@@ -25636,846 +25636,6 @@
         ]
       }
     },
-    "/api/dl2/stats": {
-      "get": {
-        "tags": [
-          "dl2"
-        ],
-        "summary": "Get Dl2 Stats",
-        "description": "自研 /dl2/ 通道进程内运行指标（含 8 大网盘规格、片头片尾快缓、warm_hit_ratio 与多号选路健康指标）。",
-        "operationId": "get_dl2_stats_api_dl2_stats_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Get Dl2 Stats Api Dl2 Stats Get"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ]
-      }
-    },
-    "/api/dl2/health": {
-      "get": {
-        "tags": [
-          "dl2"
-        ],
-        "summary": "Get Dl2 Health",
-        "description": "自研 /dl2/ 通道健康探针并预热已配置网盘的适配器实例缓存。",
-        "operationId": "get_dl2_health_api_dl2_health_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Get Dl2 Health Api Dl2 Health Get"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ]
-      }
-    },
-    "/api/dl2/reverse-proxy/status": {
-      "get": {
-        "tags": [
-          "dl2"
-        ],
-        "summary": "Get Dl2 Reverse Proxy Status",
-        "description": "v2.33.0: 查询可选纯 Python 反代 302 插件运行状态（双进程控制面透传查询 :8001 真实监听态）。",
-        "operationId": "get_dl2_reverse_proxy_status_api_dl2_reverse_proxy_status_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Get Dl2 Reverse Proxy Status Api Dl2 Reverse Proxy Status Get"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ]
-      }
-    },
-    "/api/dl2/reverse-proxy/reload": {
-      "post": {
-        "tags": [
-          "dl2"
-        ],
-        "summary": "Post Dl2 Reverse Proxy Reload",
-        "description": "v2.33.0: 热重载可选纯 Python 反代 302 插件监听器（双进程控制面转发 :8001 执行，避免 :8000 抢绑端口）。",
-        "operationId": "post_dl2_reverse_proxy_reload_api_dl2_reverse_proxy_reload_post",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Post Dl2 Reverse Proxy Reload Api Dl2 Reverse Proxy Reload Post"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ]
-      }
-    },
-    "/api/dl2/resolve": {
-      "post": {
-        "tags": [
-          "dl2"
-        ],
-        "summary": "Post Dl2 Resolve",
-        "description": "v2.31.1: 标准直链解析 API（默认不暴露账号名，附带 expires_in / expires_at，绝不透出上游 Cookie）。",
-        "operationId": "post_dl2_resolve_api_dl2_resolve_post",
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "include_account",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "maximum": 1,
-              "minimum": 0,
-              "default": 0,
-              "title": "Include Account"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Dl2ResolveIn"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Post Dl2 Resolve Api Dl2 Resolve Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/dl2/edge/pair": {
-      "post": {
-        "tags": [
-          "dl2",
-          "dl2-edge"
-        ],
-        "summary": "Post Dl2 Edge Pair",
-        "operationId": "post_dl2_edge_pair_api_dl2_edge_pair_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EdgePairIn"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "title": "Payload"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EdgePairOut"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ]
-      }
-    },
-    "/api/dl2/edge/register": {
-      "post": {
-        "tags": [
-          "dl2",
-          "dl2-edge"
-        ],
-        "summary": "Post Dl2 Edge Register",
-        "description": "M-03: 去除 Depends(get_db) 预占连接池，在服务层先限流并只读校验配对码，再执行 DNS 与短会话落库。",
-        "operationId": "post_dl2_edge_register_api_dl2_edge_register_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/EdgeRegisterIn"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EdgeRegisterOut"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/dl2/edge/nodes": {
-      "get": {
-        "tags": [
-          "dl2",
-          "dl2-edge"
-        ],
-        "summary": "Get Dl2 Edge Nodes",
-        "operationId": "get_dl2_edge_nodes_api_dl2_edge_nodes_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EdgeNodeListOut"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ]
-      },
-      "post": {
-        "tags": [
-          "dl2",
-          "dl2-edge"
-        ],
-        "summary": "Post Dl2 Edge Node",
-        "operationId": "post_dl2_edge_node_api_dl2_edge_nodes_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/EdgeNodeCreateIn"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EdgeNodeCreatedOut"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ]
-      }
-    },
-    "/api/dl2/edge/nodes/{node_id}": {
-      "get": {
-        "tags": [
-          "dl2",
-          "dl2-edge"
-        ],
-        "summary": "Get Dl2 Edge Node",
-        "operationId": "get_dl2_edge_node_api_dl2_edge_nodes__node_id__get",
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "node_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Node Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EdgeNodeOut"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      },
-      "patch": {
-        "tags": [
-          "dl2",
-          "dl2-edge"
-        ],
-        "summary": "Patch Dl2 Edge Node",
-        "operationId": "patch_dl2_edge_node_api_dl2_edge_nodes__node_id__patch",
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "node_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Node Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/EdgeNodeUpdateIn"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EdgeNodeOut"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      },
-      "delete": {
-        "tags": [
-          "dl2",
-          "dl2-edge"
-        ],
-        "summary": "Delete Dl2 Edge Node",
-        "operationId": "delete_dl2_edge_node_api_dl2_edge_nodes__node_id__delete",
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "node_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Node Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EdgeNodeDeleteOut"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/dl2/edge/nodes/batch-toggle": {
-      "post": {
-        "tags": [
-          "dl2",
-          "dl2-edge"
-        ],
-        "summary": "Post Dl2 Edge Batch Toggle",
-        "description": "edge-v1.1: 批量启用或停用选中的边缘网关节点。",
-        "operationId": "post_dl2_edge_batch_toggle_api_dl2_edge_nodes_batch_toggle_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/EdgeBatchToggleIn"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EdgeBatchToggleOut"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ]
-      }
-    },
-    "/api/dl2/edge/nodes/{node_id}/rotate-secret": {
-      "post": {
-        "tags": [
-          "dl2",
-          "dl2-edge"
-        ],
-        "summary": "Post Dl2 Edge Rotate Secret",
-        "operationId": "post_dl2_edge_rotate_secret_api_dl2_edge_nodes__node_id__rotate_secret_post",
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "node_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Node Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EdgeRotateSecretIn"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "title": "Payload"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EdgeRotateSecretOut"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/dl2/edge/nodes/{node_id}/test-webhook": {
-      "post": {
-        "tags": [
-          "dl2",
-          "dl2-edge"
-        ],
-        "summary": "Post Dl2 Edge Test Webhook",
-        "description": "edge-v1.1 / M-05: 切 scoped 短会话依赖释放连接池，纯标量 actor 跨线程安全写审计。",
-        "operationId": "post_dl2_edge_test_webhook_api_dl2_edge_nodes__node_id__test_webhook_post",
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "node_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Node Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EdgeWebhookTestOut"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/dl2/edge/invalidate-all": {
-      "post": {
-        "tags": [
-          "dl2",
-          "dl2-edge"
-        ],
-        "summary": "Post Dl2 Edge Invalidate All",
-        "description": "edge-v1.1 / M-05: 切 scoped 短会话依赖释放连接池，纯标量 actor 跨线程安全写审计。",
-        "operationId": "post_dl2_edge_invalidate_all_api_dl2_edge_invalidate_all_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EdgeInvalidateAllIn"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "title": "Payload"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EdgeInvalidateAllOut"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ]
-      }
-    },
-    "/api/dl2/edge/heartbeat": {
-      "post": {
-        "tags": [
-          "dl2",
-          "dl2-edge"
-        ],
-        "summary": "Post Dl2 Edge Heartbeat",
-        "description": "edge-v1.1 / M-04: 先鉴权头与 16 KiB 体积限制再流式读体。",
-        "operationId": "post_dl2_edge_heartbeat_api_dl2_edge_heartbeat_post",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EdgeHeartbeatOut"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/dl2/edge/resolve": {
-      "post": {
-        "tags": [
-          "dl2",
-          "dl2-edge"
-        ],
-        "summary": "Post Dl2 Edge Resolve",
-        "operationId": "post_dl2_edge_resolve_api_dl2_edge_resolve_post",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Post Dl2 Edge Resolve Api Dl2 Edge Resolve Post"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/dl2/probe": {
-      "post": {
-        "tags": [
-          "dl2"
-        ],
-        "summary": "Post Dl2 Playback Probe",
-        "description": "一键执行端到端 302 播放链路探针（STRM/URL/网盘路径 -> 直链解析 -> 安全上游 Range 探活 -> 自诊断建议）。",
-        "operationId": "post_dl2_playback_probe_api_dl2_probe_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Dl2PlaybackProbeIn"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Post Dl2 Playback Probe Api Dl2 Probe Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ]
-      }
-    },
-    "/api/dl2/diagnostics-hints": {
-      "get": {
-        "tags": [
-          "dl2"
-        ],
-        "summary": "Get Dl2 Diagnostics Hints",
-        "description": "返回当前播放与 302 配置/运行时自诊断建议列表。",
-        "operationId": "get_dl2_diagnostics_hints_api_dl2_diagnostics_hints_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Get Dl2 Diagnostics Hints Api Dl2 Diagnostics Hints Get"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ]
-      }
-    },
     "/api/webdav/config": {
       "get": {
         "tags": [
@@ -28211,6 +27371,846 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl2/stats": {
+      "get": {
+        "tags": [
+          "dl2"
+        ],
+        "summary": "Get Dl2 Stats",
+        "description": "自研 /dl2/ 通道进程内运行指标（含 8 大网盘规格、片头片尾快缓、warm_hit_ratio 与多号选路健康指标）。",
+        "operationId": "get_dl2_stats_api_dl2_stats_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Dl2 Stats Api Dl2 Stats Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl2/health": {
+      "get": {
+        "tags": [
+          "dl2"
+        ],
+        "summary": "Get Dl2 Health",
+        "description": "自研 /dl2/ 通道健康探针并预热已配置网盘的适配器实例缓存。",
+        "operationId": "get_dl2_health_api_dl2_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Dl2 Health Api Dl2 Health Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl2/reverse-proxy/status": {
+      "get": {
+        "tags": [
+          "dl2"
+        ],
+        "summary": "Get Dl2 Reverse Proxy Status",
+        "description": "v2.33.0: 查询可选纯 Python 反代 302 插件运行状态（双进程控制面透传查询 :8001 真实监听态）。",
+        "operationId": "get_dl2_reverse_proxy_status_api_dl2_reverse_proxy_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Dl2 Reverse Proxy Status Api Dl2 Reverse Proxy Status Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl2/reverse-proxy/reload": {
+      "post": {
+        "tags": [
+          "dl2"
+        ],
+        "summary": "Post Dl2 Reverse Proxy Reload",
+        "description": "v2.33.0: 热重载可选纯 Python 反代 302 插件监听器（双进程控制面转发 :8001 执行，避免 :8000 抢绑端口）。",
+        "operationId": "post_dl2_reverse_proxy_reload_api_dl2_reverse_proxy_reload_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Dl2 Reverse Proxy Reload Api Dl2 Reverse Proxy Reload Post"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl2/resolve": {
+      "post": {
+        "tags": [
+          "dl2"
+        ],
+        "summary": "Post Dl2 Resolve",
+        "description": "v2.31.1: 标准直链解析 API（默认不暴露账号名，附带 expires_in / expires_at，绝不透出上游 Cookie）。",
+        "operationId": "post_dl2_resolve_api_dl2_resolve_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "include_account",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1,
+              "minimum": 0,
+              "default": 0,
+              "title": "Include Account"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Dl2ResolveIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Post Dl2 Resolve Api Dl2 Resolve Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl2/edge/pair": {
+      "post": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Post Dl2 Edge Pair",
+        "operationId": "post_dl2_edge_pair_api_dl2_edge_pair_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EdgePairIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgePairOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl2/edge/register": {
+      "post": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Post Dl2 Edge Register",
+        "description": "M-03: 去除 Depends(get_db) 预占连接池，在服务层先限流并只读校验配对码，再执行 DNS 与短会话落库。",
+        "operationId": "post_dl2_edge_register_api_dl2_edge_register_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EdgeRegisterIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeRegisterOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl2/edge/nodes": {
+      "get": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Get Dl2 Edge Nodes",
+        "operationId": "get_dl2_edge_nodes_api_dl2_edge_nodes_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeNodeListOut"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Post Dl2 Edge Node",
+        "operationId": "post_dl2_edge_node_api_dl2_edge_nodes_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EdgeNodeCreateIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeNodeCreatedOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl2/edge/nodes/{node_id}": {
+      "get": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Get Dl2 Edge Node",
+        "operationId": "get_dl2_edge_node_api_dl2_edge_nodes__node_id__get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "node_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Node Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeNodeOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Patch Dl2 Edge Node",
+        "operationId": "patch_dl2_edge_node_api_dl2_edge_nodes__node_id__patch",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "node_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Node Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EdgeNodeUpdateIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeNodeOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Delete Dl2 Edge Node",
+        "operationId": "delete_dl2_edge_node_api_dl2_edge_nodes__node_id__delete",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "node_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Node Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeNodeDeleteOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl2/edge/nodes/batch-toggle": {
+      "post": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Post Dl2 Edge Batch Toggle",
+        "description": "edge-v1.1: 批量启用或停用选中的边缘网关节点。",
+        "operationId": "post_dl2_edge_batch_toggle_api_dl2_edge_nodes_batch_toggle_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EdgeBatchToggleIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeBatchToggleOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl2/edge/nodes/{node_id}/rotate-secret": {
+      "post": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Post Dl2 Edge Rotate Secret",
+        "operationId": "post_dl2_edge_rotate_secret_api_dl2_edge_nodes__node_id__rotate_secret_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "node_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Node Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EdgeRotateSecretIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeRotateSecretOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl2/edge/nodes/{node_id}/test-webhook": {
+      "post": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Post Dl2 Edge Test Webhook",
+        "description": "edge-v1.1 / M-05: 切 scoped 短会话依赖释放连接池，纯标量 actor 跨线程安全写审计。",
+        "operationId": "post_dl2_edge_test_webhook_api_dl2_edge_nodes__node_id__test_webhook_post",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "node_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Node Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeWebhookTestOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl2/edge/invalidate-all": {
+      "post": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Post Dl2 Edge Invalidate All",
+        "description": "edge-v1.1 / M-05: 切 scoped 短会话依赖释放连接池，纯标量 actor 跨线程安全写审计。",
+        "operationId": "post_dl2_edge_invalidate_all_api_dl2_edge_invalidate_all_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EdgeInvalidateAllIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeInvalidateAllOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl2/edge/heartbeat": {
+      "post": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Post Dl2 Edge Heartbeat",
+        "description": "edge-v1.1 / M-04: 先鉴权头与 16 KiB 体积限制再流式读体。",
+        "operationId": "post_dl2_edge_heartbeat_api_dl2_edge_heartbeat_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeHeartbeatOut"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl2/edge/resolve": {
+      "post": {
+        "tags": [
+          "dl2",
+          "dl2-edge"
+        ],
+        "summary": "Post Dl2 Edge Resolve",
+        "operationId": "post_dl2_edge_resolve_api_dl2_edge_resolve_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Dl2 Edge Resolve Api Dl2 Edge Resolve Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dl2/probe": {
+      "post": {
+        "tags": [
+          "dl2"
+        ],
+        "summary": "Post Dl2 Playback Probe",
+        "description": "一键执行端到端 302 播放链路探针（STRM/URL/网盘路径 -> 直链解析 -> 安全上游 Range 探活 -> 自诊断建议）。",
+        "operationId": "post_dl2_playback_probe_api_dl2_probe_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Dl2PlaybackProbeIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Dl2 Playback Probe Api Dl2 Probe Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl2/diagnostics-hints": {
+      "get": {
+        "tags": [
+          "dl2"
+        ],
+        "summary": "Get Dl2 Diagnostics Hints",
+        "description": "返回当前播放与 302 配置/运行时自诊断建议列表。",
+        "operationId": "get_dl2_diagnostics_hints_api_dl2_diagnostics_hints_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Dl2 Diagnostics Hints Api Dl2 Diagnostics Hints Get"
                 }
               }
             }
@@ -40541,6 +40541,26 @@
             "title": "Variety Extra Policy",
             "default": ""
           },
+          "exclude_keywords": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Exclude Keywords",
+            "default": ""
+          },
+          "tmdb_season_skip_unmatched": {
+            "type": "boolean",
+            "title": "Tmdb Season Skip Unmatched",
+            "default": false
+          },
           "classify_by_type": {
             "type": "boolean",
             "title": "Classify By Type",
@@ -44202,6 +44222,28 @@
             ],
             "title": "Variety Extra Keywords"
           },
+          "exclude_keywords": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exclude Keywords"
+          },
+          "tmdb_season_skip_unmatched": {
+            "type": "boolean",
+            "title": "Tmdb Season Skip Unmatched",
+            "default": false
+          },
           "clean_empty_dirs": {
             "type": "boolean",
             "title": "Clean Empty Dirs",
@@ -44453,6 +44495,18 @@
             },
             "type": "array",
             "title": "Variety Extra Keywords"
+          },
+          "exclude_keywords": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Exclude Keywords"
+          },
+          "tmdb_season_skip_unmatched": {
+            "type": "boolean",
+            "title": "Tmdb Season Skip Unmatched",
+            "default": false
           },
           "clean_empty_dirs": {
             "type": "boolean",
@@ -44885,6 +44939,34 @@
               }
             ],
             "title": "Variety Extra Keywords"
+          },
+          "exclude_keywords": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exclude Keywords"
+          },
+          "tmdb_season_skip_unmatched": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmdb Season Skip Unmatched"
           },
           "clean_empty_dirs": {
             "anyOf": [
@@ -49572,6 +49654,28 @@
               }
             ],
             "title": "Custom Naming Template Id"
+          },
+          "exclude_keywords": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exclude Keywords"
+          },
+          "tmdb_season_skip_unmatched": {
+            "type": "boolean",
+            "title": "Tmdb Season Skip Unmatched",
+            "default": false
           },
           "allow_archives": {
             "type": "boolean",

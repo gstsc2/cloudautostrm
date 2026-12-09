@@ -1210,15 +1210,17 @@ export interface StreamCacheReverseProxyMetrics {
 }
 
 export interface StreamCacheStatsResult {
+  ok?: boolean
   config: PlaybackAccelConfig
-  files: number
-  total_bytes: number
-  hits: number
-  misses: number
-  hit_rate: number
-  cache_dir: string
-  reverse_proxy_metrics?: StreamCacheReverseProxyMetrics
+  files: number | null
+  total_bytes: number | null
+  hits: number | null
+  misses: number | null
+  hit_rate: number | null
+  cache_dir?: string | null
+  reverse_proxy_metrics?: StreamCacheReverseProxyMetrics | null
   stats_source?: string
+  stats_error?: string | null
 }
 
 export interface StrmHealthCheckResult {
@@ -1268,7 +1270,14 @@ export async function updatePlaybackFirstPlayConfig(payload: Partial<PlaybackFir
 }
 
 export async function clearStreamHeadCache() {
-  const { data } = await http.post<{ ok: boolean; removed_files: number; freed_bytes: number }>('/playback/stream-cache/clear')
+  const { data } = await http.post<{
+    ok: boolean
+    removed_files: number
+    freed_bytes: number
+    ram_cleared?: number
+    scope?: string
+    sync_warning?: string
+  }>('/playback/stream-cache/clear')
   return data
 }
 

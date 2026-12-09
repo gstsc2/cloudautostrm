@@ -251,7 +251,8 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         self._username = str(self._cfg.get("username") or self._cfg.get("phone") or "").strip()
         self._password = str(self._cfg.get("password") or "").strip()
         self._phone = self._username
-        self._account_name = account_name or f"cloud139用户{self.index}"
+        self._explicit_account_name = str(account_name or "").strip()
+        self._account_name = self._explicit_account_name or f"cloud139用户{self.index}"
         self._refresh_lock = threading.Lock()
         self._debug = bool(self._cfg.get("debug"))
         self._user_cache: dict[str, Any] | None = None
@@ -901,7 +902,7 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
 
         from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
 
-        acc_name = getattr(self, "account_name", None) or self._account_name or None
+        acc_name = str(getattr(self, "account_name", "") or "").strip() or self._explicit_account_name or None
         with token_refresh_lock_context(self.DRIVE_TYPE, acc_name) as latest_cfg:
             if isinstance(latest_cfg, dict):
                 db_auth_raw = str(latest_cfg.get("authorization") or "").strip()

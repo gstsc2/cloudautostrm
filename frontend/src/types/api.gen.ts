@@ -3951,7 +3951,7 @@ export interface paths {
         put?: never;
         /**
          * Post Library Health Sync Mediainfo
-         * @description v2.37.13: 从已启用的 Emby 媒体库一键同步/补齐本地 .strm 同目录的 *-mediainfo.json 侧车文件。
+         * @description v2.37.13 / v2.60.3: 从已启用的 Emby/Jellyfin 媒体库一键同步/补齐 *-mediainfo.json（长 I/O 零长 DB 会话）。
          */
         post: operations["post_library_health_sync_mediainfo_api_library_health_sync_mediainfo_post"];
         delete?: never;
@@ -6102,7 +6102,7 @@ export interface paths {
         get: operations["get_accel_config_api_playback_accel_config_get"];
         /**
          * Put Accel Config
-         * @description F-054: 保存播放加速参数配置。
+         * @description F-054 / v2.60.3: 保存播放加速参数配置并记审计日志。
          */
         put: operations["put_accel_config_api_playback_accel_config_put"];
         post?: never;
@@ -6314,7 +6314,7 @@ export interface paths {
         };
         /**
          * Get Stream Cache Stats
-         * @description F-054 / v2.60.0: 查询片头首段 LRU 缓存命中率、磁盘占用与 :8097 反代指标（双进程模式聚合 :8001 真实数据）。
+         * @description F-054 / v2.60.3 / v2.61.0: 查询片头首段 LRU 缓存命中率、磁盘占用与 :8097 反代指标（短会话释放 DB 后探测 Core，absent/不可达绝不伪造全零指标）。
          */
         get: operations["get_stream_cache_stats_api_playback_stream_cache_stats_get"];
         put?: never;
@@ -6336,7 +6336,7 @@ export interface paths {
         put?: never;
         /**
          * Post Clear Stream Cache
-         * @description F-054: 清空本地片头首段缓存目录。
+         * @description F-054 / v2.60.3 / v2.61.0: 清空 Tier-1 内存范围缓存与 Tier-2 磁盘片头缓存（双进程同步 :8001，absent 抛 503 CORE_ENGINE_UNAVAILABLE）。
          */
         post: operations["post_clear_stream_cache_api_playback_stream_cache_clear_post"];
         delete?: never;
@@ -8300,7 +8300,7 @@ export interface paths {
         };
         /**
          * Get System Overview
-         * @description F-068 / P1-R5: 聚合系统总览接口（短会话查库并退出后执行 STRM 轻量审计，15s 内存缓存）。
+         * @description F-068 / P1-R5: 聚合系统总览接口（短会话查库并退出后执行 STRM 轻量审计与 Core 指标拉取，15s 内存缓存）。
          */
         get: operations["get_system_overview_api_system_overview_get"];
         put?: never;
@@ -14736,6 +14736,11 @@ export interface components {
              */
             episode_offset: string;
             /**
+             * Exclude Keywords
+             * @default
+             */
+            exclude_keywords: string[] | string;
+            /**
              * Identify Word Pattern
              * @default
              */
@@ -14805,6 +14810,11 @@ export interface components {
             title: string;
             /** Tmdb Id */
             tmdb_id?: number | null;
+            /**
+             * Tmdb Season Skip Unmatched
+             * @default false
+             */
+            tmdb_season_skip_unmatched: boolean;
             /**
              * Variety Extra Policy
              * @default
@@ -16036,6 +16046,8 @@ export interface components {
              * @default true
              */
             enabled: boolean;
+            /** Exclude Keywords */
+            exclude_keywords?: string[] | string | null;
             /**
              * Max Works Per Run
              * @default 0
@@ -16093,6 +16105,11 @@ export interface components {
              * @default
              */
             target_root: string;
+            /**
+             * Tmdb Season Skip Unmatched
+             * @default false
+             */
+            tmdb_season_skip_unmatched: boolean;
             /** Tv Dir Template */
             tv_dir_template?: string | null;
             /** Tv Rename Template */
@@ -16139,6 +16156,8 @@ export interface components {
             dir_layout: string;
             /** Enabled */
             enabled: boolean;
+            /** Exclude Keywords */
+            exclude_keywords?: string[];
             /** Id */
             id: number;
             /** Last Error */
@@ -16182,6 +16201,11 @@ export interface components {
             source_id: number;
             /** Target Root */
             target_root: string;
+            /**
+             * Tmdb Season Skip Unmatched
+             * @default false
+             */
+            tmdb_season_skip_unmatched: boolean;
             /** Tv Dir Template */
             tv_dir_template?: string | null;
             /** Tv Rename Template */
@@ -16219,6 +16243,8 @@ export interface components {
             dir_layout?: ("auto" | "flat" | "source" | "keep_category") | null;
             /** Enabled */
             enabled?: boolean | null;
+            /** Exclude Keywords */
+            exclude_keywords?: string[] | string | null;
             /** Max Works Per Run */
             max_works_per_run?: number | null;
             /** Media Type */
@@ -16253,6 +16279,8 @@ export interface components {
             source_id?: number | null;
             /** Target Root */
             target_root?: string | null;
+            /** Tmdb Season Skip Unmatched */
+            tmdb_season_skip_unmatched?: boolean | null;
             /** Tv Dir Template */
             tv_dir_template?: string | null;
             /** Tv Rename Template */
@@ -17921,6 +17949,8 @@ export interface components {
             allow_archives: boolean;
             /** Custom Naming Template Id */
             custom_naming_template_id?: string | null;
+            /** Exclude Keywords */
+            exclude_keywords?: string[] | string | null;
             /** Ignore Extension */
             ignore_extension?: boolean | null;
             /**
@@ -17952,6 +17982,11 @@ export interface components {
             tmdb_id?: number | null;
             /** Tmdb Media Type */
             tmdb_media_type?: string | null;
+            /**
+             * Tmdb Season Skip Unmatched
+             * @default false
+             */
+            tmdb_season_skip_unmatched: boolean;
             /** Update Subdir */
             update_subdir?: string | null;
             /** Variety Episode Mode */

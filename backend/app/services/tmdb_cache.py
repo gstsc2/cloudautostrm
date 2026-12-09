@@ -1224,30 +1224,37 @@ def list_cache(
 
     p = max(1, int(page))
     ps = max(1, min(200, int(page_size)))
-    stmt = select(TMDBMediaCache).where(TMDBMediaCache.language == language, TMDBMediaCache.poster_language == poster_language)
+    conds: list[Any] = [
+        TMDBMediaCache.language == language,
+        TMDBMediaCache.poster_language == poster_language,
+    ]
 
     mt = str(media_type or "").strip().lower()
     if mt in ("movie", "tv"):
-        stmt = stmt.where(TMDBMediaCache.media_type == mt)
+        conds.append(TMDBMediaCache.media_type == mt)
 
     s = str(status or "").strip()
     if s:
-        stmt = stmt.where(TMDBMediaCache.status == s)
+        conds.append(TMDBMediaCache.status == s)
 
     keyword = str(q or "").strip()
     if keyword:
         like = f"%{keyword}%"
-        stmt = stmt.where(or_(TMDBMediaCache.display_title.ilike(like), TMDBMediaCache.original_title.ilike(like)))
+        conds.append(or_(TMDBMediaCache.display_title.ilike(like), TMDBMediaCache.original_title.ilike(like)))
 
     if expired_only:
         now = _now()
-        stmt = stmt.where(or_(TMDBMediaCache.expires_at.is_(None), TMDBMediaCache.expires_at <= now))
+        conds.append(or_(TMDBMediaCache.expires_at.is_(None), TMDBMediaCache.expires_at <= now))
 
-    total = int(db.execute(select(func.count()).select_from(stmt.subquery())).scalar() or 0)
+    total = int(db.execute(select(func.count(TMDBMediaCache.id)).where(*conds)).scalar() or 0)
+    if total == 0:
+        return True, 0, language, poster_language, []
 
-    rows = (
+    page_ids = list(
         db.execute(
-            stmt.order_by(
+            select(TMDBMediaCache.id)
+            .where(*conds)
+            .order_by(
                 TMDBMediaCache.expires_at.is_(None).desc(),
                 TMDBMediaCache.expires_at.asc(),
                 TMDBMediaCache.id.desc(),
@@ -1258,6 +1265,25 @@ def list_cache(
         .scalars()
         .all()
     )
+    if not page_ids:
+        return True, total, language, poster_language, []
+
+    from sqlalchemy.orm import defer
+
+    fetched = (
+        db.execute(
+            select(TMDBMediaCache)
+            .where(TMDBMediaCache.id.in_(page_ids))
+            .options(
+                defer(TMDBMediaCache.payload_json),
+                defer(TMDBMediaCache.update_weekdays_json),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    row_by_id = {row.id: row for row in fetched}
+    rows = [row_by_id[rid] for rid in page_ids if rid in row_by_id]
     return True, total, language, poster_language, rows
 
 

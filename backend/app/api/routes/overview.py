@@ -263,7 +263,7 @@ def _collect_overview_db_part(db: Session, *, hours: int = 24) -> tuple[dict[str
     except Exception as n_exc:
         logger.debug("overview notifications status failed: %s", n_exc)
 
-    # 9. dl2 旁路 302 实时统计快照（零网络开销）
+    # 9. dl2 旁路 302 默认空结构（真实指标在 DB 会话关闭后由 _attach_overview_core_stats 附加，零占用连接池）
     dl2_info: dict[str, Any] = {
         "enabled": bool(getattr(settings, "dl2_enabled", True)),
         "p50_ms": None,
@@ -274,22 +274,6 @@ def _collect_overview_db_part(db: Session, *, hours: int = 24) -> tuple[dict[str
         "resolve_count": 0,
         "warm_hit_ratio": None,
     }
-    try:
-        from app.services.dl2_redirect import dl2_stats
-
-        snap = dl2_stats.snapshot()
-        dl2_info = {
-            "enabled": bool(snap.get("enabled", True)),
-            "p50_ms": snap.get("p50_ms"),
-            "p95_ms": snap.get("p95_ms"),
-            "sample_count": int(snap.get("sample_count") or 0),
-            "hits": int(snap.get("hits") or 0),
-            "misses": int(snap.get("misses") or 0),
-            "resolve_count": int(snap.get("resolve_count") or 0),
-            "warm_hit_ratio": snap.get("warm_hit_ratio"),
-        }
-    except Exception as dl2_exc:
-        logger.debug("overview dl2 snapshot failed: %s", dl2_exc)
 
     # 10. Batch 5: 服务端直算 0->1 新手开播引导状态（纯 DB 零外网，解耦豆瓣与本地缓存假状态）
     onboarding_info: dict[str, Any] = {
@@ -441,18 +425,45 @@ def _attach_overview_strm_disk_audit(
     return payload
 
 
+def _attach_overview_core_stats(payload: dict[str, Any]) -> dict[str, Any]:
+    """v2.61.0 (M3): 在 DB 会话已关闭归还连接池后经 core_client 聚合播放面指标，零持 DB 跨外部 HTTP。"""
+    dl2_info = dict(payload.get("dl2") or {})
+    try:
+        from app.services import core_client
+
+        snap = core_client.fetch_core_stats(timeout=1.0)
+        if isinstance(snap, dict) and snap.get("available"):
+            dl2_info = {
+                "enabled": bool(snap.get("enabled", True)),
+                "p50_ms": snap.get("p50_ms"),
+                "p95_ms": snap.get("p95_ms"),
+                "sample_count": int(snap.get("sample_count") or 0),
+                "hits": int(snap.get("hits") or 0),
+                "misses": int(snap.get("misses") or 0),
+                "resolve_count": int(snap.get("resolve_count") or 0),
+                "warm_hit_ratio": snap.get("warm_hit_ratio"),
+            }
+        elif isinstance(snap, dict) and snap.get("source") == "absent":
+            dl2_info["enabled"] = False
+    except Exception as dl2_exc:
+        logger.debug("overview dl2 snapshot failed: %s", dl2_exc)
+    payload["dl2"] = dl2_info
+    return payload
+
+
 def _build_overview_payload(db: Session, *, hours: int = 24) -> dict[str, Any]:
     payload, strm_summary, strm_cfg, last_sync_dt = _collect_overview_db_part(db, hours=hours)
     try:
         db.close()
     except Exception as close_exc:
         logger.debug("overview close db before disk audit skipped: %s", close_exc)
-    return _attach_overview_strm_disk_audit(
+    payload = _attach_overview_strm_disk_audit(
         payload,
         strm_summary=strm_summary,
         strm_cfg=strm_cfg,
         last_sync_dt=last_sync_dt,
     )
+    return _attach_overview_core_stats(payload)
 
 
 @router.get("/overview", dependencies=[Depends(require_permissions_scoped(TASK_READ))])
@@ -460,7 +471,7 @@ def get_system_overview(
     hours: int = Query(24, ge=1, le=720),
     refresh: bool = Query(False),
 ) -> dict[str, Any]:
-    """F-068 / P1-R5: 聚合系统总览接口（短会话查库并退出后执行 STRM 轻量审计，15s 内存缓存）。"""
+    """F-068 / P1-R5: 聚合系统总览接口（短会话查库并退出后执行 STRM 轻量审计与 Core 指标拉取，15s 内存缓存）。"""
     if not refresh:
         with _OVERVIEW_LOCK:
             hit = _OVERVIEW_CACHE.get(hours)
@@ -477,6 +488,7 @@ def get_system_overview(
         strm_cfg=strm_cfg,
         last_sync_dt=last_sync_dt,
     )
+    payload = _attach_overview_core_stats(payload)
     with _OVERVIEW_LOCK:
         _OVERVIEW_CACHE[hours] = payload
     return payload

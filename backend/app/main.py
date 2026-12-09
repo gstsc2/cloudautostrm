@@ -91,6 +91,7 @@ class _NormalizeApiTrailingSlashMiddleware:
 
 
 def create_app(app_role: str | None = None) -> FastAPI:
+    from app.services import core_client as _core_client
     from app.services.playback_sync import (
         get_app_role,
         is_dual_process_enabled,
@@ -100,7 +101,8 @@ def create_app(app_role: str | None = None) -> FastAPI:
     role = str(app_role or get_app_role()).strip().lower()
     if role not in {"all", "control", "playback"}:
         role = "all"
-    split_playback = role == "control" and is_dual_process_enabled()
+    local_core_ready = _core_client.is_local_core_available()
+    split_playback = role == "control" and is_dual_process_enabled() and local_core_ready
 
     setup_logging()
     _prepare_db_environment()
@@ -111,6 +113,10 @@ def create_app(app_role: str | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         if role == "playback":
+            if not local_core_ready:
+                logger.warning("playback 角色未检测到本地核心模块（dl2_redirect 缺失），仅启动健康检查与 503 兜底路由")
+                yield
+                return
             # v2.46.1 / v2.60.0 (M-2): 纯播放数据面（:8001）不跑迁移/定时调度/扫盘/STRM，
             # 显式等待 dl302_settings 表就绪（而非仅 SELECT 1），再只读启动播放反代与 5s 轻量配置监听
             import time as _time
@@ -187,7 +193,7 @@ def create_app(app_role: str | None = None) -> FastAPI:
             recover_library_repair_jobs_on_startup(mark_running_interrupted=True)
         except Exception as e:
             logger.warning("库内重整历史任务恢复失败: %s", e, exc_info=True)
-        if not split_playback:
+        if not split_playback and local_core_ready:
             try:
                 from app.services import dl2_reverse_proxy
 
@@ -246,7 +252,7 @@ def create_app(app_role: str | None = None) -> FastAPI:
             startup_sequencer.stop(wait_seconds=1.0)
         except Exception as e:
             logger.debug("开机错峰编排器停止异常: %s", e)
-        if not split_playback:
+        if not split_playback and local_core_ready:
             try:
                 from app.services import dl2_reverse_proxy
 
@@ -298,12 +304,13 @@ def create_app(app_role: str | None = None) -> FastAPI:
             shutdown_coordinator()
         except Exception as e:
             logger.debug("缓存新鲜度协调器关闭异常: %s", e)
-        try:
-            from app.services.dl2_stream_proxy import shutdown_stream_proxy_client
+        if local_core_ready:
+            try:
+                from app.services.dl2_stream_proxy import shutdown_stream_proxy_client
 
-            await shutdown_stream_proxy_client()
-        except Exception as e:
-            logger.debug("流式代理异步客户端关闭异常: %s", e)
+                await shutdown_stream_proxy_client()
+            except Exception as e:
+                logger.debug("流式代理异步客户端关闭异常: %s", e)
         for _shutdown_label, _mod_path, _fn_name in (
             ("library_repair", "app.services.library_repair.service", "shutdown_library_repair_executor"),
             ("dl302_strm", "app.services.dl302_strm", "shutdown_strm_sync_executor"),
@@ -326,6 +333,7 @@ def create_app(app_role: str | None = None) -> FastAPI:
             ("monitor_organize", "app.services.monitor_organize.runner", "shutdown_organize_executor"),
             ("custom_plugins", "app.services.custom_plugins", "shutdown_custom_plugin_executor"),
             ("cas_automation", "app.services.cas_automation", "shutdown_cas_automation"),
+            ("drive_provider", "app.services.drive_provider_service", "shutdown_drive_provider_pool"),
         ):
             try:
                 import importlib
@@ -388,23 +396,46 @@ def create_app(app_role: str | None = None) -> FastAPI:
         write_gate as _ensure_write_gate,
     )
 
-    from app.api.routes.dl2 import router as dl2_router, stats_router as dl2_stats_router
-    from app.api.routes.dl2_probe import router as dl2_probe_router
+    from app.api.routes.drive_provider_internal import router as drive_provider_internal_router
     from app.api.routes.health import router as health_router
-    from app.api.routes.webdav import router as webdav_router
 
     if role == "playback":
-        # v2.46.1: 独立播放数据面仅挂载健康探针、/api/dl2/*、/dl2/*、/dl/* 与 /dav/*
+        # v2.46.1 / v2.61.0: 独立播放数据面仅挂载健康探针、/internal/v1/*、/api/dl2/*、/dl2/*、/dl/* 与 /dav/*
         app.include_router(health_router, prefix=settings.api_prefix)
-        app.include_router(dl2_stats_router, prefix=f"{settings.api_prefix}/dl2")
-        app.include_router(dl2_probe_router, prefix=f"{settings.api_prefix}/dl2")
-        app.include_router(dl2_router)
-        app.include_router(webdav_router)
+        if local_core_ready:
+            from app.api.routes.core_internal import router as core_internal_router
+            from app.api.routes.dl2 import router as dl2_router, stats_router as dl2_stats_router
+            from app.api.routes.dl2_probe import router as dl2_probe_router
+            from app.api.routes.webdav import router as webdav_router
+
+            app.include_router(core_internal_router, prefix="/internal/v1")
+            app.include_router(dl2_stats_router, prefix=f"{settings.api_prefix}/dl2")
+            app.include_router(dl2_probe_router, prefix=f"{settings.api_prefix}/dl2")
+            app.include_router(dl2_router)
+            app.include_router(webdav_router)
+        else:
+            from app.api.routes.core_absent_fallback import router as core_absent_router
+
+            app.include_router(core_absent_router)
         return app
 
     app.include_router(api_router, prefix=settings.api_prefix)
-    app.include_router(dl2_router)
-    app.include_router(webdav_router)
+    app.include_router(drive_provider_internal_router, prefix="/api/internal/drive-provider/v1")
+    if local_core_ready:
+        from app.api.routes.core_internal import router as core_internal_router
+        from app.api.routes.dl2 import router as dl2_router, stats_router as dl2_stats_router
+        from app.api.routes.dl2_probe import router as dl2_probe_router
+        from app.api.routes.webdav import router as webdav_router
+
+        app.include_router(dl2_stats_router, prefix=f"{settings.api_prefix}/dl2", tags=["dl2"])
+        app.include_router(dl2_probe_router, prefix=f"{settings.api_prefix}/dl2", tags=["dl2"])
+        app.include_router(core_internal_router, prefix="/internal/v1")
+        app.include_router(dl2_router)
+        app.include_router(webdav_router)
+    else:
+        from app.api.routes.core_absent_fallback import router as core_absent_router
+
+        app.include_router(core_absent_router)
     return app
 
 

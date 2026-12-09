@@ -643,6 +643,7 @@ def plan_tmdb_season_group(
     extra_policy: str = "same_season",
     date_tolerance_days: int = DEFAULT_DATE_TOLERANCE_DAYS,
     confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
+    skip_unmatched: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """为一组同作品视频文件执行 TMDB 全季（含 Season 0 特别篇）精准匹配并生成逐文件计划。
 
@@ -671,6 +672,7 @@ def plan_tmdb_season_group(
             logger.warning("plan_tmdb_season_group fetch tmdb detail failed tmdb_id=%s err=%s", tid, exc)
 
     index = TmdbEpisodeIndex(seasons_full, show_title=resolved_title)
+    has_episodes = bool(index.all_episodes)
     s00_pad = 3 if index.max_episode_in_season(0) >= 100 else 2
     eff_extra = str(extra_policy or "").strip().lower()
 
@@ -692,6 +694,29 @@ def plan_tmdb_season_group(
 
         # 未匹配或低置信度待确认：保留原文件名，明确标出原因、置信度与可供人工一键采纳的候选文件名，绝不盲改
         if not res.matched or res.season is None or res.episode is None or res.needs_confirm:
+            # v2.60.4: 仅当上游 TMDB 季集表非空且真正的 0 候选未匹配时，按 skip_unmatched 跳过；
+            # 有候选（ambiguous / needs_confirm）的正片文件严禁跳过，保留待确认保护
+            if skip_unmatched and has_episodes and (res.season is None or res.episode is None):
+                out[fid] = {
+                    "season": m.get("season") if isinstance(m.get("season"), int) else 1,
+                    "episode": None,
+                    "candidate_season": None,
+                    "candidate_episode": None,
+                    "candidate_file_name": "",
+                    "parsed_date": res.parsed_date,
+                    "quality": res.quality,
+                    "s00_pad": s00_pad,
+                    "file_name": name,
+                    "tmdb_title": "",
+                    "tmdb_air_date": "",
+                    "confidence": res.confidence,
+                    "needs_confirm": False,
+                    "status": "excluded",
+                    "reasons": res.reasons,
+                    "excluded": True,
+                    "reason": "TMDB 全季未匹配到任何候选剧集（跳过）",
+                }
+                continue
             cand_hint = ""
             cand_file_name = ""
             if res.season is not None and res.episode is not None:

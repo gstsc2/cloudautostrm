@@ -159,6 +159,8 @@ export interface ManualOrganizePayload {
   magic_regex_key?: string
   variety_mode?: ManualVarietyMode
   variety_extra_policy?: ManualVarietyExtraPolicy
+  exclude_keywords?: string[] | string
+  tmdb_season_skip_unmatched?: boolean
   classify_by_type?: boolean
   classify_by_category?: boolean
   min_file_size_mb?: number

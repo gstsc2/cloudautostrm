@@ -142,6 +142,8 @@ const form = reactive({
   custom_movie_template: '',
   variety_mode: 'global' as ManualVarietyMode,
   variety_extra_policy: '' as ManualVarietyExtraPolicy,
+  exclude_keywords_text: '',
+  tmdb_season_skip_unmatched: false,
   classify_by_type: false,
   classify_by_category: false,
   min_file_size_mb: 0 as number | string,
@@ -383,6 +385,8 @@ watch(
     form.custom_movie_template = ''
     form.variety_mode = 'global'
     form.variety_extra_policy = ''
+    form.exclude_keywords_text = ''
+    form.tmdb_season_skip_unmatched = false
     form.classify_by_type = false
     form.classify_by_category = false
     form.min_file_size_mb = 0
@@ -540,6 +544,11 @@ function buildPayload(useAsync = false) {
     magic_regex_key: '',
     variety_mode: form.media_type === 'tv' ? form.variety_mode : 'global',
     variety_extra_policy: form.media_type === 'tv' ? form.variety_extra_policy : '',
+    exclude_keywords: form.exclude_keywords_text.trim(),
+    tmdb_season_skip_unmatched:
+      form.media_type === 'tv' && form.variety_mode === 'tmdb_season'
+        ? Boolean(form.tmdb_season_skip_unmatched)
+        : false,
     classify_by_type: form.classify_by_type,
     classify_by_category: form.classify_by_category,
     min_file_size_mb: Math.max(0, Number(form.min_file_size_mb || 0)),
@@ -1088,6 +1097,34 @@ onBeforeUnmount(() => {
                   <template v-else>
                     按发布时间顺序编集会自动识别先导片、第 N 期上/下、加更、还有加更、超前彩蛋并去重排号。
                   </template>
+                </div>
+              </div>
+
+              <!-- 排除关键词与 TMDB 全季未匹配跳过（v2.60.4） -->
+              <div class="grid gap-2.5 sm:grid-cols-2">
+                <div :class="form.media_type === 'tv' && form.variety_mode === 'tmdb_season' ? '' : 'sm:col-span-2'">
+                  <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">排除关键词（跳过）</label>
+                  <Input
+                    v-model="form.exclude_keywords_text"
+                    placeholder="逗号/换行分隔，示例：彩蛋, 预告, 花絮（命中自动标跳过）"
+                    class="organize-glass-field h-9 rounded-xl text-xs"
+                  />
+                </div>
+                <div
+                  v-if="form.media_type === 'tv' && form.variety_mode === 'tmdb_season'"
+                  class="flex flex-col justify-center rounded-xl border border-[hsl(var(--border)/0.6)] bg-[hsl(var(--background)/0.45)] px-3 py-2"
+                >
+                  <label class="flex items-center gap-2 text-xs font-medium text-[hsl(var(--foreground))] cursor-pointer">
+                    <input
+                      v-model="form.tmdb_season_skip_unmatched"
+                      type="checkbox"
+                      class="h-4 w-4 shrink-0 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]"
+                    />
+                    <span>TMDB 未匹配到剧集时跳过</span>
+                  </label>
+                  <p class="mt-0.5 pl-6 text-[10.5px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                    仅跳过 TMDB 0 候选文件，同日多集待确认正片与上游异常均保留保护。
+                  </p>
                 </div>
               </div>
             </div>

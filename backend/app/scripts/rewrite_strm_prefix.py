@@ -1,7 +1,7 @@
 """F-057 CLI 兜底脚本：批量原地替换 .strm 文件的播放地址前缀（不读缓存、不动 manifest）。
 
 用法：
-  python -m app.scripts.rewrite_strm_prefix --new http://192.168.9.200:5116 [--old http://192.168.9.117:5116] [--root /strm] [--apply] [--no-backup] [--apply-config]
+  python -m app.scripts.rewrite_strm_prefix --new http://192.0.2.20:5115 [--old http://192.0.2.10:5115] [--root /strm] [--apply] [--no-backup] [--apply-config]
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from app.services.dl302_strm import rewrite_strm_prefix
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="批量原地替换 .strm 文件首行播放地址前缀（默认 dry-run）")
-    parser.add_argument("--new", required=True, dest="new_prefix", help="新地址前缀，如 http://192.168.9.200:5116")
+    parser.add_argument("--new", required=True, dest="new_prefix", help="新地址前缀，如 http://192.0.2.20:5115")
     parser.add_argument("--old", default=None, dest="old_prefix", help="可选：只替换匹配该旧前缀的 .strm")
     parser.add_argument("--root", default=None, dest="root_dir", help="可选：STRM 根目录（默认读配置）")
     parser.add_argument("--apply", action="store_true", help="实际写盘（不加此参数默认仅 dry-run 预览）")

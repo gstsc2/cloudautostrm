@@ -1,0 +1,69 @@
+# =============================================================================
+# cloudautostrm 开箱即用单容器部署（SQLite 默认模式）
+#
+# 用法：
+#   1. cp .env.example .env  # 可选，按需调整端口与路径
+#   2. mkdir -p data strm
+#   3. 直接拉取预构建镜像：docker compose up -d
+#      或从当前源码构建：  docker compose up -d --build
+#   4. 首次初始化请通过 docker logs cloudautostrm 查看一次性 SETUP_TOKEN，
+#      打开 http://<宿主机IP>:5115 完成管理员创建。
+# =============================================================================
+
+services:
+  cloudautostrm:
+    image: ${CLOUDAUTOSTRM_IMAGE:-ghcr.io/hufangchao123/cloudautostrm:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cloudautostrm
+    restart: unless-stopped
+    ports:
+      # 管理后台 + API + /dl2/ 302 直链 + /dav/ 只读 WebDAV
+      - "${WEB_PORT:-5115}:5115"
+      # 纯 Python Emby/Jellyfin 302 透明反代端口（默认 auto：UI 配置启用 proxy_targets 时自动热启）
+      - "${PROXY_PORT:-8097}:8097"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      RUN_MIGRATIONS: ${RUN_MIGRATIONS:-1}
+      SCHEDULER_ENABLED: ${SCHEDULER_ENABLED:-true}
+      DB_DRIVER: sqlite
+
+      # 首次初始化与凭据加密
+      SETUP_TOKEN: ${SETUP_TOKEN:-}
+      ALLOW_OPEN_SETUP: ${ALLOW_OPEN_SETUP:-0}
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
+      DRIVE_CREDENTIALS_ENCRYPT_ALL: ${DRIVE_CREDENTIALS_ENCRYPT_ALL:-1}
+
+      # 双进程播放物理隔离（:8000 控制面 + :8001 播放面；低内存机器可设 0 退回单进程）
+      DUAL_PROCESS_PLAYBACK: ${DUAL_PROCESS_PLAYBACK:-1}
+      REVERSE_PROXY_302_ENABLED: ${REVERSE_PROXY_302_ENABLED:-auto}
+
+      # 扫盘与防风控限流
+      DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY: "${DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY:-2}"
+      DRIVE_ACCOUNT_LSDIR_SCAN_RATE_LIMIT_PER_SECOND: "${DRIVE_ACCOUNT_LSDIR_SCAN_RATE_LIMIT_PER_SECOND:-1.0}"
+      DRAMA_SCHEDULE_TASK_INTERVAL_MAX_SECONDS: "${DRAMA_SCHEDULE_TASK_INTERVAL_MAX_SECONDS:-30}"
+      DRAMA_SCHEDULE_RANDOM_DELAY_MAX_SECONDS: "${DRAMA_SCHEDULE_RANDOM_DELAY_MAX_SECONDS:-300}"
+      DRAMA_RUNTIME_RETRY_MAX_ATTEMPTS: "${DRAMA_RUNTIME_RETRY_MAX_ATTEMPTS:-0}"
+
+      # 302 播放遥测访问日志
+      DL302_PLAYBACK_LOG_PATH: ${DL302_PLAYBACK_LOG_PATH:-/app/backend/data/dl302_access.log}
+    volumes:
+      - ${DATA_DIR:-./data}:/app/backend/data
+      - ${STRM_DIR:-./strm}:/strm
+      # 可选：挂载本地媒体目录用于本地监控整理（建议只读 :ro）
+      # - ${MEDIA_DIR:-./media}:/media:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5115/api/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"

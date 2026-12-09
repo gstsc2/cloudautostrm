@@ -226,9 +226,9 @@ def _resolve_cloud_stream_target(
     drive_type: str | None,
     rel_path: str,
 ) -> tuple[str, dict[str, str]]:
-    """通过全 8 网盘统一的 `dl2_redirect.resolve_for_redirect` 获取直链与必要上游请求头。"""
+    """通过 core_client 统一入口获取直链与必要上游请求头。"""
     from app.models.drive_account import DriveAccount
-    from app.services.dl2_redirect import resolve_for_redirect
+    from app.services import core_client
 
     acc: DriveAccount | None = None
     if account_id:
@@ -238,18 +238,18 @@ def _resolve_cloud_stream_target(
         raise ValueError("无法确定所属网盘类型，无法解析直链")
 
     path_norm = "/" + str(rel_path or "").strip().lstrip("/")
-    direct_link, _cache_state, _res_ms, _hop_ms = resolve_for_redirect(
-        db,
+    resolved = core_client.resolve_direct_link(
         d_key,
         path_norm,
+        db=db,
     )
-    url = str(getattr(direct_link, "url", "") or "").strip()
+    url = str(resolved.get("url") or "").strip()
     if not url:
         raise ValueError("未能解析到可用的网盘视频直链")
     validate_outbound_url(url, resolve_dns=True)
-    raw_headers = getattr(direct_link, "upstream_headers", None)
+    raw_headers = resolved.get("headers")
     if raw_headers is None:
-        raw_headers = getattr(direct_link, "headers", None)
+        raw_headers = resolved.get("upstream_headers")
     headers = dict(raw_headers or ())
     return url, headers
 

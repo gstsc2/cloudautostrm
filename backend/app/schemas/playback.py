@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 
 class _Out(BaseModel):
@@ -141,7 +141,7 @@ class PlaybackSessionListOut(BaseModel):
 
 
 class PlaybackAccelConfigIn(BaseModel):
-    head_cache_enabled: bool | None = None
+    head_cache_enabled: StrictBool | None = None
     head_cache_mb_per_file: int | None = Field(default=None, ge=2, le=64)
     head_cache_max_total_mb: int | None = Field(default=None, ge=64, le=8192)
     prefetch_chunks: int | None = Field(default=None, ge=1, le=4)

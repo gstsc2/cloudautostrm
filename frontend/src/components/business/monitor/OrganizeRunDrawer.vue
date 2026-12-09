@@ -105,6 +105,7 @@ async function handleIdentifySaved() {
 const editModal = reactive({
   open: false,
   saving: false,
+  runId: null as number | null,
   item: null as OrganizePlanItem | null,
   form: {
     media_type: 'tv' as MonitorTaskMediaType,
@@ -123,6 +124,7 @@ const editModal = reactive({
 const batchModal = reactive({
   open: false,
   saving: false,
+  runId: null as number | null,
   form: {
     media_type: '' as '' | 'movie' | 'tv',
     title: '',
@@ -141,6 +143,24 @@ const hasRunning = computed(() => runs.value.some((item) => item.status === 'run
 const runStats = computed(() => parseRunStats(detail.value?.stats_json))
 const statsTiles = computed(() => runStatsTiles(runStats.value))
 const planItems = computed<OrganizePlanItem[]>(() => detail.value?.items || [])
+
+const isDetailRunning = computed(() => detail.value?.status === 'running')
+const progressMeta = computed(() => {
+  const s = runStats.value
+  const phase = String(s?.progress_phase || '').trim()
+  const label = String(s?.progress_label || '').trim() || (phase === 'scan' ? '正在扫描目录' : '正在处理中')
+  const done = Math.max(0, Number(s?.progress_done ?? 0) || 0)
+  const total = Math.max(0, Number(s?.progress_total ?? 0) || 0)
+  const file = String(s?.progress_file || '').trim()
+  const percent = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : null
+  return { phase, label, done, total, file, percent }
+})
+const recentProgressLogs = computed(() => {
+  const raw = String(detail.value?.log_text || '').trim()
+  if (!raw) return ''
+  const lines = raw.split('\n')
+  return lines.slice(-8).join('\n')
+})
 
 const filteredItems = computed(() => {
   const list = planItems.value
@@ -226,7 +246,7 @@ function ensureRunPolling() {
   polling.value = true
   runTimer = setInterval(() => {
     void pollRuns()
-  }, 3000)
+  }, 1500)
 }
 
 async function loadOverrides() {
@@ -243,12 +263,13 @@ async function loadRunDetail(runId: number) {
   detailLoading.value = true
   selectedIds.value = []
   try {
-    const [d, b] = await Promise.all([
-      fetchOrganizeRunDetail(props.taskId, runId),
-      fetchOrganizeRunBoard(props.taskId, runId).catch(() => null),
-    ])
+    const d = await fetchOrganizeRunDetail(props.taskId, runId)
     detail.value = d
-    board.value = b
+    if (d.status === 'running') {
+      board.value = null
+    } else {
+      board.value = await fetchOrganizeRunBoard(props.taskId, runId).catch(() => null)
+    }
   } catch (error) {
     toast.error(extractErrorMessage(error, '加载运行详情失败'))
   } finally {
@@ -292,12 +313,22 @@ async function pollRuns() {
     if (drawerDisposed || !props.open) return
     runs.value = list
     const targetId = detail.value?.id || list[0]?.id
+    const anyRunning = list.some((item) => item.status === 'running')
     if (targetId) {
-      detail.value = await fetchOrganizeRunDetail(props.taskId, targetId, controller.signal)
+      const nextDetail = await fetchOrganizeRunDetail(props.taskId, targetId, controller.signal)
       if (drawerDisposed || !props.open) return
-      board.value = await fetchOrganizeRunBoard(props.taskId, targetId, controller.signal).catch(() => null)
+      detail.value = nextDetail
+      // 运行中跳过空转的 /board 请求；仅在脱离 running 终态时一次性拉取 /board + /overrides
+      if (!anyRunning && nextDetail.status !== 'running') {
+        const [nextBoard] = await Promise.all([
+          fetchOrganizeRunBoard(props.taskId, targetId, controller.signal).catch(() => null),
+          loadOverrides(),
+        ])
+        if (drawerDisposed || !props.open) return
+        board.value = nextBoard
+      }
     }
-    if (!list.some((item) => item.status === 'running')) {
+    if (!anyRunning && detail.value?.status !== 'running') {
       stopRunPolling()
       emit('changed')
     }
@@ -332,6 +363,7 @@ function toggleSelect(id: number) {
 }
 
 function openEditModal(item: OrganizePlanItem) {
+  editModal.runId = detail.value?.id ?? null
   editModal.item = item
   editModal.form.media_type = (item.media_type === 'movie' ? 'movie' : 'tv') as MonitorTaskMediaType
   editModal.form.title = item.title || ''
@@ -346,6 +378,11 @@ function openEditModal(item: OrganizePlanItem) {
   editModal.open = true
 }
 
+function closeEditModal() {
+  if (editModal.saving) return
+  editModal.open = false
+}
+
 function toOptInt(val: string | number): number | null {
   if (val === '' || val === null || val === undefined) return null
   const n = Number(val)
@@ -353,10 +390,14 @@ function toOptInt(val: string | number): number | null {
 }
 
 async function submitEditOverride() {
-  if (!detail.value || !editModal.item) return
+  const targetRunId = editModal.runId ?? detail.value?.id ?? null
+  if (!props.taskId || !targetRunId || !editModal.item) {
+    toast.error('当前运行上下文已失效，请重新打开运行记录')
+    return
+  }
   editModal.saving = true
   try {
-    await overridePlanItem(props.taskId, detail.value.id, editModal.item.id, {
+    await overridePlanItem(props.taskId, targetRunId, editModal.item.id, {
       media_type: editModal.form.media_type,
       title: editModal.form.title.trim() || null,
       year: toOptInt(editModal.form.year),
@@ -370,7 +411,8 @@ async function submitEditOverride() {
     })
     toast.success('已保存人工校对并重算计划')
     editModal.open = false
-    await Promise.all([loadRunDetail(detail.value.id), loadOverrides()])
+    await Promise.all([loadRunDetail(targetRunId), loadOverrides()])
+    emit('changed')
   } catch (error) {
     toast.error(extractErrorMessage(error, '保存人工校对失败'))
   } finally {
@@ -383,6 +425,7 @@ function openBatchModal() {
     toast.info('请先勾选至少一条计划项')
     return
   }
+  batchModal.runId = detail.value?.id ?? null
   batchModal.form.media_type = ''
   batchModal.form.title = ''
   batchModal.form.year = ''
@@ -394,8 +437,17 @@ function openBatchModal() {
   batchModal.open = true
 }
 
+function closeBatchModal() {
+  if (batchModal.saving) return
+  batchModal.open = false
+}
+
 async function submitBatchOverride() {
-  if (!detail.value || !selectedIds.value.length) return
+  const targetRunId = batchModal.runId ?? detail.value?.id ?? null
+  if (!props.taskId || !targetRunId || !selectedIds.value.length) {
+    toast.error('当前运行上下文已失效，请重新打开运行记录')
+    return
+  }
   const payload: Record<string, unknown> = { item_ids: [...selectedIds.value], locked: true }
   if (batchModal.form.media_type) payload.media_type = batchModal.form.media_type
   if (batchModal.form.title.trim()) payload.title = batchModal.form.title.trim()
@@ -409,11 +461,12 @@ async function submitBatchOverride() {
 
   batchModal.saving = true
   try {
-    const res = await batchOverridePlanItems(props.taskId, detail.value.id, payload as any)
+    const res = await batchOverridePlanItems(props.taskId, targetRunId, payload as any)
     toast.success(`已批量校对 ${res.updated} 条计划项`)
     batchModal.open = false
     selectedIds.value = []
-    await Promise.all([loadRunDetail(detail.value.id), loadOverrides()])
+    await Promise.all([loadRunDetail(targetRunId), loadOverrides()])
+    emit('changed')
   } catch (error) {
     toast.error(extractErrorMessage(error, '批量校对失败'))
   } finally {
@@ -440,6 +493,15 @@ function reset() {
   selectedIds.value = []
   loading.value = false
   detailLoading.value = false
+  editModal.open = false
+  editModal.saving = false
+  editModal.item = null
+  editModal.runId = null
+  batchModal.open = false
+  batchModal.saving = false
+  batchModal.runId = null
+  overrideDrawer.open = false
+  overrideDrawer.item = null
 }
 
 watch(
@@ -610,6 +672,44 @@ onBeforeUnmount(() => {
                   人工锁定 ({{ overrides.length }})
                 </button>
               </div>
+            </div>
+
+            <!-- 运行中实时进度卡片 -->
+            <div
+              v-if="isDetailRunning"
+              class="space-y-2.5 rounded-xl border border-[hsl(var(--primary))]/35 bg-[hsl(var(--primary))]/5 px-4 py-3 text-xs"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <Loader2 class="h-3.5 w-3.5 animate-spin text-[hsl(var(--primary))]" />
+                  <span class="pill pill--primary">{{ progressMeta.label }}</span>
+                  <span v-if="progressMeta.total > 0" class="font-medium text-[hsl(var(--foreground))]">
+                    {{ progressMeta.done }} / {{ progressMeta.total }}（{{ progressMeta.percent }}%）
+                  </span>
+                  <span v-else class="text-[hsl(var(--muted-foreground))]">
+                    {{ detail.message || '正在处理中…' }}
+                  </span>
+                </div>
+                <span
+                  v-if="progressMeta.file"
+                  class="max-w-full truncate font-mono text-[11px] text-[hsl(var(--muted-foreground))]"
+                  :title="progressMeta.file"
+                >
+                  当前：{{ progressMeta.file }}
+                </span>
+              </div>
+              <div class="h-2 w-full overflow-hidden rounded-full bg-[hsl(var(--muted))]">
+                <div
+                  v-if="progressMeta.percent !== null"
+                  class="h-full rounded-full bg-[hsl(var(--primary))] transition-all duration-300"
+                  :style="{ width: `${progressMeta.percent}%` }"
+                />
+                <div v-else class="h-full w-2/5 animate-pulse rounded-full bg-[hsl(var(--primary))]/75" />
+              </div>
+              <pre
+                v-if="recentProgressLogs"
+                class="max-h-28 overflow-auto rounded-lg border border-[hsl(var(--border))]/70 bg-[hsl(var(--background))]/70 p-2 font-mono text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]"
+              >{{ recentProgressLogs }}</pre>
             </div>
 
             <!-- 预检查告警 -->
@@ -895,7 +995,8 @@ onBeforeUnmount(() => {
       title="人工校对与锁定"
       :subtitle="editModal.item?.origin_name || ''"
       width="max-w-xl"
-      @close="editModal.open = false"
+      z-class="z-[90]"
+      @close="closeEditModal"
     >
       <div class="space-y-3">
         <div class="grid gap-3 sm:grid-cols-2">
@@ -953,8 +1054,9 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <template #footer>
-        <Button variant="outline" size="sm" @click="editModal.open = false">取消</Button>
+        <Button variant="outline" size="sm" :disabled="editModal.saving" @click="closeEditModal">取消</Button>
         <Button size="sm" :disabled="editModal.saving" @click="submitEditOverride">
+          <Loader2 v-if="editModal.saving" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
           {{ editModal.saving ? '保存中…' : '保存并重算计划' }}
         </Button>
       </template>
@@ -966,7 +1068,8 @@ onBeforeUnmount(() => {
       title="批量人工校对"
       :subtitle="`将对已选中的 ${selectedIds.length} 条计划项批量应用并锁定（留空字段保持原值）`"
       width="max-w-lg"
-      @close="batchModal.open = false"
+      z-class="z-[90]"
+      @close="closeBatchModal"
     >
       <div class="space-y-3">
         <div class="grid gap-3 sm:grid-cols-2">
@@ -1013,8 +1116,9 @@ onBeforeUnmount(() => {
         </label>
       </div>
       <template #footer>
-        <Button variant="outline" size="sm" @click="batchModal.open = false">取消</Button>
+        <Button variant="outline" size="sm" :disabled="batchModal.saving" @click="closeBatchModal">取消</Button>
         <Button size="sm" :disabled="batchModal.saving" @click="submitBatchOverride">
+          <Loader2 v-if="batchModal.saving" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
           {{ batchModal.saving ? '提交中…' : '应用批量校对' }}
         </Button>
       </template>

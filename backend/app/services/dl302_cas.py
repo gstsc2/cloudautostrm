@@ -4,11 +4,13 @@ import logging
 import sqlite3
 from pathlib import Path, PurePosixPath
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 
 from app.core.errors import ApiError, bad_request, not_found
 from app.core.settings import settings
 from app.models.drive_account import DriveAccount
+from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
+from app.services import core_client
 from app.services.drive_account_lsdir_refresh_status import KIND_CAS_OUTPUT, KIND_TARGETED
 from app.services.drive_account_lsdir_scan import (
     refresh_drive_account_lsdir_paths,
@@ -85,6 +87,84 @@ def _require_native_cas_enabled(action: str) -> None:
         http_status=503,
         detail="请确保 NATIVE_CAS_ENABLED=1（默认开启）",
     )
+
+
+def _ensure_cas_available_for_action(action: str) -> None:
+    mode = core_client.get_core_mode()
+    if mode == "absent":
+        core_client.raise_core_unavailable("原生 CAS 引擎")
+    if mode == "inprocess" and not core_client.is_native_cas_enabled_runtime():
+        _require_native_cas_enabled(action)
+
+
+_CAS_VIDEO_EXTS = frozenset(
+    {
+        ".mp4",
+        ".mkv",
+        ".avi",
+        ".mov",
+        ".m4v",
+        ".ts",
+        ".m2ts",
+        ".webm",
+        ".flv",
+        ".wmv",
+        ".rmvb",
+        ".rm",
+        ".mpg",
+        ".mpeg",
+        ".vob",
+        ".iso",
+        ".ogv",
+    }
+)
+
+
+def collect_cas_target_files(
+    db,
+    *,
+    account_id: int,
+    base_paths: list[str],
+    dir_paths: list[str] | None = None,
+    file_paths: list[str] | None = None,
+) -> list[dict[str, object]]:
+    """纯 Shell DB 辅助：从本地 lsdir 缓存筛选待检查的视频候选文件（供 CAS 自动化使用）。"""
+    rows = db.execute(
+        select(DriveAccountLsdirCache)
+        .where(
+            DriveAccountLsdirCache.account_id == int(account_id),
+            DriveAccountLsdirCache.is_dir.is_(False),
+        )
+        .order_by(DriveAccountLsdirCache.full_path.asc())
+    ).scalars().all()
+
+    norm_bases = ["/" + str(b or "").strip().strip("/") for b in base_paths if str(b or "").strip()]
+    norm_dirs = ["/" + str(d or "").strip().strip("/") for d in (dir_paths or []) if str(d or "").strip()]
+    norm_files = {"/" + str(f or "").strip().strip("/") for f in (file_paths or []) if str(f or "").strip()}
+    is_delta = bool(norm_dirs or norm_files)
+
+    out: list[dict[str, object]] = []
+    for row in rows:
+        fp = "/" + str(row.full_path or "").strip().strip("/")
+        suffix = PurePosixPath(fp).suffix.lower()
+        if suffix not in _CAS_VIDEO_EXTS:
+            continue
+        if norm_bases and not any(b == "/" or fp == b or fp.startswith(b + "/") for b in norm_bases):
+            continue
+        if is_delta:
+            matched_file = fp in norm_files
+            matched_dir = any(fp == d or fp.startswith(d + "/") for d in norm_dirs)
+            if not (matched_file or matched_dir):
+                continue
+        out.append(
+            {
+                "file_id": str(row.fid or ""),
+                "file_path": fp,
+                "name": str(row.name or PurePosixPath(fp).name),
+                "size": int(row.size or 0),
+            }
+        )
+    return out
 
 
 def _wrap_dl302_rpc_error(exc: Exception, *, action: str) -> ApiError:
@@ -339,16 +419,16 @@ def _relative_to_base(full_path: str, base_path: str) -> str | None:
 
 
 def submit_dl302_cas_task(account_id: int, db, *, fast_compute: bool = False) -> dict[str, object]:
-    from app.services import native_cas
     from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
+
+    if core_client.get_core_mode() == "absent":
+        core_client.raise_core_unavailable("原生 CAS 引擎")
 
     config = load_dl302_config(get_or_create_dl302_setting(db))
     cas_root_dir = str(config.get("cas_root_dir") or "").strip()
     if not cas_root_dir:
         raise bad_request("DL302_CAS_ROOT_DIR_REQUIRED", "请先配置 CAS 文件生成目录")
     account = _resolve_account(account_id, db, require_media_base_path=True, require_enabled=True)
-    drive_type_val = str(getattr(account, "drive_type", "") or "")
-    account_name_val = str(getattr(account, "name", "") or "")
     media_base_paths = _extract_account_media_base_paths(account)
     _ensure_media_lsdir_cache_ready(
         db,
@@ -356,16 +436,14 @@ def submit_dl302_cas_task(account_id: int, db, *, fast_compute: bool = False) ->
         media_base_paths=media_base_paths,
         source=f"dl302.cas.submit:{int(account_id)}",
     )
-    if native_cas.is_native_cas_enabled():
-        return native_cas.submit_native_cas_task(
-            db,
-            account=account,
-            base_paths=media_base_paths,
-            cas_root_dir=cas_root_dir,
-            fast_compute=bool(fast_compute),
-        )
-    _require_native_cas_enabled("CAS 任务提交")
-    return {}
+    _ensure_cas_available_for_action("CAS 任务提交")
+    return core_client.submit_cas_task(
+        db,
+        account=account,
+        base_paths=media_base_paths,
+        cas_root_dir=cas_root_dir,
+        fast_compute=bool(fast_compute),
+    )
 
 
 def refresh_dl302_cas_output_directory_cache(
@@ -560,6 +638,9 @@ def submit_dl302_cas_task_delta(
 ) -> dict[str, object]:
     from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
 
+    if core_client.get_core_mode() == "absent":
+        core_client.raise_core_unavailable("原生 CAS 引擎")
+
     config = load_dl302_config(get_or_create_dl302_setting(db))
     if not str(config.get("cas_root_dir") or "").strip():
         raise bad_request("DL302_CAS_ROOT_DIR_REQUIRED", "请先配置 CAS 文件生成目录")
@@ -618,102 +699,79 @@ def submit_dl302_cas_task_delta(
         source=f"dl302.cas.delta:{int(account_id)}",
     )
 
-    from app.services import native_cas
-
-    if native_cas.is_native_cas_enabled():
-        return native_cas.submit_native_cas_task(
-            db,
-            account=account,
-            base_paths=[effective_base_path],
-            cas_root_dir=str(config.get("cas_root_dir") or "").strip(),
-            fast_compute=bool(fast_compute),
-            dir_paths=filtered_dirs,
-            file_paths=filtered_files,
-        )
-
-    _require_native_cas_enabled("CAS 增量任务提交")
-    return {}
+    _ensure_cas_available_for_action("CAS 增量任务提交")
+    return core_client.submit_cas_task(
+        db,
+        account=account,
+        base_paths=[effective_base_path],
+        cas_root_dir=str(config.get("cas_root_dir") or "").strip(),
+        fast_compute=bool(fast_compute),
+        dir_paths=filtered_dirs,
+        file_paths=filtered_files,
+    )
 
 
 def list_dl302_cas_tasks(account_id: int, db, *, limit: int = 5) -> list[dict[str, object]]:
-    from app.services import native_cas
-
     account = _resolve_account(account_id, db)
-    if native_cas.is_native_cas_enabled():
-        return native_cas.list_native_cas_tasks(
-            drive_type=str(getattr(account, "drive_type", "") or ""),
-            account=str(getattr(account, "name", "") or ""),
-            limit=int(limit or 5),
-        )
-    _require_native_cas_enabled("CAS 任务列表查询")
-    return []
+    mode = core_client.get_core_mode()
+    if mode == "absent":
+        return []
+    if mode == "inprocess" and not core_client.is_native_cas_enabled_runtime():
+        _require_native_cas_enabled("CAS 任务列表查询")
+        return []
+    return core_client.list_cas_tasks(
+        drive_type=str(getattr(account, "drive_type", "") or ""),
+        account=str(getattr(account, "name", "") or ""),
+        limit=int(limit or 5),
+    )
 
 
 def get_dl302_cas_task(task_id: str) -> dict[str, object]:
-    from app.services import native_cas
-
-    if native_cas.is_native_cas_enabled():
-        return native_cas.get_native_cas_task(str(task_id or ""))
-    _require_native_cas_enabled("CAS 任务详情查询")
-    return {}
+    _ensure_cas_available_for_action("CAS 任务详情查询")
+    return core_client.get_cas_task(str(task_id or ""))
 
 
 def list_dl302_cas_task_items(task_id: str) -> list[dict[str, object]]:
-    from app.services import native_cas
-
-    if native_cas.is_native_cas_enabled():
-        return native_cas.list_native_cas_task_items(str(task_id or ""))
-    _require_native_cas_enabled("CAS 任务明细查询")
-    return []
+    _ensure_cas_available_for_action("CAS 任务明细查询")
+    return core_client.list_cas_task_items(str(task_id or ""))
 
 
 def pause_dl302_cas_task(task_id: str) -> dict[str, object]:
-    from app.services import native_cas
-
-    if native_cas.is_native_cas_enabled():
-        return native_cas.pause_native_cas_task(str(task_id or ""))
-    _require_native_cas_enabled("CAS 任务暂停")
-    return {}
+    _ensure_cas_available_for_action("CAS 任务暂停")
+    return core_client.pause_cas_task(str(task_id or ""))
 
 
 def resume_dl302_cas_task(task_id: str) -> dict[str, object]:
-    from app.services import native_cas
-
-    if native_cas.is_native_cas_enabled():
-        return native_cas.resume_native_cas_task(str(task_id or ""))
-    _require_native_cas_enabled("CAS 任务恢复")
-    return {}
+    _ensure_cas_available_for_action("CAS 任务恢复")
+    return core_client.resume_cas_task(str(task_id or ""))
 
 
 def cancel_dl302_cas_task(task_id: str) -> dict[str, object]:
-    from app.services import native_cas
-
-    if native_cas.is_native_cas_enabled():
-        return native_cas.cancel_native_cas_task(str(task_id or ""))
-    _require_native_cas_enabled("CAS 任务取消")
-    return {}
+    _ensure_cas_available_for_action("CAS 任务取消")
+    return core_client.cancel_cas_task(str(task_id or ""))
 
 
 def get_dl302_cas_task_summary(account_id: int, db) -> dict[str, object] | None:
-    from app.services import native_cas
-
     try:
         account = _resolve_account(int(account_id), db)
     except ApiError as exc:
         logger.debug("查询 CAS 任务摘要跳过无效账号 account_id=%s err=%s", account_id, exc)
         return None
-    if native_cas.is_native_cas_enabled():
-        try:
-            tasks = native_cas.list_native_cas_tasks(
-                drive_type=str(getattr(account, "drive_type", "") or ""),
-                account=str(getattr(account, "name", "") or ""),
-                limit=1,
-            )
-            return tasks[0] if tasks else None
-        except Exception as exc:
-            logger.debug("查询自研 CAS 任务摘要失败 account_id=%s err=%s", account_id, exc)
-            return None
-    return None
+    mode = core_client.get_core_mode()
+    if mode == "absent":
+        return None
+    if mode == "inprocess" and not core_client.is_native_cas_enabled_runtime():
+        return None
+    try:
+        tasks = core_client.list_cas_tasks(
+            drive_type=str(getattr(account, "drive_type", "") or ""),
+            account=str(getattr(account, "name", "") or ""),
+            limit=1,
+        )
+        return tasks[0] if tasks else None
+    except Exception as exc:
+        logger.debug("查询自研 CAS 任务摘要失败 account_id=%s err=%s", account_id, exc)
+        return None
 
 
 _TERMINAL_CAS_STATUSES = frozenset({"success", "done", "finished", "failed", "cancelled", "canceled"})

@@ -847,6 +847,12 @@ class TaskExecutor:
             task_data["variety_extra_keywords"] = []
             task_data["global_identify_rules"] = []
 
+        from app.services.monitor_organize.episode_seq import normalize_exclude_keywords
+
+        task_data["exclude_keywords"] = normalize_exclude_keywords(extra_cfg.get("exclude_keywords"))
+        raw_skip_unmatched = extra_cfg.get("tmdb_season_skip_unmatched")
+        task_data["tmdb_season_skip_unmatched"] = raw_skip_unmatched if isinstance(raw_skip_unmatched, bool) else False
+
         # F-078 + v2.40.0: 收集目标媒体库（含任务多账号优先级全部账号）已入库的集/期签名，避免换盘/重命名后重复转存
         if extra_cfg.get("dedup_library_episodes", True) is not False:
             try:

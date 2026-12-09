@@ -1,18 +1,10 @@
 log_format dl302_json escape=json '{"ts":"$time_iso8601","method":"$request_method","uri":"$uri","status":$status,"request_time":$request_time,"upstream_header_time":"$upstream_header_time","upstream_response_time":"$upstream_response_time","upstream_connect_time":"$upstream_connect_time","remote_addr":"$remote_addr","user_agent":"$http_user_agent","range":"$http_range","cache_status":"$upstream_cache_status","bytes":$body_bytes_sent}';
 
-# v2.33.0 / v2.46.1 / v2.53.0: 控制面 (:8000) 与独立播放数据面 (:8001) 双进程物理隔离长连接池
-# keepalive_timeout=55s 严格小于 uvicorn --timeout-keep-alive=75s，彻底消除长连接竞态 502
+# v2.61.0 Batch B: 纯开源壳（OSS）单进程控制面长连接池（无 :8001 独立播放面）
 upstream python_backend {
     server 127.0.0.1:8000;
     keepalive 32;
     keepalive_requests 1000;
-    keepalive_timeout 55s;
-}
-
-upstream playback_backend {
-    server 127.0.0.1:8001;
-    keepalive 64;
-    keepalive_requests 2000;
     keepalive_timeout 55s;
 }
 
@@ -76,13 +68,13 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
-    # /api 精确路径直接返回 JSON 404，不回落到前端 SPA HTML（BUG-R2-15）
+    # /api 精确路径直接返回 JSON 404，不回落到前端 SPA HTML
     location = /api {
         default_type application/json;
         return 404 '{"code":"NOT_FOUND","message":"Not Found"}';
     }
 
-    # P2-3 (M-33) + v2.46.1: 封锁仅限容器内回环调用的内部接口，防止经 Nginx 外网暴露
+    # 封锁全部 5 条仅限容器内回环调用的内部接口，防止经 Nginx 外网暴露
     location ^~ /api/dl302/internal/ {
         default_type application/json;
         return 404 '{"code":"NOT_FOUND","message":"Not Found"}';
@@ -98,9 +90,19 @@ server {
         return 404 '{"code":"NOT_FOUND","message":"Not Found"}';
     }
 
-    # v2.46.1: /api/dl2/* 统计/健康/直链解析/反代控制直达独立播放数据面 (:8001)
+    location ^~ /internal/ {
+        default_type application/json;
+        return 404 '{"code":"NOT_FOUND","message":"Not Found"}';
+    }
+
+    location ^~ /api/internal/ {
+        default_type application/json;
+        return 404 '{"code":"NOT_FOUND","message":"Not Found"}';
+    }
+
+    # OSS 模式下由控制面 core_absent_fallback 统一返回结构化 503 CORE_ENGINE_UNAVAILABLE JSON
     location ^~ /api/dl2/ {
-        proxy_pass http://playback_backend;
+        proxy_pass http://python_backend;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
 
@@ -115,15 +117,9 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-
-        proxy_connect_timeout 10s;
-        proxy_send_timeout 3600s;
-        proxy_read_timeout 3600s;
-        proxy_next_upstream error timeout invalid_header http_502;
-        proxy_next_upstream_tries 2;
     }
 
-    # 后端（API / 8000，含 /api/openapi.json）
+    # 后端 API（:8000）
     location ^~ /api/ {
         proxy_pass http://python_backend;
         proxy_http_version 1.1;
@@ -148,91 +144,44 @@ server {
         proxy_next_upstream_tries 2;
     }
 
-    # v2.45.0 / v2.46.1: 内置只读 WebDAV 媒体库融合服务（路由至独立播放面 :8001）
+    # WebDAV 与 302 路径在 OSS 模式下由 core_absent_fallback 统一返回 503 JSON
     location = /dav {
-        proxy_pass http://playback_backend;
+        proxy_pass http://python_backend;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_buffer_size 32k;
-        proxy_buffers 4 32k;
-        proxy_buffering off;
-        proxy_request_buffering off;
-        proxy_max_temp_file_size 0;
-        proxy_connect_timeout 10s;
-        proxy_send_timeout 3600s;
-        proxy_read_timeout 3600s;
     }
 
     location ^~ /dav/ {
-        proxy_pass http://playback_backend;
+        proxy_pass http://python_backend;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_buffer_size 32k;
-        proxy_buffers 4 32k;
-        proxy_buffering off;
-        proxy_request_buffering off;
-        proxy_max_temp_file_size 0;
-        proxy_connect_timeout 10s;
-        proxy_send_timeout 3600s;
-        proxy_read_timeout 3600s;
     }
 
-    # v2.33.0 / v2.46.1 / v2.54.0: 自研纯 Python 8 盘 302 / 流式反代通道（独立播放面 :8001，日志缓冲防 50 并发同步落盘抖动）
     location ^~ /dl2/ {
-        access_log /app/backend/data/dl302_access.log dl302_json buffer=32k flush=5s;
-        proxy_pass http://playback_backend;
+        proxy_pass http://python_backend;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_buffer_size 32k;
-        proxy_buffers 4 32k;
-        proxy_buffering off;
-        proxy_request_buffering off;
-        proxy_max_temp_file_size 0;
-        proxy_connect_timeout 10s;
-        proxy_send_timeout 3600s;
-        proxy_read_timeout 3600s;
     }
 
     location ^~ /dl/ {
-        access_log /app/backend/data/dl302_access.log dl302_json buffer=32k flush=5s;
-        proxy_pass http://playback_backend;
+        proxy_pass http://python_backend;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
-
-        proxy_buffer_size 32k;
-        proxy_buffers 4 32k;
-        proxy_buffering off;
-        proxy_request_buffering off;
-        proxy_max_temp_file_size 0;
-        sendfile on;
-        tcp_nopush on;
-        tcp_nodelay on;
-
-        proxy_hide_header Server;
-        proxy_hide_header X-Powered-By;
-        proxy_hide_header X-AspNet-Version;
-        proxy_hide_header X-AspNetMvc-Version;
-        proxy_hide_header X-Runtime;
-        proxy_hide_header X-Version;
-
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-
-        proxy_send_timeout 3600s;
-        proxy_read_timeout 3600s;
     }
 }

@@ -426,6 +426,8 @@ def validate_proxy_targets(targets: list[dict] | None) -> str | None:
     seen_addrs: set[str] = set()
     out: list[dict] = []
     for item in targets:
+        if not isinstance(item, dict):
+            raise bad_request("VALIDATION_ERROR", "反代目标配置项必须是 JSON 对象")
         target_id = str(item.get("id") or "").strip()
         if not target_id:
             target_id = str(uuid_mod.uuid4())
@@ -435,7 +437,7 @@ def validate_proxy_targets(targets: list[dict] | None) -> str | None:
         target_type = str(item.get("type") or "generic").strip().lower()
         if target_type not in DL302_PROXY_TARGET_TYPES:
             raise bad_request("DL302_PROXY_TARGET_TYPE_INVALID", f"反代目标类型不合法: {target_type}")
-        enabled = bool(item.get("enabled", True))
+        enabled = _parse_proxy_bool_strict(item.get("enabled"), field_name="enabled", default=True)
         target_url = str(item.get("target_url") or item.get("url") or "").strip()
         if enabled and not target_url:
             raise bad_request("DL302_PROXY_TARGET_URL_INVALID", "启用反代目标时目标地址不能为空")
@@ -1231,9 +1233,9 @@ def update_dl302_setting(db: Session, *, payload: dict[str, object]) -> DL302Set
     item.config_kv = serialize_dl302_config_kv(current)
     db.flush()
     try:
-        from app.services.dl2_redirect import invalidate_dl2_routing_policy_cache
+        from app.services import core_client
 
-        invalidate_dl2_routing_policy_cache()
+        core_client.invalidate_local_routing_policy_cache()
     except Exception as exc:
         logger.debug("invalidate dl2 routing policy cache skipped: %s", exc)
     try:
@@ -1394,7 +1396,7 @@ def _normalize_proxy_listen_addr(raw_addr: object, raw_port: object = None) -> s
 
 def _validate_proxy_target_listen_addr(listen_addr: str) -> None:
     """保存阶段即拦截非法端口（非 1024-65535）与保留端口（5115/8000），避免推迟到 reload 才跳过。"""
-    from app.services.dl2_reverse_proxy import RESERVED_PORTS, parse_proxy_target_listen_addr
+    from app.core.playback_contract import RESERVED_PORTS, parse_proxy_target_listen_addr
 
     _host, port = parse_proxy_target_listen_addr({"listen_addr": listen_addr, "enabled": True})
     if port < 1024 or port > 65535:

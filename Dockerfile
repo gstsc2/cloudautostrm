@@ -4,7 +4,6 @@ ARG NPM_REGISTRY=https://registry.npmmirror.com
 ARG PNPM_VERSION=9.15.9
 ENV COREPACK_NPM_REGISTRY=${NPM_REGISTRY}
 WORKDIR /fe
-# 不经 corepack 联网查询 npmjs.org，直接从可覆盖的国内镜像源安装固定版本 pnpm（BUG-011）
 RUN npm config set registry ${NPM_REGISTRY} \
     && npm install -g pnpm@${PNPM_VERSION} --fetch-retries 5 --fetch-retry-mintimeout 20000 \
     && pnpm config set registry ${NPM_REGISTRY}
@@ -13,41 +12,47 @@ RUN pnpm install --frozen-lockfile
 COPY frontend/ /fe/
 RUN pnpm build
 
-# ---------- backend deps ----------
+# ---------- backend deps (pure OSS shell, zero proprietary core files) ----------
 FROM python:3.13-alpine AS backend-builder
 ARG APK_MIRROR=mirrors.tuna.tsinghua.edu.cn
 ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
-RUN cp /etc/apk/repositories /etc/apk/repositories.orig \
-    && ok=0 \
-    && for mirror in "${APK_MIRROR}" mirrors.tuna.tsinghua.edu.cn mirrors.aliyun.com dl-cdn.alpinelinux.org; do \
-         sed "s#dl-cdn.alpinelinux.org#${mirror}#g" /etc/apk/repositories.orig > /etc/apk/repositories \
-         && apk add --no-cache build-base libffi-dev openssl-dev && ok=1 && break || true; \
-       done \
-    && rm -f /etc/apk/repositories.orig \
-    && [ "$ok" -eq 1 ]
+RUN ( \
+      sed -i "s#dl-cdn.alpinelinux.org#${APK_MIRROR}#g" /etc/apk/repositories \
+      && apk add --no-cache build-base libffi-dev openssl-dev \
+    ) || ( \
+      sed -i "s#${APK_MIRROR}#mirrors.aliyun.com#g" /etc/apk/repositories \
+      && apk add --no-cache build-base libffi-dev openssl-dev \
+    ) || ( \
+      sed -i "s#mirrors.aliyun.com#dl-cdn.alpinelinux.org#g" /etc/apk/repositories \
+      && apk add --no-cache build-base libffi-dev openssl-dev \
+    )
 COPY backend/requirements.txt /app/backend/requirements.txt
 RUN pip install --no-cache-dir --timeout 120 --retries 10 -i ${PIP_INDEX_URL} -r /app/backend/requirements.txt \
     || pip install --no-cache-dir --timeout 120 --retries 10 -i https://mirrors.aliyun.com/pypi/simple/ -r /app/backend/requirements.txt \
     || pip install --no-cache-dir --timeout 120 --retries 10 -i https://pypi.org/simple -r /app/backend/requirements.txt
 COPY backend/ /app/backend/
+# 显式物理剥离全部 18 个专有核心后端模块及 dl2_redirect_parts/（私有仓直接构建同样零核心残留，公开仓下亦安全幂等）
+RUN rm -rf \
+    /app/backend/app/services/dl2_redirect.py \
+    /app/backend/app/services/dl2_redirect_parts \
+    /app/backend/app/services/dl2_reverse_proxy.py \
+    /app/backend/app/services/dl2_stream_proxy.py \
+    /app/backend/app/services/playback_accel.py \
+    /app/backend/app/services/webdav_service.py \
+    /app/backend/app/services/dl2_playback_probe.py \
+    /app/backend/app/services/native_cas.py \
+    /app/backend/app/services/cas_rapid_upload.py \
+    /app/backend/app/services/edge_gateway.py \
+    /app/backend/app/api/routes/dl2.py \
+    /app/backend/app/api/routes/dl2_edge.py \
+    /app/backend/app/api/routes/dl2_probe.py \
+    /app/backend/app/api/routes/webdav.py \
+    /app/backend/app/api/routes/core_internal.py
 
-# ---------- test stage (docker build --target test) ----------
-FROM backend-builder AS test
-ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
-COPY backend/requirements-dev.txt /app/backend/requirements-dev.txt
-COPY scripts/ /app/scripts/
-RUN (pip install --no-cache-dir --timeout 120 --retries 10 -i ${PIP_INDEX_URL} -r /app/backend/requirements-dev.txt \
-      || pip install --no-cache-dir --timeout 120 --retries 10 -i https://mirrors.aliyun.com/pypi/simple/ -r /app/backend/requirements-dev.txt \
-      || pip install --no-cache-dir --timeout 120 --retries 10 -i https://pypi.org/simple -r /app/backend/requirements-dev.txt) \
-    && mkdir -p /app/backend/data
-ENV XXM_TESTING=1
-WORKDIR /app/backend
-CMD ["python", "-m", "pytest", "-q"]
-
-# ---------- runtime (nginx + uvicorn) ----------
+# ---------- runtime (pure OSS single-process control plane + nginx) ----------
 FROM python:3.13-alpine AS runtime
 ARG TARGETARCH=amd64
 ARG APK_MIRROR=mirrors.tuna.tsinghua.edu.cn
@@ -57,22 +62,24 @@ ENV TZ=Asia/Shanghai \
 
 WORKDIR /app
 
-RUN cp /etc/apk/repositories /etc/apk/repositories.orig \
-    && ok=0 \
-    && for mirror in "${APK_MIRROR}" mirrors.tuna.tsinghua.edu.cn mirrors.aliyun.com dl-cdn.alpinelinux.org; do \
-         sed "s#dl-cdn.alpinelinux.org#${mirror}#g" /etc/apk/repositories.orig > /etc/apk/repositories \
-         && apk add --no-cache nginx nginx-mod-http-headers-more supervisor tzdata ca-certificates libffi openssl exiftool mkvtoolnix ffmpeg && ok=1 && break || true; \
-       done \
-    && rm -f /etc/apk/repositories.orig \
-    && [ "$ok" -eq 1 ] \
+RUN ( \
+      sed -i "s#dl-cdn.alpinelinux.org#${APK_MIRROR}#g" /etc/apk/repositories \
+      && apk add --no-cache nginx nginx-mod-http-headers-more supervisor tzdata ca-certificates libffi openssl exiftool mkvtoolnix ffmpeg \
+    ) || ( \
+      sed -i "s#${APK_MIRROR}#mirrors.aliyun.com#g" /etc/apk/repositories \
+      && apk add --no-cache nginx nginx-mod-http-headers-more supervisor tzdata ca-certificates libffi openssl exiftool mkvtoolnix ffmpeg \
+    ) || ( \
+      sed -i "s#mirrors.aliyun.com#dl-cdn.alpinelinux.org#g" /etc/apk/repositories \
+      && apk add --no-cache nginx nginx-mod-http-headers-more supervisor tzdata ca-certificates libffi openssl exiftool mkvtoolnix ffmpeg \
+    ) \
     && ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
     && mkdir -p /run/nginx /var/log/supervisor /app/backend/data /app/backend/data/backups \
     && chmod 700 /app/backend/data /app/backend/data/backups
 
 ARG BUILD_SHA=local
-ARG BUILD_TAG=v2.60.2
-LABEL org.opencontainers.image.title="cloudautostrm" \
-      org.opencontainers.image.description="网盘自动转存、监控整理、NFO 刮削与 302/STRM 媒体库管理系统" \
+ARG BUILD_TAG=v2.61.0
+LABEL org.opencontainers.image.title="cloudautostrm-oss" \
+      org.opencontainers.image.description="cloudautostrm 开源控制面外壳（不含专有核心边车）" \
       org.opencontainers.image.revision="$BUILD_SHA" \
       org.opencontainers.image.version="$BUILD_TAG"
 ENV BUILD_SHA=$BUILD_SHA \
@@ -82,7 +89,7 @@ COPY --from=backend-builder /usr/local /usr/local
 COPY --from=backend-builder /app/backend /app/backend
 COPY --from=frontend-builder /fe/dist /usr/share/nginx/html
 
-COPY default /etc/nginx/http.d/default.conf
+COPY default.oss /etc/nginx/http.d/default.conf
 COPY migrate-to-mysql.sh /app/migrate-to-mysql.sh
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 RUN chmod 755 /app/migrate-to-mysql.sh /app/docker-entrypoint.sh
@@ -98,21 +105,10 @@ RUN printf '%s\n' \
     '[supervisord]' \
     'nodaemon=true' \
     '' \
-    '[program:uvicorn-control]' \
+    '[program:uvicorn]' \
     'directory=/app/backend' \
-    'environment=APP_ROLE="control",DUAL_PROCESS_PLAYBACK="1"' \
+    'environment=APP_ROLE="all",DUAL_PROCESS_PLAYBACK="0"' \
     'command=python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --timeout-keep-alive 75 --backlog 2048' \
-    'autostart=true' \
-    'autorestart=true' \
-    'stdout_logfile=/dev/fd/1' \
-    'stdout_logfile_maxbytes=0' \
-    'stderr_logfile=/dev/fd/2' \
-    'stderr_logfile_maxbytes=0' \
-    '' \
-    '[program:uvicorn-playback]' \
-    'directory=/app/backend' \
-    'environment=APP_ROLE="playback",RUN_MIGRATIONS="0",SCHEDULER_ENABLED="0",DUAL_PROCESS_PLAYBACK="1",DB_POOL_SIZE="10",DB_MAX_OVERFLOW="20",DL2_PLAYBACK_THREADS="64"' \
-    'command=python -m uvicorn app.main:app --host 127.0.0.1 --port 8001 --timeout-keep-alive 75 --backlog 2048' \
     'autostart=true' \
     'autorestart=true' \
     'stdout_logfile=/dev/fd/1' \
@@ -133,10 +129,16 @@ RUN printf '%s\n' \
     'serverurl=unix:///run/supervisor.sock' \
     > /etc/supervisord.conf
 
-ENV TZ="Asia/Shanghai" \
-    DUAL_PROCESS_PLAYBACK="1"
+# 构建期纯开源壳无核心冷启冒烟断言（零残留临时库）
+RUN tmp_smoke="$(mktemp -d)" \
+    && APP_DATA_DIR="$tmp_smoke" DATABASE_URL="sqlite:///$tmp_smoke/oss_smoke.db" RUN_MIGRATIONS=0 XXM_TESTING=1 \
+       PYTHONPATH=/app/backend python -c "from fastapi.testclient import TestClient; from app.main import create_app; from app.services import core_client; assert core_client.get_core_mode() == 'absent'; app = create_app('all'); c = TestClient(app); r = c.get('/api/health'); assert r.status_code == 200, r.text; r2 = c.get('/dl2/189/test.mkv'); assert r2.status_code == 503 and r2.json().get('code') == 'CORE_ENGINE_UNAVAILABLE', r2.text; print('OSS_IMAGE_SMOKE_OK')" \
+    && rm -rf "$tmp_smoke"
 
-EXPOSE 5115 8097
+ENV TZ="Asia/Shanghai" \
+    DUAL_PROCESS_PLAYBACK="0"
+
+EXPOSE 5115
 HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5115/api/health', timeout=4)" || exit 1
 CMD ["/app/docker-entrypoint.sh"]

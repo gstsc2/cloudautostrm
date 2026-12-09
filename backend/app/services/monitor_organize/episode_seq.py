@@ -22,9 +22,15 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+import os
+import re
+from typing import Any, Sequence
 
 logger = logging.getLogger(__name__)
+
+MAX_EXCLUDE_KEYWORDS = 50
+MAX_EXCLUDE_KEYWORD_LEN = 64
+_RE_EXCLUDE_SPLIT = re.compile(r"[,，\r\n]+")
 
 EPISODE_SEQ_FIELD = "episode_seq"
 EPISODE_KEY_FIELD = "episode_key"
@@ -478,10 +484,63 @@ def assign_sequences(entries: list[dict[str, Any]]) -> dict[int, tuple[int, str]
     return result
 
 
+def normalize_exclude_keywords(raw: list[str] | str | None) -> list[str]:
+    """规范化任务级排除关键词：支持逗号/中文逗号/换行切分、去首尾空白、去重保序，上限 50 条、单条上限 64 字符。"""
+    if raw is None:
+        return []
+    tokens: list[str] = []
+    if isinstance(raw, str):
+        tokens = _RE_EXCLUDE_SPLIT.split(raw)
+    elif isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            if item is None:
+                continue
+            tokens.extend(_RE_EXCLUDE_SPLIT.split(str(item)))
+    else:
+        return []
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        cleaned = str(tok or "").strip()[:MAX_EXCLUDE_KEYWORD_LEN].strip()
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(cleaned)
+        if len(out) >= MAX_EXCLUDE_KEYWORDS:
+            break
+    return out
+
+
+def match_exclude_keyword(filename: str, keywords: Sequence[str] | None) -> str | None:
+    """纯子串不区分大小写匹配文件名 stem（不含父目录与扩展名），命中返回命中的关键词。"""
+    if not filename or not keywords:
+        return None
+    base = os.path.basename(str(filename).replace("\\", "/")).strip()
+    if not base:
+        return None
+    stem, _ext = os.path.splitext(base)
+    target = (stem or base).casefold()
+    if not target:
+        return None
+    for kw in keywords:
+        kw_str = str(kw or "").strip()
+        if not kw_str:
+            continue
+        if kw_str.casefold() in target:
+            return kw_str
+    return None
+
+
 __all__ = [
     "DEFAULT_VARIETY_EPISODE_MODE",
     "EPISODE_KEY_FIELD",
     "EPISODE_SEQ_FIELD",
+    "MAX_EXCLUDE_KEYWORDS",
+    "MAX_EXCLUDE_KEYWORD_LEN",
     "VARIETY_EPISODE_MODES",
     "VARIETY_EPISODE_MODE_PER_FILE",
     "VARIETY_EPISODE_MODE_PER_PERIOD",
@@ -492,7 +551,9 @@ __all__ = [
     "build_sort_key",
     "compute_variety_slot_episode",
     "has_variety_slot_signal",
+    "match_exclude_keyword",
     "merge_persisted",
+    "normalize_exclude_keywords",
     "normalize_variety_mode",
     "read_persisted",
 ]

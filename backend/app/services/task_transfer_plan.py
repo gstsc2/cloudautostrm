@@ -264,6 +264,7 @@ def plan_drama_task_transfer(
     mt_norm = str(task_media_type or "").strip().lower()
     tmdb_genres: Any = None
     tmdb_series_title: str | None = None
+    tmdb_tv_seasons_full: list[dict[str, Any]] | None = None
     if task_tmdb_id and mt_norm in ("tv", "movie"):
         raw_tmdb_payload = (
             db.execute(
@@ -287,6 +288,8 @@ def plan_drama_task_transfer(
                     if not raw_title:
                         raw_title = parsed_tp.get("name") or parsed_tp.get("title")
                     tmdb_series_title = str(raw_title or "").strip() or None
+                    if mt_norm == "tv" and isinstance(parsed_tp.get("seasons_full"), list):
+                        tmdb_tv_seasons_full = parsed_tp.get("seasons_full")
             except (TypeError, ValueError) as exc:
                 logger.debug("task_transfer_plan parse tmdb payload skipped: %s", exc)
 
@@ -428,6 +431,20 @@ def plan_drama_task_transfer(
     transfer_bytes = 0
     taskname_str = str(getattr(task, "taskname", "") or "")
     eff_media_type = task_media_type or ("movie" if effective_quality_policy.profile == "movie" else "tv")
+    from app.services import system_settings as _tp_sys_settings
+    from app.services.monitor_organize.episode_seq import match_exclude_keyword, normalize_exclude_keywords
+
+    task_exclude_kws = normalize_exclude_keywords(extra.get("exclude_keywords"))
+    task_skip_unmatched = extra.get("tmdb_season_skip_unmatched") is True
+    tp_tmdb_season_index: Any = None
+    if task_skip_unmatched and mt_norm != "movie" and tmdb_tv_seasons_full:
+        eff_v_mode = str(extra.get("variety_episode_mode") or "").strip().lower() or _tp_sys_settings.get_variety_episode_mode(db)
+        if eff_v_mode == "tmdb_season":
+            from app.services.monitor_organize.tmdb_season_matcher import TmdbEpisodeIndex
+
+            _idx_tmp = TmdbEpisodeIndex(tmdb_tv_seasons_full, show_title=str(tmdb_series_title or ""))
+            if _idx_tmp.all_episodes:
+                tp_tmdb_season_index = _idx_tmp
 
     for f in share_files:
         name = f["name"]
@@ -441,9 +458,39 @@ def plan_drama_task_transfer(
             skipped_junk += 1
             skipped_items.append({"name": name, "size": size, "reason": "过滤非媒体/归档垃圾文件", "category": "junk", "action": "skip_junk"})
             continue
+        if task_exclude_kws:
+            hit_ex_kw = match_exclude_keyword(name, task_exclude_kws)
+            if hit_ex_kw:
+                skipped_filter += 1
+                skipped_items.append(
+                    {
+                        "name": name,
+                        "size": size,
+                        "reason": f"命中任务排除关键词「{hit_ex_kw}」跳过",
+                        "category": "filter",
+                        "action": "skip_filter",
+                    }
+                )
+                continue
         target_name = name if filter_only else (mr.sub(pattern_conv, replace_conv, name) if pattern_conv else name)
         ext = os.path.splitext(name)[1].lower()
         is_video = ext in _VIDEO_EXTS
+        if is_video and tp_tmdb_season_index is not None:
+            from app.services.monitor_organize.tmdb_season_matcher import match_file_to_tmdb_episode
+
+            mres = match_file_to_tmdb_episode(tp_tmdb_season_index, name, parent_dir=taskname_str)
+            if (not mres.matched) and (mres.season is None or mres.episode is None):
+                skipped_filter += 1
+                skipped_items.append(
+                    {
+                        "name": name,
+                        "size": size,
+                        "reason": "TMDB 全季未匹配到任何候选剧集（跳过）",
+                        "category": "filter",
+                        "action": "skip_filter",
+                    }
+                )
+                continue
 
         # v2.59.0 Stage 2: 洗版模式且库内存在详细元数据时，先守 only_after_episode，再交由画质洗版引擎决策
         if is_video and upgrade_policy_active and existing_detailed:

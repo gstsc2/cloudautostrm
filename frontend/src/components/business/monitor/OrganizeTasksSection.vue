@@ -484,11 +484,18 @@ const VARIETY_EXTRA_POLICY_OPTIONS: { value: '' | VarietyExtraPolicy; label: str
 ]
 
 function parseExtraKeywords(raw: string): string[] {
-  return String(raw || '')
-    .replace(/，/g, ',')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean)
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const part of String(raw || '').split(/[,，\r\n]+/)) {
+    const cleaned = part.trim().slice(0, 64).trim()
+    if (!cleaned) continue
+    const key = cleaned.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(cleaned)
+    if (out.length >= 50) break
+  }
+  return out
 }
 
 const VARIETY_MODE_DETAIL_MAP: Record<
@@ -606,6 +613,8 @@ const taskDialog = reactive({
     variety_episode_mode: '' as '' | VarietyEpisodeMode,
     variety_extra_policy: '' as '' | VarietyExtraPolicy,
     variety_extra_keywords_text: '',
+    exclude_keywords_text: '',
+    tmdb_season_skip_unmatched: false,
     words_replace: '',
     enabled: true,
   },
@@ -816,6 +825,8 @@ const hasOrganizeNamingOverride = computed(() =>
     taskDialog.form.variety_episode_mode
     || taskDialog.form.variety_extra_policy
     || taskDialog.form.variety_extra_keywords_text.trim()
+    || taskDialog.form.exclude_keywords_text.trim()
+    || taskDialog.form.tmdb_season_skip_unmatched
     || taskDialog.form.movie_dir_template.trim()
     || taskDialog.form.tv_dir_template.trim()
     || taskDialog.form.season_folder_template.trim()
@@ -998,6 +1009,10 @@ function openTaskDialog(row?: OrganizeTaskItem) {
   taskDialog.form.variety_extra_keywords_text = Array.isArray(row?.variety_extra_keywords)
     ? row.variety_extra_keywords.join(',')
     : ''
+  taskDialog.form.exclude_keywords_text = Array.isArray(row?.exclude_keywords)
+    ? row.exclude_keywords.join(', ')
+    : ''
+  taskDialog.form.tmdb_season_skip_unmatched = Boolean(row?.tmdb_season_skip_unmatched)
   taskDialog.form.words_replace = row?.words_replace || ''
   taskDialog.form.enabled = row ? Boolean(row.enabled) : true
   showOrganizeNamingOverride.value = hasOrganizeNamingOverride.value
@@ -1122,6 +1137,8 @@ async function submitTask() {
       variety_episode_mode: form.variety_episode_mode || null,
       variety_extra_policy: form.variety_extra_policy || null,
       variety_extra_keywords: parseExtraKeywords(form.variety_extra_keywords_text),
+      exclude_keywords: parseExtraKeywords(form.exclude_keywords_text),
+      tmdb_season_skip_unmatched: Boolean(form.tmdb_season_skip_unmatched),
       words_replace: form.words_replace.trim() || null,
       enabled: Boolean(form.enabled),
     }
@@ -2463,6 +2480,37 @@ defineExpose({
                     placeholder="默认内置：加更版,先导片,花絮,纯享版,剧透版等"
                   />
                 </label>
+              </div>
+              <div class="space-y-2.5 border-t border-[hsl(var(--border)/0.6)] pt-2.5">
+                <label class="block">
+                  <span class="field-label">排除关键词（跳过不整理，逗号/换行分隔）</span>
+                  <Input
+                    v-model="taskDialog.form.exclude_keywords_text"
+                    placeholder="示例：彩蛋, 预告, 花絮（独立于加更策略，人工锁定文件仍优先保留）"
+                  />
+                </label>
+                <div
+                  v-if="(taskDialog.form.variety_episode_mode || globalEpisodeMode) === 'tmdb_season'"
+                  class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] px-3 py-2.5"
+                >
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="min-w-0 flex-1">
+                      <div class="flex flex-wrap items-center gap-1.5 text-xs font-medium text-[hsl(var(--foreground))]">
+                        <span>TMDB 未匹配到剧集时跳过不整理</span>
+                        <span
+                          v-if="!taskDialog.form.variety_episode_mode && globalEpisodeMode === 'tmdb_season'"
+                          class="rounded-full bg-[hsl(var(--primary)/0.14)] px-1.5 py-0.5 text-[10px] font-normal text-[hsl(var(--primary))]"
+                        >
+                          继承全局 tmdb_season
+                        </span>
+                      </div>
+                      <p class="mt-0.5 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                        仅跳过 TMDB 0 候选文件，同日多集待确认正片、人工锁定覆盖与 TMDB 网络异常均保留保护。
+                      </p>
+                    </div>
+                    <ToggleSwitch v-model="taskDialog.form.tmdb_season_skip_unmatched" />
+                  </div>
+                </div>
               </div>
             </div>
 

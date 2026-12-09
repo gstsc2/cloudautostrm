@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 
 RunMode = Literal["dry_run", "apply"]
@@ -172,6 +172,8 @@ class OrganizeTaskBase(BaseModel):
     variety_episode_mode: str | None = Field(default=None, max_length=16)
     variety_extra_policy: str | None = Field(default=None, max_length=16)
     variety_extra_keywords: list[str] | None = None
+    exclude_keywords: list[str] | str | None = None
+    tmdb_season_skip_unmatched: StrictBool = False
     clean_empty_dirs: bool = False
     dedupe_policy: DedupePolicy = "off"
     move_sidecars: bool = False
@@ -213,6 +215,8 @@ class OrganizeTaskUpdateIn(BaseModel):
     variety_episode_mode: str | None = Field(default=None, max_length=16)
     variety_extra_policy: str | None = Field(default=None, max_length=16)
     variety_extra_keywords: list[str] | None = None
+    exclude_keywords: list[str] | str | None = None
+    tmdb_season_skip_unmatched: StrictBool | None = None
     clean_empty_dirs: bool | None = None
     dedupe_policy: DedupePolicy | None = None
     move_sidecars: bool | None = None
@@ -248,6 +252,8 @@ class OrganizeTaskOut(_Out):
     variety_episode_mode: str | None = None
     variety_extra_policy: str | None = None
     variety_extra_keywords: list[str] = Field(default_factory=list)
+    exclude_keywords: list[str] = Field(default_factory=list)
+    tmdb_season_skip_unmatched: bool = False
     clean_empty_dirs: bool = False
     dedupe_policy: str = "off"
     move_sidecars: bool = False

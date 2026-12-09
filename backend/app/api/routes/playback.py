@@ -35,7 +35,7 @@ from app.schemas.playback import (
     PlaybackSessionOut,
     PlaybackStatsOut,
 )
-from app.services import audit, dl2_reverse_proxy, mediainfo_sync, playback_accel, playback_collector
+from app.services import audit, core_client, mediainfo_sync, playback_collector, playback_config
 from app.services import playback_records as service
 
 router = APIRouter()
@@ -182,24 +182,45 @@ def get_accel_config(
     current: CurrentUser = Depends(get_current_user),
 ):
     """F-054: 获取播放加速（片头首段缓存 + Nginx 零缓冲直通）配置。"""
-    return PlaybackAccelConfigOut(**playback_accel.load_accel_config(db))
+    return PlaybackAccelConfigOut(**playback_config.load_accel_config(db))
 
 
 @router.put("/accel-config", response_model=PlaybackAccelConfigOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
 def put_accel_config(
     payload: PlaybackAccelConfigIn,
+    request: Request,
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(get_current_user),
 ):
-    """F-054: 保存播放加速参数配置。"""
-    cfg = playback_accel.save_accel_config(db, payload.model_dump(exclude_none=True))
+    """F-054 / v2.60.3: 保存播放加速参数配置并记审计日志。"""
+    before = playback_config.load_accel_config(db)
+    cfg = playback_config.save_accel_config(db, payload.model_dump(exclude_none=True))
+    audit.audit_log(
+        db,
+        actor=current.user,
+        action="playback.accel_config.update",
+        summary=(
+            f"更新播放片头加速配置（片头缓存={'开' if cfg.get('head_cache_enabled') else '关'}，"
+            f"单文件={cfg.get('head_cache_mb_per_file')}MB，总上限={cfg.get('head_cache_max_total_mb')}MB，"
+            f"并发预取={cfg.get('prefetch_chunks')}）"
+        ),
+        target_type="system_config",
+        target_id=playback_config.ACCEL_CONFIG_KEY,
+        target_name="播放片头加速配置",
+        detail=json.dumps({"before": before, "after": cfg}, ensure_ascii=False),
+        ip=get_client_ip(request),
+    )
     db.commit()
     try:
         from app.services.playback_sync import is_control_with_split_playback, notify_playback_sync
 
-        # R3-3: 单进程下 save_accel_config 已刷新本进程缓存（不反向清空），双进程仅通知 :8001 轻量失效 accel 缓存
+        # R3-3: 单进程下直接刷新本进程缓存（不反向清空），双进程/外部核心仅轻量失效远端 accel 缓存
         if is_control_with_split_playback():
             notify_playback_sync(accel_only=True)
+        elif core_client.get_core_mode() == "external":
+            core_client.notify_core_sync(accel_only=True)
+        else:
+            core_client.update_local_accel_config_cache(cfg)
     except Exception as exc:
         logger.debug("put_accel_config notify_playback_sync skipped: %s", exc)
     return PlaybackAccelConfigOut(**cfg)
@@ -247,57 +268,70 @@ def put_first_play_config(
 def get_stream_cache_stats(
     current: CurrentUser = Depends(get_current_user_scoped),
 ):
-    """F-054 / v2.60.3: 查询片头首段 LRU 缓存命中率、磁盘占用与 :8097 反代指标（短会话释放 DB 后探测 :8001，不可达绝不伪造全零指标）。"""
+    """F-054 / v2.60.3 / v2.61.0: 查询片头首段 LRU 缓存命中率、磁盘占用与 :8097 反代指标（短会话释放 DB 后探测 Core，absent/不可达绝不伪造全零指标）。"""
     from app.services.playback_sync import fetch_playback_stats_snapshot, is_control_with_split_playback
 
     with session_scope(auto_commit=False) as db:
-        cfg = playback_accel.load_accel_config(db)
+        cfg = playback_config.load_accel_config(db)
 
     if is_control_with_split_playback():
         snap = fetch_playback_stats_snapshot(timeout=1.5)
-        remote_head = snap.get("head_cache") if isinstance(snap, dict) and isinstance(snap.get("head_cache"), dict) else None
-        remote_rp_metrics = (
-            snap.get("reverse_proxy_metrics")
-            if isinstance(snap, dict) and isinstance(snap.get("reverse_proxy_metrics"), dict)
-            else None
-        )
-        if remote_rp_metrics is None and isinstance(snap, dict) and isinstance(snap.get("reverse_proxy"), dict):
-            rp_m = snap["reverse_proxy"].get("metrics")
-            if isinstance(rp_m, dict):
-                remote_rp_metrics = rp_m
-        stats_source = str(snap.get("source") or "unreachable") if isinstance(snap, dict) else "unreachable"
-        if stats_source == "unreachable" or remote_head is None:
-            raw_err = (
-                str(snap.get("error") or "playback_process_unreachable")
-                if isinstance(snap, dict)
-                else "playback_process_unreachable"
-            )
-            return {
-                "ok": False,
-                "config": cfg,
-                "files": None,
-                "total_bytes": None,
-                "cached_files": None,
-                "cached_bytes": None,
-                "cached_mb": None,
-                "hits": None,
-                "misses": None,
-                "hit_rate": None,
-                "reverse_proxy_metrics": None,
-                "stats_source": "unreachable",
-                "stats_error": mask_secrets(raw_err)[:160],
-            }
+    else:
+        snap = core_client.fetch_core_stats(timeout=1.5)
+
+    stats_source = str(snap.get("source") or "unreachable") if isinstance(snap, dict) else "unreachable"
+    if stats_source == "absent":
         return {
-            **dict(remote_head),
+            "ok": False,
             "config": cfg,
-            "reverse_proxy_metrics": dict(remote_rp_metrics) if remote_rp_metrics is not None else {},
-            "stats_source": stats_source,
+            "files": None,
+            "total_bytes": None,
+            "cached_files": None,
+            "cached_bytes": None,
+            "cached_mb": None,
+            "hits": None,
+            "misses": None,
+            "hit_rate": None,
+            "reverse_proxy_metrics": None,
+            "stats_source": "absent",
+            "stats_error": "CORE_ENGINE_UNAVAILABLE",
+        }
+    remote_head = snap.get("head_cache") if isinstance(snap, dict) and isinstance(snap.get("head_cache"), dict) else None
+    remote_rp_metrics = (
+        snap.get("reverse_proxy_metrics")
+        if isinstance(snap, dict) and isinstance(snap.get("reverse_proxy_metrics"), dict)
+        else None
+    )
+    if remote_rp_metrics is None and isinstance(snap, dict) and isinstance(snap.get("reverse_proxy"), dict):
+        rp_m = snap["reverse_proxy"].get("metrics")
+        if isinstance(rp_m, dict):
+            remote_rp_metrics = rp_m
+    if stats_source == "unreachable" or remote_head is None:
+        raw_err = (
+            str(snap.get("error") or "playback_process_unreachable")
+            if isinstance(snap, dict)
+            else "playback_process_unreachable"
+        )
+        return {
+            "ok": False,
+            "config": cfg,
+            "files": None,
+            "total_bytes": None,
+            "cached_files": None,
+            "cached_bytes": None,
+            "cached_mb": None,
+            "hits": None,
+            "misses": None,
+            "hit_rate": None,
+            "reverse_proxy_metrics": None,
+            "stats_source": "unreachable",
+            "stats_error": mask_secrets(raw_err)[:160],
         }
     return {
-        **playback_accel.get_cache_stats(),
+        **dict(remote_head),
         "config": cfg,
-        "reverse_proxy_metrics": dl2_reverse_proxy.snapshot_reverse_proxy_metrics(),
-        "stats_source": "local",
+        "reverse_proxy_metrics": dict(remote_rp_metrics) if remote_rp_metrics is not None else {},
+        "stats_source": stats_source,
     }
 
 
@@ -306,9 +340,11 @@ def post_clear_stream_cache(
     request: Request,
     current: CurrentUser = Depends(get_current_user_scoped),
 ):
-    """F-054 / v2.60.3: 清空 Tier-1 内存范围缓存与 Tier-2 磁盘片头缓存（双进程同步 :8001 并记审计日志）。"""
-    from app.services import dl2_stream_proxy
+    """F-054 / v2.60.3 / v2.61.0: 清空 Tier-1 内存范围缓存与 Tier-2 磁盘片头缓存（双进程同步 :8001，absent 抛 503 CORE_ENGINE_UNAVAILABLE）。"""
     from app.services.playback_sync import is_control_with_split_playback, notify_playback_sync
+
+    if core_client.get_core_mode() == "absent":
+        core_client.require_core_available("播放片头缓存清理")
 
     result_payload: dict[str, Any]
     if is_control_with_split_playback():
@@ -320,7 +356,7 @@ def post_clear_stream_cache(
 
         if isinstance(sync_res, dict) and sync_res.get("ok") and isinstance(sync_res.get("head_cache_cleared"), dict):
             hc = dict(sync_res["head_cache_cleared"])
-            local_ram = int(dl2_stream_proxy.range_block_cache.clear() or 0)
+            local_ram = core_client.clear_local_stream_ram_cache()
             result_payload = {
                 "ok": True,
                 "removed_files": int(hc.get("removed_files") or 0),
@@ -329,8 +365,8 @@ def post_clear_stream_cache(
                 "scope": "playback_process",
             }
         elif sync_res is True:
-            local_ram = int(dl2_stream_proxy.range_block_cache.clear() or 0)
-            disk_res = playback_accel.clear_head_cache()
+            local_ram = core_client.clear_local_stream_ram_cache()
+            disk_res = core_client.clear_local_head_disk_cache()
             result_payload = {
                 "ok": True,
                 "removed_files": int(disk_res.get("removed_files") or 0),
@@ -340,8 +376,8 @@ def post_clear_stream_cache(
             }
         else:
             # :8001 不可达时降级本地清盘并附带 sync_warning
-            local_ram = int(dl2_stream_proxy.range_block_cache.clear() or 0)
-            disk_res = playback_accel.clear_head_cache()
+            local_ram = core_client.clear_local_stream_ram_cache()
+            disk_res = core_client.clear_local_head_disk_cache()
             raw_err = str(sync_res.get("error") or "playback_process_unreachable") if isinstance(sync_res, dict) else "playback_process_unreachable"
             result_payload = {
                 "ok": True,
@@ -352,15 +388,7 @@ def post_clear_stream_cache(
                 "sync_warning": f"播放进程 :8001 同步清理失败（已降级本地清盘）：{mask_secrets(raw_err)[:120]}",
             }
     else:
-        local_ram = int(dl2_stream_proxy.range_block_cache.clear() or 0)
-        disk_res = playback_accel.clear_head_cache()
-        result_payload = {
-            "ok": True,
-            "removed_files": int(disk_res.get("removed_files") or 0),
-            "freed_bytes": int(disk_res.get("freed_bytes") or 0),
-            "ram_cleared": local_ram,
-            "scope": "local",
-        }
+        result_payload = core_client.clear_stream_cache()
 
     with session_scope() as db:
         audit.audit_log(

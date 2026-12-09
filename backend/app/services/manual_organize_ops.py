@@ -903,6 +903,7 @@ def apply_variety_batch_overrides(
     tmdb_id_override: int | None = None,
     plan_warnings: list[str] | None = None,
     item_overrides_map: dict[str, dict[str, Any]] | None = None,
+    tmdb_season_skip_unmatched: bool = False,
 ) -> None:
     """对手动整理规划结果应用综艺/全季编集覆写（date_seq / slot / tmdb_season / keep_name + 加更/先导去向），云盘与本地共用。"""
     raw_mode = str(variety_mode or "global").strip().lower()
@@ -914,7 +915,7 @@ def apply_variety_batch_overrides(
     global_extra_policy, extra_kws = sys_settings.get_variety_extra_config(db)
     eff_extra_policy = str(variety_extra_policy or "").strip().lower() or global_extra_policy
 
-    tv_indices = [idx for idx, row in enumerate(planned) if row.get("media_type") == "tv"]
+    tv_indices = [idx for idx, row in enumerate(planned) if row.get("media_type") == "tv" and not row.get("excluded")]
     if not tv_indices:
         return
 
@@ -962,6 +963,7 @@ def apply_variety_batch_overrides(
                 tmdb_id=eff_tid,
                 show_title=group_title,
                 extra_policy=eff_extra_policy,
+                skip_unmatched=bool(tmdb_season_skip_unmatched),
             )
         else:
             plan_map = library_repair_service._plan_variety_group_renames(

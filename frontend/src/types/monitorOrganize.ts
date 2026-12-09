@@ -228,6 +228,8 @@ export type OrganizeTaskItem = {
   variety_episode_mode?: VarietyEpisodeMode | null
   variety_extra_policy?: VarietyExtraPolicy | null
   variety_extra_keywords?: string[] | null
+  exclude_keywords?: string[] | null
+  tmdb_season_skip_unmatched?: boolean
   words_replace: string | null
   refresh_config: string | null
   enabled: boolean
@@ -266,6 +268,8 @@ export type OrganizeTaskPayload = {
   variety_episode_mode?: VarietyEpisodeMode | null
   variety_extra_policy?: VarietyExtraPolicy | null
   variety_extra_keywords?: string[] | null
+  exclude_keywords?: string[] | string | null
+  tmdb_season_skip_unmatched?: boolean
   words_replace: string | null
   /**
    * 刷库钩子配置（JSON 字符串）。页面暂不提供编辑入口，且刻意不随保存提交：
@@ -618,6 +622,11 @@ export type OrganizeRunStats = {
   dirs_scanned?: number
   works?: number
   errors?: string[]
+  progress_phase?: 'scan' | 'identify' | 'apply' | 'post_actions' | 'done' | string
+  progress_label?: string
+  progress_done?: number
+  progress_total?: number
+  progress_file?: string
 }
 
 // ---------------------------------------------------------------- 分类规则

@@ -25,6 +25,8 @@ const {
   getTmdbTitle,
   getTmdbYear,
   getTmdbPoster,
+  globalEpisodeMode,
+  effectiveVarietyEpisodeMode,
 } = useCreateTaskFormContext()
 </script>
 
@@ -245,6 +247,44 @@ const {
       class="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-300"
     >
       ⚠ 当前仅填写了过滤正则（<code class="font-mono">{{ state.pattern.trim() }}</code>）且替换模板为空，系统处于<strong>仅过滤、不改名</strong>模式，<strong>不会触发 TMDB / Guessit 自动重命名</strong>。如需自动规范改名，请补全替换模板或将上方命名方式切回「跟随全站默认 / 单独自定义综艺命名策略」。
+    </div>
+
+    <!-- 任务级排除关键词 & TMDB 全季未匹配跳过（v2.60.4） -->
+    <div class="space-y-2.5 border-t border-[hsl(var(--border)/0.7)] pt-2.5">
+      <div>
+        <label class="field-label">排除关键词（不转存）</label>
+        <Input
+          v-model="state.exclude_keywords_text"
+          placeholder="逗号/换行分隔，示例：彩蛋, 预告, 花絮"
+        />
+        <p class="mt-1 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+          独立于「加更/衍生版处理」与筛选正则生效；按文件名纯子串不区分大小写匹配（不含扩展名与父目录），命中即跳过不转存。
+        </p>
+      </div>
+      <div
+        v-if="effectiveVarietyEpisodeMode === 'tmdb_season'"
+        class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--background)/0.65)] px-3 py-2.5"
+      >
+        <label class="flex items-start gap-2 text-xs font-medium text-[hsl(var(--foreground))] cursor-pointer">
+          <input
+            v-model="state.tmdb_season_skip_unmatched"
+            type="checkbox"
+            class="mt-0.5 h-4 w-4 shrink-0 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]"
+          />
+          <span>
+            TMDB 未匹配到剧集时跳过不转存
+            <span
+              v-if="!state.variety_episode_mode && globalEpisodeMode === 'tmdb_season'"
+              class="ml-1 rounded-full bg-[hsl(var(--primary)/0.14)] px-1.5 py-0.5 text-[10px] font-normal text-[hsl(var(--primary))]"
+            >
+              继承全局 tmdb_season
+            </span>
+          </span>
+        </label>
+        <p class="mt-1 pl-6 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+          仅跳过 TMDB 0 候选文件，同日多集待确认正片与 TMDB 网络异常均保留保护；在转存预演中手动勾选的文件仍优先放行。
+        </p>
+      </div>
     </div>
 
     <!-- 任务级 AI 识别兜底开关（v2.40.0） -->

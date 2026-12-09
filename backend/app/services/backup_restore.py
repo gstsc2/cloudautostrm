@@ -88,6 +88,21 @@ _DECLARATIVE_DL302_KEYS: tuple[str, ...] = (
     "quark_wan_default_quality",
     "quark_streaming_fallback",
     "dl2_url_token",
+    "proxy_targets",
+)
+
+_DECLARATIVE_DL302_BOOL_KEYS: frozenset[str] = frozenset(
+    {
+        "auto_balance",
+        "strm_enabled",
+        "strm_include_cas_root_dir",
+        "strm_embed_fid_anchor",
+        "strm_mirror_sidecars",
+        "strm_sidecar_overwrite_existing",
+        "strm_auto_refresh_media",
+        "dl2_prefer_cached_account",
+        "quark_wan_streaming_enabled",
+    }
 )
 
 # P0-6 / M-06: 声明式配置导入允许的 SystemConfig 白名单（阻断未知键或敏感会话/VAPID 私钥键注入）
@@ -446,6 +461,7 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
     }
 
     from app.core.net_safety import mask_url_credentials
+    from app.services import system_settings as sys_settings
     from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
 
     dl302_raw = load_dl302_config(get_or_create_dl302_setting(db))
@@ -458,6 +474,18 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
             dl302_export[dk] = "***" if val else ""
         elif dk == "proxy_url" and not include_secrets and isinstance(val, str) and val.strip():
             dl302_export[dk] = mask_url_credentials(val)
+        elif dk == "proxy_targets" and not include_secrets and isinstance(val, list):
+            redacted_targets: list[Any] = []
+            for item_t in val:
+                if isinstance(item_t, dict):
+                    copied = dict(item_t)
+                    raw_tu = str(copied.get("target_url") or "").strip()
+                    if raw_tu:
+                        copied["target_url"] = mask_url_credentials(raw_tu)
+                    redacted_targets.append(copied)
+                else:
+                    redacted_targets.append(item_t)
+            dl302_export[dk] = redacted_targets
         else:
             dl302_export[dk] = val
 
@@ -482,25 +510,30 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
             for s in sources
         ],
         "monitor_organize_tasks": [
-            {
-                "name": t.name,
-                "source_name": src_name_by_id.get(int(t.source_id), ""),
-                "target_root": t.target_root,
-                "mode": t.mode,
-                "action_type": t.action_type,
-                "media_type": t.media_type,
-                "dir_layout": t.dir_layout,
-                "conflict_policy": t.conflict_policy,
-                "use_tmdb": bool(t.use_tmdb),
-                "ai_enabled": bool(t.ai_enabled),
-                "period_tag": bool(t.period_tag),
-                "clean_empty_dirs": bool(t.clean_empty_dirs),
-                "dedupe_policy": t.dedupe_policy,
-                "move_sidecars": bool(t.move_sidecars),
-                "post_actions_json": t.post_actions_json,
-                "redundant_config": t.redundant_config,
-                "enabled": bool(t.enabled),
-            }
+            (
+                lambda _t, _ov: {
+                    "name": _t.name,
+                    "source_name": src_name_by_id.get(int(_t.source_id), ""),
+                    "target_root": _t.target_root,
+                    "mode": _t.mode,
+                    "action_type": _t.action_type,
+                    "media_type": _t.media_type,
+                    "dir_layout": _t.dir_layout,
+                    "conflict_policy": _t.conflict_policy,
+                    "use_tmdb": bool(_t.use_tmdb),
+                    "ai_enabled": bool(_t.ai_enabled),
+                    "period_tag": bool(_t.period_tag),
+                    "clean_empty_dirs": bool(_t.clean_empty_dirs),
+                    "dedupe_policy": _t.dedupe_policy,
+                    "move_sidecars": bool(_t.move_sidecars),
+                    "post_actions_json": _t.post_actions_json,
+                    "redundant_config": _t.redundant_config,
+                    "variety_extra_policy": _ov["variety_extra_policy"],
+                    "exclude_keywords": _ov["exclude_keywords"],
+                    "tmdb_season_skip_unmatched": bool(_ov["tmdb_season_skip_unmatched"]),
+                    "enabled": bool(_t.enabled),
+                }
+            )(t, sys_settings.get_task_filter_overrides(db, int(t.id)))
             for t in tasks
         ],
         "category_rules": [
@@ -610,6 +643,7 @@ def import_declarative_config(
         for section in _DECLARATIVE_CONFIG_SECTIONS
     }
     skipped_system_config_keys: list[str] = []
+    accel_config_changed = False
 
     # 0. SystemConfig 键值对（白名单校验 + 递归保留已加密/明文旧密钥，禁止 "***"/"****" 覆写原密钥）
     if isinstance(config.get("system_configs"), dict):
@@ -640,11 +674,18 @@ def import_declarative_config(
                 incoming_obj = normalize_drama_quality_policy(incoming_obj, strict=True)
                 val_str = json.dumps(incoming_obj, ensure_ascii=False)
             elif key == "playback_first_play_config":
-                from app.services.mediainfo_sync import normalize_playback_first_play_config
+                from app.core.playback_contract import normalize_playback_first_play_config
 
                 if not isinstance(incoming_obj, dict):
                     raise ValueError("system_configs.playback_first_play_config 必须为 JSON 对象")
                 incoming_obj = normalize_playback_first_play_config(incoming_obj, strict=True)
+                val_str = json.dumps(incoming_obj, ensure_ascii=False)
+            elif key == "playback_accel_config":
+                from app.core.playback_contract import normalize_accel_config
+
+                if not isinstance(incoming_obj, dict):
+                    raise ValueError("system_configs.playback_accel_config 必须为 JSON 对象")
+                incoming_obj = normalize_accel_config(incoming_obj, strict=True)
                 val_str = json.dumps(incoming_obj, ensure_ascii=False)
             elif key == "monitor_organize.redundant_account_dirs":
                 from app.services.monitor_organize.redundant import validate_account_redundant_settings
@@ -684,6 +725,8 @@ def import_declarative_config(
                         _validate_declarative_url_value(val_str, field_label=f"system_configs.{key}")
                 if existing_sc[key].config_json != final_val:
                     diff["system_configs"]["update"] += 1
+                    if key == "playback_accel_config":
+                        accel_config_changed = True
                     if not dry_run:
                         existing_sc[key].config_json = final_val
                 else:
@@ -694,13 +737,21 @@ def import_declarative_config(
                 elif val_str.strip().lower().startswith(("http://", "https://", "socks5://", "socks5h://")):
                     _validate_declarative_url_value(val_str, field_label=f"system_configs.{key}")
                 diff["system_configs"]["create"] += 1
+                if key == "playback_accel_config":
+                    accel_config_changed = True
                 if not dry_run:
                     db.add(SystemConfig(config_key=key, config_json=val_str))
 
-    # 0.5 v2.50.0 (M-19): DL302 / STRM 全局配置（白名单导入 + 保留脱敏 dl2_url_token）
+    # 0.5 v2.50.0 (M-19) / v2.60.3 (C-M3): DL302 / STRM / proxy_targets 全局配置（白名单导入 + 严格布尔/目标校验 + 保留脱敏密钥）
     dl302_changed = False
+    dl302_proxy_changed = False
     if isinstance(config.get("dl302_settings"), dict):
-        from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config, update_dl302_setting
+        from app.services.dl302_settings import (
+            get_or_create_dl302_setting,
+            load_dl302_config,
+            update_dl302_setting,
+            validate_proxy_targets,
+        )
 
         cur_dl = load_dl302_config(get_or_create_dl302_setting(db))
         incoming_dl: dict[str, object] = {}
@@ -708,11 +759,48 @@ def import_declarative_config(
             if dk not in config["dl302_settings"]:
                 continue
             val = config["dl302_settings"][dk]
+            if dk in _DECLARATIVE_DL302_BOOL_KEYS:
+                if not isinstance(val, bool):
+                    raise ValueError(f"dl302_settings.{dk} 必须是布尔值 (true/false)")
+            if dk == "copy_download_mode":
+                if not isinstance(val, str) or val.strip() not in {"0", "1"}:
+                    raise ValueError("dl302_settings.copy_download_mode 仅支持 '0' 或 '1'")
+                val = val.strip()
             if dk == "dl2_url_token":
                 if val is None or is_masked_secret_placeholder(val):
                     continue
             if dk == "proxy_url" and isinstance(val, str) and is_masked_secret_placeholder(val):
                 continue
+            if dk == "proxy_targets":
+                if not isinstance(val, list):
+                    raise ValueError("dl302_settings.proxy_targets 必须是数组")
+                from app.core.errors import ApiError
+
+                existing_targets = cur_dl.get("proxy_targets") if isinstance(cur_dl.get("proxy_targets"), list) else []
+                existing_by_id = {
+                    str(t.get("id") or "").strip(): t for t in existing_targets if isinstance(t, dict) and str(t.get("id") or "").strip()
+                }
+                existing_by_name = {
+                    str(t.get("name") or "").strip(): t for t in existing_targets if isinstance(t, dict) and str(t.get("name") or "").strip()
+                }
+                prepared_targets: list[dict[str, Any]] = []
+                for item_t in val:
+                    if not isinstance(item_t, dict):
+                        raise ValueError("dl302_settings.proxy_targets 每项必须是 JSON 对象")
+                    t_copy = dict(item_t)
+                    raw_turl = str(t_copy.get("target_url") or t_copy.get("url") or "").strip()
+                    if raw_turl and ("***" in raw_turl):
+                        tid = str(t_copy.get("id") or "").strip()
+                        tname = str(t_copy.get("name") or "").strip()
+                        prev = existing_by_id.get(tid) or existing_by_name.get(tname)
+                        if isinstance(prev, dict) and str(prev.get("target_url") or "").strip():
+                            t_copy["target_url"] = str(prev["target_url"]).strip()
+                    prepared_targets.append(t_copy)
+                try:
+                    serialized_targets = validate_proxy_targets(prepared_targets)
+                except ApiError as exc:
+                    raise ValueError(exc.message) from exc
+                val = json.loads(serialized_targets or "[]")
             if dk in {"strm_prefix_url", "proxy_url"} and isinstance(val, str) and val.strip():
                 _validate_declarative_url_value(val, field_label=f"dl302_settings.{dk}")
             if dk == "strm_root_dir" and isinstance(val, str) and val.strip():
@@ -722,6 +810,7 @@ def import_declarative_config(
         if incoming_dl:
             diff["dl302_settings"]["update"] = len(incoming_dl)
             dl302_changed = True
+            dl302_proxy_changed = any(k in incoming_dl for k in ("proxy_targets", "intranet_cidrs", "strm_root_dir"))
             if not dry_run:
                 update_dl302_setting(db, payload=incoming_dl)
         else:
@@ -806,6 +895,45 @@ def import_declarative_config(
     src_rows = list(db.scalars(select(MonitorSource)).all())
     src_by_name = {s.name: s for s in src_rows}
     src_by_id = {int(s.id): s for s in src_rows}
+    from app.services import system_settings as _sys_settings_mod
+    from app.services.monitor_organize import episode_seq as _ep_seq_mod
+
+    def _parse_task_filter_overrides_from_backup(item_dict: dict[str, Any]) -> dict[str, Any]:
+        out_ov: dict[str, Any] = {
+            "policy_set": False,
+            "policy": None,
+            "exclude_set": False,
+            "exclude_keywords": [],
+            "skip_set": False,
+            "tmdb_season_skip_unmatched": False,
+        }
+        if "variety_extra_policy" in item_dict:
+            out_ov["policy_set"] = True
+            raw_pol = item_dict.get("variety_extra_policy")
+            if raw_pol is None or str(raw_pol).strip() == "":
+                out_ov["policy"] = None
+            else:
+                pol_s = str(raw_pol).strip().lower()
+                if pol_s not in _ep_seq_mod.VARIETY_EXTRA_POLICIES:
+                    raise ValueError(f"monitor_organize_tasks.variety_extra_policy 非法：{raw_pol}")
+                out_ov["policy"] = pol_s
+        if "exclude_keywords" in item_dict:
+            out_ov["exclude_set"] = True
+            raw_ex = item_dict.get("exclude_keywords")
+            if raw_ex is not None and not isinstance(raw_ex, (list, str)):
+                raise ValueError("monitor_organize_tasks.exclude_keywords 必须为字符串或字符串数组")
+            out_ov["exclude_keywords"] = _ep_seq_mod.normalize_exclude_keywords(raw_ex)
+        if "tmdb_season_skip_unmatched" in item_dict:
+            out_ov["skip_set"] = True
+            raw_skip = item_dict.get("tmdb_season_skip_unmatched")
+            if raw_skip is None:
+                out_ov["tmdb_season_skip_unmatched"] = False
+            elif not isinstance(raw_skip, bool):
+                raise ValueError("monitor_organize_tasks.tmdb_season_skip_unmatched 必须为布尔值")
+            else:
+                out_ov["tmdb_season_skip_unmatched"] = raw_skip
+        return out_ov
+
     existing_org_tasks = {t.name: t for t in db.scalars(select(MonitorOrganizeTask)).all()}
     for item in config.get("monitor_organize_tasks") or []:
         if not isinstance(item, dict) or not str(item.get("name") or "").strip():
@@ -813,6 +941,7 @@ def import_declarative_config(
         name = str(item["name"]).strip()
         src_name = str(item.get("source_name") or "").strip()
         src_obj = src_by_name.get(src_name)
+        parsed_ov = _parse_task_filter_overrides_from_backup(item)
         if name in existing_org_tasks:
             row = existing_org_tasks[name]
             target_root = str(item.get("target_root") or row.target_root or "")
@@ -845,6 +974,15 @@ def import_declarative_config(
                 else row.redundant_config
             )
             post_json = item.get("post_actions_json")
+            cur_ov = _sys_settings_mod.get_task_filter_overrides(db, int(row.id))
+            ov_changed = (
+                (parsed_ov["policy_set"] and cur_ov["variety_extra_policy"] != parsed_ov["policy"])
+                or (parsed_ov["exclude_set"] and cur_ov["exclude_keywords"] != parsed_ov["exclude_keywords"])
+                or (
+                    parsed_ov["skip_set"]
+                    and bool(cur_ov["tmdb_season_skip_unmatched"]) != bool(parsed_ov["tmdb_season_skip_unmatched"])
+                )
+            )
             changed = (
                 row.target_root != target_root
                 or row.mode != str(item.get("mode") or row.mode)
@@ -853,6 +991,7 @@ def import_declarative_config(
                 or bool(row.enabled) != bool(item.get("enabled", True))
                 or row.post_actions_json != post_json
                 or ("redundant_config" in item and row.redundant_config != validated_rc)
+                or ov_changed
             )
             if changed:
                 diff["monitor_organize_tasks"]["update"] += 1
@@ -875,6 +1014,17 @@ def import_declarative_config(
                     row.enabled = bool(item.get("enabled", True))
                     if src_obj is not None:
                         row.source_id = int(src_obj.id)
+                    if ov_changed:
+                        _sys_settings_mod.set_task_variety_extra_override(
+                            db,
+                            int(row.id),
+                            policy=parsed_ov["policy"],
+                            policy_set=parsed_ov["policy_set"],
+                            exclude_keywords=parsed_ov["exclude_keywords"],
+                            exclude_keywords_set=parsed_ov["exclude_set"],
+                            tmdb_season_skip_unmatched=parsed_ov["tmdb_season_skip_unmatched"],
+                            tmdb_season_skip_unmatched_set=parsed_ov["skip_set"],
+                        )
             else:
                 diff["monitor_organize_tasks"]["unchanged"] += 1
         else:
@@ -901,27 +1051,38 @@ def import_declarative_config(
                 continue
             diff["monitor_organize_tasks"]["create"] += 1
             if not dry_run and src_obj is not None:
-                db.add(
-                    MonitorOrganizeTask(
-                        name=name,
-                        source_id=int(src_obj.id),
-                        target_root=new_target_root,
-                        mode=str(item.get("mode") or "dry_run"),
-                        action_type=str(item.get("action_type") or "move"),
-                        media_type=str(item.get("media_type") or "auto"),
-                        dir_layout=str(item.get("dir_layout") or "auto"),
-                        conflict_policy=str(item.get("conflict_policy") or "skip"),
-                        use_tmdb=bool(item.get("use_tmdb", True)),
-                        ai_enabled=bool(item.get("ai_enabled", True)),
-                        period_tag=bool(item.get("period_tag", True)),
-                        clean_empty_dirs=bool(item.get("clean_empty_dirs", False)),
-                        dedupe_policy=str(item.get("dedupe_policy") or "off"),
-                        move_sidecars=bool(item.get("move_sidecars", False)),
-                        post_actions_json=item.get("post_actions_json"),
-                        redundant_config=validated_new_rc,
-                        enabled=bool(item.get("enabled", True)),
-                    )
+                new_task = MonitorOrganizeTask(
+                    name=name,
+                    source_id=int(src_obj.id),
+                    target_root=new_target_root,
+                    mode=str(item.get("mode") or "dry_run"),
+                    action_type=str(item.get("action_type") or "move"),
+                    media_type=str(item.get("media_type") or "auto"),
+                    dir_layout=str(item.get("dir_layout") or "auto"),
+                    conflict_policy=str(item.get("conflict_policy") or "skip"),
+                    use_tmdb=bool(item.get("use_tmdb", True)),
+                    ai_enabled=bool(item.get("ai_enabled", True)),
+                    period_tag=bool(item.get("period_tag", True)),
+                    clean_empty_dirs=bool(item.get("clean_empty_dirs", False)),
+                    dedupe_policy=str(item.get("dedupe_policy") or "off"),
+                    move_sidecars=bool(item.get("move_sidecars", False)),
+                    post_actions_json=item.get("post_actions_json"),
+                    redundant_config=validated_new_rc,
+                    enabled=bool(item.get("enabled", True)),
                 )
+                db.add(new_task)
+                db.flush()
+                if parsed_ov["policy_set"] or parsed_ov["exclude_set"] or parsed_ov["skip_set"]:
+                    _sys_settings_mod.set_task_variety_extra_override(
+                        db,
+                        int(new_task.id),
+                        policy=parsed_ov["policy"],
+                        policy_set=parsed_ov["policy_set"],
+                        exclude_keywords=parsed_ov["exclude_keywords"],
+                        exclude_keywords_set=parsed_ov["exclude_set"],
+                        tmdb_season_skip_unmatched=parsed_ov["tmdb_season_skip_unmatched"],
+                        tmdb_season_skip_unmatched_set=parsed_ov["skip_set"],
+                    )
 
     # 5. R2-97: 分类规则（按 (media_type, name) 幂等合并）
     existing_rules = {(r.media_type, r.name): r for r in db.scalars(select(CategoryRule)).all()}
@@ -1121,11 +1282,23 @@ def import_declarative_config(
                 task_scheduler_manager.reload()
             except Exception as exc:
                 logger.debug("config_import post-hook monitor reload skipped err=%s", exc)
+        if accel_config_changed:
+            try:
+                from app.services import core_client
+                from app.services.playback_sync import notify_playback_sync
+
+                # 单进程（inprocess）下 notify_playback_sync(accel_only=True) 故意短路不刷新本地缓存，
+                # 故先走 core_client 失效本地再保留兼容通知；双进程与 CORE_BASE_URL 外部模式仅发 1 次 HTTP 推送。
+                if core_client.get_core_mode() == "inprocess":
+                    core_client.notify_core_sync(accel_only=True)
+                notify_playback_sync(accel_only=True)
+            except Exception as exc:
+                logger.debug("config_import post-hook playback_accel sync skipped err=%s", exc)
         if dl302_changed:
             try:
                 from app.services.playback_sync import notify_playback_sync
 
-                notify_playback_sync(clear_dl2_cache=True)
+                notify_playback_sync(reload_reverse_proxy=dl302_proxy_changed, clear_dl2_cache=True)
             except Exception as exc:
                 logger.debug("config_import post-hook playback sync skipped err=%s", exc)
     return {

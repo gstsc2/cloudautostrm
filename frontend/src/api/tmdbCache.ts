@@ -1,8 +1,8 @@
 import { http } from '@/api/http'
 import type { TMDBCacheItem, TMDBCacheListOut, TMDBCacheSchedulerSetting, TMDBCacheStatus } from '@/types/tmdbCache'
 
-export async function fetchTMDBCacheScheduler() {
-  const response = await http.get<TMDBCacheSchedulerSetting>('/tmdb/cache/scheduler')
+export async function fetchTMDBCacheScheduler(signal?: AbortSignal) {
+  const response = await http.get<TMDBCacheSchedulerSetting>('/tmdb/cache/scheduler', { signal })
   return response.data
 }
 
@@ -21,15 +21,18 @@ export async function fetchTMDBCacheItem(params: { media_type: string; tmdb_id: 
   return response.data
 }
 
-export async function fetchTMDBCacheList(params: {
-  page: number
-  page_size: number
-  media_type?: string
-  q?: string
-  status?: string
-  expired_only?: boolean
-}) {
-  const response = await http.get<TMDBCacheListOut>('/tmdb/cache/list', { params })
+export async function fetchTMDBCacheList(
+  params: {
+    page: number
+    page_size: number
+    media_type?: string
+    q?: string
+    status?: string
+    expired_only?: boolean
+  },
+  signal?: AbortSignal,
+) {
+  const response = await http.get<TMDBCacheListOut>('/tmdb/cache/list', { params, signal })
   return response.data
 }
 

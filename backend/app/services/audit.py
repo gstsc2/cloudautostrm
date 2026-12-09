@@ -170,6 +170,7 @@ AUDIT_ACTIONS: dict[str, tuple[str, str]] = {
     "dl302.strm.platform_migrate.pause": ("dl302", "暂停跨平台 STRM/元数据迁移"),
     "dl302.strm.platform_migrate.rollback": ("dl302", "回滚跨平台 STRM 改写备份"),
     "playback.first_play_config.update": ("dl302", "更新首播秒开与 MediaInfo 预探测配置"),
+    "playback.accel_config.update": ("dl302", "更新播放片头加速配置"),
     "playback.stream_cache.clear": ("dl302", "清空播放片头与内存范围缓存"),
     # STRM 刮削
     "strm_scrape.item.lock": ("task", "切换刮削条目锁定状态"),

@@ -443,6 +443,11 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
         "为防止配置读取失败导致鉴权绕过，本次请求已按安全失败策略拒绝，请稍后重试。",
         retryable=True,
     ),
+    "CORE_ENGINE_UNAVAILABLE": _entry(
+        "未检测到 cloudautostrm-core 播放与 CAS 核心边车服务",
+        "请使用包含完整核心引擎的官方镜像，或接入符合 CORE_PROTOCOL 契约的边车服务并配置 CORE_BASE_URL。",
+        retryable=True,
+    ),
     "DL2_QUARK_TV_REQUIRED": _entry(
         "夸克 TV API / 转码多码率需要 TV 凭据",
         "请先为该夸克账号补充 TV 扫码登录（含 refresh_token 与 device_id），或切换为自动/网页模式。",

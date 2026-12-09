@@ -1634,7 +1634,8 @@ class QuarkAdapter(BaseCloudDriveAdapter):
             "uc_param_str": "",
         }
         response = self._send_request("GET", url, params=querystring).json()
-        return ((response or {}).get("data") or {}).get("list") or []
+        raw_items = ((response or {}).get("data") or {}).get("list") or []
+        return [self._normalize_item_file_name(item) for item in raw_items]
 
     def recycle_restore(self, record_list: List[str]) -> Dict:
         """D-2: 从夸克回收站还原文件（真实端点为 /1/clouddrive/file/recycle/recover，返回异步 task_id 并短轮询等待完成）。"""

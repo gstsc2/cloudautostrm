@@ -67,14 +67,14 @@ def _tool_scrape_strm_nfo(db: Session, _current: CurrentUser, args: dict[str, An
     return {"ok": False, "error": f"不支持的 action: {action}（可选 status / refresh_index / run）"}
 
 def _tool_check_strm_and_emby_health(db: Session, _current: CurrentUser, _args: dict[str, Any]) -> dict[str, Any]:
-    from app.services import dl2_redirect, dl302_strm, emby_drift, native_cas, strm_health, three_way_reconcile
+    from app.services import core_client, dl302_strm, emby_drift, strm_health, three_way_reconcile
 
     hc = strm_health.run_strm_health_check(db, auto_heal=False)
     reconcile = dl302_strm.reconcile_orphan_strm_files(db, dry_run=True, trigger="ai_agent")
     three_way = three_way_reconcile.build_three_way_reconcile(db, sample_limit=20)
     drift = emby_drift.build_emby_drift_report(db)
-    dl2_stats = dl2_redirect.dl2_stats.snapshot()
-    cas_stats = native_cas.get_native_cas_engine_stats()
+    dl2_stats = core_client.fetch_core_stats(timeout=1.5)
+    cas_stats = core_client.get_cas_engine_stats()
     return {
         "ok": True,
         "strm_health": {

@@ -12,6 +12,7 @@ from typing import Any
 import requests
 from sqlalchemy import func, select
 
+from app.core.internal_token import build_internal_auth_headers
 from app.core.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -40,8 +41,24 @@ def is_control_with_split_playback() -> bool:
 
 
 def get_playback_internal_url() -> str:
-    raw = str(os.getenv("PLAYBACK_INTERNAL_URL") or getattr(settings, "playback_internal_url", "http://127.0.0.1:8001") or "http://127.0.0.1:8001").strip()
+    raw = (
+        str(os.getenv("CORE_BASE_URL") or "").strip()
+        or str(os.getenv("PLAYBACK_INTERNAL_URL") or "").strip()
+        or str(getattr(settings, "playback_internal_url", "http://127.0.0.1:8001") or "http://127.0.0.1:8001").strip()
+    )
     return raw.rstrip("/")
+
+
+def _is_external_playback_sync() -> bool:
+    """判定当前是否经外部回环 HTTP 同步至核心边车（双进程控制面或显式配置 CORE_BASE_URL）。"""
+    return is_control_with_split_playback() or bool(str(os.getenv("CORE_BASE_URL") or "").strip())
+
+
+def _is_local_core_available_lazy() -> bool:
+    """延迟查询本进程是否存在可用本地核心（严禁模块顶层循环导入 core_client）。"""
+    from app.services import core_client
+
+    return core_client.is_local_core_available()
 
 
 def apply_local_playback_invalidation(
@@ -203,6 +220,11 @@ def apply_local_playback_invalidation(
             rp_reloaded = True
         except Exception as exc:
             logger.warning("playback reverse proxy reload failed: %s", exc)
+    # B-M3: 主动热同步后立即刷新本地 watcher 指纹，彻底消除 5s 后二次重载 :8097 与误清 dl2_link_cache
+    try:
+        playback_state_watcher.refresh_local_stamps()
+    except Exception as stamp_exc:
+        logger.debug("playback refresh_local_stamps skipped: %s", stamp_exc)
     return {
         "ok": True,
         "role": get_app_role(),
@@ -227,6 +249,7 @@ def notify_playback_sync(
     return_detail: bool = False,
 ) -> bool | dict[str, Any]:
     """控制面写配置/改账号后通知播放面热失效（单进程模式直接本地执行，双进程模式走单次合并回环推送）。"""
+    external_sync = _is_external_playback_sync()
     if clear_head_cache and not (
         reload_reverse_proxy
         or clear_dl2_cache
@@ -237,7 +260,11 @@ def notify_playback_sync(
         or invalidate_accounts
         or accounts
     ):
-        if not is_control_with_split_playback():
+        if not external_sync:
+            if not _is_local_core_available_lazy():
+                if return_detail:
+                    return {"ok": False, "skipped": True, "reason": "CORE_ENGINE_UNAVAILABLE"}
+                return False
             local_res = apply_local_playback_invalidation(clear_head_cache=True)
             return local_res if return_detail else True
         url = f"{get_playback_internal_url()}/api/dl2/internal/sync"
@@ -245,6 +272,7 @@ def notify_playback_sync(
             resp = requests.post(
                 url,
                 json={"clear_head_cache": True},
+                headers=build_internal_auth_headers(),
                 timeout=(0.6, 3.0),
                 proxies={"http": None, "https": None},
             )
@@ -262,14 +290,15 @@ def notify_playback_sync(
             return False
 
     if accel_only:
-        # R3-3: 单进程模式下 save_accel_config 已刷新进程缓存，严禁反向清空；双进程仅轻量通知 :8001 失效 accel 缓存
-        if not is_control_with_split_playback():
+        # R3-3: 单进程模式下 save_accel_config 已刷新进程缓存，严禁反向清空；双进程/CORE_BASE_URL 仅轻量通知远端失效 accel 缓存
+        if not external_sync:
             return True
         url = f"{get_playback_internal_url()}/api/dl2/internal/sync"
         try:
             resp = requests.post(
                 url,
                 json={"accel_only": True},
+                headers=build_internal_auth_headers(),
                 timeout=(0.6, 1.5),
                 proxies={"http": None, "https": None},
             )
@@ -292,7 +321,11 @@ def notify_playback_sync(
         except Exception as edge_exc:
             logger.debug("edge webhook notify_playback_sync skipped err=%s", edge_exc)
 
-    if not is_control_with_split_playback():
+    if not external_sync:
+        if not _is_local_core_available_lazy():
+            if return_detail:
+                return {"ok": False, "skipped": True, "reason": "CORE_ENGINE_UNAVAILABLE"}
+            return False
         res_local = apply_local_playback_invalidation(
             reload_reverse_proxy=reload_reverse_proxy,
             clear_dl2_cache=clear_dl2_cache,
@@ -307,10 +340,11 @@ def notify_playback_sync(
         )
         return res_local if return_detail else True
 
-    # 本地也顺手清理策略缓存，保持控制面读一致性
-    from app.services import dl2_redirect
+    # 本地也顺手清理策略缓存（仅当本地核心模块存在时，避免纯 Shell 物理移除 dl2_redirect 后 ImportError）
+    if _is_local_core_available_lazy():
+        from app.services import dl2_redirect
 
-    dl2_redirect.invalidate_dl2_routing_policy_cache()
+        dl2_redirect.invalidate_dl2_routing_policy_cache()
 
     url = f"{get_playback_internal_url()}/api/dl2/internal/sync"
     payload: dict[str, Any] = {
@@ -325,9 +359,15 @@ def notify_playback_sync(
         "invalidate_accounts": bool(invalidate_accounts),
         "accounts": list(accounts) if accounts else None,
     }
-    read_timeout = 6.0 if reload_reverse_proxy else 1.5
+    read_timeout = 15.0 if reload_reverse_proxy else 1.5
     try:
-        resp = requests.post(url, json=payload, timeout=(0.6, read_timeout), proxies={"http": None, "https": None})
+        resp = requests.post(
+            url,
+            json=payload,
+            headers=build_internal_auth_headers(),
+            timeout=(0.6, read_timeout),
+            proxies={"http": None, "https": None},
+        )
         ok = 200 <= resp.status_code < 300
         if return_detail:
             data = resp.json() if (ok and resp.content) else {}
@@ -347,7 +387,12 @@ def probe_playback_process(*, timeout: float = 2.0) -> dict[str, Any]:
     t0 = time.monotonic()
     url = f"{get_playback_internal_url()}/api/dl2/internal/health"
     try:
-        resp = requests.get(url, timeout=(min(1.0, timeout), timeout), proxies={"http": None, "https": None})
+        resp = requests.get(
+            url,
+            headers=build_internal_auth_headers(),
+            timeout=(min(1.0, timeout), timeout),
+            proxies={"http": None, "https": None},
+        )
         latency_ms = int((time.monotonic() - t0) * 1000)
         if resp.status_code != 200:
             return {
@@ -387,8 +432,10 @@ def probe_playback_process(*, timeout: float = 2.0) -> dict[str, Any]:
 
 
 def fetch_playback_stats_snapshot(*, timeout: float = 1.5) -> dict[str, Any]:
-    """聚合当前播放进程的 302/流式反代/负缓存运行时指标（双进程模式自动从 :8001 回环拉取，拒绝伪绿）。"""
-    if not is_control_with_split_playback():
+    """聚合当前播放进程的 302/流式反代/负缓存运行时指标（双进程/CORE_BASE_URL 自动回环拉取，absent 态零崩溃）。"""
+    if not _is_external_playback_sync():
+        if not _is_local_core_available_lazy():
+            return {"source": "absent", "available": False}
         from app.services.dl2_playback_probe import build_internal_playback_stats_snapshot
 
         snap = build_internal_playback_stats_snapshot()
@@ -396,7 +443,12 @@ def fetch_playback_stats_snapshot(*, timeout: float = 1.5) -> dict[str, Any]:
 
     url = f"{get_playback_internal_url()}/api/dl2/internal/stats"
     try:
-        resp = requests.get(url, timeout=(min(0.8, timeout), timeout), proxies={"http": None, "https": None})
+        resp = requests.get(
+            url,
+            headers=build_internal_auth_headers(),
+            timeout=(min(0.8, timeout), timeout),
+            proxies={"http": None, "https": None},
+        )
         if resp.status_code != 200:
             return {"source": "unreachable", "error": f"HTTP {resp.status_code}"}
         data = resp.json() if resp.content else {}
@@ -424,9 +476,11 @@ def _empty_runtime_overlay() -> dict[str, Any]:
 
 
 def get_playback_account_runtime_overlay(account_id: int) -> dict[str, Any]:
-    """M-11: 读取单账号真实 302 路由冷却与日配额计数（双进程控制面 :8000 自动读 :8001 3s 缓存快照，消除伪 0）。"""
+    """M-11: 读取单账号真实 302 路由冷却与日配额计数（双进程/CORE_BASE_URL 自动读远端 3s 缓存快照，absent 态返回 {}）。"""
     aid = int(account_id or 0)
-    if not is_control_with_split_playback():
+    if not _is_external_playback_sync():
+        if not _is_local_core_available_lazy():
+            return {}
         from app.services.dl2_redirect_parts.router import dl2_account_router
 
         return dl2_account_router.get_account_runtime_overlay(aid)
@@ -474,6 +528,7 @@ class PlaybackStateWatcher:
         self._thread: threading.Thread | None = None
         self._initialized: bool = False
         self._last_dl302_ts: str = ""
+        self._last_dl_opt_sig: str = ""
         self._last_accel_sig: str = ""
         self._last_accounts_sig: str = ""
         # v2.54.0: 按账号细粒度指纹 {account_id: (name, drive_type, enabled, priority, cred_sig)}
@@ -483,30 +538,43 @@ class PlaybackStateWatcher:
         self._last_rp_heal_at: float = 0.0
         self._rp_heal_attempts: int = 0
 
-    def _read_db_stamps(self) -> tuple[str, dict[int, tuple[str, str, int, int, str]], str]:
-        """v2.54.0: 分账号内容指纹（排除探活 updated_at 抖动），单号刷新令牌仅精准失效该号，彻底消灭 50 号全库雪崩。"""
+    def _read_db_stamps(self) -> tuple[str, dict[int, tuple[str, str, int, int, str]], str, str]:
+        """v2.54.0 / B-M3: 拆分 proxy_sig（仅反代相关）与 dl_opt_sig（其余选项）及分账号内容指纹，避免非反代改动踢断 :8097。"""
         from sqlalchemy.exc import OperationalError
         from app.db.session import SessionLocal, is_lock_error
         from app.models.dl302_setting import DL302Setting
         from app.models.drive_account import DriveAccount
         from app.models.system_config import SystemConfig
-        from app.services.playback_accel import ACCEL_CONFIG_KEY
+        from app.services.dl302_settings import (
+            DL302_INTRANET_CIDRS_KEY,
+            DL302_STRM_ROOT_DIR_KEY,
+            parse_dl302_config_kv,
+        )
+        from app.services.playback_config import ACCEL_CONFIG_KEY
 
+        proxy_kv_keys = {DL302_INTRANET_CIDRS_KEY, DL302_STRM_ROOT_DIR_KEY}
         for attempt in range(4):
             try:
                 with SessionLocal() as db:
                     dl_rows = db.execute(
                         select(
                             DL302Setting.id,
-                            DL302Setting.updated_at,
                             DL302Setting.config_kv,
                             DL302Setting.proxy_targets_json,
                         ).order_by(DL302Setting.id.asc())
                     ).all()
-                    dl_hash = hashlib.sha1()
+                    proxy_hash = hashlib.sha1()
+                    opt_hash = hashlib.sha1()
                     for row in dl_rows:
-                        dl_hash.update(f"{row[0]}|{row[1] or ''}|{row[2] or ''}|{row[3] or ''}\n".encode("utf-8", errors="ignore"))
-                    dl_sig = f"{len(dl_rows)}:{dl_hash.hexdigest()[:16]}"
+                        kv_map = parse_dl302_config_kv(row[1])
+                        proxy_kv_part = "|".join(f"{k}={kv_map.get(k, '')}" for k in sorted(proxy_kv_keys))
+                        opt_kv_part = "|".join(
+                            f"{k}={v}" for k, v in sorted(kv_map.items()) if k not in proxy_kv_keys
+                        )
+                        proxy_hash.update(f"{row[0]}|{proxy_kv_part}|{row[2] or ''}\n".encode("utf-8", errors="ignore"))
+                        opt_hash.update(f"{row[0]}|{opt_kv_part}\n".encode("utf-8", errors="ignore"))
+                    proxy_sig = f"{len(dl_rows)}:{proxy_hash.hexdigest()[:16]}"
+                    dl_opt_sig = f"{len(dl_rows)}:{opt_hash.hexdigest()[:16]}"
 
                     # R3-3: 独立跟踪 playback_accel_config 指纹，不混入 dl_sig，避免修改片头加速误重启 :8097 与清空全量 302 缓存
                     accel_row = db.execute(
@@ -559,14 +627,33 @@ class PlaybackStateWatcher:
                             stable_parts.append(f"raw:{len(cfg_raw)}")
                         stable_sig = hashlib.sha1("|".join(stable_parts).encode("utf-8", errors="ignore")).hexdigest()[:12]
                         acc_map[aid] = (name_s, dt_s, en_i, prio_i, cred_sig, stable_sig)
-                    return dl_sig, acc_map, accel_sig
+                    return proxy_sig, acc_map, accel_sig, dl_opt_sig
             except OperationalError as exc:
                 if is_lock_error(exc) and attempt < 3:
                     if self._stop_event.wait(0.25 * (2 ** attempt)):
                         raise
                     continue
                 raise
-        return "", {}, ""
+        return "", {}, "", ""
+
+    def refresh_local_stamps(self) -> None:
+        """B-M3: 在主动热同步完成后刷新本地缓存指纹，避免 5s 轮询触发重复重载与误清缓存。"""
+        stamps = self._read_db_stamps()
+        if len(stamps) >= 4:
+            proxy_sig, acc_map, accel_sig, dl_opt_sig = stamps[0], stamps[1], stamps[2], stamps[3]
+        elif len(stamps) == 3:
+            proxy_sig, acc_map, accel_sig = stamps[0], stamps[1], stamps[2]
+            dl_opt_sig = self._last_dl_opt_sig
+        else:
+            proxy_sig, acc_map = stamps[0], stamps[1]
+            accel_sig = self._last_accel_sig
+            dl_opt_sig = self._last_dl_opt_sig
+        self._last_dl302_ts = proxy_sig
+        self._last_dl_opt_sig = dl_opt_sig
+        self._last_accel_sig = accel_sig
+        self._last_account_map = dict(acc_map)
+        self._last_accounts_sig = f"{len(acc_map)}:{hashlib.sha1(repr(sorted(acc_map.items())).encode('utf-8', errors='ignore')).hexdigest()[:16]}"
+        self._initialized = True
 
     def _maybe_heal_reverse_proxy(self) -> None:
         """R3-4: 仅在无运行中监听（running=False）且为冷启/读库暂态错误时指数退避自愈，绝不踢断健康端口在播流与 WS。"""
@@ -600,17 +687,23 @@ class PlaybackStateWatcher:
             logger.warning("playback watcher reverse_proxy auto-heal failed: %s", exc)
 
     def poll_once(self) -> dict[str, bool]:
-        """v2.54.0: 按账号精准差分失效；仅全局 DL302 配置变更时才清全库直链缓存；accel 变更仅轻失效片头加速配置。"""
+        """v2.54.0 / B-M3: 精准拆分 proxy_sig（重载 :8097）、dl_opt_sig（仅刷路由策略）、accel_sig 与单账号指纹。"""
         stamps = self._read_db_stamps()
-        if len(stamps) == 3:
-            dl_ts, acc_map, accel_sig = stamps
+        is_4tuple = len(stamps) >= 4
+        if is_4tuple:
+            proxy_sig, acc_map, accel_sig, dl_opt_sig = stamps[0], stamps[1], stamps[2], stamps[3]
+        elif len(stamps) == 3:
+            proxy_sig, acc_map, accel_sig = stamps[0], stamps[1], stamps[2]
+            dl_opt_sig = self._last_dl_opt_sig
         else:
-            dl_ts, acc_map = stamps  # 兼容历史单测 2-tuple monkeypatch
+            proxy_sig, acc_map = stamps[0], stamps[1]  # 兼容历史单测 2-tuple monkeypatch
             accel_sig = self._last_accel_sig
+            dl_opt_sig = self._last_dl_opt_sig
         self._last_poll_at = time.time()
         acc_sig = f"{len(acc_map)}:{hashlib.sha1(repr(sorted(acc_map.items())).encode('utf-8', errors='ignore')).hexdigest()[:16]}"
         if not self._initialized:
-            self._last_dl302_ts = dl_ts
+            self._last_dl302_ts = proxy_sig
+            self._last_dl_opt_sig = dl_opt_sig
             self._last_accel_sig = accel_sig
             self._last_accounts_sig = acc_sig
             self._last_account_map = dict(acc_map)
@@ -618,7 +711,9 @@ class PlaybackStateWatcher:
             self._maybe_heal_reverse_proxy()
             return {"dl_changed": False, "acc_changed": False}
 
-        dl_changed = dl_ts != self._last_dl302_ts
+        proxy_changed = proxy_sig != self._last_dl302_ts
+        dl_opt_changed = (dl_opt_sig != self._last_dl_opt_sig) if is_4tuple else proxy_changed
+        dl_changed = bool(proxy_changed or dl_opt_changed)
         accel_changed = accel_sig != self._last_accel_sig
         changed_ids: list[tuple[int, str, str, str | None, bool, bool]] = []
         all_ids = set(self._last_account_map.keys()) | set(acc_map.keys())
@@ -640,13 +735,20 @@ class PlaybackStateWatcher:
             changed_ids.append((aid, ref[1], ref[0], old_name, evict_links, is_deleted))
 
         acc_changed = bool(changed_ids)
-        if dl_changed:
-            logger.info("playback watcher detected global dl302 config change, refreshing caches")
+        if proxy_changed:
+            logger.info("playback watcher detected reverse-proxy dl302 config change, reloading :8097")
             self._rp_heal_attempts = 0
             self._last_rp_heal_at = 0.0
             apply_local_playback_invalidation(
                 reload_reverse_proxy=True,
-                clear_dl2_cache=True,
+                clear_dl2_cache=bool(dl_opt_changed),
+            )
+            self._sync_count += 1
+        elif dl_opt_changed:
+            logger.info("playback watcher detected non-proxy dl302 option change, invalidating routing cache only")
+            apply_local_playback_invalidation(
+                reload_reverse_proxy=False,
+                clear_dl2_cache=False,
             )
             self._sync_count += 1
         else:
@@ -675,7 +777,8 @@ class PlaybackStateWatcher:
                     )
                 self._sync_count += 1
             self._maybe_heal_reverse_proxy()
-        self._last_dl302_ts = dl_ts
+        self._last_dl302_ts = proxy_sig
+        self._last_dl_opt_sig = dl_opt_sig
         self._last_accel_sig = accel_sig
         self._last_accounts_sig = acc_sig
         self._last_account_map = dict(acc_map)

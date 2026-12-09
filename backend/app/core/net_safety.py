@@ -860,6 +860,8 @@ def _is_trusted_proxy(peer_ip: str) -> bool:
     except ValueError as exc:
         logger.debug("invalid peer_ip=%s: %s", peer_ip, exc)
         return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
     return any(addr in net for net in _trusted_proxy_networks())
 
 

@@ -22,6 +22,8 @@ export interface SharePreviewContext {
   variety_episode_mode?: string | null
   variety_extra_policy?: string | null
   custom_naming_template_id?: string | null
+  exclude_keywords?: string[] | string | null
+  tmdb_season_skip_unmatched?: boolean
   allow_archives?: boolean
 }
 
@@ -253,6 +255,8 @@ function buildParams(overrides: Record<string, any> = {}) {
     variety_episode_mode: ctx.variety_episode_mode || undefined,
     variety_extra_policy: ctx.variety_extra_policy || undefined,
     custom_naming_template_id: ctx.custom_naming_template_id || undefined,
+    exclude_keywords: ctx.exclude_keywords ?? undefined,
+    tmdb_season_skip_unmatched: Boolean(ctx.tmdb_season_skip_unmatched),
     allow_archives: Boolean(ctx.allow_archives),
     ...overrides,
   }

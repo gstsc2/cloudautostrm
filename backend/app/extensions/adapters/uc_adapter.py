@@ -1301,7 +1301,8 @@ class UCAdapter(BaseCloudDriveAdapter):
         params = {"_page": page, "_size": size, "pr": "UCBrowser", "fr": "pc"}
         response = self._send_request("GET", url, params=params)
         data = self._safe_json(response)
-        return ((data or {}).get("data") or {}).get("list") or []
+        raw_items = ((data or {}).get("data") or {}).get("list") or []
+        return [self._normalize_item_file_name(item) for item in raw_items]
 
     def recycle_restore(self, record_list: List[str]) -> Dict:
         """D-2: 从 UC 网盘回收站还原文件（端点与夸克一致为 /1/clouddrive/file/recycle/recover）。"""

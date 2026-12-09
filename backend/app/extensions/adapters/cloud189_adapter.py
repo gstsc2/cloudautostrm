@@ -3830,6 +3830,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             chk = self._open_batch_check_task("CLEAR_RECYCLE", task_id)
             status = chk.get("taskStatus")
             if status in (4, "4", 2, "2"):
+                self._raise_if_batch_failed(chk, "CLEAR_RECYCLE")
                 succeeded = chk.get("successedCount")
                 try:
                     return int(succeeded) if succeeded is not None else len(task_infos)

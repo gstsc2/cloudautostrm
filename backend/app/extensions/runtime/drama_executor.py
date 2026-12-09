@@ -1403,6 +1403,60 @@ class DramaTaskExecutor:
         fids = {str(x).strip() for x in raw if str(x or "").strip()}
         return fids or None
 
+    def _task_exclude_keywords(self) -> list[str]:
+        from app.services.monitor_organize.episode_seq import normalize_exclude_keywords
+
+        if "exclude_keywords" in self.task_data and self.task_data.get("exclude_keywords") is not None:
+            return normalize_exclude_keywords(self.task_data.get("exclude_keywords"))
+        extra = self.task_data.get("extra") if isinstance(self.task_data.get("extra"), dict) else {}
+        return normalize_exclude_keywords(extra.get("exclude_keywords"))
+
+    def _task_tmdb_season_skip_unmatched(self) -> bool:
+        raw_top = self.task_data.get("tmdb_season_skip_unmatched")
+        if isinstance(raw_top, bool):
+            return raw_top
+        extra = self.task_data.get("extra") if isinstance(self.task_data.get("extra"), dict) else {}
+        raw_extra = extra.get("tmdb_season_skip_unmatched")
+        return raw_extra if isinstance(raw_extra, bool) else False
+
+    def _should_skip_tmdb_season_unmatched(
+        self,
+        file_name: str,
+        *,
+        parent_dir: str = "",
+        variety_episode_mode: str | None = None,
+        tmdb_media_type: str | None = None,
+        tv_seasons_full: list[dict[str, Any]] | None = None,
+        tmdb_title: str = "",
+    ) -> bool:
+        """v2.60.4: 仅当 tmdb_season 模式 + 上游非空季集表 + 0 候选未匹配时返回 True；
+        有候选的 ambiguous/needs_confirm 正片与上游空数据均返回 False（绝不误扔正片）。"""
+        if not self._task_tmdb_season_skip_unmatched():
+            return False
+        eff_mode = str(variety_episode_mode or self.task_data.get("variety_episode_mode") or "").strip().lower()
+        if eff_mode != "tmdb_season":
+            return False
+        mt = str(tmdb_media_type or self.task_data.get("tmdb_media_type") or "").strip().lower()
+        if mt == "movie":
+            return False
+        seasons_full = tv_seasons_full if tv_seasons_full is not None else self.task_data.get("tmdb_tv_seasons_full")
+        if not isinstance(seasons_full, list) or not seasons_full:
+            return False
+        from app.services.monitor_organize.tmdb_season_matcher import TmdbEpisodeIndex, match_file_to_tmdb_episode
+
+        cache_key = (id(seasons_full), str(tmdb_title or "").strip())
+        idx_cache: dict[tuple[int, str], Any] = getattr(self, "_tmdb_season_idx_cache", None) or {}
+        idx_obj = idx_cache.get(cache_key)
+        if idx_obj is None:
+            idx_obj = TmdbEpisodeIndex(seasons_full, show_title=str(tmdb_title or "").strip())
+            idx_cache[cache_key] = idx_obj
+            self._tmdb_season_idx_cache = idx_cache
+        # 上游空数据 Fail-Safe：0 集时绝不跳过
+        if not idx_obj.all_episodes:
+            return False
+        res = match_file_to_tmdb_episode(idx_obj, file_name, parent_dir=parent_dir)
+        return (not res.matched) and (res.season is None or res.episode is None)
+
     def _build_subdir_rename_config(self) -> dict[str, Any]:
         mr = MagicRename(magic_regex=(self.task_data.get("magic_regex") if isinstance(self.task_data.get("magic_regex"), dict) else None))
         mr.set_taskname(str(self.task_data.get("taskname") or ""))
@@ -1556,6 +1610,8 @@ class DramaTaskExecutor:
         sorted_items = natsorted(share_items, key=lambda x: _get_name(x))
         dir_raws: list[dict[str, Any]] = []
         staged_files: list[dict[str, Any]] = []
+        selected_fids = self._selected_fid_set()
+        task_exclude_kws = self._task_exclude_keywords()
 
         for raw in sorted_items:
             name = _get_name(raw)
@@ -1577,6 +1633,14 @@ class DramaTaskExecutor:
                 self._line(f"跳过: 无扩展名文件 {name}")
                 continue
             is_video_or_archive = _is_video_name(name) or (allow_archives and _is_archive_name(name))
+            # v2.60.4: 单独排除关键词（独立于 variety_extra_policy 与 conv_pattern；尊重手动勾选 selected_fids）
+            if selected_fids is None and task_exclude_kws:
+                from app.services.monitor_organize.episode_seq import match_exclude_keyword
+
+                hit_ex_kw = match_exclude_keyword(name, task_exclude_kws)
+                if hit_ex_kw:
+                    self._line(f"跳过: 命中任务排除关键词「{hit_ex_kw}」 {share_dir_name}/{name}")
+                    continue
             if (
                 rename_cfg["variety_extra_policy"] == "exclude"
                 and not rename_cfg["conv_pattern"].strip()
@@ -1592,6 +1656,20 @@ class DramaTaskExecutor:
                 if ex_hit:
                     self._line(f"跳过: 已按同步综艺加更排除策略跳过（命中 {ex_kw}） {share_dir_name}/{name}")
                     continue
+            if (
+                selected_fids is None
+                and _is_video_name(name)
+                and self._should_skip_tmdb_season_unmatched(
+                    name,
+                    parent_dir=str(share_dir_name or self.task_data.get("taskname") or ""),
+                    variety_episode_mode=rename_cfg.get("variety_episode_mode"),
+                    tmdb_media_type=rename_cfg.get("tmdb_media_type"),
+                    tv_seasons_full=rename_cfg.get("tmdb_tv_seasons_full"),
+                    tmdb_title=str(rename_cfg.get("tmdb_series_title") or ""),
+                )
+            ):
+                self._line(f"跳过: TMDB 全季未匹配到任何候选剧集（已开启跳过未匹配） {share_dir_name}/{name}")
+                continue
             target_name = (
                 self._resolve_subdir_target_name(name, cfg=rename_cfg, sibling_names=sibling_video_names)
                 if is_video_or_archive
@@ -1900,6 +1978,7 @@ class DramaTaskExecutor:
         elif disable_guessit_fallback and (not pattern.strip()) and (not replace.strip()):
             self._line("命名策略: 原名转存（全站已关闭 Guessit 兜底重命名开关）")
 
+        task_exclude_kws = self._task_exclude_keywords()
         candidates: list[dict[str, Any]] = []
         for raw in share_files:
             fid = _get_fid(raw)
@@ -1926,6 +2005,14 @@ class DramaTaskExecutor:
                     self._line(f"跳过: 过滤非媒体/归档文件 {origin_name}")
                     continue
                 is_archive = _is_archive_name(origin_name)
+                # v2.60.4: 单独排除关键词（独立于 variety_extra_policy 与 pattern；尊重手动勾选 selected_fids）
+                if selected_fids is None and task_exclude_kws:
+                    from app.services.monitor_organize.episode_seq import match_exclude_keyword
+
+                    hit_ex_kw = match_exclude_keyword(origin_name, task_exclude_kws)
+                    if hit_ex_kw:
+                        self._line(f"跳过: 命中任务排除关键词「{hit_ex_kw}」 {origin_name}")
+                        continue
                 v_extra_pol = str(self.task_data.get("variety_extra_policy") or "").strip().lower()
                 v_extra_kws = self.task_data.get("variety_extra_keywords")
                 if selected_fids is None and v_extra_pol == "exclude" and not pattern.strip():
@@ -1939,6 +2026,20 @@ class DramaTaskExecutor:
                     if ex_hit:
                         self._line(f"跳过: 已按同步综艺加更排除策略跳过（命中 {ex_kw}） {origin_name}")
                         continue
+                if (
+                    selected_fids is None
+                    and _is_video_name(origin_name)
+                    and self._should_skip_tmdb_season_unmatched(
+                        origin_name,
+                        parent_dir=str(self.task_data.get("taskname") or ""),
+                        variety_episode_mode=str(self.task_data.get("variety_episode_mode") or "").strip() or None,
+                        tmdb_media_type=tmdb_media_type,
+                        tv_seasons_full=tmdb_tv_seasons_full,
+                        tmdb_title=str(tmdb_series_title or ""),
+                    )
+                ):
+                    self._line(f"跳过: TMDB 全季未匹配到任何候选剧集（已开启跳过未匹配） {origin_name}")
+                    continue
                 if filter_only_mode:
                     file_name_re = origin_name
                 elif (not disable_guessit_fallback) and (not pattern.strip()) and (not replace.strip()) and bool(tmdb_series_title):

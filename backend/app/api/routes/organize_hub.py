@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, require_permissions
@@ -84,6 +84,8 @@ class ManualOrganizeIn(BaseModel):
     magic_regex_key: str = ""
     variety_mode: Literal["global", "date_seq", "slot", "tmdb_season", "keep_name"] = "global"
     variety_extra_policy: Literal["", "same_season", "season00", "exclude"] = ""
+    exclude_keywords: list[str] | str = ""
+    tmdb_season_skip_unmatched: StrictBool = False
     classify_by_type: bool = False
     classify_by_category: bool = False
     min_file_size_mb: float = Field(default=0.0, ge=0.0, le=102400.0)

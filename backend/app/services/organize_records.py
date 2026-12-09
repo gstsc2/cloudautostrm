@@ -943,6 +943,13 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
     magic_regex_key = str(payload.get("magic_regex_key") or "").strip()
     variety_mode = str(payload.get("variety_mode") or "global").strip().lower()
     variety_extra_policy = str(payload.get("variety_extra_policy") or "").strip().lower()
+    from app.services.monitor_organize import episode_seq as _ep_seq
+
+    exclude_keywords = _ep_seq.normalize_exclude_keywords(payload.get("exclude_keywords"))
+    raw_skip_unmatched = payload.get("tmdb_season_skip_unmatched", False)
+    if not isinstance(raw_skip_unmatched, bool):
+        raise bad_request("VALIDATION_ERROR", "tmdb_season_skip_unmatched 必须为布尔值")
+    tmdb_season_skip_unmatched = raw_skip_unmatched
     classify_by_type = bool(payload.get("classify_by_type", False))
     classify_by_category = bool(payload.get("classify_by_category", False))
     min_file_size_mb = float(payload.get("min_file_size_mb") or 0.0)
@@ -1059,15 +1066,28 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
         cur_idx = len(planned)
         folder_name_map[cur_idx] = plan.folder_name
         eff_category_by_idx[cur_idx] = eff_cat
+        hit_exclude_kw = _ep_seq.match_exclude_keyword(origin_name, exclude_keywords) if exclude_keywords else None
+        if hit_exclude_kw:
+            row_target_dir = parent_dir or "/"
+            row_target_name = origin_name
+            row_target_path = origin_path
+            row_excluded = True
+            row_excluded_reason = f"命中任务排除关键词「{hit_exclude_kw}」跳过"
+        else:
+            row_target_dir = dst_dir
+            row_target_name = plan.file_name
+            row_target_path = dst_path
+            row_excluded = False
+            row_excluded_reason = ""
         planned.append(
             {
                 "fid": str(raw_item.get("fid") or ""),
                 "record_id": str(raw_item.get("record_id") or ""),
                 "origin_name": origin_name,
                 "origin_path": origin_path,
-                "target_dir": dst_dir,
-                "target_name": plan.file_name,
-                "target_path": dst_path,
+                "target_dir": row_target_dir,
+                "target_name": row_target_name,
+                "target_path": row_target_path,
                 "media_type": eff_mt,
                 "title": eff_title,
                 "year": eff_year,
@@ -1075,8 +1095,8 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
                 "orig_episode": orig_ep,
                 "episode": eff_ep,
                 "category": eff_cat,
-                "excluded": False,
-                "excluded_reason": "",
+                "excluded": row_excluded,
+                "excluded_reason": row_excluded_reason,
                 "conflict": False,
                 "conflict_reason": "",
             }
@@ -1123,6 +1143,7 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
             tmdb_id_override=int(tmdb_id_override) if tmdb_id_override not in (None, "") else None,
             plan_warnings=plan_warnings,
             item_overrides_map=item_overrides_map,
+            tmdb_season_skip_unmatched=tmdb_season_skip_unmatched,
         )
 
     # 最终统一碰撞检测（确保综艺/TMDB全季覆写后的路径也做撞名校验）

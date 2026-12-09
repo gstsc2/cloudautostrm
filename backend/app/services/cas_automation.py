@@ -30,10 +30,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request
+from app.core.playback_contract import rel_media_path
 from app.models.drive_account import DriveAccount
-from app.services import native_cas
+from app.services import core_client
 from app.services.account_write_coordinator import find_overlapping_active_writes, normalize_account_key
-from app.services.dl302_cas import extract_account_media_base_paths
+from app.services.dl302_cas import collect_cas_target_files, extract_account_media_base_paths
 from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
 from app.services.system_config_store import TypedConfigStore
 
@@ -169,7 +170,7 @@ def _select_missing_cas_files_with_budget(
 
     返回 `(selected_file_paths, already_has_cas_count, deferred_by_budget_count)`。
     """
-    candidates = native_cas.collect_target_files(
+    candidates = collect_cas_target_files(
         db,
         account_id=int(account_id),
         base_paths=base_paths,
@@ -187,8 +188,8 @@ def _select_missing_cas_files_with_budget(
         fpath = str(item.get("file_path") or "").strip()
         if not fpath:
             continue
-        rel_path = native_cas.rel_media_path(fpath, base_paths)
-        if rel_path and native_cas.has_playable_local_cas_manifest(rel_path, cas_root_dir=cas_root_dir):
+        rel_path = rel_media_path(fpath, base_paths)
+        if rel_path and core_client.has_playable_cas_manifest(rel_path, cas_root_dir=cas_root_dir):
             already_done += 1
             continue
         fsize = max(0, int(item.get("size") or 0))
@@ -215,6 +216,13 @@ def run_cas_automation_for_account(
     force_ignore_quiet: bool = False,
     run_async: bool = True,
 ) -> dict[str, Any]:
+    if core_client.get_core_mode() == "absent":
+        return {
+            "account_id": int(account_id),
+            "submitted": False,
+            "skipped": True,
+            "reason": "CORE_ENGINE_UNAVAILABLE",
+        }
     effective_cfg = dict(cfg) if cfg is not None else load_cas_automation_config(db)
     dl_cfg = load_dl302_config(get_or_create_dl302_setting(db))
     cas_root_dir = str(dl_cfg.get("cas_root_dir") or "").strip()
@@ -246,7 +254,7 @@ def run_cas_automation_for_account(
 
     # P2-2 (M-23): 活跃任务去重——同账号已有 queued/running/paused CAS 任务时拒绝并发重提
     try:
-        recent_tasks = native_cas.list_native_cas_tasks(
+        recent_tasks = core_client.list_cas_tasks(
             drive_type=str(account.drive_type or ""),
             account=str(account.name or ""),
             limit=5,
@@ -319,7 +327,7 @@ def run_cas_automation_for_account(
         if int(x) > 0 and int(x) != int(account_id)
     ] or None
 
-    task = native_cas.submit_native_cas_task(
+    task = core_client.submit_cas_task(
         db,
         account=account,
         base_paths=base_paths,
@@ -352,6 +360,9 @@ def run_cas_auto_reconcile(
     run_async: bool = True,
 ) -> dict[str, Any]:
     """模式 B（夜间低峰定时补漏）与手动「立即执行一次」统一入口。"""
+    if core_client.get_core_mode() == "absent":
+        return {"ok": True, "skipped": True, "reason": "CORE_ENGINE_UNAVAILABLE", "results": []}
+
     from app.db.session import SessionLocal
     from app.services import operation_logs
     from app.services.task_heartbeat import start_task
@@ -559,6 +570,8 @@ def enqueue_cas_auto_paths_from_pipeline(
     db: Session | None = None,
 ) -> dict[str, Any]:
     """PostIngestPipeline Stage 5 调用入口：消费同账号待处理 CAS 路径并保留四道护栏与遇忙退避。"""
+    if core_client.get_core_mode() == "absent":
+        return {"submitted": False, "skipped": True, "reason": "CORE_ENGINE_UNAVAILABLE"}
     aid = int(account_id or 0)
     if _SHUTTING_DOWN or aid <= 0:
         return {"submitted": False, "skipped": True, "reason": "inactive"}

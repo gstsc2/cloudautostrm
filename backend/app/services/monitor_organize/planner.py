@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as futures_wait
 from dataclasses import dataclass, field
 import json
 import logging
@@ -105,6 +106,8 @@ class OrganizePlanConfig:
     tv_special_policy: str = "season00"
     allow_hdr_variants_coexist: bool = False
     restore_disguised_iso: bool = False
+    exclude_keywords: tuple[str, ...] = ()
+    tmdb_season_skip_unmatched: bool = False
 
 
 @dataclass
@@ -656,12 +659,20 @@ def _resolve_tmdb_season_for_entry(
                     show_title = str(full_details.get("name") or full_details.get("original_name") or "").strip()
         if isinstance(seasons_full, list) and seasons_full:
             idx_obj = tmdb_season_matcher.TmdbEpisodeIndex(seasons_full, show_title=show_title)
-            if tmdb_index_cache is not None and tid_key > 0:
-                tmdb_index_cache[tid_key] = idx_obj
+            if idx_obj.all_episodes:
+                if tmdb_index_cache is not None and tid_key > 0:
+                    tmdb_index_cache[tid_key] = idx_obj
+            else:
+                if tmdb_index_cache is not None and tid_key > 0:
+                    tmdb_index_cache[tid_key] = _TMDB_INDEX_MISS
+                return False, season_value, episode_value, None, "", False, ""
         else:
             if tmdb_index_cache is not None and tid_key > 0:
                 tmdb_index_cache[tid_key] = _TMDB_INDEX_MISS
             return False, season_value, episode_value, None, "", False, ""
+
+    if not getattr(idx_obj, "all_episodes", None):
+        return False, season_value, episode_value, None, "", False, ""
 
     mres = tmdb_season_matcher.match_file_to_tmdb_episode(
         idx_obj,
@@ -696,6 +707,14 @@ def _resolve_tmdb_season_for_entry(
         )
         state["reason"] = f"{state.get('reason')}；{hit_note}" if state.get("reason") else hit_note
         return True, sv, ev, file_override, "", False, ""
+
+    # v2.60.4: 仅跳过真正 0 候选未匹配项（mres.season is None or mres.episode is None），
+    # 有候选但因同日多集/置信度略低触发 needs_confirm 的正片严禁跳过，保留人工确认保护
+    if config.tmdb_season_skip_unmatched and (mres.season is None or mres.episode is None):
+        skip_note = "TMDB 全季未匹配到任何候选剧集（跳过）"
+        state["needs_confirm"] = False
+        state["reason"] = f"{state.get('reason')}；{skip_note}" if state.get("reason") else skip_note
+        return True, season_value, episode_value, None, skip_note, False, ""
 
     state["needs_confirm"] = True
     sv_out = int(mres.season) if mres.season is not None else season_value
@@ -745,6 +764,50 @@ def _build_single_decision(
             media_type=media_type,
             category=category,
             category_dir=category_dir,
+            state=state,
+        )
+
+    exclude_kw_hit = str(entry.get("exclude_keyword_hit") or "").strip()
+    if exclude_kw_hit and locked_ov is None:
+        skip_reason = f"命中任务排除关键词「{exclude_kw_hit}」跳过"
+        return PlannedFileDecision(
+            record=record,
+            file_record_id=rec_id,
+            fid=rec_fid,
+            origin_name=rec_name,
+            origin_path=origin_path,
+            parent_rel=parent_rel,
+            size=int(getattr(record, "size", 0) or 0),
+            updated_at_raw=str(getattr(record, "updated_at_raw", "") or ""),
+            action="skip",
+            status="skipped",
+            media_type=media_type or "",
+            title=str(state.get("title") or rec_name)[:500],
+            year=None,
+            season=None,
+            episode=None,
+            tmdb_id=None,
+            category=category or "未分类",
+            category_dir=category_dir or "未分类",
+            target_dir=None,
+            target_name=None,
+            identify_stage="rule",
+            is_override=False,
+            reason=skip_reason,
+            group_key=(media_type or "unknown", f"#{rec_name}"),
+            resolution_rank=0,
+            needs_confirm=False,
+            is_manual_skip=False,
+            is_variety_extra_excluded=True,
+            identified_json=json_dumps(state),
+            plan_json_dict={
+                "category": category or "未分类",
+                "target_dir": None,
+                "target_name": None,
+                "action": "skip",
+                "needs_confirm": False,
+            },
+            dest_path=None,
             state=state,
         )
 
@@ -1002,6 +1065,31 @@ def _prepare_single_record(
             "override": locked_ov,
         }
 
+    # v2.60.4: 单独排除关键词（独立于 variety_extra_policy，人工锁定覆盖 locked_ov 优先；命中直接跳过不调 TMDB/AI）
+    if locked_ov is None and config.exclude_keywords:
+        hit_kw = episode_seq.match_exclude_keyword(rec_name, config.exclude_keywords)
+        if hit_kw:
+            return {
+                "record": record,
+                "payload": None,
+                "state": {
+                    "stage": "rule",
+                    "title": rec_name,
+                    "reason": f"命中任务排除关键词「{hit_kw}」跳过",
+                },
+                "media_type": None,
+                "rule_reason": "",
+                "category": "未分类",
+                "category_dir": "未分类",
+                "work_key": f"skip|{rec_fid}",
+                "episode_key": "",
+                "sort": (0, 0, rec_name),
+                "seq": None,
+                "key": None,
+                "override": None,
+                "exclude_keyword_hit": hit_kw,
+            }
+
     parent_work_title = identify.work_title_from_parent(
         parent_rel,
         extra_skip=(config.root_leaf,) if config.root_leaf else (),
@@ -1109,6 +1197,52 @@ def _prepare_single_record(
     }
 
 
+@dataclass(frozen=True)
+class _RecordSnapshot:
+    fid: str
+    name: str
+    parent_rel: str
+    identified_json: Any
+
+
+@dataclass(frozen=True)
+class _OverrideSnapshot:
+    skip: bool
+    media_type: Any
+    title: Any
+    year: Any
+    season: Any
+    episode: Any
+    tmdb_id: Any
+    category: Any
+    note: Any
+
+
+def _snapshot_record(record: Any) -> _RecordSnapshot:
+    return _RecordSnapshot(
+        fid=str(getattr(record, "fid", "") or ""),
+        name=str(getattr(record, "name", "") or ""),
+        parent_rel=str(getattr(record, "parent_rel", "") or ""),
+        identified_json=getattr(record, "identified_json", None),
+    )
+
+
+def _snapshot_override(locked_ov: Any) -> _OverrideSnapshot | None:
+    if locked_ov is None:
+        return None
+    return _OverrideSnapshot(
+        skip=bool(getattr(locked_ov, "skip", False)),
+        media_type=getattr(locked_ov, "media_type", None),
+        title=getattr(locked_ov, "title", None),
+        year=getattr(locked_ov, "year", None),
+        season=getattr(locked_ov, "season", None),
+        episode=getattr(locked_ov, "episode", None),
+        tmdb_id=getattr(locked_ov, "tmdb_id", None),
+        category=getattr(locked_ov, "category", None),
+        note=getattr(locked_ov, "note", None),
+    )
+
+
 def scan_and_plan(
     todo: Sequence[Any],
     *,
@@ -1117,15 +1251,20 @@ def scan_and_plan(
     identify_fn: Callable[..., Any],
     fetch_override_details: Callable[..., Any] | None = None,
     should_stop: Callable[[], bool] | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
+    max_workers: int = 1,
 ) -> PlanStageResult:
     """Stage 2 入口：逐文件识别 + 分类 + 组级归一 + 集号/槽位/加更策略规划（零 DB 写锁）。"""
     stage_logs: list[str] = []
     prepared: list[dict[str, Any]] = []
     stopped = False
+    todo_list = list(todo)
+    total_count = len(todo_list)
+    eff_workers = max(1, int(max_workers or 1))
 
     # 预先按父目录收集兄弟文件名样例（供 AI 兜底作为同目录上下文参考）
     siblings_by_dir: dict[str, list[str]] = {}
-    for rec in todo:
+    for rec in todo_list:
         pr = str(getattr(rec, "parent_rel", "") or "").strip().replace("\\", "/")
         rn = str(getattr(rec, "name", "") or "").strip()
         if rn:
@@ -1133,23 +1272,88 @@ def scan_and_plan(
             if len(bucket) < 5 and rn not in bucket:
                 bucket.append(rn)
 
-    for record in todo:
-        if should_stop is not None and should_stop():
-            stopped = True
-            stage_logs.append("收到停止请求，已中止识别阶段")
-            break
-        locked_ov = overrides_by_fid.get(str(getattr(record, "fid", "") or ""))
-        pr_key = str(getattr(record, "parent_rel", "") or "").strip().replace("\\", "/").lower()
-        prepared.append(
-            _prepare_single_record(
-                record,
-                config=config,
-                locked_ov=locked_ov,
-                identify_fn=identify_fn,
-                fetch_override_details=fetch_override_details,
-                sibling_names=siblings_by_dir.get(pr_key),
+    def _emit_progress(done_cnt: int, fname: str) -> None:
+        if on_progress is None:
+            return
+        try:
+            on_progress(done_cnt, total_count, fname)
+        except Exception as exc:
+            logger.debug("monitor_organize on_progress callback failed: %s", exc)
+
+    if eff_workers <= 1 or total_count <= 1:
+        for idx, record in enumerate(todo_list, start=1):
+            if should_stop is not None and should_stop():
+                stopped = True
+                stage_logs.append("收到停止请求，已中止识别阶段")
+                break
+            locked_ov = overrides_by_fid.get(str(getattr(record, "fid", "") or ""))
+            pr_key = str(getattr(record, "parent_rel", "") or "").strip().replace("\\", "/").lower()
+            prepared.append(
+                _prepare_single_record(
+                    record,
+                    config=config,
+                    locked_ov=locked_ov,
+                    identify_fn=identify_fn,
+                    fetch_override_details=fetch_override_details,
+                    sibling_names=siblings_by_dir.get(pr_key),
+                )
             )
-        )
+            _emit_progress(idx, str(getattr(record, "name", "") or ""))
+    else:
+        # 在主线程物化纯 Python 快照，严禁工作线程触碰主线程 ORM 惰性加载
+        work_items: list[tuple[int, Any, Any, _RecordSnapshot, _OverrideSnapshot | None, list[str] | None]] = []
+        for idx, record in enumerate(todo_list):
+            rec_snap = _snapshot_record(record)
+            locked_ov = overrides_by_fid.get(rec_snap.fid)
+            ov_snap = _snapshot_override(locked_ov)
+            pr_key = rec_snap.parent_rel.strip().replace("\\", "/").lower()
+            work_items.append((idx, record, locked_ov, rec_snap, ov_snap, siblings_by_dir.get(pr_key)))
+
+        results_by_idx: dict[int, dict[str, Any]] = {}
+        done_count = 0
+        next_submit = 0
+        max_in_flight = min(total_count, max(eff_workers * 2, eff_workers))
+        in_flight: dict[Future[dict[str, Any]], tuple[int, Any, Any, str]] = {}
+
+        with ThreadPoolExecutor(max_workers=min(eff_workers, total_count), thread_name_prefix="mon_id") as pool:
+            while next_submit < total_count or in_flight:
+                if not stopped and should_stop is not None and should_stop():
+                    stopped = True
+                    stage_logs.append("收到停止请求，已中止识别阶段")
+                    for fut in list(in_flight):
+                        fut.cancel()
+
+                while not stopped and next_submit < total_count and len(in_flight) < max_in_flight:
+                    idx, orig_rec, orig_ov, rec_snap, ov_snap, sibs = work_items[next_submit]
+                    next_submit += 1
+                    fut = pool.submit(
+                        _prepare_single_record,
+                        rec_snap,
+                        config=config,
+                        locked_ov=ov_snap,
+                        identify_fn=identify_fn,
+                        fetch_override_details=fetch_override_details,
+                        sibling_names=sibs,
+                    )
+                    in_flight[fut] = (idx, orig_rec, orig_ov, rec_snap.name)
+
+                if not in_flight:
+                    break
+
+                done_futs, _ = futures_wait(list(in_flight.keys()), timeout=0.25, return_when=FIRST_COMPLETED)
+                for fut in done_futs:
+                    idx, orig_rec, orig_ov, rec_name = in_flight.pop(fut)
+                    if fut.cancelled():
+                        continue
+                    entry = fut.result()
+                    entry["record"] = orig_rec
+                    entry["override"] = orig_ov
+                    results_by_idx[idx] = entry
+                    done_count += 1
+                    _emit_progress(done_count, rec_name)
+
+        # 严格按原始 todo 索引顺序还原，确保后续分组与集号分配 100% 确定性
+        prepared = [results_by_idx[i] for i in sorted(results_by_idx)]
 
     decisions = plan_prepared_entries(
         prepared,

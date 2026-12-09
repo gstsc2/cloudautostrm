@@ -19,7 +19,8 @@ from typing import Any
 
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from app.db.session import SessionLocal
 from app.extensions.runtime.account_manager import DatabaseAccountManager
@@ -755,6 +756,11 @@ def apply_item_override(
     locked: bool = True,
     note: str | None = None,
     provided_fields: set[str] | None = None,
+    recalculate_run: bool = True,
+    prefetched_details: dict[tuple[str, int], dict[str, Any] | None] | None = None,
+    shared_rules_by_type: dict[str, Any] | None = None,
+    shared_templates: Any = None,
+    shared_magic_regex_map: dict[str, Any] | None = None,
 ) -> MonitorOrganizePlanItem:
     """对单条计划项应用人工修正并落库到 monitor_organize_overrides，立即重算目标路径。"""
     fields = provided_fields if provided_fields is not None else {
@@ -819,7 +825,15 @@ def apply_item_override(
 
     # 若指定了 tmdb_id 且未显式改标题/年份，尝试从 TMDB 详情自动补全标题、年份和分类
     eff_media_type = override.media_type or (item.media_type if item.media_type in ("movie", "tv") else None)
-    details = _fetch_override_tmdb_details(db, media_type=eff_media_type, tmdb_id=override.tmdb_id)
+    details: dict[str, Any] | None = None
+    if override.tmdb_id and eff_media_type in ("movie", "tv"):
+        detail_key = (str(eff_media_type), int(override.tmdb_id))
+        if prefetched_details is not None and detail_key in prefetched_details:
+            details = prefetched_details[detail_key]
+        else:
+            details = _fetch_override_tmdb_details(db, media_type=eff_media_type, tmdb_id=override.tmdb_id)
+            if prefetched_details is not None:
+                prefetched_details[detail_key] = details
     if details:
         if "title" not in fields or not override.title:
             tmdb_title = str(details.get("title") or details.get("name") or "").strip()
@@ -855,8 +869,11 @@ def apply_item_override(
         if record is not None:
             record.status = "skipped"
     else:
-        classify.upgrade_legacy_defaults(db)
-        rules_by_type = classify.load_rules(db)
+        if shared_rules_by_type is not None:
+            rules_by_type = shared_rules_by_type
+        else:
+            classify.upgrade_legacy_defaults(db)
+            rules_by_type = classify.load_rules(db)
         rules = rules_by_type.get(eff_media_type or "", [])
         rule = classify.find_rule_by_name(rules, override.category) if override.category else None
         if rule is None and details is not None:
@@ -866,17 +883,23 @@ def apply_item_override(
         cat_name = override.category or (rule.name if rule else "未分类")
         cat_dir = (rule.target or "").strip("/") if rule else cat_name
 
-        templates = naming.resolve_templates(
-            db,
-            movie_dir_template=task.movie_dir_template,
-            tv_dir_template=task.tv_dir_template,
-            season_folder_template=task.season_folder_template,
-            movie_file_template=task.movie_rename_template,
-            tv_file_template=task.tv_rename_template,
-        )
-        from app.services.magic_regex import get_enabled_magic_regex_map
+        if shared_templates is not None:
+            templates = shared_templates
+        else:
+            templates = naming.resolve_templates(
+                db,
+                movie_dir_template=task.movie_dir_template,
+                tv_dir_template=task.tv_dir_template,
+                season_folder_template=task.season_folder_template,
+                movie_file_template=task.movie_rename_template,
+                tv_file_template=task.tv_rename_template,
+            )
+        if shared_magic_regex_map is not None:
+            magic_regex_map = shared_magic_regex_map
+        else:
+            from app.services.magic_regex import get_enabled_magic_regex_map
 
-        magic_regex_map = get_enabled_magic_regex_map(db)
+            magic_regex_map = get_enabled_magic_regex_map(db)
         identify_rules = naming.normalize_identify_rules(task.words_replace)
         plan = None
         if item.title and eff_media_type in ("movie", "tv"):
@@ -924,9 +947,10 @@ def apply_item_override(
             record.status = item.status
             record.dest_path = applier.norm_join(apply_root, item.target_dir or "", item.target_name or "") if plan else None
 
-    _compute_quality_flags(list(run.items or []), use_tmdb=bool(task.use_tmdb))
-    _recalculate_stats(run)
-    db.flush()
+    if recalculate_run:
+        _compute_quality_flags(list(run.items or []), use_tmdb=bool(task.use_tmdb))
+        _recalculate_stats(run)
+        db.flush()
     return item
 
 
@@ -1124,6 +1148,9 @@ def load_context(
 
     magic_regex_map = get_enabled_magic_regex_map(db)
     variety_extra_policy, variety_extra_keywords = system_settings.resolve_task_variety_extra_config(db, task.id)
+    task_filter_ov = system_settings.get_task_filter_overrides(db, task.id)
+    task_exclude_keywords = tuple(task_filter_ov.get("exclude_keywords") or ())
+    task_tmdb_season_skip_unmatched = bool(task_filter_ov.get("tmdb_season_skip_unmatched", False))
     adv_naming = system_settings.get_naming_center_advanced_config(db)
     plan_config = planner.OrganizePlanConfig(
         source_dir_path=str(source.dir_path or ""),
@@ -1148,12 +1175,18 @@ def load_context(
         tv_special_policy=str(adv_naming.get("tv_special_policy") or "season00"),
         allow_hdr_variants_coexist=bool(adv_naming.get("allow_hdr_variants_coexist", False)),
         restore_disguised_iso=bool(adv_naming.get("restore_disguised_iso", False)),
+        exclude_keywords=task_exclude_keywords,
+        tmdb_season_skip_unmatched=task_tmdb_season_skip_unmatched,
     )
     if mode_log:
         log.append(mode_log)
     if variety_extra_policy != episode_seq.VARIETY_EXTRA_POLICY_SAME_SEASON:
         kw_note = f"（自定义词：{','.join(variety_extra_keywords)}）" if variety_extra_keywords else ""
         log.append(f"综艺加更/衍生版策略：{variety_extra_policy}{kw_note}")
+    if task_exclude_keywords:
+        log.append(f"任务排除关键词：{', '.join(task_exclude_keywords)}")
+    if task_tmdb_season_skip_unmatched and variety_episode_mode == episode_seq.VARIETY_EPISODE_MODE_TMDB_SEASON:
+        log.append("TMDB 全季模式：已开启「未匹配到剧集时跳过」")
 
     return OrganizeRunContext(
         task=task,
@@ -1356,6 +1389,84 @@ def _materialize_decisions(
     return items, groups, meta, resolution_ranks
 
 
+def _can_use_parallel_identify(db: Session) -> bool:
+    """仅非 :memory: 且非 StaticPool 时允许开启识别阶段受控并发，防止跨线程共享内存库连接。"""
+    try:
+        bind = db.get_bind()
+    except Exception as exc:
+        logger.debug("monitor_organize check bind failed: %s", exc)
+        return False
+    if bind is None:
+        return False
+    engine = getattr(bind, "engine", bind)
+    if bind is not engine or not hasattr(bind, "pool"):
+        return False
+    pool = getattr(engine, "pool", None)
+    if isinstance(pool, StaticPool):
+        return False
+    url = getattr(engine, "url", None)
+    url_str = str(url or "").lower()
+    db_name = str(getattr(url, "database", "") or "").strip().lower()
+    if not db_name or db_name == ":memory:" or ":memory:" in url_str or "mode=memory" in url_str:
+        return False
+    return True
+
+
+def _flush_run_progress(
+    db: Session,
+    run: MonitorOrganizeRun,
+    stats: dict[str, Any],
+    log: list[str],
+    *,
+    phase: str,
+    label: str,
+    done: int = 0,
+    total: int = 0,
+    current_file: str = "",
+    progress_state: dict[str, float] | None = None,
+    force: bool = False,
+    commit: bool = True,
+    min_interval: float = 1.2,
+) -> bool:
+    """在主调度线程短事务内节流落库实时进度到 run.stats_json / run.message / run.log_text。"""
+    now_mono = time.monotonic()
+    last_mono = float((progress_state or {}).get("last_flush", 0.0))
+    if not force and last_mono > 0.0 and (now_mono - last_mono) < min_interval:
+        return False
+    done_i = max(0, int(done))
+    total_i = max(0, int(total))
+    file_short = str(current_file or "").strip()[:120]
+    stats["progress_phase"] = str(phase or "")
+    stats["progress_label"] = str(label or "")
+    stats["progress_done"] = done_i
+    stats["progress_total"] = total_i
+    stats["progress_file"] = file_short
+    run.stats_json = _json_dumps(stats)
+    run.log_text = "\n".join(log)[:200000]
+    if phase != "done":
+        if total_i > 0:
+            file_part = f" · {file_short[:50]}" if file_short else ""
+            run.message = f"{label} ({done_i}/{total_i}{file_part})"
+        else:
+            run.message = label
+    if commit:
+        if force:
+            db.commit()
+        else:
+            try:
+                db.commit()
+            except Exception as exc:
+                logger.debug("monitor_organize throttled progress commit skipped: %s", exc)
+                try:
+                    db.rollback()
+                except Exception as rb_exc:
+                    logger.debug("monitor_organize throttled progress rollback failed: %s", rb_exc)
+                return False
+    if progress_state is not None:
+        progress_state["last_flush"] = now_mono
+    return True
+
+
 def _run_scan_and_plan_stage(
     db: Session,
     ctx: OrganizeRunContext,
@@ -1366,8 +1477,21 @@ def _run_scan_and_plan_stage(
     log: list[str],
     trigger: str = "manual",
     dirty_rel_dirs: set[str] | None = None,
+    progress_state: dict[str, float] | None = None,
 ) -> tuple[list[MonitorOrganizePlanItem], bool]:
     """Stage 2：网盘扫描 → 纯规划器 `planner.scan_and_plan` → 批量落库与洗版/质量预检。"""
+    _flush_run_progress(
+        db,
+        run,
+        stats,
+        log,
+        phase="scan",
+        label="正在扫描目录",
+        done=0,
+        total=0,
+        progress_state=progress_state,
+        force=True,
+    )
     outcome = scanner.scan_source(
         db,
         ctx.source,
@@ -1395,21 +1519,135 @@ def _run_scan_and_plan_stage(
     todo = _collect_settled_todo(db, ctx, outcome, stats=stats, log=log)
     cfg = ctx.plan_config
     log.append(f"整理方式：{'原地改名（不改目录结构）' if cfg.action_type == 'rename' else '移动+改名'}｜目录布局：{cfg.layout}")
-    # v2.41.3: 扫描落库后立即提交释放 SQLite 写锁，避免 TMDB/AI 识别网络 I/O 期间长持锁
-    db.commit()
     if ctx.overrides_by_fid:
         log.append(f"已加载 {len(ctx.overrides_by_fid)} 条人工锁定覆盖")
 
     from app.services.monitor_organize import ai_provider as _ai_prov
+    from app.services.monitor_organize.identify_words import get_global_identify_words
+
+    # 一次性预加载全局识别词，消除百文件重复查表
+    global_words = get_global_identify_words(db)
+    # v2.41.3 / v2.60.4: 扫描落库与识别初始进度立即提交释放 SQLite 写锁，避免 TMDB/AI 识别网络 I/O 期间长持锁
+    _flush_run_progress(
+        db,
+        run,
+        stats,
+        log,
+        phase="identify",
+        label="正在识别并生成计划",
+        done=0,
+        total=len(todo),
+        progress_state=progress_state,
+        force=True,
+    )
 
     _ai_prov.reset_ai_circuit_breaker()
+    use_parallel = len(todo) >= 4 and bool(ctx.task.use_tmdb) and _can_use_parallel_identify(db)
+    max_workers = 3 if use_parallel else 1
+
+    override_details_cache: dict[tuple[str, int], dict[str, Any] | None] = {}
+    override_details_lock = threading.Lock()
+
+    if use_parallel:
+        worker_bind = db.get_bind()
+        worker_session_factory = sessionmaker(bind=worker_bind, expire_on_commit=False)
+
+        def _identify_for_worker(**kw: Any) -> Any:
+            with worker_session_factory() as wdb:
+                try:
+                    res = identify.identify_file(wdb, global_words=global_words, **kw)
+                    try:
+                        wdb.commit()
+                    except Exception as commit_exc:
+                        logger.debug("monitor_organize parallel identify commit skipped: %s", commit_exc)
+                        try:
+                            wdb.rollback()
+                        except Exception as rb_exc:
+                            logger.debug("monitor_organize parallel identify rollback failed: %s", rb_exc)
+                    return res
+                except Exception:
+                    try:
+                        wdb.rollback()
+                    except Exception as rb_exc:
+                        logger.debug("monitor_organize parallel identify error rollback failed: %s", rb_exc)
+                    raise
+
+        def _fetch_override_for_worker(
+            *, media_type: str | None = None, tmdb_id: int | None = None
+        ) -> dict[str, Any] | None:
+            if not tmdb_id or media_type not in ("movie", "tv"):
+                return None
+            cache_key = (str(media_type), int(tmdb_id))
+            with override_details_lock:
+                if cache_key in override_details_cache:
+                    return override_details_cache[cache_key]
+            with worker_session_factory() as wdb:
+                try:
+                    details = _fetch_override_tmdb_details(wdb, media_type=media_type, tmdb_id=tmdb_id)
+                    try:
+                        wdb.commit()
+                    except Exception as commit_exc:
+                        logger.debug("monitor_organize parallel override details commit skipped: %s", commit_exc)
+                        try:
+                            wdb.rollback()
+                        except Exception as rb_exc:
+                            logger.debug("monitor_organize parallel override details rollback failed: %s", rb_exc)
+                except Exception as exc:
+                    logger.debug("monitor_organize parallel override details failed: %s", exc)
+                    try:
+                        wdb.rollback()
+                    except Exception as rb_exc:
+                        logger.debug("monitor_organize parallel override details error rollback failed: %s", rb_exc)
+                    details = None
+            with override_details_lock:
+                override_details_cache[cache_key] = details
+            return details
+
+        eff_identify_fn = _identify_for_worker
+        eff_fetch_override = _fetch_override_for_worker
+    else:
+        def _identify_serial(**kw: Any) -> Any:
+            return identify.identify_file(db, global_words=global_words, **kw)
+
+        def _fetch_override_serial(
+            *, media_type: str | None = None, tmdb_id: int | None = None
+        ) -> dict[str, Any] | None:
+            if not tmdb_id or media_type not in ("movie", "tv"):
+                return None
+            cache_key = (str(media_type), int(tmdb_id))
+            if cache_key in override_details_cache:
+                return override_details_cache[cache_key]
+            details = _fetch_override_tmdb_details(db, media_type=media_type, tmdb_id=tmdb_id)
+            override_details_cache[cache_key] = details
+            return details
+
+        eff_identify_fn = _identify_serial
+        eff_fetch_override = _fetch_override_serial
+
+    def _on_identify_progress(done_cnt: int, total_cnt: int, fname: str) -> None:
+        _flush_run_progress(
+            db,
+            run,
+            stats,
+            log,
+            phase="identify",
+            label="正在识别并生成计划",
+            done=done_cnt,
+            total=total_cnt,
+            current_file=fname,
+            progress_state=progress_state,
+            force=False,
+        )
+
     plan_res = planner.scan_and_plan(
         todo,
         config=cfg,
         overrides_by_fid=ctx.overrides_by_fid,
-        identify_fn=lambda **kw: identify.identify_file(db, **kw),
-        fetch_override_details=lambda **kw: _fetch_override_tmdb_details(db, **kw),
+        identify_fn=eff_identify_fn,
+        fetch_override_details=eff_fetch_override,
         should_stop=lambda: (stop_event is not None and stop_event.is_set()) or is_stop_requested(run.id, db=db),
+        on_progress=_on_identify_progress,
+        max_workers=max_workers,
     )
     log.extend(plan_res.logs)
 
@@ -1430,8 +1668,21 @@ def _run_scan_and_plan_stage(
     stats["mismatch"] = qc["mismatch"]
     for warning_line in qc["warnings"]:
         log.append(f"[预检查] {warning_line}")
-    # v2.41.3: 计划项全部落库后立即提交，确保进入 Stage 3 网盘循环前彻底释放 SQLite 写锁
-    db.commit()
+    # v2.41.3 / v2.60.4: 计划项全部落库并刷新识别终态计数后立即提交，彻底释放 SQLite 写锁
+    _flush_run_progress(
+        db,
+        run,
+        stats,
+        log,
+        phase="identify",
+        label="正在识别并生成计划",
+        done=len(plan_res.decisions),
+        total=len(todo),
+        current_file="",
+        progress_state=progress_state,
+        force=True,
+        commit=True,
+    )
 
     movie_groups = sum(1 for kind, _ in groups if kind == "movie")
     tv_groups = sum(1 for kind, _ in groups if kind == "tv")
@@ -1631,6 +1882,7 @@ def execute_plan(
     stop_event: threading.Event | None,
     stats: dict[str, Any],
     log: list[str],
+    progress_state: dict[str, float] | None = None,
 ) -> bool:
     """Stage 3：逐项执行网盘改名/移动，每项执行完毕立即 db.commit() 释放 SQLite 写锁，严禁持锁做网络 I/O 或 sleep。"""
     from app.services.monitor_organize import redundant as redundant_service, wash_rules as wash_rules_service
@@ -1684,6 +1936,19 @@ def execute_plan(
     circuit_limit = 10
     ops_done = 0
     stopped = False
+
+    _flush_run_progress(
+        db,
+        run,
+        stats,
+        log,
+        phase="apply",
+        label="正在执行整理落盘",
+        done=0,
+        total=planned_total,
+        progress_state=progress_state,
+        force=True,
+    )
 
     with task_heartbeat.start_task(
         f"monitor_organize:{run.id}",
@@ -1804,8 +2069,21 @@ def execute_plan(
             )
             consecutive_failures = (consecutive_failures + 1) if failed_this else 0
             hb.beat("apply", progress=f"已处理 {ops_done}/{planned_total}: {item.origin_name[:40]}", done=ops_done, total=planned_total)
-            # v2.41.3: 逐项短事务提交，避免下一轮网盘请求/防风控 sleep 期间持有 SQLite 全局写锁
-            db.commit()
+            # v2.41.3 / v2.60.4: 逐项短事务同步更新实时进度并提交，释放 SQLite 全局写锁
+            _flush_run_progress(
+                db,
+                run,
+                stats,
+                log,
+                phase="apply",
+                label="正在执行整理落盘",
+                done=ops_done,
+                total=planned_total,
+                current_file=str(item.origin_name or ""),
+                progress_state=progress_state,
+                force=True,
+                commit=True,
+            )
 
     sidecar_msg = f" / 伴随字幕 {stats['sidecars_moved']}" if stats["sidecars_moved"] else ""
     redundant_msg = f" / 移入冗余区 {stats['redundant_moved']}" if stats.get("redundant_moved") else ""
@@ -1958,6 +2236,7 @@ def run_task(
 
     log: list[str] = []
     stats = _init_run_stats()
+    progress_state: dict[str, float] = {"last_flush": 0.0}
     stop_event = acquire_task_lock(task_id, run_id, db=db) if not lock_held else _STOP_EVENTS.get(run_id)
     # v2.41.3: 提交 run 创建与任务锁行，避免 load_context/网盘登录/扫描期间持有 SQLite 写锁
     db.commit()
@@ -2003,6 +2282,7 @@ def run_task(
                 log=log,
                 trigger=trigger,
                 dirty_rel_dirs=dirty_rel_dirs,
+                progress_state=progress_state,
             )
 
             if stopped:
@@ -2027,7 +2307,16 @@ def run_task(
                     wait_seconds=180.0,
                 ):
                     try:
-                        stopped = execute_plan(db, ctx, run=run, items=items, stop_event=stop_event, stats=stats, log=log)
+                        stopped = execute_plan(
+                            db,
+                            ctx,
+                            run=run,
+                            items=items,
+                            stop_event=stop_event,
+                            stats=stats,
+                            log=log,
+                            progress_state=progress_state,
+                        )
                     finally:
                         if not ctx.is_local and int(stats.get("applied") or 0) > 0:
                             from app.services.cache_freshness_coordinator import notify_mutation
@@ -2046,6 +2335,18 @@ def run_task(
                 if not stopped:
                     hb.beat(stage="post_actions", progress="执行后处理（STRM / NFO / 媒体库刷新 / 通知）")
                     renew_task_lock(task_id, run_id, db=db)
+                    _flush_run_progress(
+                        db,
+                        run,
+                        stats,
+                        log,
+                        phase="post_actions",
+                        label="正在执行后处理",
+                        done=0,
+                        total=0,
+                        progress_state=progress_state,
+                        force=True,
+                    )
                     run_post_actions_stage(
                         db,
                         ctx,
@@ -2098,6 +2399,13 @@ def run_task(
             release_task_lock(task_id, run_id, db=db)
 
     run.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    stats["progress_phase"] = "done"
+    stats["progress_label"] = (
+        "已完成"
+        if run.status == "success"
+        else ("已停止" if run.status == "stopped" else ("部分完成" if run.status == "partial" else "执行失败"))
+    )
+    stats["progress_file"] = ""
     run.log_text = "\n".join(log)[:200000] if log_limit > 200000 else "\n".join(log)[:200000]
     run.stats_json = _json_dumps(stats)
     # v2.41.3: 结束状态与锁释放立即提交，避免失败通知发外部 HTTP 时持有写锁

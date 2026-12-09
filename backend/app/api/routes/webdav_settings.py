@@ -10,7 +10,7 @@ from app.core.deps import CurrentUser, get_current_user, require_permissions
 from app.core.net_safety import get_client_ip
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import get_db
-from app.services import audit
+from app.services import audit, core_client
 from app.services.webdav_accounts import (
     create_webdav_account,
     delete_webdav_account,
@@ -18,7 +18,6 @@ from app.services.webdav_accounts import (
     save_webdav_global_config,
     update_webdav_account,
 )
-from app.services.webdav_service import list_media_library_top_dirs, run_webdav_self_test
 
 router = APIRouter()
 
@@ -53,7 +52,7 @@ class WebDavAccountUpdateIn(BaseModel):
 def get_webdav_config(db: Session = Depends(get_db)) -> dict[str, object]:
     """查询内置只读 WebDAV 全局配置、多子账号、可用媒体目录与 Lucky/FRP 安全反代模板。"""
     data = get_webdav_config_public(db)
-    data["available_roots"] = list_media_library_top_dirs(db)
+    data["available_roots"] = core_client.webdav_list_top_dirs(db)
     return data
 
 
@@ -76,7 +75,7 @@ def put_webdav_config(
         success=True,
     )
     db.commit()
-    data["available_roots"] = list_media_library_top_dirs(db)
+    data["available_roots"] = core_client.webdav_list_top_dirs(db)
     return data
 
 
@@ -168,4 +167,4 @@ def remove_webdav_account(
 @router.post("/self-test", dependencies=[Depends(require_permissions(TASK_READ))])
 def post_webdav_self_test(db: Session = Depends(get_db)) -> dict[str, object]:
     """一键自检 STRM 融合目录、PROPFIND 列举、虚拟视频 HEAD 200 与真 302 就绪状态。"""
-    return run_webdav_self_test(db)
+    return core_client.webdav_self_test(db)

@@ -180,6 +180,37 @@ class _PendingBatch:
     coalesced_events: int = 0
 
 
+class _CombinedCancelEvent:
+    """组合多个只读取消事件（任一置位即返回 True，避免将单例 _shutdown_event 传给作业管理器被单任务 cancel 毒化）。"""
+
+    def __init__(self, *events: Any) -> None:
+        self._events = tuple(ev for ev in events if ev is not None)
+
+    def is_set(self) -> bool:
+        return any(bool(ev.is_set()) for ev in self._events)
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        if timeout is not None and float(timeout) <= 0:
+            return self.is_set()
+        deadline = None if timeout is None else (time.monotonic() + float(timeout))
+        while True:
+            if self.is_set():
+                return True
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return self.is_set()
+                step = min(0.1, rem)
+            else:
+                step = 0.1
+            if self._events:
+                self._events[0].wait(step)
+            else:
+                time.sleep(step)
+
+
 class PostIngestPipeline:
     """进程内统一入库后处理防抖聚合与 6 阶段 DAG 编排器。"""
 
@@ -345,7 +376,6 @@ class PostIngestPipeline:
             name=f"入库后处理:{key_str}",
             max_concurrency=1,
             stoppable=False,
-            cancel_event=self._shutdown_event,
         )
 
     def _on_debounce_fire(self, key: tuple[str, int], expected_token: int) -> None:
@@ -729,8 +759,11 @@ class PostIngestPipeline:
                             )
                             if db is None:
                                 wdb.commit()
-                            if isinstance(ref_res, dict) and ref_res.get("skipped"):
+                            if isinstance(ref_res, dict) and (
+                                ref_res.get("skipped") or str(ref_res.get("message") or "").strip() == "no_enabled_target"
+                            ):
                                 stage_statuses["media_refresh"] = "skipped"
+                                media_refreshed = False
                             elif isinstance(ref_res, dict) and ref_res.get("ok") is False:
                                 stage_statuses["media_refresh"] = "failed"
                                 stage_errors["media_refresh"] = str(ref_res.get("message") or "media refresh failed")[:300]
@@ -747,8 +780,12 @@ class PostIngestPipeline:
                                 )
                                 if db is None:
                                     wdb.commit()
-                                if isinstance(ref_res, dict) and ref_res.get("skipped"):
+                                if isinstance(ref_res, dict) and (
+                                    ref_res.get("skipped")
+                                    or str(ref_res.get("message") or "").strip() == "no_enabled_target"
+                                ):
                                     stage_statuses["media_refresh"] = "skipped"
+                                    media_refreshed = False
                                 elif isinstance(ref_res, dict) and ref_res.get("ok") is False:
                                     stage_statuses["media_refresh"] = "failed"
                                     stage_errors["media_refresh"] = str(ref_res.get("message") or "media refresh failed")[:300]
@@ -815,46 +852,24 @@ class PostIngestPipeline:
                 elif batch.want_prewarm and prewarm_urls:
                     if ctx is not None:
                         ctx.update(stage="prewarm", message=f"Stage 6/7 Prewarm ({key_str})")
-                    from app.services import dl2_redirect as _dl2
-                    from app.services.dl2_redirect_parts.prewarm import (
-                        extract_dl2_prewarm_targets,
-                        is_dl2_enabled,
-                        is_dl2_prewarm_enabled,
-                        prewarm_dl2_targets_sync,
-                    )
+                    from app.services import core_client
 
-                    if (
-                        (os.getenv("XXM_TESTING") == "1" and not batch.force_prewarm_in_testing)
-                        or not is_dl2_enabled()
-                        or not is_dl2_prewarm_enabled()
-                    ):
+                    pw_res = core_client.submit_prewarm(
+                        prewarm_urls,
+                        sync=True,
+                        pacing_seconds=0.45,
+                        max_workers=1,
+                        trigger=(batch.triggers[-1] if batch.triggers else "post_ingest"),
+                        force_in_testing=bool(batch.force_prewarm_in_testing),
+                    )
+                    if bool(pw_res.get("skipped")):
                         stage_statuses["prewarm"] = "skipped"
+                    elif bool(pw_res.get("ok")):
+                        prewarm_warmed = int(pw_res.get("warmed") or 0)
+                        stage_statuses["prewarm"] = "ok"
                     else:
-                        targets = extract_dl2_prewarm_targets(prewarm_urls)
-                        if not targets:
-                            stage_statuses["prewarm"] = "skipped"
-                        else:
-                            acquired = False
-                            with _dl2._PREWARM_INFLIGHT_LOCK:
-                                if not _dl2._PREWARM_INFLIGHT:
-                                    _dl2._PREWARM_INFLIGHT = True
-                                    acquired = True
-                            if not acquired:
-                                stage_statuses["prewarm"] = "skipped"
-                            else:
-                                try:
-                                    prewarm_warmed = int(
-                                        prewarm_dl2_targets_sync(
-                                            targets,
-                                            pacing_seconds=0.45,
-                                            max_workers=1,
-                                        )
-                                        or 0
-                                    )
-                                    stage_statuses["prewarm"] = "ok"
-                                finally:
-                                    with _dl2._PREWARM_INFLIGHT_LOCK:
-                                        _dl2._PREWARM_INFLIGHT = False
+                        stage_statuses["prewarm"] = "failed"
+                        stage_errors["prewarm"] = str(pw_res.get("error") or "prewarm_failed")[:300]
                 else:
                     stage_statuses["prewarm"] = "skipped"
             except Exception as exc:
@@ -889,11 +904,16 @@ class PostIngestPipeline:
                         "trigger": f"post_ingest:{primary_trigger}",
                     }
                     probe_sig = inspect.signature(mediainfo_sync.preprobe_recent_strm_items)
-                    if "cancel_event" in probe_sig.parameters:
-                        probe_kw["cancel_event"] = self._shutdown_event
+                    supports_cancel = "cancel_event" in probe_sig.parameters
 
                     if db is not None or sync_mode:
-                        probe_res = mediainfo_sync.preprobe_recent_strm_items(db, **probe_kw)
+                        sync_probe_kw = dict(probe_kw)
+                        if supports_cancel:
+                            sync_probe_kw["cancel_event"] = _CombinedCancelEvent(
+                                getattr(ctx, "cancel_event", None),
+                                self._shutdown_event,
+                            )
+                        probe_res = mediainfo_sync.preprobe_recent_strm_items(db, **sync_probe_kw)
                         if isinstance(probe_res, dict) and probe_res.get("skipped"):
                             stage_statuses["mediainfo_preprobe"] = "skipped"
                         elif isinstance(probe_res, dict) and probe_res.get("ok") is False:
@@ -908,7 +928,13 @@ class PostIngestPipeline:
                         def _run_preprobe_job(job_ctx: Any) -> dict[str, Any]:
                             if self._shutdown_event.is_set() or (job_ctx is not None and job_ctx.cancelled):
                                 return {"ok": True, "skipped": True, "reason": "cancelled"}
-                            return mediainfo_sync.preprobe_recent_strm_items(None, **probe_kw)
+                            job_probe_kw = dict(probe_kw)
+                            if supports_cancel:
+                                job_probe_kw["cancel_event"] = _CombinedCancelEvent(
+                                    getattr(job_ctx, "cancel_event", None),
+                                    self._shutdown_event,
+                                )
+                            return mediainfo_sync.preprobe_recent_strm_items(None, **job_probe_kw)
 
                         background_job_manager.submit(
                             "mediainfo_preprobe",
@@ -918,7 +944,6 @@ class PostIngestPipeline:
                             stoppable=True,
                             priority="low",
                             namespace_label="MediaInfo 预探测",
-                            cancel_event=self._shutdown_event,
                         )
                         stage_statuses["mediainfo_preprobe"] = "queued"
                 else:

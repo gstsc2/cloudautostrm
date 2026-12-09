@@ -30,12 +30,90 @@ from typing import Iterable
 DEFAULT_APP_ROOT = pathlib.Path(__file__).resolve().parent.parent / "app"
 DEFAULT_BASELINE_PATH = pathlib.Path(__file__).resolve().parent / "architecture_baseline.json"
 
-HARD_ZERO_RULES = ("NO_EAGER_GRPC_IMPORT", "NO_CORE_IMPORT_SERVICE")
+HARD_ZERO_RULES = ("NO_EAGER_GRPC_IMPORT", "NO_CORE_IMPORT_SERVICE", "NO_SHELL_IMPORT_CORE")
 RATCHET_RULES = ("NO_SERVICE_IMPORT_API", "NO_ROUTE_RAW_THREAD", "NO_ROUTE_RAW_SESSION")
+
+CORE_PROTECTED_MODULES = frozenset(
+    {
+        "dl2_redirect",
+        "dl2_redirect_parts",
+        "dl2_reverse_proxy",
+        "dl2_stream_proxy",
+        "playback_accel",
+        "webdav_service",
+        "dl2_playback_probe",
+        "native_cas",
+        "cas_rapid_upload",
+    }
+)
+
+_CORE_IMPORT_ALLOWED_FILES = frozenset(
+    {
+        # 核心路由
+        "api/routes/dl2.py",
+        "api/routes/dl2_edge.py",
+        "api/routes/dl2_probe.py",
+        "api/routes/webdav.py",
+        "api/routes/core_internal.py",
+        # 核心服务自身
+        "services/dl2_redirect.py",
+        "services/dl2_reverse_proxy.py",
+        "services/dl2_stream_proxy.py",
+        "services/playback_accel.py",
+        "services/webdav_service.py",
+        "services/dl2_playback_probe.py",
+        "services/native_cas.py",
+        "services/cas_rapid_upload.py",
+        "services/edge_gateway.py",
+        # 显式桥接与启动装配
+        "services/core_client.py",
+        "services/playback_sync.py",
+        "main.py",
+    }
+)
 
 
 def _is_grpc_allowed_path(rel_posix: str) -> bool:
     return rel_posix == "thirdparty/dl302_grpc_client.py" or rel_posix.startswith("thirdparty/dl302_rpc/")
+
+
+def _is_shell_import_core_allowed(rel_posix: str) -> bool:
+    return rel_posix in _CORE_IMPORT_ALLOWED_FILES or rel_posix.startswith("services/dl2_redirect_parts/")
+
+
+def _imports_protected_core(node: ast.AST, *, rel_posix: str) -> bool:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            name = str(alias.name or "")
+            if name.startswith("app.services."):
+                seg = name.split(".", 3)[2]
+                if seg in CORE_PROTECTED_MODULES:
+                    return True
+    elif isinstance(node, ast.ImportFrom):
+        mod = str(node.module or "")
+        level = int(getattr(node, "level", 0) or 0)
+        if level == 0:
+            if mod == "app.services":
+                for alias in node.names:
+                    if str(alias.name or "") in CORE_PROTECTED_MODULES:
+                        return True
+            elif mod.startswith("app.services."):
+                seg = mod.split(".", 3)[2]
+                if seg in CORE_PROTECTED_MODULES:
+                    return True
+        elif rel_posix.startswith("services/"):
+            # 防范 services/** 内通过相对导入绕过 NO_SHELL_IMPORT_CORE
+            parts = rel_posix.split("/")
+            # e.g. services/foo.py (depth 1 -> level 1 is services/), services/sub/bar.py (level 2 is services/)
+            dir_depth = len(parts) - 1  # number of directory components including 'services'
+            if level == dir_depth:
+                if not mod:
+                    for alias in node.names:
+                        if str(alias.name or "") in CORE_PROTECTED_MODULES:
+                            return True
+                elif mod.split(".", 1)[0] in CORE_PROTECTED_MODULES:
+                    return True
+    return False
 
 
 def _iter_module_level_stmts(stmts: list[ast.stmt]) -> Iterable[ast.stmt]:
@@ -202,6 +280,19 @@ def scan_architecture_bounds(root: pathlib.Path) -> list[dict[str, object]]:
                         }
                     )
 
+        # Rule 6: NO_SHELL_IMPORT_CORE (v2.61.0 Batch A3, hard zero outside core/bridge allowlist)
+        if not _is_shell_import_core_allowed(rel):
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Import, ast.ImportFrom)) and _imports_protected_core(node, rel_posix=rel):
+                    findings.append(
+                        {
+                            "rule": "NO_SHELL_IMPORT_CORE",
+                            "file": rel,
+                            "line": int(getattr(node, "lineno", 1)),
+                            "detail": ast.unparse(node) if hasattr(ast, "unparse") else "import protected core module",
+                        }
+                    )
+
     findings.sort(key=lambda item: (str(item["rule"]), str(item["file"]), int(item["line"])))
     return findings
 
@@ -264,7 +355,7 @@ def check_against_baseline(
 
     print(
         "ARCHITECTURE_BOUNDS_OK "
-        f"(eager_grpc=0, core_import_service=0, "
+        f"(eager_grpc=0, core_import_service=0, shell_import_core=0, "
         f"service_import_api={totals.get('NO_SERVICE_IMPORT_API', 0)}, "
         f"route_raw_thread={totals.get('NO_ROUTE_RAW_THREAD', 0)}, "
         f"route_raw_session={totals.get('NO_ROUTE_RAW_SESSION', 0)})"

@@ -31,7 +31,7 @@ from sqlalchemy.orm import Session
 from app.core.net_safety import is_path_within, is_same_origin, validate_outbound_url, validate_strm_root_path
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
-from app.services.dl2_redirect_parts.primitives import DL2_DRIVE_TYPE_TO_KEY
+from app.core.playback_contract import DL2_DRIVE_TYPE_TO_KEY
 from app.services.dl302_settings import (
     extract_dl302_strm_output_subdir,
     get_or_create_dl302_setting,
@@ -542,37 +542,11 @@ def _default_download_sidecar(
     session: requests.Session | None = None,
     use_proxy: bool = False,
 ) -> int:
-    """通过 `/dl2/` 统一引擎解析直链（强制后台低优先级 + 精准锁账号）并默认直连安全流式下载后原子落盘。"""
-    from app.db.session import SessionLocal
-    from app.extensions.runtime.drive_op import PRIORITY_BACKGROUND, drive_op_priority
-    from app.services.dl2_redirect import resolve_for_redirect
+    """通过 core_client 统一引擎解析直链（强制后台低优先级 + 精准锁账号）并默认直连安全流式下载后原子落盘。"""
+    from app.extensions.runtime.drive_op import PRIORITY_BACKGROUND
+    from app.services import core_client
 
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
-
-    def _resolve(sess: Session, *, nocache: bool = False):
-        with drive_op_priority(PRIORITY_BACKGROUND):
-            return resolve_for_redirect(
-                sess,
-                drive_key,
-                url_path.lstrip("/"),
-                user_agent=ua,
-                nocache=nocache,
-                is_head=False,
-                already_decoded=True,
-                hint_fid=fid or None,
-                hint_pick_code=pick_code or "",
-                hint_account_id=account_id,
-                hint_trusted=bool(fid),
-                strict_account_id=account_id,
-                priority_override=PRIORITY_BACKGROUND,
-            )
-
-    def _resolve_once(*, nocache: bool = False):
-        # B-08: 若未显式传入外部会话，则仅在解析直链瞬间使用极短会话并立刻释放，下载过程零 DB 占用
-        if db is not None:
-            return _resolve(db, nocache=nocache)
-        with SessionLocal() as short_db:
-            return _resolve(short_db, nocache=nocache)
 
     target_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target_path.with_name(
@@ -580,13 +554,28 @@ def _default_download_sidecar(
     )
     for link_attempt in range(2):
         force_fresh = link_attempt > 0
-        link, cache_state, _r_ms, _h_ms = _resolve_once(nocache=force_fresh)
-        url = str(getattr(link, "url", "") or "").strip()
+        resolved = core_client.resolve_direct_link(
+            drive_key,
+            url_path.lstrip("/"),
+            db=db,
+            user_agent=ua,
+            nocache=force_fresh,
+            is_head=False,
+            already_decoded=True,
+            hint_fid=fid or None,
+            hint_pick_code=pick_code or "",
+            hint_account_id=account_id,
+            hint_trusted=bool(fid),
+            strict_account_id=account_id,
+            priority_override=PRIORITY_BACKGROUND,
+        )
+        url = str(resolved.get("url") or "").strip()
+        cache_state = str(resolved.get("cache_state") or "")
         if not url:
             raise RuntimeError("未解析到有效伴随文件直链")
 
         req_headers: dict[str, str] = {"User-Agent": ua}
-        for k, v in getattr(link, "upstream_headers", ()) or ():
+        for k, v in resolved.get("upstream_headers") or ():
             if str(k).strip() and str(v).strip():
                 req_headers[str(k)] = str(v)
 

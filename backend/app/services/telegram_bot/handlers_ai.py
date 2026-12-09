@@ -270,7 +270,8 @@ class AiHandlerMixin:
             def _job_mi(wdb: Session) -> str:
                 from app.services.mediainfo_sync import sync_mediainfo_from_emby
 
-                res = sync_mediainfo_from_emby(wdb, root="/媒体库", probe_missing=False, rescan_health=True, trigger="telegram")
+                del wdb
+                res = sync_mediainfo_from_emby(None, root="/媒体库", probe_missing=False, rescan_health=True, trigger="telegram")
                 return str(res.get("message") or "同步完成")
 
             self._run_async(chat_id, message_id, "⏳ 正在从 Emby 补齐 MediaInfo，请稍候...", _job_mi, "🎬 MediaInfo 同步结果")

@@ -112,13 +112,12 @@ def reload_dl302(*, timeout_seconds: float = 2.0, throttle_key: str | None = Non
     """热重载可选纯 Python 反代 302 插件（双进程控制面 :8000 不抢绑反代端口，统一交由 :8001 播放面承载）。"""
     _ = (timeout_seconds, throttle_key)
     try:
+        from app.services import core_client
         from app.services.playback_sync import is_control_with_split_playback
 
         if is_control_with_split_playback():
             return True, "delegated_to_playback_process"
-        from app.services import dl2_reverse_proxy
-
-        status = dl2_reverse_proxy.reload_reverse_proxy()
+        status = core_client.reload_reverse_proxy()
         return True, str(status.get("note") or "ok")
     except Exception as exc:
         logger.warning("python reverse proxy reload failed: %s", exc)

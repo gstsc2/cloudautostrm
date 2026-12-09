@@ -25,6 +25,24 @@ if [ -d /app/backend/data/backups ]; then
   chmod 600 /app/backend/data/backups/*.zip 2>/dev/null || true
 fi
 
+# v2.61.0 Batch B: 若镜像不含本地核心模块（纯开源壳 Dockerfile.oss），自动退回单进程控制面，杜绝 :8001 崩溃循环
+_has_local_core=0
+if [ -f /app/backend/app/services/dl2_redirect.py ]; then
+  _has_local_core=1
+else
+  for _so in /app/backend/app/services/dl2_redirect*.so; do
+    if [ -f "$_so" ]; then
+      _has_local_core=1
+      break
+    fi
+  done
+fi
+if [ "$_has_local_core" = "0" ]; then
+  echo "[entrypoint] 未检测到本地核心播放模块（OSS 纯开源壳模式），自动切换为单进程控制面（DUAL_PROCESS_PLAYBACK=0）"
+  DUAL_PROCESS_PLAYBACK=0
+  export DUAL_PROCESS_PLAYBACK
+fi
+
 # v2.46.1: 支持通过 DUAL_PROCESS_PLAYBACK=0 一键退回低内存单进程模式（默认 1 为双进程隔离）
 case "${DUAL_PROCESS_PLAYBACK:-1}" in
   0|false|FALSE|no|NO|off|OFF)
@@ -43,7 +61,7 @@ nodaemon=true
 [program:uvicorn]
 directory=/app/backend
 environment=APP_ROLE="all",DUAL_PROCESS_PLAYBACK="0"
-command=python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+command=python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --timeout-keep-alive 75 --backlog 2048
 autostart=true
 autorestart=true
 stdout_logfile=/dev/fd/1
@@ -65,5 +83,10 @@ serverurl=unix:///run/supervisor.sock
 EOF
     ;;
 esac
+
+if [ -z "${CORE_INTERNAL_TOKEN:-}" ]; then
+  CORE_INTERNAL_TOKEN="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+  export CORE_INTERNAL_TOKEN
+fi
 
 exec /usr/bin/supervisord -c /etc/supervisord.conf

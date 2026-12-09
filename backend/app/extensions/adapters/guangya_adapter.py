@@ -449,7 +449,8 @@ class GuangyaClientLite:
                     raise RuntimeError("无可用的 refresh_token")
                 headers = self._account_headers()
                 headers["x-action"] = "401"
-                response = requests.post(
+                headers["authorization"] = None
+                response = self._session.post(
                     f"{self.API_ACCOUNT}/auth/token",
                     headers=headers,
                     json={
@@ -696,7 +697,8 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         no_login: bool = False,
     ):
         super().__init__(cookie, index, config=config, no_login=no_login)
-        self._account_name = _clean_text(account_name) or f"光鸭用户{self.index}"
+        self._explicit_account_name = _clean_text(account_name)
+        self._account_name = self._explicit_account_name or f"光鸭用户{self.index}"
         self._auth_state: dict[str, Any] | None = None
         self._client = GuangyaClientLite(
             access_token=_clean_text(self.config.get("access_token")),
@@ -707,7 +709,7 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
             on_token_refreshed=self._persist_rotated_tokens,
             on_token_reused=self._sync_runtime_config,
             drive_type=self.DRIVE_TYPE,
-            account_name_getter=lambda: getattr(self, "account_name", None) or self._account_name,
+            account_name_getter=lambda: _clean_text(getattr(self, "account_name", "")) or self._explicit_account_name or None,
         )
         self.config["device_id"] = self._client.device_id
 

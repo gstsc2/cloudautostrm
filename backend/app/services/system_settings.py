@@ -60,6 +60,18 @@ def update_save_rule_config(db: Session, *, payload: dict[str, Any]) -> SystemCo
     return item
 
 
+def _read_monitor_organize_payload(db: Session) -> dict[str, Any]:
+    """纯只读读取 monitor_organize SystemConfig，行不存在直接返回 {}，严禁隐式 INSERT/flush 触发写锁。"""
+    item = (
+        db.execute(select(SystemConfig).where(SystemConfig.config_key == MONITOR_ORGANIZE_CONFIG_KEY).limit(1))
+        .scalars()
+        .first()
+    )
+    if item is None:
+        return {}
+    return _load_json(item.config_json)
+
+
 def _monitor_organize_payload(db: Session) -> tuple[Any, dict[str, Any]]:
     item = get_or_create_system_config(db, config_key=MONITOR_ORGANIZE_CONFIG_KEY)
     return item, _load_json(item.config_json)
@@ -72,7 +84,7 @@ def get_variety_episode_mode(db: Session) -> str:
         normalize_variety_mode,
     )
 
-    _item, raw = _monitor_organize_payload(db)
+    raw = _read_monitor_organize_payload(db)
     stored = raw.get("variety_episode_mode")
     if stored:
         return normalize_variety_mode(stored)
@@ -92,7 +104,7 @@ def get_variety_episode_mode_with_source(db: Session) -> tuple[str, str]:
         normalize_variety_mode,
     )
 
-    _item, raw = _monitor_organize_payload(db)
+    raw = _read_monitor_organize_payload(db)
     if raw.get("variety_episode_mode"):
         return normalize_variety_mode(raw.get("variety_episode_mode")), "db"
     try:
@@ -128,7 +140,7 @@ def get_variety_extra_config(db: Session) -> tuple[str, list[str]]:
         normalize_variety_extra_policy,
     )
 
-    _item, raw = _monitor_organize_payload(db)
+    raw = _read_monitor_organize_payload(db)
     policy = normalize_variety_extra_policy(raw.get("variety_extra_policy"))
     keywords = normalize_variety_extra_keywords(raw.get("variety_extra_keywords"))
     return policy, keywords
@@ -163,24 +175,48 @@ def update_variety_extra_config(
     )
 
 
-def get_task_variety_extra_override(db: Session, task_id: int) -> tuple[str | None, list[str]]:
-    """读取单条整理任务的综艺加更/衍生版覆盖配置（None 表示继承全局）。"""
+def get_task_filter_overrides(db: Session, task_id: int) -> dict[str, Any]:
+    """读取单条整理任务的过滤与加更覆盖配置（零 DB 迁移）。"""
     from app.services.monitor_organize.episode_seq import (
         VARIETY_EXTRA_POLICIES,
+        normalize_exclude_keywords,
         normalize_variety_extra_keywords,
     )
 
-    _item, raw = _monitor_organize_payload(db)
+    raw = _read_monitor_organize_payload(db)
     overrides = raw.get("task_variety_extra_overrides")
     if not isinstance(overrides, dict):
-        return None, []
+        return {
+            "variety_extra_policy": None,
+            "variety_extra_keywords": [],
+            "exclude_keywords": [],
+            "tmdb_season_skip_unmatched": False,
+        }
     entry = overrides.get(str(int(task_id)))
     if not isinstance(entry, dict):
-        return None, []
+        return {
+            "variety_extra_policy": None,
+            "variety_extra_keywords": [],
+            "exclude_keywords": [],
+            "tmdb_season_skip_unmatched": False,
+        }
     raw_pol = str(entry.get("policy") or "").strip().lower()
     pol = raw_pol if raw_pol in VARIETY_EXTRA_POLICIES else None
     kws = normalize_variety_extra_keywords(entry.get("keywords"))
-    return pol, kws
+    ex_kws = normalize_exclude_keywords(entry.get("exclude_keywords"))
+    skip_unmatched = entry.get("tmdb_season_skip_unmatched") is True
+    return {
+        "variety_extra_policy": pol,
+        "variety_extra_keywords": kws,
+        "exclude_keywords": ex_kws,
+        "tmdb_season_skip_unmatched": skip_unmatched,
+    }
+
+
+def get_task_variety_extra_override(db: Session, task_id: int) -> tuple[str | None, list[str]]:
+    """读取单条整理任务的综艺加更/衍生版覆盖配置（None 表示继承全局）。"""
+    ov = get_task_filter_overrides(db, task_id)
+    return ov["variety_extra_policy"], ov["variety_extra_keywords"]
 
 
 def set_task_variety_extra_override(
@@ -191,10 +227,15 @@ def set_task_variety_extra_override(
     keywords: list[str] | str | None = None,
     policy_set: bool = False,
     keywords_set: bool = False,
+    exclude_keywords: list[str] | str | None = None,
+    exclude_keywords_set: bool = False,
+    tmdb_season_skip_unmatched: bool | None = None,
+    tmdb_season_skip_unmatched_set: bool = False,
 ) -> tuple[str | None, list[str]]:
-    """写入单条整理任务的综艺加更/衍生版覆盖配置（零 DB 迁移）。"""
+    """写入单条整理任务的综艺加更/衍生版及过滤覆盖配置（零 DB 迁移）。"""
     from app.services.monitor_organize.episode_seq import (
         VARIETY_EXTRA_POLICIES,
+        normalize_exclude_keywords,
         normalize_variety_extra_keywords,
     )
 
@@ -218,6 +259,19 @@ def set_task_variety_extra_override(
             cur["keywords"] = kws
         else:
             cur.pop("keywords", None)
+    if exclude_keywords_set:
+        ex_kws = normalize_exclude_keywords(exclude_keywords)
+        if ex_kws:
+            cur["exclude_keywords"] = ex_kws
+        else:
+            cur.pop("exclude_keywords", None)
+    if tmdb_season_skip_unmatched_set:
+        if tmdb_season_skip_unmatched is not None and not isinstance(tmdb_season_skip_unmatched, bool):
+            raise ValueError("tmdb_season_skip_unmatched 必须为布尔值")
+        if tmdb_season_skip_unmatched is True:
+            cur["tmdb_season_skip_unmatched"] = True
+        else:
+            cur.pop("tmdb_season_skip_unmatched", None)
     if cur:
         overrides[key] = cur
     else:
@@ -226,6 +280,22 @@ def set_task_variety_extra_override(
     item.config_json = json.dumps(raw, ensure_ascii=False)
     db.flush()
     return get_task_variety_extra_override(db, task_id)
+
+
+def delete_task_variety_extra_override(db: Session, task_id: int) -> bool:
+    """删除整理任务时同步清理 task_variety_extra_overrides 残留键，防止后续 task_id 复用串配置。"""
+    item, raw = _monitor_organize_payload(db)
+    overrides = raw.get("task_variety_extra_overrides")
+    if not isinstance(overrides, dict):
+        return False
+    key = str(int(task_id))
+    if key not in overrides:
+        return False
+    overrides.pop(key, None)
+    raw["task_variety_extra_overrides"] = overrides
+    item.config_json = json.dumps(raw, ensure_ascii=False)
+    db.flush()
+    return True
 
 
 def resolve_task_variety_extra_config(db: Session, task_id: int) -> tuple[str, list[str]]:
@@ -278,7 +348,7 @@ def _normalize_custom_naming_templates(raw_list: Any) -> list[dict[str, str]]:
 
 def get_naming_center_advanced_config(db: Session) -> dict[str, Any]:
     """v2.39.11 / v2.42.0: 读取「识别与命名中心」扩展策略（零 DB 迁移，复用 monitor_organize_settings JSON）。"""
-    _item, raw = _monitor_organize_payload(db)
+    raw = _read_monitor_organize_payload(db)
     tv_sp = str(raw.get("tv_special_policy") or "season00").strip().lower()
     if tv_sp not in TV_SPECIAL_POLICIES:
         tv_sp = "season00"

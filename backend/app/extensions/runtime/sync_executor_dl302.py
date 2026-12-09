@@ -904,9 +904,9 @@ class Dl302SyncExecutor:
                     cached_pre_sha1 = ""
                     if not apply_wash:
                         try:
-                            from app.services import native_cas
+                            from app.services import core_client
 
-                            ch = native_cas.lookup_cached_hashes(
+                            ch = core_client.lookup_cas_cached_hashes(
                                 int(getattr(src_row, "id", 0) or 0),
                                 full_src,
                                 fid,
@@ -961,9 +961,9 @@ class Dl302SyncExecutor:
                     cached_sha256 = ""
                     if not apply_wash:
                         try:
-                            from app.services import native_cas
+                            from app.services import core_client
 
-                            ch = native_cas.lookup_cached_hashes(
+                            ch = core_client.lookup_cas_cached_hashes(
                                 int(getattr(src_row, "id", 0) or 0),
                                 full_src,
                                 fid,

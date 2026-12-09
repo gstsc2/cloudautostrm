@@ -182,12 +182,16 @@ def _task_out(task: MonitorOrganizeTask, db: Session | None = None) -> OrganizeT
     data["redundant_config"] = rc_clean
     data["wash_rules"] = wr_clean
     if db is not None and getattr(task, "id", None) is not None:
-        t_pol, t_kws = system_settings.get_task_variety_extra_override(db, int(task.id))
-        data["variety_extra_policy"] = t_pol
-        data["variety_extra_keywords"] = t_kws
+        t_ov = system_settings.get_task_filter_overrides(db, int(task.id))
+        data["variety_extra_policy"] = t_ov["variety_extra_policy"]
+        data["variety_extra_keywords"] = t_ov["variety_extra_keywords"]
+        data["exclude_keywords"] = t_ov["exclude_keywords"]
+        data["tmdb_season_skip_unmatched"] = bool(t_ov["tmdb_season_skip_unmatched"])
     else:
         data["variety_extra_policy"] = None
         data["variety_extra_keywords"] = []
+        data["exclude_keywords"] = []
+        data["tmdb_season_skip_unmatched"] = False
     return OrganizeTaskOut.model_validate(data)
 
 
@@ -513,11 +517,13 @@ def create_task(
     data["post_actions_json"] = _encode_post_actions(data.pop("post_actions", None))
     v_extra_pol = data.pop("variety_extra_policy", None)
     v_extra_kws = data.pop("variety_extra_keywords", None)
+    ex_kws = data.pop("exclude_keywords", None)
+    skip_unmatched = data.pop("tmdb_season_skip_unmatched", False)
 
     task = MonitorOrganizeTask(**data)
     db.add(task)
     db.flush()
-    if v_extra_pol is not None or v_extra_kws is not None:
+    if v_extra_pol is not None or v_extra_kws is not None or ex_kws is not None or skip_unmatched:
         try:
             system_settings.set_task_variety_extra_override(
                 db,
@@ -526,6 +532,10 @@ def create_task(
                 keywords=v_extra_kws,
                 policy_set=(v_extra_pol is not None),
                 keywords_set=(v_extra_kws is not None),
+                exclude_keywords=ex_kws,
+                exclude_keywords_set=(ex_kws is not None),
+                tmdb_season_skip_unmatched=skip_unmatched,
+                tmdb_season_skip_unmatched_set=bool(skip_unmatched),
             )
         except ValueError as exc:
             raise bad_request("MONITOR_EPISODE_MODE_INVALID", str(exc)) from exc
@@ -578,15 +588,24 @@ def clone_task(
     )
     db.add(cloned)
     db.flush()
-    orig_pol, orig_kws = system_settings.get_task_variety_extra_override(db, int(orig.id))
-    if orig_pol is not None or orig_kws:
+    orig_ov = system_settings.get_task_filter_overrides(db, int(orig.id))
+    if (
+        orig_ov["variety_extra_policy"] is not None
+        or orig_ov["variety_extra_keywords"]
+        or orig_ov["exclude_keywords"]
+        or orig_ov["tmdb_season_skip_unmatched"]
+    ):
         system_settings.set_task_variety_extra_override(
             db,
             int(cloned.id),
-            policy=orig_pol,
-            keywords=orig_kws,
-            policy_set=(orig_pol is not None),
-            keywords_set=bool(orig_kws),
+            policy=orig_ov["variety_extra_policy"],
+            keywords=orig_ov["variety_extra_keywords"],
+            policy_set=(orig_ov["variety_extra_policy"] is not None),
+            keywords_set=bool(orig_ov["variety_extra_keywords"]),
+            exclude_keywords=orig_ov["exclude_keywords"],
+            exclude_keywords_set=bool(orig_ov["exclude_keywords"]),
+            tmdb_season_skip_unmatched=bool(orig_ov["tmdb_season_skip_unmatched"]),
+            tmdb_season_skip_unmatched_set=bool(orig_ov["tmdb_season_skip_unmatched"]),
         )
     _audit(db, current, request, action="monitor_organize.task.clone", target_type="monitor_organize_task", target_id=str(cloned.id))
     db.commit()
@@ -681,11 +700,15 @@ def update_task(
         data["redundant_config"] = _encode_redundant_config(merged_rc)
     has_extra_pol = "variety_extra_policy" in data
     has_extra_kws = "variety_extra_keywords" in data
+    has_ex_kws = "exclude_keywords" in data
+    has_skip_unmatched = "tmdb_season_skip_unmatched" in data
     v_extra_pol = data.pop("variety_extra_policy", None)
     v_extra_kws = data.pop("variety_extra_keywords", None)
+    ex_kws = data.pop("exclude_keywords", None)
+    skip_unmatched = data.pop("tmdb_season_skip_unmatched", None)
     for key, value in data.items():
         setattr(task, key, value)
-    if has_extra_pol or has_extra_kws:
+    if has_extra_pol or has_extra_kws or has_ex_kws or has_skip_unmatched:
         try:
             system_settings.set_task_variety_extra_override(
                 db,
@@ -694,6 +717,10 @@ def update_task(
                 keywords=v_extra_kws,
                 policy_set=has_extra_pol,
                 keywords_set=has_extra_kws,
+                exclude_keywords=ex_kws,
+                exclude_keywords_set=has_ex_kws,
+                tmdb_season_skip_unmatched=skip_unmatched,
+                tmdb_season_skip_unmatched_set=has_skip_unmatched,
             )
         except ValueError as exc:
             raise bad_request("MONITOR_EPISODE_MODE_INVALID", str(exc)) from exc
@@ -714,6 +741,7 @@ def delete_task(
     if task is None:
         raise not_found("MONITOR_TASK_NOT_FOUND", "整理任务不存在")
     db.delete(task)
+    system_settings.delete_task_variety_extra_override(db, int(task_id))
     _audit(db, current, request, action="monitor_organize.task.delete", target_type="monitor_organize_task", target_id=str(task_id))
     db.commit()
     return {"ok": True}
@@ -1166,7 +1194,23 @@ def batch_override_plan_items(
 
     data = payload.model_dump(exclude_unset=True)
     provided = set(data.keys()) - {"item_ids"}
-    updated_items: list[PlanItemOut] = []
+    from app.services.magic_regex import get_enabled_magic_regex_map
+    from app.services.monitor_organize import classify, naming
+
+    classify.upgrade_legacy_defaults(db)
+    shared_rules_by_type = classify.load_rules(db)
+    shared_templates = naming.resolve_templates(
+        db,
+        movie_dir_template=task.movie_dir_template,
+        tv_dir_template=task.tv_dir_template,
+        season_folder_template=task.season_folder_template,
+        movie_file_template=task.movie_rename_template,
+        tv_file_template=task.tv_rename_template,
+    )
+    shared_magic_regex_map = get_enabled_magic_regex_map(db)
+    prefetched_details: dict[tuple[str, int], dict[str, Any] | None] = {}
+
+    updated_orm_items: list[MonitorOrganizePlanItem] = []
     for item_id in payload.item_ids:
         item = db.get(MonitorOrganizePlanItem, int(item_id))
         if item is None or item.run_id != run_id:
@@ -1186,9 +1230,20 @@ def batch_override_plan_items(
             locked=bool(data.get("locked", True)),
             note=data.get("note"),
             provided_fields=provided,
+            recalculate_run=False,
+            prefetched_details=prefetched_details,
+            shared_rules_by_type=shared_rules_by_type,
+            shared_templates=shared_templates,
+            shared_magic_regex_map=shared_magic_regex_map,
         )
-        updated_items.append(PlanItemOut.model_validate(updated))
+        updated_orm_items.append(updated)
 
+    if updated_orm_items:
+        runner._compute_quality_flags(list(run.items or []), use_tmdb=bool(task.use_tmdb))
+        runner._recalculate_stats(run)
+        db.flush()
+
+    updated_items = [PlanItemOut.model_validate(it) for it in updated_orm_items]
     _audit(db, current, request, action="monitor_organize.item.batch_override", target_type="monitor_organize_run", target_id=str(run_id))
     db.commit()
     return BatchOverrideOut(updated=len(updated_items), items=updated_items)

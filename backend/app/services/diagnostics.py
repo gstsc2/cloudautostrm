@@ -45,7 +45,6 @@ from app.models.task_execution import TaskExecution
 from app.services.account_write_coordinator import snapshot_active_writes
 from app.services.background_jobs import background_job_manager
 from app.services.cache_freshness_coordinator import snapshot_coordinator_stats
-from app.services.edge_gateway import merge_edge_gateway_telemetry, snapshot_edge_gateway_telemetry
 from app.services.outbound_probe_coordinator import outbound_probe_coordinator
 from app.services.post_ingest_pipeline import post_ingest_pipeline
 from app.services.system_config_store import read_config_raw, write_config_raw
@@ -293,9 +292,7 @@ def get_diagnostic_status(db: Session) -> dict[str, Any]:
     total_diag_bytes = sum(int(s["size_bytes"]) for s in diag_files)
     total_all_bytes = sum(int(s["size_bytes"]) for s in sources)
     dl2_playback = _snapshot_dl2_playback_safe()
-    edge_snap = snapshot_edge_gateway_telemetry()
-    if isinstance(dl2_playback, dict) and dl2_playback.get("source") == "playback_process":
-        edge_snap = merge_edge_gateway_telemetry(edge_snap, dl2_playback.get("edge_gateway"))
+    edge_snap = _snapshot_edge_gateway_safe(dl2_playback)
     return {
         "enabled": bool(_DIAGNOSTIC_ENABLED),
         "current_level": "DEBUG" if _DIAGNOSTIC_ENABLED else _DEFAULT_LEVEL_NAME,
@@ -325,6 +322,20 @@ def _snapshot_dl2_playback_safe() -> dict[str, Any]:
     from app.services.playback_sync import fetch_playback_stats_snapshot
 
     return fetch_playback_stats_snapshot(timeout=1.5)
+
+
+def _snapshot_edge_gateway_safe(dl2_playback: Any) -> dict[str, Any]:
+    remote_edge = dl2_playback.get("edge_gateway") if isinstance(dl2_playback, dict) else None
+    try:
+        from app.services.edge_gateway import merge_edge_gateway_telemetry, snapshot_edge_gateway_telemetry
+    except ImportError:
+        if isinstance(remote_edge, dict) and remote_edge:
+            return dict(remote_edge)
+        return {"available": False, "state": "absent"}
+    edge_snap = snapshot_edge_gateway_telemetry()
+    if isinstance(dl2_playback, dict) and dl2_playback.get("source") == "playback_process":
+        edge_snap = merge_edge_gateway_telemetry(edge_snap, remote_edge)
+    return edge_snap
 
 
 def _snapshot_drive_runtime_safe() -> dict[str, Any]:
@@ -425,9 +436,7 @@ def _collect_system_info(db: Session) -> dict[str, Any]:
     conn = db.connection()
     dialect_name = str(getattr(getattr(conn, "dialect", None), "name", "unknown"))
     bundle_dl2_playback = _snapshot_dl2_playback_safe()
-    bundle_edge_snap = snapshot_edge_gateway_telemetry()
-    if isinstance(bundle_dl2_playback, dict) and bundle_dl2_playback.get("source") == "playback_process":
-        bundle_edge_snap = merge_edge_gateway_telemetry(bundle_edge_snap, bundle_dl2_playback.get("edge_gateway"))
+    bundle_edge_snap = _snapshot_edge_gateway_safe(bundle_dl2_playback)
     return {
         "app_name": settings.app_name,
         "version": APP_VERSION,

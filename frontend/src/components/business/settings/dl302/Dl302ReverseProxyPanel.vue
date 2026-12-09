@@ -129,7 +129,7 @@ const {
             <Trash2 class="h-4 w-4" />
           </Button>
         </div>
-        <div class="grid grid-cols-2 gap-2">
+        <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
           <div>
             <label class="mb-1 block text-xs text-[hsl(var(--muted-foreground))]">名称</label>
             <Input v-model="target.name" placeholder="如：Emby 302 反代" :disabled="!canWrite" class="h-8 text-sm" />
@@ -154,7 +154,7 @@ const {
           </div>
           <div>
             <label class="mb-1 block text-xs text-[hsl(var(--muted-foreground))]">路径偏移</label>
-            <Input v-model="target.path_offset" type="number" placeholder="0" :disabled="!canWrite" class="h-8 text-sm" />
+            <Input v-model.number="target.path_offset" type="number" placeholder="0" :disabled="!canWrite" class="h-8 text-sm" />
           </div>
           <div class="flex flex-wrap items-end gap-x-4 gap-y-2 pb-1">
             <label class="flex items-center gap-2 text-xs text-[hsl(var(--foreground))]">

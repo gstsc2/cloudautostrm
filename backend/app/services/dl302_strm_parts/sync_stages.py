@@ -1128,14 +1128,14 @@ def stage5_finalize_sync_result(
                 },
             )
         try:
-            from app.services.dl2_redirect import prewarm_dl2_urls_async
+            from app.services import core_client
 
             changed_urls = list(stats.get("changed_urls") or [])
             changed_set = set(changed_urls)
             all_urls = list(stats.get("all_urls") or [])
             prewarm_urls = changed_urls + [u for u in all_urls if u not in changed_set]
             if prewarm_urls:
-                prewarm_dl2_urls_async(prewarm_urls, trigger=f"sync:{sync_mode}")
+                core_client.submit_prewarm(prewarm_urls, sync=False, trigger=f"sync:{sync_mode}")
         except Exception as prewarm_exc:
             logger.debug("dl2 预热触发跳过 sync mode=%s err=%s", sync_mode, prewarm_exc)
         single_sync_acc_id = int(accounts[0].id) if (account_ids and len(accounts) == 1) else None

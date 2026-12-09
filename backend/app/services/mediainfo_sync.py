@@ -29,6 +29,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.net_safety import is_path_within, mask_secrets, validate_outbound_url
+from app.core.playback_contract import (
+    DEFAULT_PLAYBACK_FIRST_PLAY_CONFIG,
+    normalize_playback_first_play_config,
+)
 from app.models.media_post import ExternalMediaTarget
 from app.models.system_config import SystemConfig
 from app.services import operation_logs
@@ -41,15 +45,6 @@ _ITEM_TYPES = "Movie,Episode"
 _PAGE = 500
 _PROBE_INTERVAL_SECONDS = 1.5
 PLAYBACK_FIRST_PLAY_CONFIG_KEY = "playback_first_play_config"
-DEFAULT_PLAYBACK_FIRST_PLAY_CONFIG: dict[str, Any] = {
-    "mediainfo_preprobe_enabled": True,
-    "max_changed_strm_trigger": 50,
-    "max_batch_items": 15,
-    "delay_seconds": 10.0,
-    "interval_115_seconds": 3.0,
-    "interval_other_seconds": 2.0,
-    "write_sidecar_json": True,
-}
 _PREPROBE_LOCK = threading.Lock()
 _GENERIC_SEASON_DIR_RE = re.compile(
     r"^(?:season[\s._-]*\d*|s\d{1,3}|specials?|sp|ova|oad|extras?|第[0-9一二三四五六七八九十百]+季|特别篇|番外)$",
@@ -58,84 +53,6 @@ _GENERIC_SEASON_DIR_RE = re.compile(
 _EPISODE_FILE_RE = re.compile(r"(?:^|[\s._\-\[\(])(?:s\d{1,2}e\d{1,3}|ep?\d{1,3}|第\d{1,3}集)(?:$|[\s._\-\]\)])", re.IGNORECASE)
 _TITLE_NOISE_TAG_RE = re.compile(r"\{[^}]*\}|\[[^\]]*\]|【[^】]*】|\(\s*(?:19|20)\d{2}\s*\)|（\s*(?:19|20)\d{2}\s*）")
 _NAME_MAX_BYTES = 255
-
-
-def normalize_playback_first_play_config(raw: Any, *, strict: bool = False) -> dict[str, Any]:
-    """规整并校验首播秒开 / 增量 MediaInfo 预探测配置（落 SystemConfig，零迁移）。"""
-    out = dict(DEFAULT_PLAYBACK_FIRST_PLAY_CONFIG)
-    if raw is None:
-        return out
-    if not isinstance(raw, dict):
-        if strict:
-            raise ValueError("playback_first_play_config 必须为 JSON 对象")
-        return out
-
-    def _parse_bool(key: str) -> bool:
-        if key not in raw:
-            return bool(out[key])
-        val = raw[key]
-        if isinstance(val, bool):
-            return val
-        if strict:
-            raise ValueError(f"playback_first_play_config.{key} 必须为布尔值")
-        if isinstance(val, str):
-            low = val.strip().lower()
-            if low in {"1", "true", "yes", "on"}:
-                return True
-            if low in {"0", "false", "no", "off"}:
-                return False
-        return bool(out[key])
-
-    def _parse_int(key: str, lo: int, hi: int) -> int:
-        if key not in raw or raw[key] is None:
-            return int(out[key])
-        val = raw[key]
-        if isinstance(val, bool) or (strict and not isinstance(val, int)):
-            if strict:
-                raise ValueError(f"playback_first_play_config.{key} 必须为 {lo}-{hi} 之间的整数")
-            return int(out[key])
-        try:
-            iv = int(val)
-        except (TypeError, ValueError) as exc:
-            if strict:
-                raise ValueError(f"playback_first_play_config.{key} 必须为整数") from exc
-            logger.debug("playback_first_play_config invalid int %s=%r: %s", key, val, exc)
-            return int(out[key])
-        if strict and (iv < lo or iv > hi):
-            raise ValueError(f"playback_first_play_config.{key} 必须在 {lo}-{hi} 之间")
-        return max(lo, min(hi, iv))
-
-    def _parse_float(key: str, lo: float, hi: float) -> float:
-        if key not in raw or raw[key] is None:
-            return float(out[key])
-        val = raw[key]
-        if isinstance(val, bool) or (strict and not isinstance(val, (int, float))):
-            if strict:
-                raise ValueError(f"playback_first_play_config.{key} 必须为 {lo}-{hi} 之间的数值")
-            return float(out[key])
-        try:
-            fv = float(val)
-        except (TypeError, ValueError) as exc:
-            if strict:
-                raise ValueError(f"playback_first_play_config.{key} 必须为数值") from exc
-            logger.debug("playback_first_play_config invalid float %s=%r: %s", key, val, exc)
-            return float(out[key])
-        if not math.isfinite(fv):
-            if strict:
-                raise ValueError(f"playback_first_play_config.{key} 必须为有限数值")
-            return float(out[key])
-        if strict and (fv < lo or fv > hi):
-            raise ValueError(f"playback_first_play_config.{key} 必须在 {lo}-{hi} 之间")
-        return round(max(lo, min(hi, fv)), 2)
-
-    out["mediainfo_preprobe_enabled"] = _parse_bool("mediainfo_preprobe_enabled")
-    out["write_sidecar_json"] = _parse_bool("write_sidecar_json")
-    out["max_changed_strm_trigger"] = _parse_int("max_changed_strm_trigger", 1, 500)
-    out["max_batch_items"] = _parse_int("max_batch_items", 1, 30)
-    out["delay_seconds"] = _parse_float("delay_seconds", 0.0, 120.0)
-    out["interval_115_seconds"] = _parse_float("interval_115_seconds", 3.0, 30.0)
-    out["interval_other_seconds"] = _parse_float("interval_other_seconds", 2.0, 30.0)
-    return out
 
 
 def load_playback_first_play_config(db: Session) -> dict[str, Any]:

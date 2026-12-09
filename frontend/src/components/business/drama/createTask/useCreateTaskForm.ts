@@ -1,6 +1,6 @@
 import { ref, reactive, computed, watch, nextTick, onBeforeUnmount, inject, type InjectionKey } from 'vue'
 import { previewShare, previewShareBatch, browseDrive } from '@/api/tasks'
-import { fetchCategoryRules, fetchMonitorSources, fetchOrganizeTasks } from '@/api/monitorOrganize'
+import { fetchCategoryRules, fetchEpisodeMode, fetchMonitorSources, fetchOrganizeTasks } from '@/api/monitorOrganize'
 import type { CategoryRules, MonitorSourceItem, OrganizeTaskItem } from '@/types/monitorOrganize'
 import type { TaskSuggestionItem } from '@/types/resourceSearch'
 import type { ResourceSearchAction } from '@/components/business/drama/ResourceSearchDialog.vue'
@@ -91,6 +91,8 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     ignore_extension: true,
     variety_episode_mode: '' as '' | 'slot' | 'per_file' | 'per_period' | 'tmdb_season',
     variety_extra_policy: '' as '' | 'same_season' | 'season00' | 'exclude',
+    exclude_keywords_text: '',
+    tmdb_season_skip_unmatched: false,
     runweek_mode: 'manual' as 'auto' | 'manual',
     runweek: [] as number[],
     enddate: '',
@@ -356,6 +358,24 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       desc: '同期多版本共用同一集号，Emby 自动折叠为同集多版本下拉项。',
     },
   }
+  const globalEpisodeMode = ref<string>('per_period')
+  const effectiveVarietyEpisodeMode = computed(() => state.variety_episode_mode || globalEpisodeMode.value || 'per_period')
+
+  function parseExcludeKeywordsText(raw: string): string[] {
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const part of String(raw || '').split(/[,，\r\n]+/)) {
+      const cleaned = part.trim().slice(0, 64).trim()
+      if (!cleaned) continue
+      const key = cleaned.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(cleaned)
+      if (out.length >= 50) break
+    }
+    return out
+  }
+
   const activeVarietyDesc = computed(() => DRAMA_VARIETY_MODE_DESC[state.variety_episode_mode] || DRAMA_VARIETY_MODE_DESC[''])
   const hasCustomNamingOverride = computed(() =>
     Boolean(
@@ -500,7 +520,14 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   watch(
     () => [props.open, props.editTask?.id, magicRegexData.value?.rules?.length, customNamingTemplates.value.length] as const,
     ([isOpen]) => {
-      if (isOpen) syncUnifiedNamingChoice()
+      if (isOpen) {
+        syncUnifiedNamingChoice()
+        fetchEpisodeMode()
+          .then((res) => {
+            if (res?.mode) globalEpisodeMode.value = res.mode
+          })
+          .catch(() => {})
+      }
     },
   )
 
@@ -633,6 +660,13 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
         state.dedup_library_episodes = (task.extra as any)?.dedup_library_episodes !== false
         state.variety_episode_mode = (String((task.extra as any)?.variety_episode_mode || '') as any) || ''
         state.variety_extra_policy = (String((task.extra as any)?.variety_extra_policy || '') as any) || ''
+        const rawExcludeKws = (task.extra as any)?.exclude_keywords
+        state.exclude_keywords_text = Array.isArray(rawExcludeKws)
+          ? rawExcludeKws.map((x: any) => String(x || '').trim()).filter(Boolean).join(', ')
+          : typeof rawExcludeKws === 'string'
+            ? rawExcludeKws
+            : ''
+        state.tmdb_season_skip_unmatched = (task.extra as any)?.tmdb_season_skip_unmatched === true
         state.custom_naming_template_id = String((task.extra as any)?.custom_naming_template_id || '').trim()
         syncUnifiedNamingChoice()
         const rawOnlyAfter = (task.extra as any)?.only_after_episode
@@ -768,6 +802,8 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     state.dedup_library_episodes = true
     state.variety_episode_mode = ''
     state.variety_extra_policy = ''
+    state.exclude_keywords_text = ''
+    state.tmdb_season_skip_unmatched = false
     unifiedNamingChoice.value = 'default'
     state.only_after_episode = null
     state.auto_delete_on_complete = false
@@ -1093,6 +1129,9 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     variety_episode_mode: state.variety_episode_mode || null,
     variety_extra_policy: state.variety_extra_policy || null,
     custom_naming_template_id: state.custom_naming_template_id.trim() || null,
+    exclude_keywords: parseExcludeKeywordsText(state.exclude_keywords_text),
+    tmdb_season_skip_unmatched:
+      effectiveVarietyEpisodeMode.value === 'tmdb_season' ? Boolean(state.tmdb_season_skip_unmatched) : false,
     allow_archives: Boolean(state.auto_unarchive_enable),
   }))
 
@@ -2081,6 +2120,17 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     } else {
       delete extra.variety_extra_policy
     }
+    const parsedExcludeKws = parseExcludeKeywordsText(state.exclude_keywords_text)
+    if (parsedExcludeKws.length) {
+      extra.exclude_keywords = parsedExcludeKws
+    } else {
+      delete extra.exclude_keywords
+    }
+    if (state.tmdb_season_skip_unmatched) {
+      extra.tmdb_season_skip_unmatched = true
+    } else {
+      delete extra.tmdb_season_skip_unmatched
+    }
     if (state.custom_naming_template_id.trim()) {
       extra.custom_naming_template_id = state.custom_naming_template_id.trim()
     } else {
@@ -2556,6 +2606,8 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     getTmdbTitle,
     getTmdbYear,
     getTmdbPoster,
+    globalEpisodeMode,
+    effectiveVarietyEpisodeMode,
   }
 }
 

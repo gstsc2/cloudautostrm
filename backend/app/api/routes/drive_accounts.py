@@ -106,6 +106,28 @@ def _lsdir_refresh_status_payload(account_id: int | None) -> dict[str, object] |
 _RELOAD_SKIP_LOGGED: dict[tuple[str, str], float] = {}
 
 
+def _evict_drive_account_adapter_cache(
+    account_id: int,
+    *,
+    drive_type: str | None = None,
+    account_name: str | None = None,
+    notify_playback: bool = False,
+) -> None:
+    """清理控制面本地 AdapterFactory 缓存；按需经 playback_sync 同步逐出播放进程适配器缓存（零直连 dl2_redirect）。"""
+    dt = str(drive_type or "").strip()
+    aname = str(account_name or "").strip()
+    AdapterFactory.clear_cache(drive_type=dt or None, account_name=aname or None)
+    if notify_playback:
+        from app.services.playback_sync import notify_playback_sync
+
+        notify_playback_sync(
+            account_id=int(account_id),
+            drive_type=dt or None,
+            account_name=aname or None,
+            invalidate_accounts=False,
+        )
+
+
 def _reload_dl302_if_needed(
     drive_type: str | None,
     *,
@@ -922,10 +944,11 @@ def post_account(request: Request, payload: DriveAccountCreateIn, current: Curre
     db.commit()
     db.refresh(account)
     try:
-        from app.services.dl2_redirect import dl2_adapter_cache
-
-        dl2_adapter_cache.pop(int(account.id))
-        AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
+        _evict_drive_account_adapter_cache(
+            int(account.id),
+            drive_type=str(account.drive_type or ""),
+            account_name=str(account.name or ""),
+        )
     except Exception as exc:
         logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
     _reload_dl302_if_needed(
@@ -984,10 +1007,11 @@ def patch_account(request: Request, account_id: int, payload: DriveAccountUpdate
     db.commit()
     db.refresh(account)
     try:
-        from app.services.dl2_redirect import dl2_adapter_cache
-
-        dl2_adapter_cache.pop(int(account.id))
-        AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
+        _evict_drive_account_adapter_cache(
+            int(account.id),
+            drive_type=str(account.drive_type or ""),
+            account_name=str(account.name or ""),
+        )
     except Exception as exc:
         logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
     _reload_dl302_if_needed(
@@ -1053,10 +1077,11 @@ def patch_account_status(request: Request, account_id: int, payload: DriveAccoun
         db.commit()
         db.refresh(account)
         try:
-            from app.services.dl2_redirect import dl2_adapter_cache
-
-            dl2_adapter_cache.pop(int(account.id))
-            AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
+            _evict_drive_account_adapter_cache(
+                int(account.id),
+                drive_type=str(account.drive_type or ""),
+                account_name=str(account.name or ""),
+            )
         except Exception as exc:
             logger.debug("启用账号清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
         _reload_dl302_if_needed(account.drive_type, enabled=True, account=account)
@@ -1077,10 +1102,11 @@ def patch_account_status(request: Request, account_id: int, payload: DriveAccoun
     db.commit()
     db.refresh(account)
     try:
-        from app.services.dl2_redirect import dl2_adapter_cache
-
-        dl2_adapter_cache.pop(int(account.id))
-        AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
+        _evict_drive_account_adapter_cache(
+            int(account.id),
+            drive_type=str(account.drive_type or ""),
+            account_name=str(account.name or ""),
+        )
     except Exception as exc:
         logger.debug("停用账号清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
     _reload_dl302_if_needed(account.drive_type, enabled=True, account=account)
@@ -1094,10 +1120,11 @@ def post_account_default(request: Request, account_id: int, current: CurrentUser
     db.commit()
     db.refresh(account)
     try:
-        from app.services.dl2_redirect import dl2_adapter_cache
-
-        dl2_adapter_cache.pop(int(account.id))
-        AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
+        _evict_drive_account_adapter_cache(
+            int(account.id),
+            drive_type=str(account.drive_type or ""),
+            account_name=str(account.name or ""),
+        )
     except Exception as exc:
         logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
     _reload_dl302_if_needed(
@@ -1195,10 +1222,11 @@ def _cleanup_deleted_accounts_runtime_state(deleted_accounts: list[tuple[int, st
         clear_lsdir_scan_state(int(aid), str(dt or ""))
         clear_static_scan_state(int(aid), str(dt or ""))
         try:
-            from app.services.dl2_redirect import dl2_adapter_cache
-
-            dl2_adapter_cache.pop(int(aid))
-            AdapterFactory.clear_cache(drive_type=str(dt or ""), account_name=str(aname or ""))
+            _evict_drive_account_adapter_cache(
+                int(aid),
+                drive_type=str(dt or ""),
+                account_name=str(aname or ""),
+            )
             if str(dt or "").strip().lower() == "115":
                 has_115 = True
                 from app.services.lsdir_engine.delta_115 import cleanup_115_account_runtime_state
@@ -1264,10 +1292,11 @@ def post_account_probe(request: Request, account_id: int, current: CurrentUser =
     db.commit()
     db.refresh(account)
     try:
-        from app.services.dl2_redirect import dl2_adapter_cache
-
-        dl2_adapter_cache.pop(int(account.id))
-        AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
+        _evict_drive_account_adapter_cache(
+            int(account.id),
+            drive_type=str(account.drive_type or ""),
+            account_name=str(account.name or ""),
+        )
     except Exception as exc:
         logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
     _reload_dl302_if_needed(
@@ -1392,10 +1421,11 @@ def post_account_open_token_start(
     db.commit()
     db.refresh(account)
     try:
-        from app.services.dl2_redirect import dl2_adapter_cache
-
-        dl2_adapter_cache.pop(int(account.id))
-        AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
+        _evict_drive_account_adapter_cache(
+            int(account.id),
+            drive_type=str(account.drive_type or ""),
+            account_name=str(account.name or ""),
+        )
     except Exception as exc:
         logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
     _reload_dl302_if_needed(
@@ -1472,10 +1502,11 @@ def post_account_auth_qrcode_poll(
         db.commit()
         db.refresh(account)
         try:
-            from app.services.dl2_redirect import dl2_adapter_cache
-
-            dl2_adapter_cache.pop(int(account.id))
-            AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
+            _evict_drive_account_adapter_cache(
+                int(account.id),
+                drive_type=str(account.drive_type or ""),
+                account_name=str(account.name or ""),
+            )
         except Exception as exc:
             logger.debug("扫码确认清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
         _reload_dl302_if_needed(
@@ -1582,13 +1613,18 @@ def post_account_auth_captcha_submit(request: Request, session_id: str, payload:
     db.commit()
     db.refresh(account)
     try:
-        from app.services.dl2_redirect import dl2_adapter_cache
-
-        dl2_adapter_cache.pop(int(account.id))
-        AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
+        _evict_drive_account_adapter_cache(
+            int(account.id),
+            drive_type=str(account.drive_type or ""),
+            account_name=str(account.name or ""),
+        )
     except Exception as exc:
         logger.debug("验证码确认清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
-    _reload_dl302_if_needed(account.drive_type)
+    _reload_dl302_if_needed(
+        account.drive_type,
+        enabled=bool(account.enabled),
+        account=account,
+    )
     _request_lsdir_cache_rebuild(
         int(account.id),
         source="api.drive_accounts.auth_captcha",
@@ -1836,10 +1872,11 @@ def post_account_auth_sms_submit(request: Request, session_id: str, payload: Dri
     db.commit()
     db.refresh(account)
     try:
-        from app.services.dl2_redirect import dl2_adapter_cache
-
-        dl2_adapter_cache.pop(int(account.id))
-        AdapterFactory.clear_cache(drive_type=str(account.drive_type or ""), account_name=str(account.name or ""))
+        _evict_drive_account_adapter_cache(
+            int(account.id),
+            drive_type=str(account.drive_type or ""),
+            account_name=str(account.name or ""),
+        )
     except Exception as exc:
         logger.debug("清理适配器缓存失败 account_id=%s err=%s", account.id, exc)
     _reload_dl302_if_needed(

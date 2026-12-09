@@ -1,39 +1,48 @@
-# Runtime & secrets (NEVER commit)
-backend/data/*
-!backend/data/.gitkeep
-data/
-deploy/data/
-deploy/strm/
-deploy/mysql-data/
-*.db
-*.db-*
-secrets.json
-.env
-.env.*
-!.env.example
-*.log
-
-# Python
-**/__pycache__/
+__pycache__/
 *.py[cod]
-.venv/
-venv*/
+/config
+.vscode
+.idea
+.venv
+*/.venv
+venv*
 .pytest_cache/
-Users/
+test.py
+.env
+.env.local
+.qoder
+.trae
+nul
+/old_project
+.dbg
+/old
+/dl302
+/dl302-bin
+Dockerfiledev
+issues.md
+test_match_flow.*
+vector_search.py
+/lcss
+debug.txt
+audit/dl2-ab-*.csv
 
-# Frontend / Node
+# Backend runtime state & local databases (never push to Git)
+backend/data/*.db*
+backend/data/*.log
+backend/data/.secrets.lock
+backend/data/.secrets.tmp.*
+backend/data/backups/
+backend/data/cache/
+backend/data/cas_store/
+backend/data/agent_uploads/
+backend/data/stream_head_cache/
+backend/data/sync/*
+backend/Users/
+
+# Frontend build artifacts & dependencies
 frontend/node_modules/
 frontend/dist/
-website/node_modules/
-website/dist/
-node_modules/
-dist/
 
-# Archives & local scratch
+# Tarball / image archives
 *.tar
 *.tar.gz
-*.zip
-.vscode/
-.idea/
-debug.txt
-issues.md

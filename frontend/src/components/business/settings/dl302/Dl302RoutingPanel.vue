@@ -14,6 +14,7 @@ const {
   configLoaded,
   policySubTab,
   accelStats,
+  accelLoaded,
   accelForm,
   savingAccel,
   loadAccelStats,
@@ -215,11 +216,28 @@ const {
     description="预缓每部影片前几 MB 并自动增量预探测新入库 STRM 的 MediaInfo，让 Emby / Jellyfin / Infuse 首次点击即秒开"
     :icon="Zap"
   >
-    <div class="space-y-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+    <div
+      v-if="accelStats?.stats_source === 'unreachable'"
+      class="space-y-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="inline-flex items-center gap-1.5 font-medium">
+          <span class="rounded-full bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold">播放进程 :8001 不可达（降级）</span>
+          <span>暂无法采集实时片头缓存与 :8097 指标</span>
+        </span>
+      </div>
+      <p v-if="accelStats.stats_error" class="break-all font-mono text-[11px] opacity-90">
+        原因：{{ accelStats.stats_error }}
+      </p>
+    </div>
+    <div
+      v-else
+      class="space-y-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+    >
       <div class="flex flex-wrap items-center justify-between gap-2">
         <span>Nginx /dl2/ 零缓冲直通 + 32k 头缓冲 + keepalive 32 已激活</span>
         <span v-if="accelStats" class="tabular-nums">
-          片头缓存：{{ accelStats.files }} 个文件 / {{ formatBytes(accelStats.total_bytes) }} · 命中 {{ accelStats.hits }} / 未中 {{ accelStats.misses }}（命中率 {{ (accelStats.hit_rate * 100).toFixed(1) }}%）
+          片头缓存：{{ accelStats.files ?? 0 }} 个文件 / {{ formatBytes(accelStats.total_bytes ?? 0) }} · 命中 {{ accelStats.hits ?? 0 }} / 未中 {{ accelStats.misses ?? 0 }}（命中率 {{ ((accelStats.hit_rate ?? 0) * 100).toFixed(1) }}%）
         </span>
       </div>
       <div
@@ -260,11 +278,11 @@ const {
     </div>
 
     <div class="flex flex-wrap items-center gap-2 pt-1">
-      <Button size="sm" :disabled="!canWrite || savingAccel" @click="handleSaveAccel">
+      <Button size="sm" :disabled="!canWrite || !accelLoaded || savingAccel" @click="handleSaveAccel">
         <Save class="mr-1 h-4 w-4" />
         {{ savingAccel ? '保存中...' : '保存片头缓存参数' }}
       </Button>
-      <Button size="sm" variant="outline" @click="loadAccelStats">刷新统计</Button>
+      <Button size="sm" variant="outline" @click="loadAccelStats()">刷新统计</Button>
       <Button v-if="canWrite" size="sm" variant="outline" @click="handleClearHeadCache">清空片头缓存</Button>
     </div>
 
@@ -495,7 +513,7 @@ const {
           </button>
         </div>
         <div class="max-h-[380px] overflow-auto rounded-lg border border-[hsl(var(--border))]">
-          <table class="w-full text-left text-xs">
+          <table class="w-full min-w-[640px] text-left text-xs">
             <thead class="sticky top-0 z-10 border-b border-[hsl(var(--border))] bg-[hsl(var(--muted))] text-[11px] text-[hsl(var(--muted-foreground))]">
               <tr>
                 <th class="px-2.5 py-2 font-medium">账号 / 网盘</th>

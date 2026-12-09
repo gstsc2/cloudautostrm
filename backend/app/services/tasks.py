@@ -192,6 +192,22 @@ def _validate_task_regex_field(field_name: str, value: Any) -> None:
         raise bad_request("REGEX_UNSAFE", f"{field_name} 正则表达式不安全：{exc}")
 
 
+def _sanitize_task_extra_filters(extra: dict[str, Any]) -> dict[str, Any]:
+    """规范化追剧任务 extra.exclude_keywords 并严格校验 extra.tmdb_season_skip_unmatched 为 bool。"""
+    cleaned = dict(extra or {})
+    if "exclude_keywords" in cleaned:
+        from app.services.monitor_organize.episode_seq import normalize_exclude_keywords
+
+        cleaned["exclude_keywords"] = normalize_exclude_keywords(cleaned.get("exclude_keywords"))
+    if "tmdb_season_skip_unmatched" in cleaned:
+        raw_skip = cleaned.get("tmdb_season_skip_unmatched")
+        if raw_skip is None:
+            cleaned["tmdb_season_skip_unmatched"] = False
+        elif not isinstance(raw_skip, bool):
+            raise bad_request("VALIDATION_ERROR", "tmdb_season_skip_unmatched 必须为布尔值")
+    return cleaned
+
+
 def create_task(db: Session, **payload) -> Task:
     _validate_task_regex_field("pattern", payload.get("pattern"))
     _validate_task_regex_field("update_subdir", payload.get("update_subdir"))
@@ -204,7 +220,7 @@ def create_task(db: Session, **payload) -> Task:
         payload["shareurl"] = shareurls[0]
     shareurl_clean = sanitize_shareurl(payload.get("shareurl"))
     payload["shareurl"] = shareurl_clean
-    extra = dict(payload.get('extra') or {})
+    extra = _sanitize_task_extra_filters(dict(payload.get('extra') or {}))
     if shareurl_clean:
         if task_type == "offline":
             from app.services.offline_downloads import validate_offline_url
@@ -376,7 +392,8 @@ def update_task(db: Session, task_id: int, **payload) -> Task:
     if payload.get('addition') is not None:
         task.addition_json = json.dumps(payload['addition'], ensure_ascii=False)
     if payload.get('extra') is not None:
-        task.extra_json = json.dumps(payload['extra'], ensure_ascii=False)
+        cleaned_extra = _sanitize_task_extra_filters(dict(payload['extra']))
+        task.extra_json = json.dumps(cleaned_extra, ensure_ascii=False)
     # R2-129: savepath 变更后必须清除真正的 transferred_history_json 列、旧 addition 残渣与目录快照，
     # 避免新落点目录重跑仍被旧目录的已转存历史跳过导致「无可转存文件」且不建新目录
     new_savepath = str(getattr(task, "savepath", "") or "").strip().rstrip("/")

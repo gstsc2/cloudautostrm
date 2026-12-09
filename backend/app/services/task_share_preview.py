@@ -180,10 +180,14 @@ class _TmdbPreviewMeta:
     variety_extra_policy: str = "same_season"
     variety_extra_keywords: tuple[str, ...] = ()
     global_identify_rules: tuple[dict[str, Any], ...] = ()
+    exclude_keywords: tuple[str, ...] = ()
+    tmdb_season_skip_unmatched: bool = False
+    tmdb_season_index: Any = None
 
 
 def _resolve_tmdb_preview_meta(db: Session, payload: SharePreviewIn) -> _TmdbPreviewMeta:
     from app.services import system_settings as _sys_settings
+    from app.services.monitor_organize.episode_seq import normalize_exclude_keywords
     from app.services.monitor_organize.identify_words import get_global_identify_words
 
     tmdb_cfg = get_tmdb_runtime_config(get_or_create_tmdb_setting(db))
@@ -220,6 +224,8 @@ def _resolve_tmdb_preview_meta(db: Session, payload: SharePreviewIn) -> _TmdbPre
         variety_extra_policy=v_extra_pol,
         variety_extra_keywords=tuple(v_extra_kws or ()),
         global_identify_rules=tuple(g_rules or ()),
+        exclude_keywords=tuple(normalize_exclude_keywords(getattr(payload, "exclude_keywords", None))),
+        tmdb_season_skip_unmatched=bool(getattr(payload, "tmdb_season_skip_unmatched", False)),
     )
     if not disable_fb and tmdb_id > 0 and tmdb_media_type in ("movie", "tv"):
         try:
@@ -231,6 +237,15 @@ def _resolve_tmdb_preview_meta(db: Session, payload: SharePreviewIn) -> _TmdbPre
                     meta.tmdb_tv_seasons = raw_seasons if isinstance(raw_seasons, list) else None
                     raw_seasons_full = detail.get("seasons_full")
                     meta.tmdb_tv_seasons_full = raw_seasons_full if isinstance(raw_seasons_full, list) else None
+                    if meta.tmdb_tv_seasons_full and meta.variety_episode_mode == "tmdb_season":
+                        from app.services.monitor_organize.tmdb_season_matcher import TmdbEpisodeIndex
+
+                        idx_obj = TmdbEpisodeIndex(
+                            meta.tmdb_tv_seasons_full,
+                            show_title=str(meta.tmdb_series_title or "").strip(),
+                        )
+                        if idx_obj.all_episodes:
+                            meta.tmdb_season_index = idx_obj
                 elif tmdb_media_type == "movie":
                     rd = str(detail.get("release_date") or "").strip()
                     if len(rd) >= 4 and rd[:4].isdigit():
@@ -369,6 +384,32 @@ def _evaluate_preview_item(
         return item
 
     is_archive = _is_archive_name(file_name)
+    if tmdb_meta.exclude_keywords:
+        from app.services.monitor_organize.episode_seq import match_exclude_keyword
+
+        hit_ex_kw = match_exclude_keyword(file_name, tmdb_meta.exclude_keywords)
+        if hit_ex_kw:
+            item["file_name_saved"] = f"命中任务排除关键词「{hit_ex_kw}」跳过"
+            return item
+
+    def _is_tmdb_season_zero_candidate_unmatched(fname: str) -> bool:
+        if (
+            not tmdb_meta.tmdb_season_skip_unmatched
+            or tmdb_meta.variety_episode_mode != "tmdb_season"
+            or tmdb_meta.tmdb_media_type == "movie"
+            or tmdb_meta.tmdb_season_index is None
+            or not getattr(tmdb_meta.tmdb_season_index, "all_episodes", None)
+        ):
+            return False
+        from app.services.monitor_organize.tmdb_season_matcher import match_file_to_tmdb_episode
+
+        mres = match_file_to_tmdb_episode(
+            tmdb_meta.tmdb_season_index,
+            fname,
+            parent_dir=str(tmdb_meta.tmdb_series_title or ""),
+        )
+        return (not mres.matched) and (mres.season is None or mres.episode is None)
+
     if filter_only_mode or default_transfer_all_mode:
         if is_archive and not allow_archives:
             item["file_name_saved"] = "压缩包（开启自动解压后可转存）"
@@ -378,6 +419,9 @@ def _evaluate_preview_item(
             return item
         if filter_only_mode and compiled_search and not compiled_search.search(file_name):
             item["file_name_saved"] = "未命中过滤规则"
+            return item
+        if _is_video_name(file_name) and _is_tmdb_season_zero_candidate_unmatched(file_name):
+            item["file_name_saved"] = "TMDB 全季未匹配到任何候选剧集（跳过）"
             return item
         saved = mr.is_exists(file_name, dir_filename_list, ignore_ext) if dir_filename_list else None
         if saved:
@@ -397,6 +441,10 @@ def _evaluate_preview_item(
         return item
 
     if compiled_search and not compiled_search.search(file_name):
+        return item
+
+    if _is_video_name(file_name) and _is_tmdb_season_zero_candidate_unmatched(file_name):
+        item["file_name_saved"] = "TMDB 全季未匹配到任何候选剧集（跳过）"
         return item
 
     if (

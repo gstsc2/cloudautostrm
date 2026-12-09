@@ -32,6 +32,7 @@ import {
   submitStrmSyncJob,
   updatePlaybackAccelConfig,
   updatePlaybackFirstPlayConfig,
+  type PlaybackAccelConfig,
   type PlaybackFirstPlayConfig,
   type PlaybackSessionItem,
   type StreamCacheStatsResult,
@@ -246,6 +247,8 @@ export function useDl302State(props: Dl302SectionProps) {
 
   // F-054: 播放加速（片头首段缓存 + Nginx 零缓冲直通）
   const accelStats = ref<StreamCacheStatsResult | null>(null)
+  const accelLoaded = ref(false)
+  const accelServerSnapshot = ref<PlaybackAccelConfig | null>(null)
   const accelForm = reactive({
     head_cache_enabled: true,
     head_cache_mb_per_file: 16,
@@ -253,31 +256,60 @@ export function useDl302State(props: Dl302SectionProps) {
     prefetch_chunks: 1,
   })
   const savingAccel = ref(false)
+  let accelLoadInFlight = false
 
-  async function loadAccelStats() {
+  function isAccelFormDirty(): boolean {
+    const snap = accelServerSnapshot.value
+    if (!snap) return false
+    return (
+      Boolean(accelForm.head_cache_enabled) !== Boolean(snap.head_cache_enabled) ||
+      Number(accelForm.head_cache_mb_per_file) !== Number(snap.head_cache_mb_per_file) ||
+      Number(accelForm.head_cache_max_total_mb) !== Number(snap.head_cache_max_total_mb) ||
+      Number(accelForm.prefetch_chunks) !== Number(snap.prefetch_chunks)
+    )
+  }
+
+  async function loadAccelStats(options?: { forceHydrate?: boolean }) {
+    if (accelLoadInFlight) return
+    accelLoadInFlight = true
     try {
       const res = await fetchStreamCacheStats()
+      const shouldHydrate = !accelLoaded.value || Boolean(options?.forceHydrate) || !isAccelFormDirty()
       accelStats.value = res
-      accelForm.head_cache_enabled = res.config.head_cache_enabled
-      accelForm.head_cache_mb_per_file = res.config.head_cache_mb_per_file
-      accelForm.head_cache_max_total_mb = res.config.head_cache_max_total_mb
-      accelForm.prefetch_chunks = res.config.prefetch_chunks
+      if (res.config) {
+        accelServerSnapshot.value = { ...res.config }
+        if (shouldHydrate) {
+          accelForm.head_cache_enabled = res.config.head_cache_enabled
+          accelForm.head_cache_mb_per_file = res.config.head_cache_mb_per_file
+          accelForm.head_cache_max_total_mb = res.config.head_cache_max_total_mb
+          accelForm.prefetch_chunks = res.config.prefetch_chunks
+        }
+        accelLoaded.value = true
+      }
     } catch {
       // ignore optional panel load error
+    } finally {
+      accelLoadInFlight = false
     }
   }
 
   async function handleSaveAccel() {
+    if (!canWrite.value || !accelLoaded.value) return
     savingAccel.value = true
     try {
-      await updatePlaybackAccelConfig({
-        head_cache_enabled: accelForm.head_cache_enabled,
+      const saved = await updatePlaybackAccelConfig({
+        head_cache_enabled: Boolean(accelForm.head_cache_enabled),
         head_cache_mb_per_file: Number(accelForm.head_cache_mb_per_file),
         head_cache_max_total_mb: Number(accelForm.head_cache_max_total_mb),
         prefetch_chunks: Number(accelForm.prefetch_chunks),
       })
+      accelServerSnapshot.value = { ...saved }
+      accelForm.head_cache_enabled = saved.head_cache_enabled
+      accelForm.head_cache_mb_per_file = saved.head_cache_mb_per_file
+      accelForm.head_cache_max_total_mb = saved.head_cache_max_total_mb
+      accelForm.prefetch_chunks = saved.prefetch_chunks
       toast.success('播放加速配置已保存')
-      await loadAccelStats()
+      await loadAccelStats({ forceHydrate: true })
     } catch (err) {
       toast.error(extractErrorMessage(err, '保存失败'))
     } finally {
@@ -288,7 +320,11 @@ export function useDl302State(props: Dl302SectionProps) {
   async function handleClearHeadCache() {
     try {
       const res = await clearStreamHeadCache()
-      toast.success(`已清理 ${res.removed_files} 个缓存分片，释放 ${formatBytes(res.freed_bytes)}`)
+      if (res.sync_warning) {
+        toast.info(`已本地清理 ${res.removed_files} 个缓存分片（${formatBytes(res.freed_bytes)}）；${res.sync_warning}`)
+      } else {
+        toast.success(`已清理 ${res.removed_files} 个缓存分片，释放 ${formatBytes(res.freed_bytes)}`)
+      }
       await loadAccelStats()
     } catch (err) {
       toast.error(extractErrorMessage(err, '清理缓存失败'))
@@ -662,8 +698,25 @@ export function useDl302State(props: Dl302SectionProps) {
     const tok = form.dl2_url_token.trim()
     if (!tok) return
     try {
-      await navigator.clipboard.writeText(tok)
-      toast.success('已复制播放直链 Token')
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(tok)
+        toast.success('已复制播放直链 Token')
+        return
+      }
+      const ta = document.createElement('textarea')
+      ta.value = tok
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      document.body.removeChild(ta)
+      if (ok) {
+        toast.success('已复制播放直链 Token')
+      } else {
+        toast.error('复制失败，请手动选中复制')
+      }
     } catch {
       toast.error('复制失败，请手动选中复制')
     }
@@ -1408,11 +1461,17 @@ export function useDl302State(props: Dl302SectionProps) {
     if (!canWrite.value || !configLoaded.value) return
     savingProxy.value = true
     try {
-      const targets = proxyTargets.value.map(({ _key, _bypass_cidrs_text, ...rest }) => ({
-        ...rest,
-        bypass_intranet: Boolean(rest.bypass_intranet),
-        bypass_cidrs: parseCIDRText(_bypass_cidrs_text) || [],
-      }))
+      const targets = proxyTargets.value.map(({ _key, _bypass_cidrs_text, ...rest }) => {
+        const rawOff = (rest.path_offset as unknown) === '' || rest.path_offset === null || rest.path_offset === undefined
+          ? 0
+          : Number(rest.path_offset)
+        return {
+          ...rest,
+          path_offset: Number.isFinite(rawOff) ? Math.trunc(rawOff) : 0,
+          bypass_intranet: Boolean(rest.bypass_intranet),
+          bypass_cidrs: parseCIDRText(_bypass_cidrs_text) || [],
+        }
+      })
       const data = await patchDL302Config({
         intranet_cidrs: parseCIDRText(form.intranet_cidrs_text),
         proxy_targets: targets.length > 0 ? targets as any : null,
@@ -2361,6 +2420,7 @@ export function useDl302State(props: Dl302SectionProps) {
     sessionsOnlyErrors,
     loadPlaybackSessions,
     accelStats,
+    accelLoaded,
     accelForm,
     savingAccel,
     loadAccelStats,

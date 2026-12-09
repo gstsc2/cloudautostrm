@@ -140,14 +140,18 @@ def patch_dl302_config(
     )
     db.commit()
     db.refresh(item)
+    config = load_dl302_config(item)
     from app.services.playback_sync import notify_playback_sync
 
-    # M-2: 统一由 notify_playback_sync 负责热重载反代（避免单进程模式与 reload_dl302 重复停启 :8097）
+    # B-M3: 仅在 proxy_targets / intranet_cidrs / strm_root_dir 实际变更时才重载 :8097 反代，避免改其他选项踢断在播流
+    proxy_reload_needed = any(
+        (key in payload.model_fields_set) and (previous_config.get(key) != config.get(key))
+        for key in ("proxy_targets", "intranet_cidrs", "strm_root_dir")
+    )
     notify_playback_sync(
-        reload_reverse_proxy=True,
+        reload_reverse_proxy=proxy_reload_needed,
         clear_dl2_cache=("dl2_url_token" in payload.model_fields_set),
     )
-    config = load_dl302_config(item)
     # CAS 生成目录改动必须在 STRM 重建之前收尾：旧目录的残留缓存行会被 STRM 生成按前缀读到，
     # 新目录则要等刷新落库后才有内容，刷新完成时 _trigger_dl302_strm_after_scan 会再自动重建一次。
     cas_root_change = handle_dl302_cas_root_dir_change(
@@ -978,9 +982,9 @@ def get_dl302_strm_sync_state(db: Session = Depends(get_db)):
 @router.get("/cas/engine", dependencies=[Depends(require_permissions(TASK_READ))])
 def get_dl302_cas_engine_info() -> dict[str, object]:
     """v2.32.0: 查询自研 Python CAS 引擎状态、支持秒传网盘与哈希复用缓存统计。"""
-    from app.services import native_cas
+    from app.services import core_client
 
-    return native_cas.get_native_cas_engine_stats()
+    return core_client.get_cas_engine_stats()
 
 
 @router.post("/cas/accounts/{account_id}/tasks", response_model=DL302CasGenerateOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -1117,11 +1121,14 @@ def post_dl302_cas_rapid_dry_run(
     db: Session = Depends(get_db),
 ) -> DL302CASRapidDryRunOut:
     """v2.36.2: 单文件只读秒传试算（绝不建任务、绝不写 .cas、绝不在目标网盘创建任何文件）。"""
-    from app.services import native_cas
+    from app.services import core_client
     from app.services.dl302_cas import resolve_account
 
+    if core_client.get_core_mode() == "absent":
+        core_client.raise_core_unavailable("原生 CAS 引擎")
+
     account = resolve_account(int(account_id), db)
-    result = native_cas.dry_run_native_cas_rapid_probe(
+    result = core_client.dry_run_cas_rapid_probe(
         db,
         account=account,
         file_path=payload.file_path,
@@ -1221,9 +1228,9 @@ def get_dl302_cas_assets(
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
     """返回本地 CAS 多源灾备资产覆盖率、各盘副本分布与孤儿清单列表。"""
-    from app.services import native_cas
+    from app.services import core_client
 
-    return native_cas.list_native_cas_assets(db, filter_mode=filter_mode, q=q, limit=limit)
+    return core_client.list_cas_assets(db, filter_mode=filter_mode, q=q, limit=limit)
 
 
 @router.post("/cas/assets/cleanup", dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -1234,10 +1241,10 @@ def post_dl302_cas_assets_cleanup(
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
     """预览或一键清理无启用源账号/损坏的孤儿 `.cas` 清单。"""
-    from app.services import native_cas
+    from app.services import core_client
 
     body = payload or DL302CasAssetCleanupIn()
-    res = native_cas.cleanup_orphan_cas_manifests(db, dry_run=bool(body.dry_run))
+    res = core_client.cleanup_orphan_cas_manifests(db, dry_run=bool(body.dry_run))
     if not body.dry_run:
         audit.write_audit_log(
             db,
@@ -1262,10 +1269,10 @@ def post_dl302_cas_migrate_legacy(
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
     """扫描目录缓存中尚未被本地 cas_store 纳管的旧版 CASX `.cas` 侧车，支持预览统计或批量跨盘秒传转换。"""
-    from app.services import native_cas
+    from app.services import core_client
 
     body = payload or DL302CasLegacyMigrateIn()
-    res = native_cas.migrate_legacy_casx_files(
+    res = core_client.migrate_legacy_casx_files(
         db,
         dry_run=bool(body.dry_run),
         limit=int(body.limit),

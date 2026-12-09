@@ -7,7 +7,7 @@ import re
 from urllib.parse import urlparse
 
 APP_BRAND = "cloudautostrm"
-APP_VERSION = "v2.60.2"
+APP_VERSION = "v2.61.0"
 APP_GITHUB_REPO = "hufangchao123/cloudautostrm"
 APP_GITHUB_URL = f"https://github.com/{APP_GITHUB_REPO}"
 APP_TELEGRAM_GROUP_URL = "https://t.me/cloudautostrm"

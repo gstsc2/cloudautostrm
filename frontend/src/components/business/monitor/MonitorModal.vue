@@ -10,6 +10,8 @@ defineProps<{
   icon?: Component
   /** 内层容器最大宽度，直接传 tailwind 类，如 max-w-4xl */
   width?: string
+  /** 外层遮罩层级类，默认 z-[80]；嵌套在更高层级看板弹窗内可传 z-[90] */
+  zClass?: string
 }>()
 
 const emit = defineEmits<{ close: [] }>()
@@ -22,7 +24,8 @@ const emit = defineEmits<{ close: [] }>()
         v-if="open"
         role="dialog"
         aria-modal="true"
-        class="modal-backdrop fixed inset-0 z-[80] flex items-end justify-center p-2 sm:items-center sm:p-5"
+        class="modal-backdrop fixed inset-0 flex items-end justify-center p-2 sm:items-center sm:p-5"
+        :class="zClass || 'z-[80]'"
         @click.self="emit('close')"
       >
         <div

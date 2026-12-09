@@ -147,6 +147,8 @@ export async function previewShare(payload: {
   variety_episode_mode?: string | null
   variety_extra_policy?: string | null
   custom_naming_template_id?: string | null
+  exclude_keywords?: string[] | string | null
+  tmdb_season_skip_unmatched?: boolean
   allow_archives?: boolean
 }) {
   const { data } = await http.post<SharePreviewResponse>('/tasks/share/preview', payload)

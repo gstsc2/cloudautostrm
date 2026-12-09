@@ -871,8 +871,8 @@ def mask_drive_account_config(drive_type: str, config: dict[str, Any] | None) ->
 
 
 def serialize_drive_account(account: DriveAccount) -> dict[str, Any]:
+    from app.core.playback_contract import mask_proxy_url, normalize_account_proxy_url
     from app.services.account_selector import compute_free_ratio, get_account_runtime_state
-    from app.services.dl2_redirect_parts.pool_cache import mask_proxy_url, normalize_account_proxy_url
     from app.services.playback_sync import get_playback_account_runtime_overlay
 
     profile = resolve_drive_account_profile(account)
