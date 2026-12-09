@@ -1,16 +1,21 @@
 # cloudautostrm 容器镜像打包与生产部署工作文档
 
-> 适用版本：**cloudautostrm v2.60.0（STRM 全平台客户端首播秒开优化〔自动增量 MediaInfo 预探测 + `:8097` 反代默认 `auto` 深度升级 + 302 `no-store` / 片头缓存三层协同〕+ 按云盘账号自定义整理冗余区目录 + 三波次轻量开机编排与 4 大守护防锁退；零新迁移，Alembic Schema Head：`20261208_mysql_dedup_unique_indexes`，OpenAPI 511 路由，吞错基线 `0/0`，5 道后端静态门禁全 `0`，PWA `sw.js` `v2.60.0-r1`，SQLite / MySQL 8.0 双数据库兼容）**  
+> 适用版本：**cloudautostrm v2.60.1（全三端打通「我的自定义模板方案」+ 彻底消除高级正则双入口 + `stream-cache-stats` 配置覆写顺序修正 + CAS 404 按需秒传零长 DB 占用；叠加 v2.60.0 STRM 全平台首播秒开优化、按账号自定义整理冗余区目录与三波次开机编排；零新迁移，Alembic Schema Head：`20261208_mysql_dedup_unique_indexes`，OpenAPI 511 路由，吞错基线 `0/0`，5 道后端静态门禁全 `0`，PWA `sw.js` `v2.60.1`，SQLite / MySQL 8.0 双数据库兼容）**  
 > 镜像架构：`linux/amd64`、`linux/arm64`（100% 纯 Python FastAPI 控制面 :8000 + 独立播放数据面 :8001 + Nginx 三进程物理隔离，支持 `DUAL_PROCESS_PLAYBACK=0` 退回低内存单进程，内置 `telethon==1.38.1` 与 `watchdog==6.0.0`；支持 `docker build --target test` 跑全量测试）  
 > 提示：配置 `StrmPrefixURL` 时请指向 Nginx `WEB_PORT`（如 `http://<宿主机IP>:5115` 或宿主机映射端口 `5116`）；可选纯 Python 播放器反代 302 插件默认采用 **`REVERSE_PROXY_302_ENABLED=auto`**（零目标零开销，在「反代设置」添加有效 Emby/Jellyfin 目标后即自动热启监听 `:8097`；设 `0` 可强制关闭）。  
 > 时间与发布门禁约定：全站时间**一律 UTC 存储、`Z` 后缀输出、前端统一使用 `parseServerDate()` 解析**；发布前必跑 `sh scripts/run_tests.sh`（自动初始化独立临时 `APP_DATA_DIR` + `alembic upgrade head`，串联 `pytest -q`、`check_static_f823.py`、`check_error_catalog.py`、`check_cross_module_calls.py`、`check_swallow.py --baseline`、`check_architecture_bounds.py` 与 `pnpm build`）。  
 > 完整版本变更记录请参见同目录 **`CHANGELOG.md`**（源码内同步维护于 `fork-full/CHANGELOG.md`）。  
-> **当前发布节奏与路线图**：`v2.60.0` 在 `v2.59.0` 基础上交付 STRM 全平台首播秒开优化（自动增量 MediaInfo 预探测 + `:8097` 反代深度升级 + 3 层片头缓存）、按云盘账号自定义整理冗余区目录、三波次轻量开机编排与 4 大常驻守护防 SQLite 锁退出（零新迁移、100% 向后兼容），通过 5 道后端静态门禁全 `0`、隔离库全量回归与前端 `511` 路由零漂移构建；后续按工作区 `待改清单.md` 推进。  
+> **当前发布节奏与路线图**：`v2.60.1` 在 `v2.60.0` 基础上全三端（追剧执行/分享预览、监控整理、手动整理）打通设置页「我的自定义模板方案（`custom_naming_templates`）」、收口前端高级正则入口瘦身去重，并清零终审两项后端微优化（`stream-cache-stats` DB 最新配置优先 + CAS 404 按需秒传网络 I/O 零长 DB 连接占用；零新迁移、100% 向后兼容），通过 5 道后端静态门禁全 `0`、隔离库回归与前端 `511` 路由零漂移构建；后续按工作区 `待改清单.md` 推进。  
 > **生产宿主机部署规范**：在生产 NAS / 宿主机执行构建与部署时，请将全部编排文件与卷隔离在独立应用部署目录（如 `<DEPLOY_DIR>`）内，严禁覆盖 `data/`（线上数据库 `app.db` 与 `secrets.json`）或在仓库/脚本中落盘明文密码。
 
 ---
 
-## 0. 最新版本变更摘要（v2.60.0 / v2.59.0 / v2.58.3 / v2.58.2 / v2.58.1 / v2.58.0 / v2.57.5 / v2.57.4 / v2.57.3 / v2.57.2 / v2.57.1 / v2.57.0 ...）
+## 0. 最新版本变更摘要（v2.60.1 / v2.60.0 / v2.59.0 / v2.58.3 / v2.58.2 / v2.58.1 / v2.58.0 / v2.57.5 / v2.57.4 / v2.57.3 / v2.57.2 / v2.57.1 / v2.57.0 ...）
+
+- **v2.60.1 全三端打通「我的自定义模板方案」+ 前端高级正则入口瘦身去重 + 清零 v2.60.0 终审两项后端微优化（零新迁移，Alembic Head `20261208_mysql_dedup_unique_indexes`，OpenAPI 511 路由，吞错基线 `0/0`，5 道后端静态门禁全 `0`，PWA `sw.js` `v2.60.1`）**：
+  - **全三端打通设置页「我的自定义模板方案」**：`system_settings.resolve_custom_naming_template()` 提供单一真相源，`task_executor` 与 `task_share_preview` 同步消费 `custom_naming_template_id`（模板已删安全回退全局默认），`get_manual_organize_options` 返回 `custom_naming_templates`；前端新增共享 `useNamingCenterAdvancedQuery()`（设置页增删改实时失效缓存），在追剧弹窗主下拉（含分享预览透传与已删安全回显）、监控整理弹窗一键套用与手动整理抽屉输出模板下拉三端全部贯通；
+  - **彻底消除高级正则双入口**：`TransferAndRenameSection` 仅在库内存在历史自定义/覆盖正则或通过 `?section=magic_regex&sub=magic_regex` 深链访问时按需浮现维护折叠区，平时完全隐藏让设置页只见「2. 输出命名风格」唯一入口；`MagicRegexSection` 聚焦「自定义规则」主卡并默认折叠 7 条历史内置规则（保留覆盖计数徽章、编辑与恢复默认、`canWrite` 门禁）；`OrganizeTasksSection` 移除多余「套用 `$规则...`」下拉框与冗余查询，对历史 `$` 开头老任务展示温和只读提示并保留预览兼容；`ManualOrganizeDrawer` 移除 `magic_regex` 选项，同步统一 `CommandPalette` 与 `DocsPage` 口径（后端 `magic_regex` API/表与 TG Bot 100% 不动）；
+  - **后端两项微优化**：`routes/playback.py::get_stream_cache_stats` 调整 `"config": cfg` 置于 `**head_stats` / `**get_cache_stats()` 之后防止过期缓存覆盖 DB 最新加速配置；`dl2_redirect._resolve_cas_manifest_link()` 与 `native_cas.rematerialize_cas_manifest_sources()` 将 CAS 404 重新秒传网络 I/O 移出长 DB 会话，仅在快照启用账号与缺哈希回退云端两处按需开启短会话并 100% 兼容原有传 `db` 签名。
 
 - **v2.60.0 STRM 全平台客户端首播秒开优化 + 按云盘账号自定义整理冗余区目录 + 三波次轻量开机编排与 4 大守护防锁退 + 前端清理与操作日志动态映射（零新迁移，Alembic Head `20261208_mysql_dedup_unique_indexes`，OpenAPI 511 路由〔新增 `GET/PUT /api/monitor-organize/redundant/settings`、`GET/PUT /api/playback/first-play-config`〕，吞错基线 `0/0`，5 道后端静态门禁全 `0`，PWA `sw.js` `v2.60.0-r1`）**：
   - **STRM 全平台客户端首播秒开优化**：新增 Emby + Jellyfin 双兼容自动增量 MediaInfo 预探测（接入 `PostIngestPipeline` 与 115 实时增量口，按变更父目录局部检索防跨剧投毒，受 `<=50` 触发上限/单批 `<=15`/115 `>=3s`/其他 `>=2s` 单并发避让护栏控制，零额外流量顺手落盘 `*-mediainfo.json`）；`:8097` 反代默认 `REVERSE_PROXY_302_ENABLED=auto`（配目标即热启、零目标零开销，同步对齐 `deploy/` 模板），新增 `bypass_intranet`（默认关闭内外网统一 302）/ `bypass_cidrs`、按 Token 隔离的 0-RTT `PlaybackInfo` 热缓存、WebSocket 透传、浏览器 CORS/Mixed Content 单跳代理兜底（透传客户端 UA）与 115 真实流 UA 记忆抢跑；全端 `/dl2/`、`:8097`、`/dav/` 统一 `302 Found` + `Cache-Control: no-store`、Nginx `32k` 头缓冲、`playback_accel` `(drive_key, fid, file_size)` 3 层片头缓存与双进程 `accel_only` 轻失效，控制面 `GET /api/playback/stream-cache-stats` 实时聚合 `:8001` 片头命中率与 `:8097` 指标并在 302 设置页完整展示与可配；

@@ -17919,6 +17919,8 @@ export interface components {
              * @default false
              */
             allow_archives: boolean;
+            /** Custom Naming Template Id */
+            custom_naming_template_id?: string | null;
             /** Ignore Extension */
             ignore_extension?: boolean | null;
             /**

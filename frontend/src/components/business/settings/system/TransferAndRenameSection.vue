@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useQueryClient } from '@tanstack/vue-query'
 import {
   Check,
   ChevronDown,
@@ -30,7 +31,7 @@ import {
   updateEpisodeMode,
   updateNamingCenterAdvanced,
 } from '@/api/monitorOrganize'
-import { useTMDBConfigQuery } from '@/hooks/queries/settings'
+import { useMagicRegexRulesQuery, useTMDBConfigQuery } from '@/hooks/queries/settings'
 import { usePatchTMDBConfigMutation } from '@/hooks/mutations/settings'
 import { useToast } from '@/composables/useToast'
 import { TASK_WRITE } from '@/constants/permissions'
@@ -40,6 +41,7 @@ import type { CustomNamingTemplate, VarietyEpisodeMode, VarietyExtraPolicy } fro
 
 const route = useRoute()
 const router = useRouter()
+const queryClient = useQueryClient()
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const { toast } = useToast()
@@ -49,7 +51,7 @@ type CenterTab = 'identify_words' | 'naming_style' | 'specials_policy' | 'qualit
 const CENTER_TABS: SettingsSubRailItem[] = [
   { key: 'identify_words', label: '1. 片名纠正 & 试认', description: '自定义识别词表与实时试认', icon: Sparkles },
   { key: 'naming_style', label: '2. 输出命名风格', description: '电影 / 剧集与多版本命名模板', icon: Wand2 },
-  { key: 'specials_policy', label: '3. 分版与特别篇', description: '综艺槽位、S00 与高级正则', icon: SlidersHorizontal },
+  { key: 'specials_policy', label: '3. 分版与特别篇', description: '综艺槽位与 S00 特别篇策略', icon: SlidersHorizontal },
   { key: 'quality_policy', label: '4. 画质等待与洗版', description: '高画质延迟窗口与自动洗版护栏', icon: Zap },
 ]
 
@@ -64,6 +66,13 @@ function resolveInitialTab(): CenterTab {
 
 const activeTab = ref<CenterTab>(resolveInitialTab())
 const showLegacyRegex = ref(route.query.sub === 'magic_regex')
+const { data: legacyRegexData } = useMagicRegexRulesQuery()
+const hasLegacyRegexData = computed(() =>
+  (legacyRegexData.value?.rules || []).some((r) => !r.built_in || r.overridden),
+)
+const showLegacyRegexPanel = computed(
+  () => route.query.sub === 'magic_regex' || hasLegacyRegexData.value,
+)
 
 watch(
   () => route.query.sub,
@@ -189,6 +198,8 @@ async function persistCustomTemplates(nextList: CustomNamingTemplate[], nextActi
     })
     customTemplates.value = saved.custom_naming_templates || []
     activeCustomTemplateId.value = saved.active_custom_template_id ?? null
+    void queryClient.invalidateQueries({ queryKey: ['naming-center', 'advanced'] })
+    void queryClient.invalidateQueries({ queryKey: ['manual-organize', 'options'] })
   } finally {
     savingCustomList.value = false
   }
@@ -291,6 +302,8 @@ async function restoreBuiltinDefault(target: 'standard' | 'multi_version' = 'sta
       naming_style_preset: target,
       active_custom_template_id: null,
     })
+    void queryClient.invalidateQueries({ queryKey: ['naming-center', 'advanced'] })
+    void queryClient.invalidateQueries({ queryKey: ['manual-organize', 'options'] })
     toast.success(`已一键还原为「${def.label}」内置默认模板并保存生效`)
   } catch (error) {
     toast.error(extractErrorMessage(error, '还原内置默认模板失败'))
@@ -393,6 +406,8 @@ async function saveNamingStyle() {
     })
     customTemplates.value = savedAdv.custom_naming_templates || []
     activeCustomTemplateId.value = savedAdv.active_custom_template_id ?? null
+    void queryClient.invalidateQueries({ queryKey: ['naming-center', 'advanced'] })
+    void queryClient.invalidateQueries({ queryKey: ['manual-organize', 'options'] })
     toast.success('全站输出命名风格已保存（追剧任务、监控整理与手动整理立即同步生效）')
   } catch (error) {
     toast.error(extractErrorMessage(error, '保存输出命名风格失败'))
@@ -845,8 +860,8 @@ onMounted(() => void loadPolicies())
         </div>
       </div>
 
-      <!-- 折叠收纳的高级正则（兼容老规则 $XXX） -->
-      <div class="glass-panel overflow-hidden">
+      <!-- 仅当存在历史自定义/覆盖正则，或通过历史深链 ?sub=magic_regex 访问时按需浮现维护区，平时隐藏消除双入口 -->
+      <div v-if="showLegacyRegexPanel" class="glass-panel overflow-hidden">
         <button
           type="button"
           class="flex w-full items-center justify-between px-4 py-3 text-left text-xs font-medium text-[hsl(var(--foreground))] hover:bg-[hsl(var(--muted)/0.35)] cursor-pointer"
@@ -854,7 +869,7 @@ onMounted(() => void loadPolicies())
         >
           <span class="inline-flex items-center gap-2">
             <Wand2 class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
-            高级正则规则（兼容老版本 $XXX 魔法变量，普通用户无需修改）
+            历史高级正则规则（仅兼容维护，常规改名请用「2. 输出命名风格」）
           </span>
           <ChevronDown class="h-4 w-4 text-[hsl(var(--muted-foreground))] transition-transform" :class="showLegacyRegex ? 'rotate-180' : ''" />
         </button>

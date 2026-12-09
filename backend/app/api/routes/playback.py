@@ -261,14 +261,14 @@ def get_stream_cache_stats(
         rp_metrics = dict(remote_rp_metrics) if remote_rp_metrics is not None else dl2_reverse_proxy.snapshot_reverse_proxy_metrics()
         stats_source = str(snap.get("source") or "playback_process") if isinstance(snap, dict) else "unreachable"
         return {
-            "config": cfg,
             **head_stats,
+            "config": cfg,
             "reverse_proxy_metrics": rp_metrics,
             "stats_source": stats_source,
         }
     return {
-        "config": cfg,
         **playback_accel.get_cache_stats(),
+        "config": cfg,
         "reverse_proxy_metrics": dl2_reverse_proxy.snapshot_reverse_proxy_metrics(),
         "stats_source": "local",
     }

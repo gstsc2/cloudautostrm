@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.60.0"
+    "version": "v2.60.1"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -49560,6 +49560,18 @@
               }
             ],
             "title": "Variety Extra Policy"
+          },
+          "custom_naming_template_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Naming Template Id"
           },
           "allow_archives": {
             "type": "boolean",

@@ -181,7 +181,7 @@ const {
         class="mt-1.5 rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background)/0.7)] px-3 py-2 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]"
       >
         <div class="text-[hsl(var(--foreground)/0.9)]">{{ selectedUnifiedNamingInfo.desc }}</div>
-        <div v-if="selectedUnifiedNamingInfo.example" class="mt-0.5 font-mono text-[10.5px] text-[hsl(var(--primary))]">
+        <div v-if="selectedUnifiedNamingInfo.example" class="mt-0.5 break-all font-mono text-[10.5px] text-[hsl(var(--primary))]">
           {{ selectedUnifiedNamingInfo.example }}
         </div>
       </div>

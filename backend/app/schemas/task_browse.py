@@ -24,6 +24,7 @@ class SharePreviewIn(BaseModel):
     tmdb_media_type: str | None = Field(default=None, max_length=16)
     variety_episode_mode: str | None = Field(default=None, max_length=32)
     variety_extra_policy: str | None = Field(default=None, max_length=32)
+    custom_naming_template_id: str | None = Field(default=None, max_length=64)
     allow_archives: bool = False
 
 

@@ -815,19 +815,26 @@ class TaskExecutor:
             task_data["skip_transferred_history_enabled"] = False
         task_data["transferred_history"] = _normalize_transferred_history(task_data.get("transferred_history"))
 
-        # 同步监控整理的全局综艺集号与加更/衍生版策略（支持单任务 extra 覆写）
+        # 同步监控整理的全局综艺集号与加更/衍生版策略（支持单任务 extra 覆写）及单任务自定义命名模板方案（v2.60.1）
         extra_cfg = task_data.get("extra") if isinstance(task_data.get("extra"), dict) else {}
+        custom_tpl_id = str(extra_cfg.get("custom_naming_template_id") or "").strip()
         try:
             from app.services import system_settings as _sys_settings
             from app.services.monitor_organize.identify_words import get_global_identify_words
 
-            global_v_mode, global_v_extra_pol, global_v_extra_kws, global_id_rules = self._read_with_session(
+            global_v_mode, global_v_extra_pol, global_v_extra_kws, global_id_rules, custom_tpl = self._read_with_session(
                 lambda db: (
                     _sys_settings.get_variety_episode_mode(db),
                     *_sys_settings.get_variety_extra_config(db),
                     get_global_identify_words(db),
+                    _sys_settings.resolve_custom_naming_template(db, custom_tpl_id) if custom_tpl_id else None,
                 )
             )
+            if isinstance(custom_tpl, dict):
+                if str(custom_tpl.get("tv_template") or "").strip():
+                    task_data["guessit_tmdb_tv_rename_template"] = str(custom_tpl["tv_template"]).strip()
+                if str(custom_tpl.get("movie_template") or "").strip():
+                    task_data["guessit_tmdb_movie_rename_template"] = str(custom_tpl["movie_template"]).strip()
             task_data["variety_episode_mode"] = str(extra_cfg.get("variety_episode_mode") or "").strip() or global_v_mode
             task_data["variety_extra_policy"] = str(extra_cfg.get("variety_extra_policy") or "").strip() or global_v_extra_pol
             raw_task_kws = extra_cfg.get("variety_extra_keywords")

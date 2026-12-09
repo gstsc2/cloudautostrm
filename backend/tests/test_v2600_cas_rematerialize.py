@@ -597,3 +597,145 @@ def test_cas_missing_hashes_falls_back_to_force_refresh_cloud_without_deadlock(
         assert link.fid == "cloud-refreshed-fid"
     finally:
         engine.dispose()
+
+
+def test_cas_rematerialize_no_db_connection_held_during_rapid_upload_io(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """v2.60.1: 通过 resolve_for_redirect_in_fresh_session 触发 CAS 404 自愈时，并发与秒传网络 I/O 期间零 DB 连接占用。"""
+    from sqlalchemy import event
+
+    _reset_dl2_caches()
+    data_dir = tmp_path / "appdata_nodb"
+    cas_store = data_dir / "cas_store"
+    monkeypatch.setattr(settings, "app_data_dir", str(data_dir))
+
+    engine, SessionCls = _make_isolated_db(tmp_path, "cas_nodb_io.db")
+    with SessionCls() as db:
+        dl302_settings.update_dl302_setting(db, payload={"dl2_url_token": "", "cas_root_dir": "/cas"})
+        acc139 = DriveAccount(
+            name="139-nodb",
+            drive_type="cloud139",
+            cookie="authorization=Basic nodb",
+            config_json=json.dumps({"authorization": "Basic nodb"}, ensure_ascii=False),
+            enabled=True,
+            priority=10,
+        )
+        db.add(acc139)
+        db.commit()
+        acc139_id = int(acc139.id)
+
+    _write_local_cas(
+        cas_store,
+        "cas/Movies/NoDbHold.mp4.cas",
+        {
+            "schema_version": 1,
+            "name": "NoDbHold.mp4",
+            "rel_path": "Movies/NoDbHold.mp4",
+            "size": 8888888,
+            "hashes": {"sha256": "f" * 64},
+            "sources": [
+                {
+                    "drive": "139",
+                    "drive_type": "cloud139",
+                    "account_id": acc139_id,
+                    "fid": "gone-nodb-fid",
+                    "path": "/cas/_legacy_casx/Movies/NoDbHold.mp4",
+                    "legacy_casx_converted": True,
+                }
+            ],
+        },
+    )
+
+    checked_out = 0
+    co_lock = threading.Lock()
+    observed_checked_out_during_io: list[int] = []
+
+    @event.listens_for(engine, "checkout")
+    def _on_checkout(*_a: Any) -> None:
+        nonlocal checked_out
+        with co_lock:
+            checked_out += 1
+
+    @event.listens_for(engine, "checkin")
+    def _on_checkin(*_a: Any) -> None:
+        nonlocal checked_out
+        with co_lock:
+            checked_out = max(0, checked_out - 1)
+
+    class _Fake139:
+        is_active = True
+
+        def get_download_url_by_fid(self, fid: str, user_agent: str = "", **_kw: Any) -> str:
+            if fid == "gone-nodb-fid":
+                raise RuntimeError("中国移动云盘文件不存在")
+            if fid == "healed-nodb-fid":
+                return "https://cdn139.example.com/nodb-healed.mp4"
+            raise RuntimeError(f"unexpected fid={fid}")
+
+        def resolve_download_by_path(self, path: str, user_agent: str = "") -> dict[str, Any]:
+            raise RuntimeError("中国移动云盘路径不存在")
+
+    fake_ad = _Fake139()
+    monkeypatch.setattr(dl2_redirect, "_get_or_init_adapter", lambda *_a, **_kw: fake_ad)
+    monkeypatch.setattr(AdapterFactory, "create_adapter", classmethod(lambda cls, *_a, **_kw: fake_ad))
+
+    upload_calls = 0
+    upload_lock = threading.Lock()
+
+    def _fake_rapid(*_a: Any, **_kw: Any) -> cas_rapid_upload.RapidUploadResult:
+        nonlocal upload_calls
+        # 在模拟长网络 I/O 期间采样活跃 DB 连接数，必须严格为 0
+        with co_lock:
+            observed_checked_out_during_io.append(checked_out)
+        time.sleep(0.06)
+        with co_lock:
+            observed_checked_out_during_io.append(checked_out)
+        with upload_lock:
+            upload_calls += 1
+        return cas_rapid_upload.RapidUploadResult(
+            drive_type="cloud139",
+            matched=True,
+            file_id="healed-nodb-fid",
+            remote_path="/cas/_legacy_casx/Movies/NoDbHold.mp4",
+        )
+
+    monkeypatch.setattr(cas_rapid_upload, "attempt_rapid_upload", _fake_rapid)
+
+    barrier = threading.Barrier(3)
+    links: list[DirectLink] = []
+    errors: list[Exception] = []
+    res_lock = threading.Lock()
+
+    def _worker() -> None:
+        try:
+            barrier.wait()
+            lnk, _st, _rms, _hms = dl2_redirect.resolve_for_redirect_in_fresh_session(
+                engine,
+                "cas",
+                "Movies/NoDbHold.mp4.cas",
+                user_agent="Infuse/8.0",
+            )
+            with res_lock:
+                links.append(lnk)
+        except Exception as exc:
+            with res_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+
+    try:
+        assert not errors, errors
+        assert len(links) == 3
+        assert all(lnk.fid == "healed-nodb-fid" for lnk in links)
+        assert upload_calls == 1
+        assert observed_checked_out_during_io and all(c == 0 for c in observed_checked_out_during_io), (
+            f"DB connection leaked during rapid upload I/O: {observed_checked_out_during_io}"
+        )
+    finally:
+        engine.dispose()

@@ -8,6 +8,7 @@ import { fetchTMDBConfig } from '@/api/tmdb'
 import { fetchResourceSearchSources } from '@/api/resourceSearch'
 import { fetchOpenListConfig } from '@/api/openlist'
 import { fetchSaveRuleConfig } from '@/api/systemSettings'
+import { fetchNamingCenterAdvanced } from '@/api/monitorOrganize'
 
 export function useDl302ConfigQuery() {
   return useQuery({
@@ -70,5 +71,12 @@ export function useOpenListConfigQuery(enabled: () => boolean = () => true) {
     queryKey: ['openlist', 'config'],
     queryFn: () => fetchOpenListConfig(),
     enabled,
+  })
+}
+
+export function useNamingCenterAdvancedQuery() {
+  return useQuery({
+    queryKey: ['naming-center', 'advanced'],
+    queryFn: () => fetchNamingCenterAdvanced(),
   })
 }

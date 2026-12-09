@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
-import { Plus, Pencil, Trash2, TestTube2, Loader2, RefreshCw, BookOpen } from 'lucide-vue-next'
+import { Plus, Pencil, Trash2, TestTube2, Loader2, RefreshCw, BookOpen, ChevronDown } from 'lucide-vue-next'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
 import { TASK_WRITE } from '@/constants/permissions'
@@ -38,6 +38,8 @@ async function handleRefresh() {
 const rules = computed(() => regexData.value?.rules || [])
 const builtinRules = computed(() => rules.value.filter((r) => r.built_in))
 const customRules = computed(() => rules.value.filter((r) => !r.built_in))
+const overriddenBuiltinCount = computed(() => builtinRules.value.filter((r) => r.overridden).length)
+const showBuiltinRules = ref(false)
 
 const ruleDialog = reactive({
   visible: false,
@@ -83,7 +85,7 @@ async function removeRule(rule: MagicRegexRuleSetting) {
     title: rule.built_in ? `恢复内置规则「${rule.key}」为默认？` : `确认删除自定义规则「${rule.key}」？`,
     description: rule.built_in
       ? '将撤销你对该内置规则的修改并还原系统默认正则。'
-      : '删除后引用此规则的追剧或整理模板将不再匹配该正则。',
+      : '删除后引用此规则的追剧任务将不再匹配该正则。',
     confirmText: rule.built_in ? '恢复默认' : '确认删除',
     variant: 'destructive',
   })
@@ -106,11 +108,11 @@ function testRegex() {
 
 <template>
   <div class="w-full space-y-5">
-    <div class="flex items-center justify-between">
+    <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
-        <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">✨ 重命名规则</h2>
+        <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">自定义正则筛选 / 替换规则</h2>
         <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-          规则 key 需以 <code class="rounded bg-[hsl(var(--muted))] px-1">$</code> 开头，<strong>追剧任务与监控整理共享此规则库</strong>（追剧任务设 pattern 为该 key，监控整理在文件名模板直接选用该 key 即可生效）。内置含 <code class="rounded bg-[hsl(var(--muted))] px-1">$AUTO_MEDIA_TAGS</code>（MP 风格自动区分 HDR/SDR/杜比）与 <code class="rounded bg-[hsl(var(--muted))] px-1">$VARIETY_SLOT</code>（同步监控整理的综艺 Emby 槽位命名）。
+          规则 key 需以 <code class="rounded bg-[hsl(var(--muted))] px-1">$</code> 开头，主要用于追剧任务的特殊文件过滤或无 TMDB 捕获改名；常规电影 / 剧集 / 多版本改名请直接使用「<strong>2. 输出命名风格</strong>」。
           <a
             href="/docs#regex"
             target="_blank"
@@ -123,8 +125,8 @@ function testRegex() {
           </a>
         </p>
       </div>
-      <div class="flex gap-2">
-        <Button variant="outline" size="sm" title="刷新重命名规则" :disabled="refreshing || isFetching" @click="handleRefresh">
+      <div class="flex flex-wrap gap-2">
+        <Button variant="outline" size="sm" title="刷新规则列表" :disabled="refreshing || isFetching" @click="handleRefresh">
           <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': refreshing || isFetching }" />
         </Button>
         <Button v-if="canWrite" size="sm" @click="openCreateRule"><Plus class="mr-1 h-4 w-4" /> 新增规则</Button>
@@ -136,48 +138,14 @@ function testRegex() {
     </div>
 
     <template v-else>
-      <!-- Built-in -->
-      <div v-if="builtinRules.length" class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
-        <h4 class="mb-3 text-sm font-semibold text-[hsl(var(--foreground))]">内置规则</h4>
-        <div class="overflow-x-auto overscroll-x-contain rounded-lg border border-[hsl(var(--border))]">
-          <table class="w-full min-w-[720px] text-sm">
-            <thead class="bg-[hsl(var(--muted))]/60">
-              <tr>
-                <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">Key</th>
-                <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">名称</th>
-                <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">状态</th>
-                <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">Pattern</th>
-                <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">Replace</th>
-                <th class="px-3 py-2 text-right font-medium text-[hsl(var(--muted-foreground))]">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="rule in builtinRules" :key="rule.key" class="border-t border-[hsl(var(--border))] hover:bg-[hsl(var(--muted))]/30">
-                <td class="px-3 py-2 font-mono text-xs">{{ rule.key }}</td>
-                <td class="px-3 py-2">{{ rule.label || '-' }}</td>
-                <td class="px-3 py-2">
-                  <Badge v-if="rule.overridden" variant="outline" class="text-[10px]">已覆盖</Badge>
-                  <Badge v-else variant="secondary" class="text-[10px]">默认</Badge>
-                </td>
-                <td class="max-w-[200px] truncate px-3 py-2 font-mono text-xs" :title="rule.pattern">{{ rule.pattern }}</td>
-                <td class="max-w-[200px] truncate px-3 py-2 font-mono text-xs" :title="rule.replace">{{ rule.replace }}</td>
-                <td class="px-3 py-2 text-right">
-                  <div v-if="canWrite" class="flex justify-end gap-1">
-                    <Button variant="ghost" size="sm" class="h-7 w-7 p-0" @click="openEditRule(rule)"><Pencil class="h-3.5 w-3.5" /></Button>
-                    <Button variant="ghost" size="sm" class="h-7 w-7 p-0" :disabled="!rule.overridden" @click="removeRule(rule)"><RefreshCw class="h-3.5 w-3.5" /></Button>
-                  </div>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <!-- Custom -->
+      <!-- Custom (primary card) -->
       <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
-        <h4 class="mb-3 text-sm font-semibold text-[hsl(var(--foreground))]">自定义规则</h4>
-        <div v-if="customRules.length" class="overflow-x-auto overflow-hidden rounded-lg border border-[hsl(var(--border))]">
-          <table class="mp-table w-full text-sm">
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h4 class="text-sm font-semibold text-[hsl(var(--foreground))]">自定义规则</h4>
+          <span class="text-xs text-[hsl(var(--muted-foreground))]">共 {{ customRules.length }} 条</span>
+        </div>
+        <div v-if="customRules.length" class="overflow-x-auto overscroll-x-contain rounded-lg border border-[hsl(var(--border))]">
+          <table class="mp-table w-full min-w-[640px] text-sm">
             <thead class="bg-[hsl(var(--muted))]/60">
               <tr>
                 <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">Key</th>
@@ -208,6 +176,57 @@ function testRegex() {
           </table>
         </div>
         <div v-else class="py-6 text-center text-sm text-[hsl(var(--muted-foreground))]">暂无自定义规则</div>
+      </div>
+
+      <!-- Built-in (collapsed by default) -->
+      <div v-if="builtinRules.length" class="overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-sm">
+        <button
+          type="button"
+          class="flex w-full flex-wrap items-center justify-between gap-2 px-4 py-3 text-left text-xs font-medium text-[hsl(var(--foreground))] hover:bg-[hsl(var(--muted)/0.35)] cursor-pointer"
+          @click="showBuiltinRules = !showBuiltinRules"
+        >
+          <span class="inline-flex flex-wrap items-center gap-2">
+            <span>查看历史兼容内置规则（含 <code class="rounded bg-[hsl(var(--muted))] px-1">$BLACK_WORD</code>，{{ builtinRules.length }} 条）</span>
+            <Badge v-if="overriddenBuiltinCount > 0" variant="outline" class="text-[10px]">
+              已覆盖 {{ overriddenBuiltinCount }} 条
+            </Badge>
+          </span>
+          <ChevronDown class="h-4 w-4 text-[hsl(var(--muted-foreground))] transition-transform" :class="showBuiltinRules ? 'rotate-180' : ''" />
+        </button>
+        <div v-if="showBuiltinRules" class="border-t border-[hsl(var(--border))] p-4">
+          <div class="overflow-x-auto overscroll-x-contain rounded-lg border border-[hsl(var(--border))]">
+            <table class="w-full min-w-[640px] text-sm">
+              <thead class="bg-[hsl(var(--muted))]/60">
+                <tr>
+                  <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">Key</th>
+                  <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">名称</th>
+                  <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">状态</th>
+                  <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">Pattern</th>
+                  <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">Replace</th>
+                  <th class="px-3 py-2 text-right font-medium text-[hsl(var(--muted-foreground))]">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="rule in builtinRules" :key="rule.key" class="border-t border-[hsl(var(--border))] hover:bg-[hsl(var(--muted))]/30">
+                  <td class="px-3 py-2 font-mono text-xs">{{ rule.key }}</td>
+                  <td class="px-3 py-2">{{ rule.label || '-' }}</td>
+                  <td class="px-3 py-2">
+                    <Badge v-if="rule.overridden" variant="outline" class="text-[10px]">已覆盖</Badge>
+                    <Badge v-else variant="secondary" class="text-[10px]">默认</Badge>
+                  </td>
+                  <td class="max-w-[200px] truncate px-3 py-2 font-mono text-xs" :title="rule.pattern">{{ rule.pattern }}</td>
+                  <td class="max-w-[200px] truncate px-3 py-2 font-mono text-xs" :title="rule.replace">{{ rule.replace }}</td>
+                  <td class="px-3 py-2 text-right">
+                    <div v-if="canWrite" class="flex justify-end gap-1">
+                      <Button variant="ghost" size="sm" class="h-7 w-7 p-0" title="编辑覆盖" @click="openEditRule(rule)"><Pencil class="h-3.5 w-3.5" /></Button>
+                      <Button variant="ghost" size="sm" class="h-7 w-7 p-0" title="一键恢复默认" :disabled="!rule.overridden" @click="removeRule(rule)"><RefreshCw class="h-3.5 w-3.5" /></Button>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
       </div>
     </template>
 

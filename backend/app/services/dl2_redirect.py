@@ -1079,18 +1079,18 @@ def _resolve_cas_manifest_link(
             continue
 
     # 仅当所有可尝试 source 均失败且存在 Dl2PathNotFoundError 时，利用清单内 hashes 按需重新秒传自愈（绝不在 401/403/429/超时等非缺失错误时误触发）
+    # 注意：网络秒传 I/O 不包在 _cas_short_db 内，避免长时间占用 DB 连接池；内部按需使用短会话快照账号
     if failed_not_found_sources:
-        remat_res = _cas_short_db(
-            lambda sdb: native_cas.rematerialize_cas_manifest_sources(
-                sdb,
-                lookup_path,
-                manifest,
-                cas_root_dir=cas_root_dir,
-                preferred_drive=preferred_drive,
-                allowed_drive_keys=allowed_drive_keys,
-                exclude_account_ids=excluded_set,
-                failed_sources=failed_not_found_sources,
-            )
+        remat_res = native_cas.rematerialize_cas_manifest_sources(
+            db,
+            lookup_path,
+            manifest,
+            cas_root_dir=cas_root_dir,
+            preferred_drive=preferred_drive,
+            allowed_drive_keys=allowed_drive_keys,
+            exclude_account_ids=excluded_set,
+            failed_sources=failed_not_found_sources,
+            session_bind=session_bind,
         )
         if isinstance(remat_res, dict) and remat_res.get("ok"):
             healed_manifest = remat_res.get("manifest") if isinstance(remat_res.get("manifest"), dict) else manifest

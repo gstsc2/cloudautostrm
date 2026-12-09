@@ -21,6 +21,7 @@ export interface SharePreviewContext {
   account_name?: string | null
   variety_episode_mode?: string | null
   variety_extra_policy?: string | null
+  custom_naming_template_id?: string | null
   allow_archives?: boolean
 }
 
@@ -251,6 +252,7 @@ function buildParams(overrides: Record<string, any> = {}) {
     tmdb_media_type: ctx.tmdb_media_type || undefined,
     variety_episode_mode: ctx.variety_episode_mode || undefined,
     variety_extra_policy: ctx.variety_extra_policy || undefined,
+    custom_naming_template_id: ctx.custom_naming_template_id || undefined,
     allow_archives: Boolean(ctx.allow_archives),
     ...overrides,
   }

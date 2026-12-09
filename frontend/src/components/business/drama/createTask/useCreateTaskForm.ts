@@ -11,6 +11,7 @@ import { useCreateTaskMutation, useUpdateTaskMutation, useCheckTaskShareUrlsMuta
 import { useDriveAccountsQuery, usePluginsQuery } from '@/hooks/queries/extensions'
 import { useSyncTasksQuery } from '@/hooks/queries/sync'
 import { useMagicRegexQuery } from '@/hooks/queries/tasks'
+import { useNamingCenterAdvancedQuery } from '@/hooks/queries/settings'
 import { detectDriveTypeByUrl } from '@/utils/driveType'
 import { buildSubdirShareurl } from '@/utils/shareUrl'
 import { parseServerDate } from '@/lib/datetime'
@@ -40,6 +41,9 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   const { data: syncTasksData } = useSyncTasksQuery()
   const { data: pluginsData } = usePluginsQuery()
   const { data: magicRegexData } = useMagicRegexQuery()
+  const { data: namingCenterData } = useNamingCenterAdvancedQuery()
+  const namingCenterLoaded = computed(() => namingCenterData.value !== undefined)
+  const customNamingTemplates = computed(() => namingCenterData.value?.custom_naming_templates || [])
 
   const plugins = computed(() =>
     (pluginsData.value || []).filter((p) => p.enabled && p.task_config_fields && p.task_config_fields.length > 0),
@@ -83,6 +87,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     tmdb_media_type: 'tv' as 'tv' | 'movie',
     pattern: '',
     replace: '',
+    custom_naming_template_id: '',
     ignore_extension: true,
     variety_episode_mode: '' as '' | 'slot' | 'per_file' | 'per_period' | 'tmdb_season',
     variety_extra_policy: '' as '' | 'same_season' | 'season00' | 'exclude',
@@ -353,7 +358,13 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   }
   const activeVarietyDesc = computed(() => DRAMA_VARIETY_MODE_DESC[state.variety_episode_mode] || DRAMA_VARIETY_MODE_DESC[''])
   const hasCustomNamingOverride = computed(() =>
-    Boolean(state.pattern.trim() || state.replace.trim() || state.variety_episode_mode || state.variety_extra_policy),
+    Boolean(
+      state.custom_naming_template_id.trim()
+      || state.pattern.trim()
+      || state.replace.trim()
+      || state.variety_episode_mode
+      || state.variety_extra_policy,
+    ),
   )
 
   // v2.41.5: 彻底合并「命名与过滤预设」与「🎭 综艺命名策略」为唯一「命名方式」单入口
@@ -374,6 +385,27 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
         example: '展开下方 2 个选项按需选择即可',
       },
     ]
+    for (const tpl of customNamingTemplates.value) {
+      opts.push({
+        value: `tpl:${tpl.id}`,
+        label: `✨ 自定义模板：${tpl.name}`,
+        desc: `套用「系统设置 → 识别与命名中心 → 我的自定义模板方案」中的「${tpl.name}」（剧集与电影同步生效）。`,
+        example: `剧集：${tpl.tv_template} ｜ 电影：${tpl.movie_template}`,
+      })
+    }
+    const curTplId = state.custom_naming_template_id.trim()
+    if (curTplId && !customNamingTemplates.value.some((t) => t.id === curTplId)) {
+      opts.push({
+        value: `tpl:${curTplId}`,
+        label: namingCenterLoaded.value
+          ? '✨ 自定义模板（已删除 · 将跟随全站默认）'
+          : '✨ 自定义模板（加载中...）',
+        desc: namingCenterLoaded.value
+          ? '原引用的自定义模板已在「识别与命名中心」被删除；执行与分享预览将自动安全回退全站默认，也可在此重新选择其他方案。'
+          : '正在加载自定义模板方案详情...',
+        example: '',
+      })
+    }
     for (let i = 1; i < builtinRules.value.length; i++) {
       const r = builtinRules.value[i]
       opts.push({
@@ -385,8 +417,8 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     }
     opts.push({
       value: 'custom_regex',
-      label: '自定义正则改名（高级）',
-      desc: '手动填写匹配正则（pattern）与替换模板（replace），适合极少数特殊命名的分享资源。',
+      label: '自定义正则筛选 / 改名（仅当前任务 · 高级）',
+      desc: '仅适用于当前追剧任务（不影响全局及其他任务）；适合一次性按正则筛选文件（替换留空=只筛不改名）或特殊命名捕获改名，常规多任务复用请直接选上方自定义模板。',
       example: '示例：{TASKNAME}.{SXX}E{E}.{EXT}',
     })
     return opts
@@ -399,9 +431,14 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   function syncUnifiedNamingChoice() {
     const p = String(state.pattern || '').trim()
     const r = String(state.replace || '').trim()
+    const tplId = String(state.custom_naming_template_id || '').trim()
     if (p || r) {
       const idx = selectedRuleIdx.value
       unifiedNamingChoice.value = idx > 0 ? `rule:${idx}` : 'custom_regex'
+      return
+    }
+    if (tplId) {
+      unifiedNamingChoice.value = `tpl:${tplId}`
       return
     }
     if (state.variety_episode_mode || state.variety_extra_policy) {
@@ -415,6 +452,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     const val = String((event.target as HTMLSelectElement).value || 'default')
     unifiedNamingChoice.value = val
     if (val === 'default') {
+      state.custom_naming_template_id = ''
       state.pattern = ''
       state.replace = ''
       state.variety_episode_mode = ''
@@ -422,11 +460,21 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       return
     }
     if (val === 'variety') {
+      state.custom_naming_template_id = ''
       state.pattern = ''
       state.replace = ''
       return
     }
+    if (val.startsWith('tpl:')) {
+      state.custom_naming_template_id = val.slice(4).trim()
+      state.pattern = ''
+      state.replace = ''
+      state.variety_episode_mode = ''
+      state.variety_extra_policy = ''
+      return
+    }
     if (val === 'custom_regex') {
+      state.custom_naming_template_id = ''
       state.variety_episode_mode = ''
       state.variety_extra_policy = ''
       return
@@ -435,6 +483,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       const idx = Number(val.slice(5))
       const rule = builtinRules.value[idx]
       if (rule) {
+        state.custom_naming_template_id = ''
         state.variety_episode_mode = ''
         state.variety_extra_policy = ''
         if (rule.key) {
@@ -449,7 +498,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   }
 
   watch(
-    () => [props.open, props.editTask?.id, magicRegexData.value?.rules?.length] as const,
+    () => [props.open, props.editTask?.id, magicRegexData.value?.rules?.length, customNamingTemplates.value.length] as const,
     ([isOpen]) => {
       if (isOpen) syncUnifiedNamingChoice()
     },
@@ -584,6 +633,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
         state.dedup_library_episodes = (task.extra as any)?.dedup_library_episodes !== false
         state.variety_episode_mode = (String((task.extra as any)?.variety_episode_mode || '') as any) || ''
         state.variety_extra_policy = (String((task.extra as any)?.variety_extra_policy || '') as any) || ''
+        state.custom_naming_template_id = String((task.extra as any)?.custom_naming_template_id || '').trim()
         syncUnifiedNamingChoice()
         const rawOnlyAfter = (task.extra as any)?.only_after_episode
         state.only_after_episode = rawOnlyAfter != null && Number(rawOnlyAfter) > 0 ? Number(rawOnlyAfter) : null
@@ -704,6 +754,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     state.tmdb_media_type = 'tv'
     state.pattern = ''
     state.replace = ''
+    state.custom_naming_template_id = ''
     state.ignore_extension = true
     state.runweek_mode = 'manual'
     state.runweek = []
@@ -1041,6 +1092,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     account_name: state.account_choice !== '__AUTO__' ? state.account_choice : null,
     variety_episode_mode: state.variety_episode_mode || null,
     variety_extra_policy: state.variety_extra_policy || null,
+    custom_naming_template_id: state.custom_naming_template_id.trim() || null,
     allow_archives: Boolean(state.auto_unarchive_enable),
   }))
 
@@ -1703,6 +1755,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       startfid: state.startfid || undefined,
       tmdb_id: state.tmdb_id ?? undefined,
       tmdb_media_type: state.tmdb_media_type || undefined,
+      custom_naming_template_id: state.custom_naming_template_id.trim() || undefined,
       allow_archives: Boolean(state.auto_unarchive_enable),
       ...overrides,
     }
@@ -2027,6 +2080,11 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       extra.variety_extra_policy = state.variety_extra_policy
     } else {
       delete extra.variety_extra_policy
+    }
+    if (state.custom_naming_template_id.trim()) {
+      extra.custom_naming_template_id = state.custom_naming_template_id.trim()
+    } else {
+      delete extra.custom_naming_template_id
     }
     if (state.only_after_episode && Number(state.only_after_episode) > 0) {
       extra.only_after_episode = Number(state.only_after_episode)

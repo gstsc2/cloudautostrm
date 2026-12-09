@@ -190,6 +190,15 @@ def _resolve_tmdb_preview_meta(db: Session, payload: SharePreviewIn) -> _TmdbPre
     disable_fb = bool(tmdb_cfg.get("disable_guessit_tmdb_fallback_rename") or False)
     tv_tpl = str(tmdb_cfg.get("guessit_tmdb_tv_rename_template") or "").strip()
     movie_tpl = str(tmdb_cfg.get("guessit_tmdb_movie_rename_template") or "").strip()
+    # v2.60.1: 同步单任务自定义命名模板方案覆写，确保分享预览与实际执行 100% 一致
+    custom_tpl_id = str(getattr(payload, "custom_naming_template_id", "") or "").strip()
+    if custom_tpl_id:
+        custom_tpl = _sys_settings.resolve_custom_naming_template(db, custom_tpl_id)
+        if isinstance(custom_tpl, dict):
+            if str(custom_tpl.get("tv_template") or "").strip():
+                tv_tpl = str(custom_tpl["tv_template"]).strip()
+            if str(custom_tpl.get("movie_template") or "").strip():
+                movie_tpl = str(custom_tpl["movie_template"]).strip()
     v_mode = _sys_settings.get_variety_episode_mode(db)
     v_extra_pol, v_extra_kws = _sys_settings.get_variety_extra_config(db)
     # v2.41.4 Item 4: 消费追剧弹窗单任务覆写的综艺策略，确保预览与真实转存 100% 一致

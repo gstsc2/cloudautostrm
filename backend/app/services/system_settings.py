@@ -299,6 +299,23 @@ def get_naming_center_advanced_config(db: Session) -> dict[str, Any]:
     }
 
 
+def resolve_custom_naming_template(db: Session, template_id: str | None) -> dict[str, str] | None:
+    """v2.60.1: 按 ID 精确查询「识别与命名中心 → 我的自定义模板方案」；空串或已删除返回 None。"""
+    tid = str(template_id or "").strip()
+    if not tid:
+        return None
+    cfg = get_naming_center_advanced_config(db)
+    for tpl in cfg.get("custom_naming_templates") or []:
+        if isinstance(tpl, dict) and str(tpl.get("id") or "").strip() == tid:
+            return {
+                "id": str(tpl["id"]),
+                "name": str(tpl["name"]),
+                "tv_template": str(tpl["tv_template"]),
+                "movie_template": str(tpl["movie_template"]),
+            }
+    return None
+
+
 def update_naming_center_advanced_config(
     db: Session,
     *,

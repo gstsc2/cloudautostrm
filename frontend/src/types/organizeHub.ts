@@ -1,3 +1,5 @@
+import type { CustomNamingTemplate } from './monitorOrganize'
+
 export type OrganizeStorageKind = 'cloud' | 'local'
 export type OrganizeSourceKind = 'drama' | 'monitor'
 export type OrganizeRecordStatus = 'success' | 'needs_confirm' | 'failed' | 'skipped'
@@ -263,6 +265,7 @@ export interface ManualOrganizeTargetPreset {
 export interface ManualOrganizeOptionsResponse {
   target_presets: ManualOrganizeTargetPreset[]
   magic_regex_rules: Array<{ key: string; label: string }>
+  custom_naming_templates?: CustomNamingTemplate[]
   auto_async_threshold: number
   global_naming: {
     movie_dir: string

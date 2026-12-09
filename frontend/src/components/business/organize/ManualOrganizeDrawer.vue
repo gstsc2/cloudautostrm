@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { useQuery } from '@tanstack/vue-query'
 import {
   AlertTriangle,
   Check,
@@ -139,7 +140,6 @@ const form = reactive({
   naming_preset: 'global' as ManualNamingPreset,
   custom_tv_template: '',
   custom_movie_template: '',
-  magic_regex_key: '$AUTO_MEDIA_TAGS',
   variety_mode: 'global' as ManualVarietyMode,
   variety_extra_policy: '' as ManualVarietyExtraPolicy,
   classify_by_type: false,
@@ -151,8 +151,30 @@ const form = reactive({
   async_mode: false,
 })
 
-const optionsData = ref<ManualOrganizeOptionsResponse | null>(null)
-const optionsLoaded = ref(false)
+const { data: optionsQueryData, refetch: refetchOptions } = useQuery({
+  queryKey: ['manual-organize', 'options'],
+  queryFn: () => fetchManualOrganizeOptions(),
+  enabled: computed(() => props.open),
+})
+const optionsData = computed<ManualOrganizeOptionsResponse | null>(() => optionsQueryData.value ?? null)
+const customNamingTemplates = computed(() => optionsData.value?.custom_naming_templates || [])
+const selectedNamingOption = ref<string>('global')
+
+function handleNamingOptionChange(event: Event) {
+  const val = String((event.target as HTMLSelectElement).value || 'global')
+  selectedNamingOption.value = val
+  if (val.startsWith('tpl:')) {
+    const tplId = val.slice(4)
+    const tpl = customNamingTemplates.value.find((item) => item.id === tplId)
+    form.naming_preset = 'custom'
+    if (tpl) {
+      form.custom_tv_template = tpl.tv_template
+      form.custom_movie_template = tpl.movie_template
+    }
+    return
+  }
+  form.naming_preset = val as ManualNamingPreset
+}
 
 const previewing = ref(false)
 const applying = ref(false)
@@ -305,8 +327,6 @@ const suspiciousLocalPathInCloud = computed(() => {
   return /^\/(?:vol\d+|mnt|media\/strm|home|Users|app|var|etc|tmp|opt|srv|root)(?:\/|$)/i.test(raw)
 })
 
-const magicRegexRules = computed(() => optionsData.value?.magic_regex_rules || [])
-
 const actionOptions = computed(() =>
   isCloud.value
     ? [
@@ -331,13 +351,8 @@ const shouldRunAsync = computed(() => {
 })
 
 async function ensureOptionsLoaded() {
-  if (optionsLoaded.value) return
   try {
-    optionsData.value = await fetchManualOrganizeOptions()
-    optionsLoaded.value = true
-    if (optionsData.value.magic_regex_rules.length && !form.magic_regex_key) {
-      form.magic_regex_key = optionsData.value.magic_regex_rules[0].key
-    }
+    await refetchOptions()
   } catch {
     // 忽略次要配置加载失败，不影响手填
   }
@@ -363,9 +378,9 @@ watch(
     form.tmdb_id = ctx.tmdb_id ?? ''
     form.category = ctx.category || ''
     form.naming_preset = 'global'
+    selectedNamingOption.value = 'global'
     form.custom_tv_template = ''
     form.custom_movie_template = ''
-    form.magic_regex_key = '$AUTO_MEDIA_TAGS'
     form.variety_mode = 'global'
     form.variety_extra_policy = ''
     form.classify_by_type = false
@@ -522,7 +537,7 @@ function buildPayload(useAsync = false) {
     naming_preset: form.naming_preset,
     custom_tv_template: form.naming_preset === 'custom' ? form.custom_tv_template.trim() : '',
     custom_movie_template: form.naming_preset === 'custom' ? form.custom_movie_template.trim() : '',
-    magic_regex_key: form.naming_preset === 'magic_regex' ? form.magic_regex_key.trim() : '',
+    magic_regex_key: '',
     variety_mode: form.media_type === 'tv' ? form.variety_mode : 'global',
     variety_extra_policy: form.media_type === 'tv' ? form.variety_extra_policy : '',
     classify_by_type: form.classify_by_type,
@@ -1005,13 +1020,16 @@ onBeforeUnmount(() => {
                 <div>
                   <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">输出命名模板</label>
                   <select
-                    v-model="form.naming_preset"
+                    :value="selectedNamingOption"
                     class="organize-glass-field h-9 w-full rounded-xl px-2.5 text-xs"
+                    @change="handleNamingOptionChange"
                   >
                     <option value="global">跟随全局命名配置</option>
                     <option value="standard">标准简洁（片名.S01E01）</option>
                     <option value="multi_version">MP 自动多版本（保留 4K·HDR·杜比·帧率）</option>
-                    <option value="magic_regex">使用 $魔法正则规则</option>
+                    <option v-for="tpl in customNamingTemplates" :key="tpl.id" :value="`tpl:${tpl.id}`">
+                      ✨ 自定义模板：{{ tpl.name }}
+                    </option>
                     <option value="custom">本次自定义模板</option>
                   </select>
                 </div>
@@ -1029,19 +1047,6 @@ onBeforeUnmount(() => {
                     <option value="keep_name">仅移目录、保留原文件名</option>
                   </select>
                 </div>
-              </div>
-
-              <div v-if="form.naming_preset === 'magic_regex'" class="grid gap-2">
-                <label class="text-xs font-medium text-[hsl(var(--foreground))]">选择 $魔法正则规则</label>
-                <select
-                  v-model="form.magic_regex_key"
-                  class="organize-glass-field h-9 w-full rounded-xl px-2.5 text-xs"
-                >
-                  <option v-for="rule in magicRegexRules" :key="rule.key" :value="rule.key">
-                    {{ rule.key }} — {{ rule.label }}
-                  </option>
-                  <option v-if="!magicRegexRules.length" value="$AUTO_MEDIA_TAGS">$AUTO_MEDIA_TAGS — 自动多版本</option>
-                </select>
               </div>
 
               <div v-if="form.naming_preset === 'custom'" class="grid gap-2.5 sm:grid-cols-2">

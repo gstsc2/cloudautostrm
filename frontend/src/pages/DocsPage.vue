@@ -212,20 +212,20 @@ const builtinRuleDocs = [
   },
   {
     key: '$TV_MAGIC',
-    name: '通用视频命名',
-    usage: '匹配所有常见视频文件，重命名为「任务名.SxxEyy.扩展名」。识别不到季号时默认 S01。追剧与监控整理均可用。',
+    name: '通用视频命名（历史兼容）',
+    usage: '匹配所有常见视频文件，重命名为「任务名.SxxEyy.扩展名」。识别不到季号时默认 S01；常规改名建议优先使用「识别与命名中心 → 2. 输出命名风格」。',
     example: '「第3集.mp4」→「任务名.S01E3.mp4」',
   },
   {
     key: '$AUTO_MEDIA_TAGS',
-    name: 'MoviePilot 自动保留画质与多版本（HDR/SDR/杜比分开）',
-    usage: '自动识别原文件名中的分辨率、片源、HDR/SDR/杜比视界(DV)、帧率(60fps)、编码(H265)与音轨(Atmos)，自动拼接保留技术标签并清理多余点号，让多版本天然分开不冲突。追剧与监控整理均可用。',
+    name: 'MoviePilot 自动保留画质与多版本（历史兼容）',
+    usage: '自动识别原文件名中的分辨率、片源、HDR/SDR/杜比视界(DV)、帧率(60fps)、编码(H265)与音轨(Atmos)并拼接保留；常规全站多版本命名请优先在「识别与命名中心 → 2. 输出命名风格」选择「多版本留画质」。',
     example: '「沙丘2.2160p.WEB-DL.DV.HDR.60fps.H265.Atmos.mkv」→「沙丘2.S01E01.2160p.WEB-DL.DV.HDR.60fps.H265.Atmos.mkv」',
   },
   {
     key: '$VARIETY_SLOT',
-    name: '综艺 Emby 槽位统一命名（同步监控整理）',
-    usage: '直接复用监控整理的 Emby 4 位槽位公式（期号×100+档位偏移），上/中/下/抢鲜/加更/纯享/先导片各自落入固定槽位，乱序补发绝不漂移，追剧与监控整理保持完全一致。',
+    name: '综艺 Emby 槽位统一命名（历史兼容）',
+    usage: '按 Emby 4 位槽位公式（期号×100+档位偏移）归档上/中/下/抢鲜/加更/纯享/先导片；常规配置建议直接在「识别与命名中心 → 3. 分版与特别篇」统一设定综艺编集策略。',
     example: '「第3期上.mp4」→「任务名.S01E0301.第3期上.mp4」；「第3期加更版.mp4」→「任务名.S01E0340.第3期加更版.mp4」',
   },
   {
@@ -789,7 +789,7 @@ const cronExamples = [
             <li><strong class="text-[hsl(var(--foreground))]">「已完结」精准分组口径</strong>：电影需 TMDB 已上映（<code class="rounded bg-[hsl(var(--muted))] px-1">Released</code>）且已实际转存/入库，剧集需 TMDB 已完结且已追齐至最新集，才会归入「已完结」分组。尚未搜到资源转存的已上映电影会显示<strong>「已上映」</strong>、未追齐的完结剧显示<strong>「全集已出」</strong>，均留在「进行中」，且不会被顶部「停止已完结任务」误停。</li>
             <li><strong class="text-[hsl(var(--foreground))]">自动搜源触发策略与巡检冷却（v2.39.9）</strong>：支持 4 种触发策略——<strong>「仅缺源或封禁时触发」</strong>（已有正常链接时跳过定时搜源，最省搜源额度）、<strong>「落后新集时触发」</strong>（巡检先比对快照/媒体库进度与 TMDB 最新已播集，已追平自动跳过）、<strong>「定时 + 缺源/封禁时均触发」</strong>与<strong>「按周期定时巡检新集」</strong>；并支持单任务配置<strong>巡检冷却间隔</strong>（默认 3 小时，可选 15 分钟～24 小时；缺源或链接封禁时豁免冷却立即补救）。实际转存周期仍由任务内「更新日模式（自动按 TMDB 播出日 / 手动星期）+ 顶部全局定时调度」控制。</li>
             <li><strong class="text-[hsl(var(--foreground))]">进度快照与「刷新进度快照」</strong>：每次追剧任务正常执行完成后会自动刷新该任务的保存目录快照与已存集数（目录被监控整理移走时自动回退读取媒体库缓存）；顶栏「刷新进度快照」按钮仅在手动改了网盘文件或批量新建任务尚未跑过时按需点击即可。</li>
-            <li><strong class="text-[hsl(var(--foreground))]">综艺命名与重命名规则全站同源</strong>：追剧任务直接同步监控整理的综艺命名策略（Emby 4 位槽位 <code class="rounded bg-[hsl(var(--muted))] px-1">slot</code> / 每文件 / 每期）与加更/衍生版策略（同季 / <code class="rounded bg-[hsl(var(--muted))] px-1">Season 00</code> / 排除），并共用「设置 → 重命名正则规则」与内置 <code class="rounded bg-[hsl(var(--muted))] px-1">$AUTO_MEDIA_TAGS</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">$VARIETY_SLOT</code>。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">综艺命名与自定义模板全站同源</strong>：追剧任务、监控整理与手动整理共享「系统设置 → 识别与命名中心」中的输出命名风格、多套自定义模板方案、综艺命名策略（Emby 4 位槽位 <code class="rounded bg-[hsl(var(--muted))] px-1">slot</code> / 每文件 / 每期）与加更/衍生版策略（同季 / <code class="rounded bg-[hsl(var(--muted))] px-1">Season 00</code> / 排除）；单任务手写正则仅用于一次性过滤或特殊捕获改名。</li>
             <li><strong class="text-[hsl(var(--foreground))]">分享预览逐项勾选与卡片/列表双视图（v2.39.10）</strong>：打开分享链接预览弹窗可直接勾选任意文件，点击底部<strong>「仅转存选中 (N)」</strong>执行一次性精准转存（不影响任务持久化配置）或点<strong>「从第 X 集起追」</strong>一键填充 <code class="rounded bg-[hsl(var(--muted))] px-1">only_after_episode</code>；追剧页顶栏支持切换<strong>「卡片 | 列表」</strong>双视图，任务较多时列表模式可高密度单行速览。</li>
             <li><strong class="text-[hsl(var(--foreground))]">订阅完成后自动删除</strong>：每个追剧任务可单独开启「订阅完成后自动删除任务」；无论通过单卡运行、全部运行、定时调度还是「停止已完结」触发，只要确认已完成转存即自动清理该订阅任务（保留网盘文件与 STRM）。</li>
           </ul>
@@ -876,7 +876,7 @@ const cronExamples = [
           <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
             <li><strong class="text-[hsl(var(--foreground))]">直接针对文件夹一键整理</strong>：在「文件管理 → 目录浏览与整理」中，点击任意云盘或本地文件夹行右侧的 <strong>「整理」</strong>（或底部多选批量整理），系统会零风控自动递归展开子目录内的视频文件并预览重命名与归档路径。</li>
             <li><strong class="text-[hsl(var(--foreground))]">目标库严格同账号绑定 + 可视化选目录</strong>：弹窗内「目的路径」优先列出当前网盘账号自身配置的「默认媒体库根目录 / 默认转存目录」及同账号监控目标库，支持点「选目录」零风控树状点选，且严格禁止跨账号串台或误填本地盘符路径。</li>
-            <li><strong class="text-[hsl(var(--foreground))]">单次自定义模板与综艺编集覆写</strong>：每次手动整理均可临时覆写命名模板（跟随全局 / 标准 / MP 多版本保留 HDR·DV / 魔法正则 / 自定义）与综艺编集策略（<code class="rounded bg-[hsl(var(--muted))] px-1">date_seq</code> 按发布时间连续独立编集、<code class="rounded bg-[hsl(var(--muted))] px-1">slot</code> Emby 4 位槽位、<code class="rounded bg-[hsl(var(--muted))] px-1">keep_name</code> 仅移目录保原名）。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">单次自定义模板与综艺编集覆写</strong>：每次手动整理均可临时覆写命名模板（跟随全局 / 标准 / MP 多版本保留 HDR·DV / 自定义）与综艺编集策略（<code class="rounded bg-[hsl(var(--muted))] px-1">date_seq</code> 按发布时间连续独立编集、<code class="rounded bg-[hsl(var(--muted))] px-1">slot</code> Emby 4 位槽位、<code class="rounded bg-[hsl(var(--muted))] px-1">keep_name</code> 仅移目录保原名）。</li>
             <li><strong class="text-[hsl(var(--foreground))]">一键刮削（MP v2 风格）</strong>：点击文件夹行 <strong>「刮削」</strong> 可直接搜索绑定 TMDB ID，一键为云盘对应 STRM 目录或本地媒体目录写入 <code class="rounded bg-[hsl(var(--muted))] px-1">tvshow.nfo</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">movie.nfo</code> 与海报。</li>
             <li><strong class="text-[hsl(var(--foreground))]">异步进度条与整理历史 / 一键回滚</strong>：超过 15 个文件自动切后台异步执行并顶部实时显示进度条与「停止」按钮；点击右上角 <strong>「整理历史 / 回滚」</strong> 可查看云盘与本地每批整理记录并一键还原原文件名与原目录（同步联动刷新 STRM）。</li>
           </ul>
@@ -890,7 +890,7 @@ const cronExamples = [
             </button>
           </h2>
           <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
-            <li><strong class="text-[hsl(var(--foreground))]">模块职责一目了然</strong>：<strong>整理 → 监控与整理目录</strong>管「增量新文件」（持续监控转存目录自动识别并移入媒体库，支持套用 <code class="rounded bg-[hsl(var(--muted))] px-1">$XXX</code> 自定义规则与 MP 多版本模板）；<strong>整理 → 文件管理</strong>管「存量目录/单文件手动整理与刮削」；<strong>系统设置 → 分类规则</strong>定义二级分类子目录；<strong>媒体库与刮削补全 → NFO 与海报刮削</strong>只负责给本地 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 补全 <code class="rounded bg-[hsl(var(--muted))] px-1">.nfo</code> 与海报，绝不移动网盘文件。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">模块职责一目了然</strong>：<strong>整理 → 监控与整理目录</strong>管「增量新文件」（持续监控转存目录自动识别并移入媒体库，支持继承全站输出命名风格与 MP 多版本模板）；<strong>整理 → 文件管理</strong>管「存量目录/单文件手动整理与刮削」；<strong>系统设置 → 分类规则</strong>定义二级分类子目录；<strong>媒体库与刮削补全 → NFO 与海报刮削</strong>只负责给本地 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 补全 <code class="rounded bg-[hsl(var(--muted))] px-1">.nfo</code> 与海报，绝不移动网盘文件。</li>
             <li><strong class="text-[hsl(var(--foreground))]">计划校对与原生联动</strong>：遇到复杂目录或识别存疑（<code class="rounded bg-[hsl(var(--muted))] px-1">needs_confirm</code>）时，先点「生成计划」，再到<strong>「整理记录 / 计划校对」</strong>筛出待确认项一键纠正 TMDB 或手动锁定季/集/跳过，最后执行落盘；常规「追剧转存 → 整理 → STRM → NFO → 刷库 → 通知」均由系统原生主链路自动完成。</li>
             <li><strong class="text-[hsl(var(--foreground))]">分网盘自适应监控策略（<code class="rounded bg-[hsl(var(--muted))] px-1">MonitorStrategy</code>）</strong>：默认选择「自动按网盘择优」即可——115 自动走<strong>生活事件增量驱动</strong>（ProAPI 主通道 + WebAPI 405 自动 24h 兜底，无变更 0 次列目录）、本地目录走 <strong>inotify 实时监听</strong>、天翼/移动/阿里走<strong>目录修改时间剪枝</strong>（阿里 OpenAPI 额外短路）、百度非根目录走 <strong>listall 极速整树</strong>，其余网盘走<strong>倒序轮询 + 全网盘通用站内写后 8 秒直推唤醒</strong>。</li>
             <li><strong class="text-[hsl(var(--foreground))]">115 极速全量 &amp; O(1) 实时增量 STRM</strong>：在 115 账号「进阶选项」中可按需开启<strong>扁平拉取全量极速建库（<code class="rounded bg-[hsl(var(--muted))] px-1">show_dir=0</code>）</strong>与<strong>15–120 秒高频实时生活事件监听</strong>；增量事件落库后直接 O(1) 直写/迁移/清理对应 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 并触发 Emby/Jellyfin 局部刷库，免全库重扫，也可在 115 卡片「生活事件」弹窗一键体检与预览流水。</li>

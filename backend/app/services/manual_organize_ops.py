@@ -245,10 +245,18 @@ def get_manual_organize_options(db: Session) -> dict[str, Any]:
     tpl = naming.resolve_templates(db)
     v_mode = sys_settings.get_variety_episode_mode(db)
     v_extra_policy, _ = sys_settings.get_variety_extra_config(db)
+    try:
+        custom_naming_templates = list(
+            sys_settings.get_naming_center_advanced_config(db).get("custom_naming_templates") or []
+        )
+    except Exception as exc:
+        logger.debug("get_manual_organize_options load custom_naming_templates failed: %s", exc)
+        custom_naming_templates = []
 
     return {
         "target_presets": presets,
         "magic_regex_rules": magic_rules,
+        "custom_naming_templates": custom_naming_templates,
         "auto_async_threshold": AUTO_ASYNC_THRESHOLD,
         "global_naming": {
             "movie_dir": tpl.movie_dir,

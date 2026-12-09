@@ -242,3 +242,90 @@ def test_stream_cache_stats_dual_process_aggregates_playback_8001_and_rp_metrics
             app.dependency_overrides.pop(get_db, None)
     finally:
         engine.dispose()
+
+
+def test_stream_cache_stats_db_config_overrides_stale_remote_and_local_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """v2.60.1: 无论双进程还是单进程，DB 最新 config 必须覆盖 head_stats / get_cache_stats 中的过期 config 字段。"""
+    engine, SessionCls = _make_isolated_db(tmp_path, "s3_cfg_order.db")
+    try:
+        ro_token, _ = _seed_users(SessionCls)
+        with SessionCls() as db:
+            playback_accel.save_accel_config(
+                db,
+                {
+                    "head_cache_enabled": True,
+                    "head_cache_mb_per_file": 32,
+                    "head_cache_max_total_mb": 1024,
+                },
+            )
+            db.commit()
+
+        def _override_db():
+            with SessionCls() as s:
+                yield s
+
+        app.dependency_overrides[get_db] = _override_db
+        try:
+            tc = TestClient(app)
+            stale_cfg = {
+                "head_cache_enabled": False,
+                "head_cache_mb_per_file": 2,
+                "head_cache_max_total_mb": 64,
+            }
+
+            # 1) 双进程模式：:8001 快照携带过期 config，接口仍必须返回 DB 最新 config
+            monkeypatch.setattr(playback_sync, "is_control_with_split_playback", lambda: True)
+            monkeypatch.setattr(
+                playback_sync,
+                "fetch_playback_stats_snapshot",
+                lambda timeout=1.5: {
+                    "source": "playback_process",
+                    "head_cache": {
+                        "config": stale_cfg,
+                        "files": 4,
+                        "total_bytes": 4096,
+                        "hits": 9,
+                        "misses": 1,
+                        "hit_rate": 0.9,
+                        "cache_dir": "/tmp/hc",
+                    },
+                    "reverse_proxy_metrics": {"hijack_302_hits": 10},
+                },
+            )
+            r_dual = tc.get("/api/playback/stream-cache-stats", headers={"Authorization": f"Bearer {ro_token}"})
+            assert r_dual.status_code == 200
+            d_dual = r_dual.json()
+            assert d_dual["config"]["head_cache_enabled"] is True
+            assert d_dual["config"]["head_cache_mb_per_file"] == 32
+            assert d_dual["config"]["head_cache_max_total_mb"] == 1024
+            assert d_dual["files"] == 4
+
+            # 2) 单进程模式：本地 get_cache_stats() 携带过期 config，同样不得覆盖 DB 最新 config
+            monkeypatch.setattr(playback_sync, "is_control_with_split_playback", lambda: False)
+            monkeypatch.setattr(
+                playback_accel,
+                "get_cache_stats",
+                lambda: {
+                    "config": stale_cfg,
+                    "files": 2,
+                    "total_bytes": 2048,
+                    "hits": 3,
+                    "misses": 1,
+                    "hit_rate": 0.75,
+                    "cache_dir": "/tmp/hc",
+                },
+            )
+            r_local = tc.get("/api/playback/stream-cache-stats", headers={"Authorization": f"Bearer {ro_token}"})
+            assert r_local.status_code == 200
+            d_local = r_local.json()
+            assert d_local["config"]["head_cache_enabled"] is True
+            assert d_local["config"]["head_cache_mb_per_file"] == 32
+            assert d_local["config"]["head_cache_max_total_mb"] == 1024
+            assert d_local["files"] == 2
+        finally:
+            app.dependency_overrides.pop(get_db, None)
+    finally:
+        engine.dispose()

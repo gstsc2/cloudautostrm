@@ -6,6 +6,15 @@ const showAllVersions = ref(false)
 
 const releases = [
   {
+    version: 'v2.60.1',
+    tag: '全三端打通「我的自定义模板方案」· 消除高级正则双入口 · CAS 404 秒传零长 DB 占用',
+    title: '全三端打通「我的自定义模板方案」（追剧/分享预览/监控整理/手动整理）+ 彻底消除设置页与整理端高级正则双入口 + 清零 v2.60.0 终审两项后端微优化（零新迁移 · OpenAPI 511 路由 · 吞错 0/0）',
+    highlights: [
+      '全三端打通自定义命名模板：追剧弹窗、分享预览、监控整理弹窗与手动整理抽屉统一接入「我的自定义模板方案」，增删改实时联动失效缓存，预览与执行 100% 一致',
+      '消除高级正则双入口 + 后端两项微优化：设置页仅在存在历史自定义正则或深链访问时按需显示兼容维护区；修正 stream-cache-stats 配置覆写顺序，CAS 404 按需秒传网络 I/O 彻底脱离 DB 连接占用',
+    ],
+  },
+  {
     version: 'v2.60.0',
     tag: 'STRM 首播秒开（MediaInfo 预探测 + :8097 深度升级）· 按账号自定义冗余目录 · 三波次开机编排 · CAS 404 自愈',
     title: 'STRM 全平台客户端首播秒开优化（自动增量 MediaInfo 预探测 + :8097 反代默认 auto & WebSocket 转发 + 三层片头缓存）+ 按云盘账号自定义整理冗余目录 + 三波次轻量开机编排 + CAS 副本 404 自愈与防孤儿关联（OpenAPI 511 路由 · 吞错 0/0）',
@@ -837,7 +846,7 @@ const envVars = [
                 CHANGELOG · 最近几个版本改了什么
               </div>
               <h2 class="t-ink mt-2 text-2xl font-bold tracking-tight sm:text-3xl">
-                更新记录（最新 v2.60.0）
+                更新记录（最新 v2.60.1）
               </h2>
             </div>
             <button

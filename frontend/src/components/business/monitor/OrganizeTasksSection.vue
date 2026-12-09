@@ -27,7 +27,7 @@ import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import { useConfirm } from '@/composables/useConfirm'
 import { useToast } from '@/composables/useToast'
 import { useDriveAccountsQuery } from '@/hooks/queries/extensions'
-import { useMagicRegexRulesQuery } from '@/hooks/queries/settings'
+import { useNamingCenterAdvancedQuery } from '@/hooks/queries/settings'
 import { DRIVE_ACCOUNT_READ, TASK_RUN, TASK_WRITE } from '@/constants/permissions'
 import { formatBytes } from '@/lib/capacity'
 import { extractErrorMessage } from '@/lib/driveAuth'
@@ -77,7 +77,8 @@ const canRun = computed(() => auth.permissions.includes(TASK_RUN))
 const canReadDriveAccounts = computed(() => auth.permissions.includes(DRIVE_ACCOUNT_READ))
 const { toast } = useToast()
 const { data: driveAccounts } = useDriveAccountsQuery(() => canReadDriveAccounts.value)
-const { data: magicRegexData } = useMagicRegexRulesQuery()
+const { data: namingCenterData } = useNamingCenterAdvancedQuery()
+const customNamingTemplates = computed(() => namingCenterData.value?.custom_naming_templates || [])
 const availableDriveAccounts = computed(() =>
   (driveAccounts.value || []).filter((acc) => acc.enabled !== false),
 )
@@ -177,14 +178,24 @@ function inferInlineAutoStrategyText(sourceType: MonitorSourceType, accountName:
   }
 }
 const OFFLINE_DEFAULT_EXCLUDES = '.td,.!qb,.!ut,.part,.downloading,.tmp,.bt.td,.xltd,.aria2,.cfg,.torrent,.bc!,.___'
-const availableMagicRules = computed(() =>
-  (magicRegexData.value?.rules || []).filter((r) => r.built_in || r.enabled),
-)
 
 function applyMpAutoFormatTemplates() {
   taskDialog.form.movie_rename_template = '{title_dot}.{year}.{media_tags}{ext}'
   taskDialog.form.tv_rename_template = '{title}.S{season}E{episode}.{media_tags}{ext}'
   toast.success('已套用 MoviePilot 风格自动画质/多版本模板（自动区分 HDR / SDR / 杜比 / 帧率 / 分辨率）')
+}
+
+function applyCustomNamingTemplate(event: Event) {
+  const sel = event.target as HTMLSelectElement
+  const tplId = String(sel.value || '').trim()
+  if (!tplId) return
+  const tpl = customNamingTemplates.value.find((item) => item.id === tplId)
+  if (tpl) {
+    taskDialog.form.movie_rename_template = tpl.movie_template
+    taskDialog.form.tv_rename_template = tpl.tv_template
+    toast.success(`已套用自定义模板「${tpl.name}」`)
+  }
+  sel.value = ''
 }
 
 function resetNamingTemplatesToRecommended() {
@@ -450,14 +461,6 @@ function handleTaskModalKeydown(e: KeyboardEvent) {
   }
 }
 
-function applyMagicRuleToTemplate(target: 'movie' | 'tv', event: Event) {
-  const key = String((event.target as HTMLSelectElement).value || '').trim()
-  if (!key) return
-  if (target === 'movie') taskDialog.form.movie_rename_template = key
-  else taskDialog.form.tv_rename_template = key
-  toast.info(`已应用自定义/内置规则 ${key} 到${target === 'movie' ? '电影' : '剧集'}文件名模板`)
-  ;(event.target as HTMLSelectElement).value = ''
-}
 const confirm = useConfirm()
 
 const ACTION_TYPE_OPTIONS: { value: 'move' | 'rename'; label: string }[] = [
@@ -2476,6 +2479,16 @@ defineExpose({
                   <Button type="button" variant="outline" size="sm" class="h-7 text-[11px]" @click="applyMpAutoFormatTemplates">
                     ✨ 套用 MP 多版本格式
                   </Button>
+                  <select
+                    v-if="customNamingTemplates.length"
+                    class="h-7 max-w-[190px] rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-[11px] text-[hsl(var(--foreground))]"
+                    @change="applyCustomNamingTemplate($event)"
+                  >
+                    <option value="">套用自定义模板...</option>
+                    <option v-for="tpl in customNamingTemplates" :key="tpl.id" :value="tpl.id">
+                      ✨ {{ tpl.name }}
+                    </option>
+                  </select>
                 </div>
               </div>
               <div class="grid gap-4 sm:grid-cols-3">
@@ -2498,42 +2511,30 @@ defineExpose({
               </div>
               <div class="mt-4 grid gap-4 sm:grid-cols-2">
                 <div class="space-y-1.5">
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="field-label !mb-0">电影文件名模板</span>
-                    <select
-                      v-if="availableMagicRules.length"
-                      class="h-6 max-w-[170px] rounded border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-1.5 text-[11px] text-[hsl(var(--foreground))]"
-                      @change="applyMagicRuleToTemplate('movie', $event)"
-                    >
-                      <option value="">套用 $规则...</option>
-                      <option v-for="r in availableMagicRules" :key="r.key" :value="r.key">
-                        {{ r.key }} · {{ r.label || '自定义' }}
-                      </option>
-                    </select>
-                  </div>
+                  <span class="field-label !mb-0 block">电影文件名模板</span>
                   <Input
                     v-model="taskDialog.form.movie_rename_template"
                     placeholder="留空 = 继承全局"
                   />
+                  <p
+                    v-if="taskDialog.form.movie_rename_template.trim().startsWith('$')"
+                    class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]"
+                  >
+                    当前沿用历史 <code class="rounded bg-[hsl(var(--muted))] px-1 font-mono">{{ taskDialog.form.movie_rename_template.trim() }}</code> 规则（运行期仍兼容）；如需切换至全站统一输出模板，可点击上方「恢复推荐默认」。
+                  </p>
                 </div>
                 <div class="space-y-1.5">
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="field-label !mb-0">剧集文件名模板</span>
-                    <select
-                      v-if="availableMagicRules.length"
-                      class="h-6 max-w-[170px] rounded border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-1.5 text-[11px] text-[hsl(var(--foreground))]"
-                      @change="applyMagicRuleToTemplate('tv', $event)"
-                    >
-                      <option value="">套用 $规则...</option>
-                      <option v-for="r in availableMagicRules" :key="r.key" :value="r.key">
-                        {{ r.key }} · {{ r.label || '自定义' }}
-                      </option>
-                    </select>
-                  </div>
+                  <span class="field-label !mb-0 block">剧集文件名模板</span>
                   <Input
                     v-model="taskDialog.form.tv_rename_template"
                     placeholder="留空 = 继承全局"
                   />
+                  <p
+                    v-if="taskDialog.form.tv_rename_template.trim().startsWith('$')"
+                    class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]"
+                  >
+                    当前沿用历史 <code class="rounded bg-[hsl(var(--muted))] px-1 font-mono">{{ taskDialog.form.tv_rename_template.trim() }}</code> 规则（运行期仍兼容）；如需切换至全站统一输出模板，可点击上方「恢复推荐默认」。
+                  </p>
                 </div>
               </div>
               <!-- 纯前端实时样例目录树预览条 -->

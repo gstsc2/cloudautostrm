@@ -2992,7 +2992,7 @@ def _extract_file_hashes_from_manifest(manifest: dict[str, Any] | None) -> cas_r
 
 
 def rematerialize_cas_manifest_sources(
-    db,
+    db: Any,
     clean_path: str,
     manifest: dict[str, Any],
     *,
@@ -3001,8 +3001,20 @@ def rematerialize_cas_manifest_sources(
     allowed_drive_keys: set[str] | None = None,
     exclude_account_ids: Iterable[int] | None = None,
     failed_sources: list[dict[str, Any]] | None = None,
+    session_bind: Any = None,
 ) -> dict[str, Any]:
-    """当本地 `.cas` 清单指向的云端副本被删（Dl2PathNotFoundError）时，按清单内 hashes 按需重新秒传自愈并原子刷新本地清单。"""
+    """当本地 `.cas` 清单指向的云端副本被删（Dl2PathNotFoundError）时，按清单内 hashes 按需重新秒传自愈并原子刷新本地清单。
+
+    当 `db=None` 时，仅在查启用账号快照与缺 hashes 回退云端两处按需开启只读短会话，
+    锁等待与 `attempt_rapid_upload` 网络 I/O 全程不占用 DB 连接池；传入 `db` 时保持 100% 向后兼容。
+    """
+    def _with_short_db(fn: Callable[[Any], Any]) -> Any:
+        if db is not None:
+            return fn(db)
+        from app.db.session import session_scope
+
+        with session_scope(bind=session_bind, auto_commit=False) as sdb:
+            return fn(sdb)
     eff_cas_root = str(cas_root_dir or "cas").strip().strip("/") or "cas"
     lock_key = _strip_cas_root_prefix(clean_path, eff_cas_root) or str(clean_path or "").strip().strip("/")
     if lock_key.lower().endswith(".cas"):
@@ -3069,15 +3081,17 @@ def rematerialize_cas_manifest_sources(
 
         # 3) 若清单缺少有效 hashes，回退强制重拉云端 .cas（force_refresh=True）
         if hashes is None:
-            cloud_res = resolve_or_convert_legacy_cas_from_cloud(
-                db,
-                clean_path,
-                cas_root_dir=eff_cas_root,
-                preferred_drive=norm_preferred,
-                allow_rapid_materialize=True,
-                force_refresh=True,
-                allowed_drive_keys=norm_allowed,
-                exclude_account_ids=excluded_set,
+            cloud_res = _with_short_db(
+                lambda sdb: resolve_or_convert_legacy_cas_from_cloud(
+                    sdb,
+                    clean_path,
+                    cas_root_dir=eff_cas_root,
+                    preferred_drive=norm_preferred,
+                    allow_rapid_materialize=True,
+                    force_refresh=True,
+                    allowed_drive_keys=norm_allowed,
+                    exclude_account_ids=excluded_set,
+                )
             )
             if cloud_res.get("ok") and isinstance(cloud_res.get("manifest"), dict):
                 refreshed_m = cloud_res["manifest"]
@@ -3100,16 +3114,7 @@ def rematerialize_cas_manifest_sources(
             _record_rematerialize_cooldown(cd_key, reason)
             return {"ok": False, "cooled_down": False, "reason": reason}
 
-        # 4) 按现有优先级筛选支持该哈希的已启用网盘账号（先快照出纯字段，避免持 ORM 状态做长 I/O）
-        enabled_accounts = (
-            db.execute(
-                select(DriveAccount)
-                .where(DriveAccount.enabled.is_(True))
-                .order_by(DriveAccount.priority.asc(), DriveAccount.id.asc())
-            )
-            .scalars()
-            .all()
-        )
+        # 4) 按现有优先级筛选支持该哈希的已启用网盘账号（短会话内快照出纯字段后立即归还连接，长网络 I/O 零 DB 占用）
         failed_account_ids = {int(s.get("account_id") or 0) for s in failed_list if int(s.get("account_id") or 0) > 0}
         failed_path_by_acc: dict[int, str] = {}
         failed_path_by_dtype: dict[str, str] = {}
@@ -3126,32 +3131,45 @@ def rematerialize_cas_manifest_sources(
 
         from app.extensions.runtime.adapter_registry import AdapterRegistry
 
-        candidates_meta: list[dict[str, Any]] = []
-        for acc in enabled_accounts:
-            t_dtype = str(acc.drive_type or "").strip()
-            if t_dtype not in cas_rapid_upload.RAPID_UPLOAD_DRIVES:
-                continue
-            dkey = dl2_redirect.DL2_DRIVE_TYPE_TO_KEY.get(t_dtype, t_dtype)
-            if norm_allowed is not None and dkey not in norm_allowed:
-                continue
-            aid = int(acc.id)
-            if aid in excluded_set:
-                continue
-            if not _hashes_cover_drive(hashes, t_dtype):
-                continue
-            spec = dl2_redirect.DL2_DRIVE_SPECS.get(dkey)
-            mode_rank = 0 if (spec and spec.mode == "redirect") else 1
-            candidates_meta.append(
-                {
-                    "id": aid,
-                    "name": str(acc.name or ""),
-                    "drive_type": t_dtype,
-                    "drive_key": dkey,
-                    "priority": int(getattr(acc, "priority", 0) or 0),
-                    "mode_rank": mode_rank,
-                    "config": AdapterRegistry.parse_config_json(t_dtype, acc.config_json, acc.cookie),
-                }
+        def _snapshot_candidate_accounts(sdb: Any) -> list[dict[str, Any]]:
+            rows = (
+                sdb.execute(
+                    select(DriveAccount)
+                    .where(DriveAccount.enabled.is_(True))
+                    .order_by(DriveAccount.priority.asc(), DriveAccount.id.asc())
+                )
+                .scalars()
+                .all()
             )
+            metas: list[dict[str, Any]] = []
+            for acc in rows:
+                t_dtype = str(acc.drive_type or "").strip()
+                if t_dtype not in cas_rapid_upload.RAPID_UPLOAD_DRIVES:
+                    continue
+                dkey = dl2_redirect.DL2_DRIVE_TYPE_TO_KEY.get(t_dtype, t_dtype)
+                if norm_allowed is not None and dkey not in norm_allowed:
+                    continue
+                aid = int(acc.id)
+                if aid in excluded_set:
+                    continue
+                if not _hashes_cover_drive(hashes, t_dtype):
+                    continue
+                spec = dl2_redirect.DL2_DRIVE_SPECS.get(dkey)
+                mode_rank = 0 if (spec and spec.mode == "redirect") else 1
+                metas.append(
+                    {
+                        "id": aid,
+                        "name": str(acc.name or ""),
+                        "drive_type": t_dtype,
+                        "drive_key": dkey,
+                        "priority": int(getattr(acc, "priority", 0) or 0),
+                        "mode_rank": mode_rank,
+                        "config": AdapterRegistry.parse_config_json(t_dtype, acc.config_json, acc.cookie),
+                    }
+                )
+            return metas
+
+        candidates_meta: list[dict[str, Any]] = _with_short_db(_snapshot_candidate_accounts)
 
         candidates_meta.sort(
             key=lambda c: (
