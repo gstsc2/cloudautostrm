@@ -521,9 +521,10 @@ def _resolve_episode_season_pair(
     sibling_names: Sequence[str] | None,
     existing_dest_episodes: set[tuple[int, int]] | frozenset[tuple[int, int]] | None,
     ongoing_latest_mode: bool,
+    parsed_ir: Any | None = None,
 ) -> tuple[int | None, int | None, str, str, bool]:
     """统一走 media_parser + 5 级确定性定季，返回 `(season, episode, air_date, ep_title, use_slot_pad)`。"""
-    ir = parse_media_path(base, parent_dir=parent_dir)
+    ir = parsed_ir if parsed_ir is not None else parse_media_path(base, parent_dir=parent_dir)
     is_variety_egg = bool(
         signals.get("version_tag") in _VARIETY_EGG_TAGS
         and (signals.get("period_no") is not None or signals.get("air_date") is not None or signals.get("short_mmdd") is not None)
@@ -671,6 +672,7 @@ def guessit_episode_target(
     if handled:
         return tmdb_season_target
 
+    ir = parse_media_path(base, parent_dir=parent_dir)
     season, episode, matched_air_date, matched_ep_title, use_slot_pad = _resolve_episode_season_pair(
         origin, base,
         parent_dir=parent_dir, tv_seasons=tv_seasons, tv_seasons_full=tv_seasons_full,
@@ -678,6 +680,7 @@ def guessit_episode_target(
         bound_season=bound_season, locked_season=locked_season,
         dir_summary=dir_summary, sibling_names=sibling_names,
         existing_dest_episodes=existing_dest_episodes, ongoing_latest_mode=ongoing_latest_mode,
+        parsed_ir=ir,
     )
     if ep_override is None and words_outcome is not None and words_outcome.pending_mpv2_rules and episode is not None:
         from app.services.monitor_organize.identify_words import apply_pending_mpv2_offset_words
@@ -694,7 +697,6 @@ def guessit_episode_target(
     if season is None or episode is None or season < 0 or episode <= 0:
         return None
 
-    ir = parse_media_path(base, parent_dir=parent_dir)
     title = _clean_title(series_title or ir.clean_title or "")
     if not title:
         return None

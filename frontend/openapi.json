@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v3.5.1"
+    "version": "v3.5.2"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -36055,6 +36055,31 @@
             ],
             "title": "Verified Home Egress"
           },
+          "lan_bandwidth_exempt": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lan Bandwidth Exempt"
+          },
+          "lan_exempt_cidrs": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lan Exempt Cidrs"
+          },
           "trusted_proxy_cidrs": {
             "anyOf": [
               {
@@ -40860,6 +40885,13 @@
             "title": "Trusted Proxy Cidrs",
             "default": []
           },
+          "lan_exempt_cidrs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Lan Exempt Cidrs"
+          },
           "verified_home_egress": {
             "type": "boolean",
             "title": "Verified Home Egress",
@@ -40870,7 +40902,8 @@
             "default": {
               "enabled_drives": [],
               "max_mbps": 0,
-              "max_streams": 0
+              "max_streams": 0,
+              "lan_bandwidth_exempt": true
             }
           }
         },
@@ -44749,6 +44782,32 @@
             "title": "Max Resolve Qps",
             "default": 0
           },
+          "max_proxy_mbps": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 10000.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Proxy Mbps"
+          },
+          "max_proxy_streams": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 64.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Proxy Streams"
+          },
           "enabled": {
             "type": "boolean",
             "title": "Enabled",
@@ -44838,6 +44897,53 @@
             "type": "integer",
             "title": "Max Resolve Qps",
             "default": 0
+          },
+          "max_proxy_mbps": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Proxy Mbps"
+          },
+          "max_proxy_streams": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Proxy Streams"
+          },
+          "proxy_policy_revision": {
+            "type": "integer",
+            "title": "Proxy Policy Revision",
+            "default": 0
+          },
+          "effective_max_proxy_mbps": {
+            "type": "integer",
+            "title": "Effective Max Proxy Mbps",
+            "default": 0
+          },
+          "effective_max_proxy_streams": {
+            "type": "integer",
+            "title": "Effective Max Proxy Streams",
+            "default": 0
+          },
+          "quota_source": {
+            "type": "string",
+            "enum": [
+              "custom",
+              "inherited",
+              "disabled"
+            ],
+            "title": "Quota Source",
+            "default": "disabled"
           },
           "enabled": {
             "type": "boolean",
@@ -45116,6 +45222,53 @@
             "title": "Max Resolve Qps",
             "default": 0
           },
+          "max_proxy_mbps": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Proxy Mbps"
+          },
+          "max_proxy_streams": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Proxy Streams"
+          },
+          "proxy_policy_revision": {
+            "type": "integer",
+            "title": "Proxy Policy Revision",
+            "default": 0
+          },
+          "effective_max_proxy_mbps": {
+            "type": "integer",
+            "title": "Effective Max Proxy Mbps",
+            "default": 0
+          },
+          "effective_max_proxy_streams": {
+            "type": "integer",
+            "title": "Effective Max Proxy Streams",
+            "default": 0
+          },
+          "quota_source": {
+            "type": "string",
+            "enum": [
+              "custom",
+              "inherited",
+              "disabled"
+            ],
+            "title": "Quota Source",
+            "default": "disabled"
+          },
           "enabled": {
             "type": "boolean",
             "title": "Enabled"
@@ -45365,6 +45518,32 @@
               }
             ],
             "title": "Max Resolve Qps"
+          },
+          "max_proxy_mbps": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 10000.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Proxy Mbps"
+          },
+          "max_proxy_streams": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 64.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Proxy Streams"
           },
           "enabled": {
             "anyOf": [
@@ -57479,6 +57658,11 @@
             "minimum": 0.0,
             "title": "Max Streams",
             "default": 0
+          },
+          "lan_bandwidth_exempt": {
+            "type": "boolean",
+            "title": "Lan Bandwidth Exempt",
+            "default": true
           }
         },
         "additionalProperties": false,
@@ -59479,9 +59663,11 @@
               "environment": "cloud_vps",
               "expected_viewers": 1,
               "trusted_proxy_cidrs": [],
+              "lan_exempt_cidrs": [],
               "verified_home_egress": false,
               "proxy": {
                 "enabled_drives": [],
+                "lan_bandwidth_exempt": false,
                 "max_mbps": 0,
                 "max_streams": 0
               }

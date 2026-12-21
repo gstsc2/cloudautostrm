@@ -274,20 +274,37 @@ class TaskBodyRunnerMixin:
                 )
                 log.line(f"WARN: 自动换链失败 err={str(exc).strip() or type(exc).__name__}")
         if persist_execution and task_id > 0:
+            from app.services.task_savepath_snapshot import SavepathNotCreatedError, has_prior_non_empty_snapshot
+
+            def _can_skip_lazy_uncreated_snapshot() -> bool:
+                return not self._read_with_session(
+                    lambda db: has_prior_non_empty_snapshot(
+                        db,
+                        task_uid=str(getattr(task, "task_uid", "") or ""),
+                        savepath=task_data.get("savepath"),
+                    )
+                )
+
+            savepath_deferred_uncreated = getattr(
+                tree, "_dest_dir_deferred", task_data.get("_savepath_deferred_missing"),
+            ) is True
             try:
                 snapshot_row_id = self._capture_snapshot_outside_main_session(
-                    task=task,
-                    task_data=task_data,
-                    adapter=adapter,
-                    log=log,
+                    task=task, task_data=task_data, adapter=adapter, log=log,
                 )
+                if has_new_files and snapshot_row_id is None:
+                    raise RuntimeError("转存后未能生成保存目录快照")
             except Exception as exc:
-                from app.services.operation_logs import write_operation_log
-                log.line(f"保存路径快照刷新失败（{type(exc).__name__}）")
-                self._write_with_session(lambda db: write_operation_log(
-                    db, module="drama", action="savepath_scan", status="failed", trigger="scheduler",
-                    target_type="task", target_id=str(task_id), summary="转存目录扫描失败，保留历史快照"))
-                snapshot_row_id = None
+                if (savepath_deferred_uncreated and not has_new_files
+                        and isinstance(exc, SavepathNotCreatedError) and _can_skip_lazy_uncreated_snapshot()):
+                    log.line("目标目录尚未按需创建且本次无新增文件，跳过进度快照")
+                else:
+                    from app.services.operation_logs import write_operation_log
+
+                    log.line(f"保存路径快照刷新失败（{type(exc).__name__}）")
+                    self._write_with_session(lambda db: write_operation_log(
+                        db, module="drama", action="savepath_scan", status="failed", trigger="scheduler",
+                        target_type="task", target_id=str(task_id), summary="转存目录扫描失败，保留历史快照"))
         scan_ok = False
         if has_new_files:
             try:

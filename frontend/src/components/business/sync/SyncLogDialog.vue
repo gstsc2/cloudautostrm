@@ -890,12 +890,12 @@ onBeforeUnmount(() => {
     hide-header
     width="w-[92vw] max-w-5xl"
     z-class="z-[90]"
-    content-class="h-[85dvh]"
+    content-class="h-[90dvh] sm:h-[85dvh]"
     @close="close"
   >
           <!-- Header -->
-          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.22)] px-5 py-3.5">
-            <div class="flex flex-wrap items-center gap-2.5">
+          <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.22)] px-4 py-2.5 sm:px-5 sm:py-3.5">
+            <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2 sm:gap-2.5">
               <h2 class="text-base font-semibold tracking-tight text-[hsl(var(--card-foreground))]">
                 {{ title }}
               </h2>
@@ -908,7 +908,7 @@ onBeforeUnmount(() => {
               <select
                 v-if="historyList.length > 0"
                 :value="viewingHistory && selectedHistoryId ? String(selectedHistoryId) : '__LIVE__'"
-                class="h-7 max-w-[260px] rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))]"
+                class="h-7 max-w-full rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))] sm:max-w-[260px]"
                 title="切换查看历史运行报告"
                 @change="handleHistoryChange"
               >
@@ -919,7 +919,7 @@ onBeforeUnmount(() => {
               </select>
             </div>
             <button
-              class="flex h-8 w-8 items-center justify-center rounded-lg text-[hsl(var(--muted-foreground))] transition-colors hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+              class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[hsl(var(--muted-foreground))] transition-colors hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))] cursor-pointer"
               @click="close"
             >
               <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -930,27 +930,27 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- Stats Cards -->
-          <div class="grid grid-cols-2 gap-2.5 px-5 pt-3.5 pb-2.5 sm:grid-cols-4">
-            <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.3)] px-3 py-2.5 text-center">
-              <div class="font-mono text-xl font-bold text-[hsl(var(--foreground))]">{{ stats.total }}</div>
-              <div class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">总文件</div>
+          <div class="grid shrink-0 grid-cols-4 gap-1.5 px-4 pt-2.5 pb-2 sm:gap-2.5 sm:px-5 sm:pt-3.5 sm:pb-2.5">
+            <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.3)] px-1.5 py-1.5 text-center sm:px-3 sm:py-2.5">
+              <div class="font-mono text-base font-bold text-[hsl(var(--foreground))] sm:text-xl">{{ stats.total }}</div>
+              <div class="mt-0.5 text-[10px] text-[hsl(var(--muted-foreground))] sm:text-[11px]">总文件</div>
             </div>
-            <div class="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.08] px-3 py-2.5 text-center">
-              <div class="font-mono text-xl font-bold text-emerald-500">{{ stats.copied + stats.deleted }}</div>
-              <div class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">已同步</div>
+            <div class="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.08] px-1.5 py-1.5 text-center sm:px-3 sm:py-2.5">
+              <div class="font-mono text-base font-bold text-emerald-500 sm:text-xl">{{ stats.copied + stats.deleted }}</div>
+              <div class="mt-0.5 text-[10px] text-[hsl(var(--muted-foreground))] sm:text-[11px]">已同步</div>
             </div>
-            <div class="rounded-xl border border-amber-500/25 bg-amber-500/[0.08] px-3 py-2.5 text-center">
-              <div class="font-mono text-xl font-bold text-amber-500">{{ stats.skipped }}</div>
-              <div class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">已跳过</div>
+            <div class="rounded-xl border border-amber-500/25 bg-amber-500/[0.08] px-1.5 py-1.5 text-center sm:px-3 sm:py-2.5">
+              <div class="font-mono text-base font-bold text-amber-500 sm:text-xl">{{ stats.skipped }}</div>
+              <div class="mt-0.5 text-[10px] text-[hsl(var(--muted-foreground))] sm:text-[11px]">已跳过</div>
             </div>
-            <div class="rounded-xl border border-rose-500/25 bg-rose-500/[0.08] px-3 py-2.5 text-center">
-              <div class="font-mono text-xl font-bold text-rose-500">{{ stats.failed }}</div>
-              <div class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">失败</div>
+            <div class="rounded-xl border border-rose-500/25 bg-rose-500/[0.08] px-1.5 py-1.5 text-center sm:px-3 sm:py-2.5">
+              <div class="font-mono text-base font-bold text-rose-500 sm:text-xl">{{ stats.failed }}</div>
+              <div class="mt-0.5 text-[10px] text-[hsl(var(--muted-foreground))] sm:text-[11px]">失败</div>
             </div>
           </div>
 
           <!-- Progress Bar -->
-          <div class="flex items-center gap-3 px-5 pb-2.5">
+          <div class="flex shrink-0 items-center gap-3 px-4 pb-2 sm:px-5 sm:pb-2.5">
             <div class="h-2.5 flex-1 overflow-hidden rounded-full bg-[hsl(var(--muted))] ring-1 ring-inset ring-[hsl(var(--border)/0.6)]">
               <div
                 class="h-full rounded-full transition-all duration-300"
@@ -966,7 +966,7 @@ onBeforeUnmount(() => {
           <!-- 顶部「正在传输」类 CASX 实时进度焦点区 -->
           <div
             v-if="activeTransfers.length > 0 && (status === 'running' || status === 'connecting')"
-            class="mx-5 mb-2.5 rounded-xl border border-sky-500/30 bg-sky-500/[0.06] px-3.5 py-2.5"
+            class="mx-4 mb-2 shrink-0 rounded-xl border border-sky-500/30 bg-sky-500/[0.06] px-3 py-2 sm:mx-5 sm:mb-2.5 sm:px-3.5 sm:py-2.5"
           >
             <div class="mb-2 flex items-center justify-between gap-2 text-xs">
               <div class="flex items-center gap-2 font-medium text-sky-700 dark:text-sky-300">
@@ -975,7 +975,7 @@ onBeforeUnmount(() => {
               </div>
               <span class="text-[11px] text-[hsl(var(--muted-foreground))]">实时单文件字节进度</span>
             </div>
-            <div class="max-h-32 space-y-2 overflow-y-auto pr-0.5">
+            <div class="max-h-24 space-y-2 overflow-y-auto pr-0.5 sm:max-h-32">
               <div
                 v-for="item in activeTransfers"
                 :key="item.path"
@@ -1031,7 +1031,7 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- 结构化运行摘要条（耗时、传输体积、平均吞吐、已删源与失败原因汇总） -->
-          <div class="mx-5 mb-3 rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] px-3.5 py-2.5 space-y-2">
+          <div class="mx-4 mb-2 shrink-0 space-y-1.5 rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] px-3 py-2 sm:mx-5 sm:mb-3 sm:space-y-2 sm:px-3.5 sm:py-2.5">
             <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[hsl(var(--muted-foreground))]">
                 <span class="inline-flex items-center gap-1.5">
@@ -1065,7 +1065,7 @@ onBeforeUnmount(() => {
             </div>
             <div
               v-if="failureReasonSummary.length > 0"
-              class="flex flex-wrap items-center gap-1.5 border-t border-[hsl(var(--border)/0.6)] pt-2 text-[11px]"
+              class="flex max-h-16 flex-wrap items-center gap-1.5 overflow-y-auto border-t border-[hsl(var(--border)/0.6)] pt-1.5 text-[11px] sm:max-h-none sm:pt-2"
             >
               <span class="font-medium text-rose-600 dark:text-rose-400">失败归因：</span>
               <button
@@ -1083,8 +1083,8 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- Tabs + 筛选 -->
-          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] px-5">
-            <div class="flex items-center gap-0">
+          <div class="flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-0 border-b border-[hsl(var(--border))] px-4 sm:px-5">
+            <div class="flex shrink-0 items-center gap-0">
               <button
                 class="relative px-4 py-2 text-sm font-medium transition-colors cursor-pointer"
                 :class="activeTab === 'files' ? 'text-[hsl(var(--foreground))]' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
@@ -1104,10 +1104,10 @@ onBeforeUnmount(() => {
                 <span v-if="activeTab === 'logs'" class="absolute bottom-0 left-0 right-0 h-0.5 bg-[hsl(var(--primary))]" />
               </button>
             </div>
-            <div v-if="activeTab === 'files'" class="flex flex-wrap items-center gap-1.5 py-1.5 text-xs">
+            <div v-if="activeTab === 'files'" class="flex min-w-0 max-w-full flex-nowrap items-center gap-1.5 overflow-x-auto py-1.5 text-xs whitespace-nowrap sm:flex-wrap sm:overflow-visible">
               <button
                 type="button"
-                class="rounded-full px-2.5 py-0.5 transition cursor-pointer"
+                class="shrink-0 rounded-full px-2.5 py-0.5 transition cursor-pointer"
                 :class="fileStatusFilter === 'all' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))]' : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'"
                 @click="fileStatusFilter = 'all'; filePage = 1"
               >
@@ -1115,7 +1115,7 @@ onBeforeUnmount(() => {
               </button>
               <button
                 type="button"
-                class="rounded-full px-2.5 py-0.5 transition cursor-pointer"
+                class="shrink-0 rounded-full px-2.5 py-0.5 transition cursor-pointer"
                 :class="fileStatusFilter === 'syncing' ? 'bg-sky-600 text-white' : 'bg-sky-500/12 text-sky-700 dark:text-sky-300'"
                 @click="fileStatusFilter = 'syncing'; filePage = 1"
               >
@@ -1123,7 +1123,7 @@ onBeforeUnmount(() => {
               </button>
               <button
                 type="button"
-                class="rounded-full px-2.5 py-0.5 transition cursor-pointer"
+                class="shrink-0 rounded-full px-2.5 py-0.5 transition cursor-pointer"
                 :class="fileStatusFilter === 'success' ? 'bg-emerald-600 text-white' : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'"
                 @click="fileStatusFilter = 'success'; filePage = 1"
               >
@@ -1131,7 +1131,7 @@ onBeforeUnmount(() => {
               </button>
               <button
                 type="button"
-                class="rounded-full px-2.5 py-0.5 transition cursor-pointer"
+                class="shrink-0 rounded-full px-2.5 py-0.5 transition cursor-pointer"
                 :class="fileStatusFilter === 'skipped' ? 'bg-amber-600 text-white' : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'"
                 @click="fileStatusFilter = 'skipped'; filePage = 1"
               >
@@ -1139,7 +1139,7 @@ onBeforeUnmount(() => {
               </button>
               <button
                 type="button"
-                class="rounded-full px-2.5 py-0.5 transition cursor-pointer"
+                class="shrink-0 rounded-full px-2.5 py-0.5 transition cursor-pointer"
                 :class="fileStatusFilter === 'failed' ? 'bg-red-500 text-white' : 'bg-red-500/12 text-red-600 dark:text-red-400'"
                 @click="fileStatusFilter = 'failed'; filePage = 1"
               >
@@ -1148,7 +1148,7 @@ onBeforeUnmount(() => {
               <button
                 v-if="failedFileEvents.length > 0"
                 type="button"
-                class="rounded-full border border-[hsl(var(--border))] px-2.5 py-0.5 text-[11px] text-[hsl(var(--foreground))] hover:bg-[hsl(var(--muted))] cursor-pointer"
+                class="shrink-0 rounded-full border border-[hsl(var(--border))] px-2.5 py-0.5 text-[11px] text-[hsl(var(--foreground))] hover:bg-[hsl(var(--muted))] cursor-pointer"
                 @click="copyFailedList"
               >
                 复制失败清单
@@ -1157,11 +1157,11 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- Tab Content -->
-          <div class="flex-1 overflow-hidden">
+          <div class="min-h-0 flex-1 overflow-hidden">
             <!-- Files Tab -->
-            <div v-show="activeTab === 'files'" class="flex h-full flex-col">
+            <div v-show="activeTab === 'files'" class="flex h-full min-h-0 flex-col">
               <!-- Sort Toolbar -->
-              <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.18)] px-4 py-1.5 text-xs text-[hsl(var(--muted-foreground))]">
+              <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.18)] px-4 py-1.5 text-xs text-[hsl(var(--muted-foreground))]">
                 <div class="flex items-center gap-3">
                   <button
                     type="button"
@@ -1181,7 +1181,7 @@ onBeforeUnmount(() => {
                 <span class="text-[11px]">活跃传输自动置顶 · 悬停文件名查看完整目标路径</span>
               </div>
               <!-- File Rows -->
-              <div ref="fileContainerRef" class="flex-1 overflow-y-auto">
+              <div ref="fileContainerRef" class="min-h-0 flex-1 overflow-y-auto">
                 <div
                   v-if="sortedFileEvents.length === 0"
                   class="flex h-full items-center justify-center text-sm text-[hsl(var(--muted-foreground))] opacity-60"
@@ -1195,7 +1195,7 @@ onBeforeUnmount(() => {
                 />
               </div>
               <!-- Pagination -->
-              <div v-if="sortedFileEvents.length > 0" class="flex flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border))] px-3 py-2 text-xs">
+              <div v-if="sortedFileEvents.length > 0" class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border))] px-3 py-2 text-xs">
                 <div class="text-[hsl(var(--muted-foreground))]">
                   {{ (filePage - 1) * filePageSize + 1 }}-{{ Math.min(filePage * filePageSize, sortedFileEvents.length) }} / 共 {{ sortedFileEvents.length }} 条
                 </div>
@@ -1213,8 +1213,8 @@ onBeforeUnmount(() => {
             </div>
 
             <!-- Logs Tab -->
-            <div v-show="activeTab === 'logs'" class="flex h-full flex-col bg-[#0d1117]">
-              <div class="flex items-center justify-between border-b border-white/10 bg-[#161b22] px-4 py-1.5 text-[11px] text-slate-400">
+            <div v-show="activeTab === 'logs'" class="flex h-full min-h-0 flex-col bg-[#0d1117]">
+              <div class="flex shrink-0 items-center justify-between border-b border-white/10 bg-[#161b22] px-4 py-1.5 text-[11px] text-slate-400">
                 <div class="flex items-center gap-2">
                   <span class="inline-flex gap-1">
                     <span class="h-2.5 w-2.5 rounded-full bg-rose-500/75" />
@@ -1237,7 +1237,7 @@ onBeforeUnmount(() => {
               </div>
               <div
                 ref="logContainerRef"
-                class="flex-1 overflow-y-auto bg-[#0d1117] px-4 py-3.5 font-mono text-[12.5px] leading-6 text-slate-200 selection:bg-sky-500/35"
+                class="min-h-0 flex-1 overflow-y-auto bg-[#0d1117] px-4 py-3.5 font-mono text-[12.5px] leading-6 text-slate-200 selection:bg-sky-500/35"
               >
                 <div
                   v-if="rawLogs.length === 0"
@@ -1261,7 +1261,7 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- Footer -->
-          <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border))] px-5 py-3">
+          <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border))] px-4 py-2.5 sm:px-5 sm:py-3">
             <div class="min-w-0 truncate text-xs text-[hsl(var(--muted-foreground))]">
               <template v-if="resultMessage">{{ resultMessage }}</template>
               <template v-else-if="stage">阶段: {{ stage }}</template>

@@ -181,11 +181,13 @@ class DramaTaskExecutor(
         if hasattr(self.adapter, "savepath_fid") and isinstance(getattr(self.adapter, "savepath_fid"), dict):
             self.adapter.savepath_fid.clear()
             self.adapter.savepath_fid["/"] = "0"
+        self.task_data["_savepath_deferred_missing"] = False
         dest_root_fid = self._try_get_dir_fid(savepath)
         if dest_root_fid:
             self._line(f"目标目录 fid: {dest_root_fid}")
             self._cache_adapter_savepath_fid(savepath, normalized_savepath, str(dest_root_fid))
         else:
+            self.task_data["_savepath_deferred_missing"] = True
             self._line("目标目录尚不存在，将在实际有文件转存时按需创建")
 
         ignore_extension = bool(self.task_data.get("ignore_extension"))
@@ -651,8 +653,15 @@ class DramaTaskExecutor(
             saved_ep_keys=self.quality_saved_ep_keys,
             now_utc=self.quality_now_utc,
         )
+        dest_deferred = (
+            self.task_data.get("_savepath_deferred_missing") is True
+            and not self.destinations.root.fid and self.transfer_count == 0
+            and not had_root_plan and not self.partial_reason and not self._subdir_sync_failures
+        )
+        self.task_data["_savepath_deferred_missing"] = dest_deferred
         for attr, val in (
             ("_transfer_count", self.transfer_count),
+            ("_dest_dir_deferred", dest_deferred),
             ("_saw_share_video", getattr(self, "_saw_share_video", False)),
             ("_changed_relative_dirs", sorted(self.changed_relative_dirs)),
             ("_transferred_history_entries", list(self.saved_history_entries)),

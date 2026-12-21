@@ -89,13 +89,9 @@ class DramaTransferRunnerMixin:
         )
 
     def _try_get_dir_fid(self, dir_path: str) -> str | None:
-        fids = self._retry(action="get_fids", fn=lambda: self.adapter.get_fids([dir_path]) or [])
-        for item in fids:
-            if (item.get("file_path") or item.get("path")) == dir_path and item.get("fid"):
-                return str(item["fid"])
-        if fids and fids[0].get("fid"):
-            return str(fids[0]["fid"])
-        return None
+        from app.services.task_savepath_snapshot import _resolve_dir_fid
+
+        return self._retry(action="get_fids", fn=lambda: _resolve_dir_fid(self.adapter, dir_path or "/"))
 
     def _ensure_dest_dir_fid(self, savepath: str) -> str:
         existing = self._try_get_dir_fid(savepath)

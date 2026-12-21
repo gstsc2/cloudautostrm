@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core.routing_v2_contracts import Outcome
 
@@ -46,6 +46,19 @@ class EdgeRegisterOut(BaseModel):
     created_at: str
 
 
+def _reject_bool_quota(value: Any) -> Any:
+    if isinstance(value, bool):
+        raise ValueError("配额数值必须为整数，不能传入布尔值")
+    return value
+
+
+def _validate_node_proxy_quota_pair(mbps: int | None, streams: int | None) -> None:
+    if (mbps is None) != (streams is None):
+        raise ValueError("节点独立中转带宽与并发路数须同时填写或同时留空继承")
+    if mbps is not None and ((mbps == 0) != (streams == 0)):
+        raise ValueError("开启节点中转时带宽与并发路数均须大于 0；关闭该节点中转请将两项同时设为 0")
+
+
 class EdgeNodeCreateIn(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     scope: str = Field(default="redirect_only", max_length=32)
@@ -55,7 +68,19 @@ class EdgeNodeCreateIn(BaseModel):
     admin_url: str | None = Field(default=None, max_length=512)
     allowed_drives: str | None = Field(default=None, max_length=256)
     max_resolve_qps: int = Field(default=0, ge=0, le=10000)
+    max_proxy_mbps: int | None = Field(default=None, ge=0, le=10000)
+    max_proxy_streams: int | None = Field(default=None, ge=0, le=64)
     enabled: bool = True
+
+    @field_validator("max_proxy_mbps", "max_proxy_streams", mode="before")
+    @classmethod
+    def _check_strict_int_or_none(cls, value: Any) -> Any:
+        return _reject_bool_quota(value)
+
+    @model_validator(mode="after")
+    def _check_quota_pair(self) -> EdgeNodeCreateIn:
+        _validate_node_proxy_quota_pair(self.max_proxy_mbps, self.max_proxy_streams)
+        return self
 
 
 class EdgeNodeUpdateIn(BaseModel):
@@ -67,7 +92,24 @@ class EdgeNodeUpdateIn(BaseModel):
     admin_url: str | None = Field(default=None, max_length=512)
     allowed_drives: str | None = Field(default=None, max_length=256)
     max_resolve_qps: int | None = Field(default=None, ge=0, le=10000)
+    max_proxy_mbps: int | None = Field(default=None, ge=0, le=10000)
+    max_proxy_streams: int | None = Field(default=None, ge=0, le=64)
     enabled: bool | None = None
+
+    @field_validator("max_proxy_mbps", "max_proxy_streams", mode="before")
+    @classmethod
+    def _check_strict_int_or_none(cls, value: Any) -> Any:
+        return _reject_bool_quota(value)
+
+    @model_validator(mode="after")
+    def _check_quota_pair(self) -> EdgeNodeUpdateIn:
+        if "max_proxy_mbps" in self.model_fields_set or "max_proxy_streams" in self.model_fields_set:
+            if {"max_proxy_mbps", "max_proxy_streams"} != (
+                self.model_fields_set & {"max_proxy_mbps", "max_proxy_streams"}
+            ):
+                raise ValueError("修改节点独立中转配额时，带宽与并发路数须同时提交")
+            _validate_node_proxy_quota_pair(self.max_proxy_mbps, self.max_proxy_streams)
+        return self
 
 
 class EdgeNodeOut(BaseModel):
@@ -81,6 +123,12 @@ class EdgeNodeOut(BaseModel):
     admin_url: str | None = None
     allowed_drives: str | None = None
     max_resolve_qps: int = 0
+    max_proxy_mbps: int | None = None
+    max_proxy_streams: int | None = None
+    proxy_policy_revision: int = 0
+    effective_max_proxy_mbps: int = 0
+    effective_max_proxy_streams: int = 0
+    quota_source: Literal["custom", "inherited", "disabled"] = "disabled"
     enabled: bool
     has_secret: bool
     secret_status: str

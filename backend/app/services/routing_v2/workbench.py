@@ -97,6 +97,24 @@ def state_fields(db, request=None):
 _PERSONAL_NAS_DEFAULT_PROXY_DRIVES = ("quark", "uc", "guangya", "xunlei", "baidu")
 
 
+def _normalize_cidr_list(raw_list: list[str], *, label: str) -> list[str]:
+    normalized: list[str] = []
+    for raw in raw_list:
+        if not isinstance(raw, str):
+            raise bad_request("VALIDATION_ERROR", f"{label}格式无效：{raw}")
+        item = raw.strip()
+        if not item:
+            continue
+        try:
+            net = ip_network(item, strict=False)
+        except ValueError as exc:
+            raise bad_request("VALIDATION_ERROR", f"{label}格式无效：{item}") from exc
+        if net.prefixlen == 0:
+            raise bad_request("VALIDATION_ERROR", f"禁止填写全网段通配{label}：{item}")
+        normalized.append(str(net))
+    return list(dict.fromkeys(normalized))
+
+
 def get_basic_deployment_state(db, request=None) -> dict:
     """个人标准版与 Pro 共用的基础播放环境状态（仅含部署模式、基础中转与可信反代，不含多账号拓扑）。"""
     row = policy_store.ensure_policy_v2_initialized(db)
@@ -106,6 +124,8 @@ def get_basic_deployment_state(db, request=None) -> dict:
     return {
         "environment": dep.environment,
         "verified_home_egress": bool(dep.verified_home_egress),
+        "lan_bandwidth_exempt": bool(dep.proxy.lan_bandwidth_exempt),
+        "lan_exempt_cidrs": list(dep.lan_exempt_cidrs),
         "trusted_proxy_cidrs": list(dep.trusted_proxy_cidrs),
         "proxy": dep.proxy.model_dump(mode="json"),
         "saved_revision": int(row.revision),
@@ -120,6 +140,8 @@ def save_basic_deployment_state(
     *,
     environment: str,
     verified_home_egress: bool | None = None,
+    lan_bandwidth_exempt: bool | None = None,
+    lan_exempt_cidrs: list[str] | None = None,
     trusted_proxy_cidrs: list[str] | None = None,
     proxy_enabled_drives: list[str] | None = None,
     proxy_max_streams: int | None = None,
@@ -130,6 +152,14 @@ def save_basic_deployment_state(
     from app.core.routing_v2_contracts import Deployment, Proxy
     from app.services import core_client
 
+    if lan_bandwidth_exempt is not None and not isinstance(lan_bandwidth_exempt, bool):
+        raise bad_request("VALIDATION_ERROR", "局域网免限速开关必须为布尔值")
+    if verified_home_egress is not None and not isinstance(verified_home_egress, bool):
+        raise bad_request("VALIDATION_ERROR", "家庭出口校验开关必须为布尔值")
+    if isinstance(proxy_max_streams, bool) or isinstance(proxy_max_mbps, bool):
+        raise bad_request("VALIDATION_ERROR", "本机中转带宽与并发路数必须为整数")
+
+    policy_store.lock_fleet_quota(db)
     row = policy_store.latest(db, lock=True) or policy_store.ensure_policy_v2_initialized(db)
     saved = policy_store.policy_for_row(db, row)
     cur_dep = saved.deployment
@@ -139,46 +169,60 @@ def save_basic_deployment_state(
 
     cidrs = list(cur_dep.trusted_proxy_cidrs)
     if trusted_proxy_cidrs is not None:
-        normalized = []
-        for raw in trusted_proxy_cidrs:
-            item = raw.strip()
-            if not item:
-                continue
-            try:
-                net = ip_network(item, strict=False)
-            except ValueError as exc:
-                raise bad_request("VALIDATION_ERROR", f"可信反代地址格式无效：{item}") from exc
-            if net.prefixlen == 0:
-                raise bad_request("VALIDATION_ERROR", f"禁止填写全网段通配可信反代：{item}")
-            normalized.append(str(net))
-        cidrs = list(dict.fromkeys(normalized))
+        cidrs = _normalize_cidr_list(trusted_proxy_cidrs, label="可信反代地址")
+    exempt_cidrs = list(cur_dep.lan_exempt_cidrs)
+    if lan_exempt_cidrs is not None:
+        exempt_cidrs = _normalize_cidr_list(lan_exempt_cidrs, label="家庭局域网网段")
+
     if env == "cloud_vps":
-        next_proxy = Proxy(enabled_drives=[], max_streams=0, max_mbps=0)
+        next_proxy = Proxy(enabled_drives=[], max_streams=0, max_mbps=0, lan_bandwidth_exempt=False)
         next_home = False
     else:
         default_drives = list(_PERSONAL_NAS_DEFAULT_PROXY_DRIVES)
         if proxy_enabled_drives is not None:
             drives = list(dict.fromkeys(str(x).strip() for x in proxy_enabled_drives if str(x).strip()))
-        elif cur_dep.proxy.enabled_drives or (trusted_proxy_cidrs is not None and env == cur_dep.environment):
-            # 仅编辑白名单时也要保留用户主动关闭的中转盘列表。
+        elif cur_dep.environment == env or cur_dep.proxy.enabled_drives:
+            # 保留用户已保存的中转盘列表（包括显式清空或纯边缘模式），绝不意外改写。
             drives = list(cur_dep.proxy.enabled_drives)
         else:
             drives = default_drives
-        if drives:
+
+        if not drives and proxy_max_streams is None and proxy_max_mbps is None:
+            streams, mbps = 0, 0
+        else:
+            switching_from_pure_302 = cur_dep.environment == "cloud_vps"
             cur_streams = int(cur_dep.proxy.max_streams or 0)
             cur_mbps = int(cur_dep.proxy.max_mbps or 0)
-            streams = int(proxy_max_streams) if proxy_max_streams is not None else (cur_streams if cur_streams > 0 else (8 if env == "home_nas" else 4))
-            mbps = int(proxy_max_mbps) if proxy_max_mbps is not None else (cur_mbps if cur_mbps > 0 else (300 if env == "home_nas" else 100))
+            default_streams = (8 if env == "home_nas" else 4) if switching_from_pure_302 else cur_streams
+            default_mbps = (300 if env == "home_nas" else 100) if switching_from_pure_302 else cur_mbps
+            streams = int(proxy_max_streams) if proxy_max_streams is not None else default_streams
+            mbps = int(proxy_max_mbps) if proxy_max_mbps is not None else default_mbps
+        if (streams == 0) != (mbps == 0):
+            raise bad_request("VALIDATION_ERROR", "开启本机中转时带宽与并发路数均须大于 0；本机不承担中转请将两项同时设为 0")
+        if env == "home_nas":
+            if lan_bandwidth_exempt is not None:
+                next_lan_exempt = lan_bandwidth_exempt
+            elif cur_dep.environment == "home_nas":
+                next_lan_exempt = bool(cur_dep.proxy.lan_bandwidth_exempt)
+            else:
+                next_lan_exempt = True
+            next_home = bool(cur_dep.verified_home_egress if verified_home_egress is None else verified_home_egress)
         else:
-            streams, mbps = 0, 0
-        next_proxy = Proxy(enabled_drives=drives, max_streams=streams, max_mbps=mbps)
-        next_home = bool(cur_dep.verified_home_egress if verified_home_egress is None else verified_home_egress) if env == "home_nas" else False
+            next_lan_exempt = False
+            next_home = False
+        next_proxy = Proxy(
+            enabled_drives=drives,
+            max_streams=streams,
+            max_mbps=mbps,
+            lan_bandwidth_exempt=next_lan_exempt,
+        )
 
     try:
         next_dep = Deployment(
             environment=env,
             expected_viewers=cur_dep.expected_viewers,
             trusted_proxy_cidrs=cidrs,
+            lan_exempt_cidrs=exempt_cidrs,
             verified_home_egress=next_home,
             proxy=next_proxy,
         )
@@ -190,6 +234,7 @@ def save_basic_deployment_state(
     db.commit()
     core_client.invalidate_local_routing_policy_cache()
     core_client.push_runtime_snapshot_best_effort(db=db)
+    core_client.schedule_edge_invalidation(event="policy_changed", clear_all=False)
     return get_basic_deployment_state(db, request=request)
 
 
@@ -225,6 +270,7 @@ def patch_policy(db, payload, request):
     db.commit()
     core_client.invalidate_local_routing_policy_cache()
     core_client.push_runtime_snapshot_best_effort(db=db)
+    core_client.schedule_edge_invalidation(event="policy_changed", clear_all=False)
     return routing_orchestration.get_routing_workbench_state(db, request=request)
 
 
@@ -232,6 +278,7 @@ def lock_topology(db, legacy_revision, policy_revision, *, required=False):
     from app.core.errors import conflict
     from app.services.routing_orchestration import _assert_expected_revision
     from app.models import DL302Setting
+    policy_store.lock_fleet_quota(db)
     current = policy_store.latest(db, lock=True) or policy_store.ensure_policy_v2_initialized(db)
     for model in (DriveAccount, DL302Setting):
         db.scalars(select(model).order_by(model.id).with_for_update().execution_options(populate_existing=True)).all()
@@ -340,7 +387,21 @@ def storage_outages(db, policy, accounts):
 
 
 def validate_final(db, policy, *, previous=None, previous_accounts=None, role_edit_ids=None):
+    from app.services.playback_sync import validate_fleet_stream_cap_safe
+
     validate_identities(db, policy)
+    proxy_edited = (
+        previous is None
+        or policy.deployment.proxy.max_streams != previous.deployment.proxy.max_streams
+        or policy.deployment.proxy.max_mbps != previous.deployment.proxy.max_mbps
+        or policy.deployment.environment != previous.deployment.environment
+    )
+    if proxy_edited:
+        validate_fleet_stream_cap_safe(
+            db,
+            origin_proxy=policy.deployment.proxy,
+            origin_env=policy.deployment.environment,
+        )
     accounts = db.scalars(select(DriveAccount)).all()
     snapshot = _validation_snapshot(policy, accounts)
     # Deleting an account can erase file and replica evidence before commit.

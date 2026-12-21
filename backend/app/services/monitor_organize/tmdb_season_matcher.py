@@ -423,6 +423,23 @@ def _score_candidate(
         else:
             score -= 0.22
 
+    # 7. 正片 4 信号强组合加成（日期精确命中 + 期号一致 + 分部一致 + 正片提示；S00 特别篇不加成）
+    if (
+        sig.air_date is not None
+        and ep.air_date is not None
+        and sig.air_date == ep.air_date
+        and sig.period_no is not None
+        and ep.period_no is not None
+        and sig.period_no == ep.period_no
+        and bool(sig.part)
+        and bool(ep.part)
+        and sig.part == ep.part
+        and sig.is_regular_hint
+        and ep.season_number > 0
+    ):
+        score += 0.10
+        reasons.append("日期+期号+分部强信号加成")
+
     clamped = max(0.0, min(1.0, round(score, 4)))
     return clamped, reasons
 

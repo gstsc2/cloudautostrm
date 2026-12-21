@@ -28,6 +28,12 @@ export interface EdgeGatewayNode {
   admin_url?: string | null
   allowed_drives?: string | null
   max_resolve_qps?: number
+  max_proxy_mbps?: number | null
+  max_proxy_streams?: number | null
+  proxy_policy_revision?: number
+  effective_max_proxy_mbps?: number
+  effective_max_proxy_streams?: number
+  quota_source?: EdgeQuotaSource
   enabled: boolean
   has_secret: boolean
   secret_status?: EdgeSecretStatus
@@ -72,10 +78,32 @@ export interface EdgeNodeCreatePayload {
   admin_url?: string | null
   allowed_drives?: string | null
   max_resolve_qps?: number
+  max_proxy_mbps?: number | null
+  max_proxy_streams?: number | null
   enabled?: boolean
 }
 
-export interface EdgeNodeCreateResult extends EdgeGatewayNode {
+export type EdgeQuotaSource = 'custom' | 'inherited' | 'disabled'
+
+export interface EdgeNodeQuotaFields {
+  max_proxy_mbps?: number | null
+  max_proxy_streams?: number | null
+}
+
+export interface EdgeNodeEffectiveQuotaFields {
+  effective_max_proxy_mbps?: number
+  effective_max_proxy_streams?: number
+  quota_source?: EdgeQuotaSource
+  proxy_policy_revision?: number
+}
+
+export type EdgeGatewayNodeWithQuota = EdgeGatewayNode & EdgeNodeQuotaFields & EdgeNodeEffectiveQuotaFields
+
+export type EdgeNodeCreatePayloadWithQuota = EdgeNodeCreatePayload & EdgeNodeQuotaFields
+
+export type EdgeNodeUpdatePayloadWithQuota = EdgeNodeUpdatePayload & EdgeNodeQuotaFields
+
+export interface EdgeNodeCreateResult extends EdgeGatewayNodeWithQuota {
   ok?: boolean
   protocol?: string
   node_secret: string
@@ -90,6 +118,8 @@ export interface EdgeNodeUpdatePayload {
   admin_url?: string | null
   allowed_drives?: string | null
   max_resolve_qps?: number
+  max_proxy_mbps?: number | null
+  max_proxy_streams?: number | null
   enabled?: boolean
 }
 

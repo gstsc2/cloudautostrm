@@ -798,6 +798,10 @@ def import_declarative_config(
     if isinstance(config.get("dl302_settings"), dict):
         from app.services.backup_restore_parts.system_config_validators import import_declarative_dl302_settings
 
+        # Match the workbench's lock order before updating the DL302 settings row.
+        if not dry_run and "routing_policy_v2" in config:
+            from app.services.routing_v2.policy_store import lock_fleet_quota
+            lock_fleet_quota(db)
         dl302_changed, dl302_proxy_changed = import_declarative_dl302_settings(
             db, config["dl302_settings"], allowed_keys=_DECLARATIVE_DL302_KEYS,
             bool_keys=_DECLARATIVE_DL302_BOOL_KEYS, dry_run=dry_run, diff_entry=diff["dl302_settings"],

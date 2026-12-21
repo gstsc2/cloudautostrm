@@ -301,6 +301,26 @@ def delete_emby_items_for_strm_paths(
 
 
 
+def _season_parent_dir(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if "\\" in text:
+        from pathlib import PureWindowsPath
+        p = PureWindowsPath(text)
+        if _SEASON_DIR.fullmatch(p.name):
+            parent = str(p.parent)
+            return parent if parent and parent != text else ""
+        return ""
+    trimmed = text.rstrip("/")
+    if not trimmed:
+        return ""
+    if _SEASON_DIR.fullmatch(posixpath.basename(trimmed)):
+        parent = posixpath.dirname(trimmed)
+        return parent if parent and parent != trimmed else ""
+    return ""
+
+
 def delete_emby_dead_items_for_dirs(url, token, deleted_dirs, *, strm_root_dir, path_prefix=None,
                                     strm_path_map=None, sync_safe=False, verify=None, library_id_or_path=None):
     """Delete only exact Series/Movie directory matches after a successful guarded refresh."""
@@ -314,14 +334,26 @@ def delete_emby_dead_items_for_dirs(url, token, deleted_dirs, *, strm_root_dir, 
     if not remaining:
         return summary
     allowed = _allowed_locations(url, token, library_id_or_path)
-    local = {}
+    candidates: list[str] = []
+    seen_candidates: set[str] = set()
     for raw in deleted_dirs:
-        if raw:
-            mapped = apply_strm_path_mapping(str(raw), strm_root_dir=strm_root_dir,
-                                             path_prefix=path_prefix, strm_path_map=strm_path_map)
-            if mapped and mapped != "/" and ".." not in mapped.split("/"):
-                if allowed is None or any(_path_matches_location(mapped, loc) for loc in allowed):
-                    local[mapped] = raw if local.get(mapped, raw) == raw else None
+        if not raw:
+            continue
+        raw_s = str(raw)
+        if raw_s not in seen_candidates:
+            seen_candidates.add(raw_s)
+            candidates.append(raw_s)
+        parent = _season_parent_dir(raw_s)
+        if parent and parent not in seen_candidates and missing_local(strm_root_dir, parent):
+            seen_candidates.add(parent)
+            candidates.append(parent)
+    local = {}
+    for raw in candidates:
+        mapped = apply_strm_path_mapping(raw, strm_root_dir=strm_root_dir,
+                                         path_prefix=path_prefix, strm_path_map=strm_path_map)
+        if mapped and mapped != "/" and ".." not in mapped.split("/"):
+            if allowed is None or any(_path_matches_location(mapped, loc) for loc in allowed):
+                local[mapped] = raw if local.get(mapped, raw) == raw else None
     local = {k: v for k, v in local.items() if v and missing_local(strm_root_dir, v)}
     # Apply before chunking. Reject >=50% loss (at least 10 previous entries) or >10 directories.
     from app.services.dl302_strm_parts.prune_safety import cliff

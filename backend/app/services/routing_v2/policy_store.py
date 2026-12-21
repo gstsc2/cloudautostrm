@@ -21,6 +21,7 @@ from app.core.routing_v2_contracts import (
 from app.models import DriveAccount, DL302Setting, MediaReplica
 from app.models.dl2_strict_lease import Dl2StrictLease
 from app.models.routing_v2 import RoutingPolicyRevision as Revision
+from app.models.system_config import SystemConfig
 from app.services.backup_restore_parts.generational_state import suppress_generation_first_write_hook
 from app.services.community_rules_bundle import get_compiled_community_rules, get_drive_risk_hints
 
@@ -35,6 +36,26 @@ def lock_policy(db):
             # Also upgrade an explicitly opened deferred transaction.
             db.execute(Revision.__table__.update().where(Revision.revision == 1)
                        .values(authority_epoch=Revision.authority_epoch, updated_at=Revision.updated_at))
+
+
+FLEET_LEASE_KEY = "edge_proxy_allocations_v2"
+
+
+def lock_fleet_quota(db):
+    """Serialize configuration and grants until the caller's outer commit.
+
+    A revision can be absent or superseded while waiting. The lease key is
+    stable, and SQLite reserves the writer even before its first grant.
+    """
+    lock_policy(db)
+    stmt = select(SystemConfig).where(SystemConfig.config_key == FLEET_LEASE_KEY)
+    if db.get_bind().dialect.name == "mysql":
+        from sqlalchemy.dialects.mysql import insert
+
+        # Atomic first use, without replacing another writer's encrypted grants.
+        create = insert(SystemConfig).values(config_key=FLEET_LEASE_KEY, config_json="{}")
+        db.execute(create.on_duplicate_key_update(config_key=FLEET_LEASE_KEY))
+    return db.scalar(stmt.with_for_update().execution_options(populate_existing=True))
 
 
 def max_epoch(db, current):
@@ -445,6 +466,31 @@ def save_policy_v2(db, policy, *, expected_revision):
         raise conflict("VALIDATION_ERROR", "Routing policy revision conflict") from exc
     from .replica_jobs import reactivate_blocked_replica_jobs
     reactivate_blocked_replica_jobs(db)
+    if not event.contains(db, "after_commit", _commit_proxy_policy):
+        event.listen(db, "after_commit", _commit_proxy_policy)
+        event.listen(db, "after_transaction_end", _discard_proxy_policy)
+    tx = db.get_nested_transaction() or db.get_transaction()
+    db.info.setdefault("pending_proxy_cidrs", {})[tx] = (row.revision, tuple(policy.deployment.trusted_proxy_cidrs))
+    return row
+
+
+def touch_policy_revision(db):
+    """Advance policy_v2 revision in-transaction when edge node proxy quota/scope changes."""
+    lock_policy(db)
+    current = latest(db, lock=True)
+    if current is None:
+        return None
+    policy = RoutingPolicyV2.model_validate_json(current.policy_json).model_copy(
+        update={"revision": current.revision + 1}
+    )
+    row = _revision(policy, current, legacy=json.loads(current.legacy_json or "{}"))
+    row.authority_epoch = max_epoch(db, current)
+    try:
+        with db.begin_nested():
+            db.add(row)
+            db.flush()
+    except IntegrityError as exc:
+        raise conflict("VALIDATION_ERROR", "Routing policy revision conflict") from exc
     if not event.contains(db, "after_commit", _commit_proxy_policy):
         event.listen(db, "after_commit", _commit_proxy_policy)
         event.listen(db, "after_transaction_end", _discard_proxy_policy)

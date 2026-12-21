@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Query, Request
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import BaseModel, Field, StrictBool, StrictInt
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, get_current_user_scoped, require_permissions, require_permissions_scoped
@@ -41,11 +41,13 @@ def _require_routing_pro():
 
 class BasicDeploymentUpdateIn(BaseModel):
     environment: str = Field(..., min_length=1, max_length=32)
-    verified_home_egress: bool | None = None
+    verified_home_egress: StrictBool | None = None
+    lan_bandwidth_exempt: StrictBool | None = None
+    lan_exempt_cidrs: list[str] | None = None
     trusted_proxy_cidrs: list[str] | None = None
     proxy_enabled_drives: list[str] | None = None
-    proxy_max_streams: int | None = Field(default=None, ge=0, le=128)
-    proxy_max_mbps: int | None = Field(default=None, ge=0, le=10000)
+    proxy_max_streams: StrictInt | None = Field(default=None, ge=0, le=128)
+    proxy_max_mbps: StrictInt | None = Field(default=None, ge=0, le=10000)
 
 
 @router.get("/basic-deployment", dependencies=[Depends(require_permissions(TASK_READ))])

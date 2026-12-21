@@ -15,7 +15,6 @@ from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.extensions.runtime.execution_log import ExecutionLog
 from app.models.drive_account import DriveAccount
 from app.models.sync_execution_file import SyncExecutionFile
-from app.services.dl302_cas import submit_dl302_cas_task_delta
 from app.services.dl302_settings import extract_dl302_cas_base_paths
 from app.services.dl302_strm_parts.targeted import apply_targeted_strm, schedule_busy_retry
 from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths, scan_is_complete
@@ -448,12 +447,17 @@ def run_cas_strm_stage(
         cas_auto_cfg = load_cas_automation_config(db)
     cas_root_dir_configured = bool(str(pipeline_config.get("cas_root_dir") or "").strip())
     cas_auto_enabled = bool(cas_auto_cfg.get("enabled", False))
+    cas_event_trigger_enabled = bool(cas_auto_cfg.get("event_trigger_enabled", False))
 
     log.set_stage("linked_cas_delta")
     log.section("增量 CAS 生成")
     if not cas_root_dir_configured:
         log.line("SKIP: 未配置 CAS 文件生成目录，跳过 CAS 增量生成")
-    elif cas_auto_enabled:
+    elif not cas_auto_enabled:
+        log.line("SKIP: CAS 自动化未启用，跳过 CAS 增量生成")
+    elif not cas_event_trigger_enabled:
+        log.line("SKIP: CAS 入库事件触发未启用，跳过 CAS 增量生成")
+    else:
         for account_id, payload in sorted(delta_by_account.items(), key=lambda it: it[0]):
             file_paths = sorted(payload.get("file_paths") or set())
             if file_paths:
@@ -462,30 +466,6 @@ def run_cas_strm_stage(
                 except Exception as cas_exc:
                     logger.debug("同步后投递 CAS 自动化防抖队列失败 account_id=%s err=%s", account_id, cas_exc)
         log.line("OK: 已统一通过 CAS 自动化防抖队列按护栏策略增量处理")
-    else:
-        for account_id, payload in sorted(delta_by_account.items(), key=lambda it: it[0]):
-            dir_paths = sorted(payload.get("dir_paths") or set())
-            file_paths = sorted(payload.get("file_paths") or set())
-            with SessionLocal() as db:
-                try:
-                    task = submit_dl302_cas_task_delta(
-                        int(account_id),
-                        db,
-                        base_path=cas_base_path_by_account.get(account_id),
-                        dir_paths=dir_paths,
-                        file_paths=file_paths,
-                        fast_compute=True,
-                    )
-                    db.commit()
-                    cas_tasks.append(task)
-                    log.line(
-                        f"OK: account_id={account_id} task_id={str(task.get('task_id') or '')} "
-                        f"total={int(task.get('total_items') or 0)} skipped={int(task.get('skipped_items') or 0)}"
-                    )
-                except Exception as exc:
-                    db.rollback()
-                    msg = str(getattr(exc, "message", None) or str(exc) or type(exc).__name__).strip()
-                    log.line(f"WARN: account_id={account_id} CAS 增量提交失败 err={msg}")
 
     log.set_stage("linked_strm_delta")
     log.section("增量 STRM 更新（本地）")

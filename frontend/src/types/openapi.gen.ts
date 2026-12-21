@@ -12239,6 +12239,10 @@ export interface components {
             environment: string;
             /** Verified Home Egress */
             verified_home_egress?: boolean | null;
+            /** Lan Bandwidth Exempt */
+            lan_bandwidth_exempt?: boolean | null;
+            /** Lan Exempt Cidrs */
+            lan_exempt_cidrs?: string[] | null;
             /** Trusted Proxy Cidrs */
             trusted_proxy_cidrs?: string[] | null;
             /** Proxy Enabled Drives */
@@ -14415,6 +14419,8 @@ export interface components {
              * @default []
              */
             trusted_proxy_cidrs: string[];
+            /** Lan Exempt Cidrs */
+            lan_exempt_cidrs?: string[];
             /**
              * Verified Home Egress
              * @default false
@@ -14424,7 +14430,8 @@ export interface components {
              * @default {
              *       "enabled_drives": [],
              *       "max_mbps": 0,
-             *       "max_streams": 0
+             *       "max_streams": 0,
+             *       "lan_bandwidth_exempt": true
              *     }
              */
             proxy: components["schemas"]["Proxy"];
@@ -15949,6 +15956,10 @@ export interface components {
              * @default 0
              */
             max_resolve_qps: number;
+            /** Max Proxy Mbps */
+            max_proxy_mbps?: number | null;
+            /** Max Proxy Streams */
+            max_proxy_streams?: number | null;
             /**
              * Enabled
              * @default true
@@ -15980,6 +15991,31 @@ export interface components {
              * @default 0
              */
             max_resolve_qps: number;
+            /** Max Proxy Mbps */
+            max_proxy_mbps?: number | null;
+            /** Max Proxy Streams */
+            max_proxy_streams?: number | null;
+            /**
+             * Proxy Policy Revision
+             * @default 0
+             */
+            proxy_policy_revision: number;
+            /**
+             * Effective Max Proxy Mbps
+             * @default 0
+             */
+            effective_max_proxy_mbps: number;
+            /**
+             * Effective Max Proxy Streams
+             * @default 0
+             */
+            effective_max_proxy_streams: number;
+            /**
+             * Quota Source
+             * @default disabled
+             * @enum {string}
+             */
+            quota_source: "custom" | "inherited" | "disabled";
             /** Enabled */
             enabled: boolean;
             /** Has Secret */
@@ -16075,6 +16111,31 @@ export interface components {
              * @default 0
              */
             max_resolve_qps: number;
+            /** Max Proxy Mbps */
+            max_proxy_mbps?: number | null;
+            /** Max Proxy Streams */
+            max_proxy_streams?: number | null;
+            /**
+             * Proxy Policy Revision
+             * @default 0
+             */
+            proxy_policy_revision: number;
+            /**
+             * Effective Max Proxy Mbps
+             * @default 0
+             */
+            effective_max_proxy_mbps: number;
+            /**
+             * Effective Max Proxy Streams
+             * @default 0
+             */
+            effective_max_proxy_streams: number;
+            /**
+             * Quota Source
+             * @default disabled
+             * @enum {string}
+             */
+            quota_source: "custom" | "inherited" | "disabled";
             /** Enabled */
             enabled: boolean;
             /** Has Secret */
@@ -16139,6 +16200,10 @@ export interface components {
             allowed_drives?: string | null;
             /** Max Resolve Qps */
             max_resolve_qps?: number | null;
+            /** Max Proxy Mbps */
+            max_proxy_mbps?: number | null;
+            /** Max Proxy Streams */
+            max_proxy_streams?: number | null;
             /** Enabled */
             enabled?: boolean | null;
         };
@@ -20682,6 +20747,11 @@ export interface components {
              * @default 0
              */
             max_streams: number;
+            /**
+             * Lan Bandwidth Exempt
+             * @default true
+             */
+            lan_bandwidth_exempt: boolean;
         };
         /** ProxyImageCacheOperateOut */
         ProxyImageCacheOperateOut: {
@@ -21473,9 +21543,11 @@ export interface components {
              *       "environment": "cloud_vps",
              *       "expected_viewers": 1,
              *       "trusted_proxy_cidrs": [],
+             *       "lan_exempt_cidrs": [],
              *       "verified_home_egress": false,
              *       "proxy": {
              *         "enabled_drives": [],
+             *         "lan_bandwidth_exempt": false,
              *         "max_mbps": 0,
              *         "max_streams": 0
              *       }

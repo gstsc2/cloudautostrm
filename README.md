@@ -6,7 +6,7 @@
 
 **Open-Core 一体化云盘影视自动化中心：10 大网盘无主链追剧 · PB 级嵌入式 Go STRM 引擎 · 自适应监控整理 · NFO 刮削 · 302 秒播 / 64 路流式 / WebDAV / CAS 多盘灾备 · AI 运维助手**
 
-[![Version](https://img.shields.io/badge/Version-v3.5.1-15803d?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v3.5.2-15803d?style=flat-square)](./CHANGELOG.md)
 [![License](https://img.shields.io/badge/License-AGPL--3.0%20(Shell)%20%2B%20Compiled%20Core-blue?style=flat-square)](./LICENSE)
 [![Multi-Arch](https://img.shields.io/badge/Docker-linux%2Famd64%20%7C%20linux%2Farm64-0f766e?style=flat-square)](https://github.com/hufangchao123/cloudautostrm/pkgs/container/cloudautostrm)
 [![Official Wiki](https://img.shields.io/badge/Official%20Wiki-hfchfc.top-111315?style=flat-square&logo=googlechrome&logoColor=white)](https://www.hfchfc.top/)
@@ -229,7 +229,7 @@ services:
 
 ### 可选组件：外部边缘云网关 `StrmEdge v1.3.0`（跨机 / 云端中转加速）
 
-需将夸克 / UC / 115 等播放流量卸载到外部 Linux 服务器时，可按需部署双架构边缘网关镜像 `ghcr.io/hufangchao123/strmedge:latest`（内置 8 MiB 自动滚动窗口，配合 `v3.5.1` 主站自动升级中转突破单流限速）：
+需将夸克 / UC / 115 / 光鸭等播放流量卸载到外部大宽带服务器（VPS）时，可按需部署双架构边缘网关镜像 `ghcr.io/hufangchao123/strmedge:latest`（内置 8 MiB 自动滚动窗口，配合 `v3.5.1+` 主站自动升级中转突破单流限速）。容器内以非 root 用户 **`UID/GID 10001`** 运行，首次启动前请先执行 `mkdir -p ./data && chown -R 10001:10001 ./data`：
 
 ```yaml
 services:
@@ -238,14 +238,22 @@ services:
     container_name: strmedge
     restart: unless-stopped
     ports:
-      - "8787:8787"
+      - "8097:8097"   # Emby / Jellyfin 透明 302 播放与中转代理端口（给播放器/Emby 客户端连接）
+      - "8098:8098"   # StrmEdge 管理后台网页 + 缓存失效回调（Webhook）端口（建议仅对受信任网络放行或套反代）
     environment:
-      STRMEDGE_NODE_ID: edge-node-1
-      STRMEDGE_HMAC_SECRET: 请替换为与主站一致的密钥
-      STRMEDGE_CONTROL_URL: http://<主站地址>:5115
+      TZ: Asia/Shanghai
+      STRMEDGE_PROXY_ADDR: ":8097"
+      STRMEDGE_ADMIN_ADDR: ":8098"
+      STRMEDGE_ADMIN_TOKEN: "请替换为强口令_用于登录8098管理后台"
+      # 可选：固定数据库加密主密钥（建议设置高熵随机串并妥善备份；留空则自动生成 ./data/.store.key）
+      # STRMEDGE_STORE_KEY: "请替换为32位以上随机密钥"
+      # 可选：粘贴主站「外部边缘云网关」生成的一次性配对码，首启自动完成配对
+      # STRMEDGE_PAIR_TOKEN: ""
+    volumes:
+      - ./data:/data
 ```
 
-> 完整环境变量、TLS 反代与鉴权说明见 [docs/EXTERNAL_EDGE_PROTOCOL_V1.md](docs/EXTERNAL_EDGE_PROTOCOL_V1.md)。
+> **快速配对 3 步**：① 在主站管理台 **「302 播放与分流 → 外部边缘云网关 → 新增/配对节点」** 生成一次性配对码；② 打开 `http://<边缘服务器IP>:8098` 用上方 `STRMEDGE_ADMIN_TOKEN` 登录并粘贴配对码完成一键接入；③ 播放器 / Emby 客户端连接 `http://<边缘服务器IP>:8097` 即可走边缘高速拉流。完整协议与反代说明见 [docs/EXTERNAL_EDGE_PROTOCOL_V1.md](docs/EXTERNAL_EDGE_PROTOCOL_V1.md)。
 
 ### 核心环境变量速查
 
@@ -338,7 +346,7 @@ cloudautostrm/
 ├── README.md                 # 项目总览、架构说明、10 盘矩阵与快速上手
 ├── ORIGIN.md                 # 早期历史起点与开源归属说明
 ├── LICENSE                   # GNU Affero General Public License v3.0 (AGPL-3.0)
-├── CHANGELOG.md              # v2.0.0 ~ v3.5.1 全版本详细变更日志
+├── CHANGELOG.md              # v2.0.0 ~ v3.5.2 全版本详细变更日志
 ├── Dockerfile                # 纯开源控制面构建文件（官方完整镜像由 CI 发布至 GHCR）
 ├── backend/                  # FastAPI 控制面后端源码、Alembic 迁移、门禁脚本与 pytest
 ├── frontend/                 # Vue 3 + Tailwind CSS + Radix-Vue 管理控制台源码

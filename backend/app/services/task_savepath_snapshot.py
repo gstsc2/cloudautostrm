@@ -93,24 +93,51 @@ def _resolve_drive_account_id(db: Session, account_name: str) -> int | None:
     name = str(account_name or "").strip()
     if not name:
         return None
-    return db.execute(select(DriveAccount.id).where(DriveAccount.name == name)).scalars().first()
+    return db.scalar(select(DriveAccount.id).where(DriveAccount.name == name, DriveAccount.enabled.is_(True)))
 
 
 def _resolve_dir_fid(adapter: Any, savepath: str) -> str | None:
     if savepath == "/":
         from app.services.lsdir_engine.profiles import get_drive_scan_profile
         return str(get_drive_scan_profile(str(getattr(adapter, "DRIVE_TYPE", "") or "")).root_fid or "0")
-    fid_list = adapter.get_fids([savepath]) or []
+    lookup = getattr(adapter, "lookup_savepath_fid", None)
+    if callable(lookup):
+        return lookup(savepath)
+    fid_list = adapter.get_fids([savepath])
+    if not isinstance(fid_list, list) or any(not isinstance(row, dict) for row in fid_list):
+        raise RuntimeError("网盘返回的保存目录信息不完整")
+    if not fid_list:
+        return None
     match = None
     for item in fid_list:
         item_path = item.get("file_path") or item.get("path") or item.get("filePath")
-        if str(item_path) == savepath:
+        if item_path and _normalize_savepath(str(item_path)) == _normalize_savepath(savepath):
             match = item
             break
     if match is None and len(fid_list) == 1 and not any(fid_list[0].get(k) for k in ("file_path", "path", "filePath")):
         match = fid_list[0]
     fid = match.get("fid") if match else None
-    return str(fid) if fid else None
+    if not fid:
+        raise RuntimeError("网盘返回的保存目录信息与请求不符")
+    return str(fid)
+
+
+class SavepathNotCreatedError(RuntimeError):
+    """The adapter positively confirmed absence, not an ambiguous batch miss."""
+
+
+def has_prior_non_empty_snapshot(db: Session, *, task_uid: str, savepath: str | None) -> bool:
+    clean_uid = str(task_uid or "").strip()
+    normalized = _normalize_savepath(savepath)
+    if not clean_uid or not normalized:
+        return False
+    row = db.execute(
+        select(TaskSavepathSnapshot.savepath, TaskSavepathSnapshot.file_count)
+        .where(TaskSavepathSnapshot.task_uid == clean_uid)
+    ).first()
+    if row is None:
+        return False
+    return _normalize_savepath(row.savepath) == normalized and int(row.file_count or 0) > 0
 
 
 def fetch_savepath_files(adapter: Any, savepath: str, *, season_folder_template: str = "",
@@ -122,6 +149,9 @@ def fetch_savepath_files(adapter: Any, savepath: str, *, season_folder_template:
 
     fid = _resolve_dir_fid(adapter, savepath)
     if not fid:
+        if fid is None and callable(getattr(adapter, "lookup_savepath_fid", None)):
+            raise SavepathNotCreatedError("保存目录尚未创建")
+        # Legacy batch APIs can also return [] on a partial or failed request.
         raise RuntimeError("无法定位保存目录，请检查路径和账号权限")
     result: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -434,14 +464,15 @@ def capture_and_upsert_snapshot(
     shared = isinstance(getattr(bind, "pool", None), (StaticPool, SingletonThreadPool))
     with nullcontext(db) if shared else Session(bind) as reader:
         drive_account_id = _resolve_drive_account_id(reader, account_name)
-        prepared = reader.execute(select(Task.id, Task.extra_json).where(Task.task_uid == task_uid)).first()
-    if drive_account_id is None:
-        if emit_line:
-            emit_line("保存路径快照: 跳过（无法解析 drive_account_id）")
-        return None
+        prepared = reader.execute(select(Task.id, Task.extra_json, Task.account_name, Task.savepath)
+                                  .where(Task.task_uid == task_uid)).first()
 
     try:
-        if (getattr(adapter, "account_name", None) != account_name
+        if drive_account_id is None:
+            raise RuntimeError("找不到可用的转存账号，请检查账号设置")
+        if (prepared and (prepared.account_name and prepared.account_name != account_name
+                          or _normalize_savepath(prepared.savepath) != normalized)
+                or getattr(adapter, "account_name", None) != account_name
                 or getattr(adapter, "account_id", drive_account_id) != drive_account_id
                 or expected_account_id is not None and expected_account_id != drive_account_id):
             raise RuntimeError("账号或保存路径不匹配")
@@ -520,6 +551,9 @@ def capture_and_upsert_snapshot(
                     mark.snapshot_epoch = max(mark.snapshot_epoch, mark.retire_epoch) + 1
                     mark.evidence_state = "retired_empty"
                 reconcile_expired(db, control, scan_started_at=started, scanned_destination=(account_name, normalized))
+    except SavepathNotCreatedError:
+        # The caller alone knows whether this was an explicitly deferred directory.
+        raise
     except Exception as e:
         reason = scrub_sensitive_text(str(e) or type(e).__name__)
         message = f"保存路径快照刷新失败，已保留原有进度（{reason}）"

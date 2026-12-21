@@ -5,6 +5,18 @@
 
 ---
 
+## [v3.5.2] - 2026-12-22（边缘节点独立中转配额与纯边缘零回源 · 家庭 NAS 局域网带宽豁免与反代探测升级 · 假红快照与重复解析去重 · 4 项社区修复 · StrmEdge 双端口部署指南）
+
+> **数据库迁移**：新增无损可逆单一 Alembic Head **`20261225_edge_node_independent_proxy_quota`**（`edge_gateway_nodes` 新增 `max_proxy_mbps`、`max_proxy_streams`、`proxy_policy_revision` 列并自动将存量多节点共享额度平滑回填为各节点独立配额，降级同事务无损归还；`APP_VERSION = v3.5.2`，OpenAPI `v3.5.2` / `628` 路径〔`727` 接口〕+ `openapi.gen.ts` 零漂移；PWA `sw.js` `cloudautostrm-shell-v3.5.2-r1`；配套外部边缘网关 `StrmEdge v1.3.0` 零升级直接兼容）。
+
+- **边缘节点独立中转配额、纯边缘 `origin=0` 模式与全集群 64 路守恒**：每个外部边缘云节点支持独立配置 `max_proxy_mbps` 与 `max_proxy_streams`（`EdgeNodeCreateIn` / `EdgeNodeUpdateIn` 强制成对校验并拦截布尔值与半配额，留空则继承、双 `0` 关闭该节点中转）；支持小带宽主站设本机中转 `0/0` 纯边缘托管（不触发 `origin_proxy_fallback`、交接复核防回退），Pro 全集群总并发路数守恒 `≤64` 路（标准版 `≤8` 路，超额明确中文 `400` 拦截并带实例级防克隆锁与缩额租约平滑到期），完全兼容存量 `StrmEdge v1.3.0` 无需升级边缘端。
+- **家庭 NAS（`home_nas`）局域网带宽安全豁免与多类型反向代理探测升级**：新增 `lan_bandwidth_exempt` 与 `lan_exempt_cidrs` 配置，Go 原生数据面实施 5 道防伪造核验（覆盖 Lucky / Docker / PROXY-v2 真实链路 `VerifiedTrust` 校验，拦截伪造 `X-Forwarded-For` 与广域网头污染）；移除宽泛私网段一键加白快捷按钮防止误豁免公网反代流量，并升级反代探测聚合真实 `X-CloudAutoStrm-*` 请求头、Go `suspected_untrusted_proxies` 指标与 `audit_503` 播放记录。
+- **追剧懒建目录假红快照修复与 `guessit_fallback` 重复解析去重**：修正零转存场景下懒建目录误记红灯失败快照（保留真实失败日志），并对 `guessit_fallback` 重复文件名解析进行去重优化。
+- **4 项社区修复**：① `drama_linked_pipeline.run_cas_strm_stage` 严格遵循 `cas_auto.enabled` 与 `cas_auto.event_trigger_enabled` 双开关并移除裸直提分支；② 优化移动端 `SyncLogDialog` 弹窗布局与溢出适配；③ 综艺 `tmdb_season_matcher` 新增正片 4 信号（日期+期号+分部+正片提示）`+0.10` 加成（`S00` 特别篇不加成）；④ `emby_sync.delete_emby_dead_items_for_dirs` 在 `Season 01` 子目录与父作品目录均本地缺失且位于 `strm_root_dir` 内时清理幽灵 Series（多季尚存时严禁提升）。
+- **文档修正**：更新 `README.md` 外部边缘云网关 `StrmEdge` 部署示例，修正为实际双端口（`:8097` 播放代理 + `:8098` 管理后台/回调）与 `UID/GID 10001` 目录权限及 3 步快速配对说明。
+
+---
+
 ## [v3.5.1] - 2026-12-22（调度日历降噪与自动错峰 · 夸克/UC 边缘云开箱满速 · 按网盘可选直连受限自动借中转兜底 · 边缘带宽均分提示）
 
 > **数据库迁移**：**0 DDL**，延续单一 Alembic Head **`20261224_epoch_precision`**（`APP_VERSION = v3.5.1`，OpenAPI `v3.5.1` / `628` 路径〔`727` 接口〕+ `openapi.gen.ts` 零漂移，新增 `DrivePack.auto_proxy_on_direct_failure` 字段；PWA `sw.js` `cloudautostrm-shell-v3.5.1-r1`；配套外部边缘网关 `StrmEdge v1.3.0` 双架构镜像）。

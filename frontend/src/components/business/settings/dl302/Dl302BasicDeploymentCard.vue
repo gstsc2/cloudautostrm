@@ -5,18 +5,23 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { getDriveTypeLabel } from '@/utils/driveType'
 import { useTrustedProxies } from './Dl302ReverseProxyPanel.vue'
+import { describeProxyDetectionItem, findBroadPrivateCidrs, parseCidrListInput } from './proxyDetectionHelpers'
 
 const props = defineProps<{ canWrite: boolean }>()
 const {
-  state, loading, saving, request, trustedProxies, detectedProxySuggestions,
+  state, loading, saving, request, trustedProxies, detectedProxyItems, detectedProxySuggestions,
   customTrustedInput, addCustomTrustedProxies, mergeTrusted, removeTrustedProxy,
 } = useTrustedProxies(() => props.canWrite)
 const draftEnv = ref<'home_nas' | 'cloud_vps' | 'cloud_vps_proxy'>('cloud_vps')
 const draftHomeVerified = ref(false)
+const draftLanExempt = ref(true)
+const draftLanExemptCidrsText = ref('')
+const showLanExemptCidrs = ref(false)
 const manualProxyExpanded = ref(false)
 const showManualProxyControls = computed(
-  () => manualProxyExpanded.value || trustedProxies.value.length > 0 || detectedProxySuggestions.value.length > 0,
+  () => manualProxyExpanded.value || trustedProxies.value.length > 0 || detectedProxyItems.value.length > 0 || detectedProxySuggestions.value.length > 0,
 )
+const broadTrustedCidrs = computed(() => findBroadPrivateCidrs(trustedProxies.value))
 
 // 仅白名单变化时保留尚未提交的模式选择。
 watch(() => state.value?.environment, env => {
@@ -25,13 +30,26 @@ watch(() => state.value?.environment, env => {
 watch(() => state.value?.verified_home_egress, verified => {
   draftHomeVerified.value = Boolean(verified)
 }, { immediate: true })
+watch(() => state.value?.proxy?.lan_bandwidth_exempt, exempt => {
+  draftLanExempt.value = exempt !== false
+}, { immediate: true })
+watch(() => (state.value?.lan_exempt_cidrs ?? []).join('\n'), joined => {
+  draftLanExemptCidrsText.value = joined
+  if (joined) showLanExemptCidrs.value = true
+}, { immediate: true })
+
+const normalizedSavedLanCidrs = computed(() => (state.value?.lan_exempt_cidrs ?? []).map(s => s.trim()).filter(Boolean).join(','))
+const normalizedDraftLanCidrs = computed(() => parseCidrListInput(draftLanExemptCidrsText.value).join(','))
 
 const hasUnsavedChanges = computed(() => {
   const cur = state.value
   if (!cur) return false
   if (draftEnv.value !== cur.environment) return true
-  if (draftEnv.value === 'home_nas' && draftHomeVerified.value !== Boolean(cur.verified_home_egress)) return true
-  if (draftEnv.value === 'home_nas' && cur.proxy.enabled_drives.length === 0) return true
+  if (draftEnv.value === 'home_nas') {
+    if (draftHomeVerified.value !== Boolean(cur.verified_home_egress)) return true
+    if (draftLanExempt.value !== (cur.proxy.lan_bandwidth_exempt !== false)) return true
+    if (normalizedDraftLanCidrs.value !== normalizedSavedLanCidrs.value) return true
+  }
   return false
 })
 
@@ -40,6 +58,7 @@ const proxySummaryText = computed(() => {
   if (!cur) return ''
   const drives = cur.proxy.enabled_drives
   if (!drives.length) return '只直连网盘，本机不转发视频'
+  if (cur.proxy.max_streams === 0 && cur.proxy.max_mbps === 0) return '本机零中转（仅 302 跳转，由边缘云负责中转）'
   const names = drives.map(d => getDriveTypeLabel(d)).join(' / ')
   return `${names} · 上限 ${cur.proxy.max_streams} 路 / ${cur.proxy.max_mbps} Mbps`
 })
@@ -48,6 +67,7 @@ function selectMode(mode: 'home_nas' | 'cloud_vps') {
   draftEnv.value = mode
   if (mode === 'home_nas') {
     draftHomeVerified.value = true
+    draftLanExempt.value = state.value?.proxy?.lan_bandwidth_exempt !== false
   } else {
     draftHomeVerified.value = false
   }
@@ -55,10 +75,17 @@ function selectMode(mode: 'home_nas' | 'cloud_vps') {
 
 function saveMode() {
   if (!props.canWrite || !state.value) return
-  return request({
+  const payload: Parameters<typeof request>[0] = {
     environment: draftEnv.value,
     verified_home_egress: draftEnv.value === 'home_nas' ? draftHomeVerified.value : false,
-  })
+  }
+  if (draftEnv.value === 'home_nas') {
+    payload.lan_bandwidth_exempt = draftLanExempt.value
+    if (normalizedDraftLanCidrs.value !== normalizedSavedLanCidrs.value || state.value.lan_exempt_cidrs !== undefined) {
+      payload.lan_exempt_cidrs = parseCidrListInput(draftLanExemptCidrsText.value)
+    }
+  }
+  return request(payload)
 }
 </script>
 
@@ -170,50 +197,98 @@ function saveMode() {
 
     <div
       v-if="state && draftEnv === 'home_nas'"
-      class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] px-3 py-2 text-xs"
+      class="space-y-2.5 rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] px-3 py-2.5 text-xs"
     >
-      <label class="flex items-center gap-2 text-[hsl(var(--foreground))]">
-        <input
-          v-model="draftHomeVerified"
-          type="checkbox"
-          :disabled="!canWrite || saving"
-          class="accent-amber-500"
-        />
-        <span>家里局域网设备共用同一条宽带（115 家庭多设备合并算 1 个地址，防互相挤下线）</span>
-      </label>
-      <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
-        {{
-          state.environment === 'home_nas' && state.proxy.enabled_drives.length > 0
-            ? `已配齐：${proxySummaryText}`
-            : '保存后自动配齐：夸克 / UC / 光鸭 / 迅雷 / 百度 · 8 路 / 300 Mbps'
-        }}
-      </span>
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <label class="flex items-center gap-2 text-[hsl(var(--foreground))]">
+          <input
+            v-model="draftHomeVerified"
+            type="checkbox"
+            :disabled="!canWrite || saving"
+            class="accent-amber-500"
+          />
+          <span>家里局域网设备共用同一条宽带（115 家庭多设备合并算 1 个地址，防互相挤下线）</span>
+        </label>
+        <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
+          {{
+            state.environment === 'home_nas'
+              ? `当前：${proxySummaryText}`
+              : state.proxy.enabled_drives.length > 0
+                ? `保存后保留当前配置：${proxySummaryText}`
+                : '保存后保留现有配置（如需开启中转，请在 Pro 工作台配置）'
+          }}
+        </span>
+      </div>
+      <div class="space-y-1.5 border-t border-[hsl(var(--border)/0.6)] pt-2">
+        <label class="flex items-center gap-2 font-medium text-[hsl(var(--foreground))]">
+          <input
+            v-model="draftLanExempt"
+            type="checkbox"
+            data-testid="basic-lan-bandwidth-exempt-toggle"
+            :disabled="!canWrite || saving"
+            class="accent-amber-500"
+          />
+          <span>家里局域网播放不限速</span>
+        </label>
+        <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+          家里电视、手机直接连内网地址看片时不占宽带上传，开启后可跑满千兆局域网；出门在外或通过外网访问仍按上方带宽上限严格保护。所有播放仍计入并发路数。
+        </p>
+        <div v-if="draftLanExempt" class="pt-0.5 space-y-1">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 text-[11px] font-medium text-[hsl(var(--muted-foreground))] transition hover:text-[hsl(var(--foreground))] cursor-pointer"
+            @click="showLanExemptCidrs = !showLanExemptCidrs"
+          >
+            <ChevronDown v-if="showLanExemptCidrs" class="h-3.5 w-3.5" />
+            <ChevronRight v-else class="h-3.5 w-3.5" />
+            <span>仅限指定家庭网段免限速（选填，留空默认自动识别家庭内网）</span>
+          </button>
+          <div v-if="showLanExemptCidrs" class="space-y-1">
+            <Input
+              v-model="draftLanExemptCidrsText"
+              data-testid="basic-lan-exempt-cidrs-input"
+              placeholder="例如：192.168.9.0/24（多个网段用逗号分隔，留空默认自动识别）"
+              :disabled="!canWrite || saving"
+            />
+            <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+              使用异地组网（如 WireGuard 或软路由子网）时可填入家庭网段，仅该网段享受免限速。
+            </p>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div
-      v-if="detectedProxySuggestions.length"
+      v-if="broadTrustedCidrs.length"
+      data-testid="basic-broad-cidr-warning"
+      role="alert"
+      class="rounded-xl border border-amber-500/45 bg-amber-500/10 p-3 text-xs leading-relaxed text-amber-900 dark:text-amber-200"
+    >
+      检测到已信任的白名单包含宽泛内网段（<strong class="font-mono break-all">{{ broadTrustedCidrs.join('、') }}</strong>），建议缩小为实际反代服务器的具体地址（如 <code class="font-mono">192.168.9.122/32</code>），防止外部访客伪造内网地址。
+    </div>
+
+    <div
+      v-if="detectedProxyItems.length"
       data-testid="basic-proxy-detection-banner"
       class="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-900 dark:text-amber-200"
     >
       <div
-        v-for="cidr in detectedProxySuggestions"
-        :key="cidr"
-        class="flex flex-wrap items-center justify-between gap-2.5"
+        v-for="item in detectedProxyItems"
+        :key="(item.kind || 'legacy') + ':' + item.cidr"
+        class="flex flex-wrap items-center justify-between gap-2.5 rounded-lg p-1.5"
+        :class="describeProxyDetectionItem(item, state?.proxy_detection?.source === 'playback_telemetry').tone === 'sky' ? 'bg-sky-500/10 text-sky-900 dark:text-sky-200' : ''"
       >
-        <div class="min-w-0 space-y-0.5">
-          <p class="font-medium">
-            检测到播放器经内网反代 <strong class="font-mono break-all">{{ cidr }}</strong> 访问（会影响 115 等网盘识别观看地址）
-          </p>
-          <p class="text-[11px] opacity-85">
-            确认这是你自己的反代服务器（如 Lucky / Nginx / 软路由）后，点击右侧按钮即可一键加入白名单并生效。
-          </p>
+        <div class="min-w-0 flex-1 space-y-0.5">
+          <p class="font-medium break-all">{{ describeProxyDetectionItem(item, state?.proxy_detection?.source === 'playback_telemetry').title }}</p>
+          <p class="text-[11px] opacity-85 leading-relaxed">{{ describeProxyDetectionItem(item, state?.proxy_detection?.source === 'playback_telemetry').detail }}</p>
         </div>
         <Button
+          v-if="item.can_quick_trust"
           size="sm"
           variant="outline"
-          :data-testid="'basic-trust-proxy-' + cidr"
+          :data-testid="'basic-trust-proxy-' + item.cidr"
           :disabled="!canWrite || saving"
-          @click="mergeTrusted([cidr])"
+          @click="mergeTrusted([item.cidr])"
         >
           一键信任并生效
         </Button>
@@ -255,7 +330,7 @@ function saveMode() {
       </div>
       <div v-if="state && canWrite" class="space-y-1.5">
         <button
-          v-if="trustedProxies.length === 0 && detectedProxySuggestions.length === 0"
+          v-if="trustedProxies.length === 0 && detectedProxyItems.length === 0"
           type="button"
           class="inline-flex items-center gap-1 text-[11px] font-medium text-[hsl(var(--muted-foreground))] transition hover:text-[hsl(var(--foreground))] cursor-pointer"
           @click="manualProxyExpanded = false"
@@ -268,7 +343,7 @@ function saveMode() {
             v-model="customTrustedInput"
             class="min-w-[min(12.5rem,100%)] flex-1"
             data-testid="basic-trusted-proxy-input"
-            placeholder="手动添加反向代理服务器地址（IP）或网段（如 192.168.1.2、172.17.0.0/16 或公网反向代理地址）"
+            placeholder="填写实际反向代理服务器的具体地址（如 192.168.9.122/32，勿填整个内网段）"
             :disabled="saving"
             @keyup.enter="addCustomTrustedProxies"
           />

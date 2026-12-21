@@ -660,6 +660,7 @@ def _sync_after_routing_change(db: Session) -> None:
     hydrate_playback_write_budget_from_db(db)
     core_client.invalidate_local_routing_policy_cache()
     core_client.push_runtime_snapshot_best_effort(db=db)
+    core_client.schedule_edge_invalidation(event="policy_changed", clear_all=False)
 
 
 def apply_routing_workbench_update(

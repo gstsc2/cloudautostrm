@@ -98,6 +98,43 @@ def has_active_dataplane_gateway() -> bool:
         return False
 
 
+def fetch_suspected_untrusted_proxies() -> list[dict[str, Any]]:
+    """Fail-soft bridge reading suspected_untrusted_proxies from Go /go-admin/v1/metrics."""
+    if not _is_local_core_available_lazy():
+        return []
+    try:
+        from app.services import uds_control_service as uds
+
+        if not uds.get_dataplane_admin_addr():
+            return []
+        res = uds.call_dataplane_admin("GET", "/go-admin/v1/metrics", timeout=0.6)
+    except Exception as exc:
+        logger.debug("playback_sync fetch_suspected_untrusted_proxies skipped: %s", exc)
+        return []
+    if not isinstance(res, dict):
+        return []
+    items = res.get("suspected_untrusted_proxies")
+    return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+
+
+def validate_fleet_stream_cap_safe(db: Any, *, origin_proxy: Any, origin_env: str) -> None:
+    """Open-Core safe bridge enforcing fleet-wide proxy concurrency conservation."""
+    if not _is_local_core_available_lazy():
+        from app.core.errors import bad_request
+
+        orig_s = max(0, int(getattr(origin_proxy, "max_streams", 0) or 0)) if origin_env != "cloud_vps" else 0
+        orig_m = max(0, int(getattr(origin_proxy, "max_mbps", 0) or 0)) if origin_env != "cloud_vps" else 0
+        if orig_m > 0 and orig_s > 8:
+            raise bad_request(
+                "VALIDATION_ERROR",
+                f"全集群中转并发路数合计已超过上限（当前已分配 {orig_s} 路 / 上限 8 路，剩余可分配 8 路），请调小其他节点或本机路数后再保存",
+            )
+        return
+    from app.services.edge_gateway.runtime import validate_fleet_stream_cap
+
+    validate_fleet_stream_cap(db, origin_proxy=origin_proxy, origin_env=origin_env)
+
+
 def _is_local_core_available_lazy() -> bool:
     from app.services import core_client
 

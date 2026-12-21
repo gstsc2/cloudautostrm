@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Integer, String, Text, func
+from sqlalchemy import BigInteger, Boolean, DateTime, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -27,6 +27,9 @@ class EdgeGatewayNode(Base):
     admin_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     allowed_drives: Mapped[str | None] = mapped_column(String(256), nullable=True)
     max_resolve_qps: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    max_proxy_mbps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_proxy_streams: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    proxy_policy_revision: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
     prev_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
     prev_secret_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

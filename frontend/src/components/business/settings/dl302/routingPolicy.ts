@@ -18,9 +18,16 @@ export function isExistingOnly(mode: RoutingAccountPatchPayload['offload_mode'] 
 
 export function proxyBudgetError({ environment, proxy }: RoutingDeployment): string {
   if (environment === 'cloud_vps') return ''
-  const min = proxy.enabled_drives.length ? 1 : 0
-  if ([proxy.max_streams, proxy.max_mbps].every(n => Number.isSafeInteger(n) && n >= min)) return ''
-  return min ? '允许中转时，路数和带宽都要填写大于 0 的整数。' : '路数和带宽请填写不小于 0 的整数。'
+  const validStreams = Number.isSafeInteger(proxy.max_streams) && proxy.max_streams >= 0 && proxy.max_streams <= 64
+  const validMbps = Number.isSafeInteger(proxy.max_mbps) && proxy.max_mbps >= 0 && proxy.max_mbps <= 10000
+  if (!validStreams || !validMbps) {
+    return '本机中转路数请填写 0 到 64 的整数，带宽请填写 0 到 10000 的整数。'
+  }
+  // Both 0 means pure edge mode (origin does zero relay, only 302 redirects).
+  if ((proxy.max_streams === 0) !== (proxy.max_mbps === 0)) {
+    return '开启本机中转时，路数和带宽都需要大于 0；如果本机不参与中转，请把两项都填为 0。'
+  }
+  return ''
 }
 
 // Project only edited limits. An absent patch must not reset a V2-only setting.
@@ -57,6 +64,9 @@ export function buildRoutingPolicy(
       proxy: environment === 'cloud_vps'
         ? { enabled_drives: [], max_streams: 0, max_mbps: 0 }
         : deployment.proxy,
+      ...(environment === 'home_nas' && deployment.lan_exempt_cidrs !== undefined
+        ? { lan_exempt_cidrs: deployment.lan_exempt_cidrs.map(s => s.trim()).filter(Boolean) }
+        : {}),
     },
     account_topology: state.policy_v2.account_topology.map(node => {
       const storage = storageById.get(node.account_id)

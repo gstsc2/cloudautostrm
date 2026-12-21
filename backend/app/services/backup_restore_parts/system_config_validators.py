@@ -531,7 +531,14 @@ def import_routing_settings(db: Session, config: dict, diff: dict, *, dry_run: b
 
     policy = None
     if "routing_policy_v2" in config:
+        from app.services.playback_sync import validate_fleet_stream_cap_safe
+
         policy = RoutingPolicyV2.model_validate(config["routing_policy_v2"], strict=True)
+        if not dry_run:
+            policy_store.lock_fleet_quota(db)
+        validate_fleet_stream_cap_safe(
+            db, origin_proxy=policy.deployment.proxy, origin_env=policy.deployment.environment,
+        )
         names = config.get("routing_account_names", {})
         if not isinstance(names, dict):
             raise ValueError("Invalid routing_account_names")
@@ -555,7 +562,7 @@ def import_routing_settings(db: Session, config: dict, diff: dict, *, dry_run: b
         from app.models.drive_account import DriveAccount
         from app.services.routing_orchestration import _load_raw_account_config_dict
 
-        current = policy_store.ensure_policy_v2_initialized(db)
+        current = policy_store.latest(db, lock=True) or policy_store.ensure_policy_v2_initialized(db)
         policy_store.save_policy_v2(db, policy, expected_revision=current.revision)
         ap_account_ids = {
             int(node.account_id)

@@ -16,7 +16,7 @@ import string
 import time
 from typing import Any, Dict, List
 
-from app.extensions.adapters.base_adapter import BaseCloudDriveAdapter
+from app.extensions.adapters.base_adapter import BaseCloudDriveAdapter, safe_json_dict
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,38 @@ def normalize_m3u8_policy(raw: str | None) -> str:
 
 class AlibabaWebTvAdapterBase(BaseCloudDriveAdapter):
     """夸克与 UC 网盘共享的 Web + TV OpenAPI 基类。"""
+
+    def lookup_savepath_fid(self, path: str) -> str | None:
+        """Unlike best-effort batch get_fids, only a successful empty list means absent."""
+        from app.extensions.adapters.quark_tasks import error_code
+
+        requested = self._unescape_file_name(path)
+        try:
+            response = self._send_request(
+                "POST", f"{self.BASE_URL}/1/clouddrive/file/info/path_list",
+                json={"file_path": [requested], "namespace": "0"},
+                params={"pr": "UCBrowser" if self.DRIVE_TYPE == "uc" else "ucpro", "fr": "pc"},
+            )
+        except Exception as exc:
+            raise RuntimeError("查询保存目录失败，请检查网络和账号状态") from exc
+        if response.status_code != 200:
+            raise RuntimeError("网盘未能读取保存目录，请检查网络和账号状态")
+        body = safe_json_dict(response, required_keys=("code", "data"), context=self.DRIVE_NAME)
+        rows = body["data"]
+        if error_code(body) or body.get("error") or not isinstance(rows, list):
+            raise RuntimeError("网盘未能读取保存目录，请检查账号权限")
+        if not rows:
+            return None
+        if len(rows) != 1 or not isinstance(rows[0], dict):
+            raise RuntimeError("网盘返回的保存目录信息不完整")
+        item = rows[0]
+        returned = item.get("file_path") or item.get("path") or item.get("filePath")
+        fid = item.get("fid")
+        if (returned is not None and self._unescape_file_name(returned).strip("/") != requested.strip("/")
+                or type(fid) not in (str, int) or not str(fid).strip() or str(fid).strip() == "0"
+                or item.get("dir") is False or item.get("file") is True):
+            raise RuntimeError("网盘返回的保存目录信息与请求不符")
+        return str(fid).strip()
 
     TV_DRIVE_LABEL: str = "阿里系网盘"
     supports_create_share: bool = True

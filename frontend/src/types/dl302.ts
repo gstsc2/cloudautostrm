@@ -13,8 +13,15 @@ export type DrivePack = Omit<ApiSchemas['DrivePack'], 'auto_proxy_on_direct_fail
   auto_proxy_on_direct_failure?: boolean
 }
 export type RoutingDrive = AccountTopology['drive_type']
-export type RoutingDeployment = ApiSchemas['Deployment']
-export type RoutingPolicyV2 = Omit<ApiSchemas['RoutingPolicyV2'], 'account_topology' | 'drive_packs'> & {
+export type RoutingProxyPolicy = Omit<ApiSchemas['Deployment']['proxy'], 'lan_bandwidth_exempt'> & {
+  lan_bandwidth_exempt?: boolean
+}
+export type RoutingDeployment = Omit<ApiSchemas['Deployment'], 'proxy' | 'lan_exempt_cidrs'> & {
+  proxy: RoutingProxyPolicy
+  lan_exempt_cidrs?: string[]
+}
+export type RoutingPolicyV2 = Omit<ApiSchemas['RoutingPolicyV2'], 'account_topology' | 'drive_packs' | 'deployment'> & {
+  deployment: RoutingDeployment
   account_topology: AccountTopology[]
   drive_packs: Record<string, DrivePack>
 }
@@ -63,6 +70,22 @@ export interface RoutingOutcomeMetrics {
   timeout_rate: number | null
 }
 
+export type DetectedProxyKind =
+  | 'untrusted_proxy_with_xff'
+  | 'untrusted_domain_via_private_peer'
+  | 'docker_bridge_gateway'
+  | 'trusted_proxy_missing_xff'
+  | 'audit_503'
+
+export interface DetectedProxyItem {
+  cidr: string
+  peer_cidr?: string
+  kind?: DetectedProxyKind
+  sample_host?: string
+  hit_count?: number
+  can_quick_trust?: boolean
+}
+
 export interface ProxyDetection {
   viewer_egress: string
   egress_trust: 'unknown' | 'ambiguous' | 'direct_verified' | 'trusted_proxy_verified'
@@ -70,6 +93,7 @@ export interface ProxyDetection {
   requires_confirmation: boolean
   source?: 'admin_request' | 'playback_telemetry'
   playback_suggested_cidrs?: string[]
+  detected_proxies?: DetectedProxyItem[]
   impact_note: string
 }
 

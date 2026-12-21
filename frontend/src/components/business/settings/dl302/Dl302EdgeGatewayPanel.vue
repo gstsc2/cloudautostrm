@@ -41,7 +41,7 @@ import {
 import { useToast } from '@/composables/useToast'
 import { parseServerDate } from '@/lib/datetime'
 import { extractErrorMessage } from '@/lib/driveAuth'
-import type { EdgeGatewayNode, EdgeOnlineStatus } from '@/types/edgeGateway'
+import type { EdgeGatewayNodeWithQuota, EdgeOnlineStatus } from '@/types/edgeGateway'
 import { TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import EdgeNodeDialog, { type EdgeDialogMode } from './EdgeNodeDialog.vue'
@@ -59,7 +59,7 @@ const { toast } = useToast()
 const loading = ref(false)
 const invalidatingAll = ref(false)
 const batchBusy = ref(false)
-const nodes = ref<EdgeGatewayNode[]>([])
+const nodes = ref<EdgeGatewayNodeWithQuota[]>([])
 const togglingIds = reactive<Record<string, boolean>>({})
 const testingWebhookIds = reactive<Record<string, boolean>>({})
 const copiedNodeId = ref<string | null>(null)
@@ -75,14 +75,27 @@ const selectedIds = ref<string[]>([])
 const dialogState = reactive<{
   open: boolean
   mode: EdgeDialogMode
-  node: EdgeGatewayNode | null
+  node: EdgeGatewayNodeWithQuota | null
 }>({
   open: false,
   mode: 'pairing',
   node: null,
 })
 
-function resolveOnlineStatus(node: EdgeGatewayNode): EdgeOnlineStatus {
+function quotaBadgeText(node: EdgeGatewayNodeWithQuota): string {
+  if (node.scope !== 'stream_headers') return ''
+  if (node.quota_source === 'disabled') return '已暂停中转'
+  const mbps = node.effective_max_proxy_mbps ?? node.max_proxy_mbps
+  const streams = node.effective_max_proxy_streams ?? node.max_proxy_streams
+  if (mbps === 0 && streams === 0) return '已暂停中转'
+  if (mbps != null && streams != null) {
+    const tag = node.quota_source === 'inherited' ? '跟随默认' : node.quota_source === 'custom' ? '独立' : ''
+    return `${tag ? tag + ' ' : ''}${mbps} Mbps / ${streams} 路`
+  }
+  return node.quota_source === 'inherited' ? '跟随默认' : ''
+}
+
+function resolveOnlineStatus(node: EdgeGatewayNodeWithQuota): EdgeOnlineStatus {
   if (node.online_status) return node.online_status
   if (!node.enabled) return 'disabled'
   const refTs = node.last_heartbeat_at || node.last_seen_at
@@ -92,7 +105,7 @@ function resolveOnlineStatus(node: EdgeGatewayNode): EdgeOnlineStatus {
   return Date.now() - dt.getTime() <= 180_000 ? 'online' : 'offline'
 }
 
-function hasSecretIssue(node: EdgeGatewayNode): boolean {
+function hasSecretIssue(node: EdgeGatewayNodeWithQuota): boolean {
   if (!node.has_secret) return true
   return node.secret_status === 'corrupted' || node.secret_status === 'empty'
 }
@@ -140,7 +153,7 @@ const groupNames = computed(() => {
 const hasUngrouped = computed(() => nodes.value.some((n) => !(n.group_name || '').trim()))
 const showFleetToolbar = computed(() => nodes.value.length >= 4 || groupNames.value.length >= 2)
 
-function hasNodeIssue(node: EdgeGatewayNode): boolean {
+function hasNodeIssue(node: EdgeGatewayNodeWithQuota): boolean {
   return (
     resolveOnlineStatus(node) === 'offline' ||
     hasSecretIssue(node) ||
@@ -270,6 +283,15 @@ async function loadFleet(restart = false) {
       if (!current) continue
       node.online_status = current.online_status
       node.heartbeat_meta = { ...node.heartbeat_meta, ...current.live_metrics }
+      if (current.effective_max_proxy_mbps !== undefined) {
+        node.effective_max_proxy_mbps = current.effective_max_proxy_mbps
+      }
+      if (current.effective_max_proxy_streams !== undefined) {
+        node.effective_max_proxy_streams = current.effective_max_proxy_streams
+      }
+      if (current.quota_source !== undefined) {
+        node.quota_source = current.quota_source
+      }
     }
   } catch {
     if (seq === reqSeq && !signal.aborted) fleetUnavailable.value = true
@@ -311,13 +333,13 @@ async function loadNodes() {
   }
 }
 
-function openDialog(mode: EdgeDialogMode, node: EdgeGatewayNode | null = null) {
+function openDialog(mode: EdgeDialogMode, node: EdgeGatewayNodeWithQuota | null = null) {
   dialogState.mode = mode
   dialogState.node = node
   dialogState.open = true
 }
 
-async function handleToggleEnabled(node: EdgeGatewayNode, nextEnabled: boolean) {
+async function handleToggleEnabled(node: EdgeGatewayNodeWithQuota, nextEnabled: boolean) {
   if (!canWrite.value || togglingIds[node.node_id]) return
   togglingIds[node.node_id] = true
   try {
@@ -337,7 +359,7 @@ async function handleToggleEnabled(node: EdgeGatewayNode, nextEnabled: boolean) 
   }
 }
 
-async function handleTestWebhook(node: EdgeGatewayNode) {
+async function handleTestWebhook(node: EdgeGatewayNodeWithQuota) {
   if (!canWrite.value || !node.invalidate_webhook_url || testingWebhookIds[node.node_id]) return
   testingWebhookIds[node.node_id] = true
   try {
@@ -784,6 +806,13 @@ onBeforeUnmount(() => {
                     <span class="pill" :class="node.scope === 'stream_headers' ? 'pill--warning' : 'pill--info'">
                       {{ node.scope === 'stream_headers' ? '拉流头' : '302' }}
                     </span>
+                    <span
+                      v-if="quotaBadgeText(node)"
+                      class="pill tabular-nums"
+                      :class="node.quota_source === 'disabled' ? 'pill--danger' : 'pill--muted'"
+                    >
+                      {{ quotaBadgeText(node) }}
+                    </span>
                     <span v-if="node.allowed_drives" class="pill pill--muted font-mono">
                       {{ node.allowed_drives }}
                     </span>
@@ -893,6 +922,13 @@ onBeforeUnmount(() => {
                   >
                     <ShieldAlert v-if="node.scope === 'stream_headers'" class="h-3 w-3" />
                     {{ node.scope === 'stream_headers' ? '授权上游拉流头' : '仅 302 直链' }}
+                  </span>
+                  <span
+                    v-if="quotaBadgeText(node)"
+                    class="pill tabular-nums"
+                    :class="node.quota_source === 'disabled' ? 'pill--danger' : 'pill--muted'"
+                  >
+                    {{ quotaBadgeText(node) }}
                   </span>
                   <span v-if="node.key_rotation_grace_active" class="pill pill--warning">
                     双密钥过渡中

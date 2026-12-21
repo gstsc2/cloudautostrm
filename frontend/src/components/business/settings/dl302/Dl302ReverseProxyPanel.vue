@@ -8,6 +8,7 @@ import {
   type BasicDeploymentUpdatePayload,
 } from '@/api/dl302'
 import { useToast } from '@/composables/useToast'
+import { normalizeProxyDetectionItems, parseCidrListInput } from './proxyDetectionHelpers'
 
 // 两个面板通过 v-show 切换，共享已保存的配置与写锁，模式草稿只留在基础卡片。
 const useDeploymentStore = createSharedComposable(() => {
@@ -72,14 +73,13 @@ const useDeploymentStore = createSharedComposable(() => {
   })
 
   const trustedProxies = computed(() => state.value?.trusted_proxy_cidrs ?? [])
-  const detectedProxySuggestions = computed(() => {
-    const det = state.value?.proxy_detection
-    if (!det) return []
-    const candidates = [...(det.playback_suggested_cidrs || [])]
-    if (det.requires_confirmation && det.egress_trust === 'ambiguous') candidates.unshift(det.suggested_cidr)
-    return [...new Set(candidates.map(v => v.trim()).filter(v => v && !trustedProxies.value.includes(v)))]
-  })
-  return { state, loading, saving, request, trustedProxies, detectedProxySuggestions }
+  const detectedProxyItems = computed(() =>
+    normalizeProxyDetectionItems(state.value?.proxy_detection, trustedProxies.value),
+  )
+  const detectedProxySuggestions = computed(() =>
+    [...new Set(detectedProxyItems.value.filter(item => item.can_quick_trust).map(item => item.cidr))],
+  )
+  return { state, loading, saving, request, trustedProxies, detectedProxyItems, detectedProxySuggestions }
 })
 
 export function useTrustedProxies(canWrite: () => boolean) {
@@ -101,6 +101,10 @@ export function useTrustedProxies(canWrite: () => boolean) {
       environment: cur.environment,
       verified_home_egress: cur.environment === 'home_nas' ? cur.verified_home_egress : undefined,
       trusted_proxy_cidrs: next,
+      ...(cur.environment === 'home_nas' && cur.proxy.lan_bandwidth_exempt !== undefined
+        ? { lan_bandwidth_exempt: cur.proxy.lan_bandwidth_exempt }
+        : {}),
+      ...(cur.lan_exempt_cidrs !== undefined ? { lan_exempt_cidrs: cur.lan_exempt_cidrs } : {}),
     })
   }
 
@@ -109,7 +113,7 @@ export function useTrustedProxies(canWrite: () => boolean) {
   }
 
   async function addCustomTrustedProxies() {
-    const items = customTrustedInput.value.split(/[\s,，;；\r\n]+/).filter(Boolean)
+    const items = parseCidrListInput(customTrustedInput.value)
     if (items.length && await mergeTrusted(items) && !disposed) customTrustedInput.value = ''
   }
 
@@ -128,6 +132,7 @@ import { SettingCard } from '@/components/ui/setting-card'
 import { Save, Server, Plus, Trash2, BookOpen, RefreshCw, ShieldCheck, X } from 'lucide-vue-next'
 import { fetchMediaTargets } from '@/api/mediaTargets'
 import type { MediaTargetItem } from '@/types/mediaTargets'
+import { describeProxyDetectionItem, findBroadPrivateCidrs } from './proxyDetectionHelpers'
 import { useDl302Context } from './useDl302State'
 
 const {
@@ -149,13 +154,11 @@ const {
 
 const {
   state: basicDeploymentState, saving: savingTrusted, loading, request,
-  trustedProxies, detectedProxySuggestions, customTrustedInput,
+  trustedProxies, detectedProxyItems, customTrustedInput,
   addCustomTrustedProxies, removeTrustedProxy, mergeTrusted, saveTrusted,
 } = useTrustedProxies(() => canWrite.value)
 
-function applyLanTrustedPreset() {
-  return mergeTrusted(['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'])
-}
+const broadTrustedCidrs = computed(() => findBroadPrivateCidrs(trustedProxies.value))
 
 const mediaTargets = ref<MediaTargetItem[]>([])
 const selectedImportTargetId = ref('')
@@ -404,7 +407,7 @@ onMounted(() => {
         <div class="mt-2 space-y-1 leading-relaxed">
           <div>1. 默认 <code class="rounded bg-[hsl(var(--background))] px-1">REVERSE_PROXY_302_ENABLED=auto</code>（配目标即自动热启）；若使用 Docker bridge，请确认已映射 <code class="rounded bg-[hsl(var(--background))] px-1">8097:8097</code>；</div>
           <div>2. 添加 Emby/Jellyfin 目标：目标填原生地址（如 <code class="rounded bg-[hsl(var(--background))] px-1">http://192.168.1.100:8096</code>）、监听填 <code class="rounded bg-[hsl(var(--background))] px-1">:8097</code>、勾选「改写 PlaybackInfo」即可内外网统一 302 直连；</div>
-          <div>3. Lucky 把外网 Emby 域名后端从 <code class="rounded bg-[hsl(var(--background))] px-1">:8096</code> 改指到 <code class="rounded bg-[hsl(var(--background))] px-1">http://NAS_IP:8097</code>（保留默认透传 X-Forwarded-For，并在下方「可信反代 IP / 网段白名单」填入反代 IP 或点击「填入常见内网段」）。</div>
+          <div>3. Lucky 把外网 Emby 域名后端从 <code class="rounded bg-[hsl(var(--background))] px-1">:8096</code> 改指到 <code class="rounded bg-[hsl(var(--background))] px-1">http://NAS_IP:8097</code>（保留默认透传真实客户端地址，并在下方「可信反代 IP / 网段白名单」只填入 Lucky 所在机器的具体地址，例如 <code class="rounded bg-[hsl(var(--background))] px-1">192.168.9.122/32</code>）。</div>
         </div>
       </details>
       <template #footer>
@@ -423,10 +426,32 @@ onMounted(() => {
       :icon="ShieldCheck"
     >
       <div v-if="basicDeploymentState" class="space-y-3 text-xs">
-        <div v-if="detectedProxySuggestions.length" class="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-amber-900 dark:text-amber-200">
-          <div v-for="cidr in detectedProxySuggestions" :key="cidr" class="flex flex-wrap items-center justify-between gap-2">
-            <span>检测到反代 <strong class="break-all font-mono">{{ cidr }}</strong>，请确认该地址属于你的反代服务器。</span>
-            <Button size="sm" variant="outline" :disabled="!canWrite || savingTrusted" @click="mergeTrusted([cidr])">
+        <div
+          v-if="broadTrustedCidrs.length"
+          data-testid="reverse-proxy-broad-cidr-warning"
+          role="alert"
+          class="rounded-xl border border-amber-500/45 bg-amber-500/10 p-3 text-amber-900 dark:text-amber-200 leading-relaxed"
+        >
+          检测到白名单中包含宽泛内网网段（<strong class="font-mono break-all">{{ broadTrustedCidrs.join('、') }}</strong>）。建议收窄为实际反向代理服务器的具体单机地址（例如 Lucky 所在机器 <code class="rounded bg-[hsl(var(--background)/0.6)] px-1 font-mono">192.168.9.122/32</code>），防止外部访客伪造内网地址。
+        </div>
+        <div v-if="detectedProxyItems.length" class="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-amber-900 dark:text-amber-200">
+          <div
+            v-for="item in detectedProxyItems"
+            :key="(item.kind || 'legacy') + ':' + item.cidr"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-lg p-1.5"
+            :class="describeProxyDetectionItem(item, basicDeploymentState.proxy_detection?.source === 'playback_telemetry').tone === 'sky' ? 'bg-sky-500/10 text-sky-900 dark:text-sky-200' : ''"
+          >
+            <div class="min-w-0 flex-1 space-y-0.5">
+              <p class="font-medium break-all">{{ describeProxyDetectionItem(item, basicDeploymentState.proxy_detection?.source === 'playback_telemetry').title }}</p>
+              <p class="text-[11px] opacity-85 leading-relaxed">{{ describeProxyDetectionItem(item, basicDeploymentState.proxy_detection?.source === 'playback_telemetry').detail }}</p>
+            </div>
+            <Button
+              v-if="item.can_quick_trust"
+              size="sm"
+              variant="outline"
+              :disabled="!canWrite || savingTrusted"
+              @click="mergeTrusted([item.cidr])"
+            >
               一键信任并生效
             </Button>
           </div>
@@ -436,17 +461,13 @@ onMounted(() => {
             v-model="customTrustedInput"
             class="min-w-[min(12.5rem,100%)] flex-1"
             data-testid="reverse-proxy-trusted-input"
-            placeholder="输入单个 IP 或网段，如 192.168.1.2、172.17.0.0/16 或公网反代 IP（支持逗号分隔）"
+            placeholder="输入反向代理服务器的具体地址，如 192.168.9.122/32 或公网反代地址（支持逗号分隔）"
             :disabled="!canWrite || savingTrusted"
             @keyup.enter="addCustomTrustedProxies"
           />
           <Button size="sm" data-testid="reverse-proxy-trusted-add-btn"
             :disabled="!canWrite || savingTrusted || !customTrustedInput.trim()" @click="addCustomTrustedProxies">
             添加并生效
-          </Button>
-          <Button size="sm" variant="outline" data-testid="reverse-proxy-trusted-preset-lan-btn"
-            :disabled="!canWrite || savingTrusted" @click="applyLanTrustedPreset">
-            填入常见内网段
           </Button>
         </div>
         <div v-if="trustedProxies.length" class="flex flex-wrap items-center gap-2">
@@ -458,10 +479,9 @@ onMounted(() => {
           </span>
           <Button v-if="canWrite" size="sm" variant="ghost" :disabled="savingTrusted" @click="saveTrusted([])">清空全部</Button>
         </div>
-        <p v-else class="text-[hsl(var(--muted-foreground))]">当前白名单为空（仅直连客户端 IP 生效，不会采信前端反代转发的 X-Forwarded-For）</p>
+        <p v-else class="text-[hsl(var(--muted-foreground))]">当前白名单为空（仅直连客户端 IP 生效，不会采信前端反代转发的地址）</p>
         <p class="leading-relaxed text-[hsl(var(--muted-foreground))]">
-          支持填写单个 IP（自动补全 /32，如 192.168.1.2 或公网反代 IP）及 CIDR 网段（如 172.17.0.0/16）；为防伪造 IP，严禁填写 0.0.0.0/0。
-          优先填写反代 IP。「填入常见内网段」会立即信任三个内网段中的所有设备。
+          请只填写实际反向代理服务器的具体地址（例如 Lucky 所在机器 <code class="font-mono">192.168.9.122/32</code>），不要把整个内网网段全部加入，以免外部访客伪造内网地址。单个 IP 会自动补全 /32，严禁填写 0.0.0.0/0。
         </p>
       </div>
       <span v-else-if="loading" class="text-xs">正在读取白名单…</span>

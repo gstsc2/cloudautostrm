@@ -574,6 +574,8 @@ export function useRoutingWorkbenchState() {
       fields.set('drives', [...current.proxy.enabled_drives].sort().join(','))
       fields.set('streams', current.proxy.max_streams)
       fields.set('bandwidth', current.proxy.max_mbps)
+      fields.set('lan_exempt', current.proxy.lan_bandwidth_exempt ?? (current.environment === 'home_nas'))
+      fields.set('lan_exempt_cidrs', (current.lan_exempt_cidrs ?? []).map(s => s.trim()).filter(Boolean).join(','))
       fields.set('trusted', parseTrustedCidrsInput().join(','))
     }
     return fields

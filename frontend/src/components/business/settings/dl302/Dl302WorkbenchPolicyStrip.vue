@@ -70,6 +70,7 @@ const strategies = {
           <p v-if="!allowProxy">本机不转发视频，传到其他网盘时只用零流量秒传。</p>
           <button v-else-if="proxyBudgetError(deployment)" type="button" class="text-left text-[var(--ink-gold)]"
             @click="drawer = 'proxy'">{{ proxyBudgetError(deployment) }} 去调整 →</button>
+          <p v-else-if="deployment.proxy.max_streams === 0 && deployment.proxy.max_mbps === 0">本机零中转（仅 302 跳转，由边缘云负责中转）</p>
           <p v-else>已选 {{ deployment.proxy.enabled_drives.length }} 个网盘 · {{ deployment.proxy.max_streams }} 路 / {{ deployment.proxy.max_mbps }} Mbps</p>
         </section>
         <section class="policy">

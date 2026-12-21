@@ -41,9 +41,9 @@ import {
 import { useToast } from '@/composables/useToast'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import type {
-  EdgeGatewayNode,
+  EdgeGatewayNodeWithQuota,
   EdgeGatewayScope,
-  EdgeNodeUpdatePayload,
+  EdgeNodeUpdatePayloadWithQuota,
   EdgePairResult,
 } from '@/types/edgeGateway'
 
@@ -58,7 +58,7 @@ export type EdgeDialogMode =
 const props = defineProps<{
   open: boolean
   mode: EdgeDialogMode
-  node?: EdgeGatewayNode | null
+  node?: EdgeGatewayNodeWithQuota | null
   initialSecret?: { nodeId: string; nodeName: string; secret: string; rotated?: boolean } | null
 }>()
 
@@ -99,7 +99,7 @@ let handshakeTimer: ReturnType<typeof setInterval> | null = null
 let handshakeAbort: AbortController | null = null
 const prePairNodeIds = ref<Set<string>>(new Set())
 const handshakePolling = ref(false)
-const pairedNode = ref<EdgeGatewayNode | null>(null)
+const pairedNode = ref<EdgeGatewayNodeWithQuota | null>(null)
 const openlistPluginActive = ref(false)
 
 // Create / Edit state
@@ -112,10 +112,52 @@ const nodeForm = reactive({
   invalidate_webhook_url: '',
   allowed_drives: '',
   max_resolve_qps: 0,
+  max_proxy_mbps: '',
+  max_proxy_streams: '',
   enabled: true,
 })
 const showAdvancedGuardrails = ref(false)
 const rotateGraceSeconds = ref<number>(300)
+
+function formatQuotaField(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) return ''
+  return String(Math.floor(Number(value)))
+}
+
+function parseOptionalQuotaInt(raw: string): number | null | 'invalid' {
+  const s = String(raw ?? '').trim()
+  if (!s) return null
+  if (!/^\d+$/.test(s)) return 'invalid'
+  const n = Number(s)
+  return Number.isSafeInteger(n) ? n : 'invalid'
+}
+
+const showDisabledInheritedWarning = computed(
+  () =>
+    currentMode.value === 'edit' &&
+    props.node?.quota_source === 'disabled' &&
+    !nodeForm.max_proxy_mbps.trim() &&
+    !nodeForm.max_proxy_streams.trim(),
+)
+
+const nodeQuotaError = computed(() => {
+  if (nodeForm.scope !== 'stream_headers') return ''
+  const mbps = parseOptionalQuotaInt(nodeForm.max_proxy_mbps)
+  const streams = parseOptionalQuotaInt(nodeForm.max_proxy_streams)
+  if (mbps === 'invalid' || streams === 'invalid') {
+    return '中转带宽和路数请填写整数（留空表示继承默认）。'
+  }
+  if ((mbps === null) !== (streams === null)) {
+    return '中转带宽和路数需要同时填写（或同时留空继承默认）。'
+  }
+  if (mbps === null || streams === null) return ''
+  if (mbps < 0 || mbps > 10000) return '该节点中转带宽上限请填写 0 到 10000 的整数。'
+  if (streams < 0 || streams > 64) return '该节点最大同时中转路数请填写 0 到 64 的整数。'
+  if ((mbps === 0) !== (streams === 0)) {
+    return '开启该节点中转时，带宽和路数都要大于 0；如需暂停该节点中转，请将两项都填为 0。'
+  }
+  return ''
+})
 
 const DRIVE_WHITELIST_OPTIONS: Array<{ key: string; label: string }> = [
   { key: '115', label: '115' },
@@ -273,6 +315,8 @@ watch(
       nodeForm.invalidate_webhook_url = ''
       nodeForm.allowed_drives = ''
       nodeForm.max_resolve_qps = 0
+      nodeForm.max_proxy_mbps = ''
+      nodeForm.max_proxy_streams = ''
       nodeForm.enabled = true
       showAdvancedGuardrails.value = false
     } else if (nextMode === 'edit' && targetNode) {
@@ -284,6 +328,8 @@ watch(
       nodeForm.invalidate_webhook_url = targetNode.invalidate_webhook_url || ''
       nodeForm.allowed_drives = targetNode.allowed_drives || ''
       nodeForm.max_resolve_qps = Number(targetNode.max_resolve_qps || 0)
+      nodeForm.max_proxy_mbps = formatQuotaField(targetNode.max_proxy_mbps)
+      nodeForm.max_proxy_streams = formatQuotaField(targetNode.max_proxy_streams)
       nodeForm.enabled = Boolean(targetNode.enabled)
       showAdvancedGuardrails.value = Boolean(nodeForm.allowed_drives.trim() || nodeForm.max_resolve_qps > 0)
     } else if (nextMode === 'rotate_confirm') {
@@ -424,6 +470,10 @@ async function handleSaveNode() {
     toast.error('请输入节点名称')
     return
   }
+  if (nodeQuotaError.value) {
+    toast.error(nodeQuotaError.value)
+    return
+  }
 
   submitting.value = true
   try {
@@ -434,6 +484,8 @@ async function handleSaveNode() {
       const trimmedAdminUrl = nodeForm.admin_url.trim()
       const trimmedDrives = nodeForm.allowed_drives.trim()
       const qpsVal = Math.max(0, Math.min(10000, Math.floor(Number(nodeForm.max_resolve_qps || 0))))
+      const mbpsParsed = nodeForm.scope === 'stream_headers' ? parseOptionalQuotaInt(nodeForm.max_proxy_mbps) : null
+      const streamsParsed = nodeForm.scope === 'stream_headers' ? parseOptionalQuotaInt(nodeForm.max_proxy_streams) : null
       const created = await createEdgeNode({
         name: trimmedName,
         scope: nodeForm.scope,
@@ -443,6 +495,9 @@ async function handleSaveNode() {
         invalidate_webhook_url: trimmedWebhook ? trimmedWebhook : null,
         allowed_drives: trimmedDrives ? trimmedDrives : null,
         max_resolve_qps: qpsVal,
+        ...(nodeForm.scope === 'stream_headers' && mbpsParsed !== 'invalid' && streamsParsed !== 'invalid'
+          ? { max_proxy_mbps: mbpsParsed, max_proxy_streams: streamsParsed }
+          : {}),
         enabled: nodeForm.enabled,
       })
       displayedSecret.value = {
@@ -456,7 +511,7 @@ async function handleSaveNode() {
       emit('saved')
     } else if (currentMode.value === 'edit' && props.node) {
       // 严格保留未修改字段（仅发送发生变更的字段，避免误将未触碰字段覆盖为 null）
-      const payload: EdgeNodeUpdatePayload = {}
+      const payload: EdgeNodeUpdatePayloadWithQuota = {}
       if (trimmedName !== (props.node.name || '')) {
         payload.name = trimmedName
       }
@@ -492,6 +547,20 @@ async function handleSaveNode() {
       const prevQps = Number(props.node.max_resolve_qps || 0)
       if (nextQps !== prevQps) {
         payload.max_resolve_qps = nextQps
+      }
+      if (nodeForm.scope === 'stream_headers') {
+        const nextMbps = parseOptionalQuotaInt(nodeForm.max_proxy_mbps)
+        const nextStreams = parseOptionalQuotaInt(nodeForm.max_proxy_streams)
+        const prevMbps = props.node.max_proxy_mbps ?? null
+        const prevStreams = props.node.max_proxy_streams ?? null
+        if (
+          nextMbps !== 'invalid' &&
+          nextStreams !== 'invalid' &&
+          (nextMbps !== prevMbps || nextStreams !== prevStreams)
+        ) {
+          payload.max_proxy_mbps = nextMbps
+          payload.max_proxy_streams = nextStreams
+        }
       }
       if (nodeForm.enabled !== Boolean(props.node.enabled)) {
         payload.enabled = nodeForm.enabled
@@ -985,6 +1054,63 @@ async function handleConfirmDelete() {
                 </div>
               </div>
 
+              <!-- Per-node independent relay quota (only when stream_headers is selected) -->
+              <div
+                v-if="nodeForm.scope === 'stream_headers'"
+                data-testid="edge-node-quota-section"
+                class="space-y-3 rounded-xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--muted)/0.25)] p-3"
+              >
+                <div class="grid gap-3 sm:grid-cols-2">
+                  <div class="space-y-1">
+                    <label class="field-label mb-0">该节点中转带宽上限（Mbps）</label>
+                    <Input
+                      v-model="nodeForm.max_proxy_mbps"
+                      type="number"
+                      min="0"
+                      max="10000"
+                      data-testid="edge-node-max-proxy-mbps"
+                      placeholder="留空继承默认，填 0 暂停中转"
+                    />
+                    <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                      只管这台边缘服务器自己的带宽，按它的实际宽带直接填（如 200M 机器填 180），填 0 表示暂停该节点中转。
+                    </p>
+                  </div>
+                  <div class="space-y-1">
+                    <label class="field-label mb-0">该节点最大同时中转路数</label>
+                    <Input
+                      v-model="nodeForm.max_proxy_streams"
+                      type="number"
+                      min="0"
+                      max="64"
+                      data-testid="edge-node-max-proxy-streams"
+                      placeholder="留空继承默认，填 0 暂停中转"
+                    />
+                    <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                      该节点最多同时中转几部影片，所有节点路数合计不超过授权上限。
+                    </p>
+                  </div>
+                </div>
+                <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                  两项同时留空时，该节点会自动沿用主服务器的本机中转带宽与路数上限；如需单独限制，请同时填写两项。
+                </p>
+                <p
+                  v-if="showDisabledInheritedWarning"
+                  role="status"
+                  data-testid="edge-node-quota-disabled-warning"
+                  class="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
+                >
+                  主服务器当前本机中转上限为 0，留空会让该节点也暂停中转。如需让该节点独立中转，请同时填写带宽和路数（均大于 0）。
+                </p>
+                <p
+                  v-if="nodeQuotaError"
+                  role="alert"
+                  data-testid="edge-node-quota-error"
+                  class="text-[11px] font-medium text-amber-700 dark:text-amber-300"
+                >
+                  {{ nodeQuotaError }}
+                </p>
+              </div>
+
               <div class="space-y-1">
                 <label class="field-label mb-0">来源 IP 白名单（可选）</label>
                 <Input
@@ -1278,7 +1404,7 @@ async function handleConfirmDelete() {
               <Button variant="outline" size="sm" class="modal-btn rounded-xl" :disabled="submitting" @click="emit('close')">
                 取消
               </Button>
-              <Button size="sm" class="rounded-xl" :disabled="submitting" @click="handleSaveNode">
+              <Button size="sm" class="rounded-xl" :disabled="submitting || Boolean(nodeQuotaError)" @click="handleSaveNode">
                 <Loader2 v-if="submitting" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
                 {{ currentMode === 'create' ? '创建并生成密钥' : '保存修改' }}
               </Button>

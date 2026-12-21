@@ -13,7 +13,7 @@ from .routing_identity import merge_limits, min_positive
 from types import MappingProxyType
 from typing import Literal
 
-from pydantic import field_validator, BaseModel, ConfigDict, Field, PositiveInt, StrictBool
+from pydantic import field_validator, model_validator, BaseModel, ConfigDict, Field, PositiveInt, StrictBool
 
 Drive = Literal["115", "123pan", "cloud139", "cloud189", "guangya", "quark", "uc", "aliyun", "openlist", "xunlei", "baidu"]
 RouteStrategy = Literal["priority", "weighted_rr", "smart", "sticky_ip", "least_used"]
@@ -71,14 +71,44 @@ class Proxy(Contract):
     enabled_drives: list[Drive] = []
     max_mbps: int = Field(0, ge=0)
     max_streams: int = Field(0, ge=0)
+    lan_bandwidth_exempt: StrictBool = True
 
 
 class Deployment(Contract):
     environment: Environment = "cloud_vps"
     expected_viewers: PositiveInt = 1
     trusted_proxy_cidrs: list[str] = []
+    lan_exempt_cidrs: list[str] = Field(default_factory=list)
     verified_home_egress: StrictBool = False
     proxy: Proxy = Proxy()
+
+    @field_validator("lan_exempt_cidrs")
+    @classmethod
+    def _normalize_lan_exempt_cidrs(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for raw in value:
+            item = raw.strip()
+            if not item:
+                continue
+            net = ip_network(item, strict=False)
+            if not net.prefixlen:
+                raise ValueError("unbounded lan exempt cidr")
+            cidr = str(net)
+            if cidr not in normalized:
+                normalized.append(cidr)
+        return normalized
+
+    @model_validator(mode="after")
+    def _validate_deployment_proxy_bounds(self) -> "Deployment":
+        if self.environment == "cloud_vps" and (
+            self.proxy.enabled_drives or self.proxy.max_mbps or self.proxy.max_streams
+        ):
+            raise ValueError("media proxy forbidden")
+        if self.proxy.enabled_drives and ((self.proxy.max_mbps == 0) != (self.proxy.max_streams == 0)):
+            raise ValueError("both proxy budgets required")
+        if self.environment != "home_nas" and self.proxy.lan_bandwidth_exempt:
+            self.proxy = self.proxy.model_copy(update={"lan_bandwidth_exempt": False})
+        return self
 
 
 class DrivePack(Contract):
@@ -227,14 +257,18 @@ def compile_routing_policy_v2(policy: RoutingPolicyV2 | dict, *, account_auth: d
     for cidr in dep.trusted_proxy_cidrs:
         if not ip_network(cidr).prefixlen:
             raise ValueError("unbounded proxy trust")
+    for cidr in dep.lan_exempt_cidrs:
+        if not ip_network(cidr).prefixlen:
+            raise ValueError("unbounded lan exempt cidr")
     if dep.environment != "home_nas" and dep.verified_home_egress:
         raise ValueError("home verification outside home")
     if dep.environment == "cloud_vps" and (proxy.enabled_drives or proxy.max_mbps or proxy.max_streams):
         raise ValueError("media proxy forbidden")
-    if proxy.enabled_drives and not (proxy.max_mbps and proxy.max_streams):
+    if proxy.enabled_drives and ((proxy.max_mbps == 0) != (proxy.max_streams == 0)):
         raise ValueError("both proxy budgets required")
     drives = {k: _compile_drive(k, p.drive_packs.get(k, DrivePack())) for k in PROVIDER_CAPABILITIES}
     _validate_topology(p.account_topology)
+    can_local_proxy = dep.environment in {"cloud_vps_proxy", "home_nas"} and proxy.max_streams > 0 and proxy.max_mbps > 0
     effective = {}
     for a in p.account_topology:
         key = a.drive_type
@@ -242,8 +276,7 @@ def compile_routing_policy_v2(policy: RoutingPolicyV2 | dict, *, account_auth: d
         enabled = a.enabled and p.drive_packs.get(key, DrivePack()).enabled and all(
             layer is None or layer.get(a.account_id, False) for layer in (account_auth, runtime_state))
         effective[a.account_id] = EffectiveAccount(
-            enabled=enabled, proxy=enabled and dep.environment in {"cloud_vps_proxy", "home_nas"}
-            and key in proxy.enabled_drives,
+            enabled=enabled, proxy=enabled and can_local_proxy and key in proxy.enabled_drives,
             always_proxy=bool(a.always_proxy),
             max_egress=min_positive(cap.max_concurrent_egress_default, a.custom_max_egress),
             ip_history_min=effective_history_minutes(key, cap.recent_ip_history_min, a.custom_ip_history_min))

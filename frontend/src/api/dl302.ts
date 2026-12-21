@@ -1,5 +1,5 @@
 import { http } from '@/api/http'
-import type { PolicyPatch, RoutingAuthoritySource, RoutingOffloadMode, RoutingPolicyV2, RoutingWorkbenchV2, SavedOffloadMode } from '@/types/dl302'
+import type { DetectedProxyItem, PolicyPatch, RoutingAuthoritySource, RoutingOffloadMode, RoutingPolicyV2, RoutingWorkbenchV2, SavedOffloadMode } from '@/types/dl302'
 import type { DL302CASTask, DL302CASTaskItem, DL302CASTaskListResult, DL302CasGenerateResult, DL302Config, DL302StrmGenerateResult, DL302SupportedDriver, ProxyTarget, ReverseProxyStatus } from '@/types/dl302'
 
 export async function fetchDL302SupportedDrivers() {
@@ -1504,10 +1504,13 @@ export interface BasicDeploymentState {
   environment: 'home_nas' | 'cloud_vps' | 'cloud_vps_proxy'
   verified_home_egress: boolean
   trusted_proxy_cidrs: string[]
+  lan_bandwidth_exempt?: boolean
+  lan_exempt_cidrs?: string[]
   proxy: {
     enabled_drives: string[]
     max_streams: number
     max_mbps: number
+    lan_bandwidth_exempt?: boolean
   }
   saved_revision: number
   applied_go_revision: number
@@ -1518,6 +1521,7 @@ export interface BasicDeploymentState {
     requires_confirmation: boolean
     source?: string
     playback_suggested_cidrs?: string[]
+    detected_proxies?: DetectedProxyItem[]
   }
 }
 
@@ -1525,6 +1529,8 @@ export interface BasicDeploymentUpdatePayload {
   environment: 'home_nas' | 'cloud_vps' | 'cloud_vps_proxy'
   verified_home_egress?: boolean
   trusted_proxy_cidrs?: string[]
+  lan_bandwidth_exempt?: boolean
+  lan_exempt_cidrs?: string[]
   proxy_enabled_drives?: string[]
   proxy_max_streams?: number
   proxy_max_mbps?: number

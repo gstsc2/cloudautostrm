@@ -2,32 +2,42 @@
 import { computed } from 'vue'
 import { Button } from '@/components/ui/button'
 import type { RoutingWorkbenchV2 } from '@/types/dl302'
+import { describeProxyDetectionItem, normalizeProxyDetectionItems } from './proxyDetectionHelpers'
 
 const props = defineProps<{ state: RoutingWorkbenchV2; trusted: string[] }>()
 defineEmits<{ trust: [address: string] }>()
-const suggestions = computed(() => {
-  const d = props.state.proxy_detection
-  const out: string[] = []
-  const push = (cidr: string) => {
-    const clean = String(cidr || '').trim()
-    if (clean && !props.trusted.includes(clean) && !out.includes(clean)) out.push(clean)
-  }
-  if (d.requires_confirmation && d.egress_trust === 'ambiguous') push(d.suggested_cidr)
-  for (const cidr of d.playback_suggested_cidrs || []) push(cidr)
-  return out
-})
+
 const fromPlayback = computed(() => props.state.proxy_detection.source === 'playback_telemetry')
+const items = computed(() =>
+  normalizeProxyDetectionItems(props.state.proxy_detection, props.trusted).map((item) => ({
+    item,
+    copy: describeProxyDetectionItem(item, fromPlayback.value),
+  })),
+)
 </script>
 
 <template>
-  <aside v-if="suggestions.length" data-testid="proxy-detection" class="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/5 p-2.5 text-xs">
-    <div v-for="cidr in suggestions" :key="cidr" class="flex flex-wrap items-center justify-between gap-2">
-      <div class="min-w-0 space-y-0.5">
-        <p v-if="fromPlayback">最近播放时，反向代理服务器 <strong class="break-all">{{ cidr }}</strong> 转发了观看地址，网盘因地址限制拒绝了播放。</p>
-        <p v-else>以下反向代理服务器可能在转发观看地址： <strong class="break-all">{{ cidr }}</strong></p>
-        <p class="text-[11px] text-[hsl(var(--muted-foreground))]">只信任自己管理的反向代理服务器。确认并保存后，将按它提供的真实地址区分观众。</p>
+  <aside v-if="items.length" data-testid="proxy-detection" class="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/5 p-2.5 text-xs">
+    <div
+      v-for="{ item, copy } in items"
+      :key="(item.kind || 'legacy') + ':' + item.cidr"
+      :data-testid="'proxy-detection-item-' + (item.kind || 'legacy')"
+      class="flex flex-wrap items-center justify-between gap-2 rounded-lg p-1.5"
+      :class="copy.tone === 'sky' ? 'bg-sky-500/10 text-sky-900 dark:text-sky-200' : ''"
+    >
+      <div class="min-w-0 flex-1 space-y-0.5">
+        <p class="font-medium break-all">{{ copy.title }}</p>
+        <p class="text-[11px] leading-relaxed opacity-85">{{ copy.detail }}</p>
       </div>
-      <Button variant="outline" size="sm" @click="$emit('trust', cidr)">确认信任此反向代理</Button>
+      <Button
+        v-if="item.can_quick_trust && copy.buttonLabel"
+        variant="outline"
+        size="sm"
+        :data-testid="'proxy-detection-trust-' + item.cidr"
+        @click="$emit('trust', item.cidr)"
+      >
+        {{ copy.buttonLabel }}
+      </Button>
     </div>
   </aside>
 </template>

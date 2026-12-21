@@ -839,6 +839,10 @@ class TaskDramaLinksMixin:
         # 以首个成功的 tree 为载体，合并全部链接的结果，
         # 使下游（插件触发、通知、lsdir 定向刷新、联动同步、转存历史）拿到的是汇总结果
         merged = trees[0]
+        deferred = (not transfer_total and last_exc is None
+                    and all(getattr(t, "_dest_dir_deferred", None) is True for t in trees))
+        task_data["_savepath_deferred_missing"] = deferred
+        setattr(merged, "_dest_dir_deferred", deferred)
         setattr(merged, "_transfer_count", transfer_total)
         setattr(merged, "_changed_relative_dirs", changed_dirs)
         if history_entries:

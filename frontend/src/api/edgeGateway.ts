@@ -1,14 +1,14 @@
 import { http } from '@/api/http'
 import type {
   EdgeBatchToggleResult,
-  EdgeGatewayNode,
+  EdgeGatewayNodeWithQuota,
   EdgeInvalidateAllPayload,
   EdgeInvalidateAllResult,
-  EdgeNodeCreatePayload,
+  EdgeNodeCreatePayloadWithQuota,
   EdgeNodeCreateResult,
   EdgeNodeDeleteResult,
   EdgeNodeRotateSecretResult,
-  EdgeNodeUpdatePayload,
+  EdgeNodeUpdatePayloadWithQuota,
   EdgePairPayload,
   EdgePairResult,
   EdgeWebhookTestResult,
@@ -17,24 +17,24 @@ import type {
 const SILENT = { headers: { 'X-Silent-Toast': '1' } }
 
 function extractNodeList(
-  data: EdgeGatewayNode[] | { items?: EdgeGatewayNode[]; nodes?: EdgeGatewayNode[] } | null | undefined,
-): EdgeGatewayNode[] {
+  data: EdgeGatewayNodeWithQuota[] | { items?: EdgeGatewayNodeWithQuota[]; nodes?: EdgeGatewayNodeWithQuota[] } | null | undefined,
+): EdgeGatewayNodeWithQuota[] {
   if (Array.isArray(data)) return data
   if (data && Array.isArray(data.items)) return data.items
   if (data && Array.isArray(data.nodes)) return data.nodes
   return []
 }
 
-export async function fetchEdgeNodes(options?: { signal?: AbortSignal }): Promise<EdgeGatewayNode[]> {
-  const { data } = await http.get<EdgeGatewayNode[] | { items?: EdgeGatewayNode[]; nodes?: EdgeGatewayNode[] }>(
+export async function fetchEdgeNodes(options?: { signal?: AbortSignal }): Promise<EdgeGatewayNodeWithQuota[]> {
+  const { data } = await http.get<EdgeGatewayNodeWithQuota[] | { items?: EdgeGatewayNodeWithQuota[]; nodes?: EdgeGatewayNodeWithQuota[] }>(
     '/dl2/edge/nodes',
     { ...SILENT, signal: options?.signal },
   )
   return extractNodeList(data)
 }
 
-export async function fetchEdgeNode(nodeId: string): Promise<EdgeGatewayNode> {
-  const { data } = await http.get<EdgeGatewayNode>(`/dl2/edge/nodes/${encodeURIComponent(nodeId)}`, SILENT)
+export async function fetchEdgeNode(nodeId: string): Promise<EdgeGatewayNodeWithQuota> {
+  const { data } = await http.get<EdgeGatewayNodeWithQuota>(`/dl2/edge/nodes/${encodeURIComponent(nodeId)}`, SILENT)
   return data
 }
 
@@ -43,8 +43,8 @@ export async function createEdgePairing(payload: EdgePairPayload): Promise<EdgeP
   return data
 }
 
-export async function createEdgeNode(payload: EdgeNodeCreatePayload): Promise<EdgeNodeCreateResult> {
-  const { data } = await http.post<EdgeNodeCreateResult | { node: EdgeGatewayNode; node_secret: string }>(
+export async function createEdgeNode(payload: EdgeNodeCreatePayloadWithQuota): Promise<EdgeNodeCreateResult> {
+  const { data } = await http.post<EdgeNodeCreateResult | { node: EdgeGatewayNodeWithQuota; node_secret: string }>(
     '/dl2/edge/nodes',
     payload,
     SILENT,
@@ -58,8 +58,8 @@ export async function createEdgeNode(payload: EdgeNodeCreatePayload): Promise<Ed
   return data as EdgeNodeCreateResult
 }
 
-export async function updateEdgeNode(nodeId: string, payload: EdgeNodeUpdatePayload): Promise<EdgeGatewayNode> {
-  const { data } = await http.patch<EdgeGatewayNode>(
+export async function updateEdgeNode(nodeId: string, payload: EdgeNodeUpdatePayloadWithQuota): Promise<EdgeGatewayNodeWithQuota> {
+  const { data } = await http.patch<EdgeGatewayNodeWithQuota>(
     `/dl2/edge/nodes/${encodeURIComponent(nodeId)}`,
     payload,
     SILENT,

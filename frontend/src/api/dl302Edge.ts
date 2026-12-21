@@ -1,11 +1,14 @@
 import { http } from '@/api/http'
-import type { EdgeGatewayNode, EdgeHeartbeatMeta } from '@/types/edgeGateway'
+import type { EdgeGatewayNodeWithQuota, EdgeHeartbeatMeta, EdgeQuotaSource } from '@/types/edgeGateway'
 
-export interface EdgeFleetNode extends Pick<EdgeGatewayNode, 'name' | 'node_id' | 'group_name' | 'scope' | 'online_status' | 'enabled'> {
+export interface EdgeFleetNode extends Pick<EdgeGatewayNodeWithQuota, 'name' | 'node_id' | 'group_name' | 'scope' | 'online_status' | 'enabled'> {
   protocol: string
   runtime: string
   agent_version: string
   allocated_quota: { max_streams: number; max_mbps: number; lease_until: number }
+  effective_max_proxy_mbps?: number
+  effective_max_proxy_streams?: number
+  quota_source?: EdgeQuotaSource
   live_metrics: EdgeHeartbeatMeta & {
     bandwidth_utilization_pct: number
     is_bandwidth_saturated: boolean
@@ -36,7 +39,13 @@ export interface EdgeFleetDashboard {
     origin_fallback_total: number
     proxy_mbps_total: number
     redirect_estimated_mbps_total: number
-    global_proxy_budget: {
+    origin_proxy_mbps?: number
+    origin_proxy_streams?: number
+    edge_total_proxy_mbps?: number
+    edge_total_proxy_streams?: number
+    fleet_allocated_streams?: number
+    fleet_stream_cap?: number
+    global_proxy_budget?: {
       max_streams: number
       allocated_streams: number
       origin_reserved_streams: number
