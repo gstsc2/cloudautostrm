@@ -22,7 +22,9 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.services.notifications.display import display_label, display_message, post_skip_text
 from app.services.notifications.sender import send_runtime
+from app.services.notifications.task_notify import format_episode_ranges
 
 logger = logging.getLogger(__name__)
 
@@ -217,12 +219,53 @@ def _first_value(stats: dict[str, Any], keys: tuple[str, ...]) -> Any:
     return None
 
 
-def _post_line(step: str, result: Any) -> str | None:
+def _post_line(step: str, result: Any, *, compact: bool = False) -> str | None:
     if not isinstance(result, dict):
         return None
     label = dict(_POST_ROW_LABELS).get(step, step)
-    if result.get("skipped"):
-        return f"· {label}：跳过（{result['skipped']}）"
+    if skip := post_skip_text(result):
+        return f"· {label}：{skip}"
+    if compact:
+        if step == "notify":
+            return None
+        if "written" in result:
+            parts: list[str] = []
+            for name, key in (("写入", "written"), ("未变", "unchanged"), ("跳过", "skipped"), ("失败", "failed")):
+                val = int(result.get(key, 0) or 0)
+                if val > 0:
+                    parts.append(f"{name} {val}")
+            if not parts:
+                return None
+            return f"· {label}：{' / '.join(parts)}"
+        if "files" in result:
+            if not result.get("ok"):
+                return f"· {label}：未成功"
+            delta_parts: list[str] = []
+            for name, key in (("新增", "added"), ("更新", "updated"), ("清理", "removed")):
+                val = int(result.get(key, 0) or 0)
+                if val > 0:
+                    delta_parts.append(f"{name} {val}")
+            if delta_parts:
+                return f"· {label}：{' / '.join(delta_parts)}"
+            changed_dirs = result.get("changed_dirs")
+            if isinstance(changed_dirs, list) and changed_dirs:
+                return f"· {label}：已同步 {len(changed_dirs)} 个目录"
+            return f"· {label}：已同步"
+        if "success" in result and "failed" in result:
+            succ = int(result.get("success", 0) or 0)
+            fail = int(result.get("failed", 0) or 0)
+            parts = []
+            if succ > 0:
+                parts.append(f"成功 {succ}")
+            if fail > 0:
+                parts.append(f"失败 {fail}")
+            if not parts:
+                return None
+            return f"· {label}：{' / '.join(parts)}"
+        if "sent" in result:
+            sent_n = int(result.get("sent", 0) or 0)
+            return f"· {label}：已发送 {sent_n} 条" if sent_n > 0 else None
+        return f"· {label}：{'成功' if result.get('ok') else '未成功'}"
     if "written" in result:
         return (
             f"· {label}：写入 {result.get('written', 0)} / 未变 {result.get('unchanged', 0)} / "
@@ -237,6 +280,18 @@ def _post_line(step: str, result: Any) -> str | None:
     return f"· {label}：{'成功' if result.get('ok') else '未成功'}"
 
 
+def post_summary_lines(summary: dict[str, Any], *, compact: bool = False) -> list[str]:
+    """整理日志与推送正文共用同一组步骤摘要。"""
+    lines = []
+    for step, _ in _POST_ROW_LABELS:
+        result = summary.get(step)
+        if compact and isinstance(result, dict) and result.get("skipped") in ("no_applied_changes", "no_changed_dirs"):
+            continue
+        if line := _post_line(step, result, compact=compact):
+            lines.append(line)
+    return lines
+
+
 def build_message(
     task: Any = None,
     run: Any = None,
@@ -249,10 +304,10 @@ def build_message(
 
     mode = str(getattr(run, "mode", "") or "").strip() if run is not None else ""
     if mode:
-        lines.append(f"模式：{mode}")
+        lines.append(f"模式：{display_label(mode)}")
     status = str(getattr(run, "status", "") or "").strip() if run is not None else ""
     if status:
-        lines.append(f"状态：{status}")
+        lines.append(f"状态：{display_label(status)}")
 
     stats = _load_stats(run)
     if stats:
@@ -261,23 +316,21 @@ def build_message(
             value = _first_value(stats, keys)
             if value is None:
                 continue
-            parts.append(f"{label} {value}")
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0:
+                continue
+            parts.append(f"{label} {display_message(value)}")
         if parts:
             lines.append("统计：" + " / ".join(parts))
 
     if isinstance(post_summary, dict) and post_summary:
-        post_lines: list[str] = []
-        for step, _label in _POST_ROW_LABELS:
-            line = _post_line(step, post_summary.get(step))
-            if line:
-                post_lines.append(line)
+        post_lines = post_summary_lines(post_summary)
         if post_lines:
             lines.append("后处理：")
             lines.extend(post_lines)
 
     message = str(getattr(run, "message", "") or "").strip() if run is not None else ""
     if message:
-        lines.append(f"说明：{message}")
+        lines.append(f"说明：{display_message(message)}")
 
     return title, "\n".join(lines)
 
@@ -310,19 +363,12 @@ def _build_notify_render_ctx(
     first_item = applied_items[0] if applied_items else (items_list[0] if items_list else None)
     if len(works_map) == 1:
         title_year = next(iter(works_map.keys()))
-        eps = sorted(
-            {
-                (int(getattr(it, "season", 0) or 0), int(getattr(it, "episode", 0) or 0))
-                for it in applied_items
-                if getattr(it, "episode", None) is not None
-            }
+        eps = (
+            (int(getattr(it, "season", 0) or 0), int(it.episode))
+            for it in applied_items
+            if getattr(it, "episode", None) is not None
         )
-        if len(eps) == 1:
-            season_episode = f"S{eps[0][0]:02d}E{eps[0][1]:02d}"
-        elif len(eps) > 1 and eps[0][0] == eps[-1][0]:
-            season_episode = f"S{eps[0][0]:02d}E{eps[0][1]:02d}-E{eps[-1][1]:02d}"
-        else:
-            season_episode = ""
+        season_episode = format_episode_ranges(eps, style="se")
         works_summary = ""
     elif len(works_map) > 1:
         title_year = f"{task_name}（{len(works_map)} 部作品）"
@@ -351,15 +397,7 @@ def _build_notify_render_ctx(
             logger.debug("提取整理通知画质标签跳过: %s", exc)
             quality = ""
 
-    post_parts: list[str] = []
-    if isinstance(post_summary, dict):
-        for step_key, _lbl in _POST_ROW_LABELS:
-            step_val = post_summary.get(step_key)
-            if isinstance(step_val, dict) and step_val.get("skipped") in ("no_applied_changes", "no_changed_dirs"):
-                continue
-            ln = _post_line(step_key, step_val)
-            if ln:
-                post_parts.append(ln)
+    post_parts = post_summary_lines(post_summary, compact=True) if isinstance(post_summary, dict) else []
     err_names = [
         str(getattr(it, "origin_name", "") or getattr(it, "title", "") or "")
         for it in err_items[:3]
@@ -386,7 +424,7 @@ def _build_notify_render_ctx(
         "resource_term": quality,
         "storage_label": storage_label,
         "works_summary": works_summary,
-        "post_summary": "；".join(post_parts),
+        "post_summary": "\n".join(post_parts),
         "err_msg": err_msg,
         "status": run_status or "success",
         "applied": eff_applied,
@@ -501,7 +539,9 @@ def notify_run(
             log.append(f"通知失败：{exc}")
         return {"ok": False, "sent": 0, "title": title, "skipped": "error", "message": str(exc)}
 
-    sent = len(results) if isinstance(results, list) else 0
+    sent = sum(isinstance(r, dict) and r.get("ok") is True for r in results) if isinstance(results, list) else 0
+    if results and not sent:
+        return {"ok": False, "failed": 1, "sent": 0, "title": title, "message": "通知未送达"}
     if sent > 0 and is_issues_only and issue_fp:
         _record_scheduled_issue_notified(task, run, issue_fp)
     skipped = None if sent else "no_channel"
@@ -519,4 +559,4 @@ def notify_run(
     return out_res
 
 
-__all__ = ["TITLE_TEMPLATE", "build_message", "notify_run", "reset_issue_notify_cooldown"]
+__all__ = ["TITLE_TEMPLATE", "build_message", "notify_run", "post_summary_lines", "reset_issue_notify_cooldown"]

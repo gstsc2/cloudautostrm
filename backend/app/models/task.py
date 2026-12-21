@@ -10,6 +10,7 @@ from app.db.base import Base
 
 class Task(Base):
     __tablename__ = "tasks"
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     task_uid: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
@@ -28,6 +29,8 @@ class Task(Base):
     shareurl_ban: Mapped[str | None] = mapped_column(Text, nullable=True)
     shareurl_list_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     tmdb_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    episode_order_mode: Mapped[str] = mapped_column(String(24), nullable=False, server_default="aired")
+    tmdb_episode_group_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     tmdb_media_type: Mapped[str | None] = mapped_column(String(8), nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="1")
     addition_json: Mapped[str | None] = mapped_column(Text, nullable=True)

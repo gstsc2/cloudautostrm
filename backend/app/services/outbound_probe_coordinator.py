@@ -12,7 +12,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as futures_wait
+from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, ThreadPoolExecutor, wait as futures_wait
 from dataclasses import dataclass
 import logging
 import math
@@ -20,7 +20,7 @@ import threading
 import time
 from typing import Any, Callable, Sequence, TypeVar
 
-from app.core.net_safety import scrub_sensitive_text
+from app.core.net_safety import humanize_adapter_error, scrub_sensitive_text
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +30,7 @@ DEFAULT_MAX_WORKERS = 8
 DEFAULT_DOMAIN_LIMITS: dict[str, int] = {
     "tmdb": 4,
     "search_provider": 4,
+    "search_health": 4,
     "magnet_rss": 2,
     "share_preview": 4,
 }
@@ -40,6 +41,60 @@ MAX_FAILURE_COOLDOWN_SECONDS = 300.0
 MIN_RETRY_AFTER_SECONDS = 10.0
 MAX_RETRY_AFTER_SECONDS = 600.0
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 60.0
+
+_flight_local = threading.local()
+
+
+def current_flight_cancel_event() -> threading.Event | None:
+    """返回当前出网飞行任务绑定的共享取消事件（Single-Flight 场景下与单个短命调用方解耦）。"""
+    ev = getattr(_flight_local, "cancel_event", None)
+    return ev if isinstance(ev, threading.Event) else None
+
+
+class OutboundBusyError(TimeoutError):
+    """本机并发槽位或单飞等待超时（非上游故障，不记入熔断器，也不洗白熔断状态）。"""
+
+
+class NeutralProbeError(RuntimeError):
+    """非上游故障/非熔断结果（如本机预算耗尽、配置缺失、认证失败、探活 401/403）：
+    不记入熔断失败，但也严禁调用 record_success 洗白既有熔断状态。"""
+
+    def __init__(self, message: str = "", *, result: Any = None, error_class: str = "") -> None:
+        super().__init__(str(message or ""))
+        self.result = result
+        self.error_class = str(error_class or "")
+
+
+_RAW_STACK_MARKERS = (
+    "connectionpool(",
+    "max retries exceeded",
+    "caused by",
+    "://",
+    "traceback",
+    "sslerror",
+    "certificate verify failed",
+    "connecttimeout",
+    "readtimeout",
+    "proxyerror",
+    "newconnectionerror",
+    "remotedisconnected",
+    "getaddrinfo failed",
+)
+
+
+def _sanitize_probe_error(err: BaseException | str) -> str:
+    """US-P1-03: 协调器落存 last_error / cooldown_reason 前先将底层英文网络异常转为人话中文并脱敏。"""
+    raw = str(err or "").strip()
+    if not raw:
+        return ""
+    lower = raw.lower()
+    is_net_exc = isinstance(err, BaseException) and any(
+        (getattr(type(err), "__module__", "") or "").startswith(pfx)
+        for pfx in ("requests", "urllib3", "httpx", "telethon", "http.client", "ssl")
+    )
+    if is_net_exc or any(tok in lower for tok in _RAW_STACK_MARKERS):
+        return scrub_sensitive_text(humanize_adapter_error(err), max_len=240)
+    return scrub_sensitive_text(raw, max_len=240)
 
 
 class CircuitOpenError(RuntimeError):
@@ -66,6 +121,7 @@ class _SourceCircuitState:
     cooldown_reason: str = ""
     last_error: str = ""
     last_status_code: int | None = None
+    observation: dict[str, Any] | None = None
     total_calls: int = 0
     total_failures: int = 0
     fast_skips: int = 0
@@ -75,9 +131,34 @@ class _SourceCircuitState:
 @dataclass
 class _SingleFlightSlot:
     event: threading.Event
+    cancel_event: threading.Event
+    waiters: list[threading.Event | None]
     has_result: bool = False
     result: Any = None
     error: BaseException | None = None
+
+
+def _wait_single_flight_slot(
+    slot: _SingleFlightSlot,
+    *,
+    timeout_seconds: float | None,
+    cancel_event: threading.Event | None,
+) -> bool:
+    if cancel_event is None:
+        return slot.event.wait(timeout=timeout_seconds)
+    wait_deadline = (time.monotonic() + max(0.0, float(timeout_seconds))) if timeout_seconds is not None else None
+    while True:
+        if cancel_event.is_set():
+            raise CancelledError()
+        if wait_deadline is not None:
+            rem = wait_deadline - time.monotonic()
+            if rem <= 0.0:
+                return slot.event.is_set()
+            step = min(0.05, rem)
+        else:
+            step = 0.05
+        if slot.event.wait(timeout=step):
+            return True
 
 
 def _default_cooldown_for_source(source_key: str, cooldown_seconds: float | None = None) -> float:
@@ -114,12 +195,11 @@ class OutboundProbeCoordinator:
         domain_limits: dict[str, int] | None = None,
     ) -> None:
         self._max_workers = max(1, int(max_workers or DEFAULT_MAX_WORKERS))
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._executor_lock = threading.Lock()
-        self._executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
-            max_workers=self._max_workers,
-            thread_name_prefix="outbound-probe",
-        )
+        self._executor: ThreadPoolExecutor | None = None
+        self._domain_map_executors: dict[str, ThreadPoolExecutor] = {}
+        self._domain_flight_executors: dict[str, ThreadPoolExecutor] = {}
         limits = dict(DEFAULT_DOMAIN_LIMITS)
         if domain_limits:
             for k, v in domain_limits.items():
@@ -142,6 +222,35 @@ class OutboundProbeCoordinator:
                     thread_name_prefix="outbound-probe",
                 )
             return self._executor
+
+    def _get_domain_map_executor(self, domain: str) -> ThreadPoolExecutor:
+        dom = str(domain or "default").strip() or "default"
+        with self._lock:
+            lim = self._domain_limits.get(dom, 4)
+        workers = max(lim * 2, 8) if dom in {"search_provider", "search_health"} else max(lim, 2)
+        with self._executor_lock:
+            ex = self._domain_map_executors.get(dom)
+            if ex is None or getattr(ex, "_shutdown", False):
+                ex = ThreadPoolExecutor(
+                    max_workers=workers,
+                    thread_name_prefix=f"outbound-map-{dom[:12]}",
+                )
+                self._domain_map_executors[dom] = ex
+            return ex
+
+    def _get_domain_flight_executor(self, domain: str) -> ThreadPoolExecutor:
+        dom = str(domain or "default").strip() or "default"
+        with self._lock:
+            lim = self._domain_limits.get(dom, 4)
+        with self._executor_lock:
+            ex = self._domain_flight_executors.get(dom)
+            if ex is None or getattr(ex, "_shutdown", False):
+                ex = ThreadPoolExecutor(
+                    max_workers=max(1, lim),
+                    thread_name_prefix=f"outbound-sf-{dom[:12]}",
+                )
+                self._domain_flight_executors[dom] = ex
+            return ex
 
     def _get_domain_sem_locked(self, domain: str) -> tuple[str, threading.BoundedSemaphore]:
         dom = str(domain or "default").strip() or "default"
@@ -208,6 +317,34 @@ class OutboundProbeCoordinator:
             st = self._sources.get(source_key)
             if st is not None:
                 st.half_open_probe_in_flight = False
+                if st.open_until > time.monotonic():
+                    st.state = "open"
+
+    def _sanitize_observation(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return scrub_sensitive_text(value, max_len=300)
+        if isinstance(value, dict):
+            return {k: self._sanitize_observation(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._sanitize_observation(v) for v in value]
+        return value
+
+    def record_observation(self, key: str, detail: dict[str, Any], *, failed: bool, limit: int) -> None:
+        """原子发布已完成的订阅请求，独立限制订阅明细数量，不淘汰其他域。"""
+        safe_detail = self._sanitize_observation(dict(detail)) if isinstance(detail, dict) else {}
+        with self._lock:
+            st = self._get_source_locked(key)
+            st.total_calls += 1
+            st.observation = safe_detail
+            if failed:
+                self.record_failure(key, error=detail["last_reason"], status_code=detail["last_http_status"])
+            else:
+                self.record_success(key)
+                st.last_error = ""
+            observed = [s for s in self._sources.values() if s.observation]
+            if len(observed) > limit:
+                oldest = min(observed, key=lambda s: s.observation["last_attempt_at"])
+                self._sources.pop(oldest.source_key)
 
     def record_success(self, source_key: str) -> None:
         key = str(source_key or "unknown").strip() or "unknown"
@@ -231,7 +368,17 @@ class OutboundProbeCoordinator:
     ) -> None:
         key = str(source_key or "unknown").strip() or "unknown"
         now = time.monotonic()
-        err_text = scrub_sensitive_text(str(error or ""), max_len=300)
+        err_text = _sanitize_probe_error(str(error or ""))
+        if status_code is not None and int(status_code) in (400, 401, 403):
+            # 参数/鉴权/权限拒绝属于配置或请求侧问题，免计入网络熔断失败，也不洗白既有熔断状态
+            with self._lock:
+                st = self._get_source_locked(key)
+                self._refresh_expired_open_locked(st, now)
+                st.half_open_probe_in_flight = False
+                if err_text:
+                    st.last_error = err_text
+                st.last_status_code = int(status_code)
+            return
         eff_retry_after = retry_after_seconds
         if eff_retry_after is None and status_code == 429:
             eff_retry_after = DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS
@@ -301,7 +448,9 @@ class OutboundProbeCoordinator:
     def _source_status_locked(self, st: _SourceCircuitState, now: float) -> dict[str, Any]:
         self._refresh_expired_open_locked(st, now)
         rem_s = int(math.ceil(max(0.0, st.open_until - now))) if st.state == "open" and now < st.open_until else 0
+        safe_obs = self._sanitize_observation(st.observation or {})
         return {
+            **safe_obs,
             "source_key": st.source_key,
             "state": st.state,
             "consecutive_failures": st.consecutive_failures,
@@ -332,13 +481,16 @@ class OutboundProbeCoordinator:
                 }
             return self._source_status_locked(st, now)
 
-    def reset_source(self, source_key: str | None = None) -> None:
+    def reset_source(self, source_key: str | None = None, *, reason_contains: str | None = None) -> None:
         with self._lock:
             if source_key is None:
                 self._sources.clear()
                 return
             key = str(source_key or "").strip()
             if key:
+                state = self._sources.get(key)
+                if reason_contains and (not state or reason_contains not in state.cooldown_reason):
+                    return
                 self._sources.pop(key, None)
 
     def reset_all(self) -> None:
@@ -357,18 +509,56 @@ class OutboundProbeCoordinator:
         cooldown_seconds: float | None,
         failure_threshold: int,
         force_half_open: bool,
+        cancel_event: threading.Event | None = None,
+        deadline: float | None = None,
+        flight: _SingleFlightSlot | None = None,
     ) -> T:
+        def abandoned():
+            # A caller may have stopped waiting since the last 50 ms poll.
+            # Never charge its late failure to the provider. A second, live
+            # waiter still owns the result even if the leader has gone away.
+            if flight is not None:
+                with self._lock:
+                    if all(ev is not None and ev.is_set() for ev in flight.waiters):
+                        flight.cancel_event.set()
+            return cancel_event is not None and cancel_event.is_set()
+
         claimed_half_open = self._acquire_circuit_slot(source_key, force_half_open=force_half_open)
         settled = False
         try:
             with self._lock:
                 dom, sem = self._get_domain_sem_locked(domain)
-            sem.acquire()
+            if cancel_event is None and deadline is None:
+                sem.acquire()
+            else:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise CancelledError()
+                    step = 0.05
+                    if deadline is not None:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0.0:
+                            raise OutboundBusyError(f"并发槽位等待超时（{dom}/{source_key}）")
+                        step = min(step, rem)
+                    if sem.acquire(timeout=step):
+                        break
             with self._lock:
                 self._domain_active[dom] = self._domain_active.get(dom, 0) + 1
+            prev_cancel = getattr(_flight_local, "cancel_event", None)
+            _flight_local.cancel_event = cancel_event
             try:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise CancelledError()
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise OutboundBusyError(f"并发执行预算已到上限（{dom}/{source_key}）")
                 result = fn()
+                if abandoned():
+                    raise CancelledError()
+            except (CancelledError, NeutralProbeError, OutboundBusyError):
+                raise
             except BaseException as exc:
+                if abandoned():
+                    raise CancelledError() from exc
                 status_code = getattr(exc, "status_code", None)
                 retry_after = getattr(exc, "retry_after_seconds", None)
                 if retry_after is None:
@@ -380,7 +570,7 @@ class OutboundProbeCoordinator:
                             retry_after = None
                 self.record_failure(
                     source_key,
-                    error=str(exc),
+                    error=_sanitize_probe_error(exc),
                     status_code=int(status_code) if isinstance(status_code, int) else None,
                     retry_after_seconds=float(retry_after) if retry_after is not None else None,
                     cooldown_seconds=cooldown_seconds,
@@ -389,6 +579,7 @@ class OutboundProbeCoordinator:
                 settled = True
                 raise
             finally:
+                _flight_local.cancel_event = prev_cancel
                 with self._lock:
                     self._domain_active[dom] = max(0, self._domain_active.get(dom, 1) - 1)
                 sem.release()
@@ -412,13 +603,20 @@ class OutboundProbeCoordinator:
         cooldown_seconds: float | None = None,
         failure_threshold: int = 3,
         force_half_open: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> T:
         """执行带熔断器、Single-Flight 去重与分域并发限流的出网调用。"""
         dom = str(domain or "default").strip() or "default"
         src = str(source_key or "unknown").strip() or "unknown"
         req = str(request_key or "").strip()
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise CancelledError()
+        if timeout_seconds is not None and float(timeout_seconds) <= 0.0:
+            raise OutboundBusyError(f"调用预算已耗尽（{dom}/{src}）")
+
         if not (single_flight and req):
+            dl = (time.monotonic() + float(timeout_seconds)) if timeout_seconds is not None else None
             return self._run_with_domain_and_circuit(
                 domain=dom,
                 source_key=src,
@@ -426,6 +624,8 @@ class OutboundProbeCoordinator:
                 cooldown_seconds=cooldown_seconds,
                 failure_threshold=failure_threshold,
                 force_half_open=force_half_open,
+                cancel_event=cancel_event,
+                deadline=dl,
             )
 
         # 未强制半开且已处于熔断期时直接 <5ms 快速跳过，不占用 Single-Flight 槽位
@@ -444,42 +644,91 @@ class OutboundProbeCoordinator:
         is_leader = False
         with self._lock:
             slot = self._single_flight.get(sf_key)
-            if slot is None:
-                slot = _SingleFlightSlot(event=threading.Event())
+            if slot is None or slot.cancel_event.is_set():
+                slot = _SingleFlightSlot(event=threading.Event(), cancel_event=threading.Event(), waiters=[cancel_event])
                 self._single_flight[sf_key] = slot
                 is_leader = True
             else:
+                slot.waiters.append(cancel_event)
                 self._single_flight_hits += 1
 
-        if not is_leader:
-            wait_ok = slot.event.wait(timeout=timeout_seconds)
-            if not wait_ok:
-                raise TimeoutError(f"Single-Flight wait timeout for {dom}/{src}")
-            if slot.error is not None:
-                raise slot.error
-            return slot.result
+        if is_leader:
+            def _run_flight() -> None:
+                try:
+                    res = self._run_with_domain_and_circuit(
+                        domain=dom,
+                        source_key=src,
+                        fn=fn,
+                        cooldown_seconds=cooldown_seconds,
+                        failure_threshold=failure_threshold,
+                        force_half_open=force_half_open,
+                        cancel_event=slot.cancel_event, flight=slot,
+                    )
+                    slot.result = res
+                    slot.has_result = True
+                except BaseException as exc:
+                    with self._lock:
+                        if slot.error is None:
+                            slot.error = exc
+                finally:
+                    with self._lock:
+                        if self._single_flight.get(sf_key) is slot:
+                            self._single_flight.pop(sf_key, None)
+                    slot.event.set()
+
+            def _on_flight_done(done_fut: Future[Any]) -> None:
+                if slot.event.is_set():
+                    return
+                if done_fut.cancelled():
+                    exc_val: BaseException = CancelledError()
+                else:
+                    try:
+                        exc_val = done_fut.exception() or CancelledError()
+                    except BaseException as cb_exc:
+                        exc_val = cb_exc
+                with self._lock:
+                    if slot.error is None:
+                        slot.error = exc_val
+                    if self._single_flight.get(sf_key) is slot:
+                        self._single_flight.pop(sf_key, None)
+                slot.event.set()
+
+            if not slot.event.is_set():
+                try:
+                    fut = self._get_domain_flight_executor(dom).submit(_run_flight)
+                    fut.add_done_callback(_on_flight_done)
+                except BaseException as exc:
+                    with self._lock:
+                        if slot.error is None:
+                            slot.error = CancelledError() if slot.cancel_event.is_set() else exc
+                        final_err = slot.error
+                        slot.waiters.remove(cancel_event)
+                        if self._single_flight.get(sf_key) is slot:
+                            self._single_flight.pop(sf_key, None)
+                    slot.event.set()
+                    if final_err is not exc:
+                        raise final_err from exc
+                    raise
 
         try:
-            res = self._run_with_domain_and_circuit(
-                domain=dom,
-                source_key=src,
-                fn=fn,
-                cooldown_seconds=cooldown_seconds,
-                failure_threshold=failure_threshold,
-                force_half_open=force_half_open,
+            wait_ok = _wait_single_flight_slot(
+                slot,
+                timeout_seconds=timeout_seconds,
+                cancel_event=cancel_event,
             )
-            slot.result = res
-            slot.has_result = True
-            return res
-        except BaseException as exc:
-            slot.error = exc
-            raise
         finally:
             with self._lock:
-                cur = self._single_flight.get(sf_key)
-                if cur is slot:
-                    self._single_flight.pop(sf_key, None)
-            slot.event.set()
+                slot.waiters.remove(cancel_event)
+                if not slot.waiters and not slot.event.is_set():
+                    slot.cancel_event.set()
+                    if self._single_flight.get(sf_key) is slot:
+                        self._single_flight.pop(sf_key, None)
+
+        if not wait_ok:
+            raise OutboundBusyError(f"Single-Flight wait timeout for {dom}/{src}")
+        if slot.error is not None:
+            raise slot.error
+        return slot.result
 
     def submit(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> Future[T]:
         """向有界出网探测池提交异步任务（供 share_preview_batch 等有界并发编排复用）。"""
@@ -492,21 +741,29 @@ class OutboundProbeCoordinator:
         tasks: Sequence[tuple[str, Callable[[], Any]]],
         timeout_seconds: float | None = None,
         wrap_execute: bool = True,
+        cancel_event: threading.Event | None = None,
         force_half_open: bool = False,
+        soft_deadline_for_result: Callable[[Any], float | None] | None = None,
     ) -> list[tuple[int, Any, Exception | None]]:
         """在有界探测线程池内并发执行一组 (source_key, fn)，按输入下标保序返回 [(idx, res, exc), ...]。"""
         if not tasks:
             return []
-        ex = self._get_executor()
+        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+        ex = self._get_domain_map_executor(domain)
         fut_to_idx: dict[Future[Any], int] = {}
 
         def _invoke(src_key: str, task_fn: Callable[[], Any]) -> Any:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise OutboundBusyError("outbound probe deadline exceeded")
             if wrap_execute:
+                rem = max(0.0, deadline - time.monotonic()) if deadline is not None else None
                 return self.execute(
                     domain=domain,
                     source_key=src_key,
                     fn=task_fn,
                     single_flight=False,
+                    timeout_seconds=rem,
+                    cancel_event=cancel_event,
                     force_half_open=force_half_open,
                 )
             return task_fn()
@@ -516,31 +773,38 @@ class OutboundProbeCoordinator:
             fut_to_idx[fut] = idx
 
         pending = set(fut_to_idx.keys())
-        deadline = (time.monotonic() + float(timeout_seconds)) if (timeout_seconds is not None and float(timeout_seconds) > 0) else None
-        results: dict[int, tuple[int, Any, Exception | None]] = {}
-
+        soft_deadline = None
         while pending:
-            wait_step: float | None = None
-            if deadline is not None:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    break
-                wait_step = rem
-            done_set, pending = futures_wait(pending, timeout=wait_step, return_when=FIRST_COMPLETED)
-            for fut in done_set:
-                idx = fut_to_idx[fut]
-                try:
-                    val = fut.result()
-                    results[idx] = (idx, val, None)
-                except Exception as exc:
-                    results[idx] = (idx, None, exc)
-            if deadline is not None and time.monotonic() >= deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                for fut in pending:
+                    fut.cancel()
+                raise CancelledError()
+            stop = soft_deadline if soft_deadline is not None else deadline
+            remaining = None if stop is None else stop - time.monotonic()
+            if remaining is not None and remaining <= 0:
                 break
-
-        for fut in pending:
-            idx = fut_to_idx[fut]
-            fut.cancel()
-            results[idx] = (idx, None, TimeoutError(f"outbound probe timeout after {timeout_seconds}s"))
+            if cancel_event is not None:
+                remaining = min(0.05, remaining) if remaining is not None else 0.05
+            done, pending = futures_wait(pending, timeout=remaining, return_when=FIRST_COMPLETED)
+            if soft_deadline_for_result and soft_deadline is None and pending:
+                for fut in done:
+                    if not fut.cancelled() and fut.exception() is None:
+                        proposed = soft_deadline_for_result(fut.result())
+                        if proposed is not None and (deadline is None or proposed < deadline):
+                            soft_deadline = proposed
+                            break
+        results = {}
+        for fut, idx in fut_to_idx.items():
+            if not fut.done():
+                fut.cancel()
+                error = (NeutralProbeError("已先返回可用结果", error_class="Busy") if soft_deadline is not None
+                         else TimeoutError(f"outbound probe timeout after {timeout_seconds}s"))
+                results[idx] = (idx, None, error)
+                continue
+            try:
+                results[idx] = (idx, fut.result(), None)
+            except Exception as exc:
+                results[idx] = (idx, None, exc)
 
         return [results[i] for i in range(len(tasks))]
 
@@ -568,10 +832,25 @@ class OutboundProbeCoordinator:
             }
 
     def shutdown(self, *, wait: bool = False) -> None:
+        with self._lock:
+            pending_slots = list(self._single_flight.values())
+            self._single_flight.clear()
+            for slot in pending_slots:
+                slot.cancel_event.set()
+                if not slot.event.is_set():
+                    if slot.error is None:
+                        slot.error = CancelledError()
+                    slot.event.set()
         with self._executor_lock:
-            ex = self._executor
-            self._executor = None
-        if ex is not None:
+            executors: list[ThreadPoolExecutor] = []
+            executors.extend(self._domain_flight_executors.values())
+            self._domain_flight_executors.clear()
+            executors.extend(self._domain_map_executors.values())
+            self._domain_map_executors.clear()
+            if self._executor is not None:
+                executors.append(self._executor)
+                self._executor = None
+        for ex in executors:
             try:
                 ex.shutdown(wait=wait, cancel_futures=True)
             except Exception as exc:

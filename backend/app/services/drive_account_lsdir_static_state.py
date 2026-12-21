@@ -42,13 +42,13 @@ def resolve_drive_account_lsdir_refresh_state_dir() -> str:
 
 def ensure_drive_account_lsdir_static_state_dir() -> str:
     path = resolve_drive_account_lsdir_static_state_dir()
-    os.makedirs(path, exist_ok=True)
+    os.makedirs(path, exist_ok=True)  # media-fs-perm: allowed-private-data
     return path
 
 
 def ensure_drive_account_lsdir_scan_state_dir() -> str:
     path = resolve_drive_account_lsdir_scan_state_dir()
-    os.makedirs(path, exist_ok=True)
+    os.makedirs(path, exist_ok=True)  # media-fs-perm: allowed-private-data
     return path
 
 
@@ -77,17 +77,26 @@ def _load_state(path: str) -> dict[str, Any] | None:
 
 
 def load_static_scan_state(account_id: int, drive_type: str) -> dict[str, Any] | None:
-    return _load_state(build_drive_account_lsdir_static_state_path(account_id, drive_type))
+    return load_scan_state_readonly(account_id, drive_type, static=True)
 
 
 def load_lsdir_scan_state(account_id: int, drive_type: str) -> dict[str, Any] | None:
-    return _load_state(build_drive_account_lsdir_scan_state_path(account_id, drive_type))
+    return load_scan_state_readonly(account_id, drive_type)
+
+
+def load_scan_state_readonly(account_id: int, drive_type: str, *, static: bool = False) -> dict[str, Any] | None:
+    """Resolve only. The write-side path builders create the parent directory."""
+    drive = str(drive_type or "").strip().lower() or "unknown"
+    if not all(ch.isalnum() or ch in "-_" for ch in drive):
+        return None
+    root = resolve_drive_account_lsdir_static_state_dir if static else resolve_drive_account_lsdir_scan_state_dir
+    return _load_state(os.path.join(root(), f"account_{int(account_id)}_{drive}.json"))
 
 
 def _write_state(path: str, payload: dict[str, Any]) -> dict[str, Any]:
     tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
+        with open(tmp_path, "w", encoding="utf-8") as fh:  # media-fs-perm: allowed-private-data
             json.dump(payload, fh, ensure_ascii=False, indent=2)
         os.replace(tmp_path, path)
     except Exception:
@@ -454,6 +463,7 @@ def save_lsdir_scan_checkpoint(
     scanned_dirs: int,
     cached_items: int,
     failed_dirs: int = 0,
+    resume_partial: bool | None = None,
 ) -> dict[str, Any]:
     """D-26: 原子落盘扫盘断点；超过 10,000 条 visited_keys 自动分片存储并记录 visited_total 与 truncated 标记。"""
     existing = load_lsdir_scan_state(account_id, drive_type) or {}
@@ -470,6 +480,10 @@ def save_lsdir_scan_checkpoint(
         and str(existing.get("signature") or "").strip() == str(signature or "").strip()
     )
     prev_cp = existing.get("checkpoint") if (same_scan and isinstance(existing.get("checkpoint"), dict)) else {}
+    # Older callers can save directly after a failed wave without passing ScanStats.
+    if resume_partial is None and prev_cp:
+        restored = load_lsdir_scan_checkpoint(account_id, drive_type, base_path=base_path, signature=signature)
+        resume_partial = bool(restored and restored.get("resume_partial"))
     prev_visited_shards = set(prev_cp.get("visited_shards") or []) if isinstance(prev_cp.get("visited_shards"), list) else set()
     prev_shard_hashes = (
         prev_cp.get("visited_shard_hashes")
@@ -505,7 +519,7 @@ def save_lsdir_scan_checkpoint(
                 shard_names.append(fname)
                 continue
             tmp_shard = f"{shard_path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
-            with open(tmp_shard, "w", encoding="utf-8") as sfh:
+            with open(tmp_shard, "w", encoding="utf-8") as sfh:  # media-fs-perm: allowed-private-data
                 sfh.write(chunk_json)
             os.replace(tmp_shard, shard_path)
             shard_names.append(fname)
@@ -530,7 +544,7 @@ def save_lsdir_scan_checkpoint(
             q_path = os.path.join(state_dir, q_fname)
             q_chunk = list(effective_queue[idx : idx + _CHECKPOINT_QUEUE_SHARD_SIZE])
             tmp_q = f"{q_path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
-            with open(tmp_q, "w", encoding="utf-8") as qfh:
+            with open(tmp_q, "w", encoding="utf-8") as qfh:  # media-fs-perm: allowed-private-data
                 json.dump(q_chunk, qfh, ensure_ascii=False)
             os.replace(tmp_q, q_path)
             queue_shard_names.append(q_fname)
@@ -543,7 +557,8 @@ def save_lsdir_scan_checkpoint(
         "failed_dirs": int(failed_dirs or 0),
         "visited_total": visited_total,
         "queue_total": queue_total,
-        "truncated": bool(truncated or queue_truncated),
+        "truncated": bool(truncated or queue_truncated or prev_cp.get("truncated")),
+        "resume_partial": bool(resume_partial or prev_cp.get("resume_partial") or prev_cp.get("truncated")),
         "visited_shards": shard_names,
         "visited_shard_hashes": shard_hashes,
         "queue_shards": queue_shard_names,
@@ -645,6 +660,7 @@ def load_lsdir_scan_checkpoint(
     else:
         cp["truncated"] = bool(cp.get("truncated", False))
         cp["missing_visited_count"] = 0
+    cp["resume_partial"] = bool(cp.get("resume_partial") or cp["truncated"])
     return cp
 
 

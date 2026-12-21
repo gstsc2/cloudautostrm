@@ -56,6 +56,18 @@ describe('copyToClipboard (v3.2.0 WP-3 LAN HTTP fallback)', () => {
     expect(removeChild).toHaveBeenCalledWith(fakeTextarea)
   })
 
+  it('局域网复制授权链接时只写入剪贴板，复制结束后移除监听', async () => {
+    Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true })
+    const doc = new EventTarget()
+    const setData = vi.fn()
+    const copy = () => doc.dispatchEvent(Object.assign(new Event('copy'), { clipboardData: { setData } }))
+    ;(globalThis as any).document = Object.assign(doc, { execCommand: vi.fn(copy) })
+    expect(await copyToClipboard('private-link', { sensitive: true })).toBe(true)
+    expect(document.execCommand).toHaveBeenCalledWith('copy')
+    copy()
+    expect(setData).toHaveBeenCalledExactlyOnceWith('text/plain', 'private-link')
+  })
+
   it('falls back when navigator.clipboard.writeText rejects', async () => {
     const writeText = vi.fn().mockRejectedValue(new Error('NotAllowedError'))
     Object.defineProperty(globalThis, 'navigator', {

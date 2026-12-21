@@ -25,7 +25,8 @@ import uuid
 
 from sqlalchemy.orm import Session
 
-from app.db.session import isolated_short_session, sqlite_session_holds_write_lock
+from app.db.session import after_session_commit, isolated_short_session, sqlite_session_holds_write_lock, worker_read_session
+from app.services.media_parser import is_no_vote_collection_dir, parse_media_path
 from app.services.media_parser._dirty_dict import DIRTY_CJK_NOISE_TOKENS
 from app.services.media_parser.info_path import is_structural_or_library_dir, parse_dir_title
 from app.services.media_parser.normalizers import (
@@ -55,6 +56,10 @@ _RE_EP_OR_DATE_RESIDUE = re.compile(
     re.I,
 )
 _RE_PURE_SEASON_KEY = re.compile(r"^(?:season\d{1,2}|s\d{1,2}|第[0-9一二两三四五六七八九十百]{1,4}季)$", re.I)
+_RE_GENERIC_SHARE_OR_COLLECTION_DIR = re.compile(
+    r"(?:的分享|分享目录|资源合集|作品合集|合集|整理目录|下载目录|网盘资源|网盘分享)$",
+    re.I,
+)
 
 _GENERIC_BLACKLIST: frozenset[str] = (
     STOP_ROOT_DIRS
@@ -102,16 +107,118 @@ def _strip_trailing_season(text: str) -> str:
     return s
 
 
+def _is_generic_share_or_collection_name(raw_name: str) -> bool:
+    s = str(raw_name or "").strip()
+    if not s:
+        return True
+    if is_structural_or_library_dir(s) or is_no_vote_collection_dir(s):
+        return True
+    if _RE_GENERIC_SHARE_OR_COLLECTION_DIR.search(s):
+        return True
+    return False
+
+
+def build_safe_tmdb_bind_pattern(raw_pat: str) -> str:
+    """将用户/自动沉淀的识别词转为安全正则（纯 ASCII 自动包单词边界防 EVA 误锁 Geneva）。"""
+    clean = str(raw_pat or "").strip()
+    if not clean:
+        return ""
+    escaped = re.escape(clean)
+    return f"(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])" if clean.isascii() else escaped
+
+
+def derive_safe_identify_word_pattern(
+    raw_pat: str | None,
+    *,
+    file_name: str = "",
+    origin_path: str = "",
+) -> str:
+    """推导安全的全局识别词原始词干：显式填写直接采用；留空时仅允许非泛化片名/非泛化父目录，严禁把 Season 2/分享目录写进全局规则。"""
+    explicit = str(raw_pat or "").strip()
+    if explicit:
+        return explicit
+    candidates: list[str] = []
+    if file_name:
+        parsed_fn = parse_media_path(str(file_name), parent_dir="", treat_as_path=False)
+        if parsed_fn.clean_title:
+            candidates.append(str(parsed_fn.clean_title).strip())
+        stem = strip_known_media_ext(os.path.basename(str(file_name))).strip()
+        if stem:
+            candidates.append(stem)
+    if origin_path:
+        segs = [s.strip() for s in str(origin_path).replace("\\", "/").strip("/").split("/") if s.strip()]
+        if len(segs) >= 2:
+            parent_leaf = segs[-2]
+            if not _is_generic_share_or_collection_name(parent_leaf):
+                candidates.append(parent_leaf)
+    for cand in candidates:
+        if _is_generic_share_or_collection_name(cand):
+            continue
+        ok, _k = can_learn_alias_key(cand)
+        if ok:
+            return cand
+    return ""
+
+
+def upsert_global_tmdb_bind_word(
+    db: Session,
+    *,
+    raw_pat: str,
+    tmdb_id: int,
+    media_type: str = "tv",
+    season: int | None = None,
+    episode_group_id: str | None = None,
+    note: str = "",
+) -> str | None:
+    """写入或更新全局 `tmdb_bind` 识别词（同 pattern 异 tmdb_id 原地更新，严禁静默跳过旧错绑）。"""
+    pattern = build_safe_tmdb_bind_pattern(raw_pat)
+    if not pattern or int(tmdb_id or 0) <= 0:
+        return None
+    existing = identify_words.get_global_identify_words(db)
+    eff_mt = media_type if media_type in ("movie", "tv", "auto") else "tv"
+    new_rule: dict[str, Any] = {
+        "enabled": True,
+        "rule_type": "tmdb_bind",
+        "pattern": pattern,
+        "replacement": "",
+        "tmdb_id": int(tmdb_id),
+        "media_type": eff_mt,
+        "season": int(season) if (season is not None and eff_mt != "movie") else None,
+        "episode_offset": 0,
+        "note": note or f"沉淀→TMDB:{int(tmdb_id)}",
+    }
+    if episode_group_id is not None:
+        new_rule["episode_group_id"] = episode_group_id
+
+    updated = False
+    for idx, r in enumerate(existing):
+        if r.get("rule_type") == "tmdb_bind" and str(r.get("pattern") or "") == pattern:
+            same_mt = str(r.get("media_type") or "tv") == eff_mt or eff_mt == "auto" or str(r.get("media_type") or "") == "auto"
+            if same_mt:
+                merged = dict(r)
+                merged.update(new_rule)
+                existing[idx] = merged
+                updated = True
+                break
+    if not updated:
+        existing.append(new_rule)
+    identify_words.save_global_identify_words(db, existing)
+    return pattern
+
+
 def can_learn_alias_key(
     raw_alias: str,
     *,
     canonical_titles: Iterable[str] = (),
 ) -> tuple[bool, str]:
-    """铁闸 ② ([P1-4])：校验词干是否合法可沉淀，返回 `(ok, normalized_key)`。"""
-    cleaned = _strip_trailing_season(strip_collection_dir_suffix(strip_known_media_ext(str(raw_alias or "").strip())))
+    """铁闸 ② ([P1-4] + F-05)：校验词干是否合法可沉淀，返回 `(ok, normalized_key)`。"""
+    raw_clean = str(raw_alias or "").strip()
+    if not raw_clean or _is_generic_share_or_collection_name(raw_clean):
+        return False, ""
+    cleaned = _strip_trailing_season(strip_collection_dir_suffix(strip_known_media_ext(raw_clean)))
     if not cleaned:
         return False, ""
-    if is_structural_or_library_dir(cleaned):
+    if _is_generic_share_or_collection_name(cleaned):
         return False, ""
     key = normalize_title_key(cleaned)
     if not key or key.isdigit():
@@ -250,12 +357,15 @@ def _rebuild_index(store: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
 
 def _get_or_load_cache(db: Session) -> tuple[str, dict[str, Any]]:
     eid = identify_cache._resolve_engine_id(db)
-    with _CACHE_LOCK:
-        entry = _ENGINE_CACHES.get(eid)
-        if entry is not None:
-            return eid, entry
+    transactional = sqlite_session_holds_write_lock(db) or db.in_nested_transaction()
+    if not transactional:
+        with _CACHE_LOCK:
+            entry = _ENGINE_CACHES.get(eid)
+            if entry is not None:
+                return eid, entry
     try:
-        raw = read_config_raw(db, LEARNED_TITLE_ALIASES_KEY)
+        with worker_read_session(db) as reader:
+            raw = read_config_raw(reader, LEARNED_TITLE_ALIASES_KEY)
     except Exception as exc:
         logger.debug("read learned_title_aliases failed: %s", exc)
         raw = None
@@ -268,18 +378,27 @@ def _get_or_load_cache(db: Session) -> tuple[str, dict[str, Any]]:
         "last_flush": time.monotonic(),
         "flushing": False,
     }
+    if transactional:
+        # 事务内可读到刚修改的别名，只供当前会话使用。
+        return eid, new_entry
     with _CACHE_LOCK:
         return eid, _ENGINE_CACHES.setdefault(eid, new_entry)
 
 
 def _persist_store(db: Session, store: dict[str, Any], *, commit_on_isolated: bool = True) -> None:
     eid = identify_cache._resolve_engine_id(db)
-    if sqlite_session_holds_write_lock(db):
+    if sqlite_session_holds_write_lock(db) or db.in_nested_transaction():
         with db.begin_nested():
             write_config_raw(db, LEARNED_TITLE_ALIASES_KEY, store, commit=False)
-    else:
-        with isolated_short_session(db) as wdb:
-            write_config_raw(wdb, LEARNED_TITLE_ALIASES_KEY, store, commit=commit_on_isolated)
+
+        def invalidate_engine():
+            with _CACHE_LOCK:
+                _ENGINE_CACHES.pop(eid, None)
+
+        after_session_commit(db, invalidate_engine)
+        return
+    with isolated_short_session(db) as wdb:
+        write_config_raw(wdb, LEARNED_TITLE_ALIASES_KEY, store, commit=commit_on_isolated)
     with _CACHE_LOCK:
         _ENGINE_CACHES[eid] = {
             "store": store,
@@ -327,27 +446,45 @@ def extract_alias_candidates(
     parent_dir: str = "",
     directory_title: str = "",
     parsed_title: str = "",
+    allow_parent_dir_when_file_titled: bool = True,
 ) -> list[tuple[str, str]]:
-    """提取按优先级排序的 `(raw_alias, alias_key)` 候选（先剥离目录尾 Season xx/Sxx/第x季）。"""
+    """提取按优先级排序的 `(raw_alias, alias_key)` 候选：
+    F-05: 文件名解析片名 `parsed_title` 优先级严格高于父目录 `segs[-1]`；严禁提取祖父目录 `segs[-2]` 防合集目录污染。
+    """
     raws: list[str] = []
-    if parent_dir:
-        homo = extract_homophone_dir_hint(parent_dir, skip_names=STOP_ROOT_DIRS)
-        if homo:
-            raws.append(homo)
-        segs = [s.strip() for s in str(parent_dir).replace("\\", "/").split("/") if s.strip()]
-        for seg in reversed(segs[-2:]):
-            stripped_seg = _strip_trailing_season(seg)
-            if stripped_seg:
-                raws.append(stripped_seg)
-                dt = parse_dir_title(stripped_seg)
-                if dt and dt != stripped_seg:
-                    raws.append(dt)
-    if directory_title:
-        raws.append(_strip_trailing_season(directory_title))
-    if parsed_title:
-        raws.append(_strip_trailing_season(parsed_title))
-    elif file_name:
+    fn_clean = ""
+    if file_name:
+        parsed_fn = parse_media_path(str(file_name), parent_dir="", treat_as_path=False)
+        fn_clean = _strip_trailing_season(str(parsed_fn.clean_title or "").strip())
+    pt_clean = _strip_trailing_season(str(parsed_title or "").strip())
+
+    # 1. 文件名自身解析出的片名最高优先（绝不让混放/分享父目录名抢占别名）
+    if pt_clean:
+        raws.append(pt_clean)
+    if fn_clean and fn_clean != pt_clean:
+        raws.append(fn_clean)
+    if not pt_clean and not fn_clean and file_name:
         raws.append(_strip_trailing_season(strip_known_media_ext(os.path.basename(str(file_name)))))
+
+    # 2. 仅允许直接父目录 segs[-1]（严禁祖父目录 segs[-2]）及谐音目录提示
+    has_independent_file_title = bool(fn_clean)
+    if allow_parent_dir_when_file_titled or not has_independent_file_title:
+        if parent_dir:
+            homo = extract_homophone_dir_hint(parent_dir, skip_names=STOP_ROOT_DIRS)
+            if homo and not _is_generic_share_or_collection_name(homo):
+                raws.append(homo)
+            segs = [s.strip() for s in str(parent_dir).replace("\\", "/").split("/") if s.strip()]
+            if segs:
+                leaf = segs[-1]
+                if not _is_generic_share_or_collection_name(leaf):
+                    stripped_seg = _strip_trailing_season(leaf)
+                    if stripped_seg and not _is_generic_share_or_collection_name(stripped_seg):
+                        raws.append(stripped_seg)
+                        dt = parse_dir_title(stripped_seg)
+                        if dt and dt != stripped_seg and not _is_generic_share_or_collection_name(dt):
+                            raws.append(dt)
+        if directory_title and not _is_generic_share_or_collection_name(directory_title):
+            raws.append(_strip_trailing_season(directory_title))
 
     out: list[tuple[str, str]] = []
     seen_keys: set[str] = set()
@@ -546,7 +683,11 @@ def maybe_learn_alias_from_result(
     canonical = [title, str(getattr(result, "alt_title", "") or "").strip()]
     parsed_title = str(getattr(parse_obj, "title", "") or "").strip() if parse_obj is not None else ""
     cands = extract_alias_candidates(
-        file_name=file_name, parent_dir=parent_dir, directory_title=directory_title, parsed_title=parsed_title
+        file_name=file_name,
+        parent_dir=parent_dir,
+        directory_title=directory_title,
+        parsed_title=parsed_title,
+        allow_parent_dir_when_file_titled=False,
     )
     for raw_alias, _k in cands:
         ok, key = can_learn_alias_key(raw_alias, canonical_titles=canonical)
@@ -570,7 +711,11 @@ def learn_alias_from_user_approval(
     """用户在 STRM 刮削 AI 预览勾选确认应用后沉淀作品别名。"""
     if media_type not in ("movie", "tv") or int(tmdb_id or 0) <= 0:
         return False
-    cands = extract_alias_candidates(file_name=file_name, parent_dir=parent_dir)
+    cands = extract_alias_candidates(
+        file_name=file_name,
+        parent_dir=parent_dir,
+        allow_parent_dir_when_file_titled=False,
+    )
     for raw_alias, _k in cands:
         ok, key = can_learn_alias_key(raw_alias, canonical_titles=[title])
         if ok:
@@ -685,10 +830,24 @@ def unblock_learned_alias_key(db: Session, *, alias_key: str) -> dict[str, Any]:
 def clear_all_learned_aliases(db: Session, *, clear_blocked: bool = False) -> dict[str, Any]:
     _eid, cache_entry = _get_or_load_cache(db)
     store = json.loads(json.dumps(cache_entry["store"], ensure_ascii=False))
+    old_items = list(store.get("items") or [])
     store["items"] = []
     if clear_blocked:
         store["blocked_keys"] = []
     _persist_store(db, store)
+    # GLM 5.4 P0-1: 清空全部别名时必须同步清除 DB identify_cache 行，防重启/淘汰后回填旧毒化结果
+    affected_tids = {str(it.get("tmdb_id") or "").strip() for it in old_items if it.get("tmdb_id")}
+    affected_titles: list[str] = []
+    for it in old_items:
+        for field_name in ("raw_alias", "title"):
+            val = str(it.get(field_name) or "").strip()
+            if val:
+                affected_titles.append(val)
+    if affected_tids:
+        for tid_s in affected_tids:
+            identify_cache.invalidate_identify_cache_by_tmdb_or_titles(db, tmdb_id=tid_s)
+    if affected_titles:
+        identify_cache.invalidate_identify_cache_by_tmdb_or_titles(db, titles=list(dict.fromkeys(affected_titles)))
     identify_cache.clear_memory_cache()
     return get_learned_aliases_snapshot(db)
 
@@ -696,6 +855,11 @@ def clear_all_learned_aliases(db: Session, *, clear_blocked: bool = False) -> di
 def reconcile_learned_alias_on_manual_rematch(
     db: Session,
     *,
+    account_id: int | None = None,
+    fid: str = "",
+    strm_rel_path: str = "",
+    new_season: int | None = None,
+    new_episode: int | None = None,
     file_name: str = "",
     parent_dir: str = "",
     old_tmdb_id: int | str | None = None,
@@ -706,7 +870,25 @@ def reconcile_learned_alias_on_manual_rematch(
     new_year: int | None = None,
 ) -> int:
     """人工重匹配/改绑 TMDB 联动纠偏学习别名并清 `identify_cache`（闭合 [P1-4] & ALIAS-INV-3）。"""
-    cands = extract_alias_candidates(file_name=file_name, parent_dir=parent_dir)
+    from app.services.monitor_organize.identity_revoke import revoke_identity_cascade
+
+    return revoke_identity_cascade(
+        db, account_id=account_id, fid=fid, strm_rel_path=strm_rel_path, file_name=file_name,
+        parent_dir=parent_dir, old_tmdb_id=old_tmdb_id, old_title=old_title, new_tmdb_id=new_tmdb_id,
+        new_media_type=new_media_type, new_title=new_title, new_year=new_year,
+        new_season=new_season, new_episode=new_episode,
+    ).aliases_changed
+
+
+def _reconcile_aliases(db, *, file_name, parent_dir, old_tmdb_id, old_title, new_tmdb_id,
+                       new_media_type, new_title, new_year, tombstone):
+    from sqlalchemy import event
+
+    parsed_title = ""
+    if file_name:
+        parsed_fn = parse_media_path(str(file_name), parent_dir=str(parent_dir or ""))
+        parsed_title = str(parsed_fn.clean_title or "").strip()
+    cands = extract_alias_candidates(file_name=file_name, parent_dir=parent_dir, parsed_title=parsed_title)
     cand_keys = {k for _r, k in cands}
     _eid, cache_entry = _get_or_load_cache(db)
     store = json.loads(json.dumps(cache_entry["store"], ensure_ascii=False))
@@ -728,7 +910,7 @@ def reconcile_learned_alias_on_manual_rematch(
             continue
         changed += 1
         affected_titles.extend([it.get("raw_alias") or "", it.get("title") or ""])
-        if new_tid_int > 0 and eff_mt in ("movie", "tv"):
+        if not tombstone and new_tid_int > 0 and eff_mt in ("movie", "tv"):
             norm_new_title = normalize_title_key(new_title or "")
             if norm_new_title and norm_new_title == it["alias_key"]:
                 continue
@@ -748,7 +930,11 @@ def reconcile_learned_alias_on_manual_rematch(
     if changed:
         store["items"] = next_items
         store["blocked_keys"] = blocked[-MAX_BLOCKED_ALIAS_KEYS:]
-        _persist_store(db, store)
+        # Manual corrections must not commit through a separate session.
+        write_config_raw(db, LEARNED_TITLE_ALIASES_KEY, store, commit=False)
+        invalidate_learned_aliases_cache()
+        after_session_commit(db, invalidate_learned_aliases_cache)
+        event.listen(db, "after_rollback", lambda _: invalidate_learned_aliases_cache(), once=True)
     if changed or old_tid_str or cand_keys:
         identify_cache.invalidate_identify_cache_by_tmdb_or_titles(
             db,
@@ -758,54 +944,56 @@ def reconcile_learned_alias_on_manual_rematch(
     return changed
 
 
+def _safe_optional_int(val: Any) -> int | None:
+    if val in (None, "") or isinstance(val, bool):
+        return None
+    try:
+        return int(str(val).strip())
+    except (TypeError, ValueError) as exc:
+        logger.debug("learned_aliases ignore non-int value=%r: %s", val, exc)
+        return None
+
+
 def persist_manual_organize_word_and_reconcile(
     db: Session,
     payload: dict[str, Any],
     plan_res: dict[str, Any],
 ) -> None:
     """手动整理执行前：可选保存全局识别词，并同步纠偏学习别名与 identify_cache。"""
-    tid = payload.get("tmdb_id")
-    if payload.get("save_as_identify_word") and tid:
-        raw_pat = str(payload.get("identify_word_pattern") or "").strip()
-        if not raw_pat and plan_res.get("items"):
-            op = str(plan_res["items"][0].get("origin_path") or "").strip("/")
-            segs = [s for s in op.split("/") if s]
-            raw_pat = segs[-2] if len(segs) >= 2 else os.path.splitext(str(plan_res["items"][0].get("origin_name") or ""))[0]
+    tid = _safe_optional_int(payload.get("tmdb_id"))
+    if payload.get("save_as_identify_word") and tid and tid > 0:
+        first_item = (plan_res.get("items") or [{}])[0] if plan_res.get("items") else {}
+        raw_pat = derive_safe_identify_word_pattern(
+            payload.get("identify_word_pattern"),
+            file_name=str(first_item.get("origin_name") or ""),
+            origin_path=str(first_item.get("origin_path") or ""),
+        )
         if raw_pat:
-            escaped = re.escape(raw_pat)
-            existing = identify_words.get_global_identify_words(db)
-            if not any(r.get("rule_type") == "tmdb_bind" and r.get("pattern") == escaped for r in existing):
-                existing.append(
-                    {
-                        "enabled": True,
-                        "rule_type": "tmdb_bind",
-                        "pattern": escaped,
-                        "replacement": "",
-                        "tmdb_id": int(tid),
-                        "media_type": str(payload.get("media_type") or "tv"),
-                        "season": int(payload["season"]) if payload.get("season") not in (None, "") else None,
-                        "episode_offset": 0,
-                        "note": f"手动整理沉淀→{payload.get('title') or raw_pat}",
-                    }
-                )
-                identify_words.save_global_identify_words(db, existing)
-    if tid and plan_res.get("items"):
-        first = plan_res["items"][0]
-        origin_p = str(first.get("origin_path") or "")
-        parent_d = origin_p.rsplit("/", 1)[0] if "/" in origin_p else ""
-        old_tid = first.get("tmdb_id")
-        if old_tid in (None, "") or str(old_tid) == str(tid):
-            old_tid = None
+            upsert_global_tmdb_bind_word(
+                db,
+                raw_pat=raw_pat,
+                tmdb_id=tid,
+                media_type=str(payload.get("media_type") or "tv"),
+                season=_safe_optional_int(payload.get("season")),
+                note=f"手动整理沉淀→{payload.get('title') or raw_pat}",
+            )
+    account_id = payload.get("account_id") if plan_res.get("storage_kind") != "local" else None
+    items = plan_res.get("items") or []
+    for item in items if tid else ():
+        if item.get("excluded") or item.get("needs_confirm") or item.get("conflict"):
+            continue
+        old_tid = item.get("tmdb_id")
+        media_type = payload.get("media_type")
         reconcile_learned_alias_on_manual_rematch(
-            db,
-            file_name=str(first.get("origin_name") or ""),
-            parent_dir=parent_d,
-            old_tmdb_id=old_tid,
-            old_title=str(first.get("title") or "") or None,
-            new_tmdb_id=int(tid),
-            new_media_type=str(payload.get("media_type") or first.get("media_type") or "tv"),
-            new_title=str(payload.get("title") or first.get("title") or ""),
-            new_year=int(payload["year"]) if payload.get("year") not in (None, "") else None,
+            db, account_id=account_id, fid=str(item.get("fid") or ""),
+            file_name=str(item.get("origin_name") or ""),
+            parent_dir=str(item.get("origin_path") or "").rpartition("/")[0],
+            old_tmdb_id=old_tid if old_tid and str(old_tid) != str(tid) else None,
+            old_title=item.get("title"), new_tmdb_id=tid,
+            new_media_type=media_type if media_type in ("tv", "movie") else item.get("media_type") or "tv",
+            new_title=str(payload.get("title") or item.get("title") or ""),
+            new_year=_safe_optional_int(payload.get("year")),
+            new_season=item.get("season"), new_episode=item.get("episode"),
         )
     if db.in_transaction():
         db.commit()

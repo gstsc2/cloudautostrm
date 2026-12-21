@@ -6,6 +6,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.models.share_preview_batch_cache import SharePreviewBatchCache
+from app.services.invalid_share_links import confirmed_invalid_share, fits_shareurl_column, incomplete_preview_message
 
 
 def _utcnow() -> datetime:
@@ -14,11 +15,13 @@ def _utcnow() -> datetime:
 
 def get_cached_preview_batch_item(db: Session, *, shareurl: str) -> tuple[SharePreviewBatchCache | None, bool]:
     url = str(shareurl or "").strip()
-    if not url:
+    if not fits_shareurl_column(db, url):
         return (None, False)
 
     row = db.get(SharePreviewBatchCache, url)
-    if row is None:
+    if row is None or row.shareurl != url or incomplete_preview_message(row.message) or (
+        not row.ok and not confirmed_invalid_share(row.message)
+    ):
         return (None, False)
 
     now = _utcnow()
@@ -31,6 +34,19 @@ def get_cached_preview_batch_item(db: Session, *, shareurl: str) -> tuple[ShareP
     return (row, True)
 
 
+def get_negative_preview_rows(db: Session, urls: list[str]) -> dict[str, SharePreviewBatchCache]:
+    """URL-only positives cannot reconstruct an account-scoped directory scan."""
+    keys = {url for url in urls if fits_shareurl_column(db, url)}
+    if not keys:
+        return {}
+    rows = db.scalars(select(SharePreviewBatchCache).where(
+        SharePreviewBatchCache.shareurl.in_(keys),
+        SharePreviewBatchCache.ok.is_(False),
+        SharePreviewBatchCache.expires_at > _utcnow(),
+    ))
+    return {row.shareurl: row for row in rows if row.shareurl in keys and confirmed_invalid_share(row.message)}
+
+
 def upsert_preview_batch_cache(
     db: Session,
     *,
@@ -39,9 +55,12 @@ def upsert_preview_batch_cache(
     ok: bool,
     message: str | None,
     ttl_seconds: int,
+    preview_complete: bool = True,
 ) -> bool:
     url = str(shareurl or "").strip()
-    if not url:
+    if not fits_shareurl_column(db, url) or preview_complete is not True or incomplete_preview_message(message):
+        return False
+    if not ok and not confirmed_invalid_share(message):
         return False
 
     ttl = max(1, int(ttl_seconds or 0))
@@ -49,6 +68,8 @@ def upsert_preview_batch_cache(
     expires_at = now + timedelta(seconds=ttl)
 
     row = db.get(SharePreviewBatchCache, url)
+    if row is not None and row.shareurl != url:
+        return False  # MySQL may compare case-sensitive URL components with a CI collation.
     if row is None:
         row = SharePreviewBatchCache(shareurl=url, expires_at=expires_at)
         db.add(row)

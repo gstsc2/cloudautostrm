@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.core.net_safety import is_path_within
 from app.db.session import session_scope
+from app.services.dl302_strm_parts.manifest_paths import effective_manifest_rel_path
 from app.models.strm_manifest_entry import StrmManifestEntry
 from app.services.dl302_strm import load_effective_strm_config
 from app.services.dl302_strm_parts.audit import iter_safe_strm_files
@@ -38,7 +39,7 @@ def _load_root_and_manifest_candidates(db: Session) -> tuple[str, list[str]]:
     root_key = compute_strm_root_key(strm_root_raw)
     rows = (
         db.execute(
-            select(StrmManifestEntry.rel_path)
+            select(effective_manifest_rel_path(StrmManifestEntry))
             .where(StrmManifestEntry.root_key == root_key)
             .order_by(StrmManifestEntry.updated_at.desc(), StrmManifestEntry.id.desc())
             .limit(_MANIFEST_SAMPLE_LIMIT)

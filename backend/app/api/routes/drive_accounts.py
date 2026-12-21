@@ -11,68 +11,43 @@ import time
 from app.core.errors import ApiError, bad_request, not_found
 from app.core.net_safety import get_client_ip
 from app.core.deps import (
-    CurrentUser,
-    get_current_user,
-    get_current_user_scoped,
-    require_permissions,
-    require_permissions_scoped,
+    CurrentUser, get_current_user, get_current_user_scoped,
+    require_permissions, require_permissions_scoped,
 )
 from app.core.permissions import DRIVE_ACCOUNT_READ, DRIVE_ACCOUNT_WRITE
-from app.db.session import get_db
+from app.db.session import get_db, session_scope
 from app.schemas.drive_account import (
-    DriveAccountBatchActionIn,
-    DriveAccountBatchImportIn,
-    DriveAccountCreateIn,
-    DriveAccountLsdirCacheRefreshIn,
-    DriveAccountLsdirCacheRefreshOut,
-    DriveAccountLsdirCacheStatusListOut,
-    DriveAccountLsdirCacheStatusOut,
-    DriveAccountOut,
-    DriveAccountPreviewBrowseIn,
-    DriveAccountPreviewBrowseOut,
-    DriveAccountStatusIn,
-    DriveAccountUpdateIn,
-    DriveProtocolDiagnosticIn,
-    DriveProtocolDiagnosticOut,
-    DriveTypeOut,
+    DriveAccountBatchActionIn, DriveAccountBatchImportIn, DriveAccountCreateIn,
+    DriveAccountLsdirCacheRefreshIn, DriveAccountLsdirCacheRefreshOut,
+    DriveAccountLsdirCacheStatusListOut, DriveAccountLsdirCacheStatusOut,
+    DriveAccountOut, DriveAccountPreviewBrowseIn, DriveAccountPreviewBrowseOut,
+    DriveAccountStatusIn, DriveAccountUpdateIn, DriveProtocolDiagnosticIn,
+    DriveProtocolDiagnosticOut, DriveTypeOut,
 )
 from app.schemas.drive_account_auth import (
-    DriveAccountCaptchaSubmitIn,
-    DriveAccountQrcodeStartIn,
-    DriveAccountSmsSendIn,
-    DriveAccountSmsStartIn,
-    DriveAccountSmsSubmitIn,
+    DriveAccountCaptchaSubmitIn, DriveAccountQrcodeStartIn,
+    DriveAccountSmsSendIn, DriveAccountSmsStartIn, DriveAccountSmsSubmitIn,
 )
 from app.schemas.drive_account_probe_scheduler import DriveAccountProbeSchedulerSettingOut, DriveAccountProbeSchedulerSettingUpdateIn
 from app.extensions.adapters.adapter_factory import AdapterFactory
 from app.extensions.adapters.drive_auth import DriveAuthRequired
 from app.extensions.adapters.aliyun_adapter import AliyunAdapter
+from app.extensions.runtime.adapter_credential_store import credential_callback_generation
 from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.extensions.runtime.task_scheduler import task_scheduler_manager
 from app.models.drive_account import DriveAccount
 from app.services.drive_account_probe_scheduler import get_or_create_drive_account_probe_scheduler_setting, update_drive_account_probe_scheduler_setting
 from app.services.drive_account_auth_sessions import create_auth_session, delete_auth_session, get_auth_session
 from app.services import audit
+from app.services.drive_account_writeback import AuthCompletion
 from app.services.drive_accounts import (
-    _write_drive_account_oplog,
-    count_account_references,
-    create_drive_account,
-    delete_drive_account,
-    get_drive_account,
-    list_cloud189_families,
-    list_drive_accounts,
-    merge_runtime_account_config,
-    normalize_api_datetime,
-    preview_browse_drive_account_dirs,
-    probe_drive_account,
-    refresh_drive_account_profiles,
-    resolve_drive_account_config,
-    serialize_drive_account,
-    sign_in_drive_account,
-    set_default_drive_account,
-    set_drive_account_enabled,
-    supported_drive_types,
-    update_drive_account,
+    _write_drive_account_oplog, count_account_references, create_drive_account,
+    delete_drive_account, get_drive_account, list_cloud189_families,
+    list_drive_accounts, clear_drive_account_cooldown, drive_account_list_status,
+    merge_runtime_account_config, normalize_api_datetime, preview_browse_drive_account_dirs,
+    probe_drive_account, refresh_drive_account_profiles, resolve_drive_account_config,
+    serialize_drive_account, sign_in_drive_account, set_default_drive_account,
+    set_drive_account_enabled, supported_drive_types, update_drive_account,
 )
 from app.services.drive_account_lsdir_cache import (
     delete_drive_account_lsdir_cache_by_account,
@@ -191,14 +166,12 @@ def _reload_dl302_if_needed(
             logger.debug("python reverse proxy reload skipped/failed: %s", exc)
 
 def _out(
-    item,
-    *,
-    db: Session | None = None,
+    item, *, db: Session | None = None, runtime_map=None,
     batch_cache_stats: dict[int, dict[str, Any]] | None = None,
 ) -> DriveAccountOut:
     from app.services.dl302_settings import extract_dl302_strm_scan_base_paths
 
-    payload = serialize_drive_account(item)
+    payload = serialize_drive_account(item, db=db, runtime_map=runtime_map)
     base_path = extract_dl302_cache_base_path(item)
     static_base_path = extract_dl302_static_cache_base_path(item)
     strm_paths = extract_dl302_strm_scan_base_paths(item)
@@ -348,6 +321,7 @@ def _resolve_qrcode_auth_adapter(drive_type: str):
 
 def _start_qrcode_adapter_session(
     *,
+    initiator_user_id: int | None = None,
     drive_type: str,
     account_id: int,
     config: dict | None = None,
@@ -414,7 +388,7 @@ def _start_qrcode_adapter_session(
         session_payload["expires_at"] = int(_time.time()) + int(session_payload["expires_in"])
 
     return create_auth_session(
-        account_id=account_id,
+        account_id=account_id, initiator_user_id=initiator_user_id,
         drive_type=str(drive_type).strip().lower(),
         method="qrcode",
         adapter=session_adapter,
@@ -565,7 +539,7 @@ def post_precreate_auth_sms_start(
     from app.services.drive_account_post_probe import start_sms_auth_session_for_adapter
 
     session = start_sms_auth_session_for_adapter(
-        adapter,
+        adapter, initiator_user_id=current.user.id,
         account_id=0,
         drive_type=drive_type,
         phone_override=phone_override,
@@ -600,7 +574,7 @@ def post_precreate_auth_sms_submit(
     db: Session = Depends(get_db),
 ):
     """v2.31.0: 提交预创建短信验证码并返回 config_patch，由前端自动填入表单（不直接写库）。"""
-    session = get_auth_session(session_id)
+    session = get_auth_session(session_id, initiator_user_id=current.user.id)
     if session is None:
         raise ApiError(code="DRIVE_ACCOUNT_AUTH_SESSION_EXPIRED", message="短信会话已失效，请重新发起", http_status=410)
     if session.method != "sms":
@@ -609,7 +583,7 @@ def post_precreate_auth_sms_submit(
     from app.services.drive_account_post_probe import run_adapter_sms_submit
 
     run_adapter_sms_submit(adapter, payload.code)
-    delete_auth_session(session_id)
+    delete_auth_session(session_id, initiator_user_id=current.user.id)
     config_patch = dict(adapter.export_runtime_config() or {})
     audit.write_audit_log(
         db,
@@ -643,6 +617,7 @@ def post_precreate_auth_qrcode_start(
     if not drive_type:
         raise bad_request("DRIVE_TYPE_REQUIRED", "请先选择网盘类型")
     session = _start_qrcode_adapter_session(
+        initiator_user_id=current.user.id,
         drive_type=drive_type,
         account_id=0,
         config=payload.config or {},
@@ -677,7 +652,7 @@ def post_precreate_auth_qrcode_poll(
     db: Session = Depends(get_db),
 ):
     """轮询「添加/编辑账号」预扫码会话；未确认返回 200 {confirmed:false, status:"WAITING"}，确认返回 200 {confirmed:true}，失效/过期返回 410。"""
-    session = get_auth_session(session_id)
+    session = get_auth_session(session_id, initiator_user_id=current.user.id)
     if session is None:
         raise ApiError(code="DRIVE_ACCOUNT_AUTH_SESSION_EXPIRED", message="认证会话已失效，请重新生成二维码", http_status=410)
     if session.method != "qrcode":
@@ -685,7 +660,7 @@ def post_precreate_auth_qrcode_poll(
 
     confirmed, config_patch, _mode = _poll_qrcode_adapter_session(session, wait=wait)
     if confirmed:
-        delete_auth_session(session_id)
+        delete_auth_session(session_id, initiator_user_id=current.user.id)
         audit.write_audit_log(
             db,
             actor_user_id=current.user.id,
@@ -709,7 +684,7 @@ def post_precreate_auth_qrcode_poll(
 
     cur_status = str(session.payload.get("status") or "WAITING").strip().upper() or "WAITING"
     if cur_status == "EXPIRED":
-        delete_auth_session(session_id)
+        delete_auth_session(session_id, initiator_user_id=current.user.id)
         _write_drive_account_oplog(
             db,
             action="auth_qrcode_poll",
@@ -741,20 +716,21 @@ def post_precreate_auth_qrcode_poll(
 
 
 @router.get('/auth/{session_id}', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_READ))])
-def get_auth_session_status(session_id: str):
-    session = get_auth_session(session_id)
+def get_auth_session_status(session_id: str, current: CurrentUser = Depends(get_current_user)):
+    session = get_auth_session(session_id, initiator_user_id=current.user.id)
     if session is None:
         raise not_found("DRIVE_ACCOUNT_AUTH_SESSION_NOT_FOUND", "认证会话已失效")
     return {"account_id": session.account_id, "drive_type": session.drive_type, "method": session.method, "session_id": session.session_id, "payload": session.payload}
 
 
+def _accounts_out(db, accounts):
+    stats, runtime = drive_account_list_status(db, accounts)
+    return [_out(item, db=db, batch_cache_stats=stats, runtime_map=runtime) for item in accounts]
+
+
 @router.get('', response_model=list[DriveAccountOut], dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_READ))])
 def get_accounts(db: Session = Depends(get_db)):
-    from app.services.drive_account_lsdir_cache import get_all_drive_accounts_lsdir_cache_stats_batch
-
-    accounts = list_drive_accounts(db)
-    batch_stats = get_all_drive_accounts_lsdir_cache_stats_batch(db, [int(a.id) for a in accounts])
-    return [_out(item, batch_cache_stats=batch_stats) for item in accounts]
+    return _accounts_out(db, list_drive_accounts(db))
 
 
 @router.get('/lsdir-cache/status', response_model=DriveAccountLsdirCacheStatusListOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_READ))])
@@ -893,7 +869,7 @@ def patch_drive_account_probe_scheduler_setting(request: Request, payload: Drive
 @router.post('', response_model=DriveAccountOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def post_account(request: Request, payload: DriveAccountCreateIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     try:
-        account = create_drive_account(db, **payload.model_dump())
+        account = create_drive_account(db, actor_user_id=current.user.id, **payload.model_dump())
     except Exception as exc:
         _write_drive_account_oplog(
             db,
@@ -908,16 +884,9 @@ def post_account(request: Request, payload: DriveAccountCreateIn, current: Curre
         )
         db.commit()
         raise
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.create', target_type='drive_account', target_id=str(account.id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
-    _write_drive_account_oplog(
-        db,
-        action="create",
-        status="success",
-        account_id=int(account.id),
-        account_name=account.name,
-        drive_type=account.drive_type,
-        stage="create",
-        config=resolve_drive_account_config(account),
+    audit.audit_log(
+        db, actor=current.user, action="drive_account.create", target_type="drive_account",
+        target_id=account.id, target_name=account.name, ip=get_client_ip(request),
     )
     db.commit()
     db.refresh(account)
@@ -944,6 +913,11 @@ def post_account(request: Request, payload: DriveAccountCreateIn, current: Curre
     return _out(account, db=db)
 
 
+@router.post('/{account_id}/clear-cooldown', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
+def post_clear_cooldown(account_id: int, db: Session = Depends(get_db)):
+    return clear_drive_account_cooldown(db, account_id)
+
+
 @router.patch('/{account_id}', response_model=DriveAccountOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def patch_account(request: Request, account_id: int, payload: DriveAccountUpdateIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     before_account = get_drive_account(db, account_id)
@@ -959,7 +933,7 @@ def patch_account(request: Request, account_id: int, payload: DriveAccountUpdate
     old_base_paths = before_signature.get("base_paths") if before_signature else None
     old_static_base_path = before_signature.get("static_base_path") if before_signature else None
     try:
-        account = update_drive_account(db, account_id, **payload.model_dump(exclude_unset=True))
+        account = update_drive_account(db, account_id, actor_user_id=current.user.id, **payload.model_dump(exclude_unset=True))
     except Exception as exc:
         _write_drive_account_oplog(
             db,
@@ -975,16 +949,9 @@ def patch_account(request: Request, account_id: int, payload: DriveAccountUpdate
         )
         db.commit()
         raise
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.update', target_type='drive_account', target_id=str(account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
-    _write_drive_account_oplog(
-        db,
-        action="update",
-        status="success",
-        account_id=int(account.id),
-        account_name=account.name,
-        drive_type=account.drive_type,
-        stage="update",
-        config=resolve_drive_account_config(account),
+    audit.audit_log(
+        db, actor=current.user, action="drive_account.update", target_type="drive_account",
+        target_id=account.id, target_name=account.name, ip=get_client_ip(request),
     )
     db.commit()
     db.refresh(account)
@@ -1024,14 +991,15 @@ def patch_account(request: Request, account_id: int, payload: DriveAccountUpdate
 @router.patch('/{account_id}/status', response_model=DriveAccountOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def patch_account_status(request: Request, account_id: int, payload: DriveAccountStatusIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     if payload.enabled:
-        account = probe_drive_account(db, account_id)
+        account = probe_drive_account(db, account_id, initiator_user_id=current.user.id)
         if account.runtime_status != "active":
-            account.enabled = False
+            set_drive_account_enabled(db, account_id, False)
             audit.write_audit_log(
                 db,
                 actor_user_id=current.user.id,
                 action="drive_account.status",
                 target_type="drive_account",
+                target_name=account.name,
                 target_id=str(account_id),
                 ip=get_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
@@ -1041,13 +1009,14 @@ def patch_account_status(request: Request, account_id: int, payload: DriveAccoun
             db.commit()
             db.refresh(account)
             raise bad_request("DRIVE_ACCOUNT_PROBE_FAILED", "账号探测失败，无法启用", detail=account.last_error or "驱动初始化失败")
-        account.enabled = True
+        set_drive_account_enabled(db, account_id, True)
         account.probe_fail_count = 0
         audit.write_audit_log(
             db,
             actor_user_id=current.user.id,
             action="drive_account.status",
             target_type="drive_account",
+            target_name=account.name,
             target_id=str(account_id),
             ip=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
@@ -1073,6 +1042,7 @@ def patch_account_status(request: Request, account_id: int, payload: DriveAccoun
         actor_user_id=current.user.id,
         action="drive_account.status",
         target_type="drive_account",
+        target_name=account.name,
         target_id=str(account_id),
         ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
@@ -1233,9 +1203,11 @@ def _cleanup_deleted_accounts_runtime_state(deleted_accounts: list[tuple[int, st
 def delete_account(request: Request, account_id: int, force: bool = Query(False), demote_sub_players: bool = Query(False), current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     account = get_drive_account(db, account_id)
     was_enabled, drive_type, account_name = bool(account.enabled), getattr(account, "drive_type", None), str(getattr(account, "name", "") or "")
-    res = delete_drive_account(db, account_id, force=force, demote_sub_players=demote_sub_players)
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.delete', target_type='drive_account', target_id=str(account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
-    _write_drive_account_oplog(db, action="delete", status="success", account_id=account_id, account_name=account_name, drive_type=str(drive_type or ""), stage="delete", extra={"force": bool(force), "demote_sub_players": bool(demote_sub_players), "refs": res.get("refs") or {}, "disabled": res.get("disabled") or {}})
+    res = delete_drive_account(db, account_id, actor_user_id=current.user.id, force=force, demote_sub_players=demote_sub_players)
+    audit.audit_log(
+        db, actor=current.user, action="drive_account.delete", target_type="drive_account",
+        target_id=account.id, target_name=account_name, ip=get_client_ip(request),
+    )
     db.commit()
     _cleanup_deleted_accounts_runtime_state([(int(account_id), str(drive_type or ""), account_name)])
     _reload_dl302_if_needed(drive_type, enabled=was_enabled, account_id=int(account_id), account_name=account_name, account_deleted=True, extra_evict_accounts=res.get("demoted_sub_players") or [])
@@ -1247,8 +1219,9 @@ def post_account_probe(request: Request, account_id: int, current: CurrentUser =
     before_acc = get_drive_account(db, account_id)
     was_active = str(getattr(before_acc, "runtime_status", "") or "") == "active"
     was_first_probe = getattr(before_acc, "last_checked_at", None) is None
-    account = probe_drive_account(db, account_id)
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.probe', target_type='drive_account', target_id=str(account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
+    account = probe_drive_account(db, account_id, initiator_user_id=current.user.id)
+    probe_ok = str(getattr(account, "runtime_status", "") or "") == "active"
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.probe', target_type='drive_account', target_id=str(account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=probe_ok, detail=None if probe_ok else (str(getattr(account, "last_error", "") or "")[:200] or None))
     db.commit()
     db.refresh(account)
     try:
@@ -1284,7 +1257,7 @@ def get_account_cloud189_families(account_id: int, db: Session = Depends(get_db)
 
 @router.post('/{account_id}/auth/start', response_model=DriveAccountOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def post_account_auth_start(request: Request, account_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    account = probe_drive_account(db, account_id)
+    account = probe_drive_account(db, account_id, initiator_user_id=current.user.id)
     audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_start', target_type='drive_account', target_id=str(account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     db.refresh(account)
@@ -1302,7 +1275,8 @@ def post_account_open_token_start(
     account = get_drive_account(db, account_id)
     if str(account.drive_type or "").strip().lower() != "cloud189":
         raise bad_request("OPEN_TOKEN_UNSUPPORTED", "仅天翼云盘需要独立获取 302 开放平台令牌")
-    cfg = resolve_drive_account_config(account)
+    auth = AuthCompletion(account)
+    cfg = dict(auth.credentials_before_auth)
     cookie_str = AdapterRegistry.serialize_config(account.drive_type, cfg)
     adapter = AdapterFactory.create_adapter(
         "cloud189",
@@ -1310,18 +1284,19 @@ def post_account_open_token_start(
         config=cfg,
         account_name=account.name,
         no_login=True,
+        generation=(account.id, auth.credential_epoch),
     )
     if adapter is None or not hasattr(adapter, "start_open_token_auth"):
         raise bad_request("OPEN_TOKEN_ADAPTER_UNAVAILABLE", "天翼云盘适配器不可用")
     try:
-        adapter.start_open_token_auth()
+        with auth.callbacks():
+            adapter.start_open_token_auth()
     except DriveAuthRequired as exc:
         new_session = create_auth_session(
+            initiator_user_id=current.user.id,
             account_id=account.id,
             drive_type=account.drive_type,
-            method=exc.method,
-            adapter=exc.adapter or adapter,
-            payload=exc.payload,
+            method=exc.method, adapter=exc.adapter or adapter, payload=exc.payload,
         )
         _write_drive_account_oplog(
             db,
@@ -1366,8 +1341,10 @@ def post_account_open_token_start(
         db.commit()
         raise bad_request("OPEN_TOKEN_FAILED", msg)
 
+    account = auth.lock(db)
+    needs_probe = account.runtime_status == "reauth_required"
     config_snapshot = merge_runtime_account_config(account, adapter.export_runtime_config())
-    update_drive_account(db, account.id, config=config_snapshot)
+    update_drive_account(db, account.id, config=config_snapshot, credentials_before_auth=auth.credentials_before_auth)
     audit.write_audit_log(
         db,
         actor_user_id=current.user.id,
@@ -1389,6 +1366,9 @@ def post_account_open_token_start(
     )
     db.commit()
     db.refresh(account)
+    if needs_probe and account.runtime_status == "inactive":
+        # The replacement clears the old error. Verify the new generation before marking it active.
+        account = probe_drive_account(db, account_id, initiator_user_id=current.user.id)
     try:
         _evict_drive_account_adapter_cache(
             int(account.id),
@@ -1415,9 +1395,10 @@ def post_account_auth_qrcode_start(
 ):
     account = db.get(DriveAccount, account_id)
     if account is None:
-        raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "驱动账号不存在")
+        raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "网盘账号不存在")
     config = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
     session = _start_qrcode_adapter_session(
+        initiator_user_id=current.user.id,
         drive_type=account.drive_type,
         account_id=account.id,
         config=config,
@@ -1437,26 +1418,26 @@ def post_account_auth_qrcode_poll(
     db: Session = Depends(get_db),
 ):
     """轮询账号级扫码会话；与预建扫码统一口径：未确认返回 200 {confirmed:false, status:"WAITING"}，确认返回 200 {confirmed:true, account:...}，失效/过期返回 410。"""
-    session = get_auth_session(session_id)
+    session = get_auth_session(session_id, initiator_user_id=current.user.id)
     if session is None:
         raise ApiError(code="DRIVE_ACCOUNT_AUTH_SESSION_EXPIRED", message="认证会话已失效，请重新生成二维码", http_status=410)
     if session.method != "qrcode":
         raise bad_request("DRIVE_ACCOUNT_AUTH_METHOD_MISMATCH", "认证方式不匹配")
 
-    confirmed, config_patch, adapter_mode = _poll_qrcode_adapter_session(session, wait=wait)
+    auth = AuthCompletion(get_drive_account(db, session.account_id))
+    with auth.callbacks():
+        confirmed, config_patch, adapter_mode = _poll_qrcode_adapter_session(session, wait=wait)
     if confirmed:
-        delete_auth_session(session_id)
-        account = db.get(DriveAccount, session.account_id)
-        if account is None:
-            raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "驱动账号不存在")
+        delete_auth_session(session_id, initiator_user_id=current.user.id)
+        account = auth.lock(db)
         was_active = str(getattr(account, "runtime_status", "") or "").strip().lower() == "active"
         was_first_probe = getattr(account, "last_checked_at", None) is None
         config = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
         config.update(config_patch)
-        update_drive_account(db, account.id, config=config)
+        update_drive_account(db, account.id, config=config, credentials_before_auth=auth.credentials_before_auth)
         db.commit()
         if adapter_mode != "tv":
-            account = probe_drive_account(db, account.id)
+            account = probe_drive_account(db, account.id, initiator_user_id=current.user.id)
         else:
             db.refresh(account)
         audit.write_audit_log(
@@ -1506,7 +1487,7 @@ def post_account_auth_qrcode_poll(
 
     cur_status = str(session.payload.get("status") or "WAITING").strip().upper() or "WAITING"
     if cur_status == "EXPIRED":
-        delete_auth_session(session_id)
+        delete_auth_session(session_id, initiator_user_id=current.user.id)
         _write_drive_account_oplog(
             db,
             action="auth_qrcode_poll",
@@ -1541,7 +1522,7 @@ def post_account_auth_qrcode_poll(
 
 @router.post('/auth/{session_id}/captcha', response_model=DriveAccountOut | dict[str, Any], dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def post_account_auth_captcha_submit(request: Request, session_id: str, payload: DriveAccountCaptchaSubmitIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    session = get_auth_session(session_id)
+    session = get_auth_session(session_id, initiator_user_id=current.user.id)
     if session is None:
         raise not_found("DRIVE_ACCOUNT_AUTH_SESSION_NOT_FOUND", "认证会话已失效")
     if session.method != "captcha":
@@ -1549,16 +1530,17 @@ def post_account_auth_captcha_submit(request: Request, session_id: str, payload:
     adapter = session.adapter
     from app.services.drive_account_post_probe import run_adapter_captcha_submit
 
+    auth = AuthCompletion(get_drive_account(db, session.account_id)) if int(session.account_id or 0) > 0 else None
     try:
-        run_adapter_captcha_submit(adapter, payload.code)
+        with auth.callbacks() if auth else credential_callback_generation(None):
+            run_adapter_captcha_submit(adapter, payload.code)
     except DriveAuthRequired as exc:
-        delete_auth_session(session_id)
+        delete_auth_session(session_id, initiator_user_id=current.user.id)
         new_session = create_auth_session(
+            initiator_user_id=current.user.id,
             account_id=session.account_id,
             drive_type=session.drive_type,
-            method=exc.method,
-            adapter=exc.adapter or adapter,
-            payload=exc.payload,
+            method=exc.method, adapter=exc.adapter or adapter, payload=exc.payload,
         )
         raise ApiError(
             code="DRIVE_ACCOUNT_AUTH_REQUIRED",
@@ -1575,8 +1557,8 @@ def post_account_auth_captcha_submit(request: Request, session_id: str, payload:
                 ensure_ascii=False,
             ),
         )
-    delete_auth_session(session_id)
-    if int(session.account_id or 0) <= 0:
+    delete_auth_session(session_id, initiator_user_id=current.user.id)
+    if auth is None:
         # 预创建图形验证码（如新建天翼短信触发图形码）未落库前直接返回 config_patch，不查 DB 避免误报 404
         return {
             "confirmed": True,
@@ -1585,12 +1567,11 @@ def post_account_auth_captcha_submit(request: Request, session_id: str, payload:
             "config_patch": dict(adapter.export_runtime_config() or {}),
             "message": "图形验证码校验通过",
         }
-    account = db.get(DriveAccount, session.account_id)
-    if account is None:
-        raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "驱动账号不存在")
-    update_drive_account(db, session.account_id, config=merge_runtime_account_config(account, adapter.export_runtime_config()))
+    account = auth.lock(db)
+    update_drive_account(db, session.account_id, config=merge_runtime_account_config(account, adapter.export_runtime_config()),
+                         credentials_before_auth=auth.credentials_before_auth)
     db.commit()
-    account = probe_drive_account(db, session.account_id)
+    account = probe_drive_account(db, session.account_id, initiator_user_id=current.user.id)
     audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_captcha', target_type='drive_account', target_id=str(session.account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     db.refresh(account)
@@ -1654,7 +1635,7 @@ def post_account_auth_sms_start(
     from app.services.drive_account_post_probe import start_sms_auth_session_for_adapter
 
     new_session = start_sms_auth_session_for_adapter(
-        adapter,
+        adapter, initiator_user_id=current.user.id,
         account_id=account.id,
         drive_type=account.drive_type,
         phone_override=phone_override,
@@ -1689,7 +1670,7 @@ def post_account_auth_sms_send(
     current: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    session = get_auth_session(session_id)
+    session = get_auth_session(session_id, initiator_user_id=current.user.id)
     if session is None:
         raise ApiError(code="DRIVE_ACCOUNT_AUTH_SESSION_EXPIRED", message="短信会话已失效，请重新获取验证码", http_status=410)
     if session.method != "sms":
@@ -1708,13 +1689,12 @@ def post_account_auth_sms_send(
             call_kwargs["captcha_code"] = captcha_arg
         result = adapter.send_sms(**call_kwargs)
     except DriveAuthRequired as exc:
-        delete_auth_session(session_id)
+        delete_auth_session(session_id, initiator_user_id=current.user.id)
         new_session = create_auth_session(
+            initiator_user_id=current.user.id,
             account_id=session.account_id,
             drive_type=session.drive_type,
-            method=exc.method,
-            adapter=exc.adapter or adapter,
-            payload=exc.payload,
+            method=exc.method, adapter=exc.adapter or adapter, payload=exc.payload,
         )
         raise ApiError(
             code="DRIVE_ACCOUNT_AUTH_REQUIRED",
@@ -1759,14 +1739,21 @@ def post_account_auth_sms_send(
 
 @router.post('/auth/{session_id}/sms/submit', response_model=DriveAccountOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def post_account_auth_sms_submit(request: Request, session_id: str, payload: DriveAccountSmsSubmitIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    session = get_auth_session(session_id)
+    from app.services.token_refresh_guard import lock_credential_account
+
+    session = get_auth_session(session_id, initiator_user_id=current.user.id)
     if session is None:
         raise ApiError(code="DRIVE_ACCOUNT_AUTH_SESSION_EXPIRED", message="短信会话已失效，请重新获取验证码", http_status=410)
     if session.method != "sms":
         raise bad_request("DRIVE_ACCOUNT_AUTH_METHOD_MISMATCH", "认证方式不匹配")
     adapter = session.adapter
+    # Cloud189's saver can commit the replacement in a separate session inside submit_sms.
+    previous = db.get(DriveAccount, session.account_id, populate_existing=True)
+    before_sms = (previous.config_json, previous.cookie) if previous is not None else None
+    epoch = previous.credential_epoch if previous is not None else None
     try:
-        adapter.submit_sms(payload.code)
+        with credential_callback_generation(previous):
+            adapter.submit_sms(payload.code)
     except ApiError:
         raise
     except Exception as exc:
@@ -1786,37 +1773,43 @@ def post_account_auth_sms_submit(request: Request, session_id: str, payload: Dri
         )
         db.commit()
         raise bad_request("DRIVE_ACCOUNT_AUTH_SMS_FAILED", msg)
-    delete_auth_session(session_id)
-    account = db.get(DriveAccount, session.account_id)
-    if account is None:
-        raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "驱动账号不存在")
+    account = lock_credential_account(db, session.account_id)
+    if account is None or before_sms is None:
+        raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "网盘账号不存在")
+    if account.credential_epoch != epoch:
+        raise bad_request("DRIVE_ACCOUNT_AUTH_SMS_FAILED", "账号凭证已变更，请重新发起验证")
     was_active = str(getattr(account, "runtime_status", "") or "").strip().lower() == "active"
     was_first_probe = getattr(account, "last_checked_at", None) is None
     config_snapshot = merge_runtime_account_config(account, adapter.export_runtime_config())
-    update_drive_account(db, session.account_id, config=config_snapshot)
+    update_drive_account(db, session.account_id, config=config_snapshot,
+                         credentials_before_auth=AdapterRegistry.parse_config_json(account.drive_type, *before_sms))
     db.commit()
+    delete_auth_session(session_id, initiator_user_id=current.user.id)
     try:
-        account = probe_drive_account(db, session.account_id)
+        account = probe_drive_account(db, session.account_id, initiator_user_id=current.user.id)
     except ApiError as exc:
         # 光鸭当前账号信息接口不稳定，短信登录成功后可能在二次 probe 时误判为仍需短信认证。
         if exc.code != "DRIVE_ACCOUNT_AUTH_REQUIRED" or str(session.drive_type or "") != "guangya":
             raise
         account = db.get(DriveAccount, session.account_id)
         if account is None:
-            raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "驱动账号不存在")
-        nickname = str(getattr(adapter, "nickname", "") or config_snapshot.get("phone_number") or account.name or "").strip()
-        username = str(config_snapshot.get("phone_number") or nickname).strip()
-        account.runtime_status = "active"
-        account.last_error = None
-        account.probe_fail_count = 0
+            raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "网盘账号不存在")
+        from app.services.token_refresh_guard import should_preserve_reauth_on_probe
+        if should_preserve_reauth_on_probe(account, db)[0]:
+            raise
+        from app.services.routing_v2.lifecycle import track_account_changes
+        track_account_changes(db)
+        phone = config_snapshot.get("phone_number")
+        nickname = str(getattr(adapter, "nickname", "") or phone or account.name or "").strip()
+        username = str(phone or nickname).strip()
+        account.runtime_status, account.last_error, account.probe_fail_count = "active", None, 0
         account.profile_json = json.dumps(
             {
                 "drive_type": str(session.drive_type or ""),
                 "drive_name": str(getattr(adapter, "DRIVE_NAME", session.drive_type) or session.drive_type or ""),
                 "nickname": nickname,
                 "username": username,
-                "used_space": None,
-                "total_space": None,
+                "used_space": None, "total_space": None,
                 "raw": {"auth_completed": True, "probe_fallback": True},
             },
             ensure_ascii=False,
@@ -1935,15 +1928,12 @@ def get_account_sign_in_job(job_id: str):
 
 @router.post('/refresh-profiles', response_model=list[DriveAccountOut], dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def post_refresh_profiles(request: Request, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    from app.services.drive_account_lsdir_cache import get_all_drive_accounts_lsdir_cache_stats_batch
-
-    items = refresh_drive_account_profiles(db)
+    items = refresh_drive_account_profiles(db, owner_user_id=current.user.id)
     audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.refresh_profiles', target_type='drive_account', target_id='*', ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     for item in items:
         db.refresh(item)
-    batch_stats = get_all_drive_accounts_lsdir_cache_stats_batch(db, [int(a.id) for a in items])
-    return [_out(item, batch_cache_stats=batch_stats) for item in items]
+    return _accounts_out(db, items)
 
 
 @router.post('/refresh-profiles/async', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
@@ -1958,7 +1948,7 @@ def post_refresh_profiles_async(
 
     raw_ids = payload.get("account_ids") if isinstance(payload, dict) else None
     acc_ids = [int(i) for i in raw_ids if str(i).isdigit()] if isinstance(raw_ids, list) else None
-    result = submit_bulk_drive_probe_job(account_ids=acc_ids)
+    result = submit_bulk_drive_probe_job(account_ids=acc_ids, owner_user_id=current.user.id)
     audit.write_audit_log(
         db,
         actor_user_id=current.user.id,
@@ -1994,7 +1984,7 @@ def post_batch_drive_account_action(
 
     act = str(payload.action or "").strip().lower()
     if act == "probe":
-        res = submit_bulk_drive_probe_job(account_ids=list(payload.account_ids))
+        res = submit_bulk_drive_probe_job(account_ids=list(payload.account_ids), owner_user_id=current.user.id)
         audit.write_audit_log(
             db,
             actor_user_id=current.user.id,
@@ -2010,11 +2000,11 @@ def post_batch_drive_account_action(
 
     res = batch_update_drive_accounts(
         db, account_ids=list(payload.account_ids), action=act, priority=payload.priority,
+        expected_revision=payload.expected_revision, expected_policy_revision=payload.expected_policy_revision,
         dl2_weight=payload.dl2_weight, dl2_max_qps=payload.dl2_max_qps,
         dl2_daily_redirect_limit=payload.dl2_daily_redirect_limit, account_group=payload.account_group,
         proxy_url=payload.proxy_url, clear_proxy=payload.clear_proxy, force_delete=payload.force_delete,
-        account_role=payload.account_role, master_account_id=payload.master_account_id,
-        master_playback_policy=payload.master_playback_policy, offload_mode=payload.offload_mode,
+        account_role=payload.account_role, master_account_id=payload.master_account_id, master_playback_policy=payload.master_playback_policy, offload_mode=payload.offload_mode,
         replica_cache_dir=payload.replica_cache_dir, replica_quota_gb=payload.replica_quota_gb, storage_space=payload.storage_space,
     )
     audit.write_audit_log(
@@ -2084,7 +2074,7 @@ def post_batch_import_drive_accounts(
     if res["created_ids"]:
         notify_playback_sync(clear_dl2_cache=False, invalidate_accounts=True)
         if payload.probe_after_import:
-            res["probe_job"] = submit_bulk_drive_probe_job(account_ids=res["created_ids"])
+            res["probe_job"] = submit_bulk_drive_probe_job(account_ids=res["created_ids"], owner_user_id=current.user.id)
     return res
 
 
@@ -2097,6 +2087,7 @@ class DriveTrashIn(BaseModel):
     dry_run: bool = True
     confirm: bool = False
     permanent: bool = False
+    preview_token: str = Field(default="", max_length=64)
     reason: str = Field(default="", max_length=255)
 
 
@@ -2126,42 +2117,39 @@ def get_drive_account_files(
     return list_drive_account_files_short_session(account_id=account_id, path=path, fid=fid, use_cache=use_cache)
 
 
-@router.post('/{account_id:int}/trash', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
+@router.post('/{account_id:int}/trash', dependencies=[Depends(require_permissions_scoped(DRIVE_ACCOUNT_WRITE))])
 def post_drive_account_trash(
     request: Request,
     account_id: int,
     payload: DriveTrashIn,
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ):
     """F-078: 将指定网盘文件移入网盘回收站（默认 dry_run=true，真实删除需 confirm=true，上限 50 项）。"""
     from app.services.drive_trash import trash_drive_files
 
-    res = trash_drive_files(
-        db,
-        account_id=account_id,
-        fids=payload.fids,
-        paths=payload.paths,
-        dry_run=bool(payload.dry_run),
-        confirm=bool(payload.confirm),
-        permanent=bool(payload.permanent),
-        deleted_by=str(current.user.username or ""),
-        reason=str(payload.reason or ""),
-        trigger="manual",
-    )
-    if not payload.dry_run:
-        audit.write_audit_log(
+    with session_scope() as db:
+        res = trash_drive_files(
             db,
-            actor_user_id=current.user.id,
-            action='drive_account.trash',
-            target_type='drive_account',
-            target_id=str(account_id),
-            ip=get_client_ip(request),
-            user_agent=request.headers.get('user-agent'),
-            success=bool(res.get("ok")),
-            detail=str(res.get("message") or "")[:200],
+            account_id=account_id,
+            fids=payload.fids, paths=payload.paths,
+            dry_run=payload.dry_run, confirm=payload.confirm,
+            permanent=payload.permanent, preview_token=payload.preview_token,
+            deleted_by=str(current.user.username or ""),
+            reason=str(payload.reason or ""),
+            trigger="manual",
         )
-        db.commit()
+        if not payload.dry_run:
+            audit.write_audit_log(
+                db,
+                actor_user_id=current.user.id,
+                action='drive_account.trash',
+                target_type='drive_account',
+                target_id=str(account_id),
+                ip=get_client_ip(request),
+                user_agent=request.headers.get('user-agent'),
+                success=bool(res.get("ok")),
+                detail=str(res.get("message") or "")[:200],
+            )
     return res
 
 
@@ -2239,30 +2227,31 @@ def post_drive_account_trash_restore(
     return res
 
 
-@router.post('/trash/purge-expired', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
+@router.post('/trash/purge-expired', dependencies=[Depends(require_permissions_scoped(DRIVE_ACCOUNT_WRITE))])
 def post_purge_expired_soft_deletes(
     request: Request,
     payload: SoftDeletePurgeIn | None = None,
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ):
     """R2-152: 手动触发到期软删除记录真删清理（默认定时任务也会每日自动执行）。"""
     from app.services.drive_trash import purge_expired_soft_delete_items
 
     body = payload or SoftDeletePurgeIn()
-    res = purge_expired_soft_delete_items(db, account_id=body.account_id, trigger="manual")
-    audit.write_audit_log(
-        db,
-        actor_user_id=current.user.id,
-        action='drive_account.soft_delete.purge',
-        target_type='soft_delete',
-        target_id=str(body.account_id) if body.account_id is not None else 'all',
-        ip=get_client_ip(request),
-        user_agent=request.headers.get('user-agent'),
-        success=bool(res.get("ok")),
-        detail=str(res.get("message") or "")[:200],
-    )
-    db.commit()
+    res = purge_expired_soft_delete_items(account_id=body.account_id, trigger="manual")
+    try:
+        with session_scope() as db:
+            audit.write_audit_log(
+                db,
+                actor_user_id=current.user.id,
+                action='drive_account.soft_delete.purge',
+                target_type='soft_delete', target_id=str(body.account_id) if body.account_id is not None else 'all',
+                ip=get_client_ip(request),
+                user_agent=request.headers.get('user-agent'),
+                success=bool(res.get("ok")),
+                detail=str(res.get("message") or "")[:200],
+            )
+    except Exception as exc:
+        logger.warning("软删清理已执行，审计失败 err=%s", type(exc).__name__)
     return res
 
 

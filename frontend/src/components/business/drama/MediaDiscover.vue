@@ -8,6 +8,7 @@ import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { useMediaDiscoverQuery, useDoubanListQuery, useTmdbDiscoverQuery, useTmdbSearchQuery } from '@/hooks/queries/media'
 import { fetchLibraryStatusIndex, type LibraryStatusEntry } from '@/api/organizeHub'
+import { useSearchRequest } from '@/lib/searchRequest'
 import { fetchTaskSuggestions } from '@/api/resourceSearch'
 import { fetchResourceSearchHealth } from '@/api/opsCenter'
 import { useToast } from '@/composables/useToast'
@@ -106,6 +107,19 @@ const tmdbDiscoverType = computed<'movie' | 'tv'>(() => activeTmdbPreset.value.t
 const tmdbDiscoverKind = computed<'popular' | 'top_rated' | 'upcoming'>(() => activeTmdbPreset.value.kind)
 const isUpcomingDisabled = computed(() => tmdbDiscoverKind.value === 'upcoming')
 const activeGenreList = computed(() => (tmdbDiscoverType.value === 'tv' ? TV_GENRES : MOVIE_GENRES))
+
+function reconcileTmdbGenres() {
+  const validIds = new Set(activeGenreList.value.map(genre => genre.id))
+  tmdbFilters.value.genres = tmdbFilters.value.genres.filter(id => validIds.has(id))
+}
+
+// 旧链接可能带有其他榜单的类型，首次请求前先清理。
+reconcileTmdbGenres()
+const initialGenres = tmdbFilters.value.genres.join(',')
+if (route.query.g && route.query.g !== initialGenres) {
+  void router.replace({ query: { ...route.query, g: initialGenres || undefined } })
+}
+
 const activeFilterCount = computed(() => {
   const f = tmdbFilters.value
   let count = 0
@@ -188,7 +202,7 @@ const doubanTmdbConfigured = computed(() => Boolean(doubanData.value?.tmdb_confi
 const activeTmdbData = computed(() => (isTmdbSearchMode.value ? tmdbSearchData.value : tmdbDiscoverData.value))
 const tmdbItems = computed<TMDBBrief[]>(() => activeTmdbData.value?.items || [])
 const tmdbConfigured = computed(() => activeTmdbData.value?.configured !== false)
-const tmdbTotalPages = computed(() => activeTmdbData.value?.total_pages || 0)
+const tmdbTotalPages = computed(() => Math.min(activeTmdbData.value?.total_pages || 0, 500))
 const tmdbLoading = computed(() => (isTmdbSearchMode.value ? tmdbSearchLoading.value : tmdbDiscoverLoading.value))
 const tmdbFetching = computed(() => (isTmdbSearchMode.value ? tmdbSearchFetching.value : tmdbDiscoverFetching.value))
 const currentTmdbPage = computed(() => (isTmdbSearchMode.value ? searchPage.value : tmdbDiscoverPage.value))
@@ -249,11 +263,13 @@ function clearTmdbSearch() {
 
 function selectTmdbPreset(key: TmdbDiscoverPresetKey) {
   tmdbPresetKey.value = key
+  reconcileTmdbGenres()
   tmdbDiscoverPage.value = 1
   if (searchQuery.value) {
     searchInput.value = ''
     searchQuery.value = ''
   }
+  syncFiltersToUrl()
 }
 
 function tmdbNextPage() {
@@ -487,26 +503,35 @@ function openSearchSourceSettingsFromDetail() {
   void router.push('/settings?section=engines&sub=search')
 }
 
+const cloudRequest = useSearchRequest(() => { cloudSearching.value = false })
+watch(detailItem, cloudRequest.cancel, { flush: 'sync' })
+
 async function searchCloudResourcesForDetail() {
-  if (!detailItem.value || cloudSearching.value) return
+  if (!detailItem.value) return
+  const req = cloudRequest.start()
   cloudSearching.value = true
   cloudSearchDone.value = false
   cloudNoSourceAvailable.value = false
   try {
-    const res = await fetchTaskSuggestions(detailItem.value.title, 20)
+    const res = await fetchTaskSuggestions(detailItem.value.title, 20, null, null, null, false, { signal: req.signal })
+    if (!req.current()) return
     cloudResults.value = (res.data || []).filter((it) => Boolean(it.shareurl))
     if (cloudResults.value.length === 0) {
-      const health = await fetchResourceSearchHealth(false).catch(() => null)
+      const health = await fetchResourceSearchHealth(false, req.signal).catch(() => null)
+      if (!req.current()) return
       if (health && Number(health.healthy_count ?? 0) === 0) {
         cloudNoSourceAvailable.value = true
       }
     }
   } catch (e: any) {
+    if (req.ignore(e)) return
     toast.error(e?.response?.data?.message || e?.message || '搜索云盘资源失败')
     cloudResults.value = []
   } finally {
-    cloudSearching.value = false
-    cloudSearchDone.value = true
+    if (req.current()) {
+      cloudSearching.value = false
+      cloudSearchDone.value = true
+    }
   }
 }
 

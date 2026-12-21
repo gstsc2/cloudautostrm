@@ -58,6 +58,14 @@ def post_match_variety_air_date(
         )
         if matched_ep is None:
             return
+        # 反查函数在指定季缺失时会回退到其他季。此时连集号也不能照搬。
+        if parse.explicit_season and int(matched_ep["season"]) != parse.explicit_season:
+            result.needs_confirm = True
+            result.confidence = min(result.confidence, 0.6)
+            result.reason = "；".join(filter(None, (
+                result.reason, f"TMDB 期数反查命中其他季，保留文件名 S{parse.explicit_season:02d}，需人工确认",
+            )))
+            return
         result.season = int(matched_ep["season"])
         result.episode = int(matched_ep["episode"])
         result.has_explicit_episode = True

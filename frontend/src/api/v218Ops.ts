@@ -269,7 +269,9 @@ export async function encryptPlaintextCredentials(payload?: { dry_run?: boolean;
     before: CredentialEncryptionAudit
     after: CredentialEncryptionAudit
     message: string
-  }>('/credentials/encrypt-plaintext', payload || { dry_run: false, create_backup: true })
+  }>('/credentials/encrypt-plaintext', payload || { dry_run: false, create_backup: true }, {
+    timeout: 180000,
+  })
   return data
 }
 
@@ -289,7 +291,9 @@ export async function cleanupUndecryptableCredentials(payload?: {
     before: CredentialEncryptionAudit
     after: CredentialEncryptionAudit
     message: string
-  }>('/credentials/cleanup-undecryptable', payload || { dry_run: false, create_backup: true })
+  }>('/credentials/cleanup-undecryptable', payload || { dry_run: false, create_backup: true }, {
+    timeout: 180000,
+  })
   return data
 }
 
@@ -302,7 +306,7 @@ export async function rotateCredentialKey(key: string, confirm = true) {
     backup_filename: string
     relogin_required: boolean
     message: string
-  }>(`/credentials/rotate/${encodeURIComponent(key)}`, { confirm })
+  }>(`/credentials/rotate/${encodeURIComponent(key)}`, { confirm }, { timeout: 180000 })
   return data
 }
 

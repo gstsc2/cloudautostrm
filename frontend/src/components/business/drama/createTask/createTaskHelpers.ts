@@ -1,3 +1,4 @@
+import { buildSubdirShareurl } from '@/utils/shareUrl'
 import { getDriveTypeLabel } from '@/utils/driveType'
 import type { TMDBBrief } from '@/types/media'
 
@@ -45,7 +46,7 @@ function detachGluedPasscodeFromUrl(url: string): { cleaned: string; pwd: string
 export function extractShareUrlFromPastedText(raw: string): string {
   const text = String(raw || '').trim()
   if (!text) return ''
-  if (/^(?:magnet:|ed2k:)/i.test(text)) return text
+  if (/^(?!https?:)[a-z][a-z\d+.-]*:/i.test(text)) return text
   if (!/\s/.test(text) && /^https?:\/\//i.test(text)) {
     const { cleaned, pwd } = detachGluedPasscodeFromUrl(text)
     if (pwd) {
@@ -106,24 +107,7 @@ export function mergeShareurlPasscode(rawUrl: string, passcode: string): string 
 
 /** 剥除分享链接上的子目录定位（#/list/share/xxx、fid= 参数），保留天翼/移动必填 hash 路由 */
 export function stripShareurlSubdir(shareurl: string): string {
-  const baseUrl = String(shareurl || '').trim()
-  if (!baseUrl) return baseUrl
-  if (/^https?:\/\/(?:yun|caiyun|mcloud)\.139\.com/i.test(baseUrl) || /^https?:\/\/(?:[a-z0-9-]+\.)?cloud\.189\.cn\/[^\s#]*#\/(?:t|s)\//i.test(baseUrl)) {
-    const [head, frag = ''] = baseUrl.split('#', 2)
-    const cleanHead = head.replace(/([?&])fid=[^&#]*/gi, '$1').replace(/[?&]+$/, '').replace('?&', '?')
-    if (!frag) return cleanHead
-    const [fp, fq = ''] = frag.split('?', 2)
-    const kept = fq.split('&').filter((p) => p && !/^fid=/i.test(p))
-    return `${cleanHead}#${kept.length ? `${fp}?${kept.join('&')}` : fp}`
-  }
-  try {
-    const url = new URL(baseUrl.startsWith('http') ? baseUrl : `https://x.com/${baseUrl}`)
-    url.searchParams.delete('fid')
-    url.hash = ''
-    return baseUrl.startsWith('http') ? url.toString() : `${url.pathname.slice(1)}${url.search}`
-  } catch {
-    return baseUrl.replace(/#\/list\/share\/[^?]*/g, '').replace(/([?&])fid=[^&]*&?/g, '$1').replace(/[?&]$/, '')
-  }
+  return buildSubdirShareurl(shareurl, { fid: 'root' })
 }
 
 export function getTmdbTitle(item: TMDBBrief): string {

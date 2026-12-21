@@ -1,7 +1,7 @@
 """v2.50.0 Item 22 · P0: 统一入库后处理编排管线 PostIngestPipeline。
 
 职责：
-1. 按 `(storage_kind, account_id)` 对短时间内来自整理、追剧转存、文件管理、115 生活事件增量、
+1. 按存储类型、账号和任务禁刷范围对短时间内来自整理、追剧转存、文件管理、115 生活事件增量、
    手动/自动 STRM 重建、CAS 自动化与 302 预热的并发触发做有界防抖聚合；
 2. 将零散后置动作收敛为确定性 6 阶段串行有向无环图（DAG）：
    Stage 1 `strm`（先同步排空 cache_freshness 脏目录 + 定向刷新 → STRM 重建 + 清理死刮削索引）
@@ -24,8 +24,9 @@ import logging
 import os
 import threading
 import time
-from typing import Any, Iterator
+from typing import Any, Iterator, NamedTuple
 import uuid
+from weakref import WeakValueDictionary
 
 from sqlalchemy.orm import Session
 
@@ -35,6 +36,8 @@ from app.services.background_jobs import background_job_manager
 logger = logging.getLogger(__name__)
 
 DEFAULT_DEBOUNCE_SECONDS = 10.0
+_MAX_BUSY_RETRIES = 3
+_SYNC_REFRESH_LIMIT = 20
 RECENT_RUNS_MAX = 20
 STAGE_ORDER: tuple[str, ...] = (
     "strm",
@@ -45,6 +48,140 @@ STAGE_ORDER: tuple[str, ...] = (
     "prewarm",
     "mediainfo_preprobe",
 )
+
+
+def _resolve_post_ingest_sidecar_args(db: Session, mirror_targets: set[str]) -> dict[str, Any]:
+    """Only the explicit maintenance endpoint may mirror the whole library."""
+    from app.services import dl302_strm
+    from app.services.dl302_strm_parts.sidecar_policy import parse_strm_sidecar_categories, resolve_sidecar_mode
+
+    if not mirror_targets:
+        return {}
+    cfg = dl302_strm.load_effective_strm_config(db, create_if_missing=False)
+    mode = resolve_sidecar_mode(cfg.get("strm_sidecar_mode"), cfg.get("strm_mirror_sidecars"))
+    if mode == "off":
+        return {}
+    categories = ("subtitle",) if mode == "incremental_subtitle" else tuple(
+        parse_strm_sidecar_categories(cfg.get("strm_sidecar_categories"))
+    )
+    return {
+        "root_dir": str(cfg.get("strm_root_dir") or "/strm"),
+        "dirty_dirs": mirror_targets,
+        "categories": categories,
+        "max_files": max(10, min(2000, int(cfg.get("strm_sidecar_max_files") or 200))),
+        "overwrite_existing": bool(cfg.get("strm_sidecar_overwrite_existing")),
+    }
+
+
+def _mirror_by_scan_root(*, account_id, categories, max_files, overwrite_existing, dry_run, trigger,
+                         dirty_dirs=None, bind=None, asynchronous=False, actor_user_id=None, ip=None, user_agent=None):
+    """Run one bounded candidate batch with the shared mirror lock, pacing and cancellation."""
+    from app.services.dl302_strm_parts import sidecar_mirror as mirror
+    from app.services.dl302_strm_parts.sidecar_policy import collect_by_scan_root
+
+    try:
+        allowed = mirror.normalize_sidecar_categories(categories)
+    except ValueError as exc:
+        return {"ok": False, "message": str(exc)}
+    if not dry_run:
+        with mirror._MIRROR_LOCK:
+            if mirror._MIRROR_RUNNING or mirror._MIRROR_SHUTDOWN_EVENT.is_set():
+                return {"ok": False, "queued": False, "message": "伴随文件镜像正在执行或停止中"}
+            mirror._MIRROR_RUNNING = True
+            mirror._MIRROR_CANCEL_EVENT.clear()
+
+    def finish():
+        if not dry_run:
+            with mirror._MIRROR_LOCK:
+                mirror._MIRROR_RUNNING = False
+                mirror._MIRROR_PROGRESS.clear()
+                mirror._MIRROR_CANCEL_EVENT.clear()
+
+    def progress(snapshot):
+        with mirror._MIRROR_LOCK:
+            mirror._MIRROR_PROGRESS.update(snapshot)
+
+    def run(ctx=None):
+        started = time.monotonic()
+        try:
+            with session_scope(bind=bind, auto_commit=False) as db:
+                collected = collect_by_scan_root(
+                    db, account_id=account_id, dirty_dirs=dirty_dirs, max_files=max_files,
+                    categories=allowed, overwrite_existing=overwrite_existing,
+                )
+            if not dry_run:
+                progress({"started_mono": started, "trigger": trigger, "categories": list(allowed)})
+            downloads = mirror._execute_sidecar_downloads(
+                collected["candidates"], db_for_downloader=None, dry_run=dry_run,
+                max_bytes=mirror.DEFAULT_MAX_SIDECAR_BYTES, pace_seconds=None,
+                downloader=None, progress_cb=None if dry_run else progress,
+            )
+            result = mirror._build_mirror_result(
+                dry_run=dry_run, trigger=trigger, started_mono=started, eff_max_files=max_files,
+                collected=collected, exec_res=downloads, allowed_categories=allowed,
+                overwrite_existing=overwrite_existing,
+            )
+            if actor_user_id is not None:
+                from app.services import audit
+
+                with session_scope(bind=bind) as db:
+                    audit.write_audit_log(
+                        db, actor_user_id=actor_user_id, action="dl302.strm.mirror_sidecars",
+                        target_type="dl302_setting", target_id=str(account_id or "all"),
+                        ip=ip, user_agent=user_agent, success=result["ok"], detail=result["message"][:200],
+                    )
+            return result
+        finally:
+            finish()
+
+    if dry_run or not asynchronous:
+        return run()
+    try:
+        background_job_manager.submit(
+            "sidecar_mirror", run, name="伴随文件镜像", max_concurrency=1,
+            cancel_event=mirror._MIRROR_CANCEL_EVENT, on_cancel=finish,
+        )
+    except Exception:
+        finish()
+        raise
+    return {"ok": True, "queued": True, "started": True, "running": True, "categories": list(allowed)}
+
+
+def run_manual_sidecar_mirror(*, account_id, sync, **options):
+    from app.services.dl302_strm_parts import sidecar_mirror, sidecar_policy
+
+    with session_scope(auto_commit=False) as db:
+        split = sidecar_policy.needs_split_collection(db, account_id)
+    if split:
+        return _mirror_by_scan_root(account_id=account_id, asynchronous=not sync, trigger="manual", **options)
+    return sidecar_mirror.run_sidecar_mirror_for_api(account_id=account_id, sync=sync, **options)
+
+
+def _run_auto_sidecar(db, account_id, trigger, args, split):
+    from app.services.dl302_strm_parts import sidecar_mirror
+
+    if split:
+        return _mirror_by_scan_root(
+            account_id=account_id, dry_run=False, trigger=trigger, bind=db.get_bind() if db is not None else None,
+            **{k: v for k, v in args.items() if k != "root_dir"},
+        )
+    # The standard engine uses the collector's short-session path, releasing
+    # the read connection before contacting the drive.
+    from app.db.session import engine
+    provided = db if db is not None and db.get_bind() is not engine else None
+    return sidecar_mirror.run_sidecar_mirror_once(
+        **args, account_id=account_id, trigger=trigger, dry_run=False, db=provided,
+    )
+
+
+def _notify_workflow_ingest_done(primary_trigger, strm_rebuilt, media_refreshed):
+    if primary_trigger.startswith("workflow") or not (strm_rebuilt or media_refreshed):
+        return
+    try:
+        from app.services.workflow_engine import dispatch_workflow_event
+        dispatch_workflow_event("ingest_done", {"new_files": max(int(strm_rebuilt), 1), "strm_written": int(strm_rebuilt)})
+    except Exception as exc:
+        logger.warning("入库工作流触发失败: %s", type(exc).__name__)
 
 
 def _utc_now_iso() -> str:
@@ -94,7 +231,29 @@ def _derive_refresh_dirs(paths: list[str] | None) -> list[str]:
         if cand not in seen:
             seen.add(cand)
             dirs.append(cand)
-    return dirs[:20]
+    return dirs
+
+
+def _pre_refresh_dirs(account_id: int, dirs: list[str], trigger: str) -> list[str]:
+    """按首次出现顺序同步补刷，返回超出预算或未能完成的目录。"""
+    from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths, scan_is_complete
+
+    pending = []
+    for path in dirs[:_SYNC_REFRESH_LIMIT]:
+        try:
+            stats = refresh_drive_account_lsdir_paths(
+                account_id, savepath=path, relative_dir_paths=None,
+                source=f"{trigger}.pre_strm_refresh", recursive_savepath=False,
+                allow_static_path_rescan=True, wait_if_busy=True,
+                max_wait_seconds=30.0, trigger_strm=False,
+            )
+            if scan_is_complete(stats):
+                continue
+        except Exception as exc:
+            logger.warning("post_ingest pre-strm refresh failed trigger=%s account_id=%s: %s", trigger, account_id, exc)
+        pending.append(path)
+    pending.extend(dirs[_SYNC_REFRESH_LIMIT:])
+    return pending
 
 
 def _resolve_debounce_seconds(override: float | None = None) -> float:
@@ -111,13 +270,28 @@ def _resolve_debounce_seconds(override: float | None = None) -> float:
     return DEFAULT_DEBOUNCE_SECONDS
 
 
-def _normalize_batch_key(storage_kind: str | None, account_id: int | None) -> tuple[str, int]:
-    sk = str(storage_kind or "cloud").strip().lower() or "cloud"
+class _BatchKey(NamedTuple):
+    storage_kind: str
+    account_id: int
+    skip_media_kinds: frozenset[str]
+
+
+class _RefreshScope(NamedTuple):
+    account_id: int
+    skip: frozenset[str]
+    trigger: str
+    paths: tuple[str, ...]
+    dirs: tuple[str, ...]
+
+
+def _normalize_batch_key(req: PostIngestRequest) -> _BatchKey:
+    sk = str(req.storage_kind or "cloud").strip().lower() or "cloud"
     try:
-        aid = max(0, int(account_id or 0))
+        aid = max(0, int(req.account_id or 0))
     except (TypeError, ValueError):
         aid = 0
-    return (sk, aid)
+    # 同一账号上不同任务的路径不能跨禁刷范围合并。
+    return _BatchKey(sk, aid, frozenset(req.skip_media_kinds))
 
 
 @dataclass
@@ -128,6 +302,7 @@ class PostIngestRequest:
     removed_paths: list[str] = field(default_factory=list)
     trigger: str = "storage_mutation"
     want_strm: bool = True
+    strm_sync_safe: bool | None = None
     want_sidecar: bool = True
     want_nfo: bool = True
     want_media_refresh: bool = True
@@ -146,15 +321,25 @@ class PostIngestRequest:
     sidecar_dirty_dirs: list[str] = field(default_factory=list)
     changed_strm_paths: list[str] = field(default_factory=list)
     changed_strm_count: int = 0
-    sidecar_full_library: bool = False
+    sidecar_full_library: bool = False  # Accepted for older callers. Automatic batches ignore this flag.
     force_prewarm_in_testing: bool = False
+    source_ref: str = field(default="", repr=False)
+    source_task_id: int | None = None
+    tmdb_id: int | None = None
+    media_type: str | None = None
+    season: int | None = None
+    episode: int | None = None
+    skip_media_kinds: frozenset[str] = frozenset()
+    busy_retries: int = 0
 
 
 @dataclass
 class _PendingBatch:
-    key: tuple[str, int]
+    key: _BatchKey
     storage_kind: str
     account_id: int
+    busy_retries: int = 0
+    refresh_scopes: dict[int, _RefreshScope] = field(default_factory=dict, repr=False)
     changed_paths: list[str] = field(default_factory=list)
     removed_paths: list[str] = field(default_factory=list)
     changed_dirs: list[str] = field(default_factory=list)
@@ -168,18 +353,29 @@ class _PendingBatch:
     triggers: list[str] = field(default_factory=list)
     root_dir: str | None = None
     want_strm: bool = False
+    strm_sync_safe: bool | None = None
     want_sidecar: bool = False
     want_nfo: bool = False
     want_media_refresh: bool = False
     want_mediainfo_preprobe: bool = False
     want_cas: bool = False
     want_prewarm: bool = False
-    sidecar_full_library: bool = False
     force_prewarm_in_testing: bool = False
     enqueued_at: str = field(default_factory=_utc_now_iso)
     timer: threading.Timer | None = field(default=None, repr=False)
     timer_token: int = 0
     coalesced_events: int = 0
+    lineage_refs: dict[str, tuple[str, str, int | None, dict[str, Any]]] = field(default_factory=dict, repr=False)
+
+    def can_remove_dead_items(self, status):
+        if self.want_strm:
+            return status == "ok" and self.strm_sync_safe is not False
+        return self.strm_sync_safe is True
+
+    def remember_source(self, paths, trig, req):
+        identity = dict(tmdb_id=req.tmdb_id, media_type=req.media_type, season=req.season,
+                        episode=req.episode) if req.tmdb_id else {}
+        self.lineage_refs.update(dict.fromkeys(paths, (trig, req.source_ref, req.source_task_id, identity)))
 
 
 class _CombinedCancelEvent:
@@ -218,7 +414,9 @@ class PostIngestPipeline:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._pending_batches: dict[tuple[str, int], _PendingBatch] = {}
+        self._pending_batches: dict[_BatchKey, _PendingBatch] = {}
+        # 定时器弹出后、后台作业开跑前仍需知道同轮其他任务的禁刷路径。
+        self._cloud_batches: WeakValueDictionary[int, _PendingBatch] = WeakValueDictionary()
         self._shutting_down = False
         self._shutdown_event = threading.Event()
         self._active_runs = 0
@@ -242,13 +440,14 @@ class PostIngestPipeline:
             yield wdb
 
     def _build_batch_from_request(self, req: PostIngestRequest) -> _PendingBatch:
-        key = _normalize_batch_key(req.storage_kind, req.account_id)
+        key = _normalize_batch_key(req)
         batch = _PendingBatch(
             key=key,
-            storage_kind=key[0],
-            account_id=key[1],
+            storage_kind=key.storage_kind,
+            account_id=key.account_id,
+            busy_retries=req.busy_retries,
             root_dir=str(req.root_dir).strip() if req.root_dir else None,
-            want_strm=bool(req.want_strm),
+            want_strm=bool(req.want_strm), strm_sync_safe=req.strm_sync_safe,
             want_sidecar=bool(req.want_sidecar),
             want_nfo=bool(req.want_nfo),
             want_media_refresh=bool(req.want_media_refresh),
@@ -256,7 +455,6 @@ class PostIngestPipeline:
             want_cas=bool(req.want_cas),
             want_prewarm=bool(req.want_prewarm),
             changed_strm_count=max(0, int(req.changed_strm_count or 0)),
-            sidecar_full_library=bool(req.sidecar_full_library),
             force_prewarm_in_testing=bool(req.force_prewarm_in_testing),
         )
         _extend_unique(batch.changed_paths, req.changed_paths, normalizer=_norm_posix_path)
@@ -270,10 +468,11 @@ class PostIngestPipeline:
         _extend_unique(batch.cas_file_paths, req.cas_file_paths, normalizer=_norm_posix_path)
         trig = str(req.trigger or "storage_mutation").strip() or "storage_mutation"
         batch.triggers.append(trig)
+        batch.remember_source(batch.changed_paths, trig, req)
         return batch
 
     def enqueue(self, req: PostIngestRequest) -> dict[str, Any]:
-        key = _normalize_batch_key(req.storage_kind, req.account_id)
+        key = _normalize_batch_key(req)
         key_str = f"{key[0]}:{key[1]}"
 
         norm_changed = []
@@ -305,7 +504,6 @@ class PostIngestPipeline:
             or norm_strm_paths
             or req.want_strm
             or req.want_nfo
-            or (req.want_sidecar and req.sidecar_full_library)
             or norm_urls
             or norm_cas_files
         )
@@ -336,26 +534,30 @@ class PostIngestPipeline:
                 _extend_unique(existing.prewarm_urls, norm_urls)
                 _extend_unique(existing.cas_file_paths, norm_cas_files)
                 trig = str(req.trigger or "storage_mutation").strip() or "storage_mutation"
+                existing.remember_source(norm_changed, trig, req)
                 if trig not in existing.triggers:
                     existing.triggers.append(trig)
                 if req.root_dir:
                     existing.root_dir = str(req.root_dir).strip()
                 existing.want_strm = existing.want_strm or bool(req.want_strm)
+                existing.strm_sync_safe = existing.strm_sync_safe is True and req.strm_sync_safe is True
                 existing.want_sidecar = existing.want_sidecar or bool(req.want_sidecar)
                 existing.want_nfo = existing.want_nfo or bool(req.want_nfo)
                 existing.want_media_refresh = existing.want_media_refresh or bool(req.want_media_refresh)
                 existing.want_mediainfo_preprobe = existing.want_mediainfo_preprobe or bool(req.want_mediainfo_preprobe)
                 existing.want_cas = existing.want_cas or bool(req.want_cas)
                 existing.want_prewarm = existing.want_prewarm or bool(req.want_prewarm)
-                existing.sidecar_full_library = existing.sidecar_full_library or bool(req.sidecar_full_library)
                 existing.force_prewarm_in_testing = existing.force_prewarm_in_testing or bool(req.force_prewarm_in_testing)
                 existing.coalesced_events += 1
+                existing.busy_retries = max(existing.busy_retries, req.busy_retries)
                 self._stats["merged_events"] += 1
                 batch = existing
             else:
                 batch = self._build_batch_from_request(req)
                 self._pending_batches[key] = batch
 
+            if batch.storage_kind == "cloud" and batch.want_strm:
+                self._cloud_batches[id(batch)] = batch
             batch.timer_token += 1
             tok = batch.timer_token
             timer = threading.Timer(delay, self._on_debounce_fire, args=(key, tok))
@@ -385,7 +587,7 @@ class PostIngestPipeline:
             stoppable=False,
         )
 
-    def _on_debounce_fire(self, key: tuple[str, int], expected_token: int) -> None:
+    def _on_debounce_fire(self, key: _BatchKey, expected_token: int) -> None:
         with self._lock:
             if self._shutting_down:
                 return
@@ -403,7 +605,7 @@ class PostIngestPipeline:
     def flush_now(self, key: tuple[str, int] | None = None, *, sync: bool = False) -> list[dict[str, Any]]:
         popped: list[_PendingBatch] = []
         with self._lock:
-            target_keys = [key] if key is not None else list(self._pending_batches.keys())
+            target_keys = [k for k in self._pending_batches if key is None or k[:2] == key]
             for k in target_keys:
                 b = self._pending_batches.pop(k, None)
                 if b is None:
@@ -434,7 +636,65 @@ class PostIngestPipeline:
 
     def run_sync(self, req: PostIngestRequest, db: Session | None = None) -> dict[str, Any]:
         batch = self._build_batch_from_request(req)
-        return self._execute_dag(batch, db=db, sync_mode=True)
+        if db is None:
+            return self._execute_dag(batch, db=None, sync_mode=True)
+
+        # STRM、NFO 和预探测内部会结束各自的事务。复用调用方连接，仅允许它们释放保存点。
+        db.flush()
+        conn = db.connection()
+        if conn.dialect.name == "sqlite" and not conn.connection.driver_connection.in_transaction:
+            # SQLite 延迟 BEGIN，缺少外层事务时 RELEASE 首个保存点会直接提交。
+            conn.exec_driver_sql("BEGIN")
+        with Session(bind=conn, join_transaction_mode="create_savepoint", autoflush=db.autoflush) as stage_db:
+            result = self._execute_dag(batch, db=stage_db, sync_mode=True)
+            stage_db.commit()
+            return result
+
+    def _snapshot_refresh_scopes(self, batch: _PendingBatch) -> None:
+        # 同步调用可能在全局重建与刷库之间完成并退出，先保留参与本轮的路径。
+        with self._lock:
+            peers = {id(peer): peer for peer in self._cloud_batches.values()}
+            peers[id(batch)] = batch
+            if not any(b.key.skip_media_kinds for b in peers.values()):
+                return
+            for peer in peers.values():
+                if not peer.want_media_refresh or (peer.root_dir and batch.root_dir and peer.root_dir != batch.root_dir):
+                    continue
+                batch.refresh_scopes[id(peer)] = _RefreshScope(
+                    peer.account_id, peer.key.skip_media_kinds, peer.triggers[0],
+                    (*peer.changed_paths, *peer.removed_paths), (*peer.changed_dirs, *peer.removed_dirs),
+                )
+
+    def _refresh_groups(self, db, cfg, batch, changed, removed, deleted):
+        """首次全库重建可能已写完其他批次的文件，按输出目录一次分发，不等第二次空重建。"""
+        from app.models.drive_account import DriveAccount
+        from app.services.dl302_strm_parts.media_refresh import cloud_batch_output_dirs
+
+        default = (batch.key.skip_media_kinds, batch.triggers[0])
+        if batch.storage_kind == "cloud" and batch.want_strm:
+            self._snapshot_refresh_scopes(batch)
+        if not batch.refresh_scopes:
+            return {default: (sorted(changed), sorted(removed), list(deleted))}
+
+        owners = {}
+        for account_id, skip, trigger, paths, explicit in batch.refresh_scopes.values():
+            account = db.get(DriveAccount, account_id) if account_id else None
+            dirs = cloud_batch_output_dirs(cfg, account, paths)
+            for directory in dirs.union(explicit):
+                # 多任务共用同一刷新目录时，仅跳过所有任务都明确禁用的服务。
+                if directory in owners:
+                    skip_here, previous = owners[directory]
+                    owners[directory] = (skip_here & skip, trigger if not skip else previous)
+                else:
+                    owners[directory] = (skip, trigger)
+
+        groups = {}
+        for index, values in enumerate((sorted(changed), sorted(removed), deleted)):
+            for value in values:
+                directory = value.rpartition("/")[0] if index == 2 else value
+                policy = owners.get(directory, (frozenset(), batch.triggers[0]))
+                groups.setdefault(policy, ([], [], []))[index].append(value)
+        return groups
 
     def _run_stage4_media_refresh(
         self,
@@ -456,29 +716,67 @@ class PostIngestPipeline:
             cfg = dl302_strm.load_effective_strm_config(wdb)
             eff_root = str(batch.root_dir or cfg.get("strm_root_dir") or eff_root_dir).strip() or "/strm"
             if changed_dirs_set or removed_dirs_set or removed_strm_paths_list:
-                ref_res = strm_media_refresh.refresh_media_for_strm_dirty_dirs(
-                    wdb, root_dir=eff_root, changed_dirs=sorted(changed_dirs_set),
-                    removed_dirs=sorted(removed_dirs_set), removed_strm_paths=list(removed_strm_paths_list),
-                    trigger=primary_trigger,
-                )
+                groups = self._refresh_groups(wdb, cfg, batch, changed_dirs_set, removed_dirs_set, removed_strm_paths_list)
+                results = []
+                # 仍按上限分批，但不允许跨任务向上折叠到共同父目录。
+                scope_options = {"preserve_directories": True} if batch.refresh_scopes else {}
+                for (skip, trigger), (changed, removed, deleted) in groups.items():
+                    results.append(strm_media_refresh.refresh_media_for_strm_dirty_dirs(
+                        wdb, root_dir=eff_root, changed_dirs=changed, removed_dirs=removed,
+                        removed_strm_paths=deleted, trigger=trigger, skip_media_kinds=skip,
+                        sync_safe=batch.can_remove_dead_items(strm_stage_status), **scope_options,
+                    ))
             elif batch.storage_kind == "cloud" and batch.want_strm and strm_stage_status == "ok":
                 return "skipped", False, None
             else:
-                fallback_dirs = _derive_refresh_dirs([*batch.changed_paths, *batch.removed_paths])
+                fallback_dirs = _derive_refresh_dirs([*batch.changed_paths, *batch.removed_paths])[:20]
                 if not (fallback_dirs or batch.storage_kind == "local"):
                     return "skipped", False, None
-                ref_res = refresh_all_enabled(
-                    wdb, paths=fallback_dirs or None, trigger=primary_trigger, strm_root_dir=eff_root
-                )
+                results = [refresh_all_enabled(
+                    wdb, paths=fallback_dirs or None, trigger=primary_trigger, strm_root_dir=eff_root,
+                    skip_media_kinds=batch.key.skip_media_kinds,
+                )]
             if db is None:
                 wdb.commit()
-            if isinstance(ref_res, dict) and (
-                ref_res.get("skipped") or str(ref_res.get("message") or "").strip() == "no_enabled_target"
-            ):
-                return "skipped", False, None
-            if isinstance(ref_res, dict) and ref_res.get("ok") is False:
-                return "failed", False, str(ref_res.get("message") or "media refresh failed")[:300]
-            return "ok", bool((ref_res or {}).get("ok", True)), None
+            refreshed = False
+            for res in results:
+                if res and (res.get("skipped") or res.get("message") == "no_enabled_target"):
+                    continue
+                if res and res.get("ok") is False:
+                    return "failed", False, str(res.get("message") or "media refresh failed")[:300]
+                refreshed = True
+            return ("ok" if refreshed else "skipped"), refreshed, None
+
+    def _rebuild_for_batch(self, db: Session, batch: _PendingBatch, options: dict[str, Any]):
+        from app.services.dl302_strm import maybe_auto_generate_dl302_strm
+
+        # 普通批次也可能写出禁刷任务的文件，锁忙时统一留在本管线重试。
+        self._snapshot_refresh_scopes(batch)
+        if "defer_busy_rebuild" in inspect.signature(maybe_auto_generate_dl302_strm).parameters:
+            options = dict(options, defer_busy_rebuild=True)
+        result = maybe_auto_generate_dl302_strm(db, **options)
+        if not result or result.get("reason") != "strm_sync_running":
+            return result
+        if batch.busy_retries >= _MAX_BUSY_RETRIES:
+            return dict(result, queued=False, exhausted=True)
+        try:
+            retry = self.enqueue(PostIngestRequest(
+                account_id=batch.account_id, storage_kind=batch.storage_kind, trigger=options["source"],
+                changed_paths=batch.changed_paths, removed_paths=batch.removed_paths,
+                root_dir=batch.root_dir, want_mediainfo_preprobe=batch.want_mediainfo_preprobe,
+                changed_dirs=batch.changed_dirs, removed_dirs=batch.removed_dirs,
+                removed_strm_paths=batch.removed_strm_paths, sidecar_dirty_dirs=batch.sidecar_dirty_dirs,
+                changed_strm_paths=batch.changed_strm_paths, changed_strm_count=batch.changed_strm_count,
+                busy_retries=batch.busy_retries + 1, strm_sync_safe=batch.strm_sync_safe,
+                skip_media_kinds=batch.key.skip_media_kinds, want_media_refresh=batch.want_media_refresh,
+                want_strm=True, want_sidecar=batch.want_sidecar, want_nfo=batch.want_nfo,
+                want_cas=False, want_prewarm=batch.want_prewarm, debounce_seconds=DEFAULT_DEBOUNCE_SECONDS,
+            ))
+        except RuntimeError:
+            if not (self._shutting_down or getattr(background_job_manager, "_shutdown_flag", False)):
+                raise
+            return dict(result, queued=False)
+        return dict(result, queued=bool(retry.get("queued")))
 
     def _execute_dag(
         self,
@@ -496,6 +794,8 @@ class PostIngestPipeline:
 
         with self._lock:
             self._active_runs += 1
+            if batch.storage_kind == "cloud" and batch.want_strm:
+                self._cloud_batches[id(batch)] = batch
             self._idle_event.clear()
 
         stage_statuses: dict[str, str] = {s: "skipped" for s in STAGE_ORDER}
@@ -512,6 +812,7 @@ class PostIngestPipeline:
         prewarm_urls: list[str] = list(batch.prewarm_urls)
         has_strm_writes = bool(changed_strm_paths_list or changed_strm_count > 0)
         strm_rebuilt = False
+        strm_busy = False
         scrape_pruned = 0
         sidecar_mirrored = False
         nfo_backfilled = False
@@ -557,7 +858,9 @@ class PostIngestPipeline:
                     from app.services import cache_freshness_coordinator, dl302_strm
                     from app.services.media_sync_hooks import prune_dead_strm_scrape_items
 
-                    if batch.account_id > 0:
+                    pre_dirs = _derive_refresh_dirs(batch.changed_paths) if batch.account_id > 0 else []
+                    # 大批量整理已把全部父目录标脏，不能先同步排空整个队列绕过预算。
+                    if batch.account_id > 0 and len(pre_dirs) <= _SYNC_REFRESH_LIMIT:
                         try:
                             cache_freshness_coordinator.flush_dirty_dirs_now(
                                 int(batch.account_id),
@@ -575,30 +878,19 @@ class PostIngestPipeline:
                         eff_root_dir = str(batch.root_dir or cfg.get("strm_root_dir") or eff_root_dir).strip() or "/strm"
                         strm_ready = bool(cfg.get("strm_enabled")) and bool(str(cfg.get("strm_prefix_url") or "").strip())
 
-                    if strm_ready and batch.account_id > 0 and batch.changed_paths:
-                        pre_dirs = _derive_refresh_dirs(batch.changed_paths)
-                        if pre_dirs:
-                            try:
-                                from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
+                    pending = _pre_refresh_dirs(batch.account_id, pre_dirs, primary_trigger) if strm_ready and pre_dirs else []
+                    if pending:
+                        from app.models.drive_account import DriveAccount
 
-                                for rdir in pre_dirs[:6]:
-                                    refresh_drive_account_lsdir_paths(
-                                        int(batch.account_id),
-                                        savepath=rdir, relative_dir_paths=None,
-                                        source=f"{primary_trigger}.pre_strm_refresh",
-                                        recursive_savepath=False,
-                                        allow_static_path_rescan=True,
-                                        wait_if_busy=True,
-                                        max_wait_seconds=30.0,
-                                        trigger_strm=False,
-                                    )
-                            except Exception as pre_exc:
-                                logger.warning(
-                                    "post_ingest pre-strm lsdir refresh failed trigger=%s account_id=%s: %s",
-                                    primary_trigger,
-                                    batch.account_id,
-                                    pre_exc,
-                                )
+                        account = {"id": batch.account_id}
+                        with self._stage_db(db) as wdb:
+                            row = wdb.get(DriveAccount, batch.account_id)
+                            if row is not None:
+                                account.update(name=row.name, drive_type=row.drive_type)
+                        cache_freshness_coordinator.notify_mutation(
+                            account, pending, source=f"{primary_trigger}.deferred_strm_refresh",
+                            write_through_done=False, invalidate_adapter_cache=False, wake_monitor=False,
+                        )
 
                     with self._stage_db(db) as wdb:
                         if strm_ready:
@@ -609,8 +901,16 @@ class PostIngestPipeline:
                             }
                             if "skip_post_hooks" in sig.parameters:
                                 call_kw["skip_post_hooks"] = True
-                            strm_res = dl302_strm.maybe_auto_generate_dl302_strm(wdb, **call_kw)
-                            if isinstance(strm_res, dict):
+                            if (pending or cache_freshness_coordinator.has_pending_dirty_dirs(batch.account_id)) and "prune_orphans" in sig.parameters:
+                                call_kw["prune_orphans"] = False
+                            strm_res = self._rebuild_for_batch(wdb, batch, call_kw)
+                            if (strm_res or {}).get("reason") == "strm_sync_running":
+                                strm_busy = True
+                                stage_statuses["strm"] = "queued" if strm_res.get("queued") else "skipped"
+                                if strm_res.get("exhausted"):
+                                    stage_statuses["strm"] = "failed"
+                                    stage_errors["strm"] = "STRM 重建持续忙碌，已达到重试上限"
+                            elif isinstance(strm_res, dict):
                                 strm_rebuilt = bool(strm_res.get("ok", True))
                                 eff_root_dir = str(strm_res.get("strm_root_dir") or eff_root_dir).strip() or eff_root_dir
                                 added_cnt = int(strm_res.get("added_files") or 0)
@@ -648,7 +948,7 @@ class PostIngestPipeline:
                                     prewarm_urls = prioritized
                                 _extend_unique(prewarm_urls, list(strm_res.get("prewarm_urls") or []))
                                 _extend_unique(prewarm_urls, list(strm_res.get("all_urls") or []))
-                                stage_statuses["strm"] = "ok"
+                                stage_statuses["strm"] = "ok" if strm_rebuilt and not strm_res.get("prune_downgraded_reason") else "failed"
                             else:
                                 stage_statuses["strm"] = "skipped"
                         else:
@@ -685,6 +985,15 @@ class PostIngestPipeline:
             finally:
                 stage_ms["strm"] = max(0, int((time.monotonic() - st_mono) * 1000))
 
+            if batch.storage_kind == "cloud" and batch.account_id > 0 and batch.changed_paths and not _is_cancelled():
+                from app.services.media_lineage import store
+                try:
+                    with self._stage_db(db) as wdb:
+                        if store.record_batch(wdb, batch, primary_trigger) and db is None:
+                            wdb.commit()
+                except Exception as exc:
+                    logger.warning("post_ingest lineage unavailable (%s)", type(exc).__name__)
+
             # ------------------------------------------------------------------
             # Stage 2: Sidecar Mirror
             # ------------------------------------------------------------------
@@ -692,36 +1001,24 @@ class PostIngestPipeline:
             with self._lock:
                 self._running_stage = "sidecar"
             try:
-                if _is_cancelled():
+                if _is_cancelled() or strm_busy:
                     stage_statuses["sidecar"] = "skipped"
                 else:
                     if ctx is not None:
                         ctx.update(stage="sidecar", message=f"Stage 2/6 Sidecar ({key_str})")
                     mirror_targets = changed_dirs_set | sidecar_dirty_set
-                    if batch.want_sidecar and (mirror_targets or batch.sidecar_full_library):
-                        from app.services import dl302_strm
-                        from app.services.dl302_strm_parts import sidecar_mirror
+                    if batch.want_sidecar and mirror_targets:
+                        from app.services.dl302_strm_parts.sidecar_policy import needs_split_collection
 
+                        sc_account = batch.account_id if batch.account_id > 0 else None
                         with self._stage_db(db) as wdb:
-                            cfg = dl302_strm.load_effective_strm_config(wdb)
-                            eff_root_dir = str(batch.root_dir or cfg.get("strm_root_dir") or eff_root_dir).strip() or "/strm"
-                            mirror_enabled = bool(cfg.get("strm_mirror_sidecars"))
-                            sc_categories = cfg.get("strm_sidecar_categories") or ["subtitle", "nfo", "artwork"]
-                            sc_max_files = max(10, min(2000, int(cfg.get("strm_sidecar_max_files") or 200)))
-                            sc_overwrite = bool(cfg.get("strm_sidecar_overwrite_existing"))
-
-                        if mirror_enabled:
-                            sc_res = sidecar_mirror.run_sidecar_mirror_once(
-                                root_dir=eff_root_dir,
-                                dirty_dirs=None if batch.sidecar_full_library else mirror_targets,
-                                account_id=batch.account_id if batch.account_id > 0 else None,
-                                max_files=sc_max_files,
-                                trigger=f"post_ingest:{primary_trigger}",
-                                dry_run=False,
-                                db=db,
-                                categories=sc_categories,
-                                overwrite_existing=sc_overwrite,
-                            )
+                            sc_args = _resolve_post_ingest_sidecar_args(wdb, mirror_targets)
+                            split = bool(sc_args) and needs_split_collection(wdb, sc_account)
+                        if sc_args:
+                            if db is not None:
+                                db.flush()
+                            eff_root_dir = batch.root_dir or sc_args["root_dir"] or eff_root_dir
+                            sc_res = _run_auto_sidecar(db, sc_account, f"post_ingest:{primary_trigger}", sc_args, split)
                             if isinstance(sc_res, dict):
                                 for md in sc_res.get("mirrored_dirs") or ():
                                     nd = _norm_rel_dir(md)
@@ -755,7 +1052,7 @@ class PostIngestPipeline:
             with self._lock:
                 self._running_stage = "nfo"
             try:
-                if _is_cancelled():
+                if _is_cancelled() or strm_busy:
                     stage_statuses["nfo"] = "skipped"
                 else:
                     if ctx is not None:
@@ -793,7 +1090,7 @@ class PostIngestPipeline:
             with self._lock:
                 self._running_stage = "media_refresh"
             try:
-                if _is_cancelled():
+                if _is_cancelled() or strm_busy:
                     stage_statuses["media_refresh"] = "skipped"
                 elif batch.want_media_refresh:
                     if ctx is not None:
@@ -907,6 +1204,7 @@ class PostIngestPipeline:
                     ctx.update(stage="mediainfo_preprobe", message=f"Stage 7/7 MediaInfo Preprobe ({key_str})")
                 if (
                     not _is_cancelled()
+                    and not strm_busy
                     and batch.want_mediainfo_preprobe
                     and has_strm_writes
                     and (changed_strm_paths_list or changed_dirs_set)
@@ -956,11 +1254,11 @@ class PostIngestPipeline:
                         background_job_manager.submit(
                             "mediainfo_preprobe",
                             _run_preprobe_job,
-                            name=f"MediaInfo 预探测:{key_str}",
+                            name=f"视频画质音轨预读:{key_str}",
                             max_concurrency=1,
                             stoppable=True,
                             priority="low",
-                            namespace_label="MediaInfo 预探测",
+                            namespace_label="视频画质音轨预读",
                         )
                         stage_statuses["mediainfo_preprobe"] = "queued"
                 else:
@@ -993,6 +1291,7 @@ class PostIngestPipeline:
                     self._stage_durations_ms[s] += stage_ms[s]
                 self._recent_runs.appendleft(run_entry)
 
+            _notify_workflow_ingest_done(primary_trigger, strm_rebuilt, media_refreshed)
             return {
                 "ok": failed_count == 0,
                 "run_id": run_id,
@@ -1014,6 +1313,7 @@ class PostIngestPipeline:
             with self._lock:
                 self._running_stage = None
                 self._active_runs = max(0, self._active_runs - 1)
+                self._cloud_batches.pop(id(batch), None)
                 if self._active_runs == 0:
                     self._idle_event.set()
 
@@ -1046,6 +1346,7 @@ class PostIngestPipeline:
         with self._lock:
             self._shutting_down = True
             self._shutdown_event.set()
+            self._cloud_batches.clear()
             batches = list(self._pending_batches.values())
             self._pending_batches.clear()
         for b in batches:
@@ -1061,6 +1362,7 @@ class PostIngestPipeline:
         with self._lock:
             self._shutting_down = False
             self._shutdown_event.clear()
+            self._cloud_batches.clear()
             batches = list(self._pending_batches.values())
             self._pending_batches.clear()
             self._running_stage = None

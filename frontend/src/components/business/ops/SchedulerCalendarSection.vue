@@ -10,12 +10,14 @@ const props = withDefaults(defineProps<{ hideRefresh?: boolean }>(), { hideRefre
 const { toast } = useToast()
 const loading = ref(false)
 const hours = ref(24)
-const data = ref<SchedulerCalendarResult | null>(null)
+type CalendarJob = SchedulerCalendarResult['jobs'][number] & { trigger_label?: string; job_tier?: string }
+const data = ref<(Omit<SchedulerCalendarResult, 'jobs'> & { jobs: CalendarJob[] }) | null>(null)
 
 async function loadCalendar() {
   loading.value = true
   try {
     data.value = await fetchSchedulerCalendar(hours.value)
+    return true
   } catch {
     toast.error('加载调度日历失败')
   } finally {
@@ -48,8 +50,49 @@ function heatTooltip(cell: HeatmapCell) {
   return `${cell.date_label} ${cell.hour_label} · 触发 ${cell.fire_count} 次 · 峰值 ${cell.max_per_minute}/分`
 }
 
-function jobTier(job: SchedulerCalendarResult['jobs'][number]): 'light' | 'heavy' {
-  return (job as any)?.job_tier === 'light' ? 'light' : 'heavy'
+function jobTier(job: CalendarJob): 'light' | 'heavy' {
+  return job.job_tier === 'light' ? 'light' : 'heavy'
+}
+
+// 兼容尚未返回 trigger_label 的旧服务。
+function formatTriggerZh(raw: string) {
+  if (raw === 'disabled') return '已停用'
+  const interval = /^interval\[(?:(\d+) days?, )?(\d+):(\d+):(\d+)\]$/.exec(raw)
+  if (interval) {
+    const hours = Number(interval[1] || 0) * 24 + Number(interval[2])
+    const minutes = Number(interval[3])
+    const seconds = Number(interval[4])
+    const parts = [hours && `${hours} 小时`, minutes && `${minutes} 分钟`, seconds && `${seconds} 秒`]
+    return `每 ${parts.filter(Boolean).join(' ')}`
+  }
+  const expr = /^cron\[(.*)\]$/.exec(raw)?.[1]
+  if (!expr) return raw
+  let minute, hour, day, month, dow
+  if (/^\w+='[^']*'(?:, *\w+='[^']*')*$/.test(expr)) {
+    const fields = Object.fromEntries(Array.from(expr.matchAll(/(\w+)='([^']*)'/g), m => [m[1], m[2]]))
+    if ((fields.year ?? '*') !== '*' || (fields.week ?? '*') !== '*' || (fields.second ?? '0') !== '0') return raw
+    minute = fields.minute ?? '0'
+    hour = fields.hour ?? (fields.minute ? '*' : '0')
+    day = fields.day ?? '*'
+    month = fields.month ?? '*'
+    dow = fields.day_of_week ?? '*'
+  } else {
+    const fields = expr.trim().split(/\s+/)
+    if (fields.length !== 5) return raw
+    ;[minute, hour, day, month, dow] = fields
+  }
+  if (day !== '*' || month !== '*') return raw
+  if (hour === '*' && dow === '*') {
+    if (minute === '*') return '每分钟'
+    const step = /^(?:\*|(\d+)-59)\/(\d+)$/.exec(minute)
+    if (step) return `每 ${step[2]} 分钟` + (step[1] ? `（第 ${step[1]} 分起）` : '')
+    if (/^\d+(,\d+)*$/.test(minute)) return `每小时第 ${minute.replace(/,/g, '、')} 分`
+  }
+  if (!/^\d+$/.test(hour) || !/^\d+$/.test(minute)) return raw
+  const time = `${hour.padStart(2, '0')}:${minute.padStart(2, '0')}`
+  if (dow === '*') return `每天 ${time}`
+  const index = /^[0-6]$/.test(dow) ? Number(dow) : ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].indexOf(dow)
+  return index < 0 ? raw : `每周${'一二三四五六日'[index]} ${time}`
 }
 
 onMounted(() => void loadCalendar())
@@ -185,7 +228,7 @@ onMounted(() => void loadCalendar())
             <tr v-for="job in data?.jobs || []" :key="job.id" class="hover:bg-muted/25">
               <td class="px-4 py-2.5">
                 <div class="flex flex-wrap items-center gap-1.5">
-                  <span class="font-medium text-foreground">{{ job.name }}</span>
+                  <span class="font-medium text-foreground" :title="job.id !== job.name ? job.id : undefined">{{ job.name }}</span>
                   <span
                     class="rounded-full px-1.5 py-0.5 text-[10px] font-medium"
                     :class="jobTier(job) === 'light' ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300' : 'bg-amber-500/12 text-amber-700 dark:text-amber-300'"
@@ -193,9 +236,8 @@ onMounted(() => void loadCalendar())
                     {{ jobTier(job) === 'light' ? '轻巡检' : '重任务' }}
                   </span>
                 </div>
-                <div class="font-mono text-[10px] text-muted-foreground">{{ job.id }}</div>
               </td>
-              <td class="px-3 py-2.5 font-mono text-[11px] text-muted-foreground">{{ job.trigger }}</td>
+              <td class="px-3 py-2.5 text-xs" :title="job.trigger">{{ job.trigger_label || formatTriggerZh(job.trigger) }}</td>
               <td class="px-3 py-2.5 font-mono text-[11px]">{{ job.jitter_seconds }}s</td>
               <td class="px-3 py-2.5 text-[11px]">
                 {{ job.next_run_time ? formatTime(job.next_run_time) : (job.enabled ? '-' : '已停用') }}

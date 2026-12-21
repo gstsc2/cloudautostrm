@@ -115,6 +115,13 @@ export async function deleteDriveAccount(accountId: number, force = false, demot
   return data
 }
 
+export async function clearDriveAccountCooldown(accountId: number) {
+  const { data } = await http.post<{ ok: boolean; account_id: number; cleared: boolean }>(
+    `/drive-accounts/${accountId}/clear-cooldown`, null, { headers: { 'X-Silent-Toast': '1' } },
+  )
+  return data
+}
+
 export async function probeDriveAccount(accountId: number, options?: { silentToast?: boolean }) {
   const headers: Record<string, string> = {}
   if (options?.silentToast) headers['X-Silent-Toast'] = '1'
@@ -820,6 +827,8 @@ export async function generatePluginWithAI(payload: {
 }
 
 export type BuiltinExtensionModuleKey =
+  | 'pt_qb'
+  | 'music_strm'
   | 'edge_gateway'
   | 'site_checkin'
   | 'library_health'
@@ -828,10 +837,13 @@ export type BuiltinExtensionModuleKey =
 
 export interface BuiltinExtensionModuleItem {
   module_key: BuiltinExtensionModuleKey
+  badge_label?: string | null
   name: string
   description: string
   category: string
   enabled: boolean
+  pro_required?: boolean
+  licensed?: boolean
   explicit: boolean
   inferred_enabled: boolean
   can_write: boolean

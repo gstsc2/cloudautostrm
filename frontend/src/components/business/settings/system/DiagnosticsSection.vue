@@ -91,33 +91,125 @@ const bgNamespaceEntries = computed(() => {
 })
 
 const OUTBOUND_DOMAIN_LABELS: Record<string, string> = {
-  tmdb: 'TMDB 元数据',
+  tmdb: 'TMDB 影视资料',
+  tmdb_episode_groups: 'TMDB 剧集组分集',
+  douban: '豆瓣影视榜单',
   search_provider: '网盘搜源',
+  search_health: '搜索源连通检查',
   magnet_rss: '磁力/RSS 订阅',
   share_preview: '分享链接预览',
+  license: '授权与规则校验',
+  mediainfo_ff_cache: '视频画质云端缓存',
+}
+
+const OUTBOUND_SOURCE_LABELS: Record<string, string> = {
+  pansou: 'PanSou 搜源',
+  cloudsaver: 'CloudSaver 搜源',
+  tg_user: 'Telegram 个人号搜源',
+  tg_web: 'Telegram 公开频道',
+  net: '内置聚合搜源',
+  mikan: '蜜柑动漫',
+  juying: '聚影搜源',
+  re0: 'RE0 搜源',
+  torznab: 'Torznab 磁力源',
+  magnet_rss: '磁力 RSS',
+  tmdb: 'TMDB 影视资料',
+  ai_provider: 'AI 识别接口',
+  douban_ranking: '豆瓣影视榜单',
+  mediainfo_ff_cache: '视频画质云端缓存',
+}
+
+const SHARE_DRIVE_LABELS: Record<string, string> = {
+  quark: '夸克',
+  '115': '115 网盘',
+  '123pan': '123 云盘',
+  uc: 'UC 网盘',
+  aliyun: '阿里云盘',
+  baidu: '百度网盘',
+  cloud189: '天翼云盘',
+  cloud139: '移动云盘',
+  xunlei: '迅雷云盘',
+  guangya: '光鸭云盘',
+}
+
+const POST_INGEST_STAGE_LABELS: Record<string, string> = {
+  strm: '生成 STRM',
+  strm_sync: '生成 STRM',
+  sidecar: '同步字幕与海报',
+  subtitle: '同步字幕',
+  nfo: '刮削影视资料',
+  media_refresh: '刷新媒体库',
+  cas: '登记秒传指纹',
+  prewarm: '预热播放直链',
+  notify: '发送通知',
+  mediainfo: '读取画质音轨',
+  mediainfo_preprobe: '预读视频画质音轨',
+}
+
+function logLevelLabel(level: string | null | undefined): string {
+  const lv = String(level || 'INFO').trim().toUpperCase()
+  if (lv === 'DEBUG') return '详细排查'
+  if (lv === 'INFO') return '常规记录'
+  if (lv === 'WARNING' || lv === 'WARN') return '仅警告'
+  if (lv === 'ERROR' || lv === 'CRITICAL') return '仅错误'
+  return lv
 }
 
 function outboundDomainLabel(domain: string): string {
   return OUTBOUND_DOMAIN_LABELS[domain] || domain
 }
 
+function outboundSourceLabel(sourceKey: string): string {
+  const key = String(sourceKey || '').trim()
+  if (OUTBOUND_SOURCE_LABELS[key]) return OUTBOUND_SOURCE_LABELS[key]
+  if (key.startsWith('share:')) {
+    const drive = key.slice(6).toLowerCase()
+    return `分享链接预览 · ${SHARE_DRIVE_LABELS[drive] || drive}`
+  }
+  if (key.startsWith('mediainfo_ff_cache:')) return '视频画质云端缓存'
+  if (key.startsWith('subscription:')) return '订阅源抓取'
+  if (key.startsWith('pt_qb:')) return 'PT 订阅站点'
+  if (key.startsWith('license_rules:')) return '社区规则包更新检查'
+  if (key.startsWith('license')) return '授权状态校验'
+  return key
+}
+
+function postIngestStageLabel(stage: string | null | undefined): string {
+  const s = String(stage || '').trim()
+  return POST_INGEST_STAGE_LABELS[s] || s
+}
+
 const outboundDomainEntries = computed(() => {
   const domMap = outboundProbes.value?.domains ?? {}
-  return Object.entries(domMap).map(([domain, item]) => ({
-    domain,
-    label: outboundDomainLabel(domain),
-    ...item,
-  }))
+  return Object.entries(domMap).map(([domain, item]) => {
+    const obj = item && typeof item === 'object' ? item : { active: 0, limit: 0 }
+    return {
+      domain,
+      label: outboundDomainLabel(domain),
+      active: Number((obj as any).active ?? 0),
+      limit: Number((obj as any).limit ?? 0),
+    }
+  })
 })
 
 const outboundSourceEntries = computed(() => {
   const srcMap = outboundProbes.value?.sources ?? {}
-  return Object.values(srcMap).sort((a, b) => {
-    const aOpen = a.state === 'open' || (a.cooldown_remaining_s || 0) > 0 ? 1 : 0
-    const bOpen = b.state === 'open' || (b.cooldown_remaining_s || 0) > 0 ? 1 : 0
-    if (bOpen !== aOpen) return bOpen - aOpen
-    return (b.total_failures || 0) - (a.total_failures || 0)
-  })
+  return Object.entries(srcMap)
+    .filter(([, item]) => item && typeof item === 'object')
+    .map(([key, item]) => ({
+      ...item,
+      source_key: String((item as any).source_key || key),
+      total_calls: Number((item as any).total_calls ?? 0),
+      total_failures: Number((item as any).total_failures ?? 0),
+      fast_skips: Number((item as any).fast_skips ?? 0),
+      cooldown_remaining_s: Number((item as any).cooldown_remaining_s ?? 0),
+    }))
+    .sort((a, b) => {
+      const aOpen = a.state === 'open' || a.cooldown_remaining_s > 0 ? 1 : 0
+      const bOpen = b.state === 'open' || b.cooldown_remaining_s > 0 ? 1 : 0
+      if (bOpen !== aOpen) return bOpen - aOpen
+      return b.total_failures - a.total_failures
+    })
 })
 
 const openCircuitCount = computed(
@@ -165,7 +257,7 @@ async function handleToggle(nextVal: boolean) {
   toggling.value = true
   try {
     status.value = await updateDiagnosticMode(nextVal)
-    toast.success(nextVal ? '诊断模式已开启（DEBUG 日志将镜像写入诊断文件）' : '诊断模式已关闭（日志级别已恢复默认）')
+    toast.success(nextVal ? '诊断模式已开启（将开始记录详细排查日志）' : '诊断模式已关闭（已恢复常规日志记录）')
   } catch (err) {
     toast.error(extractErrorMessage(err, '切换诊断模式失败'))
     await loadStatus()
@@ -243,7 +335,7 @@ onMounted(() => {
     <!-- 卡片 1：诊断模式 -->
     <SettingCard
       title="诊断模式"
-      :description="`开启后应用会把日志镜像写入数据目录（logs/diagnostic.log，单文件 ${singleCapLabel}，保留 ${status?.backup_count ?? 3} 个备份，磁盘上界 ${diskCapLabel}），同时将日志级别提升为 DEBUG；DEBUG 明细只写入诊断文件，不刷屏终端。开关状态持久化，进程重启后自动恢复。`"
+      :description="`开启后会把详细运行记录单独存成排查日志文件（单文件上限 ${singleCapLabel}，最多留 ${status?.backup_count ?? 3} 份，总占用不超过 ${diskCapLabel}），不会刷屏控制台；重启后保持当前开关状态。`"
       :icon="Stethoscope"
     >
       <template #actions>
@@ -268,10 +360,10 @@ onMounted(() => {
             />
             <div class="flex items-center gap-2">
               <span class="text-sm font-medium text-[hsl(var(--foreground))]">
-                {{ status?.enabled ? '已开启（正在镜像采集 DEBUG 日志）' : '已关闭' }}
+                {{ status?.enabled ? '已开启（正在记录详细排查日志）' : '已关闭' }}
               </span>
               <Badge :variant="status?.enabled ? 'default' : 'outline'" class="text-[10px]">
-                {{ status?.current_level || 'INFO' }}
+                {{ logLevelLabel(status?.current_level) }}
               </Badge>
             </div>
           </div>
@@ -287,26 +379,26 @@ onMounted(() => {
 
         <div class="grid gap-3 text-xs sm:grid-cols-3">
           <div class="rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.6)] px-3 py-2">
-            <span class="text-[hsl(var(--muted-foreground))]">当前日志级别：</span>
-            <code class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[hsl(var(--foreground))]">
-              {{ status?.current_level || 'INFO' }}
+            <span class="text-[hsl(var(--muted-foreground))]">记录详细程度：</span>
+            <code class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[11px] font-semibold text-[hsl(var(--foreground))]">
+              {{ logLevelLabel(status?.current_level) }}
             </code>
             <span class="ml-1.5 text-[hsl(var(--muted-foreground))]">
-              （关闭后恢复 {{ status?.restore_level || 'INFO' }}）
+              （关闭后恢复{{ logLevelLabel(status?.restore_level) }}）
             </span>
           </div>
           <div class="rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.6)] px-3 py-2">
-            <span class="text-[hsl(var(--muted-foreground))]">近 24h 未捕获 5xx：</span>
+            <span class="text-[hsl(var(--muted-foreground))]">近 24 小时程序异常：</span>
             <code
               class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5 font-mono text-[11px] font-semibold"
               :class="(status?.unhandled_5xx_24h ?? 0) > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'"
             >
               {{ status?.unhandled_5xx_24h ?? 0 }}
             </code>
-            <span class="ml-1.5 text-[hsl(var(--muted-foreground))]">（排除 409/503 繁忙）</span>
+            <span class="ml-1.5 text-[hsl(var(--muted-foreground))]">（不含临时繁忙）</span>
           </div>
           <div class="rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.6)] px-3 py-2 truncate">
-            <span class="text-[hsl(var(--muted-foreground))]">落盘目录：</span>
+            <span class="text-[hsl(var(--muted-foreground))]">日志存放位置：</span>
             <code class="font-mono text-[11px] text-[hsl(var(--foreground))]" :title="status?.logs_dir">
               {{ status?.logs_dir || '-' }}
             </code>
@@ -316,16 +408,16 @@ onMounted(() => {
         <div class="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3.5 py-2.5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
           <Info class="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
           <span>
-            开启 DEBUG 会略微增加磁盘写入，但不会清理历史日志；Docker 部署下开启前的终端输出无法倒推抓取，排查偶发问题时请先开启诊断模式再复现，排查完毕后建议关闭（关闭仅停止采集并降级，已采集的日志仍可下载）。
+            开启详细排查会略微增加磁盘写入，但不会删除原有日志；排查偶发问题时请先打开开关再重现问题，排查完后建议关闭（关闭后已记录的日志仍可下载）。
           </span>
         </div>
       </div>
     </SettingCard>
 
-    <!-- 卡片 2：实时账号/目录写协调锁 -->
+    <!-- 卡片 2：正在写入的云盘与目录 -->
     <SettingCard
-      title="实时写入协调锁"
-      description="实时查看当前正在写入云盘或本地目录的后台任务，排查并发写入冲突时可快速定位占用来源与目录。"
+      title="正在写入的云盘与目录"
+      description="查看此刻有哪些任务正在往云盘或本地文件夹写文件，防止多个任务同时改动同一个目录。"
       :icon="Lock"
     >
       <template #actions>
@@ -343,14 +435,14 @@ onMounted(() => {
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex flex-wrap items-center gap-1.5 min-w-0">
               <Badge variant="default" class="text-[10px] font-mono">
-                {{ lease.owner || 'unknown' }}
+                {{ lease.owner || '未知来源' }}
               </Badge>
               <span class="font-medium text-[hsl(var(--foreground))] break-all">
                 {{ lease.account_key }}
               </span>
             </div>
             <span class="shrink-0 font-mono text-[11px] text-amber-600 dark:text-amber-400">
-              已持有 {{ Math.max(0, Math.round(Number(lease.held_seconds || 0))) }}s
+              已占用 {{ Math.max(0, Math.round(Number(lease.held_seconds || 0))) }} 秒
             </span>
           </div>
           <div class="flex flex-wrap gap-1.5">
@@ -369,14 +461,14 @@ onMounted(() => {
         v-else
         class="rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.2)] px-3.5 py-2.5 text-xs text-[hsl(var(--muted-foreground))]"
       >
-        当前无活跃写入锁（追剧转存 / 监控整理 / 手动整理 / 库内重整均空闲）
+        当前没有正在写入的任务（追剧转存、监控整理、手动整理、库内重整都处于空闲状态）
       </div>
     </SettingCard>
 
-    <!-- 卡片 2.5：P1 后台异步作业与后处理队列 -->
+    <!-- 卡片 2.5：后台任务与入库收尾 -->
     <SettingCard
-      title="后台异步作业与后处理队列"
-      description="统一查看全局后台任务池、各模块并发占用与入库后处理流水线（STRM / 字幕 / NFO / 刷库）的实时运行状态。"
+      title="后台任务与入库收尾"
+      description="查看正在执行和排队中的后台任务，以及影片入库后的自动收尾进度（生成 STRM、字幕、刮削和刷新媒体库）。"
       :icon="Layers"
     >
       <template #actions>
@@ -392,25 +484,25 @@ onMounted(() => {
       <div class="space-y-3 text-xs">
         <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
           <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
-            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">全局运行 / 上限</div>
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">正在执行 / 上限</div>
             <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
               {{ bgJobs?.running_total ?? 0 }} / {{ bgJobs?.max_workers ?? 8 }}
             </div>
           </div>
           <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
-            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">全局排队</div>
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">等待排队</div>
             <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
               {{ bgJobs?.queued_total ?? 0 }}
             </div>
           </div>
           <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
-            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">轻任务短池</div>
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">轻量快速任务</div>
             <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
               {{ bgJobs?.ephemeral?.running ?? 0 }} / {{ bgJobs?.ephemeral?.max_workers ?? 4 }}
             </div>
           </div>
           <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
-            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">短池累计派发</div>
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">轻量任务累计执行</div>
             <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
               {{ bgJobs?.ephemeral?.submitted_total ?? 0 }}
             </div>
@@ -418,7 +510,7 @@ onMounted(() => {
         </div>
 
         <div class="space-y-1.5">
-          <div class="text-[11px] font-medium text-[hsl(var(--muted-foreground))]">命名空间队列配额</div>
+          <div class="text-[11px] font-medium text-[hsl(var(--muted-foreground))]">各功能后台任务状态</div>
           <div v-if="bgNamespaceEntries.length > 0" class="flex flex-wrap gap-1.5">
             <span
               v-for="ns in bgNamespaceEntries"
@@ -440,26 +532,26 @@ onMounted(() => {
             v-else
             class="rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.2)] px-3 py-2 text-[hsl(var(--muted-foreground))]"
           >
-            暂无已注册后台命名空间作业
+            当前暂无运行或排队中的后台任务
           </div>
         </div>
 
         <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.22)] px-3.5 py-2.5 space-y-1.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <span class="font-medium text-[hsl(var(--foreground))]">入库后处理流水线（6 阶段自动防抖）</span>
+            <span class="font-medium text-[hsl(var(--foreground))]">入库后自动收尾（自动合并重复刷库与通知）</span>
             <Badge
               :variant="postIngest?.running_stage ? 'default' : 'outline'"
               class="text-[10px] font-mono"
             >
-              {{ postIngest?.running_stage ? `执行中: ${postIngest.running_stage}` : '空闲' }}
+              {{ postIngest?.running_stage ? `执行中：${postIngestStageLabel(postIngest.running_stage)}` : '空闲' }}
             </Badge>
           </div>
           <div class="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[hsl(var(--muted-foreground))]">
-            <span>待合并批次：<strong class="font-mono text-[hsl(var(--foreground))]">{{ postIngest?.pending_count ?? 0 }}</strong></span>
-            <span>防抖合并事件：<strong class="font-mono text-[hsl(var(--foreground))]">{{ postIngest?.merged_events ?? 0 }}</strong></span>
+            <span>等待合并的任务：<strong class="font-mono text-[hsl(var(--foreground))]">{{ postIngest?.pending_count ?? 0 }}</strong></span>
+            <span>已自动合并次数：<strong class="font-mono text-[hsl(var(--foreground))]">{{ postIngest?.merged_events ?? 0 }}</strong></span>
             <span>累计执行：<strong class="font-mono text-[hsl(var(--foreground))]">{{ postIngest?.total_runs ?? 0 }}</strong></span>
             <span>
-              失败阶段：
+              失败步骤：
               <strong
                 class="font-mono"
                 :class="(postIngest?.failed_stages ?? 0) > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-[hsl(var(--foreground))]'"
@@ -472,10 +564,10 @@ onMounted(() => {
       </div>
     </SettingCard>
 
-    <!-- 卡片 2.6：P2 外部探测与熔断冷却 -->
+    <!-- 卡片 2.6：外部接口连接与暂避状态 -->
     <SettingCard
-      title="外部探测与熔断冷却"
-      description="统一展示外部搜源/TMDB 请求的同参合并去重命中、分域并发限流与各外部源熔断冷却状态。"
+      title="外部接口连接与暂避状态"
+      description="查看搜片网站、TMDB 资料和分享链接预览的连通情况；某个来源连续出错时会自动避让一小段时间，避免反复卡顿。"
       :icon="ShieldAlert"
     >
       <template #actions>
@@ -483,32 +575,32 @@ onMounted(() => {
           :variant="openCircuitCount > 0 ? 'destructive' : 'outline'"
           class="text-[10px]"
         >
-          {{ openCircuitCount > 0 ? `${openCircuitCount} 源熔断冷却中` : '全部通道正常' }}
+          {{ openCircuitCount > 0 ? `${openCircuitCount} 个来源暂时避让中` : '全部通道正常' }}
         </Badge>
       </template>
 
       <div class="space-y-3 text-xs">
         <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
           <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
-            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">同请求去重命中</div>
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">重复请求已合并</div>
             <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
               {{ outboundProbes?.single_flight_hits ?? 0 }}
             </div>
           </div>
           <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
-            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">熔断快速跳过</div>
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">故障暂避跳过</div>
             <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
               {{ outboundProbes?.fast_skips_total ?? 0 }}
             </div>
           </div>
           <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
-            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">在途探测</div>
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">正在请求中</div>
             <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
               {{ outboundProbes?.inflight_count ?? 0 }}
             </div>
           </div>
           <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
-            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">探测池上限</div>
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">同时请求上限</div>
             <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
               {{ outboundProbes?.max_workers ?? 8 }}
             </div>
@@ -516,7 +608,7 @@ onMounted(() => {
         </div>
 
         <div v-if="outboundDomainEntries.length > 0" class="flex flex-wrap items-center gap-1.5">
-          <span class="text-[11px] text-[hsl(var(--muted-foreground))]">分域并发：</span>
+          <span class="text-[11px] text-[hsl(var(--muted-foreground))]">各通道占用：</span>
           <span
             v-for="dom in outboundDomainEntries"
             :key="dom.domain"
@@ -551,20 +643,20 @@ onMounted(() => {
                       : 'bg-emerald-500'
                 "
               />
-              <code class="font-mono text-xs font-semibold text-[hsl(var(--foreground))]">
-                {{ src.source_key }}
-              </code>
+              <span class="text-xs font-semibold text-[hsl(var(--foreground))]">
+                {{ outboundSourceLabel(src.source_key) }}
+              </span>
               <span
                 v-if="src.state === 'open' || Number(src.cooldown_remaining_s || 0) > 0"
                 class="rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300"
               >
-                熔断冷却中 · 剩余 {{ Math.max(1, Number(src.cooldown_remaining_s || 0)) }}s
+                暂时避让中 · 剩余 {{ Math.max(1, Number(src.cooldown_remaining_s || 0)) }} 秒
               </span>
               <span
                 v-else-if="src.state === 'half_open'"
                 class="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300"
               >
-                半开试探中
+                恢复试探中
               </span>
               <span
                 v-else
@@ -585,16 +677,16 @@ onMounted(() => {
           v-else
           class="rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.2)] px-3.5 py-2.5 text-[hsl(var(--muted-foreground))]"
         >
-          暂无外部源探测记录（触发搜索、TMDB 查询或分享预览后将实时展示各源状态）
+          暂无外部请求记录（触发搜片、TMDB 查询或分享预览后会在这里显示各来源状态）
         </div>
       </div>
     </SettingCard>
 
-    <!-- 卡片 2.8：播放与 302 运行时指标（支持双进程 :8001 回环实时聚合） -->
+    <!-- 卡片 2.8：播放加速与直链状态 -->
     <SettingCard
       v-if="dl2Playback"
-      title="播放与 302 运行时指标"
-      description="实时汇总 Go 原生播放数据面与控制面的直链缓存命中率、短期负缓存、流式反代上游错误与 302 反代劫持计数（通过双向 UDS dataplane.sock 实时采集）。"
+      title="播放加速与直链状态"
+      description="查看视频播放时的直链缓存命中、失败拦截、异常回退与媒体库加速情况。"
       :icon="Stethoscope"
     >
       <template #actions>
@@ -606,16 +698,16 @@ onMounted(() => {
             dl2Playback.source === 'go_dataplane' || dl2Playback.source === 'playback_process'
               ? '高速播放引擎'
               : dl2Playback.source === 'local'
-                ? '单控制面本地'
+                ? '内置引擎运行中'
                 : dl2Playback.source === 'absent'
                   ? '核心未安装'
-                  : '高速播放引擎不可达'
+                  : '播放引擎暂不可达'
           }}
         </Badge>
       </template>
 
       <div v-if="dl2Playback.source === 'unreachable'" class="rounded-xl border border-rose-500/35 bg-rose-500/8 px-3.5 py-2.5 text-xs text-rose-600 dark:text-rose-400">
-        无法连接高速播放引擎获取运行指标：{{ dl2Playback.error || 'UDS 探测超时' }}
+        暂时连不上高速播放引擎：{{ dl2Playback.error || '本机连接超时' }}
       </div>
       <div v-else class="grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-4">
         <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
@@ -625,19 +717,19 @@ onMounted(() => {
           </div>
         </div>
         <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
-          <div class="text-[11px] text-[hsl(var(--muted-foreground))]">负缓存 / 拦 404</div>
+          <div class="text-[11px] text-[hsl(var(--muted-foreground))]">短期失败缓存 / 拦截次数</div>
           <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
             {{ dl2Playback.negative_cache?.size ?? 0 }} / {{ dl2Playback.negative_cache?.hits ?? 0 }}
           </div>
         </div>
         <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
-          <div class="text-[11px] text-[hsl(var(--muted-foreground))]">总异常 / HEAD 回退</div>
+          <div class="text-[11px] text-[hsl(var(--muted-foreground))]">播放异常 / 自动回退次数</div>
           <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
             {{ dl2Playback.errors_total ?? 0 }} / {{ dl2Playback.proxy_cache?.head_fallbacks ?? 0 }}
           </div>
         </div>
         <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
-          <div class="text-[11px] text-[hsl(var(--muted-foreground))]">反代 302 劫持 / 改写</div>
+          <div class="text-[11px] text-[hsl(var(--muted-foreground))]">媒体库直链加速 / 地址改写</div>
           <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
             {{ dl2Playback.reverse_proxy?.metrics?.hijack_302_hits ?? 0 }} / {{ dl2Playback.reverse_proxy?.metrics?.playbackinfo_rewrites ?? 0 }}
           </div>
@@ -647,18 +739,18 @@ onMounted(() => {
         v-if="dl2Playback.source !== 'unreachable' && dl2Playback.dataplane && Object.keys(dl2Playback.dataplane).length > 0"
         class="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-xl border border-[hsl(var(--border)/0.65)] bg-[hsl(var(--muted)/0.18)] px-3 py-2 text-[11px] text-[hsl(var(--muted-foreground))]"
       >
-        <span>高速引擎延迟 P50：<strong class="font-mono text-[hsl(var(--foreground))]">{{ Number(dl2Playback.dataplane.p50_ms ?? 0).toFixed(2) }} ms</strong></span>
+        <span>播放响应中位耗时：<strong class="font-mono text-[hsl(var(--foreground))]">{{ Number(dl2Playback.dataplane.p50_ms ?? 0).toFixed(2) }} ms</strong></span>
         <span>累计请求：<strong class="font-mono text-[hsl(var(--foreground))]">{{ dl2Playback.dataplane.total_requests ?? 0 }}</strong></span>
         <span v-if="dl2Playback.dataplane.rss_bytes">内存占用：<strong class="font-mono text-[hsl(var(--foreground))]">{{ (Number(dl2Playback.dataplane.rss_bytes) / 1048576).toFixed(1) }} MB</strong></span>
-        <span v-if="dl2Playback.dataplane.goroutines">活跃协程：<strong class="font-mono text-[hsl(var(--foreground))]">{{ dl2Playback.dataplane.goroutines }}</strong></span>
+        <span v-if="dl2Playback.dataplane.goroutines">引擎并发连接：<strong class="font-mono text-[hsl(var(--foreground))]">{{ dl2Playback.dataplane.goroutines }}</strong></span>
       </div>
     </SettingCard>
 
-    <!-- 卡片 2.9：外部边缘网关实时遥测（支持双进程 :8000 / :8001 自动聚合） -->
+    <!-- 卡片 2.9：外置播放节点状态 -->
     <SettingCard
       v-if="edgeGateway"
-      title="外部边缘网关运行时遥测"
-      description="实时汇总外部边缘节点的直链解析、心跳上报、签名鉴权拦截、防重放缓存与失效通知投递统计。"
+      title="外置播放节点状态"
+      description="查看外置播放节点的直链获取、在线汇报、安全校验和缓存刷新通知情况。"
       :icon="Network"
     >
       <template #actions>
@@ -677,22 +769,19 @@ onMounted(() => {
       <div class="space-y-2.5 text-xs">
         <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
           <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
-            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">直链解析 / 失败 / 限流</div>
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">获取直链 / 失败 / 限流</div>
             <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
               {{ edgeGateway.resolves_total ?? 0 }} /
               <span :class="(edgeGateway.resolves_failed ?? 0) > 0 ? 'text-rose-600 dark:text-rose-400' : ''">
                 {{ edgeGateway.resolves_failed ?? 0 }}
               </span>
-              <span
-                v-if="(edgeGateway.rate_limited_total ?? 0) > 0"
-                class="text-amber-600 dark:text-amber-400"
-              >
-                / {{ edgeGateway.rate_limited_total }}
+              <span :class="(edgeGateway.rate_limited_total ?? 0) > 0 ? 'text-amber-600 dark:text-amber-400' : ''">
+                / {{ edgeGateway.rate_limited_total ?? 0 }}
               </span>
             </div>
           </div>
           <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
-            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">心跳上报 / 鉴权拦截</div>
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">在线汇报 / 安全拦截</div>
             <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
               {{ edgeGateway.heartbeats_total ?? 0 }} /
               <span :class="(edgeGateway.auth_failures ?? 0) > 0 ? 'text-amber-600 dark:text-amber-400' : ''">
@@ -701,7 +790,7 @@ onMounted(() => {
             </div>
           </div>
           <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
-            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">Webhook 成功 / 失败</div>
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">缓存失效通知（成功 / 失败）</div>
             <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
               {{ edgeGateway.webhooks_sent ?? 0 }} /
               <span :class="(edgeGateway.webhooks_failed ?? 0) > 0 ? 'text-rose-600 dark:text-rose-400' : ''">
@@ -710,7 +799,7 @@ onMounted(() => {
             </div>
           </div>
           <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
-            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">防重放缓存 / 活跃配对码</div>
+            <div class="text-[11px] text-[hsl(var(--muted-foreground))]">安全校验记录 / 待配对码</div>
             <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
               {{ edgeGateway.nonce_cache_size ?? 0 }} / {{ edgeGateway.active_pair_codes ?? 0 }}
             </div>
@@ -720,7 +809,7 @@ onMounted(() => {
           v-if="edgeGateway.last_webhook_error"
           class="rounded-xl border border-rose-500/35 bg-rose-500/8 px-3 py-2 text-[11px] text-rose-600 dark:text-rose-400"
         >
-          最近 Webhook 失败摘要：{{ edgeGateway.last_webhook_error }}
+          最近一次缓存通知失败：{{ edgeGateway.last_webhook_error }}
         </div>
       </div>
     </SettingCard>
@@ -728,7 +817,7 @@ onMounted(() => {
     <!-- 卡片 3：一键收集并下载诊断包 -->
     <SettingCard
       title="一键收集并下载诊断包"
-      :description="`收集本机诊断日志、系统与运行摘要、近期失败任务/审计记录及已脱敏配置快照，打包为 zip 直接下载；导出不会清理日志，下载中断可直接重下。包内日志来源总量上限 ${bundleCapLabel}。`"
+      :description="`把排查日志、系统信息、近期失败记录和已隐藏密码的配置打包成 zip 下载；导出不会删日志，包内日志总量上限 ${bundleCapLabel}。`"
       :icon="FileArchive"
     >
       <div class="space-y-4">
@@ -789,12 +878,12 @@ onMounted(() => {
             </div>
           </div>
           <div v-else class="text-[11px] text-[hsl(var(--muted-foreground))]">
-            当前暂无落盘日志文件（仍可导出系统信息、失败任务摘要与脱敏配置快照）。
+            目前还没有保存下来的日志文件（仍可导出系统信息、近期失败记录和已隐藏密码的配置）。
           </div>
         </div>
 
         <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-          包内还包含：系统与版本信息（<code class="rounded bg-[hsl(var(--muted))] px-1">system_info.json</code>）、最近失败的追剧/同步/操作/审计摘要（<code class="rounded bg-[hsl(var(--muted))] px-1">recent_failures.json</code>）与已脱敏的配置/账号摘要（<code class="rounded bg-[hsl(var(--muted))] px-1">config_snapshot.json</code>）。所有 Cookie、Token、API Key 与密码均自动脱敏，但诊断日志仍可能包含任务名/文件路径等信息，请仅发给可信排查人员，不要公开传播。
+          包内还包含：系统版本信息（<code class="rounded bg-[hsl(var(--muted))] px-1">system_info.json</code>）、近期失败记录（<code class="rounded bg-[hsl(var(--muted))] px-1">recent_failures.json</code>）与已隐藏密码的配置摘要（<code class="rounded bg-[hsl(var(--muted))] px-1">config_snapshot.json</code>）。所有网盘登录信息、密钥和密码都会自动隐藏，但日志里仍可能包含任务名和文件路径，请只发给信任的排查人员，不要公开发布。
         </p>
       </div>
     </SettingCard>

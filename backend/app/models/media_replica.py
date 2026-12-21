@@ -11,7 +11,7 @@ from app.db.base import Base
 
 REPLICA_ROLES: tuple[str, ...] = ("cas_backup", "sub_player")
 REPLICA_MATERIALIZED_VIA: tuple[str, ...] = ("rapid_upload", "family_cloud", "share_save", "manual_mirror")
-REPLICA_STATES: tuple[str, ...] = ("active", "orphaned", "evicting", "deleted")
+REPLICA_STATES: tuple[str, ...] = ("active", "stale", "orphaned", "evicting", "deleted")
 
 
 def normalize_replica_rel_path(rel_path: str | None) -> str:
@@ -36,6 +36,7 @@ class MediaReplica(Base):
             "replica_role",
             name="uq_media_replicas_origin_target_path_role",
         ),
+        Index("ix_media_replicas_playback_fid", "replica_account_id", "replica_fid"),
         Index(
             "ix_media_replicas_sub_lru",
             "replica_account_id",
@@ -71,6 +72,10 @@ class MediaReplica(Base):
         nullable=False,
     )
     file_size: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+    source_fid: Mapped[str | None] = mapped_column(String(128))
+    source_version: Mapped[str | None] = mapped_column(String(128))
+    content_hash: Mapped[str | None] = mapped_column(String(128))
+    pinned_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     content_sha1: Mapped[str | None] = mapped_column(String(40), nullable=True)
     content_md5: Mapped[str | None] = mapped_column(String(32), nullable=True)
     content_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)

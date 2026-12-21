@@ -10,6 +10,8 @@ import threading
 import time
 from typing import Any, Callable
 
+from sqlalchemy import update
+
 from app.db.session import SessionLocal
 from app.extensions.runtime.drive_op import (
     PRIORITY_BACKGROUND,
@@ -19,13 +21,13 @@ from app.extensions.runtime.drive_op import (
     bypass_adapter_throttle,
     is_115_risk_dir_name,
 )
+from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.services.account_write_coordinator import (
     find_overlapping_active_writes,
     get_write_epoch,
 )
 from app.services.drive_account_lsdir_cache import (
     _delete_drive_account_lsdir_cache_descendants_by_path,
-    delete_drive_account_lsdir_cache_by_path,
     normalize_lsdir_items,
     upsert_drive_account_lsdir_items,
 )
@@ -42,6 +44,9 @@ class PendingDirPersist:
     scanned_at: datetime
     spec: Any
     visited_key: tuple[str, bool]
+    epoch_before: int = 0
+    scan_incomplete: bool = False
+    seen_gen: int | None = None
 
 
 @dataclass
@@ -55,6 +60,18 @@ class DirFetchOutcome:
     paused: bool = False
     error: Exception | None = None
     risk_dir_names: tuple[str, ...] = ()
+    epoch_before: int = 0
+
+    @property
+    def scan_incomplete(self):
+        return bool(self.error or self.paused or self.aba_stale or self.risk_dir_names or self.raw_items is None)
+
+
+def _snapshot_is_stale(acc_write_key: str, parent_path: str, epoch_before: int) -> bool:
+    return bool(acc_write_key) and (
+        get_write_epoch(acc_write_key, parent_path) != epoch_before
+        or bool(find_overlapping_active_writes(acc_write_key, parent_path))
+    )
 
 
 class DirBatchBuffer:
@@ -93,6 +110,7 @@ def persist_dir_batch_in_single_tx(
     pruned_paths_out: set[str] | None = None,
     force_empty_overwrite: bool = False,
     cliff_frozen_out: list[tuple[PendingDirPersist, int]] | None = None,
+    aba_stale_out: list[PendingDirPersist] | None = None,
 ) -> list[tuple[PendingDirPersist, list[dict[str, Any]]]]:
     """在单一短事务内批量落盘多个目录结果，失败整批回滚以保持断点强一致。
 
@@ -103,6 +121,8 @@ def persist_dir_batch_in_single_tx(
     if not entries:
         return []
     from app.services.lsdir_engine.cliff_guard import has_valid_listing_item_keys, should_freeze_cliff_drop
+    from .cache_versions import path_key
+    from .completeness import valid_normalization
     from app.services.lsdir_engine.mtime_prune import (
         select_prunable_child_paths,
         snapshot_existing_child_dir_mtimes,
@@ -122,38 +142,34 @@ def persist_dir_batch_in_single_tx(
             out: list[tuple[PendingDirPersist, list[dict[str, Any]]]] = []
             # F-M07: 事务内暂存 local_frozen/local_pruned，仅在 db.commit() 成功后合并到调用方集合，避免锁重试重复追加
             local_frozen: list[tuple[PendingDirPersist, int]] = []
+            local_stale: list[PendingDirPersist] = []
             local_pruned: set[str] = set()
             for entry in entries:
                 # F-B03: 落盘前先归一化，拦截非空列表因字段改版归零（item_schema_drift）并按有效条目数判归零断崖
+                if entry.scan_incomplete or not isinstance(entry.raw_items, list):
+                    raise ProtocolDriftError("ls_dir scan_incomplete", drive_type=drive_type, reason="scan_incomplete")
                 normalized_items = normalize_lsdir_items(entry.parent_path, entry.raw_items)
-                if entry.raw_items and (
-                    not normalized_items
-                    or not any(isinstance(it, dict) and has_valid_listing_item_keys(it) for it in entry.raw_items)
-                ):
+                # 攒批和大目录归一化期间都可能发生写入。旧快照不能参与清理或断崖判定。
+                if _snapshot_is_stale(acc_write_key, entry.parent_path, entry.epoch_before):
+                    entry.scan_incomplete = True
+                    local_stale.append(entry)
+                    continue
+                if not valid_normalization(entry.raw_items, normalized_items, has_valid_listing_item_keys):
+                    entry.scan_incomplete = True
                     raise ProtocolDriftError(
-                        f"ls_dir protocol_drift: all {len(entry.raw_items)} items dropped after normalization at {entry.parent_path}",
+                        f"ls_dir protocol_drift: invalid or duplicate items in batch of {len(entry.raw_items)}",
                         drive_type=str(drive_type or ""),
                         reason="item_schema_drift",
                     )
-                if not normalized_items:
-                    frozen, existing_cnt = should_freeze_cliff_drop(
-                        db,
-                        account_id=int(account_id),
-                        parent_fid=str(entry.parent_fid),
-                        parent_path=entry.parent_path,
-                        incoming_count=len(normalized_items),
-                        force_empty_overwrite=bool(force_empty_overwrite),
-                    )
-                    if frozen:
-                        local_frozen.append((entry, existing_cnt))
-                        logger.warning(
-                            "lsdir cliff-drop guard froze empty overwrite account_id=%s drive_type=%s path=%s existing_cached=%s",
-                            account_id,
-                            drive_type,
-                            entry.parent_path,
-                            existing_cnt,
-                        )
-                        continue
+                frozen, existing_cnt = should_freeze_cliff_drop(
+                    db, account_id=int(account_id), parent_fid=str(entry.parent_fid),
+                    parent_path=entry.parent_path, incoming_count=len(normalized_items),
+                    force_empty_overwrite=force_empty_overwrite)
+                if frozen:
+                    local_frozen.append((entry, existing_cnt))
+                    logger.warning("lsdir scan_incomplete account_id=%s existing>=%s incoming=%s",
+                                   account_id, existing_cnt, len(normalized_items))
+                    continue
                 items_out = upsert_drive_account_lsdir_items(
                     db,
                     account_id=int(account_id),
@@ -161,7 +177,8 @@ def persist_dir_batch_in_single_tx(
                     parent_fid=str(entry.parent_fid),
                     parent_path=entry.parent_path,
                     items=entry.raw_items,
-                    scanned_at=entry.scanned_at,
+                    scanned_at=entry.scanned_at, seen_gen=entry.seen_gen,
+                    prune_missing=not entry.scan_incomplete,
                 )
                 if entry.parent_path != "/" and not items_out:
                     _delete_drive_account_lsdir_cache_descendants_by_path(
@@ -169,11 +186,12 @@ def persist_dir_batch_in_single_tx(
                         account_id=int(account_id),
                         full_path=entry.parent_path,
                     )
-                    delete_drive_account_lsdir_cache_by_path(
-                        db,
-                        account_id=int(account_id),
-                        full_path=entry.parent_path,
-                    )
+                    # 空列表只证明没有子项。目录自身是否消失由上一级的完整列表判定。
+                    db.execute(update(DriveAccountLsdirCache).where(
+                        DriveAccountLsdirCache.account_id == account_id,
+                        DriveAccountLsdirCache.full_path == path_key(db, entry.parent_path),
+                        DriveAccountLsdirCache.is_dir.is_(True),
+                    ).values(children_count=0, scanned_at=entry.scanned_at))
                 if do_prune and entry.spec.recursive and pruned_paths_out is not None:
                     local_pruned.update(
                         select_prunable_child_paths(
@@ -184,6 +202,11 @@ def persist_dir_batch_in_single_tx(
                     )
                 out.append((entry, items_out))
             db.commit()
+            if aba_stale_out is not None:
+                aba_stale_out.extend(local_stale)
+            # A lock retry must re-evaluate the original batch, including frozen entries.
+            for entry, _ in local_frozen:
+                entry.scan_incomplete = True
             if cliff_frozen_out is not None and local_frozen:
                 cliff_frozen_out.extend(local_frozen)
             if pruned_paths_out is not None and local_pruned:
@@ -237,8 +260,10 @@ def fetch_dir_once(
     parent_path = str(spec.full_path)
     try:
         epoch_before = get_write_epoch(acc_write_key, parent_path) if acc_write_key else 0
+        from .completeness import require_complete, scan_listing
         with bypass_adapter_throttle():
-            listing = adapter.ls_dir(str(parent_fid), max_items=0) or {}
+            listing = scan_listing(adapter, drive_type, str(parent_fid))
+        require_complete(listing, drive_type=drive_type, require_evidence=True)
         try:
             from app.extensions.runtime.drive_op import infer_adapter_channel
 
@@ -250,15 +275,15 @@ def fetch_dir_once(
             )
         except TypeError:
             raw_items = extract_items_fn("ls_dir", listing)
-        if acc_write_key and (
-            get_write_epoch(acc_write_key, parent_path) != epoch_before
-            or bool(find_overlapping_active_writes(acc_write_key, parent_path))
-        ):
+        if len(raw_items) != len(listing["data"]["list"]):
+            raise ProtocolDriftError("ls_dir dropped items", drive_type=drive_type, reason="truncated_listing")
+        if _snapshot_is_stale(acc_write_key, parent_path, epoch_before):
             return DirFetchOutcome(
                 parent_fid=parent_fid,
                 spec=spec,
                 visited_key=visited_key,
                 aba_stale=True,
+                epoch_before=epoch_before,
             )
 
         # v2.46.1: 115 `**` 风控目录识别——自动剔除不入子队列，交上层硬锁禁删孤儿
@@ -272,7 +297,7 @@ def fetch_dir_once(
                     risk_names.append(raw_name)
                     continue
                 filtered.append(raw)
-            raw_items = filtered
+            raw_items = [] if risk_names else filtered
 
         pacer.record_success()
         account_health_gatekeeper.record_success(health_key)
@@ -283,6 +308,7 @@ def fetch_dir_once(
             raw_items=raw_items,
             scanned_at=utc_naive_now(),
             risk_dir_names=tuple(risk_names),
+            epoch_before=epoch_before,
         )
     except Exception as exc:
         return DirFetchOutcome(

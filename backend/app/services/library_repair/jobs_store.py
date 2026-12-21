@@ -488,6 +488,9 @@ def submit_library_repair_apply_job(
     scrape_overwrite: bool | None = None,
     download_images: bool = True,
     force: bool = False,
+    rules_generation: int | None = None,
+    rules_fingerprint: str | None = None,
+    manually_edited: bool = False,
     adapter_override: Any = None,
     max_consecutive_failures: int = _CONSECUTIVE_FAILURE_CIRCUIT_LIMIT,
 ) -> dict[str, Any]:
@@ -496,28 +499,25 @@ def submit_library_repair_apply_job(
     from app.db.session import SessionLocal
     from app.services.library_repair.helpers import _norm_root, _normalize_optional_target_dir
     from app.services.library_repair.service import _validate_apply_items_within_root
+    from app.services.rules_bundle_tuf import verify_library_repair_plan_generation
 
-    root_norm = _norm_root(root)
-    plan_items: list[dict[str, Any]] = []
-    plan_target_dir: str | None = None
+    root_norm, plan_items, plan_target_dir, pdetail = _norm_root(root), [], None, None
     if plan_id:
         plan_row = db.get(OperationLog, int(plan_id))
         if plan_row is None or plan_row.module != "library_repair":
             raise bad_request("LIBRARY_REPAIR_PLAN_NOT_FOUND", "指定的预览计划不存在")
         pdetail = operation_logs.safe_load_detail_json(plan_row.detail_json)
         if pdetail.get("_corrupted") and items is None:
-            raise bad_request(
-                "LIBRARY_REPAIR_PLAN_CORRUPTED",
-                "历史预览计划明细因早期超长截断已损坏，请重新执行一次「预览重整」后再应用",
-            )
-        root_norm = _norm_root(pdetail.get("root") or root_norm)
-        plan_target_dir = pdetail.get("target_dir")
-        account_id = account_id or pdetail.get("account_id")
-        account_name = account_name or pdetail.get("account_name")
+            raise bad_request("LIBRARY_REPAIR_PLAN_CORRUPTED", "历史预览计划明细因早期超长截断已损坏，请重新执行一次「预览重整」后再应用")
+        root_norm, plan_target_dir = _norm_root(pdetail.get("root") or root_norm), pdetail.get("target_dir")
+        account_id, account_name = account_id or pdetail.get("account_id"), account_name or pdetail.get("account_name")
         plan_items = list(pdetail.get("items") or [])
     if items is not None:
         plan_items = list(items)
-
+    verify_library_repair_plan_generation(
+        pdetail=pdetail, plan_items=plan_items, rules_generation=rules_generation, rules_fingerprint=rules_fingerprint,
+        manually_edited=manually_edited, cleanup_empty_dirs=cleanup_empty_dirs, dry_run=dry_run,
+    )
     target_dir_norm = _normalize_optional_target_dir(target_dir if target_dir is not None else plan_target_dir)
     actionable = [it for it in plan_items if str(it.get("action") or "") in ("rename_only", "move", "merge", "scrape_only")]
     if len(actionable) > 200 and not force:

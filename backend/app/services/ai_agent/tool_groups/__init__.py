@@ -7,6 +7,7 @@ from app.services.ai_agent.tool_groups import (
     organize_library,
     strm_emby,
     tasks_workflows,
+    v3_ops,
 )
 
 __all__ = [
@@ -16,4 +17,5 @@ __all__ = [
     "organize_library",
     "strm_emby",
     "tasks_workflows",
+    "v3_ops",
 ]

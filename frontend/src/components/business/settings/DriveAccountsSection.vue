@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import AccountPlaybackStatus from './AccountPlaybackStatus.vue'
 import BaseModal from '@/components/ui/BaseModal.vue'
 import CronPresetInput from '@/components/ui/CronPresetInput.vue'
-import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, defineAsyncComponent, watch, onMounted, onBeforeUnmount } from 'vue'
 import { fetchSystemOverview } from '@/api/dashboard'
 import { useRouter, useRoute } from 'vue-router'
 import { Button } from '@/components/ui/button'
@@ -84,14 +85,14 @@ import { formatBytes, formatPercent, formatDateTime } from '@/lib/capacity'
 import { isLsdirRefreshActive, lsdirRefreshBadge } from '@/lib/lsdirCache'
 import { validateCrontab5, validateTimezone } from '@/lib/cron'
 import DriveIcon from '@/components/business/drive/DriveIcon.vue'
-import DriveAccountSheet from './DriveAccountSheet.vue'
-import DriveAccountAuthDialog from './DriveAccountAuthDialog.vue'
-import Cloud115LifeDialog from './Cloud115LifeDialog.vue'
-import DriveFileTrashDialog from './DriveFileTrashDialog.vue'
-import DriveBulkImportModal from './DriveBulkImportModal.vue'
-import DriveBatchRoutingModal from './DriveBatchRoutingModal.vue'
-import DriveProtocolDiagnosticModal from './DriveProtocolDiagnosticModal.vue'
-import SecondDriveNextStepModal from './SecondDriveNextStepModal.vue'
+const DriveAccountSheet = defineAsyncComponent(() => import('./DriveAccountSheet.vue'))
+const DriveAccountAuthDialog = defineAsyncComponent(() => import('./DriveAccountAuthDialog.vue'))
+const Cloud115LifeDialog = defineAsyncComponent(() => import('./Cloud115LifeDialog.vue'))
+const DriveFileTrashDialog = defineAsyncComponent(() => import('./DriveFileTrashDialog.vue'))
+const DriveBulkImportModal = defineAsyncComponent(() => import('./DriveBulkImportModal.vue'))
+const DriveBatchRoutingModal = defineAsyncComponent(() => import('./DriveBatchRoutingModal.vue'))
+const DriveProtocolDiagnosticModal = defineAsyncComponent(() => import('./DriveProtocolDiagnosticModal.vue'))
+const SecondDriveNextStepModal = defineAsyncComponent(() => import('./SecondDriveNextStepModal.vue'))
 import type { SecondDriveIntentKind } from './SecondDriveIntentWizard.vue'
 import type { BulkDriveProbeStatus, DriveAccountItem, DriveAccountAuthChallenge, DriveAccountLsdirCacheStatus } from '@/types/extensions'
 
@@ -177,69 +178,87 @@ const DRIVE_LOG_ACTION_LABELS: Record<string, string> = {
   set_default: '设为默认',
   delete: '删除账号',
   auto_disable: '自动禁用',
-  dl2_cooldown: '302 冷却',
+  dl2_cooldown: '播放冷却',
 }
 
 function driveLogActionLabel(action?: string) {
-  return DRIVE_LOG_ACTION_LABELS[String(action || '')] || action || '操作'
+  const key = (action || '').replace(/^drive_account\./, '')
+  return DRIVE_LOG_ACTION_LABELS[key] || '账号操作'
 }
 
+const configActions = 'create,update,set_status,set_default,delete'
+const diagPageSize = 30
+let diagReqSeq = 0
 type AccountLogFilter = 'all' | 'sign_in' | 'probe' | 'refresh_cache' | 'config' | 'failed'
 const diagDialog = reactive({
   open: false,
   account: null as DriveAccountItem | null,
   loading: false,
+  loadFailed: false,
+  page: 1,
   filter: 'all' as AccountLogFilter,
   expandedId: null as number | null,
   logs: [] as OperationLogItem[],
   total: 0,
 })
+const diagPages = computed(() => Math.max(1, Math.ceil(diagDialog.total / diagPageSize)))
 
 async function loadDiagLogs() {
   const account = diagDialog.account
   if (!account || !canReadTask.value) return
+  const seq = ++diagReqSeq
   diagDialog.loading = true
+  diagDialog.loadFailed = false
+  diagDialog.logs = []
+  diagDialog.expandedId = null
   try {
     const params: Parameters<typeof fetchOperationLogs>[0] = {
       module: 'drive_account',
       target_id: String(account.id),
-      page: 1,
-      page_size: 30,
+      page: diagDialog.page,
+      page_size: diagPageSize,
     }
     if (diagDialog.filter === 'failed') {
       params.status = 'failed'
-    } else if (diagDialog.filter === 'sign_in' || diagDialog.filter === 'probe' || diagDialog.filter === 'refresh_cache') {
+    } else if (diagDialog.filter === 'config') {
+      params.action = configActions
+    } else if (diagDialog.filter !== 'all') {
       params.action = diagDialog.filter
     }
     const res = await fetchOperationLogs(params)
-    let items = res.items || []
-    if (diagDialog.filter === 'config') {
-      items = items.filter((it) => ['create', 'update', 'rename', 'set_status', 'set_default', 'delete'].includes(it.action))
+    if (seq !== diagReqSeq) return
+    diagDialog.total = res.total
+    if (diagDialog.page > diagPages.value) {
+      changeDiagPage(diagPages.value)
+      return
     }
-    diagDialog.logs = items
-    diagDialog.total = diagDialog.filter === 'config' ? items.length : Number(res.total || items.length)
+    diagDialog.logs = res.items || []
   } catch {
-    diagDialog.logs = []
+    if (seq !== diagReqSeq) return
+    diagDialog.loadFailed = true
     diagDialog.total = 0
   } finally {
-    diagDialog.loading = false
+    if (seq === diagReqSeq) diagDialog.loading = false
   }
+}
+
+function changeDiagPage(page: number) {
+  diagDialog.page = page
+  void loadDiagLogs()
 }
 
 async function openDiagLogs(account: DriveAccountItem, initialFilter: AccountLogFilter = 'all') {
   diagDialog.account = account
   diagDialog.filter = initialFilter
-  diagDialog.expandedId = null
+  diagDialog.page = 1
   diagDialog.open = true
-  diagDialog.logs = []
   await loadDiagLogs()
 }
 
 function changeDiagFilter(next: AccountLogFilter) {
   if (diagDialog.filter === next) return
   diagDialog.filter = next
-  diagDialog.expandedId = null
-  void loadDiagLogs()
+  changeDiagPage(1)
 }
 
 function jumpToAllDriveLogs(account?: DriveAccountItem | null) {
@@ -383,6 +402,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   sectionDisposed = true
+  diagReqSeq++
   stopBulkProbePolling()
   for (const ctrl of signInPollControllers) {
     ctrl.abort()
@@ -469,8 +489,28 @@ function toggleSelectAllFiltered() {
   }
 }
 
+function restrictionPills(account: DriveAccountItem) {
+  const pills = []
+  if (account.risk_frozen) pills.push(`风控冻结 ${account.risk_freeze_remaining_sec ?? 0} 秒`)
+  if (account.dl2_quota_exhausted) pills.push('流量耗尽')
+  else if (account.dl2_in_cooldown) pills.push(`播放冷却 ${account.dl2_cooldown_remaining_s ?? 0} 秒`)
+  else if (account.dl2_vip_limited) pills.push('大文件播放受限')
+  if (account.active_strict_leases) pills.push(`当前观看地址 ${account.active_strict_leases} 个`)
+  if (account.cooldown_leases_count) pills.push('更换观看地址需等待')
+  return pills
+}
+
+function restrictionReason(account: DriveAccountItem) {
+  const reasons = []
+  if (account.share_restricted) reasons.push('网盘暂时限制了分享，冷却结束后会自动重试')
+  if (account.dl2_throttled) reasons.push('网盘限制了播放速度，已优先使用其他账号或中转加速')
+  if (account.dl2_vip_limited) reasons.push('当前会员权限暂时无法播放大文件')
+  return reasons.join(' · ')
+}
+
 function isAccountCooling(account: DriveAccountItem): boolean {
-  if (account.dl2_in_cooldown || account.dl2_quota_exhausted) return true
+  if (account.share_restricted || account.dl2_throttled || account.risk_frozen || account.cooldown_leases_count || account.share_cooldown_remaining_sec) return true
+  if (account.dl2_in_cooldown || account.dl2_quota_exhausted || account.dl2_vip_limited) return true
   return Boolean(formatCooldownLabel(account.cooldown_until))
 }
 
@@ -515,8 +555,8 @@ const filteredAccounts = computed(() =>
     const isRealError = Boolean(rt) && rt !== 'active' && rt !== 'unknown'
     const matchesHealth =
       filters.health === 'all' ||
-      (filters.health === 'active' && item.enabled && rt === 'active' && !isAccountCooling(item)) ||
-      (filters.health === 'abnormal' && item.enabled && (isRealError || isAccountCooling(item))) ||
+      (filters.health === 'active' && item.enabled && rt === 'active' && !item.share_restricted && !isAccountCooling(item)) ||
+      (filters.health === 'abnormal' && item.enabled && (isRealError || item.share_restricted || isAccountCooling(item))) ||
       (filters.health === 'error' && (rt === 'error' || rt === 'inactive')) ||
       (filters.health === 'cooldown' && isAccountCooling(item)) ||
       (filters.health === 'unprobed' && (!rt || rt === 'unknown'))
@@ -801,7 +841,12 @@ async function handleSave(payload: {
       closeSheet()
       if (hasCredentialChange && payload.enabled) {
         try {
-          await probeDriveAccount(editingId, { silentToast: true })
+          const probed = await probeDriveAccount(editingId, { silentToast: true })
+          if (probed && probed.runtime_status !== 'active') {
+            toast.error('凭据已保存，但连通探测未通过', {
+              description: probed.last_error || '请检查账号凭据是否有效或重新扫码登录',
+            })
+          }
           invalidateAccounts()
         } catch (e) {
           const challenge = parseAuthChallenge(e)
@@ -821,16 +866,20 @@ async function handleSave(payload: {
       toast.success('账号已创建，正在探测...')
       try {
         const probed = await probeDriveAccount(created.id, { silentToast: true })
-        if (probed?.profile?.capacity_supported === false) {
+        if (probed && probed.runtime_status !== 'active') {
+          toast.error('账号已创建，但连通探测失败', {
+            description: probed.last_error || '请检查账号凭据是否过期或重新扫码登录',
+          })
+        } else if (probed?.profile?.capacity_supported === false) {
           toast.info('TV 扫码凭据有效（暂不支持容量查询）', {
-            description: probed.profile.capacity_reason || '如需查询容量与 302 直链，请点击编辑补充浏览器 Cookie。',
+            description: probed.profile.capacity_reason || '如需查询容量或直连播放，请点击编辑补充浏览器 Cookie。',
           })
         } else {
           toast.success('探测完成')
         }
         invalidateAccounts()
         void fetchSystemOverview({ hours: 24, refresh: true }).catch(() => undefined)
-        if (nextIntent === 'cross_primary' || nextIntent === 'cross_cas_backup') {
+        if (probed?.runtime_status === 'active' && (nextIntent === 'cross_primary' || nextIntent === 'cross_cas_backup')) {
           nextStepModal.intent = nextIntent
           nextStepModal.accountName = created.name || payload.name
           nextStepModal.open = true
@@ -901,7 +950,7 @@ async function confirmDelete() {
   }
 }
 
-// --- R2-58: 天翼 302 令牌独立获取（触发短信二次校验闭环） ---
+// --- R2-58: 天翼直连播放授权独立获取（触发短信二次校验闭环） ---
 const openTokenIds = ref<Set<number>>(new Set())
 const lifeDeltaIds = ref<Set<number>>(new Set())
 const lifeDialog = reactive<{ open: boolean; account: DriveAccountItem | null }>({
@@ -956,17 +1005,17 @@ async function handleStartOpenToken(account: DriveAccountItem) {
   openTokenIds.value = new Set(openTokenIds.value).add(account.id)
   try {
     await startDriveAccountOpenToken(account.id)
-    toast.success(`账号「${account.name}」已获取 302 令牌并同步 dl302`)
+    toast.success(`账号「${account.name}」已获取直连播放授权并同步至播放设置`)
     invalidateAccounts()
     void fetchSystemOverview({ hours: 24, refresh: true }).catch(() => undefined)
   } catch (e) {
     const challenge = parseAuthChallenge(e)
     if (challenge) {
-      toast.info('获取天翼 302 令牌需要短信二次校验，请查收验证码')
+      toast.info('获取天翼直连播放授权需要短信二次校验，请查收验证码')
       openAuthByChallenge(account.id, account.name, account.drive_type, challenge)
       return
     }
-    toast.error(extractErrorMessage(e, '获取天翼 302 令牌失败'))
+    toast.error(extractErrorMessage(e, '获取天翼直连播放授权失败'))
   } finally {
     const next = new Set(openTokenIds.value)
     next.delete(account.id)
@@ -979,13 +1028,20 @@ async function handleProbe(account: DriveAccountItem) {
   probingIds.value = new Set(probingIds.value).add(account.id)
   try {
     const probed = await probeDriveAccount(account.id, { silentToast: true })
-    if (probed?.profile?.capacity_supported === false) {
+    if (!probed || probed.runtime_status !== 'active') {
+      const autoDisabled = Boolean(account.enabled) && probed?.enabled === false
+      toast.error(autoDisabled ? '连续探测失败，账号已自动禁用' : '账号连通探测失败', {
+        description:
+          probed?.last_error ||
+          '登录凭据可能已失效或网盘接口不可用，请重新扫码认证后再探测。',
+      })
+    } else if (probed.profile?.capacity_supported === false) {
       toast.info('TV 扫码凭据有效，但无法查询容量', {
         description:
           probed.profile.capacity_reason ||
           'TV 扫码模式不含网页 Cookie，请点「编辑」粘贴浏览器 Cookie 后再探测容量。',
       })
-    } else if (probed?.total_space && probed.total_space > 0) {
+    } else if (probed.total_space && probed.total_space > 0) {
       toast.success('账号已探测并刷新容量快照')
     } else {
       toast.info('账号连通正常，但未获取到容量数据', {
@@ -1108,6 +1164,12 @@ async function handleSignIn(account: DriveAccountItem) {
 }
 
 // --- Refresh all profiles (v2.54.0: 异步探测防 40+ 账号 504 超时) ---
+async function refreshAccountList() {
+  const result = await refetchAccounts()
+  if (result.isSuccess) toast.success('已刷新')
+  else toast.error('刷新网盘账号失败')
+}
+
 async function handleRefreshProfiles() {
   if (bulkProbe.value?.running) {
     toast.info('后台批量探测正在运行中，请稍候')
@@ -1285,7 +1347,7 @@ async function saveScheduler() {
           <ScrollText class="mr-1 h-4 w-4" />
           账号日志
         </Button>
-        <Button variant="outline" size="sm" :disabled="isFetching" @click="refetchAccounts()">
+        <Button variant="outline" size="sm" :disabled="isFetching" @click="refreshAccountList">
           <RefreshCw class="mr-1 h-4 w-4" :class="{ 'animate-spin': isFetching }" />
           刷新列表
         </Button>
@@ -1592,7 +1654,7 @@ async function saveScheduler() {
             </th>
             <th class="px-3 py-2.5">账号 / 网盘 / 分组</th>
             <th class="px-3 py-2.5">运行态 / 冷却</th>
-            <th class="px-3 py-2.5">302 权重 / 限额 / 代理</th>
+            <th class="px-3 py-2.5">分流比例 / 限额 / 代理</th>
             <th class="px-3 py-2.5">容量 / 缓存</th>
             <th class="px-3 py-2.5 text-right">快捷操作</th>
           </tr>
@@ -1621,9 +1683,23 @@ async function saveScheduler() {
                     <span
                       v-if="account.account_role === 'cas_backup'"
                       class="rounded-full border border-emerald-500/35 bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
-                      title="纯秒传灾备盘：仅接收 CAS 秒传与 302 灾备播放，禁止被追剧任务选中"
+                      title="跨盘备份号：接收其他网盘秒传的影片，原盘无法播放时可接替播放，不参与追剧任务"
                     >
-                      秒传灾备盘
+                      跨盘备份号
+                    </span>
+                    <span
+                      v-else-if="account.account_role === 'sub_player'"
+                      class="rounded-full border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                      title="播放子号：为同一网盘的主号分担播放，不生成播放链接文件（STRM）"
+                    >
+                      播放子号
+                    </span>
+                    <span
+                      v-else-if="account.account_role === 'master'"
+                      class="rounded-full border border-sky-500/35 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300"
+                      title="主存号：负责存片、扫描影片和生成播放链接文件（STRM），已绑定播放子号"
+                    >
+                      主存号
                     </span>
                     <span v-if="account.is_default" class="rounded-full bg-amber-400/15 px-1.5 py-0.5 text-[10px] text-amber-600 dark:text-amber-400">默认</span>
                     <span
@@ -1644,8 +1720,14 @@ async function saveScheduler() {
                 <span class="h-2 w-2 rounded-full" :class="getStatusMeta(account).dot" />
                 <span class="font-medium" :class="getStatusMeta(account).text">{{ getStatusMeta(account).label }}</span>
               </div>
-              <div v-if="account.dl2_in_cooldown || account.dl2_quota_exhausted" class="mt-0.5 text-[10.5px] text-amber-600 dark:text-amber-400">
-                {{ account.dl2_quota_exhausted ? '今日配额已满' : `302 冷却 ${account.dl2_cooldown_remaining_s || 0}s` }}
+              <div class="flex max-w-[240px] flex-wrap gap-1">
+                <AccountPlaybackStatus :account="account" :can-write="canWrite" @cleared="refetchAccounts()" />
+                <span v-for="pill in restrictionPills(account)" :key="pill"
+                  class="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-800 dark:text-amber-200">{{ pill }}</span>
+              </div>
+              <div v-if="restrictionReason(account)" :title="restrictionReason(account)"
+                class="mt-1 max-w-[240px] whitespace-normal break-words rounded bg-amber-500/10 p-1 text-[11px] text-amber-700 dark:text-amber-300">
+                {{ restrictionReason(account) }}
               </div>
               <div v-else-if="account.last_error" class="mt-0.5 max-w-[180px] truncate text-[10.5px] text-rose-500" :title="account.last_error">
                 {{ account.last_error }}
@@ -1658,15 +1740,15 @@ async function saveScheduler() {
                   class="rounded px-1.5 py-0.5"
                   :class="(account.dl2_weight ?? 100) === 0 ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300' : 'bg-sky-500/10 text-sky-700 dark:text-sky-300'"
                 >
-                  {{ (account.dl2_weight ?? 100) === 0 ? '备用兜底' : `W${account.dl2_weight ?? 100}` }}
+                  {{ (account.dl2_weight ?? 100) === 0 ? '最后使用' : `分流比例 ${account.dl2_weight ?? 100}` }}
                 </span>
                 <span v-if="(account.dl2_max_qps || 0) > 0" class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5">
-                  ≤{{ account.dl2_max_qps }} QPS
+                  每秒最多获取 {{ account.dl2_max_qps }} 次链接
                 </span>
                 <span
                   v-if="(account.dl2_daily_redirect_limit || 0) > 0 || (account.dl2_daily_redirects || 0) > 0"
                   class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5"
-                  title="今日 302 分发次数 / 每日上限"
+                  title="今日获取播放链接次数 / 每日上限"
                 >
                   今日 {{ account.dl2_daily_redirects || 0 }}<template v-if="(account.dl2_daily_redirect_limit || 0) > 0">/{{ account.dl2_daily_redirect_limit }}</template>
                 </span>
@@ -1792,18 +1874,29 @@ async function saveScheduler() {
                   <Globe class="h-2.5 w-2.5" />
                   代理
                 </span>
-                <span
-                  v-if="account.dl2_in_cooldown || account.dl2_quota_exhausted"
-                  class="inline-flex shrink-0 items-center rounded-full border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
-                >
-                  {{ account.dl2_quota_exhausted ? '日配额满' : `冷却 ${account.dl2_cooldown_remaining_s || 0}s` }}
-                </span>
+                <AccountPlaybackStatus :account="account" :can-write="canWrite" @cleared="refetchAccounts()" />
+                <span v-for="pill in restrictionPills(account)" :key="pill"
+                  class="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-800 dark:text-amber-200">{{ pill }}</span>
                 <span
                   v-if="account.account_role === 'cas_backup'"
                   class="inline-flex shrink-0 items-center rounded-full border border-emerald-500/35 bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
-                  title="纯秒传灾备盘：仅接收 CAS 秒传与 302 灾备播放，禁止被追剧任务选中"
+                  title="跨盘备份号：接收其他网盘秒传的影片，原盘无法播放时可接替播放，不参与追剧任务"
                 >
-                  秒传灾备盘
+                  跨盘备份号
+                </span>
+                <span
+                  v-else-if="account.account_role === 'sub_player'"
+                  class="inline-flex shrink-0 items-center rounded-full border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                  title="播放子号：为同一网盘的主号分担播放，不生成播放链接文件（STRM）"
+                >
+                  播放子号
+                </span>
+                <span
+                  v-else-if="account.account_role === 'master'"
+                  class="inline-flex shrink-0 items-center rounded-full border border-sky-500/35 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300"
+                  title="主存号：负责存片、扫描影片和生成播放链接文件（STRM），已绑定播放子号"
+                >
+                  主存号
                 </span>
                 <span
                   v-if="account.is_default"
@@ -1826,9 +1919,9 @@ async function saveScheduler() {
                       ? 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300'
                       : 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300'
                   "
-                  title="302 /dl2/ 多账号播放负载均衡权重（0 = 不主动播，仅作备用兜底）"
+                  title="分流比例越大，分担的播放越多。设为 0 时最后使用"
                 >
-                  {{ Number(account.config.dl2_weight) === 0 ? '备用兜底' : `W${account.config.dl2_weight}` }}
+                  {{ Number(account.config.dl2_weight) === 0 ? '最后使用' : `分流比例 ${account.config.dl2_weight}` }}
                 </span>
               </div>
               <div class="truncate text-xs text-[hsl(var(--muted-foreground))]">
@@ -1914,7 +2007,7 @@ async function saveScheduler() {
                 </div>
               </div>
               <p class="mt-0.5 text-[10.5px] opacity-90">
-                {{ account.profile?.capacity_reason || '无网页 Cookie 时无法查询容量、云端整理或 302 直链，请重新扫码或粘贴浏览器 Cookie。' }}
+                {{ account.profile?.capacity_reason || '无网页 Cookie 时无法查询容量、云端整理或直连播放，请重新扫码或粘贴浏览器 Cookie。' }}
               </p>
             </div>
             <div v-else class="text-xs text-[hsl(var(--muted-foreground))]">容量：未知（可执行探测）</div>
@@ -2015,18 +2108,19 @@ async function saveScheduler() {
               </Button>
             </div>
           </div>
-          <div
-            v-else-if="account.enabled && account.dl2_quota_exhausted"
-            class="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
-          >
-            今日 302 播放配额已达上限，将于次日自动重置（期间自动切其他可用账号，无需手动探活）。
+          <div v-if="restrictionReason(account) || (account.enabled && account.dl2_quota_exhausted)"
+            class="mt-2 break-words rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+            <p v-if="restrictionReason(account)">{{ restrictionReason(account) }}</p>
+            <p v-if="account.enabled && account.dl2_quota_exhausted">
+              今日播放流量或获取链接次数已用完，将优先使用其他可用账号。
+            </p>
           </div>
           <div
-            v-else-if="account.enabled && (account.dl2_in_cooldown || formatCooldownLabel(account.cooldown_until))"
+            v-if="account.enabled && !account.dl2_quota_exhausted && (account.dl2_in_cooldown || formatCooldownLabel(account.cooldown_until))"
             class="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
           >
             <span>
-              {{ account.dl2_in_cooldown ? `触发短期播放冷却（剩余 ${account.dl2_cooldown_remaining_s || 0}s）` : formatCooldownLabel(account.cooldown_until) }}
+              {{ account.dl2_in_cooldown ? `播放暂时受限（剩余 ${account.dl2_cooldown_remaining_s || 0} 秒）` : formatCooldownLabel(account.cooldown_until) }}
             </span>
             <Button
               v-if="canWrite"
@@ -2057,11 +2151,11 @@ async function saveScheduler() {
                 size="sm"
                 class="h-7 px-2 text-xs text-amber-600 hover:text-amber-700 dark:text-amber-400"
                 :disabled="openTokenIds.has(account.id)"
-                title="天翼 302 播放令牌待获取，点击通过独立短信二次校验获取且不影响扫码会话"
+                title="通过短信验证开通天翼直连播放，不影响扫码登录"
                 @click="handleStartOpenToken(account)"
               >
                 <ShieldCheck class="mr-1 h-3 w-3" />
-                {{ openTokenIds.has(account.id) ? '获取中' : '302 令牌' }}
+                {{ openTokenIds.has(account.id) ? '获取中' : '直连播放授权' }}
               </Button>
               <Button
                 v-if="canWrite && account.has_302_path"
@@ -2290,7 +2384,7 @@ async function saveScheduler() {
       </AlertDialogContent>
     </AlertDialog>
 
-    <!-- F-063: 网盘账号日志居中宽弹窗（最近 30 条 + 筛选 + 底部跳转运行日志中心） -->
+    <!-- F-063: 网盘账号日志 -->
     <BaseModal
       :open="Boolean(diagDialog.open)"
       hide-header
@@ -2309,11 +2403,11 @@ async function saveScheduler() {
                   账号日志 · {{ diagDialog.account?.name }}
                 </h3>
                 <Badge v-if="diagDialog.account" variant="secondary" class="text-[10px]">
-                  {{ diagDialog.account.drive_type }}
+                  {{ getDriveTypeName(diagDialog.account.drive_type) }}
                 </Badge>
               </div>
               <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
-                展示该账号最近的签到、探测、缓存刷新、凭据变更与 302 冷却记录（敏感凭据已自动脱敏）。
+                展示该账号最近的签到、探测、缓存刷新、凭据变更与播放冷却记录（敏感凭据已自动脱敏）。
               </p>
             </div>
             <div class="flex shrink-0 items-center gap-1.5">
@@ -2355,7 +2449,7 @@ async function saveScheduler() {
               >
                 {{ tab.label }}
               </button>
-              <span class="ml-auto text-[11px] text-[hsl(var(--muted-foreground))]">共 {{ diagDialog.total }} 条</span>
+              <span v-if="!diagDialog.loading && !diagDialog.loadFailed" class="ml-auto text-[11px] text-[hsl(var(--muted-foreground))]">共 {{ diagDialog.total }} 条</span>
             </div>
 
             <div
@@ -2371,6 +2465,10 @@ async function saveScheduler() {
           <div class="flex-1 overflow-y-auto px-5 py-4 space-y-2.5 text-xs">
             <div v-if="diagDialog.loading" class="py-10 text-center text-[hsl(var(--muted-foreground))]">
               正在加载网盘账号日志...
+            </div>
+            <div v-else-if="diagDialog.loadFailed" role="alert" class="flex items-center justify-center gap-3 py-10">
+              账号日志加载失败
+              <Button size="sm" variant="outline" @click="loadDiagLogs">重试</Button>
             </div>
             <div v-else-if="!diagDialog.logs.length" class="py-10 text-center text-[hsl(var(--muted-foreground))]">
               暂无符合条件的日志记录（执行签到、探测、刷新缓存或修改配置后会自动记录）。
@@ -2437,7 +2535,13 @@ async function saveScheduler() {
             </div>
           </div>
 
-          <!-- 抽屉底部：一键跳转运行日志中心查看全部 -->
+          <div v-if="!diagDialog.loading && diagPages > 1" class="flex flex-wrap items-center justify-end gap-2 px-5 py-2 text-xs">
+            <span class="mr-auto text-[hsl(var(--muted-foreground))]">第 {{ diagDialog.page }} / {{ diagPages }} 页</span>
+            <Button size="sm" variant="outline" :disabled="diagDialog.page <= 1" @click="changeDiagPage(diagDialog.page - 1)">上一页</Button>
+            <Button size="sm" variant="outline" :disabled="diagDialog.page >= diagPages" @click="changeDiagPage(diagDialog.page + 1)">下一页</Button>
+          </div>
+
+          <!-- 一键跳转运行日志中心查看全部 -->
           <div class="flex items-center justify-between gap-2 border-t border-[hsl(var(--border))] px-5 py-3.5">
             <Button variant="outline" size="sm" @click="jumpToAllDriveLogs(diagDialog.account)">
               <ExternalLink class="mr-1.5 h-3.5 w-3.5" />

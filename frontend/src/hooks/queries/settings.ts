@@ -62,7 +62,7 @@ export function useTMDBConfigQuery() {
 export function useResourceSearchSourcesQuery() {
   return useQuery({
     queryKey: ['resource-search', 'sources'],
-    queryFn: () => fetchResourceSearchSources(),
+    queryFn: ({ signal }) => fetchResourceSearchSources(signal),
   })
 }
 

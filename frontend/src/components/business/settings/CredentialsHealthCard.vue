@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { driveTypeLabel } from '@/utils/driveType'
 import { computed, onMounted, ref } from 'vue'
 import { AlertTriangle, KeyRound, Lock, RefreshCw, RotateCcw, ShieldCheck, Trash2 } from 'lucide-vue-next'
 import {
@@ -33,20 +34,33 @@ const visibleAccounts = computed(() => {
   return list.filter((a) => a.expires_hint !== '正常')
 })
 
+const keyLabels = new Map([
+  ['jwt_secret_key', '登录令牌签名密钥'],
+  ['strm_signing_key', '播放链接防篡改密钥'],
+  ['refresh_token_pepper', '刷新令牌加盐密钥'],
+  ['internal_runtime_notify_token', '内部运行通信密钥'],
+  ['fernet_key', '凭据加密主密钥'],
+])
+
+function keyLabel(key: string, label: string) {
+  return keyLabels.get(key) || (/\p{Script=Han}/u.test(label) ? label : '其他本地密钥')
+}
+
 function formatAccountState(acc: { enabled?: boolean; runtime_status?: string }): string {
   if (acc.enabled === false) return '已停用'
   const st = String(acc.runtime_status || '').toLowerCase()
   if (st === 'active') return '在线'
   if (st === 'invalid' || st === 'expired') return '凭据失效'
   if (st === 'disabled') return '已停用'
-  return st ? st : '未知'
+  if (st === 'offline') return '离线'
+  return '未知'
 }
 
 async function handleCleanupUndecryptable() {
   const count = data.value?.encryption_audit?.corrupted_count ?? 0
   const confirmed = await confirmDialog({
     title: '确认安全重置异常密文',
-    description: `将安全重置数据库中 ${count} 个无法使用当前主密钥解密的历史异常密文字段。系统会先自动创建含 secrets.json 的完整备份，绝不影响正常凭据与网盘账号。`,
+    description: `将安全重置数据库中 ${count} 个无法使用当前主密钥解密的历史异常密文字段。系统会先自动创建包含本地密钥的完整备份，绝不影响正常凭据与网盘账号。`,
     confirmText: '备份并重置',
     variant: 'destructive',
   })
@@ -67,7 +81,7 @@ async function handleEncryptPlaintext() {
   const count = data.value?.encryption_audit?.plaintext_count ?? 0
   const confirmed = await confirmDialog({
     title: '确认加密存量明文凭据',
-    description: `将数据库中 ${count} 个存量明文凭据升级为高强度静态密文。系统会先自动创建含 secrets.json 的安全备份，绝不影响现有账号正常使用。`,
+    description: `将数据库中 ${count} 个存量明文凭据升级为高强度静态密文。系统会先自动创建包含本地密钥的安全备份，绝不影响现有账号正常使用。`,
     confirmText: '备份并加密',
   })
   if (!confirmed) return
@@ -98,7 +112,7 @@ async function handleRotate(key: string, label: string) {
   const confirmed = await confirmDialog({
     title: `确认轮换核心密钥「${label}」`,
     description:
-      `系统会先自动创建含 secrets.json 的完整安全备份后再执行轮换。` +
+      `系统会先自动创建包含本地密钥的完整安全备份后再执行轮换。` +
       (key === 'jwt_secret_key' ? ' 注意：轮换登录签名密钥后所有在线会话将立即失效并需重新登录。' : ''),
     confirmText: '备份并轮换',
     variant: 'destructive',
@@ -122,7 +136,7 @@ onMounted(() => void loadHealth())
 <template>
   <SettingCard
     title="凭据与密钥健康"
-    description="监控各网盘账号凭据年龄与失效告警，以及 secrets.json 四把核心密钥状态（轮换前自动生成含密钥备份）"
+    description="查看网盘登录凭据的使用时间、失效提醒和本地核心密钥状态。更换密钥前会自动备份。"
     :icon="KeyRound"
   >
     <div class="space-y-5">
@@ -132,7 +146,7 @@ onMounted(() => void loadHealth())
           <span :class="(data?.summary?.accounts_warning ?? 0) > 0 ? 'text-amber-500 font-medium' : 'text-emerald-500'">
             需关注：{{ data?.summary?.accounts_warning ?? 0 }}
           </span>
-          <span>核心密钥：{{ data?.summary?.secrets_present ?? 0 }}/{{ data?.summary?.secrets_total ?? 4 }}</span>
+          <span>核心密钥：{{ data?.summary?.secrets_present ?? 0 }}/{{ data?.summary?.secrets_total ?? data?.secrets?.length ?? 0 }}</span>
         </div>
         <Button size="sm" variant="outline" :disabled="loading" @click="loadHealth">
           <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
@@ -221,7 +235,7 @@ onMounted(() => void loadHealth())
               v-for="item in data.encryption_audit.corrupted_items"
               :key="`${item.table}-${item.row_id}-${item.column}`"
             >
-              {{ item.table_label }}（{{ item.table }} #{{ item.row_id }} · {{ item.label }}）→ 字段 {{ item.column }}
+              {{ item.table_label }}（第 {{ item.row_id }} 条 · {{ item.label }}）
             </li>
           </ul>
         </div>
@@ -254,7 +268,7 @@ onMounted(() => void loadHealth())
               <tr v-for="acc in visibleAccounts" :key="acc.id">
                 <td class="px-3 py-2">
                   <div class="font-medium">{{ acc.name }}</div>
-                  <div class="text-[10px] text-muted-foreground">{{ acc.drive_type }} · {{ formatAccountState(acc) }}</div>
+                  <div class="text-[10px] text-muted-foreground">{{ driveTypeLabel(acc.drive_type) }} · {{ formatAccountState(acc) }}</div>
                 </td>
                 <td class="px-3 py-2 font-mono text-[11px]">
                   {{ acc.credential_age_days != null ? `${acc.credential_age_days} 天` : '-' }}
@@ -284,13 +298,13 @@ onMounted(() => void loadHealth())
           </table>
         </div>
         <div v-else class="rounded-xl border border-dashed border-border px-3 py-4 text-center text-xs text-muted-foreground">
-          暂无网盘账号
+          {{ onlyIssue && (data?.accounts?.length || data?.summary?.accounts_total) ? '当前全部账号状态正常，暂无需要关注的账号' : '暂无网盘账号' }}
         </div>
       </div>
 
-      <!-- secrets.json 四密钥 -->
+      <!-- 本地核心密钥 -->
       <div class="space-y-2">
-        <div class="text-xs font-semibold text-foreground">系统核心密钥（data/secrets.json）</div>
+        <div class="text-xs font-semibold text-foreground">本地核心密钥状态</div>
         <div class="grid gap-2.5 md:grid-cols-2">
           <div
             v-for="sec in data?.secrets || []"
@@ -299,9 +313,9 @@ onMounted(() => void loadHealth())
           >
             <div class="flex items-start justify-between gap-2">
               <div class="min-w-0">
-                <div class="font-medium text-foreground">{{ sec.label }}</div>
+                <div class="font-medium text-foreground">{{ keyLabel(sec.key, sec.label) }}</div>
                 <div class="font-mono text-[10px] text-muted-foreground">
-                  {{ sec.key }} · {{ sec.length }} 字符 · {{ sec.age_days != null ? `${sec.age_days} 天` : '未知年龄' }}
+                  {{ sec.length }} 字符 · {{ sec.age_days != null ? `${sec.age_days} 天` : '使用时间未知' }}
                 </div>
               </div>
               <Button
@@ -309,7 +323,7 @@ onMounted(() => void loadHealth())
                 size="sm"
                 variant="outline"
                 :disabled="props.canWrite === false || rotatingKey === sec.key"
-                @click="handleRotate(sec.key, sec.label)"
+                @click="handleRotate(sec.key, keyLabel(sec.key, sec.label))"
               >
                 <RotateCcw class="mr-1 h-3 w-3" :class="rotatingKey === sec.key ? 'animate-spin' : ''" />
                 轮换

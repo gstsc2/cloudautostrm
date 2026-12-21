@@ -50,6 +50,7 @@ class RefreshStageOutcome:
     refresh_errors: list[str] = field(default_factory=list)
     skipped_static_accounts: list[str] = field(default_factory=list)
     scan_incomplete: bool = False
+    busy_errors: int = 0
     paused_by_user: bool = False
     early_return: dict[str, Any] | None = None
 
@@ -149,9 +150,10 @@ def stage2_refresh_accounts_cache(
     if not (refresh_first and accounts):
         return out
 
+    from app.services.lsdir_engine.scan_checkpoint_state import complete_strm_full_scan
     from app.services.drive_account_lsdir_cache import get_drive_account_lsdir_cache_subtree_stats
     from app.services.drive_account_lsdir_scan import (
-        DriveAccountLsdirScanBusyError,
+        load_lsdir_scan_state, DriveAccountLsdirScanBusyError,
         extract_dl302_cache_base_paths,
         extract_dl302_static_cache_base_path,
         is_account_scan_running,
@@ -200,12 +202,6 @@ def stage2_refresh_accounts_cache(
                 "static_cache_count": static_cache_files,
             }
         )
-    try:
-        db.commit()
-    except Exception as commit_exc:
-        logger.debug("run_strm_sync pre-refresh commit fallback rollback: %s", commit_exc)
-        db.rollback()
-
     progress_lock = threading.Lock()
     per_acc_progress: dict[int, dict[str, Any]] = {}
     accounts_done_count = 0
@@ -285,14 +281,12 @@ def stage2_refresh_accounts_cache(
         if cancel_event is not None and cancel_event.is_set():
             res_local["paused"] = True
             return res_local
-
         strm_roots = list(acc_snap.get("strm_roots") or [])
         dynamic_roots = list(acc_snap["dynamic_roots"])
         static_root = acc_snap["static_root"]
         static_cache_count = int(acc_snap.get("static_cache_count") or 0)
         cp_summary = get_lsdir_checkpoint_summary(acc_id, acc_dtype)
         has_unfinished_cp = cp_summary is not None
-
         if is_account_scan_running(acc_id):
             res_local["incomplete"] = True
             res_local["errors"].append(
@@ -302,71 +296,29 @@ def stage2_refresh_accounts_cache(
                 accounts_done_count += 1
             return res_local
 
-        refresh_roots: list[str] = []
+        # Snapshots without STRM roots are excluded above.
+        refresh_roots = strm_roots
         allow_static_here = sync_mode == "full" and not effective_skip_static
-        include_static_here = False
-        if strm_roots:
-            is_pure_static_strm = bool(static_root and strm_roots == [static_root])
-            if is_pure_static_strm:
-                static_st = load_static_scan_state(acc_id, acc_dtype) or {}
-                static_done = (
-                    str(static_st.get("status") or "").strip().lower() == "completed"
-                    and str(static_st.get("static_path") or "").strip() == static_root
-                    and static_cache_count > 0
-                    and not has_unfinished_cp
-                )
-                if effective_skip_static and static_done:
-                    res_local["skipped_static"] = True
-                    with progress_lock:
-                        accounts_done_count += 1
-                    emit_progress(
-                        {
-                            "stage": "refresh_cache",
-                            "accounts_total": len(acc_snapshots),
-                            "accounts_done": accounts_done_count,
-                            "current_account": acc_name,
-                            "message": f"[{acc_name}] 静态归档库（{static_root}）已完成首扫，增量模式跳过重扫直接复用缓存",
-                        }
-                    )
-                    return res_local
-                allow_static_here = True
-            else:
-                if static_root and static_cache_count == 0:
-                    allow_static_here = True
-            refresh_roots = list(strm_roots)
-        elif dynamic_roots:
-            refresh_roots = list(dynamic_roots)
-            include_static_here = bool(static_root and (allow_static_here or static_cache_count == 0))
-            allow_static_here = bool(allow_static_here or (static_root and static_cache_count == 0))
-        elif static_root:
+        if static_root and strm_roots == [static_root]:
             static_st = load_static_scan_state(acc_id, acc_dtype) or {}
             static_done = (
                 str(static_st.get("status") or "").strip().lower() == "completed"
                 and str(static_st.get("static_path") or "").strip() == static_root
-                and static_cache_count > 0
-                and not has_unfinished_cp
+                and static_cache_count > 0 and not has_unfinished_cp
             )
             if effective_skip_static and static_done:
                 res_local["skipped_static"] = True
                 with progress_lock:
                     accounts_done_count += 1
-                emit_progress(
-                    {
-                        "stage": "refresh_cache",
-                        "accounts_total": len(acc_snapshots),
-                        "accounts_done": accounts_done_count,
-                        "current_account": acc_name,
-                        "message": f"[{acc_name}] 静态归档库（{static_root}）已完成首扫，增量模式跳过重扫直接复用缓存",
-                    }
-                )
+                emit_progress({
+                    "stage": "refresh_cache", "accounts_total": len(acc_snapshots),
+                    "accounts_done": accounts_done_count, "current_account": acc_name,
+                    "message": f"[{acc_name}] 静态归档库（{static_root}）已完成首扫，增量模式跳过重扫直接复用缓存",
+                })
                 return res_local
-            refresh_roots = [static_root]
             allow_static_here = True
-            include_static_here = False
-        else:
-            with progress_lock:
-                accounts_done_count += 1
-            return res_local
+        elif static_root and static_cache_count == 0:
+            allow_static_here = True
 
         def _on_acc_progress(*p_args: Any) -> None:
             if len(p_args) == 1 and isinstance(p_args[0], dict):
@@ -404,7 +356,9 @@ def stage2_refresh_accounts_cache(
             hb.beat(f"refresh:{acc_name}", progress=f"已扫 {s_dirs} / 队列 {p_q}")
             _aggregate_progress(acc_name, cur_path)
 
-        for r_idx, savepath in enumerate(refresh_roots):
+        previous = load_lsdir_scan_state(acc_id, acc_dtype)
+        covered = set()
+        for savepath in refresh_roots:
             if cancel_event is not None and cancel_event.is_set():
                 res_local["paused"] = True
                 break
@@ -415,7 +369,7 @@ def stage2_refresh_accounts_cache(
                     "source": f"strm_sync.{sync_mode}",
                     "recursive_savepath": True,
                     "allow_static_path_rescan": allow_static_here,
-                    "include_static_base": (include_static_here and r_idx == 0),
+                    "include_static_base": False,
                     "wait_if_busy": True,
                     "max_wait_seconds": 60.0,
                     "trigger_strm": False,
@@ -457,10 +411,12 @@ def stage2_refresh_accounts_cache(
                         if fp_miss and str(fp_miss) not in cliff_paths_set and fp_miss not in res_local["failed_dir_paths"]:
                             res_local["failed_dir_paths"].append(str(fp_miss))
                     res_local["errors"].append(f"{acc_name}({savepath}): {real_fd} 个子目录经 2 轮回炉仍失败，已保留精准断点")
-                if not scan_is_complete(st, account_id=acc_id, drive_type=acc_dtype):
+                covered.update(getattr(st, "covered_roots", ()))
+                if not scan_is_complete(st):
                     res_local["incomplete"] = True
                 res_local["refreshed"] = True
             except DriveAccountLsdirScanBusyError as busy_exc:
+                res_local["busy"] = res_local.get("busy", 0) + 1
                 res_local["incomplete"] = True
                 res_local["errors"].append(
                     f"{acc_name}({savepath}): 该账号正在后台扫盘中（等待锁超时，本次仅读取已落库部分缓存），"
@@ -470,6 +426,11 @@ def stage2_refresh_accounts_cache(
                 res_local["incomplete"] = True
                 res_local["errors"].append(f"{acc_name}({savepath}): {exc}")
 
+        if (sync_mode == "full" and not res_local["incomplete"] and not res_local["errors"]
+                and not res_local["paused"] and not (cancel_event and cancel_event.is_set())):
+            complete_strm_full_scan(acc_id, acc_dtype, dynamic_roots, static_root, covered, previous)
+        if not scan_is_complete(account_id=acc_id, drive_type=acc_dtype):
+            res_local["incomplete"] = True
         with progress_lock:
             accounts_done_count += 1
         return res_local
@@ -487,6 +448,7 @@ def stage2_refresh_accounts_cache(
         for cp_path in local["cliff_frozen_paths"]:
             if cp_path not in out.cliff_frozen_paths and len(out.cliff_frozen_paths) < 50:
                 out.cliff_frozen_paths.append(cp_path)
+        out.busy_errors += local.get("busy", 0)
         out.refresh_errors.extend(local["errors"])
         if local["incomplete"]:
             out.scan_incomplete = True
@@ -554,7 +516,8 @@ def stage2_refresh_accounts_cache(
             "ok": False,
             "mode": sync_mode,
             "dry_run": bool(dry_run),
-            "reason": "cache_refresh_failed",
+            "reason": "cache_refresh_failed", "prune_orphans": False,
+            "prune_downgraded_reason": "partial_refresh_incomplete", "failed_dirs": out.refresh_failed_dirs,
             "scanned_dirs": 0,
             "scanned_files": 0,
             "candidates": 0,
@@ -624,8 +587,9 @@ def stage3_prepare_prune_and_entries(
         iter_strm_entries,
     )
     from app.services.drive_account_lsdir_scan import scan_is_complete
-
     prune_downgraded_reason: str | None = None
+    if not refresh_first and any(not scan_is_complete(account_id=a.id, drive_type=a.drive_type) for a in accounts):
+        refresh_out.scan_incomplete = True
     if effective_prune:
         if not refresh_first and sync_mode == "full":
             effective_prune = False
@@ -649,7 +613,6 @@ def stage3_prepare_prune_and_entries(
                 len(refresh_out.refresh_errors),
                 refresh_out.refresh_failed_dirs,
             )
-
     since_dt: datetime | None = None
     if sync_mode == "incremental":
         state_row = (
@@ -664,7 +627,6 @@ def stage3_prepare_prune_and_entries(
         )
         if state_row is not None and state_row.last_incremental_at is not None:
             since_dt = state_row.last_incremental_at
-
     effective_mode = "independent" if str(config.get("strm_mode") or "auto") == "independent" else "auto"
     sync_tree_stats: dict[str, Any] = {}
     use_streaming = (
@@ -673,7 +635,6 @@ def stage3_prepare_prune_and_entries(
     )
     sync_stream_entries: Iterable[tuple[str, str]] | None = None
     sync_legacy_tree: dict[str, str] | None = None
-
     selected_id_set = {int(a.id) for a in accounts}
     all_id_set = {int(a.id) for a in all_configured_accounts}
     is_account_subset = bool(account_ids) and (selected_id_set != all_id_set)
@@ -697,7 +658,7 @@ def stage3_prepare_prune_and_entries(
                 logger.warning("STRM full sync 按账号子集过滤且处于 auto 模式，无法按账号区分孤儿，已关闭 prune_orphans 保护存量 STRM")
             elif layout == "account":
                 allowed_dirs = {
-                    fac._sanitize_path_segment(str(a.name or "").strip() or f"account-{a.id}")
+                    fac.truncate_component_utf8(fac._sanitize_path_segment(str(a.name or "").strip() or f"account-{a.id}"))
                     for a in accounts
                 }
 
@@ -745,7 +706,7 @@ def stage3_prepare_prune_and_entries(
             pre_unsafe_prune_reasons.append(f"缺网页 Cookie 账号({len(cookie_missing_list)})")
         inactive_enabled = [
             str(getattr(a, "name", "") or f"#{getattr(a, 'id', 0)}")
-            for a in db.execute(select(DriveAccount).where(DriveAccount.enabled.is_(True))).scalars().all()
+            for a in db.execute(select(DriveAccount).where(DriveAccount.enabled.is_(True), DriveAccount.drive_type.in_(fac._strm_active_drive_types(db)))).scalars().all()
             if str(getattr(a, "runtime_status", "") or "").lower() != "active"
             and fac.account_supports_strm_302(a)[0]
             and fac.list_account_strm_sources(config, a, include_staging=bool(include_staging))
@@ -763,7 +724,7 @@ def stage3_prepare_prune_and_entries(
             mode=effective_mode,
             since=since_dt,
             include_staging=bool(include_staging),
-            stats_out=sync_tree_stats,
+            stats_out=sync_tree_stats, with_owner=True, with_source_path=True, partial=is_account_subset,
         )
     else:
         if effective_mode == "independent":
@@ -862,9 +823,14 @@ def stage4_write_strm_files(
 
     def _resolve_sync_prune_safety() -> tuple[bool, Any]:
         nonlocal effective_prune, prune_downgraded_reason
+        # 未迁移的 JSON 清单也会在尾批写入后调用此回调。
+        if cancel_event is not None and cancel_event.is_set():
+            effective_prune = False
         if not effective_prune or sync_mode != "full":
             return effective_prune, prep.prune_predicate
         reasons = list(prep.pre_unsafe_prune_reasons)
+        if fac._inspect_reconcile_unsafe_accounts(db, fac.load_effective_strm_config(db, create_if_missing=False)):
+            reasons.append("扫描未完成、协议漂移或存在未刷目录")
         empty_cache_list = list(prep.sync_tree_stats.get("empty_cache_accounts") or [])
         if empty_cache_list:
             empty_names_str = ",".join(str(it.get("name") or "") for it in empty_cache_list[:5])
@@ -884,7 +850,7 @@ def stage4_write_strm_files(
         module="strm_sync",
         action=sync_mode,
         register_heartbeat=False,
-        use_heavy_slot=True,
+        use_heavy_slot=False,
     ):
         stats = fac._write_strm_files(
             root_dir=root_dir,
@@ -907,12 +873,13 @@ def stage4_write_strm_files(
         )
 
     candidate_total = int(stats.get("candidates") or 0)
-    if stats.get("cancelled"):
+    if stats.get("cancelled") or (cancel_event is not None and cancel_event.is_set()):
         duration_ms = int((time.monotonic() - started_mono) * 1000)
+        pruned = int(stats.get("removed_files") or 0) if not dry_run else 0
         pause_write_msg = (
             f"STRM {label}在写盘阶段已安全暂停：已处理 {candidate_total} 项"
             f"（新增 {stats['added_files']}、更新 {stats['updated_files']}、未变 {stats['unchanged_files']}），"
-            "已保留清单且未删孤儿，下次运行将直接跳过已落盘文件"
+            f"暂停前已清理 {pruned} 个孤儿，已保留剩余清单，下次运行将直接跳过已落盘文件"
         )
         emit_progress(
             {
@@ -926,6 +893,7 @@ def stage4_write_strm_files(
         early_paused = {
             "ok": True,
             "paused": True,
+            "cancelled": True,
             "mode": sync_mode,
             "strm_mode": prep.effective_mode,
             "dry_run": bool(dry_run),
@@ -936,7 +904,7 @@ def stage4_write_strm_files(
             "added": int(stats["added_files"]),
             "updated": int(stats["updated_files"]),
             "unchanged": int(stats["unchanged_files"]),
-            "pruned": 0,
+            "pruned": pruned,
             "total_files": int(stats["generated_files"]),
             "write_workers": int(stats.get("write_workers") or write_workers_cfg),
             "write_duration_ms": int(stats.get("write_duration_ms") or 0),
@@ -953,6 +921,14 @@ def stage4_write_strm_files(
         effective_prune = False
         prune_downgraded_reason = str(writer_prune_downgraded)
     return stats, None, write_workers_cfg, effective_prune, prune_downgraded_reason
+
+
+def _sync_success(refresh, stats, reason):
+    if refresh.refresh_failed_dirs or refresh.cliff_frozen_dirs or stats.get("skipped_os_errors"):
+        return False
+    if refresh.busy_errors and refresh.busy_errors == len(refresh.refresh_errors) and refresh.cache_refreshed:
+        return reason == "partial_refresh_incomplete"
+    return not (refresh.scan_incomplete or refresh.refresh_errors or reason in {"partial_refresh_incomplete", "output_cliff"})
 
 
 def stage5_finalize_sync_result(
@@ -1041,9 +1017,7 @@ def stage5_finalize_sync_result(
         )
     sync_skipped_os_errors = int(stats.get("skipped_os_errors") or 0)
     if sync_skipped_os_errors > 0:
-        warn_notes.append(
-            f"警告：本地落盘时有 {sync_skipped_os_errors} 个 .strm 发生 I/O 异常跳过，请检查磁盘空间或权限后重试"
-        )
+        warn_notes.append(f"警告：{sync_skipped_os_errors} 个 .strm 写入或删除失败，请检查磁盘空间或权限后重试")
 
     integrity = fac._build_sync_integrity_report(
         dry_run=bool(dry_run),
@@ -1064,7 +1038,7 @@ def stage5_finalize_sync_result(
         f"更新 {stats['updated_files']}，未变 {stats['unchanged_files']}，总计 {stats['generated_files']}{orphan_note}{warn_suffix}"
     )
     result = {
-        "ok": True,
+        "ok": _sync_success(refresh_out, stats, prune_downgraded_reason),
         "mode": sync_mode,
         "strm_mode": prep.effective_mode,
         "dry_run": bool(dry_run),
@@ -1078,6 +1052,8 @@ def stage5_finalize_sync_result(
         "updated": int(stats["updated_files"]),
         "unchanged": int(stats["unchanged_files"]),
         "pruned": int(stats["removed_files"]),
+        "delete_failed": int(stats.get("delete_failed", 0)),
+        "skipped_os_errors": sync_skipped_os_errors,
         "pruned_sidecars": int(stats.get("removed_sidecars", 0)),
         "skipped_orphans": int(stats.get("skipped_orphans", 0)),
         "skipped_unmanaged_external": sync_skipped_unmanaged_external,
@@ -1104,22 +1080,17 @@ def stage5_finalize_sync_result(
         "message": msg,
     }
     if not dry_run:
-        sync_state_ok = bool(integrity.get("complete", True))
+        sync_state_ok = result["ok"] and bool(integrity.get("complete", True))
         fac._upsert_strm_sync_state(
-            db,
-            account_id=0,
-            root_dir=root_dir,
-            mode=sync_mode,
-            ok=sync_state_ok,
+            db, account_id=0, root_dir=root_dir, mode=sync_mode,
+            ok=sync_state_ok and not (account_ids and prep.sync_tree_stats.get("scan_started_at")),
+            scan_started_at=prep.sync_tree_stats.get("scan_started_at"),
             result_payload=result,
         )
         for acc in accounts:
             fac._upsert_strm_sync_state(
-                db,
-                account_id=int(acc.id),
-                root_dir=root_dir,
-                mode=sync_mode,
-                ok=sync_state_ok,
+                db, account_id=int(acc.id), root_dir=root_dir, mode=sync_mode,
+                ok=sync_state_ok, scan_started_at=prep.sync_tree_stats.get("scan_started_at"),
                 result_payload={
                     "mode": sync_mode,
                     "added": result["added"],
@@ -1142,10 +1113,10 @@ def stage5_finalize_sync_result(
         post_hooks = fac._dispatch_strm_phase3_post_hooks(
             config=config,
             root_dir=root_dir,
-            stats=stats,
+            stats=stats, sync_safe=bool(result["ok"] and effective_prune and not prune_downgraded_reason),
             trigger=f"sync:{sync_mode}",
             account_id=single_sync_acc_id,
-            sidecar_full_library=(sync_mode == "full"),
+            sidecar_full_library=False,
             debounce_seconds=1.0,
         )
         result["sidecar_mirror_triggered"] = bool(post_hooks.get("sidecar_mirror_triggered"))
@@ -1156,7 +1127,7 @@ def stage5_finalize_sync_result(
             db,
             module="strm_sync",
             action=sync_mode,
-            status="success",
+            status="success" if result["ok"] else "partial",
             trigger=trigger,
             target_type="strm",
             target_name=root_dir,

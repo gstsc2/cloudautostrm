@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import logging
+import math
+import os
 import time
 from typing import Any, Callable
 
@@ -22,6 +24,7 @@ from app.models.media_post import ExternalMediaTarget
 from app.models.tmdb_setting import TMDBSetting
 from app.services import core_client, tmdb_settings as tmdb_settings_service
 from app.services.monitor_organize import ai_provider
+from app.services.outbound_probe_coordinator import outbound_probe_coordinator
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +37,56 @@ def ping_database(db: Session) -> tuple[bool, int, str]:
     except Exception as exc:
         logger.debug("health db ping failed: %s", exc)
         return False, int((time.monotonic() - t0) * 1000), str(exc)[:120]
+
+
+def dataplane_readiness(db: Session, *, db_connected: bool) -> dict[str, Any]:
+    state = dict(dataplane_ready=False, snapshot_initialized=False, policy_synced=False,
+                 snapshot_age_sec=None, snapshot_error="")
+    if not os.getenv("DATAPLANE_UDS_ADDR", "").strip():
+        return {**state, "dataplane_ready": None}
+    if not core_client.is_local_core_available():
+        return {**state, "snapshot_error": "dataplane_unavailable"}
+    from app.services.playback_sync import probe_playback_process
+    try:
+        probe = probe_playback_process(timeout=1.0)
+    except Exception as exc:
+        logger.debug("Playback probe unavailable: %s", type(exc).__name__)
+        return {**state, "snapshot_error": "dataplane_unavailable"}
+    metrics = (probe.get("data") or probe) if isinstance(probe, dict) else {}
+    if not isinstance(metrics, dict):
+        return {**state, "snapshot_error": "dataplane_unavailable"}
+    state.update(snapshot_initialized=metrics.get("snapshot_initialized") is True,
+                 snapshot_age_sec=metrics.get("snapshot_age_sec"))
+    if not metrics.get("ok"):
+        return {**state, "snapshot_error": metrics.get("error") or "dataplane_unavailable"}
+    if not db_connected:
+        return {**state, "snapshot_error": "database_unavailable"}
+    synced = playback_policy_synced(db, metrics)
+    return {**state, "policy_synced": synced, "dataplane_ready": synced,
+            "snapshot_error": "" if synced else "policy_mismatch"}
+
+
+def playback_policy_synced(db, metrics):
+    from app.services.routing_v2 import policy_store
+    from app.services.playback_sync import runtime_generation
+
+    try:
+        live = metrics.get("routing_policy") or {}
+        admission = metrics.get("admission") or {}
+        current = runtime_generation()
+        row = policy_store.latest(db)
+        return bool(row and metrics.get("ok") is True and metrics.get("snapshot_initialized") is True
+                    and metrics.get("snapshot_fresh") is True and not metrics.get("snapshot_error")
+                    and metrics.get("auth_valid_until_unix", 0) > time.time()
+                    and 0 <= metrics.get("snapshot_age_sec", -1) <= 60
+                    and current["config_hash"] and all(metrics.get(k) == v for k, v in current.items())
+                    and admission.get("ready") is True and admission.get("authority_epoch") == row.authority_epoch
+                    and live.get("policy_revision") == row.revision and live.get("checksum") == row.checksum
+                    and live.get("effective_policy_digest") == policy_store.compute_effective_policy_digest(
+                        row, policy_store.compiled(db, row)))
+    except Exception as exc:
+        logger.debug("readiness policy lookup failed: %s", exc)
+        return False
 
 
 def _probe_dl302_engine() -> dict[str, Any]:
@@ -235,6 +288,19 @@ def run_health_probes(
 
     ai_cfg = snap["ai_cfg"]
     ai_ok = bool(ai_cfg.available) if ai_cfg.enabled else True
+    ai_message = (
+        f"已启用（{ai_cfg.model}）"
+        if ai_cfg.available
+        else ("已启用但配置不完整" if ai_cfg.enabled else "未启用（按需开启）")
+    )
+    ai_fix_label: str | None = None if ai_ok else "补全 AI 配置"
+    if ai_cfg.enabled and ai_cfg.available:
+        ai_open, ai_rem_s, ai_reason = outbound_probe_coordinator.is_open("ai_provider")
+        if ai_open:
+            ai_ok = False
+            ai_rem_int = max(1, int(math.ceil(ai_rem_s)))
+            ai_message = f"AI 接口熔断冷却中（剩余约 {ai_rem_int} 秒：{ai_reason or '上游连续失败'}）"
+            ai_fix_label = "检查 AI 配置"
     ok_targets = int(snap["ok_targets"])
     total_targets = int(snap["total_targets"])
     targets_ok = (ok_targets == total_targets) if total_targets else True
@@ -271,13 +337,9 @@ def run_health_probes(
             "label": "AI 兜底识别",
             "ok": ai_ok,
             "latency_ms": 0,
-            "message": (
-                f"已启用（{ai_cfg.model}）"
-                if ai_cfg.available
-                else ("已启用但配置不完整" if ai_cfg.enabled else "未启用（按需开启）")
-            ),
+            "message": ai_message,
             "fix_route": None if ai_ok else "/settings?section=engines&sub=ai",
-            "fix_label": None if ai_ok else "补全 AI 配置",
+            "fix_label": ai_fix_label,
         },
         {
             "key": "media_targets",
@@ -285,7 +347,7 @@ def run_health_probes(
             "ok": targets_ok,
             "latency_ms": 0,
             "message": f"最近测试通过 {ok_targets}/{total_targets}" if total_targets else "未配置外部媒体库",
-            "fix_route": None if targets_ok else "/settings?section=media_library",
+            "fix_route": None if targets_ok else "/settings?section=media_library&sub=targets",
             "fix_label": None if targets_ok else "检查媒体库连接",
         },
     ]

@@ -31,12 +31,13 @@ from app.services import subreq as subreq_service
 router = APIRouter()
 
 
-def _audit(db: Session, current: CurrentUser, request: Request, *, action: str, target_id: str) -> None:
+def _audit(db: Session, current: CurrentUser, request: Request, *, action: str, target_id: str, target_name: str | None = None) -> None:
     audit.write_audit_log(
         db,
         actor_user_id=current.user.id,
         action=action,
         target_type="subreq",
+        target_name=target_name,
         target_id=target_id,
         ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
@@ -70,7 +71,7 @@ def post_request(
     db: Session = Depends(get_db),
 ):
     row = subreq_service.create_subreq(db, payload.model_dump())
-    _audit(db, current, request, action="subreq.create", target_id=str(row.id))
+    _audit(db, current, request, action="subreq.create", target_id=str(row.id), target_name=row.title)
     db.commit()
     db.refresh(row)
     return SubreqRequestOut.model_validate(row)
@@ -91,12 +92,13 @@ def post_approve(
         db,
         row,
         actor_user_id=current.user.id,
+        season=payload.season if payload else None,
         account=payload.requested_account if payload else None,
         shareurl=payload.shareurl if payload else None,
         savepath=payload.savepath if payload else None,
         create_task=bool(payload.create_task) if payload else True,
     )
-    _audit(db, current, request, action="subreq.approve", target_id=str(req_id))
+    _audit(db, current, request, action="subreq.approve", target_id=str(req_id), target_name=row.title)
     db.commit()
     db.refresh(row)
     return SubreqRequestOut.model_validate(row)
@@ -119,7 +121,7 @@ def post_reject(
         actor_user_id=current.user.id,
         reason=payload.reason if payload else None,
     )
-    _audit(db, current, request, action="subreq.reject", target_id=str(req_id))
+    _audit(db, current, request, action="subreq.reject", target_id=str(req_id), target_name=row.title)
     db.commit()
     db.refresh(row)
     return SubreqRequestOut.model_validate(row)
@@ -136,7 +138,7 @@ def delete_request(
     if row is None:
         raise not_found("SUBREQ_NOT_FOUND", "订阅请求不存在")
     db.delete(row)
-    _audit(db, current, request, action="subreq.delete", target_id=str(req_id))
+    _audit(db, current, request, action="subreq.delete", target_id=str(req_id), target_name=row.title)
     db.commit()
     return {"ok": True}
 

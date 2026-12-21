@@ -27,19 +27,24 @@ from typing import Any, Callable
 import uuid
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session, noload
 
 from app.core.errors import not_found
 from app.core.settings import settings
-from app.db.session import SessionLocal, session_scope
-from app.models.drive_account import DriveAccount
+from app.db.session import SessionLocal, boost_sqlite_snapshot, release_after_scan, session_scope
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.operation_log import OperationLog
 from app.services import dl302_strm, library_episode_dedup, operation_logs, task_heartbeat
 from app.services.library_health_rules import (
+    LibraryScope,
     build_stem_uniqueness_sets,
+    group_library_roots,
     index_local_strm_tree_scoped,
+    local_candidate_dirs,
+    local_scope_path,
+    managed_media_roots,
+    normalize_library_root,
     is_valid_video_naming,
     resolve_mediainfo_path,
 )
@@ -414,57 +419,95 @@ def parse_mediainfo_file(path: Path) -> dict[str, Any] | None:
 _parse_mediainfo_file = parse_mediainfo_file
 
 
-def _index_local_strm_tree(strm_root: Path) -> dict[str, Any]:
-    """一次只读遍历本地 /strm 目录，建立精确相对路径 / 作品目录 / stem 三级 mediainfo 与字幕/封面索引。"""
-    return index_local_strm_tree_scoped(strm_root)
+_index_local_strm_tree = index_local_strm_tree_scoped
 
 
 def _escape_sql_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _list_cached_account_ids_btree(db: Session) -> list[int]:
+    """按账号主键严格向前跳扫，不截断后面的账号。"""
+    account_ids: list[int] = []
+    last_aid = -1
+    while True:
+        next_aid = db.scalar(
+            select(DriveAccountLsdirCache.account_id)
+            .where(DriveAccountLsdirCache.account_id > last_aid)
+            .order_by(DriveAccountLsdirCache.account_id.asc())
+            .limit(1)
+        )
+        if next_aid is None or int(next_aid) <= last_aid:
+            break
+        last_aid = int(next_aid)
+        account_ids.append(last_aid)
+    return account_ids
+
+
+def _collect_account_top_roots_btree(db: Session, account_id: int, *, max_jumps: int | None = None) -> set[str]:
+    """用索引跳过整个子树。散文件在 SQL 中过滤，不占用目录数或往返次数。"""
+    found: set[str] = set()
+    cursor = "/"
+    path = DriveAccountLsdirCache.full_path
+    video_name = func.lower(DriveAccountLsdirCache.name)
+    is_video = or_(*(video_name.like(f"%{ext}") for ext in sorted(_VIDEO_EXTS)))
+    while max_jumps is None or len(found) < max_jumps:
+        raw = db.scalar(
+            select(path)
+            .where(
+                DriveAccountLsdirCache.account_id == account_id,
+                DriveAccountLsdirCache.is_dir.is_(False),
+                is_video,
+                path > cursor,
+                path < "0",
+                path.like("/%/_%"),
+            )
+            .order_by(path.asc())
+            .limit(1)
+        )
+        if not raw:
+            break
+        segment = raw[1:].split("/", 1)[0]
+        if segment.strip() and segment.strip() not in {".", ".."}:
+            found.add(f"/{segment}")
+        # 子树 /A/… 后的下界为 /A0，/A-…、/A.… 已按索引顺序处理。
+        next_cursor = f"/{segment}0"
+        if next_cursor == cursor:
+            break
+        cursor = next_cursor
+    return found
+
+
+def _candidate_groups(db: Session, strm_root_override: str | None = None, limit: int = 30):
+    config = dl302_strm.load_effective_strm_config(db, create_if_missing=False)
+    base = Path(str(strm_root_override or config.get("strm_root_dir") or "/strm"))
+    cached = {aid: _collect_account_top_roots_btree(db, aid) for aid in _list_cached_account_ids_btree(db)}
+    return group_library_roots(db, config, base, cached, limit)
+
+
+def _flat_roots(groups: dict[str, list[dict[str, str]]]) -> list[str]:
+    return [item["path"] for group in groups.values() for item in group]
+
+
 def list_library_health_candidate_roots(
-    db: Session,
-    *,
-    strm_root_override: str | None = None,
-    limit: int = 30,
+    db: Session, *, strm_root_override: str | None = None, limit: int = 30,
 ) -> list[str]:
-    """从网盘目录缓存与本地 STRM 根目录推导实际存在的一级候选扫描目录（首位始终包含全量 `/`）。"""
-    roots: set[str] = set()
-    try:
-        rows = db.scalars(
-            select(DriveAccountLsdirCache.full_path)
-            .where(DriveAccountLsdirCache.full_path.is_not(None))
-            .distinct()
-            .limit(5000)
-        ).all()
-        for fp in rows:
-            norm = _norm_posix(str(fp or ""))
-            if norm == "/":
-                continue
-            parts = [seg.strip() for seg in norm.lstrip("/").split("/") if seg.strip()]
-            # 仅保留真正含子文件的顶层目录（至少 2 级路径如 `/媒体库/电影/xxx.mkv`），
-            # 过滤掉网盘根目录自带的单文件（如 `/夸克网盘使用指南.pdf`）
-            if len(parts) < 2:
-                continue
-            first_seg = parts[0]
-            if first_seg and first_seg not in {".", ".."}:
-                roots.add(f"/{first_seg}")
-    except Exception as exc:
-        logger.debug("list_library_health_candidate_roots cache query failed: %s", exc)
+    return _flat_roots(_candidate_groups(db, strm_root_override, limit))
 
-    try:
-        config = dl302_strm.load_effective_strm_config(db, create_if_missing=False)
-        strm_root = Path(str(strm_root_override or config.get("strm_root_dir") or "/strm"))
-        if strm_root.is_dir():
-            for child in strm_root.iterdir():
-                if child.is_dir() and not child.name.startswith("."):
-                    roots.add(f"/{child.name}")
-    except Exception as exc:
-        logger.debug("list_library_health_candidate_roots strm_root scan failed: %s", exc)
 
-    sorted_subs = sorted(roots)[: max(1, int(limit or 30) - 1)]
-    return ["/"] + sorted_subs
+def _cache_scope_filters(scope: LibraryScope) -> list[Any]:
+    cache = DriveAccountLsdirCache
+    filters = []
+    if scope.drive:
+        match = cache.account_id.in_(scope.account_ids)
+        if scope.drive_type:
+            # 兼容仅有目录缓存的账号，已有账号以当前配置为准。
+            match |= (cache.account_id.not_in(scope.names.keys()) & (cache.drive_type == scope.drive_type))
+        filters.append(match)
+    if scope.cloud_root != "/":
+        prefix = _escape_sql_like(scope.cloud_root)
+        filters.append((cache.full_path == scope.cloud_root) | cache.full_path.like(f"{prefix}/%", escape="\\"))
+    return filters
 
 
 def validate_library_health_root(
@@ -474,47 +517,24 @@ def validate_library_health_root(
     strm_root_override: str | None = None,
 ) -> int:
     """D-53: 校验媒体库健康扫描 root 目录是否在网盘目录缓存或本地 STRM 目录存在，防止不存在路径污染健康报告。"""
-    from app.core.net_safety import is_path_within
-
-    raw_text = str(root or "").strip().replace("\\", "/")
-    if any(seg == ".." for seg in raw_text.split("/")):
-        raise not_found(
-            "LIBRARY_HEALTH_ROOT_NOT_FOUND",
-            f"扫描目录路径不合法（禁止包含 ..）：{raw_text}",
-        )
-    norm_root = _norm_posix(raw_text)
-    stmt = select(func.count(DriveAccountLsdirCache.id)).where(DriveAccountLsdirCache.is_dir.is_(False))
-    if norm_root != "/":
-        escaped_prefix = _escape_sql_like(norm_root)
-        stmt = stmt.where(
-            (DriveAccountLsdirCache.full_path == norm_root)
-            | (DriveAccountLsdirCache.full_path.like(f"{escaped_prefix}/%", escape="\\"))
-        )
-    root_matched_rows = int(db.scalar(stmt) or 0)
-    if norm_root == "/" or root_matched_rows > 0:
-        return root_matched_rows
-
-    dir_exists_in_cache = int(
-        db.scalar(
-            select(func.count(DriveAccountLsdirCache.id)).where(
-                DriveAccountLsdirCache.is_dir.is_(True),
-                DriveAccountLsdirCache.full_path == norm_root,
-            )
-        )
-        or 0
-    ) > 0
-    if dir_exists_in_cache:
-        return 0
-
+    try:
+        norm_root = normalize_library_root(root)
+    except ValueError as exc:
+        raise not_found("LIBRARY_HEALTH_ROOT_NOT_FOUND", "请选择有效的媒体库目录") from exc
     config = dl302_strm.load_effective_strm_config(db, create_if_missing=False)
-    strm_root = Path(str(strm_root_override or config.get("strm_root_dir") or "/strm")).resolve()
-    rel_sub = norm_root.lstrip("/")
-    local_sub_exists = False
-    if rel_sub:
-        cand = (strm_root / rel_sub).resolve()
-        if is_path_within(cand, strm_root, strict_child=True) and cand.is_dir():
-            local_sub_exists = True
-    if local_sub_exists:
+    scope = LibraryScope(db, config, norm_root)
+    filters = _cache_scope_filters(scope)
+    cache = DriveAccountLsdirCache
+    stmt = select(func.count(cache.id)).where(cache.is_dir.is_(False), *filters)
+    root_matched_rows = int(db.scalar(stmt) or 0)
+    if norm_root == "/" or root_matched_rows:
+        return root_matched_rows
+    if db.scalar(select(cache.id).where(cache.is_dir.is_(True), *filters, cache.full_path == scope.cloud_root).limit(1)):
+        return 0
+    base = Path(str(strm_root_override or config.get("strm_root_dir") or "/strm"))
+    if any(local_scope_path(base, sub).is_dir() for sub in scope.local_roots(base)):
+        return 0
+    if not scope.drive and norm_root[1:] in managed_media_roots(db):
         return 0
 
     candidates = list_library_health_candidate_roots(db, strm_root_override=strm_root_override, limit=12)
@@ -526,27 +546,21 @@ def validate_library_health_root(
     )
 
 
+@boost_sqlite_snapshot
 def _load_library_snapshot(db: Session, *, root: str, strm_root_override: str | None = None) -> dict[str, Any]:
     """短只读事务快照：读取目录缓存与配置，随后立即可关闭 Session。"""
-    norm_root = _norm_posix(root)
+    global _LATEST_FULL_REPORT
+    with _JOB_LOCK:
+        if _LATEST_FULL_REPORT and sum(map(len, _LATEST_FULL_REPORT.get("items", {}).values())) > 5000:
+            _LATEST_FULL_REPORT = None
+    norm_root = normalize_library_root(root)
     config = dl302_strm.load_effective_strm_config(db, create_if_missing=False)
     strm_root_dir = str(strm_root_override or config.get("strm_root_dir") or "/strm")
 
-    acc_names = {
-        int(a.id): str(a.name or f"account-{a.id}")
-        for a in db.scalars(select(DriveAccount)).all()
-    }
-    total_cache_rows = int(
-        db.scalar(select(func.count(DriveAccountLsdirCache.id)).where(DriveAccountLsdirCache.is_dir.is_(False))) or 0
-    )
-    # P2-2 (M-25): 主键游标分页（5,000 行/批）+ 列投影，防 PB 级全表 ORM 对象加载 OOM
-    base_where = [DriveAccountLsdirCache.is_dir.is_(False)]
-    if norm_root != "/":
-        escaped_root = _escape_sql_like(norm_root)
-        base_where.append(
-            (DriveAccountLsdirCache.full_path == norm_root)
-            | (DriveAccountLsdirCache.full_path.like(f"{escaped_root}/%", escape="\\"))
-        )
+    scope = LibraryScope(db, config, norm_root)
+    base_where = [DriveAccountLsdirCache.is_dir.is_(False), *_cache_scope_filters(scope)]
+    prefixes: dict[int, tuple[str, ...]] = {}
+    # 主键游标分页和列投影，避免加载全表 ORM 对象。
     entries: list[dict[str, Any]] = []
     last_id = 0
     batch_size = 5000
@@ -555,6 +569,7 @@ def _load_library_snapshot(db: Session, *, root: str, strm_root_override: str | 
             select(
                 DriveAccountLsdirCache.id,
                 DriveAccountLsdirCache.account_id,
+                DriveAccountLsdirCache.drive_type,
                 DriveAccountLsdirCache.full_path,
                 DriveAccountLsdirCache.name,
                 DriveAccountLsdirCache.size,
@@ -565,14 +580,20 @@ def _load_library_snapshot(db: Session, *, root: str, strm_root_override: str | 
         ).all()
         if not batch:
             break
-        for row_id, acc_id_val, raw_fp, raw_name, raw_size in batch:
+        for row_id, acc_id_val, drive_type, raw_fp, raw_name, raw_size in batch:
             acc_int = int(acc_id_val)
-            fp_str = str(raw_fp or "")
+            fp_str = _norm_posix(str(raw_fp or ""))
+            # SQLite LIKE 和部分 MySQL 排序规则忽略大小写，重扫必须与本地目录边界一致。
+            if scope.cloud_root != "/" and fp_str != scope.cloud_root and not fp_str.startswith(scope.cloud_root + "/"):
+                continue
+            if acc_int not in prefixes:
+                prefixes[acc_int] = scope.prefixes_for(acc_int, drive_type)
             entries.append(
                 {
                     "account_id": acc_int,
-                    "account_name": acc_names.get(acc_int, f"account-{acc_int}"),
-                    "full_path": _norm_posix(fp_str),
+                    "account_name": scope.names.get(acc_int, f"account-{acc_int}"),
+                    "local_prefixes": prefixes[acc_int],
+                    "full_path": fp_str,
                     "name": str(raw_name or posixpath.basename(fp_str)),
                     "size": int(raw_size) if raw_size is not None else None,
                 }
@@ -581,13 +602,12 @@ def _load_library_snapshot(db: Session, *, root: str, strm_root_override: str | 
         if len(batch) < batch_size:
             break
     entries.sort(key=lambda item: item["full_path"])
-    known_accounts = sorted({str(n).strip().lower() for n in acc_names.values() if str(n).strip()})
     return {
         "root": norm_root,
         "strm_root_dir": strm_root_dir,
         "root_matched_rows": len(entries),
-        "total_cache_rows": total_cache_rows,
-        "known_accounts": known_accounts,
+        "local_roots": scope.local_roots(Path(strm_root_dir)),
+        "known_accounts": sorted(scope.account_dirs),
         "entries": entries,
     }
 
@@ -674,7 +694,7 @@ def _evaluate_library_snapshot(
 
     if progress_cb:
         progress_cb("index_local", "扫描本地 STRM 与 mediainfo 索引")
-    local_idx = _index_local_strm_tree(strm_root)
+    local_idx = index_local_strm_tree_scoped(strm_root, root=norm_root, roots=snapshot.get("local_roots"))
     local_dir_files: dict[str, set[str]] = local_idx["local_dir_files"]
     local_work_posters: set[str] = local_idx["local_work_posters"]
     known_accounts = {str(a).strip().lower() for a in (snapshot.get("known_accounts") or ()) if str(a).strip()}
@@ -698,10 +718,8 @@ def _evaluate_library_snapshot(
                 continue
             videos.append(e)
 
-    # D-53: 仅当数据库网盘缓存完全为空（total_cache_rows==0）时，才允许降级扫描本地 .strm，
-    # 防止库内已有缓存但用户传入不存在子目录 root 时误把无关 .strm 拉进来全判为 quality_unknown / unknown_subtitle。
-    total_cache_rows = int(snapshot.get("total_cache_rows") or 0)
-    if not videos and total_cache_rows == 0 and local_idx["local_strm_items"]:
+    # 其他目录或其他网盘有缓存，不代表当前目录已有缓存。
+    if not snapshot.get("root_matched_rows") and not entries:
         for item in local_idx["local_strm_items"]:
             if _is_ignored_path(item["full_path"], norm_root, file_ignore_rules, env_ignore_rules):
                 ignored_count += 1
@@ -732,7 +750,8 @@ def _evaluate_library_snapshot(
         parent_low = posixpath.dirname(fp).lower()
         work_dir = _work_dir_of(fp)
         if work_dir not in works_seen:
-            works_seen[work_dir] = {"work_dir": work_dir, "account_name": v.get("account_name") or ""}
+            works_seen[work_dir] = {"work_dir": work_dir, "account_name": v.get("account_name") or "",
+                                    "local_dirs": local_candidate_dirs(v, work_dir)}
 
         media_kind = _classify_media_kind(fp, name)
         mi_path = resolve_mediainfo_path(
@@ -807,11 +826,7 @@ def _evaluate_library_snapshot(
         # 3) 无字幕 / 字幕未知（F-090 + D-12：确认无字幕轨 = severe；缺 mediainfo = info）
         has_ext_sub = False
         sibling_names = set(cloud_dir_files.get(parent_low, set()))
-        # 同步匹配本地 strm 同尾目录的字幕文件
-        rel_suffix = parent_low
-        if norm_root != "/" and rel_suffix.startswith(norm_root.lower()):
-            rel_suffix = rel_suffix[len(norm_root):] or "/"
-        for candidate_dir in (parent_low, rel_suffix):
+        for candidate_dir in local_candidate_dirs(v, parent_low):
             sibling_names |= local_dir_files.get(candidate_dir, set())
         for sib in sibling_names:
             ext_s = posixpath.splitext(sib)[1].lower()
@@ -870,10 +885,7 @@ def _evaluate_library_snapshot(
             fn in _POSTER_EXACT_NAMES or (w_base_low and fn == f"{w_base_low}.jpg")
             for fn in cloud_files
         )
-        rel_w = w_low
-        if norm_root != "/" and rel_w.startswith(norm_root.lower()):
-            rel_w = rel_w[len(norm_root):] or "/"
-        has_local_poster = (w_low in local_work_posters) or (rel_w in local_work_posters) or (w_base_low in local_work_posters)
+        has_local_poster = any(path in local_work_posters for path in meta["local_dirs"])
         if not has_cloud_poster and not has_local_poster:
             no_poster_items.append(
                 {
@@ -958,6 +970,7 @@ def _evaluate_library_snapshot(
     return summary_report, full_report
 
 
+@release_after_scan
 def scan_library_health(
     db: Session,
     *,
@@ -971,11 +984,7 @@ def scan_library_health(
     global _LATEST_FULL_REPORT
     snapshot = _load_library_snapshot(db, root=root, strm_root_override=strm_root_override)
     summary_report, full_report = _evaluate_library_snapshot(
-        snapshot,
-        limits=limits,
-        sample_limit=sample_limit,
-        progress_cb=progress_cb,
-    )
+        snapshot, limits=limits, sample_limit=sample_limit, progress_cb=progress_cb)
     with _JOB_LOCK:
         _LATEST_FULL_REPORT = full_report
     return summary_report
@@ -1027,6 +1036,7 @@ def _build_weekly_notify_text(report: dict[str, Any]) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
+@release_after_scan
 def run_library_health_job(
     *,
     root: str = "/",
@@ -1224,6 +1234,7 @@ def get_latest_library_health_report(db: Session, *, trend_limit: int = 8) -> di
     rows = list(
         db.scalars(
             select(OperationLog)
+            .options(noload(OperationLog.entries))
             .where(OperationLog.module == "library_health", OperationLog.status == "success")
             .order_by(OperationLog.id.desc())
             .limit(max(1, min(30, int(trend_limit or 8))))
@@ -1325,13 +1336,17 @@ def get_latest_library_health_report(db: Session, *, trend_limit: int = 8) -> di
                 active_job_id = jid
                 break
     running = bool(running_hb or active_job_id)
+    groups = _candidate_groups(db)
+    from app.services.mediainfo_sync_jobs import active_mediainfo_job_id
 
     return {
         "ok": True,
         "has_report": latest_report is not None,
         "running": running,
         "job_id": active_job_id,
-        "available_roots": list_library_health_candidate_roots(db),
+        "active_mediainfo_job_id": active_mediainfo_job_id(),
+        "available_roots": _flat_roots(groups),
+        "root_groups": groups,
         "latest": latest_report,
         "trend": list(reversed(trend)),
     }

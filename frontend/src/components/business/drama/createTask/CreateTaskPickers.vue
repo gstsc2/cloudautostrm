@@ -31,7 +31,7 @@ const {
       :open="Boolean(showStartfidPicker)"
       hide-header
       width="max-w-[560px]"
-      z-class="z-[100]"
+      z-class="z-[90]"
       content-class="max-h-[84dvh] rounded-t-[24px] rounded-b-none sm:max-h-[75dvh]"
       @close="showStartfidPicker = false"
     >
@@ -90,7 +90,7 @@ const {
       :open="Boolean(showPathBrowser)"
       hide-header
       width="max-w-[600px]"
-      z-class="z-[100]"
+      z-class="z-[90]"
       content-class="max-h-[86dvh] rounded-t-[24px] rounded-b-none sm:max-h-[80dvh]"
       @close="showPathBrowser = false"
     >

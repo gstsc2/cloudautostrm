@@ -1,14 +1,17 @@
 <script setup lang="ts">
 import BaseModal from '@/components/ui/BaseModal.vue'
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { X, Folder, FileText, ArrowUp, RefreshCw, ChevronLeft, ChevronRight, Loader2, CheckSquare, Square, MinusSquare, Download } from 'lucide-vue-next'
+import { buildSubdirShareurl, hasShareDirectory, normalizeDirectory } from '@/utils/shareUrl'
+import { mergeShareurlPasscode } from './createTask/createTaskHelpers'
 import { previewShare } from '@/api/tasks'
+import type { EpisodeOrder } from '@/api/tmdb'
 import type { SharePreviewItem } from '@/types/tasks'
 
 /** 分享链接预览上下文：透传给 previewShare 以复算重命名预览（name_re） */
-export interface SharePreviewContext {
+export interface SharePreviewContext extends Partial<EpisodeOrder> {
   taskname?: string
   pattern?: string | null
   replace?: string | null
@@ -61,11 +64,11 @@ const props = withDefaults(defineProps<Props>(), {
   showSelectToggle: false,
   selected: false,
   selectableFiles: false,
-  zIndex: 100,
+  zIndex: 90,
 })
 
 const resolvedZClass = computed(() =>
-  props.zIndex >= 110 ? 'z-[110]' : props.zIndex >= 100 ? 'z-[100]' : 'z-[90]',
+  props.zIndex >= 95 ? 'z-[95]' : props.zIndex >= 90 ? 'z-[90]' : 'z-[85]',
 )
 
 export interface SharePreviewTransferSelectedPayload {
@@ -81,15 +84,15 @@ export interface SharePreviewTransferSelectedPayload {
 const emit = defineEmits<{
   'update:visible': [val: boolean]
   /** 非只读模式下"使用当前文件夹"：root=true 表示选择分享根目录 */
-  'pick-folder': [payload: { root: boolean; pdir_fid?: string; name?: string }]
+  'pick-folder': [payload: { shareurl: string; root: boolean; pdir_fid?: string; name?: string }]
   /** 首次加载完成（供调用方做任务名回填等） */
   loaded: [items: SharePreviewItem[]]
   /** 预览使用手工填写提取码成功后回写给调用方（修复 139 等带密码链接预览成功但转存报提取码非法） */
   'passcode-applied': [passcode: string]
   /** 详情页直达动作：自动携带当前进入的子目录 fid（若有） */
-  'share-action': [payload: { key: string; shareurl: string; pdir_fid?: string | null; dir_name?: string | null }]
+  'share-action': [payload: { key: string; shareurl: string; root: boolean; passcode?: string; pdir_fid?: string | null; dir_name?: string | null }]
   /** 切换当前链接勾选态 */
-  'toggle-select': []
+  'toggle-select': [shareurl: string]
   /** 一次性仅转存勾选的文件 */
   'transfer-selected': [payload: SharePreviewTransferSelectedPayload]
   /** 按勾选文件中的最小集号回填「仅转存此集之后」(only_after_episode = minEp - 1) */
@@ -105,8 +108,30 @@ const total = ref(0)
 const page = ref(1)
 const dirStack = ref<{ pdir_fid: string; name: string }[]>([])
 const forcedRoot = ref(false)
+// null 表示链接自带的起始目录，空串表示强制回到分享根目录。
+const currentDir = computed(() => dirStack.value.at(-1)?.pdir_fid ?? (forcedRoot.value ? '' : null))
+const loadedDir = ref<{
+  requested: string | null
+  actual?: string
+  shareurl: string
+  passcode?: string
+} | null>(null)
+let reqSeq = 0
 const passcodeInput = ref('')
 const passcodeDirty = ref(false)
+const confirmedDir = computed(() => {
+  const loaded = loadedDir.value
+  if (!props.visible || previewing.value || !loaded || loaded.requested !== currentDir.value
+    || loaded.shareurl !== props.shareurl.trim() || loaded.passcode !== (passcodeInput.value.trim() || undefined)) return null
+  const root = loaded.requested === '' || loaded.actual === ''
+  const pdir_fid = root ? undefined : loaded.actual
+  const base = mergeShareurlPasscode(loaded.shareurl, loaded.passcode || '')
+  return {
+    root, pdir_fid, passcode: loaded.passcode, shareurl: loaded.shareurl,
+    dir_name: dirStack.value.at(-1)?.name,
+    target: root || pdir_fid ? buildSubdirShareurl(base, { fid: pdir_fid }) : base,
+  }
+})
 const selectedFids = ref<Set<string>>(new Set())
 
 const selectableFileItems = computed(() =>
@@ -183,23 +208,22 @@ function clearFileSelection() {
 }
 
 function triggerTransferSelected() {
-  if (!selectedFileItems.value.length) return
-  const current = dirStack.value.at(-1)
-  const trimmedCode = passcodeInput.value.trim()
+  const dir = confirmedDir.value
+  if (!dir || !selectedFileItems.value.length) return
   emit('transfer-selected', {
     fids: selectedFileItems.value.map((it) => String(it.fid)),
     items: [...selectedFileItems.value],
-    shareurl: String(props.shareurl || '').trim(),
-    passcode: trimmedCode || undefined,
-    root: forcedRoot.value && dirStack.value.length === 0,
-    pdir_fid: current?.pdir_fid,
-    dir_name: current?.name,
+    shareurl: dir.shareurl,
+    passcode: dir.passcode,
+    root: dir.root,
+    pdir_fid: dir.pdir_fid,
+    dir_name: dir.dir_name,
   })
 }
 
 function triggerSetOnlyAfter() {
   const minEp = minSelectedEpisode.value
-  if (minEp === null || minEp <= 1) return
+  if (!confirmedDir.value || minEp === null || minEp <= 1) return
   emit('set-only-after', {
     only_after_episode: minEp - 1,
     start_episode: minEp,
@@ -212,13 +236,24 @@ const pageItems = computed(() => {
   return items.value.slice(start, start + PAGE_SIZE)
 })
 
-/** 当前 shareurl 是否已定位到子目录（带 fid 参数） */
-const shareurlHasFid = computed(() => {
-  const raw = String(props.shareurl || '').trim()
-  return /[?&#]fid=/i.test(raw) || /#\/list\/share\//i.test(raw)
-})
+const shareurlHasFid = computed(() => hasShareDirectory(props.shareurl) || !!loadedDir.value?.actual)
 
 const hasPattern = computed(() => Boolean(String(props.previewContext?.pattern || '').trim()))
+
+function itemSize(item: SharePreviewItem): string {
+  if (!item.is_dir) return formatSize(item.size || 0)
+  const count = item.children_count ?? (item.include_items || null)
+  return count == null ? '待展开' : count + '项'
+}
+
+function previewError(error: unknown): string {
+  const err = error as { message?: string; response?: { data?: { message?: string; hint?: string } } }
+  const data = err?.response?.data
+  const message = String(data?.message || err?.message || '').trim()
+  const hint = String(data?.hint || '').trim()
+  const text = message && /[\u4e00-\u9fff]/.test(message) ? message : '分享预览失败'
+  return /[\u4e00-\u9fff]/.test(hint) && !text.includes(hint) ? [text, hint].join(' · ') : text
+}
 
 function formatSize(bytes: number): string {
   if (!bytes) return ''
@@ -262,6 +297,8 @@ function buildParams(overrides: Record<string, any> = {}) {
     startfid: ctx.startfid || undefined,
     tmdb_id: ctx.tmdb_id ?? undefined,
     tmdb_media_type: ctx.tmdb_media_type || undefined,
+    episode_order_mode: ctx.episode_order_mode,
+    tmdb_episode_group_id: ctx.tmdb_episode_group_id,
     variety_episode_mode: ctx.variety_episode_mode || undefined,
     variety_extra_policy: ctx.variety_extra_policy || undefined,
     custom_naming_template_id: ctx.custom_naming_template_id || undefined,
@@ -272,67 +309,73 @@ function buildParams(overrides: Record<string, any> = {}) {
   }
 }
 
-async function loadDir(pdirFid?: string, opts: { emitLoaded?: boolean } = {}) {
-  const url = String(props.shareurl || '').trim()
-  if (!url) return
-  previewing.value = true
+async function loadDir(opts: { emitLoaded?: boolean } = {}) {
+  const seq = ++reqSeq
+  const dir = currentDir.value
+  loadedDir.value = null
+  items.value = []
+  total.value = 0
+  clearFileSelection()
   error.value = ''
-  selectedFids.value = new Set()
+  previewing.value = Boolean(props.visible && props.shareurl.trim())
+  if (!previewing.value) return
   try {
-    const pdirParam = pdirFid || (forcedRoot.value ? '' : null)
-    const res = await previewShare(buildParams({ pdir_fid: pdirParam }))
+    const params = buildParams({ pdir_fid: dir })
+    const res = await previewShare(params)
+    if (seq !== reqSeq) return
+    if (params.passcode !== (passcodeInput.value.trim() || undefined)) {
+      error.value = '访问码已变更，请刷新预览'
+      return
+    }
+    const resolved = res.pdir_fid ?? dir
+    const actual = resolved == null ? undefined : normalizeDirectory(resolved)
+    if (dir && normalizeDirectory(dir) !== actual) {
+      error.value = '返回目录与所选目录不一致，请返回上级重新选择'
+      return
+    }
+    loadedDir.value = { requested: dir, actual, shareurl: params.shareurl, passcode: params.passcode }
     const list = res.items || []
     items.value = list
     total.value = list.length
     page.value = 1
-    const usedCode = passcodeInput.value.trim()
-    if (usedCode && passcodeDirty.value) {
+    const usedCode = params.passcode
+    if (usedCode && usedCode === passcodeInput.value.trim() && passcodeDirty.value) {
       emit('passcode-applied', usedCode)
       passcodeDirty.value = false
     }
     if (opts.emitLoaded) emit('loaded', list)
-  } catch (e: any) {
-    error.value = e?.message || '预览失败'
-    items.value = []
-    total.value = 0
+  } catch (e) {
+    if (seq === reqSeq) error.value = previewError(e)
   } finally {
-    previewing.value = false
+    if (seq === reqSeq) previewing.value = false
   }
 }
 
-async function refresh() {
-  const pdirFid = dirStack.value.length > 0 ? dirStack.value[dirStack.value.length - 1].pdir_fid : undefined
-  await loadDir(pdirFid)
+function refresh() {
+  return loadDir()
 }
 
-async function enterDir(item: SharePreviewItem) {
-  if (!item.is_dir) return
+function enterDir(item: SharePreviewItem) {
+  if (previewing.value || !item.is_dir) return
   dirStack.value.push({ pdir_fid: item.fid, name: item.name })
-  await loadDir(item.fid)
+  return loadDir()
 }
 
 function goBack() {
   dirStack.value.pop()
-  const last = dirStack.value.length > 0 ? dirStack.value[dirStack.value.length - 1].pdir_fid : undefined
-  loadDir(last)
+  return loadDir()
 }
 
 function goRoot() {
   dirStack.value = []
   forcedRoot.value = true
-  loadDir(undefined)
+  return loadDir()
 }
 
 function pickCurrentFolder() {
-  if (props.readonly) return
-  if (forcedRoot.value && dirStack.value.length === 0) {
-    emit('pick-folder', { root: true })
-    return
-  }
-  const current = dirStack.value.at(-1)
-  if (current) {
-    emit('pick-folder', { root: false, pdir_fid: current.pdir_fid, name: current.name })
-  }
+  const dir = confirmedDir.value
+  if (props.readonly || !dir || !(dir.root || dir.pdir_fid)) return
+  emit('pick-folder', { shareurl: dir.target, root: dir.root, pdir_fid: dir.pdir_fid, name: dir.dir_name })
 }
 
 function close() {
@@ -340,44 +383,38 @@ function close() {
 }
 
 function triggerShareAction(key: string) {
-  const current = dirStack.value.at(-1)
+  const dir = confirmedDir.value
+  if (!dir) return
   emit('share-action', {
-    key,
-    shareurl: String(props.shareurl || '').trim(),
-    pdir_fid: current?.pdir_fid || null,
-    dir_name: current?.name || null,
+    key, shareurl: dir.target, passcode: dir.passcode, root: dir.root,
+    pdir_fid: dir.pdir_fid || null, dir_name: dir.dir_name || null,
   })
+}
+
+function triggerToggleSelect() {
+  if (confirmedDir.value) emit('toggle-select', confirmedDir.value.target)
 }
 
 const hasFooterActions = computed(() => Boolean((props.shareActions && props.shareActions.length) || props.showSelectToggle))
 
 watch(
-  () => props.shareurl,
-  () => {
+  [() => props.visible, () => props.shareurl],
+  ([visible, url]) => {
+    // 父表单回写刚验证过的访问码时，仍是同一次预览，保留已确认的目录。
+    const loaded = loadedDir.value
+    if (visible && loaded?.passcode && url === mergeShareurlPasscode(loaded.shareurl, loaded.passcode)) {
+      loaded.shareurl = url
+      return
+    }
     passcodeInput.value = ''
     passcodeDirty.value = false
+    dirStack.value = []
+    forcedRoot.value = false
+    void loadDir({ emitLoaded: true })
   },
+  { immediate: true },
 )
-
-watch(
-  () => props.visible,
-  (val) => {
-    if (val) {
-      items.value = []
-      total.value = 0
-      page.value = 1
-      dirStack.value = []
-      forcedRoot.value = false
-      error.value = ''
-      passcodeInput.value = ''
-      passcodeDirty.value = false
-      loadDir(undefined, { emitLoaded: true })
-    } else {
-      passcodeInput.value = ''
-      passcodeDirty.value = false
-    }
-  },
-)
+onBeforeUnmount(() => { ++reqSeq })
 </script>
 
 <template>
@@ -422,7 +459,7 @@ watch(
             class="h-7 w-28 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground))] focus:outline-none focus:ring-1 focus:ring-[hsl(var(--ring))]"
             @keyup.enter="refresh"
           />
-          <Button v-if="!readonly" size="sm" variant="default" @click="pickCurrentFolder" :disabled="!dirStack.length && !forcedRoot">
+          <Button v-if="!readonly" size="sm" variant="default" @click="pickCurrentFolder" :disabled="!confirmedDir || !(confirmedDir.root || confirmedDir.pdir_fid)">
             使用当前文件夹
           </Button>
         </div>
@@ -506,9 +543,9 @@ watch(
               </button>
               <component :is="item.is_dir ? Folder : FileText" class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]" />
               <span class="truncate font-medium sm:font-normal" :class="item.is_dir ? 'cursor-pointer text-[hsl(var(--primary))] hover:underline' : ''" @click.stop="item.is_dir ? enterDir(item) : (selectableFiles && toggleItemSelect(item))">{{ item.name }}</span>
-              <span class="ml-auto shrink-0 text-[11px] text-[hsl(var(--muted-foreground))] sm:hidden">{{ item.is_dir ? (item.include_items || item.children_count || 0) + '项' : formatSize(item.size || 0) }}</span>
+              <span class="ml-auto shrink-0 text-[11px] text-[hsl(var(--muted-foreground))] sm:hidden">{{ itemSize(item) }}</span>
             </div>
-            <div class="hidden sm:block text-[hsl(var(--muted-foreground))] text-xs">{{ item.is_dir ? (item.include_items || item.children_count || 0) + '项' : formatSize(item.size || 0) }}</div>
+            <div class="hidden sm:block text-[hsl(var(--muted-foreground))] text-xs">{{ itemSize(item) }}</div>
             <div class="truncate text-xs pl-6 sm:pl-0">
               <span v-if="item.file_name_re" class="text-green-600">→ {{ item.file_name_re }}</span>
               <span v-else-if="item.file_name_saved" class="text-[hsl(var(--muted-foreground))]">{{ item.file_name_saved }}</span>
@@ -540,6 +577,7 @@ watch(
               variant="outline"
               class="h-8 text-xs"
               title="设置任务「仅转存此集之后」，不影响本次一次性转存"
+              :disabled="!confirmedDir"
               @click="triggerSetOnlyAfter"
             >
               从第 {{ minSelectedEpisode }} 集起追
@@ -548,6 +586,7 @@ watch(
               size="sm"
               variant="default"
               class="h-8 gap-1 text-xs"
+              :disabled="!confirmedDir"
               @click="triggerTransferSelected"
             >
               <Download class="h-3.5 w-3.5" />
@@ -583,7 +622,8 @@ watch(
               size="sm"
               variant="ghost"
               class="h-8 gap-1 text-xs"
-              @click="emit('toggle-select')"
+              :disabled="!confirmedDir"
+              @click="triggerToggleSelect"
             >
               <component :is="selected ? CheckSquare : Square" class="h-3.5 w-3.5" :class="selected ? 'text-[hsl(var(--primary))]' : ''" />
               {{ selected ? '已勾选' : '勾选' }}
@@ -594,6 +634,7 @@ watch(
               size="sm"
               :variant="act.variant || 'default'"
               class="h-8 text-xs"
+              :disabled="!confirmedDir"
               @click="triggerShareAction(act.key)"
             >
               {{ act.label }}

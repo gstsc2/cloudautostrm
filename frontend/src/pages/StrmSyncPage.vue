@@ -13,7 +13,7 @@ import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
       :icon="FileCode2"
     />
     <div class="px-4 py-6 sm:px-6">
-      <div class="mx-auto max-w-6xl">
+      <div class="mx-auto max-w-[1680px]">
         <PageFrame>
           <Dl302Section mode="strm" />
         </PageFrame>

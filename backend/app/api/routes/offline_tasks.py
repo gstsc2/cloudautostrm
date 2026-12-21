@@ -6,10 +6,10 @@ from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
-from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.deps import CurrentUser, get_current_user, get_current_user_scoped, require_permissions, require_permissions_scoped
 from app.core.net_safety import get_client_ip
 from app.core.permissions import TASK_READ, TASK_WRITE
-from app.db.session import get_db
+from app.db.session import get_db, session_scope
 from app.services import audit
 from app.services.magnet_subscriptions import (
     create_magnet_subscription,
@@ -27,10 +27,10 @@ from app.services.offline_downloads import (
     list_offline_tasks_view,
     poll_offline_tasks,
     submit_offline_task,
-    validate_offline_url,
+    create_offline_task,
 )
 from app.services.resource_search_providers import MAGNET_RSS_PRESETS
-from app.services.tasks import create_task, delete_task, get_task
+from app.services.tasks import delete_task, get_task
 
 router = APIRouter()
 
@@ -57,15 +57,12 @@ def post_offline_task(
     db: Session = Depends(get_db),
 ):
     account_name = (payload.account_name or "").strip() or None
-    clean_url = validate_offline_url(db, payload.shareurl, account_name=account_name)
-    task = create_task(
+    task = create_offline_task(
         db,
-        task_type="offline",
         taskname=payload.taskname.strip(),
-        shareurl=clean_url,
+        shareurl=payload.shareurl,
         savepath=payload.savepath.strip() or "/离线下载",
         account_name=account_name,
-        enabled=True,
         force=bool(payload.force),
     )
     audit.write_audit_log(
@@ -238,7 +235,7 @@ def post_run_offline_ad_filter(
         db,
         account_name=payload.account_name,
         save_dir=payload.save_dir,
-        dry_run=payload.dry_run,
+        dry_run=payload.dry_run or not payload.save_dir.strip().strip("/"),
         trigger="manual",
     )
     if not payload.dry_run:
@@ -329,27 +326,26 @@ def delete_magnet_subscription_route(
     return {"ok": True}
 
 
-@router.post("/subscriptions/{sub_id}/run", dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.post("/subscriptions/{sub_id}/run", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
 def post_run_magnet_subscription(
     request: Request,
     sub_id: str,
     payload: MagnetSubscriptionRunIn | None = None,
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ):
     dry_run = bool(payload.dry_run) if payload is not None else False
-    res = run_magnet_subscription(db, sub_id, dry_run=dry_run, trigger="manual")
+    res = run_magnet_subscription(None, sub_id, dry_run=dry_run, trigger="manual")
     if not dry_run:
-        audit.write_audit_log(
-            db,
-            actor_user_id=current.user.id,
-            action="magnet_subscription.run",
-            target_type="magnet_subscription",
-            target_id=str(sub_id),
-            ip=get_client_ip(request),
-            user_agent=request.headers.get("user-agent"),
-            success=True,
-            detail=f"submitted={res.get('submitted_count')}",
-        )
-        db.commit()
+        with session_scope() as db:
+            audit.write_audit_log(
+                db,
+                actor_user_id=current.user.id,
+                action="magnet_subscription.run",
+                target_type="magnet_subscription",
+                target_id=str(sub_id),
+                ip=get_client_ip(request),
+                user_agent=request.headers.get("user-agent"),
+                success=True,
+                detail=f"submitted={res.get('submitted_count')}",
+            )
     return res

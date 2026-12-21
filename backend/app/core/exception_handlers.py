@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from starlette import status
 
 from app.core.error_catalog import lookup_error
-from app.core.errors import AccountWriteBusyError, ApiError, DBBusyError
+from app.core.errors import AccountWriteBusyError, ApiError, DBBusyError, ExternalWritesFrozenError
 
 
 logger = logging.getLogger(__name__)
@@ -139,6 +139,23 @@ def http_error_handler(request: Request, exc: Exception) -> JSONResponse:
     from app.db.session import is_lock_error
 
     rid = _request_rid(request)
+    if isinstance(exc, ExternalWritesFrozenError):
+        info = lookup_error(
+            "EXTERNAL_WRITES_FROZEN",
+            fallback_message=str(exc) or "系统正处于备份恢复只读保护状态，暂不允许执行外部写入",
+        )
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "code": info["code"],
+                "message": str(exc) or info["message"],
+                "hint": info["hint"],
+                "retryable": True,
+                "doc": info["doc"],
+                "rid": rid,
+                "detail": None,
+            },
+        )
     if isinstance(exc, AccountWriteBusyError):
         info = lookup_error("ACCOUNT_WRITE_BUSY", fallback_message=str(exc) or "同账号写入任务正在进行中，请稍后重试")
         return JSONResponse(

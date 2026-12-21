@@ -32,8 +32,9 @@ from app.services.media_parser.types import (
     STOP_ROOT_DIRS,
     is_stop_root_dir,
     is_transparent_wrapper_dir,
+    strip_known_media_ext,
 )
-from app.services.media_parser.video_channel import parse_video_name
+from app.services.media_parser.video_channel import parse_video_name, starts_with_extra_marker
 from app.services.media_parser.words_bridge import extract_embedded_meta_tag, strip_embedded_meta_tags
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -172,6 +173,22 @@ def _clean_dir_tokens(text: str) -> tuple[str, str]:
     raw = _RE_DIR_DECORATION.sub(" ", raw)
     raw = strip_collection_dir_suffix(raw)
     raw = strip_leading_platform_prefix(raw)
+    try:
+        from app.services.license_runtime import get_active_rules_tokens_fast
+
+        extra_audio_noise, extra_title_prefixes = get_active_rules_tokens_fast()
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).debug("load signed rules tokens skipped: %s", exc)
+        extra_audio_noise, extra_title_prefixes = frozenset(), ()
+    for pref in extra_title_prefixes:
+        if pref and raw.startswith(pref):
+            raw = raw[len(pref):].lstrip(" ._-·:：[]【】()")
+    for phrase in extra_audio_noise:
+        if " " in phrase or "." in phrase or "-" in phrase:
+            pat = r"(?<![A-Za-z0-9])" + r"[\s._\-]+".join(re.escape(part) for part in re.split(r"[\s._\-]+", phrase) if part) + r"(?![A-Za-z0-9])"
+            raw = re.sub(pat, " ", raw, flags=re.I)
     raw = _RE_EMBEDDED_SINGLE_SEASON.sub(" ", raw)
     raw = _RE_PACK_DIR_KW.sub(" ", raw)
     raw = _RE_AUDIO_CH.sub(" ", raw)
@@ -188,7 +205,7 @@ def _clean_dir_tokens(text: str) -> tuple[str, str]:
         if not tok:
             continue
         low = tok.lower()
-        if low in _DIR_TECH_NOISE or _DIR_TECH_RE.match(low):
+        if low in _DIR_TECH_NOISE or low in extra_audio_noise or _DIR_TECH_RE.match(low):
             continue
         kept.append(tok)
 
@@ -378,6 +395,56 @@ def _should_split_raw_file_as_path(raw_file: str) -> bool:
     return True
 
 
+def _merge_path_titles(
+    file_ir: ParsedMedia,
+    dir_title: str,
+    dir_alt_title: str,
+    *,
+    directory_title: str,
+    fallback_title: str,
+) -> tuple[str, str, str]:
+    # 自底向上融合：保留最内层高置信字段，外层仅补缺或合并中文主名
+    merged_title = file_ir.clean_title
+    merged_alt = file_ir.alt_title
+    title_from = "name" if merged_title else "none"
+
+    explicit_dir_title = work_title_from_parent(directory_title) if directory_title else ""
+    if explicit_dir_title:
+        if (
+            not merged_alt
+            and merged_title
+            and normalize_title_key(merged_title) != normalize_title_key(explicit_dir_title)
+            and not is_residue_title(merged_title)
+            and not is_structural_or_library_dir(merged_title)
+        ):
+            merged_alt = merged_title
+        merged_title = explicit_dir_title
+        title_from = "dir"
+    elif dir_title:
+        file_has_cjk = bool(_CJK_RE.search(merged_title))
+        dir_has_cjk = bool(_CJK_RE.search(dir_title))
+        if (not merged_title or is_residue_title(merged_title) or is_structural_or_library_dir(merged_title)
+                or (file_ir.is_extra and starts_with_extra_marker(merged_title))):
+            merged_title = dir_title
+            merged_alt = merged_alt or dir_alt_title
+            title_from = "dir"
+        elif (not file_has_cjk) and dir_has_cjk:
+            # 单语外文/韩文/日文文件名自动合并父目录中文主名（如 `/信号 시그널 (2016)/Signal.E01.mkv`）
+            if not merged_alt:
+                merged_alt = merged_title
+            merged_title = dir_title
+            title_from = "dir"
+        elif not merged_alt and dir_alt_title:
+            merged_alt = dir_alt_title
+    elif not merged_title and fallback_title:
+        fb = work_title_from_parent(fallback_title)
+        if fb:
+            merged_title = fb
+            title_from = "task"
+
+    return merged_title, merged_alt, title_from
+
+
 def parse_media_path(
     file_name: str,
     parent_dir: str = "",
@@ -452,6 +519,11 @@ def parse_media_path(
             if info.season is not None and not info.is_multi_season:
                 continue
             break
+        if dir_title and info.clean_title:
+            # 内层英文单季压制包提供季号和别名，外层中文作品目录提供主名。
+            if not _CJK_RE.search(dir_title) and _CJK_RE.search(info.clean_title):
+                dir_alt_title, dir_title = dir_title, info.clean_title
+            break
 
     if homophone_hint:
         dir_title = homophone_hint
@@ -462,43 +534,14 @@ def parse_media_path(
     else:
         file_ir = parse_video_name(leaf_file, parent_dir=eff_parent, parent_year_hint=dir_year)
 
-    # 自底向上融合：保留最内层高置信字段，外层仅补缺或合并中文主名
-    merged_title = file_ir.clean_title
-    merged_alt = file_ir.alt_title
-    title_from = "name" if merged_title else "none"
+    # 无目录元数据可合并时复用不可变结果，避免重复归一化和复制整个 ParsedMedia。
+    if (not ancestors and not is_disc_struct and not is_iso_file and not directory_title
+            and file_ir.clean_title and file_ir.raw_name == file_name):
+        return file_ir
 
-    explicit_dir_title = work_title_from_parent(directory_title) if directory_title else ""
-    if explicit_dir_title:
-        if (
-            not merged_alt
-            and merged_title
-            and normalize_title_key(merged_title) != normalize_title_key(explicit_dir_title)
-            and not is_residue_title(merged_title)
-            and not is_structural_or_library_dir(merged_title)
-        ):
-            merged_alt = merged_title
-        merged_title = explicit_dir_title
-        title_from = "dir"
-    elif dir_title:
-        file_has_cjk = bool(_CJK_RE.search(merged_title))
-        dir_has_cjk = bool(_CJK_RE.search(dir_title))
-        if not merged_title or is_residue_title(merged_title) or is_structural_or_library_dir(merged_title):
-            merged_title = dir_title
-            merged_alt = merged_alt or dir_alt_title
-            title_from = "dir"
-        elif (not file_has_cjk) and dir_has_cjk:
-            # 单语外文/韩文/日文文件名自动合并父目录中文主名（如 `/信号 시그널 (2016)/Signal.E01.mkv`）
-            if not merged_alt:
-                merged_alt = merged_title
-            merged_title = dir_title
-            title_from = "dir"
-        elif not merged_alt and dir_alt_title:
-            merged_alt = dir_alt_title
-    elif not merged_title and fallback_title:
-        fb = work_title_from_parent(fallback_title)
-        if fb:
-            merged_title = fb
-            title_from = "task"
+    merged_title, merged_alt, title_from = _merge_path_titles(
+        file_ir, dir_title, dir_alt_title, directory_title=directory_title, fallback_title=fallback_title
+    )
 
     # 季号融合：文件显式季 > 最内层单季目录 > 外层（绝不覆写内层）
     merged_season = file_ir.season
@@ -523,8 +566,19 @@ def parse_media_path(
     merged_gid = file_ir.episode_group_id or dir_group_id
     merged_arc = file_ir.arc_key or dir_arc_key
 
-    # 保持 sibling_names 参数签名供上层统一透传（批次同季守恒由 season_resolver 消费）
-    _ = sibling_names
+    # 仅凭作品年份不能把剧集改成电影。孤立的 01 在有电影目录或续集片名证据时才视作序号。
+    if (dir_title and dir_year and merged_season is None and file_ir.ep_start == 1
+            and strip_known_media_ext(leaf_file) == "01" and merged_emt != "tv"
+            and not has_pure_season_dir and not is_disc_struct and not is_iso_file):
+        path_type = media_type_from_path(*ancestors)
+        lone_sequel = (
+            path_type is None and re.search(r"[\u4e00-\u9fff][2-9]$", dir_title)
+            and not any(is_multi_season_range_dir(seg) or _RE_PACK_DIR_KW.search(seg) for seg in ancestors)
+            and not any(strip_known_media_ext(n) not in ("01", "") for n in sibling_names or ())
+        )
+        if merged_emt == "movie" or path_type == "movie" or lone_sequel:
+            merged_media_type = "movie"
+            file_ir = file_ir.with_updates(ep_start=None, abs_ep=None, has_explicit_episode=False)
 
     disc_early, file_ir, merged_media_type = apply_disc_structure_override(
         file_ir, is_disc_struct=is_disc_struct, is_iso_file=is_iso_file, raw_file_name=file_name,

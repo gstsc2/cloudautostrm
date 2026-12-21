@@ -1,4 +1,4 @@
-import os
+import posixpath
 import logging
 
 from app.services.media_post.drivers.safe_http import safe_media_request
@@ -34,8 +34,8 @@ class Plex:
             if self._libraries is None:
                 self._libraries = self._get_libraries()
             # 拼接完整路径
-            full_path = os.path.normpath(
-                os.path.join(self.quark_root_path, task["savepath"].lstrip("/"))
+            full_path = posixpath.normpath(
+                posixpath.join(self.quark_root_path, task["savepath"].lstrip("/"))
             ).replace("\\", "/")
             self.refresh(full_path)
 
@@ -60,17 +60,16 @@ class Plex:
             return False
         headers = {"Accept": "application/json", "X-Plex-Token": self.token}
         try:
+            fp = posixpath.normpath(folder_path.replace("\\", "/"))
             for library in self._libraries:
                 for location in library.get("Location", []):
-                    if (
-                        os.path.commonpath([folder_path, location["path"]])
-                        == location["path"]
-                    ):
+                    loc = posixpath.normpath(location["path"].replace("\\", "/"))
+                    if fp == loc or fp.startswith(loc.rstrip("/") + "/"):
                         refresh_url = f"{self.url.rstrip('/')}/library/sections/{library['key']}/refresh"
                         refresh_response = safe_media_request(
                             "GET",
                             refresh_url,
-                            params={"path": folder_path},
+                            params={"path": fp},
                             headers=headers,
                             timeout=15,
                         )

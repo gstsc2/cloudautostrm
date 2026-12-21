@@ -244,6 +244,32 @@ def acquire_inflight(account_name: str) -> Iterator[None]:
                 st.inflight = max(0, int(st.inflight) - 1)
 
 
+_FALLBACK_REASON_LABELS: dict[str, str] = {
+    "drive_type_mismatch": "网盘类型不匹配",
+    "not_found": "账号不存在",
+    "disabled": "账号已停用",
+    "inactive": "账号未就绪",
+    "cooling": "风控冷却中",
+    "unavailable": "当前不可用",
+    "non_ingest": "仅播放账号不可转存",
+    "no_credentials": "缺少有效凭据",
+}
+
+
+def _humanize_fallback_reason(reason: str) -> str:
+    raw = str(reason or "").strip()
+    if not raw:
+        return "当前不可用"
+    low = raw.lower()
+    if low in _FALLBACK_REASON_LABELS:
+        return _FALLBACK_REASON_LABELS[low]
+    if low.startswith("cooldown:") or low.startswith("cooling:"):
+        return "风控冷却中"
+    if low.startswith("status:"):
+        return f"状态异常（{raw.split(':', 1)[1]}）"
+    return raw
+
+
 def _write_fallback_oplog(
     db: Session | None,
     *,
@@ -256,6 +282,7 @@ def _write_fallback_oplog(
     try:
         from app.services import operation_logs
 
+        reason_label = _humanize_fallback_reason(reason)
         operation_logs.write_operation_log(
             db,
             module="account_select",
@@ -265,7 +292,7 @@ def _write_fallback_oplog(
             target_type="drive_account",
             target_id=selected_name,
             target_name=task_name or selected_name,
-            summary=f"账号回落：{requested_name}（{reason}）→ {selected_name} [{drive_type}]",
+            summary=f"账号回落：{requested_name}（{reason_label}）→ {selected_name} [{drive_type}]",
             detail={
                 "requested_account": requested_name,
                 "selected_account": selected_name,
@@ -286,8 +313,6 @@ def _task_field(task: Any, key: str, default: Any = None) -> Any:
 
 def _detect_drive_type_for_task(task: Any) -> str:
     explicit_dt = str(_task_field(task, "drive_type", "") or "").strip().lower()
-    if explicit_dt:
-        return explicit_dt
     shareurl = str(_task_field(task, "shareurl", "") or "").strip()
     if shareurl:
         from app.extensions.runtime.adapter_registry import AdapterRegistry
@@ -295,7 +320,18 @@ def _detect_drive_type_for_task(task: Any) -> str:
         detected = AdapterRegistry.detect_drive_type(shareurl)
         if detected:
             return str(detected).strip().lower()
-    return ""
+    return explicit_dt
+
+
+def drive_mismatch_message(account_name: str, account_drive: str | None, share_drive: str | None) -> str:
+    from app.extensions.runtime.adapter_registry import AdapterRegistry
+
+    if not account_drive or not share_drive or account_drive == share_drive:
+        return ""
+    source = AdapterRegistry.get_drive_type_meta(share_drive).get("drive_name") or share_drive
+    target = AdapterRegistry.get_drive_type_meta(account_drive).get("drive_name") or account_drive
+    return (f"分享链接来自{source}，与所选账号「{account_name}」所属的{target}不匹配。"
+            f"请更换为{source}的入库账号，或清空链接并开启自动搜源。")
 
 
 def _load_db_candidates(db: Session) -> list[dict[str, Any]]:
@@ -329,12 +365,35 @@ def _load_db_candidates(db: Session) -> list[dict[str, Any]]:
     return out
 
 
+def preferred_accounts(task: Any) -> list[str]:
+    # v2.40.0: 任务级多选网盘账号优先级（Task.extra_json.preferred_accounts）
+    raw_extra = _task_field(task, "extra", None)
+    if not isinstance(raw_extra, dict):
+        raw_extra_json = _task_field(task, "extra_json", None)
+        if isinstance(raw_extra_json, str) and raw_extra_json.strip():
+            try:
+                parsed_ex = json.loads(raw_extra_json)
+                raw_extra = parsed_ex if isinstance(parsed_ex, dict) else {}
+            except Exception as exc:
+                logger.debug("account_selector parse extra_json skipped: %s", exc)
+                raw_extra = {}
+        else:
+            raw_extra = {}
+    pref_accounts: list[str] = []
+    for pa in (raw_extra.get("preferred_accounts") if isinstance(raw_extra, dict) else None) or []:
+        s = str(pa or "").strip()
+        if s and s not in pref_accounts:
+            pref_accounts.append(s)
+    return pref_accounts
+
+
 def select_for_task(
     db: Session | None,
     task: Any,
     *,
     exclude: set[str] | None = None,
     allow_inactive: bool = False,
+    allow_non_ingest: bool = False,
     candidates: list[dict[str, Any]] | None = None,
     record_fallback_log: bool = True,
 ) -> dict[str, Any] | None:
@@ -343,6 +402,8 @@ def select_for_task(
     返回值：命中的候选 dict（包含 `name`, `drive_type`, `priority`, `free_ratio`, `inflight`,
     以及 `account` 或 `adapter`，若发生回落则包含 `fallback_from` 与 `fallback_reason`），无可用账号返回 None。
     """
+    from app.services.drive_account_roles import get_account_role, is_non_ingest_role
+
     pool = list(candidates) if candidates is not None else (_load_db_candidates(db) if db is not None else [])
     if not pool:
         return None
@@ -357,14 +418,19 @@ def select_for_task(
         name = str(cand.get("name") or "").strip()
         if name in exclude_set:
             return "excluded"
-        role = str(cand.get("account_role") or "standalone").strip().lower()
-        if role == "cas_backup":
-            return "cas_backup_role"
+        role = get_account_role(cand)
+        if not allow_non_ingest and (is_non_ingest_role(role) or any(
+            is_non_ingest_role(get_account_role(obj))
+            for obj in (cand.get("account"), cand.get("adapter")) if obj is not None
+        )):
+            if role == "cas_backup":
+                return "cas_backup_role"
+            return "non_ingest_role"
         if not allow_inactive:
             rt = str(cand.get("runtime_status") or "").strip().lower()
             if rt in ("inactive", "error", "disabled"):
                 return rt
-            if "is_active" in cand and not bool(cand.get("is_active")):
+            if not cand.get("pending_init") and "is_active" in cand and not cand.get("is_active"):
                 return "inactive"
             if is_in_cooldown(name, now_mono=now_mono):
                 return "cooldown"
@@ -394,25 +460,9 @@ def select_for_task(
     fallback_from: str | None = None
     fallback_reason: str | None = None
 
-    # v2.40.0: 任务级多选网盘账号优先级（Task.extra_json.preferred_accounts）
-    raw_extra = _task_field(task, "extra", None)
-    if not isinstance(raw_extra, dict):
-        raw_extra_json = _task_field(task, "extra_json", None)
-        if isinstance(raw_extra_json, str) and raw_extra_json.strip():
-            try:
-                parsed_ex = json.loads(raw_extra_json)
-                raw_extra = parsed_ex if isinstance(parsed_ex, dict) else {}
-            except Exception as exc:
-                logger.debug("account_selector parse extra_json skipped: %s", exc)
-                raw_extra = {}
-        else:
-            raw_extra = {}
-    pref_accounts: list[str] = []
-    for pa in (raw_extra.get("preferred_accounts") if isinstance(raw_extra, dict) else None) or []:
-        s = str(pa or "").strip()
-        if s and s not in pref_accounts:
-            pref_accounts.append(s)
-
+    pref_accounts = preferred_accounts(task)
+    if not target_dt and requested_name:
+        target_dt = next((str(c.get("drive_type") or "").lower() for c in pool if c.get("name") == requested_name), "")
     if pref_accounts:
         by_name = {str(c.get("name") or "").strip(): c for c in pool}
         for pname in pref_accounts:
@@ -447,6 +497,15 @@ def select_for_task(
                     reason,
                     target_dt or "unknown",
                 )
+            else:
+                fallback_from = requested_name
+                fallback_reason = "drive_type_mismatch"
+                logger.info(
+                    "[account_select] 指定账号 '%s' 网盘类型（%s）与目标类型（%s）不匹配，尝试回落同类型健康账号",
+                    requested_name,
+                    exact_dt or "unknown",
+                    target_dt or "unknown",
+                )
         else:
             fallback_from = requested_name
             fallback_reason = "not_found"
@@ -459,7 +518,7 @@ def select_for_task(
         c
         for c in pool
         if str(c.get("drive_type") or "").strip().lower() == target_dt
-        and str(c.get("account_role") or "standalone").strip().lower() not in ("sub_player", "cas_backup")
+        and (allow_non_ingest or not is_non_ingest_role(c.get("account_role")))
     ]
     if not same_type:
         return None

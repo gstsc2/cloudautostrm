@@ -31,7 +31,7 @@ describe('v3.3.0 WP-7 & 4 real-device fixes', () => {
     expect(qrcodeGuideText('uc', 'tv')).toContain('TV 刷新令牌')
   })
 
-  it('DriveAccountSheet places Default Business Dirs above Advanced Paths, has priority/weight anti-misleading copy & 3 examples, and zero 备胎', () => {
+  it('DriveAccountSheet focuses on login + account role/status and routes tuning controls to the drive routing page', () => {
     const src = fs.readFileSync(
       path.join(FRONTEND_SRC, 'components/business/settings/DriveAccountSheet.vue'),
       'utf8',
@@ -40,20 +40,29 @@ describe('v3.3.0 WP-7 & 4 real-device fixes', () => {
     const advPathsIdx = src.indexOf('<span>高级：自定义扫盘与 STRM 路径</span>')
     expect(defaultDirsIdx).toBeGreaterThan(-1)
     expect(advPathsIdx).toBeGreaterThan(defaultDirsIdx)
-    expect(src).toContain('转存与主备顺序（越小越先，10 &gt; 100）')
-    expect(src).toContain('302 播放分流权重（越大越多，填 0 = 不主动播）')
-    expect(src).toContain(':disabled="isMasterStorageOnly"')
-    expect(src).toContain('已硬锁主号零播放，无需调权重')
-    expect(src).toContain('怎么填？两项区别与 3 个典型配法案例')
+    expect(src).toContain('③ 账号使用方向与状态')
+    expect(src).toContain('账号角色定位（常规 / 主存号 · 播放子号 · 跨盘备份号）')
+    expect(src).toContain("label: '常规 / 主存号'")
+    expect(src).toContain('sub-player-master-picker')
+    expect(src).not.toContain("label: '独立账号'")
+    expect(src).not.toContain("label: '主库号 (Master)'")
+    expect(src).toContain('/drives/routing')
     expect(src).toContain('TV 扫码（获取 TV 令牌）')
     expect(src).toContain('一键 TV 扫码')
-    expect(src).not.toContain('备胎')
-    // v3.2.0 实机瘦身护栏：默认折叠高级选项与案例、隐藏播放子号目录、极客调优二层收口、无版本标签与开发黑话
+    expect(src).not.toMatch(/\u5907\u80ce/)
+    // v3.3.0-beta.2 账号页深度减法：移除冗余转存顺序/占位权重卡/容量预警/黄色示例/极客调优，移至分流与风控
     expect(src).toContain('sub-player-dirs-omitted-hint')
-    expect(src).toContain('weight-guide-toggle')
-    expect(src).toContain('geek-tuning-toggle')
+    expect(src).not.toContain('data-testid="weight-guide-toggle"')
+    expect(src).not.toContain('data-testid="geek-tuning-toggle"')
     expect(src).not.toContain('同网盘多账号主 / 子号分流角色（v3.1.0）')
     expect(src).not.toContain('检测到已有同网盘账号，已自动展开')
+
+    const batchSrc = fs.readFileSync(
+      path.join(FRONTEND_SRC, 'components/business/settings/DriveBatchRoutingModal.vue'),
+      'utf8',
+    )
+    expect(batchSrc).toContain('常规 / 主存号')
+    expect(batchSrc).not.toContain('<option value="master">主库号 (Master)</option>')
   })
 
   it('PlaybackTelemetryTab splits proxy latency into 首包 + 传流 and keeps 302 as single ms', () => {

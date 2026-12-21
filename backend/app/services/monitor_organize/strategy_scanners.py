@@ -13,11 +13,14 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.drive_content import content_digest
+from app.core.path_utils import is_media_staging_name
 from app.extensions.runtime.drama_executor import get_fid, get_name, get_updated_at, is_dir
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.monitor_file_record import MonitorFileRecord
 from app.models.monitor_source import MonitorSource
+from app.services.monitor_organize.execution_boundary import settle_threshold
 from app.services.lsdir_engine.delta_115 import (
     LIFE_MUTATION_BEHAVIOR_TYPES,
     compute_405_failover_state,
@@ -71,10 +74,7 @@ def _rel_matches_prefix(rel_dir: str, prefixes: set[str]) -> bool:
 
 
 def _unsettled_parent_rels(source: MonitorSource, existing: dict[str, MonitorFileRecord]) -> set[str]:
-    source_type_norm = str(getattr(source, "source_type", "account") or "account").strip().lower()
-    req_settle = int(getattr(source, "settle_scans", 0) or 0)
-    if source_type_norm == "offline" and req_settle <= 0:
-        req_settle = 2
+    req_settle = settle_threshold(source)
     if req_settle <= 0:
         return set()
     rels: set[str] = set()
@@ -206,7 +206,7 @@ def walk_videos_with_mtime_prune(
                     rel_path=join_rel_fn(rel_dir, name),
                     parent_rel=rel_dir,
                     size=size,
-                    updated_at=str(get_updated_at(item) or ""),
+                    updated_at=str(get_updated_at(item) or ""), content_hash=content_digest(item),
                 )
             )
             if len(files) >= max_files:
@@ -217,6 +217,70 @@ def walk_videos_with_mtime_prune(
         errors.append(f"目录数量超过上限 {max_dirs}，本次扫描提前结束")
 
     return files, dirs_scanned, errors, pruned_dirs, pruned_prefixes, next_dir_mtimes, dir_fid_to_rel
+
+
+def _life_targets(db, source, adapter, account, root_fid, known_fid_to_rel, candidates, unsettled, existing):
+    """Resolve events and settle checks against the same directory scope."""
+    root = _norm_posix(source.dir_path)
+    outside_fids: set[str] = set()
+    outside_rels: set[str] = set()
+
+    def remember(fstr, path):
+        path = _norm_posix(path)
+        if path == root or path.startswith(root.rstrip("/") + "/"):
+            if fstr not in outside_fids:
+                known_fid_to_rel[fstr] = path[len(root):].strip("/")
+        else:
+            outside_fids.add(fstr)
+            old_rel = known_fid_to_rel.pop(fstr, None)
+            if old_rel is not None:
+                outside_rels.add(old_rel)
+
+    # Include settle-only parents even when no new event mentions them.
+    ids = dict.fromkeys(candidates)
+    if unsettled:
+        ids.update((fid, None) for fid, rel in known_fid_to_rel.items() if rel in unsettled)
+    if account is not None:
+        cache = DriveAccountLsdirCache
+        keys = list(ids)
+        for start in range(0, len(keys), 200):
+            rows = db.execute(select(cache.fid, cache.full_path).where(
+                cache.account_id == account.id, cache.is_dir.is_(True), cache.fid.in_(keys[start:start + 200]),
+            ))
+            for fid, path in rows:
+                remember(str(fid).strip(), path)
+
+    # A moved parent invalidates descendants and records retained by partial scans.
+    evicted = set()
+    if outside_rels:
+        evicted = {rec.parent_rel for rec in existing.values() if _rel_matches_prefix(rec.parent_rel, outside_rels)}
+        for fid, rel in list(known_fid_to_rel.items()):
+            if _rel_matches_prefix(rel, outside_rels):
+                outside_fids.add(fid)
+                known_fid_to_rel.pop(fid)
+
+    hit_targets = {}
+    budget = 15
+    for cfid in ids:
+        if cfid in outside_fids:
+            continue
+        if cfid not in known_fid_to_rel:
+            if not budget or not hasattr(adapter, "get_dir_path_by_cid"):
+                return None, evicted
+            budget -= 1
+            info = adapter.get_dir_path_by_cid(cfid)
+            if not isinstance(info, dict) or not info.get("path"):
+                return None, evicted
+            remember(cfid, info["path"])
+            if cfid in outside_fids:
+                continue
+        if source.recursive:
+            hit_targets[cfid] = known_fid_to_rel[cfid]
+        elif root_fid not in outside_fids:
+            hit_targets[root_fid] = ""
+    if unsettled.difference(evicted, hit_targets.values()):
+        return None, evicted  # unknown settle parent: re-list from the root
+    return hit_targets, evicted
 
 
 def try_scan_115_life_event(
@@ -342,80 +406,15 @@ def try_scan_115_life_event(
             next_state_patch=channel_patch,
         )
 
-    # 将受影响的 fid 映射为监控源内相对路径；同时核查 lsdir_cache 区分「明确在监控源外」与「未知新目录」
-    known_fid_to_rel: dict[str, str] = dict(state.get("dir_fid_to_rel") or {})
+    known_fid_to_rel = dict(state.get("dir_fid_to_rel") or {})
     known_fid_to_rel[str(root_fid)] = ""
-    norm_source_dir = _norm_posix(source.dir_path)
-    acc = _resolve_drive_account(db, source.account_name)
-    outside_fids: set[str] = set()
-    if acc is not None and candidate_fids:
-        uniq_fids = list(dict.fromkeys(candidate_fids))
-        for start in range(0, len(uniq_fids), 200):
-            chunk = uniq_fids[start : start + 200]
-            rows = db.execute(
-                select(DriveAccountLsdirCache.fid, DriveAccountLsdirCache.full_path, DriveAccountLsdirCache.is_dir).where(
-                    DriveAccountLsdirCache.account_id == int(acc.id),
-                    DriveAccountLsdirCache.fid.in_(chunk),
-                )
-            ).all()
-            for fval, fpath, is_d in rows:
-                if not bool(is_d):
-                    continue
-                fstr = str(fval or "").strip()
-                pnorm = _norm_posix(str(fpath or ""))
-                if not fstr:
-                    continue
-                if norm_source_dir == "/":
-                    known_fid_to_rel[fstr] = pnorm.lstrip("/")
-                elif pnorm == norm_source_dir:
-                    known_fid_to_rel[fstr] = ""
-                elif pnorm.startswith(norm_source_dir + "/"):
-                    known_fid_to_rel[fstr] = pnorm[len(norm_source_dir) + 1 :].strip("/")
-                else:
-                    outside_fids.add(fstr)
-
-    hit_targets: dict[str, str] = {}  # fid -> rel_dir
-    unknown_fids: list[str] = []
-    remote_lookup_budget = 15
-    for cfid in dict.fromkeys(candidate_fids):
-        if cfid in known_fid_to_rel:
-            hit_targets[cfid] = known_fid_to_rel[cfid]
-        elif cfid in outside_fids:
-            continue
-        elif remote_lookup_budget > 0 and hasattr(adapter, "get_dir_path_by_cid"):
-            remote_lookup_budget -= 1
-            rinfo = adapter.get_dir_path_by_cid(cfid)
-            if isinstance(rinfo, dict) and rinfo.get("path"):
-                pnorm = _norm_posix(str(rinfo["path"]))
-                if norm_source_dir == "/":
-                    rel = pnorm.lstrip("/")
-                    known_fid_to_rel[cfid] = rel
-                    hit_targets[cfid] = rel
-                elif pnorm == norm_source_dir:
-                    known_fid_to_rel[cfid] = ""
-                    hit_targets[cfid] = ""
-                elif pnorm.startswith(norm_source_dir + "/"):
-                    rel = pnorm[len(norm_source_dir) + 1 :].strip("/")
-                    known_fid_to_rel[cfid] = rel
-                    hit_targets[cfid] = rel
-                else:
-                    outside_fids.add(cfid)
-            else:
-                unknown_fids.append(cfid)
-        else:
-            unknown_fids.append(cfid)
-
-    # 补充待停稳文件的父目录（确保 settle_scans 正常推进）
-    rel_to_fid = {v: k for k, v in known_fid_to_rel.items()}
-    for urel in unsettled_rels:
-        ufid = rel_to_fid.get(urel)
-        if ufid:
-            hit_targets[ufid] = urel
-        else:
-            unknown_fids.append(f"unsettled:{urel}")
-
-    # 全部事件都在监控源外且无待停稳文件：0 次 ls_dir 跳过
-    if not hit_targets and not unknown_fids:
+    hit_targets, evicted = _life_targets(
+        db, source, adapter, acc_for_state, str(root_fid), known_fid_to_rel, candidate_fids, unsettled_rels, existing,
+    )
+    if hit_targets is None:
+        return None
+    if not hit_targets:
+        channel_patch["dir_fid_to_rel"] = known_fid_to_rel
         return StrategyScanResult(
             files=[],
             dirs_scanned=0,
@@ -425,13 +424,9 @@ def try_scan_115_life_event(
             pruned_dirs=0,
             fast_skipped=True,
             partial=True,
-            scoped_evict_rel_dirs=set(),
+            scoped_evict_rel_dirs=evicted,
             next_state_patch=channel_patch,
         )
-
-    # 出现无法判定是否在监控源内的未知目录 fid 且未命中根目录：Fail-Closed 回退全量扫描确保不漏
-    if unknown_fids and str(root_fid) not in hit_targets:
-        return None
 
     # v2.50.0 (B-10): 启用递归时对重叠父子 hit_targets 做祖先去重，并按 sf.fid 去重 scanned_files，
     # 彻底根治嵌套父+子目录同时命中触发 IntegrityError 与 stable_scans 双加！
@@ -451,23 +446,17 @@ def try_scan_115_life_event(
     seen_file_fids: set[str] = set()
     total_dirs = 0
     errors: list[str] = []
-    touched_rels: set[str] = set()
+    touched_rels = evicted
     updated_fid_map = dict(known_fid_to_rel)
 
     for target_fid, target_rel in hit_targets.items():
         # 单目录事件优先递归扫该命中子目录，捕获其内部新创建子目录
         sub_files, sub_dirs, sub_errs, _p, _pp, _m, sub_fmap = walk_videos_with_mtime_prune(
-            adapter,
-            target_fid,
-            recursive=bool(source.recursive),
-            exts=exts,
-            exclude_keywords=exclude_keywords,
-            offline_mode=offline_mode,
+            adapter, target_fid, recursive=bool(source.recursive), exts=exts,
+            exclude_keywords=exclude_keywords, offline_mode=offline_mode,
             max_dirs=max(1, max_dirs - total_dirs),
             max_files=max(1, max_files - len(scanned_files)),
-            enable_prune=False,
-            prev_dir_mtimes={},
-            unsettled_rels=set(),
+            enable_prune=False, prev_dir_mtimes={}, unsettled_rels=set(),
             list_children_fn=list_children_fn,
             is_video_name_fn=is_video_name_fn,
             is_offline_bt_junk_fn=is_offline_bt_junk_fn,
@@ -539,16 +528,12 @@ def try_scan_cloud_dirty_dirs(
     offline_ignore_dirs: frozenset[str],
 ) -> StrategyScanResult | None:
     """v3.3.0 WP-6: 云盘分支真实消费 `dirty_rel_dirs` 定向子树快扫（无法定位 fid 时 Fail-Closed 回退）。"""
-    if not dirty_rel_dirs or needs_full_reconcile(state):
+    if not source.recursive or not dirty_rel_dirs or needs_full_reconcile(state):
         return None
     norm_dirty = {str(d or "").replace("\\", "/").strip("/") for d in dirty_rel_dirs}
-    if "" in norm_dirty:
-        return None
     unsettled_rels = _unsettled_parent_rels(source, existing)
-    if "" in unsettled_rels:
-        return None
     target_rels = norm_dirty | unsettled_rels
-    if not target_rels:
+    if "" in target_rels or any(".." in rel.split("/") for rel in target_rels):
         return None
 
     known_fid_to_rel: dict[str, str] = dict(state.get("dir_fid_to_rel") or {})
@@ -559,9 +544,11 @@ def try_scan_cloud_dirty_dirs(
     hit_targets: dict[str, str] = {}
     for trel in sorted(target_rels):
         tfid = rel_to_fid.get(trel)
-        if not tfid and callable(extract_dir_fid_fn):
+        if callable(extract_dir_fid_fn) and (not tfid or callable(getattr(adapter, "get_fids", None))):
             full_target_dir = f"/{trel}" if norm_source_dir == "/" else f"{norm_source_dir}/{trel}"
             tfid = extract_dir_fid_fn(adapter, full_target_dir)
+            if trel in rel_to_fid and tfid != rel_to_fid[trel]:
+                known_fid_to_rel.pop(rel_to_fid[trel], None)
         if not tfid:
             return None  # Fail-Closed：任一脏目录无法定位 fid 时回退常规策略，绝不漏扫
         hit_targets[str(tfid)] = trel
@@ -784,7 +771,7 @@ def try_scan_baidu_fast_listall(
         files.append(
             scanned_file_cls(
                 fid=fid, name=name, rel_path=rel_path, parent_rel=parent_rel,
-                size=size, updated_at=str(get_updated_at(item) or ""),
+                size=size, updated_at=str(get_updated_at(item) or ""), content_hash=content_digest(item),
             )
         )
         if len(files) >= max_files:
@@ -869,7 +856,7 @@ def walk_local_videos_smart(
     if dirty_rel_dirs is not None:
         touched_rels: set[str] = set()
         seen_fids: set[str] = set()
-        for rel in sorted(dirty_rel_dirs):
+        for rel in sorted(dirty_rel_dirs if recursive else {""}):
             raw_rel = str(rel or "").replace("\\", "/").strip()
             # 显式拦截相对路径遍历段（".."）
             raw_parts = [p for p in raw_rel.split("/") if p and p != "."]
@@ -992,7 +979,7 @@ def walk_local_videos_smart(
                 next_leaf_dirs.add(rel_dir)
             kept_dirs: list[str] = []
             for d in sorted(dirnames):
-                if str(d).strip().lower() in bluray_dirs:
+                if is_media_staging_name(d) or str(d).strip().lower() in bluray_dirs:
                     continue
                 child_rel = join_rel_fn(rel_dir, d)
                 child_abs = os.path.join(current, d)
@@ -1091,12 +1078,14 @@ def commit_strategy_state_after_scan(
     prev_state: dict[str, Any],
     result: StrategyScanResult,
     was_full_reconcile: bool,
+    scan_started: datetime,
 ) -> None:
     if result.errors:
         return
     merged = dict(prev_state or {})
     merged.update(result.next_state_patch or {})
-    now_ts = int(time.time())
+    # Events arriving during a long scan or delayed commit must be visible on the next pass.
+    now_ts = int(scan_started.timestamp())
     merged["last_strategy_used"] = result.strategy_used
     merged["last_strategy_detail"] = result.strategy_detail
     merged["last_pruned_dirs"] = int(result.pruned_dirs or 0)
@@ -1106,7 +1095,7 @@ def commit_strategy_state_after_scan(
         merged["last_full_reconcile_ts"] = now_ts
         # v2.50.0 (M-22): 6h 全量对账完成时无条件刷新 life_cursor_ts（不再用 setdefault 放任陈旧游标）
         merged["life_cursor_ts"] = max(int(merged.get("life_cursor_ts") or 0), now_ts)
-        merged["aliyun_last_updated_iso"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        merged["aliyun_last_updated_iso"] = scan_started.strftime("%Y-%m-%dT%H:%M:%S.000Z")
     try:
         save_source_strategy_state(int(source_id), merged)
     except Exception as exc:

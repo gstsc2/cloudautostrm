@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
+import sys
 import threading
 import time
 from typing import Any
@@ -16,6 +17,7 @@ from fastapi import Request
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.services._parts_b7_fix3 import budgets
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 
@@ -34,6 +36,7 @@ _PREVIEW_MEDIAINFO_SUFFIXES = ("-mediainfo.json", ".mediainfo.json")
 _PREVIEW_ROUTE_RE = re.compile(r"^https?://[^/\s]+(/(?:dl2|dl)/[^/\s?]+)", re.I)
 _PREVIEW_MAX_DISK_STRM_SCAN = 20000
 _PREVIEW_MAX_FILE_BYTES = 65536
+_PREVIEW_MAX_TEXT_BYTES = 16 * 1024 * 1024
 
 
 def _is_allowed_preview_text_file(target: Path) -> bool:
@@ -113,55 +116,33 @@ def _build_breadcrumbs(rel_dir: str) -> list[dict[str, str]]:
     return crumbs
 
 
+def _line_bytes(text: str) -> int:
+    return max(sys.getsizeof(text), len(text.encode("utf-8")))
+
+
+def _prefix_matches(url: str, prefix: str) -> bool:
+    return bool(url and url.startswith(("http://", "https://")) and (not prefix or url.startswith(f"{prefix}/")))
+
+
 def _scan_disk_strm_index(root: Path) -> tuple[dict[str, dict[str, Any]], bool]:
     """扫描磁盘 STRM 根目录下的所有 .strm 文件（忽略 .trash 与隐藏文件），返回索引与是否截断。"""
-    from app.core.net_safety import is_path_within
-
     disk_map: dict[str, dict[str, Any]] = {}
-    truncated = False
-    if not root.exists() or not root.is_dir():
-        return disk_map, truncated
-    resolved_root = root.resolve()
-    stack: list[Path] = [resolved_root]
-    while stack:
-        cur = stack.pop()
-        try:
-            entries = sorted(os.scandir(cur), key=lambda e: e.name)
-        except OSError as exc:
-            logger.debug("扫描 STRM 目录跳过 dir=%s err=%s", cur, exc)
-            continue
-        for entry in entries:
-            name = entry.name
-            if not name or name.startswith(".") or name == ".trash":
-                continue
+    remaining = _PREVIEW_MAX_TEXT_BYTES
+    if root.is_dir():
+        for path, rel in budgets.iter_strm_files(root):
+            if len(disk_map) >= min(budgets.MAX_ROWS, _PREVIEW_MAX_DISK_STRM_SCAN):
+                return disk_map, True
             try:
-                if entry.is_symlink():
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    child_resolved = Path(entry.path).resolve()
-                    if is_path_within(child_resolved, resolved_root, strict_child=True):
-                        stack.append(child_resolved)
-                    continue
-                if not name.lower().endswith(".strm"):
-                    continue
-                if len(disk_map) >= _PREVIEW_MAX_DISK_STRM_SCAN:
-                    truncated = True
-                    return disk_map, truncated
-                child_resolved = Path(entry.path).resolve()
-                if not is_path_within(child_resolved, resolved_root, strict_child=True):
-                    continue
-                rel = child_resolved.relative_to(resolved_root).as_posix()
-                st = entry.stat(follow_symlinks=False)
-                raw_text = child_resolved.read_text(encoding="utf-8", errors="replace")
-                first_line = (raw_text.splitlines() or [""])[0].strip()
-                disk_map[rel] = {
-                    "url": first_line,
-                    "size": int(st.st_size),
-                    "mtime": float(st.st_mtime),
-                }
+                st = path.stat()
+                with path.open(encoding="utf-8", errors="replace") as fh:
+                    first_line = fh.readline(_PREVIEW_MAX_FILE_BYTES).strip()
+                remaining -= _line_bytes(first_line)
+                if remaining < 0:
+                    return disk_map, True
+                disk_map[rel] = {"url": first_line, "size": int(st.st_size), "mtime": float(st.st_mtime)}
             except OSError as exc:
-                logger.debug("读取磁盘 .strm 元数据跳过 path=%s err=%s", entry.path, exc)
-    return disk_map, truncated
+                logger.debug("读取磁盘 .strm 元数据跳过 path=%s err=%s", path, exc)
+    return disk_map, False
 
 
 _ACCOUNT_MEDIA_COUNT_TTL_SEC = 60.0
@@ -428,11 +409,11 @@ def _collect_accounts_cache_diagnostics(
             status = "refresh_failed"
             status_message = f"上次缓存刷新失败：{r_err or '未知错误'}"
         elif cache_media_count == 0:
-            status = "empty_cache"
+            has_scanned = last_scanned is not None or r_status == "completed" or bool(rstate.get("finished_at"))
+            status = "empty_scan_dir" if has_scanned else "empty_cache"
             status_message = (
-                "扫描路径下暂无视频/CAS 缓存，请点击「刷新缓存」"
-                if cache_total == 0
-                else f"账号共 {cache_total} 条缓存，但扫描路径下未命中视频文件"
+                "已扫描，当前扫描路径下暂无视频文件（若刚放片或路径有误可重新刷新）"
+                if has_scanned else "尚未扫描，请点击「刷新缓存」"
             )
         else:
             status = "ready"
@@ -475,13 +456,16 @@ def _build_planned_tree_for_preview(
     accounts: list[DriveAccount],
     prefix_url: str,
 ) -> tuple[dict[str, str], int]:
-    effective_mode = str(config.get("strm_mode") or "auto")
-    effective_prefix = prefix_url or "http://<待配置前缀>"
-    if effective_mode == "independent":
-        tree, _, collisions = _facade().build_independent_strm_tree(db, accounts, effective_prefix, config)
-        return tree, int(collisions)
-    tree, _ = _facade().build_auto_strm_tree(db, accounts, effective_prefix, config)
-    return tree, 0
+    from .streaming_writer import iter_strm_entries
+    if reason := budgets.strm_guard(db, config):
+        budgets.refuse(reason)
+    mode = "independent" if config.get("strm_mode") == "independent" else "auto"
+    tree, stats = {}, {}
+    for key, url in iter_strm_entries(db, accounts, prefix_url or "http://<待配置前缀>", config,
+                                      mode=mode, stats_out=stats):
+        tree.setdefault(key, url)
+        budgets.check_rows(len(tree))
+    return tree, int(stats.get("collisions", 0))
 
 
 def _collect_dir_sidecar_flags(target_dir: Path) -> tuple[set[str], bool]:
@@ -493,7 +477,7 @@ def _collect_dir_sidecar_flags(target_dir: Path) -> tuple[set[str], bool]:
     if not target_dir.exists() or not target_dir.is_dir():
         return set(), False
     try:
-        for entry in os.scandir(target_dir):
+        for entry in budgets.directory_entries(target_dir):
             if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
                 continue
             low = entry.name.lower()
@@ -572,7 +556,7 @@ def _compute_diff_summary(
         "pending_update_count": pending_update_count,
         "disk_only_count": disk_only_count,
         "collisions": collisions,
-        "in_sync": pending_add_count == 0 and pending_update_count == 0 and disk_only_count == 0,
+        "in_sync": not disk_scan_truncated and pending_add_count == 0 and pending_update_count == 0 and disk_only_count == 0,
         "disk_scan_truncated": disk_scan_truncated,
     }
 
@@ -698,14 +682,7 @@ def preview_strm_directory(
             raise PreviewBusyError("STRM 全量预览正在计算中，请稍后再试（或返回默认的磁盘视图逐层浏览）")
         try:
             return _preview_strm_directory_full(
-                db,
-                request=request,
-                dir_path=dir_path,
-                view=view,
-                q=q,
-                limit=limit,
-                release_db=own_session,
-            )
+                db, request=request, dir_path=dir_path, view=view, q=q, limit=limit, release_db=own_session)
         finally:
             _preview_heavy_sem.release()
     finally:
@@ -737,21 +714,11 @@ def _preview_strm_directory_light(
 
     accounts = _facade().list_strm_source_accounts(db)
     cookie_missing_accounts = _facade().list_strm_cookie_missing_accounts(db)
+    refusal = "" if accounts_only else budgets.strm_guard(db, config)
     accounts_cache = _collect_accounts_cache_diagnostics(
-        db,
-        config=config,
-        accounts=accounts,
-        cookie_missing_accounts=cookie_missing_accounts,
-    )
+        db, config=config, accounts=accounts, cookie_missing_accounts=cookie_missing_accounts)
     if release_db:
         db.close()
-
-    def _prefix_matches(url: str) -> bool:
-        if not url or not url.startswith(("http://", "https://")):
-            return False
-        if not configured_prefix:
-            return True
-        return url.startswith(f"{configured_prefix}/")
 
     directories: list[dict[str, Any]] = []
     files: list[dict[str, Any]] = []
@@ -770,7 +737,7 @@ def _preview_strm_directory_light(
             raw_dirs: list[os.DirEntry] = []
             raw_files: list[os.DirEntry] = []
             try:
-                for entry in sorted(os.scandir(target_dir), key=lambda e: e.name.lower()):
+                for entry in sorted(budgets.directory_entries(target_dir), key=lambda e: e.name.lower()):
                     name = entry.name
                     if not name or name.startswith(".") or name == ".trash":
                         continue
@@ -808,6 +775,7 @@ def _preview_strm_directory_light(
             raw_files.sort(key=lambda e: (0 if e.name.lower().endswith(".strm") else 1, e.name.lower()))
             total_files_in_dir = len(raw_files)
             truncated = total_files_in_dir > eff_limit
+            remaining = _PREVIEW_MAX_TEXT_BYTES
             for f_entry in raw_files[:eff_limit]:
                 f_rel = f"{rel_dir}/{f_entry.name}" if rel_dir else f_entry.name
                 kind = _classify_preview_file_kind(f_entry.name)
@@ -823,24 +791,23 @@ def _preview_strm_directory_light(
                 if kind == "strm":
                     try:
                         with open(f_entry.path, "r", encoding="utf-8", errors="replace") as fh:
-                            disk_u = fh.readline().strip()
+                            disk_u = fh.readline(_PREVIEW_MAX_FILE_BYTES).strip()
                     except OSError as exc:
                         logger.debug("读取 .strm 首行失败 path=%s err=%s", f_entry.path, exc)
                         disk_u = ""
+                    remaining -= _line_bytes(disk_u)
+                    if remaining < 0:
+                        truncated = True
+                        break
                     stem_low = Path(f_entry.name).stem.lower()
                     files.append(
                         {
-                            "name": f_entry.name,
-                            "rel_path": f_rel,
-                            "kind": "strm",
-                            "size": f_size,
-                            "mtime": f_mtime,
-                            "url": disk_u,
-                            "decoded_url": unquote(disk_u),
-                            "planned_url": None,
-                            "disk_url": disk_u,
+                            "name": f_entry.name, "rel_path": f_rel, "kind": "strm",
+                            "size": f_size, "mtime": f_mtime,
+                            "url": disk_u, "decoded_url": unquote(disk_u),
+                            "planned_url": None, "disk_url": disk_u,
                             "route_tag": _extract_route_tag(disk_u),
-                            "prefix_ok": _prefix_matches(disk_u),
+                            "prefix_ok": _prefix_matches(disk_u, configured_prefix),
                             "sync_state": "unchecked",
                             "previewable": True,
                             "has_nfo": has_dir_nfo or f"nfo:{stem_low}" in sidecar_flags,
@@ -870,10 +837,10 @@ def _preview_strm_directory_light(
                         }
                     )
 
-    if accounts_only:
-        cached_summary, computing = _get_preview_diff_summary(derived_prefix, spawn_bg=False)
-    else:
-        cached_summary, computing = _get_preview_diff_summary(derived_prefix, spawn_bg=release_db)
+    cached_summary, computing = _get_preview_diff_summary(
+        derived_prefix, spawn_bg=release_db and not accounts_only and not refusal)
+    if refusal:
+        cached_summary = None
     if cached_summary is not None:
         diff_summary = {**cached_summary, "computed": True, "computing": computing}
     else:
@@ -887,8 +854,8 @@ def _preview_strm_directory_light(
             "collisions": 0,
             "in_sync": False,
             "disk_scan_truncated": False,
-            "computed": False,
-            "computing": computing,
+            "computed": False, "computing": computing,
+            "message": refusal + "，已跳过全库比较，请逐层浏览磁盘。" if refusal else "",
         }
 
     return {
@@ -948,17 +915,9 @@ def _preview_strm_directory_full(
     accounts = _facade().list_strm_source_accounts(db)
     cookie_missing_accounts = _facade().list_strm_cookie_missing_accounts(db)
     planned_tree, collisions = _build_planned_tree_for_preview(
-        db,
-        config=config,
-        accounts=accounts,
-        prefix_url=derived_prefix,
-    )
+        db, config=config, accounts=accounts, prefix_url=derived_prefix)
     accounts_cache = _collect_accounts_cache_diagnostics(
-        db,
-        config=config,
-        accounts=accounts,
-        cookie_missing_accounts=cookie_missing_accounts,
-    )
+        db, config=config, accounts=accounts, cookie_missing_accounts=cookie_missing_accounts)
     if release_db:
         db.close()
 
@@ -990,13 +949,6 @@ def _preview_strm_directory_full(
             return "pending_add", planned_u, None
         return "disk_only", None, disk_u
 
-    def _prefix_matches(url: str) -> bool:
-        if not url or not url.startswith(("http://", "https://")):
-            return False
-        if not configured_prefix:
-            return True
-        return url.startswith(f"{configured_prefix}/")
-
     if eff_view == "planned":
         if keyword:
             matched_items = [
@@ -1010,9 +962,7 @@ def _preview_strm_directory_full(
                 state, _, disk_u = _sync_state_for_strm(rel)
                 files.append(
                     {
-                        "name": PurePosixPath(rel).name,
-                        "rel_path": rel,
-                        "kind": "strm",
+                        "name": PurePosixPath(rel).name, "rel_path": rel, "kind": "strm",
                         "size": disk_strm_map[rel]["size"] if rel in disk_strm_map else None,
                         "mtime": _iso_mtime(disk_strm_map[rel]["mtime"]) if rel in disk_strm_map else None,
                         "url": planned_u,
@@ -1020,7 +970,7 @@ def _preview_strm_directory_full(
                         "planned_url": planned_u,
                         "disk_url": disk_u,
                         "route_tag": _extract_route_tag(planned_u),
-                        "prefix_ok": _prefix_matches(planned_u),
+                        "prefix_ok": _prefix_matches(planned_u, configured_prefix),
                         "sync_state": state,
                         "previewable": rel in disk_strm_map,
                         "has_nfo": False,
@@ -1074,9 +1024,7 @@ def _preview_strm_directory_full(
                 state, _, disk_u = _sync_state_for_strm(rel)
                 files.append(
                     {
-                        "name": PurePosixPath(rel).name,
-                        "rel_path": rel,
-                        "kind": "strm",
+                        "name": PurePosixPath(rel).name, "rel_path": rel, "kind": "strm",
                         "size": disk_strm_map[rel]["size"] if rel in disk_strm_map else None,
                         "mtime": _iso_mtime(disk_strm_map[rel]["mtime"]) if rel in disk_strm_map else None,
                         "url": planned_u,
@@ -1084,7 +1032,7 @@ def _preview_strm_directory_full(
                         "planned_url": planned_u,
                         "disk_url": disk_u,
                         "route_tag": _extract_route_tag(planned_u),
-                        "prefix_ok": _prefix_matches(planned_u),
+                        "prefix_ok": _prefix_matches(planned_u, configured_prefix),
                         "sync_state": state,
                         "previewable": rel in disk_strm_map,
                         "has_nfo": False,
@@ -1117,7 +1065,7 @@ def _preview_strm_directory_full(
                         "planned_url": planned_u,
                         "disk_url": url_val,
                         "route_tag": _extract_route_tag(url_val),
-                        "prefix_ok": _prefix_matches(url_val),
+                        "prefix_ok": _prefix_matches(url_val, configured_prefix),
                         "sync_state": state,
                         "previewable": True,
                         "has_nfo": False,
@@ -1174,7 +1122,7 @@ def _preview_strm_directory_full(
                 raw_dirs: list[os.DirEntry] = []
                 raw_files: list[os.DirEntry] = []
                 try:
-                    for entry in sorted(os.scandir(target_dir), key=lambda e: e.name.lower()):
+                    for entry in sorted(budgets.directory_entries(target_dir), key=lambda e: e.name.lower()):
                         name = entry.name
                         if not name or name.startswith(".") or name == ".trash":
                             continue
@@ -1214,6 +1162,7 @@ def _preview_strm_directory_full(
                 raw_files.sort(key=lambda e: (0 if e.name.lower().endswith(".strm") else 1, e.name.lower()))
                 total_files_in_dir = len(raw_files)
                 truncated = total_files_in_dir > eff_limit
+                remaining = _PREVIEW_MAX_TEXT_BYTES - sum(_line_bytes(row["url"]) for row in disk_strm_map.values())
                 for f_entry in raw_files[:eff_limit]:
                     f_rel = f"{rel_dir}/{f_entry.name}" if rel_dir else f_entry.name
                     kind = _classify_preview_file_kind(f_entry.name)
@@ -1230,25 +1179,24 @@ def _preview_strm_directory_full(
                         state, planned_u, disk_u = _sync_state_for_strm(f_rel)
                         if disk_u is None:
                             try:
-                                raw_t = Path(f_entry.path).read_text(encoding="utf-8", errors="replace")
-                                disk_u = (raw_t.splitlines() or [""])[0].strip()
+                                with Path(f_entry.path).open(encoding="utf-8", errors="replace") as fh:
+                                    disk_u = fh.readline(_PREVIEW_MAX_FILE_BYTES).strip()
                             except OSError as exc:
                                 logger.debug("读取 .strm 首行失败 path=%s err=%s", f_entry.path, exc)
                                 disk_u = ""
+                            remaining -= _line_bytes(disk_u)
+                            if remaining < 0:
+                                truncated = True
+                                break
                         stem_low = Path(f_entry.name).stem.lower()
                         files.append(
                             {
-                                "name": f_entry.name,
-                                "rel_path": f_rel,
-                                "kind": "strm",
-                                "size": f_size,
-                                "mtime": f_mtime,
-                                "url": disk_u,
-                                "decoded_url": unquote(disk_u),
-                                "planned_url": planned_u,
-                                "disk_url": disk_u,
+                                "name": f_entry.name, "rel_path": f_rel, "kind": "strm",
+                                "size": f_size, "mtime": f_mtime,
+                                "url": disk_u, "decoded_url": unquote(disk_u),
+                                "planned_url": planned_u, "disk_url": disk_u,
                                 "route_tag": _extract_route_tag(disk_u),
-                                "prefix_ok": _prefix_matches(disk_u),
+                                "prefix_ok": _prefix_matches(disk_u, configured_prefix),
                                 "sync_state": state,
                                 "previewable": True,
                                 "has_nfo": has_dir_nfo or f"nfo:{stem_low}" in sidecar_flags,
@@ -1548,7 +1496,7 @@ def preview_strm_file(
     if parent_rel == ".":
         parent_rel = ""
     try:
-        for entry in sorted(os.scandir(target.parent), key=lambda e: e.name.lower()):
+        for entry in sorted(budgets.directory_entries(target.parent), key=lambda e: e.name.lower()):
             if entry.name.startswith(".") or entry.is_symlink() or not entry.is_file(follow_symlinks=False):
                 continue
             sib_rel = f"{parent_rel}/{entry.name}" if parent_rel else entry.name

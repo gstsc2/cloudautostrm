@@ -18,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.category_rule import CategoryRule
+from app.services.media_parser.types import is_video_filename
 
 logger = logging.getLogger(__name__)
 
@@ -230,16 +231,19 @@ def match_rule_by_path(rules: Sequence[CategoryRuleLike], segments: set[str]) ->
     """路径强先验：父路径里出现某规则的分类目录名（综艺/韩剧/国漫…）就按它分类。
 
     规则的 `target` 末段就是分类目录名（`电视剧/综艺` → 综艺），拿它和真实目录名比对。
+    手动整理传完整视频路径，路径匹配是最后一步，此时才允许使用兜底分类。
     D-40: 必须跳过 `match` 条件为空的兜底规则（如「未分类」「外语电影」兜底）以及末段为「未分类/未分类电影」
     的非有效分类目录，防止落入 `/电视剧/未分类` 的作品被路径先验永久锁死、无法通过 TMDB 重新归类。
     """
     if not segments:
         return None
+    fallback = None
     for rule in rules:
         if rule.enabled is False:
             continue
         match_cfg = _load_match(rule.match_json)
         if not match_cfg:
+            fallback = fallback or rule
             continue
         tail = (rule.target or "").strip().strip("/").split("/")[-1]
         rule_name = (rule.name or "").strip()
@@ -249,7 +253,15 @@ def match_rule_by_path(rules: Sequence[CategoryRuleLike], segments: set[str]) ->
             continue
         if tail in segments:
             return rule
+    # 监控和媒体库修复只传目录，必须继续留给后续 TMDB 规则匹配。
+    if rules and any(is_video_filename(s, include_cas=True) or s.lower().endswith(".strm") for s in segments):
+        return fallback or _type_bucket(rules[0].media_type)
     return None
+
+
+def _type_bucket(media_type: str) -> CategoryRuleSnapshot:
+    name = "电影" if media_type == "movie" else "电视剧"
+    return CategoryRuleSnapshot(id=None, media_type=media_type, name=name, target=name, match_json=None)
 
 
 def upgrade_legacy_defaults(db: Session) -> int:
@@ -307,6 +319,9 @@ def load_rules(
     grouped: dict[str, list[CategoryRuleSnapshot]] = {mt: [] for mt in MEDIA_TYPES}
     for rule in db.scalars(stmt):
         grouped.setdefault(rule.media_type, []).append(snapshot_rule(rule))
+    if create_defaults and media_type in MEDIA_TYPES and not grouped[media_type]:
+        # 自定义规则全部禁用时，单类型请求仍保留类型目录，不回写数据库。
+        grouped[media_type].append(_type_bucket(media_type))
     return grouped
 
 

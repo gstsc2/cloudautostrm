@@ -2,6 +2,7 @@
 import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { copyToClipboard } from '@/lib/clipboard'
+import { useModalLeaveGuard } from '@/lib/useModalLeaveGuard'
 import {
   AlertTriangle,
   Check,
@@ -81,6 +82,10 @@ const pairForm = reactive({
 const pairResult = ref<EdgePairResult | null>(null)
 const showBootstrapSnippet = ref(true)
 const snippetKind = ref<StrmEdgeSnippetKind>('compose')
+const dockerPrepCommand = [
+  'mkdir -p ./strmedge-data &&',
+  'chown -R 10001:10001 ./strmedge-data && chmod 700 ./strmedge-data',
+].join('\n')
 const snippetOpts = reactive({
   nodeName: 'strmedge-edge-01',
   image: 'strmedge:latest',
@@ -221,6 +226,17 @@ onBeforeUnmount(() => {
   stopHandshakePolling()
 })
 
+const initialForm = ref('')
+function snapshot() {
+  switch (currentMode.value) {
+    case 'create':
+    case 'edit': return JSON.stringify(nodeForm)
+    case 'pairing': return JSON.stringify({ pairForm, snippetOpts })
+    case 'rotate_confirm': return String(rotateGraceSeconds.value)
+    default: return ''
+  }
+}
+
 watch(
   () => [props.open, props.mode, props.node, props.initialSecret] as const,
   ([isOpen, nextMode, targetNode, initSecret]) => {
@@ -275,9 +291,17 @@ watch(
     } else if (nextMode === 'secret') {
       displayedSecret.value = initSecret ? { ...initSecret } : null
     }
+    initialForm.value = snapshot()
   },
   { immediate: true },
 )
+
+const isDirty = computed(() => {
+  if (!props.open) return false
+  const current = snapshot()
+  return !!current && current !== initialForm.value
+})
+useModalLeaveGuard(isDirty, () => emit('close'))
 
 const remainingSeconds = computed(() => {
   if (!pairResult.value) return 0
@@ -360,6 +384,7 @@ async function handleGeneratePairing() {
       origin_url: trimmedOrigin ? trimmedOrigin : null,
     })
     pairResult.value = res
+    initialForm.value = snapshot()
     showBootstrapSnippet.value = true
     startCountdown()
     startHandshakePolling()
@@ -591,7 +616,7 @@ async function handleConfirmDelete() {
               </div>
 
               <div class="space-y-2">
-                <label class="field-label mb-0">授权范围（Scope）</label>
+                <label class="field-label mb-0">授权范围</label>
                 <div class="grid gap-2.5 sm:grid-cols-2">
                   <button
                     type="button"
@@ -640,15 +665,15 @@ async function handleConfirmDelete() {
               >
                 <ShieldAlert class="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-300" />
                 <div>
-                  <div class="font-semibold">高敏安全警告：已选择「授权上游拉流头（stream_headers）」</div>
+                  <div class="font-semibold">高敏安全警告：已选择「授权上游拉流头」</div>
                   <p class="mt-0.5 text-[11px] opacity-95">
-                    该级别允许主站向此节点内存短期返回网盘 Cookie / Referer 等上游请求头。<b>仅限 HTTPS / VPN / 局域网受控链路使用</b>，注册完成后强烈建议编辑节点配置来源 IP 白名单（<code class="font-mono">allowed_cidrs</code>）锁死调用来源！
+                    此节点可在内存中短暂保存网盘登录信息和播放来源。<b>仅在可信的加密连接、专用网络或局域网中使用。</b>注册后建议设置允许访问的来源地址（IP）。
                   </p>
                 </div>
               </div>
 
               <div class="space-y-1">
-                <label class="field-label mb-0">主控对外可达地址（origin_url，可选）</label>
+                <label class="field-label mb-0">主控对外可达地址（可选）</label>
                 <Input
                   v-model="pairForm.origin_url"
                   placeholder="例如 https://nas.example.com:5116 或 http://100.64.0.2:5116"
@@ -674,7 +699,7 @@ async function handleConfirmDelete() {
                   <div class="flex items-center gap-2 text-xs font-semibold text-[hsl(var(--foreground))]">
                     <span>一次性配对凭据已就绪</span>
                     <span class="pill" :class="pairResult.scope === 'stream_headers' ? 'pill--warning' : 'pill--success'">
-                      {{ pairResult.scope === 'stream_headers' ? 'stream_headers' : 'redirect_only' }}
+                      {{ pairResult.scope === 'stream_headers' ? '授权上游拉流头' : '仅 302 直链' }}
                     </span>
                   </div>
                   <span
@@ -687,7 +712,7 @@ async function handleConfirmDelete() {
 
                 <div class="space-y-1">
                   <div class="flex items-center justify-between text-[11px] text-[hsl(var(--muted-foreground))]">
-                    <span>Base64 一键配对串（pairing_token · 推荐直接复制）</span>
+                    <span>一键配对串（推荐直接复制）</span>
                     <button
                       type="button"
                       class="inline-flex items-center gap-1 font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
@@ -704,7 +729,7 @@ async function handleConfirmDelete() {
                 <div class="grid gap-2 sm:grid-cols-2 text-[11px]">
                   <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background)/0.65)] px-2.5 py-2">
                     <div class="flex items-center justify-between text-[hsl(var(--muted-foreground))]">
-                      <span>主站地址 (origin_url)</span>
+                      <span>主站地址</span>
                       <button
                         type="button"
                         class="text-[hsl(var(--primary))] hover:underline cursor-pointer"
@@ -719,7 +744,7 @@ async function handleConfirmDelete() {
                   </div>
                   <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background)/0.65)] px-2.5 py-2">
                     <div class="flex items-center justify-between text-[hsl(var(--muted-foreground))]">
-                      <span>一次性配对码 (pair_code)</span>
+                      <span>一次性配对码</span>
                       <button
                         type="button"
                         class="text-[hsl(var(--primary))] hover:underline cursor-pointer"
@@ -839,12 +864,36 @@ async function handleConfirmDelete() {
                       </button>
                     </div>
 
+                    <div
+                      v-if="snippetKind !== 'binary'"
+                      class="space-y-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs leading-relaxed text-amber-800 dark:text-amber-200"
+                    >
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <span class="inline-flex items-center gap-1.5 font-semibold">
+                          <AlertTriangle class="h-3.5 w-3.5" />
+                          首次启动前必做
+                        </span>
+                        <button
+                          type="button"
+                          class="inline-flex cursor-pointer items-center gap-1 font-medium hover:underline"
+                          @click="copyText(dockerPrepCommand, 'docker_prep', '准备命令')"
+                        >
+                          <Check v-if="copiedKey === 'docker_prep'" class="h-3 w-3" />
+                          <Copy v-else class="h-3 w-3" />
+                          复制准备命令
+                        </button>
+                      </div>
+                      <p>1. 在启动节点的目录里，以管理员身份运行以下命令。它会创建数据目录，让用户 10001 可以读写文件。跳过这步会报数据库权限错误 14。</p>
+                      <pre class="overflow-x-auto rounded-md bg-amber-500/10 px-2 py-1.5 font-mono text-[11px]">{{ dockerPrepCommand }}</pre>
+                      <p>2. 把下方的管理密码（<code class="break-all">STRMEDGE_ADMIN_TOKEN</code>）改成你自己的 16 位以上强密码，再启动节点。</p>
+                    </div>
+
                     <pre
                       data-testid="edge-bootstrap-snippet"
                       class="max-h-44 overflow-auto rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] p-2.5 font-mono text-[11px] leading-relaxed text-[hsl(var(--foreground))]"
                     >{{ bootstrapSnippet }}</pre>
                     <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                      配对码仅首启一次性消费，strmedge 握手成功后会自动换取长期节点密钥落盘，后续重启容器无需保留 <code class="font-mono">STRMEDGE_PAIR_TOKEN</code>。
+                      配对码只能使用一次。配对成功后，节点会自动保存密钥，重启时无需保留配对码 <code class="font-mono">STRMEDGE_PAIR_TOKEN</code>。
                     </p>
                   </div>
                 </div>
@@ -880,7 +929,7 @@ async function handleConfirmDelete() {
               </div>
 
               <div class="space-y-2">
-                <label class="field-label mb-0">授权范围（Scope）</label>
+                <label class="field-label mb-0">授权范围</label>
                 <div class="grid gap-2.5 sm:grid-cols-2">
                   <button
                     type="button"
@@ -916,7 +965,7 @@ async function handleConfirmDelete() {
                       <span class="pill pill--warning">高敏</span>
                     </div>
                     <p class="mt-1 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-                      允许短期内存下发上游拉流请求头（Cookie/Referer），供边缘节点零拷贝直拉 CDN。
+                      允许此节点在内存中短暂保存网盘登录信息和播放来源，以便直接从网盘读取视频。
                     </p>
                   </button>
                 </div>
@@ -929,27 +978,27 @@ async function handleConfirmDelete() {
               >
                 <ShieldAlert class="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-300" />
                 <div>
-                  <div class="font-semibold">安全警告：授权上游拉流头（stream_headers）</div>
+                  <div class="font-semibold">安全警告：授权上游拉流头</div>
                   <p class="mt-0.5 text-[11px] opacity-95">
-                    仅限 HTTPS / VPN / 局域网受控链路使用，建议配合下方来源 IP 白名单（<code class="font-mono">allowed_cidrs</code>）锁死调用来源！严禁在公网明文 HTTP 环境下启用此授权。
+                    仅限 HTTPS / VPN / 局域网受控链路使用，建议配合下方来源 IP 白名单锁死调用来源！严禁在公网明文 HTTP 环境下启用此授权。
                   </p>
                 </div>
               </div>
 
               <div class="space-y-1">
-                <label class="field-label mb-0">来源 IP 白名单（allowed_cidrs，可选）</label>
+                <label class="field-label mb-0">来源 IP 白名单（可选）</label>
                 <Input
                   v-model="nodeForm.allowed_cidrs"
                   maxlength="512"
                   placeholder="例如：203.0.113.10/32,10.0.0.0/8（留空不限制来源 IP）"
                 />
                 <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                  多个 CIDR 用英文逗号分隔；仅命中白名单的来源 IP 才允许调用 <code class="font-mono">/api/dl2/edge/resolve</code>。
+                  多个 IP 或网段用英文逗号分隔；仅命中白名单的来源 IP 才允许调用 <code class="font-mono">/api/dl2/edge/resolve</code>。
                 </p>
               </div>
 
               <div class="space-y-1">
-                <label class="field-label mb-0">缓存失效 Webhook 地址（invalidate_webhook_url，可选）</label>
+                <label class="field-label mb-0">缓存失效回调地址（可选）</label>
                 <Input
                   v-model="nodeForm.invalidate_webhook_url"
                   maxlength="512"
@@ -962,7 +1011,7 @@ async function handleConfirmDelete() {
 
               <div class="grid gap-3 sm:grid-cols-2">
                 <div class="space-y-1">
-                  <label class="field-label mb-0">节点管理台地址（admin_url，可选）</label>
+                  <label class="field-label mb-0">节点管理台地址（可选）</label>
                   <Input
                     v-model="nodeForm.admin_url"
                     maxlength="512"
@@ -973,7 +1022,7 @@ async function handleConfirmDelete() {
                   </p>
                 </div>
                 <div class="space-y-1">
-                  <label class="field-label mb-0">分组 / 区域标签（group_name，可选）</label>
+                  <label class="field-label mb-0">分组 / 区域标签（可选）</label>
                   <Input
                     v-model="nodeForm.group_name"
                     maxlength="64"
@@ -989,7 +1038,7 @@ async function handleConfirmDelete() {
                 <div>
                   <div class="text-xs font-medium text-[hsl(var(--foreground))]">启用该边缘节点</div>
                   <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                    停用后，该节点调用解析接口将立即被 403 拒绝且不再接收失效 Webhook。
+                    停用后，该节点将无法获取播放链接，也不再接收缓存失效通知。
                   </p>
                 </div>
                 <ToggleSwitch v-model="nodeForm.enabled" />
@@ -1004,7 +1053,7 @@ async function handleConfirmDelete() {
                 >
                   <span class="inline-flex items-center gap-1.5">
                     <SlidersHorizontal class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
-                    高级车队防风控护栏（网盘白名单 · 单节点 QPS 限流，默认留空不限）
+                    高级车队防风控护栏（网盘白名单 · 单节点每秒请求限流，默认留空不限）
                   </span>
                   <ChevronUp v-if="showAdvancedGuardrails" class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
                   <ChevronDown v-else class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
@@ -1013,7 +1062,7 @@ async function handleConfirmDelete() {
                 <div v-if="showAdvancedGuardrails" class="space-y-3 pt-1">
                   <div class="space-y-1.5">
                     <div class="flex items-center justify-between gap-2">
-                      <label class="field-label mb-0">允许解析的网盘白名单（allowed_drives，留空 = 全部放行）</label>
+                      <label class="field-label mb-0">允许解析的网盘白名单（留空 = 全部放行）</label>
                       <button
                         v-if="nodeForm.allowed_drives.trim()"
                         type="button"
@@ -1040,12 +1089,12 @@ async function handleConfirmDelete() {
                       </button>
                     </div>
                     <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                      未选中任何网盘表示放行全部受支持网盘；勾选后仅允许解析对应网盘（其余返回 <code class="font-mono">403 EDGE_DRIVE_FORBIDDEN</code>）。
+                      留空时可使用全部支持的网盘。勾选后，该节点只能获取所选网盘的播放链接。
                     </p>
                   </div>
 
                   <div class="space-y-1.5">
-                    <label class="field-label mb-0">单节点每秒解析上限（max_resolve_qps，0 = 不限）</label>
+                    <label class="field-label mb-0">单节点每秒解析上限（0 = 不限）</label>
                     <div class="flex flex-wrap items-center gap-2">
                       <Input
                         v-model.number="nodeForm.max_resolve_qps"
@@ -1067,12 +1116,12 @@ async function handleConfirmDelete() {
                           "
                           @click="nodeForm.max_resolve_qps = preset"
                         >
-                          {{ preset === 0 ? '不限' : `${preset} QPS` }}
+                          {{ preset === 0 ? '不限' : `每秒 ${preset} 次` }}
                         </button>
                       </div>
                     </div>
                     <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                      采用令牌桶限流保护主站网盘账号不被单台异常节点打爆风控，超限返回 <code class="font-mono">429 EDGE_RATE_LIMITED</code>（不影响 <code class="font-mono">__ping__</code> 与心跳）。
+                      限制此节点每秒获取播放链接的次数，避免网盘限制账号。超过上限的请求会被拒绝，不影响连通性检查和在线状态更新。
                     </p>
                   </div>
                 </div>
@@ -1084,7 +1133,7 @@ async function handleConfirmDelete() {
               <div class="flex items-start gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs leading-relaxed text-amber-800 dark:border-amber-400/35 dark:bg-amber-500/12 dark:text-amber-200">
                 <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0" />
                 <div>
-                  <div class="font-semibold">请立即妥善保存节点密钥（node_secret）</div>
+                  <div class="font-semibold">请立即妥善保存节点密钥</div>
                   <p class="mt-0.5 text-[11px] opacity-95">
                     主站仅加密存储密钥摘要与密文，明文 <code class="font-mono">node_secret</code> <b>仅在本次弹窗展示一次</b>。关闭后若遗失，可通过「轮换密钥」重新签发。
                   </p>
@@ -1111,7 +1160,7 @@ async function handleConfirmDelete() {
 
                 <div>
                   <div class="flex items-center justify-between text-[11px] text-[hsl(var(--muted-foreground))]">
-                    <span>节点 ID（node_id / X-Edge-Node）</span>
+                    <span>节点 ID</span>
                     <button
                       type="button"
                       class="inline-flex items-center gap-1 font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
@@ -1129,7 +1178,7 @@ async function handleConfirmDelete() {
 
                 <div>
                   <div class="flex items-center justify-between text-[11px] text-[hsl(var(--muted-foreground))]">
-                    <span>HMAC 密钥（node_secret）</span>
+                    <span>签名密钥</span>
                     <button
                       type="button"
                       class="inline-flex items-center gap-1 font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
@@ -1160,7 +1209,7 @@ async function handleConfirmDelete() {
               </div>
 
               <div class="space-y-2">
-                <label class="field-label mb-0">旧密钥过渡策略（grace_seconds）</label>
+                <label class="field-label mb-0">旧密钥平滑过渡窗口</label>
                 <div class="grid gap-2 sm:grid-cols-3">
                   <button
                     type="button"
@@ -1204,7 +1253,7 @@ async function handleConfirmDelete() {
                 <div class="space-y-1">
                   <div class="font-semibold">确认吊销并彻底删除节点「{{ props.node.name }}」？</div>
                   <p class="text-[11px] opacity-95">
-                    删除后该节点的 HMAC 凭据将立即吊销，所有来自 <code class="font-mono">{{ props.node.node_id }}</code> 的解析请求都会返回 401，且主站将停止向其推送缓存失效 Webhook。
+                    删除后，此节点的访问凭据将立即失效，无法再获取播放链接或接收缓存失效通知。
                   </p>
                 </div>
               </div>

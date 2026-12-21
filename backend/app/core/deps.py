@@ -10,8 +10,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.errors import forbidden, unauthorized
+from app.core.permissions import DRIVE_ACCOUNT_READ, DRIVE_ACCOUNT_WRITE, TASK_READ, TASK_RUN, TASK_WRITE
 from app.core.security import decode_access_token
-from app.db.session import SessionLocal, get_db, session_scope
+from app.db.session import SessionLocal, get_db
 from app.models.permission import Permission
 from app.models.role import Role
 from app.models.user import User
@@ -23,11 +24,30 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
 oauth2_scheme_optional = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
+class SessionUser:
+    id: int
+    username: str
+    email: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class CurrentUser:
-    user: User
-    roles: list[str]
-    permissions: set[str]
+    user: SessionUser
+    roles: tuple[str, ...]
+    permissions: frozenset[str]
+
+
+# These endpoints return account/task details or schedule work, even for a dry run.
+_ENDPOINT_PERMISSIONS = {
+    ("app.api.routes.drive_accounts", "get_auth_session_status"): DRIVE_ACCOUNT_WRITE,
+    ("app.api.routes.dashboard", "get_capacity_overview"): DRIVE_ACCOUNT_READ,
+    ("app.api.routes.dashboard", "get_drama_overview"): TASK_READ,
+    ("app.api.routes.dl302_settings", "post_dl302_strm_prefix_audit_job"): TASK_RUN,
+    ("app.api.routes.dl302_settings", "post_dl302_strm_migrate_preview_job"): TASK_RUN,
+    ("app.api.routes.dl302_settings", "post_dl302_strm_prefix_audit_job_cancel"): TASK_WRITE,
+    ("app.api.routes.dl302_settings", "post_dl302_strm_migrate_preview_cancel"): TASK_WRITE,
+}
 
 
 def _load_permissions(db: Session, user_id: int) -> tuple[list[str], set[str]]:
@@ -55,42 +75,49 @@ def load_user_roles_permissions(db: Session, user_id: int) -> tuple[list[str], l
     return roles, sorted(permissions)
 
 
+def _authenticate(request: Request, token: str | None, db: Session) -> CurrentUser:
+    if not isinstance(token, str) or not token:
+        raise unauthorized("AUTH_INVALID_TOKEN", "登录已失效")
+    try:
+        payload = decode_access_token(token)
+    except (ValueError, TypeError, OverflowError):
+        raise unauthorized("AUTH_INVALID_TOKEN", "登录已失效") from None
+    sub = payload.get("sub")
+    if (not isinstance(sub, str) or not sub.isascii() or not sub.isdecimal()
+            or len(sub) > 19 or not 0 < int(sub) < 2**63 or type(payload.get("exp")) is not int):
+        raise unauthorized("AUTH_INVALID_TOKEN", "登录已失效")
+
+    # FastAPI caches dependencies per request. Never trust a pre-filled state object
+    # or materialize the password hash and the eager ORM role graph.
+    endpoint = request.scope.get("endpoint")
+    route = (getattr(endpoint, "__module__", ""), getattr(endpoint, "__name__", ""))
+    fields = (User.id, User.username, User.email) if route == ("app.api.routes.auth", "me") else (User.id, User.username)
+    row = db.execute(select(*fields).where(
+        User.id == int(sub), User.is_active.is_(True),
+    )).one_or_none()
+    if row is None:
+        raise unauthorized("AUTH_INVALID_USER", "账号不可用")
+    roles, permissions = _load_permissions(db, row.id)
+    required = _ENDPOINT_PERMISSIONS.get(route)
+    if required and required not in permissions:
+        raise forbidden("AUTH_FORBIDDEN", "权限不足", detail=required)
+    current = CurrentUser(SessionUser(*row), tuple(roles), frozenset(permissions))
+    request.state.current_user = current
+    return current
+
+
 def get_current_user(
     request: Request,
     token: str = Depends(oauth2_scheme),
     db: Session = Depends(get_db),
 ) -> CurrentUser:
-    cached: CurrentUser | None = getattr(request.state, "current_user", None)
-    if cached is not None:
-        return cached
-
-    try:
-        payload = decode_access_token(token)
-    except ValueError:
-        raise unauthorized("AUTH_INVALID_TOKEN", "登录已失效")
-
-    sub = payload.get("sub")
-    if not isinstance(sub, str) or not sub.isdigit():
-        raise unauthorized("AUTH_INVALID_TOKEN", "登录已失效")
-
-    user = db.get(User, int(sub))
-    if user is None or not user.is_active:
-        raise unauthorized("AUTH_INVALID_USER", "账号不可用")
-
-    roles, permissions = _load_permissions(db, user.id)
-    current = CurrentUser(user=user, roles=roles, permissions=permissions)
-    request.state.current_user = current
-    return current
+    return _authenticate(request, token, db)
 
 
 def get_current_user_scoped(
     request: Request,
     token: str | None = Depends(oauth2_scheme_optional),
 ) -> CurrentUser:
-    cached: CurrentUser | None = getattr(request.state, "current_user", None)
-    if cached is not None:
-        return cached
-
     overrides = getattr(getattr(request, "app", None), "dependency_overrides", None) or {}
     override_fn = overrides.get(get_current_user)
     if callable(override_fn):
@@ -109,34 +136,14 @@ def get_current_user_scoped(
         except (TypeError, ValueError) as exc:
             logger.debug("get_current_user_scoped inspect override skipped: %s", exc)
 
-    if not token:
-        raise unauthorized("AUTH_INVALID_TOKEN", "登录已失效")
-
-    try:
-        payload = decode_access_token(token)
-    except ValueError:
-        raise unauthorized("AUTH_INVALID_TOKEN", "登录已失效")
-
-    sub = payload.get("sub")
-    if not isinstance(sub, str) or not sub.isdigit():
-        raise unauthorized("AUTH_INVALID_TOKEN", "登录已失效")
-
     with SessionLocal() as db:
-        user = db.get(User, int(sub))
-        if user is None or not user.is_active:
-            raise unauthorized("AUTH_INVALID_USER", "账号不可用")
-
-        roles, permissions = _load_permissions(db, user.id)
-        db.expunge(user)
-        current = CurrentUser(user=user, roles=roles, permissions=permissions)
-        request.state.current_user = current
-        return current
+        return _authenticate(request, token, db)
 
 
 def require_permissions(*codes: str):
     def _dep(current: CurrentUser = Depends(get_current_user)) -> None:
         missing = [c for c in codes if c not in current.permissions]
-        if missing:
+        if not codes or missing:
             raise forbidden("AUTH_FORBIDDEN", "权限不足", detail=",".join(missing))
 
     return _dep
@@ -145,7 +152,7 @@ def require_permissions(*codes: str):
 def require_permissions_scoped(*codes: str):
     def _dep(current: CurrentUser = Depends(get_current_user_scoped)) -> None:
         missing = [c for c in codes if c not in current.permissions]
-        if missing:
+        if not codes or missing:
             raise forbidden("AUTH_FORBIDDEN", "权限不足", detail=",".join(missing))
 
     return _dep

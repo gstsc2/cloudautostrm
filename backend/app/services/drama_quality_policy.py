@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+from app.services import pro_engine_bridge as _pro
+
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -980,34 +982,13 @@ def compute_wait_deadline(
     wait_cutoff_time: str,
     tz: tzinfo | None = None,
 ) -> datetime:
-    """计算等待高画质截止时刻（UTC）：min(first_seen + wait_max_hours, 当天本地 cutoff)。
-
-    若首见本地时刻已 >= 当天 cutoff（例如 21:00 首见、cutoff=19:30），直接返回 first_seen_utc 立即放行，绝不跨天傻等。
-    """
-    first_utc = _ensure_utc(first_seen_utc)
-    local_tz = tz or resolve_local_timezone()
-    first_local = first_utc.astimezone(local_tz)
-
-    max_deadline: datetime | None = (
-        first_utc + timedelta(hours=int(wait_max_hours)) if int(wait_max_hours or 0) > 0 else None
-    )
-
-    cutoff_text = str(wait_cutoff_time or "").strip()
-    cutoff_utc: datetime | None = None
-    if cutoff_text and _CUTOFF_TIME_RE.match(cutoff_text):
-        hh, mm = (int(x) for x in cutoff_text.split(":", 1))
-        cutoff_local = first_local.replace(hour=hh, minute=mm, second=0, microsecond=0)
-        if first_local >= cutoff_local:
-            return first_utc
-        cutoff_utc = cutoff_local.astimezone(timezone.utc)
-
-    if max_deadline is not None and cutoff_utc is not None:
-        return min(max_deadline, cutoff_utc)
-    if cutoff_utc is not None:
-        return cutoff_utc
-    if max_deadline is not None:
-        return max_deadline
-    return first_utc
+    return _pro.call("quality",
+        "compute_wait_deadline",
+        first_seen_utc,
+        first_seen_utc,
+        wait_max_hours=wait_max_hours,
+        wait_cutoff_time=wait_cutoff_time,
+        tz=tz)
 
 
 def derive_episode_key(
@@ -1233,199 +1214,6 @@ def record_upgraded_episode(
     }
 
 
-def _evaluate_upgrade_decision(
-    *,
-    ep_key: str,
-    quality: MediaQualityInfo,
-    policy: EffectiveQualityPolicy,
-    state: Mapping[str, Any],
-    now: datetime,
-    existing_metas: Sequence[Any],
-    manual_full_upgrade: bool,
-) -> QualityDecision:
-    """v2.59.0 Stage 2: 四道自动洗版安全护栏（Cutoff 封顶 / 单集冷却 / 近期入库窗口 / 防假 4K）。"""
-    targets: list[ReplaceTarget] = []
-    for raw in existing_metas:
-        rt = _coerce_replace_target(raw, ep_key)
-        if rt is not None:
-            targets.append(rt)
-    if not targets:
-        return QualityDecision(
-            action="skip_existing",
-            reason="目标媒体库已存在同集",
-            ep_key=ep_key,
-            quality=quality,
-        )
-
-    best_old = max(
-        targets,
-        key=lambda item: (
-            int(item.resolution_rank),
-            _hdr_tier_value(item.hdr_tag) if policy.hdr_preference == "prefer_hdr_dv" else 0,
-            int(item.size or 0),
-        ),
-    )
-
-    # 护栏 1：Cutoff 封顶（cutoff_rank 先于 is_4k_hdr_upgrade 计算，cutoff < 4K 时严禁越顶再洗 4K HDR）
-    cutoff_rank = QUALITY_LABEL_TO_RANK.get(policy.cutoff_quality, 4)
-    is_4k_hdr_upgrade = bool(
-        cutoff_rank >= 4
-        and policy.hdr_preference == "prefer_hdr_dv"
-        and best_old.resolution_rank == 4
-        and quality.rank == 4
-        and best_old.hdr_tag == "sdr"
-        and quality.hdr_tag in ("hdr", "dv", "hdr_dv")
-    )
-    if best_old.resolution_rank >= cutoff_rank and not is_4k_hdr_upgrade:
-        return QualityDecision(
-            action="skip_existing_quality_ok",
-            reason=f"库内画质已达封顶目标 {policy.cutoff_quality.upper()}（{best_old.quality_label}），无需洗版",
-            ep_key=ep_key,
-            quality=quality,
-        )
-
-    # 护栏 2：单集冷却防互洗
-    upgraded_map = state.get("upgraded_episodes") if isinstance(state.get("upgraded_episodes"), Mapping) else {}
-    prev_up = upgraded_map.get(ep_key) if isinstance(upgraded_map.get(ep_key), Mapping) else None
-    if prev_up is not None and int(policy.upgrade_cooldown_hours or 0) > 0:
-        prev_at = _parse_utc_iso(prev_up.get("at"))
-        if prev_at is not None:
-            elapsed_hours = (now - prev_at).total_seconds() / 3600.0
-            if elapsed_hours < float(policy.upgrade_cooldown_hours):
-                return QualityDecision(
-                    action="skip_existing_quality_ok",
-                    reason=f"同集 {ep_key} 处于 {policy.upgrade_cooldown_hours}h 洗版冷却期内，跳过防互洗",
-                    ep_key=ep_key,
-                    quality=quality,
-                )
-
-    # 护栏 3：近期入库窗口防洗全季老剧（ingested_at 未知时保守跳过）
-    if not manual_full_upgrade:
-        if best_old.ingested_at is None:
-            return QualityDecision(
-                action="skip_existing_quality_ok",
-                reason="库内旧文件入库时间未知，保守跳过自动洗版",
-                ep_key=ep_key,
-                quality=quality,
-            )
-        age_days = (now - best_old.ingested_at).total_seconds() / 86400.0
-        if age_days > float(policy.upgrade_recent_days):
-            return QualityDecision(
-                action="skip_existing_quality_ok",
-                reason=f"库内旧文件入库已超 {policy.upgrade_recent_days} 天（{age_days:.1f} 天），跳过自动洗版",
-                ep_key=ep_key,
-                quality=quality,
-            )
-
-    # 护栏 4：防假 4K 与保护 TMDB 无分辨率标签旧文件（best_old.resolution_rank == 1）
-    old_size = int(best_old.size) if (best_old.size is not None and int(best_old.size) > 0) else 0
-    if best_old.resolution_rank == 1:
-        if quality.rank <= 2:
-            return QualityDecision(
-                action="skip_existing_quality_ok",
-                reason=f"库内旧文件无分辨率标签（unknown），禁止用 {quality.label} 洗版以防降质",
-                ep_key=ep_key,
-                quality=quality,
-            )
-        if old_size <= 0:
-            return QualityDecision(
-                action="skip_existing_quality_ok",
-                reason="库内旧文件画质与体积均未知，保守跳过自动洗版以防反洗高码率原片",
-                ep_key=ep_key,
-                quality=quality,
-            )
-        if policy.upgrade_min_bytes_4k_mb is not None and int(policy.upgrade_min_bytes_4k_mb) > 0:
-            unknown_4k_guard_mb = int(policy.upgrade_min_bytes_4k_mb)
-        else:
-            unknown_4k_guard_mb = 5000 if policy.profile == "movie" else 1500
-        if old_size >= unknown_4k_guard_mb * 1024 * 1024 and quality.rank < 4:
-            old_mb = old_size / (1024 * 1024)
-            return QualityDecision(
-                action="skip_existing_quality_ok",
-                reason=(
-                    f"库内无分辨率标签旧文件体积已达 {old_mb:.0f} MiB（>= 4K 保护下限 {unknown_4k_guard_mb} MiB），"
-                    f"禁止被 {quality.label} 反洗"
-                ),
-                ep_key=ep_key,
-                quality=quality,
-            )
-
-    is_rank_upgrade = quality.rank >= 2 and quality.rank > best_old.resolution_rank
-    if not (is_rank_upgrade or is_4k_hdr_upgrade):
-        return QualityDecision(
-            action="skip_existing_quality_ok",
-            reason=f"候选画质（{quality.label}）未严格高于库内版本（{best_old.quality_label}），无需洗版",
-            ep_key=ep_key,
-            quality=quality,
-        )
-
-    if quality.file_size is None or quality.file_size <= 0:
-        return QualityDecision(
-            action="skip_existing_quality_ok",
-            reason="候选文件体积未知，无法通过防假 4K 体积护栏，保守跳过自动洗版",
-            ep_key=ep_key,
-            quality=quality,
-        )
-
-    if quality.rank >= 4:
-        min_mb = (
-            int(policy.upgrade_min_bytes_4k_mb)
-            if policy.upgrade_min_bytes_4k_mb is not None
-            else int(policy.upgrade_min_bytes_mb or 0)
-        )
-    elif quality.rank == 3:
-        min_mb = (
-            int(policy.upgrade_min_bytes_1080p_mb)
-            if policy.upgrade_min_bytes_1080p_mb is not None
-            else int(policy.upgrade_min_bytes_mb or 0)
-        )
-    else:
-        min_mb = 0
-
-    if min_mb > 0 and quality.file_size < min_mb * 1024 * 1024:
-        cand_mb = quality.file_size / (1024 * 1024)
-        return QualityDecision(
-            action="skip_existing_quality_ok",
-            reason=f"拦截疑似假 {quality.label}：候选体积 {cand_mb:.0f} MiB 低于下限 {min_mb} MiB",
-            ep_key=ep_key,
-            quality=quality,
-        )
-
-    if is_4k_hdr_upgrade:
-        if old_size > 0 and quality.file_size < old_size:
-            return QualityDecision(
-                action="skip_existing_quality_ok",
-                reason=f"同 4K 档 HDR/DV 升级体积缩水（新 {quality.file_size} < 旧 {old_size}），拦截洗版",
-                ep_key=ep_key,
-                quality=quality,
-            )
-    elif old_size > 0:
-        min_required = int(old_size * float(policy.upgrade_min_size_ratio))
-        if quality.file_size < min_required:
-            cand_mb = quality.file_size / (1024 * 1024)
-            old_mb = old_size / (1024 * 1024)
-            return QualityDecision(
-                action="skip_existing_quality_ok",
-                reason=(
-                    f"拦截疑似假 {quality.label}：新体积 {cand_mb:.0f} MiB "
-                    f"小于旧版 {old_mb:.0f} MiB × {policy.upgrade_min_size_ratio}"
-                ),
-                ep_key=ep_key,
-                quality=quality,
-            )
-
-    upgrade_desc = (
-        f"4K SDR → 4K {quality.hdr_tag.upper()}"
-        if is_4k_hdr_upgrade
-        else f"{best_old.quality_label} → {quality.label}"
-    )
-    return QualityDecision(
-        action="upgrade_replace",
-        reason=f"满足自动洗版条件（{upgrade_desc}）",
-        ep_key=ep_key,
-        quality=quality,
-        replace_target=best_old,
-    )
 
 
 def evaluate_episode_quality_decision(
@@ -1484,138 +1272,16 @@ def evaluate_episode_quality_decision(
                 quality=q,
             )
 
-    has_existing = bool(existing_in_library) or bool(existing_metas)
-    if has_existing and existing_metas:
-        from app.services.drama_progress_index import filter_same_variant_replace_targets
-        same_variant_metas = filter_same_variant_replace_targets(filename, existing_metas)
-        if not same_variant_metas:
-            has_existing = False
-            existing_metas = ()
-        else:
-            existing_metas = same_variant_metas
-    if has_existing:
-        if policy.enabled and policy.mode in ("upgrade", "wait_then_upgrade") and existing_metas:
-            return _evaluate_upgrade_decision(
-                ep_key=key, quality=q, policy=policy, state=state, now=now,
-                existing_metas=existing_metas, manual_full_upgrade=bool(manual_full_upgrade),
-            )
+    advanced = _pro.call("quality", "decide_episode", None, filename, file_size=file_size,
+                         policy=policy, quality_state=state, now_utc=now, existing_in_library=existing_in_library,
+                         existing_metas=existing_metas, manual_full_upgrade=manual_full_upgrade,
+                         force_bypass_quality_wait=force_bypass_quality_wait, ep_key=key, media_type=media_type,
+                         taskname=taskname, parent_path=parent_path, context_hint=context_hint, mutate_state=mutate_state, tz=local_tz)
+    if advanced is not None:
+        return advanced
+    if existing_in_library or existing_metas:
         return QualityDecision(action="skip_existing", reason="目标媒体库已存在同集", ep_key=key, quality=q)
-
-    if force_bypass_quality_wait:
-        if mutate_state:
-            pending_map.pop(key, None)
-        return QualityDecision(
-            action="save",
-            reason="已手动跳过等待窗口立刻转存",
-            ep_key=key,
-            quality=q,
-        )
-
-    wait_active = policy.enabled and policy.mode in ("wait_quality", "wait_then_upgrade")
-    if not wait_active:
-        return QualityDecision(action="save", reason="", ep_key=key, quality=q)
-
-    target_rank = QUALITY_LABEL_TO_RANK.get(policy.target_quality, 4)
-    if q.rank >= target_rank:
-        if mutate_state:
-            pending_map.pop(key, None)
-            state["miss_high_streak"] = 0
-        return QualityDecision(
-            action="save",
-            reason=f"画质达标（{q.label} >= {policy.target_quality.upper()}）",
-            ep_key=key,
-            quality=q,
-        )
-
-    # v2.61.1 FB-1a: 仅等待窗口内、无库内旧文件且文件名/父目录/上下文均无画质标识（unknown）时，启用保守单集体积直放兜底
-    if q.label == "unknown" and q.file_size is not None and q.file_size > 0:
-        threshold_mb = 0
-        target_tag = policy.target_quality.upper()
-        if target_rank >= 4:
-            if policy.profile == "movie":
-                base_4k_mb = int(policy.upgrade_min_bytes_4k_mb) if (policy.upgrade_min_bytes_4k_mb and int(policy.upgrade_min_bytes_4k_mb) > 0) else 4096
-                threshold_mb = max(8192, 2 * base_4k_mb)
-            else:
-                base_4k_mb = int(policy.upgrade_min_bytes_4k_mb) if (policy.upgrade_min_bytes_4k_mb and int(policy.upgrade_min_bytes_4k_mb) > 0) else 800
-                threshold_mb = max(2048, 2 * base_4k_mb)
-            target_tag = "4K"
-        elif target_rank == 3:
-            threshold_mb = 2560 if policy.profile == "movie" else 800
-            target_tag = "1080p"
-
-        if threshold_mb > 0 and q.file_size >= threshold_mb * 1024 * 1024:
-            if mutate_state:
-                pending_map.pop(key, None)
-                state["miss_high_streak"] = 0
-            size_gib = q.file_size / (1024**3)
-            thresh_gib = threshold_mb / 1024.0
-            q_fallback = MediaQualityInfo(
-                rank=q.rank,
-                label=q.label,
-                has_hdr=q.has_hdr,
-                has_dv=q.has_dv,
-                is_dv_only=q.is_dv_only,
-                hdr_tag=q.hdr_tag,
-                is_cam_ts=q.is_cam_ts,
-                cam_matched=q.cam_matched,
-                file_size=q.file_size,
-                quality_source="size_fallback",
-            )
-            return QualityDecision(
-                action="save",
-                reason=f"文件名与目录均未标注画质，但单集体积 {size_gib:.2f} GiB >= {thresh_gib:.1f} GiB {target_tag} 兜底阈值，按达标直接放行",
-                ep_key=key,
-                quality=q_fallback,
-            )
-
-    existing_pending = pending_map.get(key) if isinstance(pending_map.get(key), Mapping) else None
-    first_seen = _parse_utc_iso(existing_pending.get("first_seen_at")) if existing_pending else None
-    if first_seen is None:
-        first_seen = now
-
-    deadline_utc = compute_wait_deadline(
-        first_seen,
-        wait_max_hours=policy.wait_max_hours,
-        wait_cutoff_time=policy.wait_cutoff_time,
-        tz=local_tz,
-    )
-    deadline_iso = _to_utc_iso(deadline_utc)
-    local_hhmm = deadline_utc.astimezone(local_tz).strftime("%H:%M")
-
-    if now < deadline_utc:
-        if mutate_state:
-            prev_rank = QUALITY_LABEL_TO_RANK.get(str((existing_pending or {}).get("best_seen_quality") or "").lower(), -1)
-            prev_size = int((existing_pending or {}).get("best_seen_size") or 0)
-            use_new = (existing_pending is None) or (q.rank > prev_rank) or (q.rank == prev_rank and (q.file_size or 0) > prev_size)
-            pending_map[key] = {
-                "first_seen_at": _to_utc_iso(first_seen),
-                "wait_deadline": deadline_iso,
-                "best_seen_quality": q.label if use_new else str((existing_pending or {}).get("best_seen_quality") or q.label),
-                "best_seen_size": int(q.file_size or 0) if use_new else prev_size,
-                "best_seen_name": str(filename or "") if use_new else str((existing_pending or {}).get("best_seen_name") or filename or ""),
-            }
-        return QualityDecision(
-            action="wait_higher_quality",
-            reason=f"等待高画质（目标 {policy.target_quality.upper()}，当前 {q.label}，最晚 {local_hhmm} 兜底）",
-            ep_key=key,
-            quality=q,
-            wait_deadline=deadline_iso,
-        )
-
-    # 已到截止时刻或首见已晚于当日黄金截止时刻 -> 兜底放行
-    if mutate_state:
-        pending_map.pop(key, None)
-        streak = int(state.get("miss_high_streak") or 0) + 1
-        state["miss_high_streak"] = streak
-        if streak >= 3:
-            state["high_quality_unavailable_hint"] = True
-    return QualityDecision(
-        action="save_wait_fallback",
-        reason=f"等待高画质已到截止时刻（{local_hhmm}），兜底转存当前可用版本（{q.label}）",
-        ep_key=key,
-        quality=q,
-        wait_deadline=deadline_iso,
-    )
+    return QualityDecision(action="save", reason="", ep_key=key, quality=q)
 
 
 __all__ = [

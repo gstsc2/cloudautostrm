@@ -27,6 +27,16 @@ def _resolve_log_level() -> str:
     return "INFO"
 
 
+class _ConsoleMaskingFormatter(logging.Formatter):
+    """Phase 4-3 (E-02): 控制台 stdout 日志输出统一脱敏凭据与私网地址，防止凭据落入容器标准输出。"""
+
+    def format(self, record: logging.LogRecord) -> str:
+        rendered = super().format(record)
+        from app.core.net_safety import scrub_sensitive_text
+
+        return scrub_sensitive_text(rendered, max_len=max(len(rendered) * 2, 4096))
+
+
 def setup_logging(*, force: bool = False) -> None:
     global _configured
     if _configured and not force:
@@ -39,6 +49,7 @@ def setup_logging(*, force: bool = False) -> None:
         "disable_existing_loggers": False,
         "formatters": {
             "default": {
+                "()": "app.core.logging._ConsoleMaskingFormatter",
                 "format": "%(asctime)s %(levelname)-5s [%(name)s] %(message)s",
                 "datefmt": "%Y-%m-%d %H:%M:%S",
             }

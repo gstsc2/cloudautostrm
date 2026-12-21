@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import posixpath
 import secrets
-import shutil
+import tempfile
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,12 +22,20 @@ from sqlalchemy.orm import Session
 from treelib import Tree
 
 from app.core.errors import ApiError, bad_request
+from app.core.path_utils import (
+    _checked_media_path, ensure_local_sync_root, is_media_staging_name, matches_media_identity, media_identity,
+    media_output, verify_published_media,
+)
 from app.db.session import SessionLocal
 from app.extensions.runtime.execution_log import ExecutionLog
+from app.extensions.runtime import sync_openlist_target_guard as scan_guard
+from app.extensions.runtime import sync_openlist_delete_guard as delete_guard
+from app.extensions.runtime.sync_target_paths import destination_key, native_sync_plan, reserve_destination
 from app.extensions.runtime.plugin_hooks import PluginHookRunner
-from app.extensions.runtime.sync_executor_dl302 import Dl302SyncExecutor
+from app.extensions.runtime.sync_executor_dl302 import Dl302SyncExecutor, apply_fake_ext, match_only_paths
 from app.extensions.runtime.sync_plugin_loader import sync_sync_plugin_definitions
 from app.extensions.runtime.sync_plugin_registry import SyncPluginRegistry
+from app.services.sync_plugin_legacy_migration import disabled_media_kinds, sync_task_addition
 from app.models.sync_execution import SyncExecution
 from app.models.sync_execution_file import SyncExecutionFile
 from app.models.sync_file_snapshot import SyncFileSnapshot
@@ -34,7 +44,6 @@ from app.models.sync_task_lock import SyncTaskLock
 from app.services import audit
 from app.services.account_write_coordinator import (
     acquire_account_write,
-    mark_account_write_epoch,
     normalize_account_key,
 )
 from app.services.notifications.sync_notify import send_sync_execution_notification
@@ -110,6 +119,7 @@ from app.services.transfer_pipeline_common import (
     SyncCancelChecker as _CancelChecker,
     SyncCancelled,
     read_with_short_session,
+    verify_copy_size,
     write_sync_logs_v2_safe,
     write_with_short_session,
 )
@@ -168,13 +178,10 @@ def _local_sync_root() -> Path:
 
 def _resolve_local_path(base: Path, rel: str) -> Path:
     rel = _norm_rel(rel)
-    full = (base / rel).resolve()
-    base_resolved = base.resolve()
     try:
-        full.relative_to(base_resolved)
-    except Exception:
-        raise bad_request("SYNC_LOCAL_PATH_FORBIDDEN", "本地路径不允许")
-    return full
+        return _checked_media_path(base / rel, stop_at=base)
+    except PermissionError as exc:
+        raise bad_request("SYNC_LOCAL_PATH_FORBIDDEN", "本地路径不允许或经过符号链接") from exc
 
 
 def _same_meta(a: FileMeta | None, b: FileMeta | None) -> bool:
@@ -187,9 +194,26 @@ def _same_meta(a: FileMeta | None, b: FileMeta | None) -> bool:
     return int(a.size) == int(b.size) and int(a.modified_at) == int(b.modified_at)
 
 
-def _tmp_name(name: str) -> str:
-    token = secrets.token_hex(4)
-    return f".{str(name)}.sync_tmp_{token}"
+class _UploadReader:
+    """Count and optionally hash exactly the bytes consumed by the provider."""
+    def __init__(self, stream, on_chunk, *, bind):
+        self.stream = stream
+        self.on_chunk = on_chunk
+        self.digest = hashlib.sha256() if bind else None
+        self.count = 0
+
+    def read(self, n=-1):
+        chunk = self.stream.read(n)
+        if chunk:
+            self.count += len(chunk)
+            if self.digest is not None:
+                self.digest.update(chunk)
+            if self.on_chunk:
+                self.on_chunk(len(chunk))
+        return chunk
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
 
 
 def _conflict_path(rel: str, ts: str) -> str:
@@ -232,6 +256,10 @@ class SyncExecutor:
         audit_enabled: bool = True,
     ) -> SyncExecution:
         """运行同步任务入口：统一在成功/异常出口写入运行审计。"""
+        if not bool((strategy_override or {}).get("dry_run")):
+            from app.services.backup_restore_parts.generational_state import assert_external_writes_enabled
+
+            assert_external_writes_enabled("跨盘同步")
         try:
             execution = self._run_sync_task_body(
                 task, log=log, strategy_override=strategy_override
@@ -339,13 +367,14 @@ class SyncExecutor:
 
         source = Endpoint(type=str(task.source_type or "").strip(), path=str(task.source_path or "").strip())
         target = Endpoint(type=str(task.target_type or "").strip(), path=str(task.target_path or "").strip())
+        strategy = self._load_strategy(task, override=strategy_override)
         if "netdisk" in {source.type, target.type}:
-            return Dl302SyncExecutor(self.db).run_sync_task(task, log=log, strategy_override=strategy_override)
+            with native_sync_plan(getattr(task, "source_account_id", None), strategy.fake_ext):
+                return Dl302SyncExecutor(self.db).run_sync_task(task, log=log, strategy_override=strategy_override)
         mode = str(getattr(task, "mode", "") or "one_way").strip() or "one_way"
         if source.type == "openlist" or target.type == "openlist":
             self._get_openlist_client()
 
-        strategy = self._load_strategy(task, override=strategy_override)
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 "sync start sync_task_id=%s mode=%s source=%s:%s target=%s:%s strategy=%s override=%s",
@@ -443,41 +472,11 @@ class SyncExecutor:
             log.section("扫描文件")
             persist_execution_state(stats_payload=initial_stats)
 
-            if target.type == "openlist":
-                try:
-                    client = self._get_openlist_client()
-                    log.line(f"确保目标目录存在: {_join_openlist(target.path, '')}")
-                    with acquire_account_write(
-                        normalize_account_key("openlist"),
-                        paths=[_join_openlist(target.path, "") or "/"],
-                        owner="sync_task",
-                        wait_seconds=120.0,
-                    ):
-                        self._ensure_openlist_abs_dir(client, target.path, log=log)
-                    persist_execution_state(stats_payload=initial_stats)
-                except Exception as e:
-                    log.line(f"目标目录创建失败: type=openlist path={target.path} err={str(e).strip() or type(e).__name__}")
-                    persist_execution_state(stats_payload=initial_stats)
-            if mode == "two_way" and source.type == "openlist":
-                try:
-                    client = self._get_openlist_client()
-                    log.line(f"确保源目录存在: {_join_openlist(source.path, '')}")
-                    with acquire_account_write(
-                        normalize_account_key("openlist"),
-                        paths=[_join_openlist(source.path, "") or "/"],
-                        owner="sync_task",
-                        wait_seconds=120.0,
-                    ):
-                        self._ensure_openlist_abs_dir(client, source.path, log=log)
-                    persist_execution_state(stats_payload=initial_stats)
-                except Exception as e:
-                    log.line(f"源目录创建失败: type=openlist path={source.path} err={str(e).strip() or type(e).__name__}")
-                    persist_execution_state(stats_payload=initial_stats)
-
             try:
                 log.line(f"扫描源端: type={source.type} path={source.path}")
                 persist_execution_state(stats_payload=initial_stats)
-                source_map = self._scan_endpoint(source, strategy=strategy, cancel_checker=cancel_checker)
+                source_map = self._scan_endpoint(source, strategy=strategy, cancel_checker=cancel_checker, require_existing=True)
+                delete_guard.check_scan(source, source_map, strategy, two_way=mode == "two_way")
             except Exception as e:
                 log.line(f"扫描源端失败: type={source.type} path={source.path} err={str(e).strip() or type(e).__name__}")
                 persist_execution_state(stats_payload=initial_stats)
@@ -485,7 +484,12 @@ class SyncExecutor:
             try:
                 log.line(f"扫描目标端: type={target.type} path={target.path}")
                 persist_execution_state(stats_payload=initial_stats)
-                target_map = self._scan_endpoint(target, strategy=strategy, cancel_checker=cancel_checker)
+                repair = scan_guard.TargetRepair(target.path) if mode == "one_way" else None
+                target_map = self._scan_endpoint(target, strategy=strategy, cancel_checker=cancel_checker,
+                                                 repair=repair, require_existing=mode == "two_way")
+                if repair and repair.created:
+                    strategy = repair.strategy_for_run(strategy)
+                    log.line("已补建 OpenList 目标目录。为保护已有文件，本轮已暂停覆盖、镜像删除和删除源文件。")
             except Exception as e:
                 log.line(f"扫描目标端失败: type={target.type} path={target.path} err={str(e).strip() or type(e).__name__}")
                 persist_execution_state(stats_payload=initial_stats)
@@ -511,25 +515,6 @@ class SyncExecutor:
 
             log.line(f"动作数: {len(actions)}")
             persist_execution_state(stats_payload=initial_stats)
-            for a in actions:
-                try:
-                    if str(a.get("kind") or "") != "copy":
-                        continue
-                    src_ep = a.get("src")
-                    if not isinstance(src_ep, Endpoint):
-                        continue
-                    src_rel = _norm_rel(str(a.get("src_rel") or ""))
-                    meta = None
-                    if src_ep == source:
-                        meta = source_map.get(src_rel)
-                    elif src_ep == target:
-                        meta = target_map.get(src_rel)
-                    if meta is None or meta.is_dir:
-                        continue
-                    a["_size"] = int(meta.size)
-                except Exception as sz_exc:
-                    logger.debug("resolve action size skipped: %s", sz_exc)
-                    continue
             if logger.isEnabledFor(logging.DEBUG):
                 head = []
                 for a in actions[:10]:
@@ -575,10 +560,11 @@ class SyncExecutor:
                 for rel, meta in source_map.items():
                     if meta.is_dir:
                         continue
-                    p = display_path(target, rel)
+                    dst_rel = apply_fake_ext(rel, strategy.fake_ext)
+                    p = display_path(target, dst_rel)
                     if not p:
                         continue
-                    tmeta = target_map.get(rel)
+                    tmeta = target_map.get(dst_rel)
                     status = "pending"
                     message = None
                     if tmeta is not None and not tmeta.is_dir:
@@ -591,11 +577,11 @@ class SyncExecutor:
                     file_rows[p] = {"action": "copy", "size": int(meta.size), "status": status, "message": message}
 
                 if strategy.one_way_delete_extras:
-                    for rel, meta in target_map.items():
-                        if meta.is_dir:
+                    for action in actions:
+                        if action["kind"] != "delete":
                             continue
-                        if rel in source_map:
-                            continue
+                        rel = action["dst_rel"]
+                        meta = target_map[rel]
                         p = display_path(target, rel)
                         if not p:
                             continue
@@ -745,15 +731,25 @@ class SyncExecutor:
                 cancel_checker=cancel_checker,
             )
 
+            if stats.get("failed_files"):
+                raise RuntimeError("同步存在未确认的文件操作，已保留原快照，请核对")
             if mode == "two_way":
                 log.set_stage("rescan")
                 log.section("刷新快照")
                 cancel_checker.raise_if_cancelled()
-                source_map = self._scan_endpoint(source, strategy=strategy, cancel_checker=cancel_checker)
-                target_map = self._scan_endpoint(target, strategy=strategy, cancel_checker=cancel_checker)
+                source_map = self._scan_endpoint(source, strategy=strategy, cancel_checker=cancel_checker, require_existing=True)
+                target_map = self._scan_endpoint(target, strategy=strategy, cancel_checker=cancel_checker, require_existing=True)
+                delete_guard.check_scan(source, source_map, strategy, two_way=True)
+                delete_guard.check_scan(target, target_map, strategy, two_way=True)
+            elif strategy.delete_source_after_sync and actions:
+                # 删源判重必须使用复制后的真实目标，不能保存复制前的空列表。
+                target_map = self._scan_endpoint(target, strategy=strategy, cancel_checker=cancel_checker, require_existing=True)
+                delete_guard.check_scan(target, target_map, strategy)
 
             self._persist_snapshots(int(task.id), source_map, target_map)
 
+            addition = sync_task_addition(getattr(task, "addition_json", None))
+            skip_media_kinds = disabled_media_kinds(addition)
             copied_files = int(stats.get("copied_files") or 0)
             if copied_files <= 0:
                 log.set_stage("sync_plugin_run")
@@ -767,16 +763,6 @@ class SyncExecutor:
 
                     plugins = self._write_with_session(_load_plugins)
                     if plugins:
-                        addition = {}
-                        raw_addition = getattr(task, "addition_json", None)
-                        if raw_addition:
-                            try:
-                                parsed = json.loads(raw_addition)
-                            except Exception:
-                                parsed = None
-                            if isinstance(parsed, dict):
-                                addition = parsed
-
                         sync_task_data: dict[str, Any] = {
                             "uid": str(getattr(task, "uid", "") or ""),
                             "name": str(getattr(task, "name", "") or ""),
@@ -863,6 +849,7 @@ class SyncExecutor:
             try:
                 self._trigger_post_sync_ingest(
                     target=target,
+                    skip_media_kinds=skip_media_kinds,
                     actions=actions,
                     stats=stats,
                     log=log,
@@ -959,6 +946,7 @@ class SyncExecutor:
         self,
         *,
         target: Endpoint,
+        skip_media_kinds: frozenset[str] = frozenset(),
         actions: list[dict[str, Any]],
         stats: dict[str, Any],
         log: ExecutionLog,
@@ -1015,6 +1003,7 @@ class SyncExecutor:
                     changed_paths=changed_paths[:500],
                     removed_paths=removed_paths[:500],
                     trigger="sync_executor_local" if is_local else "sync_executor_openlist",
+                    skip_media_kinds=skip_media_kinds,
                     want_strm=False,
                     want_sidecar=False,
                     want_nfo=bool(is_local and changed_paths),
@@ -1048,7 +1037,7 @@ class SyncExecutor:
             base = {**base, **override}
 
         def _b(name: str, default: bool) -> bool:
-            return bool(base.get(name, default))
+            return base.get(name, default) is True
 
         def _i(name: str, default: int, lo: int, hi: int) -> int:
             v = base.get(name, default)
@@ -1091,7 +1080,8 @@ class SyncExecutor:
             only_paths=only_paths,
         )
 
-    def _scan_endpoint(self, endpoint: Endpoint, *, strategy: Strategy, cancel_checker: _CancelChecker | None = None) -> dict[str, FileMeta]:
+    def _scan_endpoint(self, endpoint: Endpoint, *, strategy: Strategy, cancel_checker: _CancelChecker | None = None,
+                       repair: scan_guard.TargetRepair | None = None, require_existing: bool = False) -> dict[str, FileMeta]:
         if cancel_checker is not None:
             cancel_checker.raise_if_cancelled()
         if endpoint.type == "openlist":
@@ -1101,13 +1091,18 @@ class SyncExecutor:
                 endpoint.path,
                 refresh=strategy.force_refresh,
                 interval=strategy.request_interval_seconds,
+                repair=repair,
                 cancel_checker=cancel_checker,
             )
         if endpoint.type == "local":
             root = _local_sync_root()
-            root.mkdir(parents=True, exist_ok=True)
+            if require_existing:
+                if not _resolve_local_path(root, "").is_dir():
+                    raise bad_request("SYNC_LOCAL_PATH_INVALID", "本地同步目录不存在")
+            else:
+                ensure_local_sync_root(root)
             base = _resolve_local_path(root, endpoint.path)
-            return self._scan_local(base, cancel_checker=cancel_checker)
+            return self._scan_local(base, cancel_checker=cancel_checker, require_existing=require_existing)
         raise bad_request("SYNC_ENDPOINT_INVALID", "无效的同步端点类型")
 
     def _scan_openlist(
@@ -1118,10 +1113,9 @@ class SyncExecutor:
         refresh: bool,
         interval: float,
         cancel_checker: _CancelChecker | None,
+        repair: scan_guard.TargetRepair | None = None,
     ) -> dict[str, FileMeta]:
-        root_path = str(root_path or "").strip() or "/"
-        root_path = "/" + root_path.lstrip("/")
-        root_path = posixpath.normpath(root_path)
+        root_path = scan_guard.checked_path(root_path)
 
         out: dict[str, FileMeta] = {"": FileMeta(is_dir=True, size=0, modified_at=0.0)}
         stack: list[tuple[str, str]] = [(root_path, "")]
@@ -1137,22 +1131,13 @@ class SyncExecutor:
                     cancel_checker.raise_if_cancelled()
                 if interval > 0:
                     time.sleep(interval)
-                try:
-                    resp = client.fs_list(abs_dir, refresh=refresh, page=page, per_page=per_page)
-                except Exception as exc:
-                    api_code = getattr(exc, "api_code", None)
-                    api_message = str(getattr(exc, "api_message", "") or "").strip()
-                    text = (api_message or str(exc) or "").lower()
-                    if str(api_code) in {"404", "500"} and ("object not found" in text or "failed get dir" in text):
-                        raise bad_request("SYNC_OPENLIST_DIR_NOT_FOUND", f"OpenList 目录不存在: {abs_dir}") from exc
-                    raise
-                data = resp.get("data") if isinstance(resp, dict) else None
-                content = []
-                if isinstance(data, dict):
-                    content = data.get("content") or data.get("items") or []
-                    total = data.get("total") if total is None else total
-                if not isinstance(content, list):
-                    content = []
+                content, reported = scan_guard.read_page(
+                    client, abs_dir, page=page, per_page=per_page, refresh=refresh,
+                    repair=repair if not rel_dir else None, cancel_checker=cancel_checker,
+                )
+                if page > 1 and total != reported:
+                    raise RuntimeError("OpenList 扫描期间目录内容变动")
+                total = reported
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.debug(
                         "sync scan(openlist) dir=%s rel=%s page=%s per_page=%s refresh=%s items=%s total=%s",
@@ -1165,10 +1150,8 @@ class SyncExecutor:
                         total,
                     )
                 for item in content:
-                    if not isinstance(item, dict):
-                        continue
-                    name = str(item.get("name") or "").strip()
-                    if not name:
+                    name = item["name"]
+                    if is_media_staging_name(name):
                         continue
                     is_dir = bool(item.get("is_dir") or item.get("isDir") or False)
                     size = int(item.get("size") or 0)
@@ -1182,47 +1165,39 @@ class SyncExecutor:
                         or item.get("createdAt")
                     )
                     rel = _norm_rel(posixpath.join(rel_dir, name))
+                    if rel in out:
+                        raise RuntimeError("OpenList 目录返回重复条目")
                     out[rel] = FileMeta(is_dir=is_dir, size=size, modified_at=modified_at)
                     if is_dir:
                         stack.append((_join_openlist(abs_dir, name), rel))
-                if total is None:
-                    break
-                try:
-                    if page * per_page >= int(total):
-                        break
-                except Exception as page_exc:
-                    logger.debug("openlist list page total check stopped: %s", page_exc)
+                if len(content) < per_page or (total is not None and page * per_page >= total):
                     break
                 page += 1
         return out
 
-    def _scan_local(self, base: Path, *, cancel_checker: _CancelChecker | None) -> dict[str, FileMeta]:
-        if not base.exists():
+    def _scan_local(self, base: Path, *, cancel_checker: _CancelChecker | None, require_existing: bool = False) -> dict[str, FileMeta]:
+        if not require_existing and not base.exists():
             return {"": FileMeta(is_dir=True, size=0, modified_at=0.0)}
         if not base.is_dir():
             raise bad_request("SYNC_LOCAL_PATH_INVALID", "本地路径必须是目录")
         out: dict[str, FileMeta] = {"": FileMeta(is_dir=True, size=0, modified_at=base.stat().st_mtime)}
-        for root, dirs, files in os.walk(base):
+        for root, dirs, files in os.walk(base, onerror=scan_guard.raise_walk_error):
             if cancel_checker is not None:
                 cancel_checker.raise_if_cancelled()
             root_p = Path(root)
             rel_root = _norm_rel(root_p.relative_to(base).as_posix())
+            dirs[:] = [d for d in dirs if not is_media_staging_name(d)]
             for d in dirs:
                 p = root_p / d
                 rel = _norm_rel(posixpath.join(rel_root, d))
-                try:
-                    st = p.stat()
-                    out[rel] = FileMeta(is_dir=True, size=0, modified_at=st.st_mtime)
-                except Exception:
-                    out[rel] = FileMeta(is_dir=True, size=0, modified_at=0.0)
+                out[rel] = FileMeta(is_dir=True, size=0, modified_at=p.stat().st_mtime)
             for f in files:
+                if is_media_staging_name(f):
+                    continue
                 p = root_p / f
                 rel = _norm_rel(posixpath.join(rel_root, f))
-                try:
-                    st = p.stat()
-                    out[rel] = FileMeta(is_dir=False, size=int(st.st_size), modified_at=float(st.st_mtime))
-                except Exception:
-                    out[rel] = FileMeta(is_dir=False, size=0, modified_at=0.0)
+                st = p.stat()
+                out[rel] = FileMeta(is_dir=False, size=int(st.st_size), modified_at=float(st.st_mtime))
         return out
 
     def _load_baseline(self, sync_task_id: int) -> tuple[dict[str, FileMeta], dict[str, FileMeta]]:
@@ -1260,9 +1235,19 @@ class SyncExecutor:
         if mode not in ("one_way", "two_way"):
             raise bad_request("SYNC_MODE_INVALID", "无效的同步模式")
 
+        delete_guard.check_roots(source, target, _local_sync_root())
+        delete_guard.check_scan(source, source_map, strategy, two_way=mode == "two_way")
         if mode == "one_way":
-            return self._build_one_way_actions(source, target, strategy, source_map, target_map)
-        return self._build_two_way_actions(sync_task_id, source, target, source_map, target_map)
+            actions = self._build_one_way_actions(source, target, strategy, source_map, target_map)
+            delete_guard.check_actions(source, target, actions, source_map)
+            return actions
+        delete_guard.check_scan(target, target_map, strategy, two_way=True)
+        actions = self._build_two_way_actions(sync_task_id, source, target, source_map, target_map)
+        for action in actions:
+            if action["kind"] == "copy":
+                entries = source_map if action["src"] == source else target_map
+                action["_size"] = entries[action["src_rel"]].size
+        return actions
 
     def _build_one_way_actions(
         self,
@@ -1272,51 +1257,33 @@ class SyncExecutor:
         source_map: dict[str, FileMeta],
         target_map: dict[str, FileMeta],
     ) -> list[dict[str, Any]]:
-        from app.extensions.runtime.sync_executor_dl302 import apply_fake_ext, match_only_paths
-
         actions: list[dict[str, Any]] = []
         only_paths = tuple(getattr(strategy, "only_paths", ()) or ())
         fake_ext = str(getattr(strategy, "fake_ext", "") or "")
+        local = target.type == "local"
+        expected: set[str] = set()
         for rel, meta in source_map.items():
+            dst_rel = rel if meta.is_dir else apply_fake_ext(rel, fake_ext)
+            reserve_destination(expected, dst_rel, local=local)
             if meta.is_dir:
                 continue
-            dst_rel = apply_fake_ext(rel, fake_ext) if fake_ext else rel
             if only_paths and not match_only_paths(rel, _join_openlist(target.path, dst_rel), only_paths):
                 continue
             tmeta = target_map.get(dst_rel)
-            if tmeta is None or tmeta.is_dir:
-                actions.append(
-                    {
-                        "kind": "copy",
-                        "src": source,
-                        "dst": target,
-                        "src_rel": rel,
-                        "dst_rel": dst_rel,
-                        "dst_exists": False,
-                        "one_way": True,
-                    }
-                )
+            exists = tmeta is not None and not tmeta.is_dir
+            if exists and not only_paths and (not strategy.overwrite or _same_meta(meta, tmeta)):
                 continue
-            if not strategy.overwrite and not only_paths:
-                continue
-            if only_paths or not _same_meta(meta, tmeta):
-                actions.append(
-                    {
-                        "kind": "copy",
-                        "src": source,
-                        "dst": target,
-                        "src_rel": rel,
-                        "dst_rel": dst_rel,
-                        "dst_exists": True,
-                        "one_way": True,
-                    }
-                )
-        if strategy.one_way_delete_extras and not only_paths:
+            actions.append({
+                "kind": "copy", "src": source, "dst": target, "src_rel": rel, "dst_rel": dst_rel,
+                "dst_exists": exists, "one_way": True, "_size": meta.size,
+            })
+        # 已按策略删源的文件只剩目标副本，下一轮不能再把它当作镜像多余文件。
+        if strategy.one_way_delete_extras and not only_paths and not strategy.delete_source_after_sync:
             for rel, meta in target_map.items():
                 if meta.is_dir:
                     continue
-                if rel not in source_map:
-                    actions.append({"kind": "delete", "dst": target, "dst_rel": rel})
+                if destination_key(rel, local=local) not in expected:
+                    actions.append({"kind": "delete", "src": source, "dst": target, "dst_rel": rel})
         return actions
 
     def _build_two_way_actions(
@@ -1466,16 +1433,16 @@ class SyncExecutor:
         if not actions:
             return
 
-        local_actions: list[dict[str, Any]] = []
-        server_actions: list[dict[str, Any]] = []
+        local_actions, server_actions = [], []
+        local_deletes, server_deletes = [], []
         for a in actions:
             src = a.get("src")
             dst = a.get("dst")
             if a.get("kind") == "delete":
                 if isinstance(dst, Endpoint) and dst.type == "openlist":
-                    server_actions.append(a)
+                    server_deletes.append(a)
                 else:
-                    local_actions.append(a)
+                    local_deletes.append(a)
                 continue
             if a.get("kind") == "copy":
                 src_rel = str(a.get("src_rel") or "")
@@ -1485,7 +1452,7 @@ class SyncExecutor:
                     and isinstance(dst, Endpoint)
                     and src.type == "openlist"
                     and dst.type == "openlist"
-                    and _norm_rel(src_rel) == _norm_rel(dst_rel)
+                    and src_rel == dst_rel
                 ):
                     server_actions.append(a)
                 else:
@@ -1493,8 +1460,12 @@ class SyncExecutor:
                 continue
 
         finished: set[str] = set()
+        copy_unconfirmed = False
 
         def _append_event(action: str, status: str, path: str, *, size: int | None = None, message: str | None = None) -> dict[str, Any]:
+            nonlocal copy_unconfirmed
+            if action == "copy" and status in {"failed", "skipped"}:
+                copy_unconfirmed = True
             evt: dict[str, Any] = {
                 "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                 "action": str(action),
@@ -1557,7 +1528,7 @@ class SyncExecutor:
 
             if terminal:
                 if status == "success":
-                    log.line(f"[ok] {action} {path}")
+                    log.line(f"[ok] {action} {path}" + (f" · {message}" if message else ""))
                 elif status == "skipped":
                     log.line(f"[skip] {action} {path}")
                 else:
@@ -1570,28 +1541,35 @@ class SyncExecutor:
         def flush_now() -> None:
             on_persist(True)
 
-        if server_actions:
-            self._apply_server_actions(
-                server_actions,
-                strategy=strategy,
-                log=log,
-                push_event=_append_event,
-                flush_now=flush_now,
-                cancel_checker=cancel_checker,
-            )
-
+        options = dict(strategy=strategy, log=log, push_event=_append_event, flush_now=flush_now,
+                       cancel_checker=cancel_checker)
         if local_actions:
-            self._apply_local_actions(
-                local_actions,
-                strategy=strategy,
-                log=log,
-                push_event=_append_event,
-                display_path=display_path,
-                flush_now=flush_now,
-                cancel_checker=cancel_checker,
-            )
+            self._apply_local_actions(local_actions, display_path=display_path, **options)
+        if server_actions:
+            self._apply_server_actions(server_actions, **options)
+        if (local_deletes or server_deletes) and (copy_unconfirmed or stats.get("failed_files")):
+            raise RuntimeError("复制未全部确认，已暂停镜像清理")
+        if local_deletes:
+            self._apply_local_actions(local_deletes, display_path=display_path, **options)
+        if server_deletes:
+            self._apply_server_actions(server_deletes, **options)
 
         on_persist(True)
+
+    @staticmethod
+    def _report_server_copy(client, push_event, path: str, expected_size: int) -> None:
+        try:
+            if expected_size > 0:
+                reply = client.fs_get(path)
+                data = reply.get("data") or {}
+                if (str(reply.get("code")) != "200" or data.get("is_dir") is not False
+                        or type(data.get("size")) is not int or data.get("name") != posixpath.basename(path)):
+                    raise RuntimeError("无法确认 OpenList 复制目标")
+                verify_copy_size(expected_size, data.get("size"), before_delete=True)
+        except Exception as exc:
+            push_event("copy", "failed", path, message=str(exc))
+            return
+        push_event("copy", "success", path)
 
     def _apply_server_actions(
         self,
@@ -1605,34 +1583,35 @@ class SyncExecutor:
     ) -> None:
         client = self._get_openlist_client()
 
-        copy_groups: dict[str, dict[str, Any]] = {}
-        delete_groups: dict[str, list[str]] = {}
+        copy_groups: dict[tuple, dict[str, Any]] = {}
+        expected_sizes: dict[str, int] = {}
+        delete_groups: dict[tuple, list[str]] = {}
 
         for a in actions:
             kind = a.get("kind")
             if kind == "copy":
                 src: Endpoint = a["src"]
                 dst: Endpoint = a["dst"]
-                src_rel = str(a.get("src_rel") or "")
-                dst_rel = str(a.get("dst_rel") or "")
-                src_abs = _join_openlist(src.path, src_rel)
-                dst_abs = _join_openlist(dst.path, dst_rel)
+                src_abs = delete_guard.file_path(src.path, a["src_rel"])
+                dst_abs = delete_guard.file_path(dst.path, a["dst_rel"])
+                expected_sizes[dst_abs] = int(a.get("_size") or 0)
                 src_dir = posixpath.dirname(src_abs) or "/"
                 name = posixpath.basename(src_abs)
                 dst_dir = posixpath.dirname(dst_abs) or "/"
-                key = f"{src_dir} -> {dst_dir}"
-                group = copy_groups.get(key)
-                if group is None:
-                    group = {"src_dir": src_dir, "dst_dir": dst_dir, "names": []}
-                    copy_groups[key] = group
+                if name != posixpath.basename(dst_abs):
+                    raise RuntimeError("OpenList 服务端复制不能更改文件名")
+                overwrite = strategy.overwrite and a.get("dst_exists") is not False
+                group = copy_groups.setdefault((src_dir, dst_dir, overwrite), {
+                    "src_dir": src_dir, "dst_dir": dst_dir, "names": [], "base": dst.path,
+                    "rel": a["dst_rel"], "overwrite": overwrite})
                 group["names"].append(name)
             elif kind == "delete":
                 dst: Endpoint = a["dst"]
-                dst_rel = str(a.get("dst_rel") or "")
-                dst_abs = _join_openlist(dst.path, dst_rel)
+                dst_abs = delete_guard.file_path(dst.path, a["dst_rel"])
                 dst_dir = posixpath.dirname(dst_abs) or "/"
                 name = posixpath.basename(dst_abs)
-                delete_groups.setdefault(dst_dir, []).append(name)
+                local_source = getattr(a.get("src"), "type", None) == "local"
+                delete_groups.setdefault((dst_dir, local_source), []).append(name)
 
         for group in copy_groups.values():
             names: list[str] = list(group["names"])
@@ -1651,7 +1630,7 @@ class SyncExecutor:
                     owner="sync_task",
                     wait_seconds=120.0,
                 ):
-                    self._ensure_openlist_abs_dir(client, dst_dir_str, log=log)
+                    self._ensure_openlist_dirs(client, group["base"], group["rel"])
                 for p in batch_paths:
                     push_event("copy", "syncing", p)
                 flush_now()
@@ -1663,21 +1642,15 @@ class SyncExecutor:
                         owner="sync_task",
                         wait_seconds=120.0,
                     ):
-                        resp = client.fs_copy(
-                            group["src_dir"],
-                            group["dst_dir"],
-                            batch,
-                            overwrite=strategy.overwrite,
-                            skip_existing=not strategy.overwrite,
-                            merge=False,
-                        )
+                        resp = delete_guard.copy_checked(client, group["src_dir"], dst_dir_str, batch,
+                                                         overwrite=group["overwrite"])
                     tasks = []
                     data = resp.get("data") if isinstance(resp, dict) else None
                     if isinstance(data, dict):
                         tasks = data.get("tasks") or []
+                    done_paths: set[str] = set()
                     if isinstance(tasks, list) and tasks:
                         tid_to_path: dict[str, str] = {}
-                        done_paths: set[str] = set()
                         name_to_paths: dict[str, list[str]] = {}
                         for bp in batch_paths:
                             name_to_paths.setdefault(posixpath.basename(bp), []).append(bp)
@@ -1710,19 +1683,11 @@ class SyncExecutor:
                             status_text = str(status_raw or "").strip().lower()
                             err_raw: Any = data.get("error") if "error" in data else data.get("Error")
                             err = str(err_raw or "").strip()
-                            failed = False
-                            if err:
-                                failed = True
-                            if not failed and ("fail" in status_text or "error" in status_text):
-                                failed = True
-                            if not failed:
-                                try:
-                                    sv = int(state) if state.isdigit() else None
-                                except Exception:
-                                    sv = None
-                                if sv is not None and sv in {4, 5}:
-                                    failed = True
-                            push_event("copy", "failed" if failed else "success", path, message=(err if failed else None))
+                            failed_state = state.isdecimal() and int(state) in {4, 5}
+                            if err or "fail" in status_text or "error" in status_text or failed_state:
+                                push_event("copy", "failed", path, message=err)
+                            else:
+                                self._report_server_copy(client, push_event, path, expected_sizes[path])
                             flush_now()
 
                         self._wait_openlist_tasks(
@@ -1738,7 +1703,7 @@ class SyncExecutor:
                     for p in batch_paths:
                         if p in done_paths:
                             continue
-                        push_event("copy", "success", p)
+                        self._report_server_copy(client, push_event, p, expected_sizes[p])
                 except Exception as e:
                     log.line(
                         "openlist fs_copy failed: "
@@ -1750,7 +1715,7 @@ class SyncExecutor:
                     for p in batch_paths:
                         push_event("copy", "failed", p, message=str(e))
 
-        for dst_dir, names in delete_groups.items():
+        for (dst_dir, local_source), names in delete_groups.items():
             for i in range(0, len(names), 200):
                 if cancel_checker is not None:
                     cancel_checker.raise_if_cancelled()
@@ -1767,7 +1732,7 @@ class SyncExecutor:
                         owner="sync_task",
                         wait_seconds=120.0,
                     ):
-                        client.fs_remove(dst_dir, batch)
+                        delete_guard.remove_checked(client, dst_dir, batch, local_source=local_source)
                     for name in batch:
                         push_event("delete", "success", posixpath.normpath(posixpath.join(dst_dir, str(name))))
                 except Exception as e:
@@ -1944,6 +1909,56 @@ class SyncExecutor:
                 last_print = _now_ts()
             time.sleep(1.0)
 
+    def _verify_copy_destination(self, dst: Endpoint, rel: str, expected_size: int, *, before_delete: bool) -> None:
+        if expected_size <= 0:
+            if before_delete:
+                raise RuntimeError("源文件大小无法确认，已阻止删源")
+            return
+        if dst.type == "openlist":
+            reply = self._get_openlist_client().fs_get(delete_guard.file_path(dst.path, rel))
+            data = reply.get("data") or {}
+            if before_delete and (str(reply.get("code")) != "200" or type(data.get("size")) is not int or data.get("is_dir") is not False
+                                  or data.get("name") != posixpath.basename(rel)):
+                raise RuntimeError("目标文件未确认，已保留源文件")
+            actual = None if data.get("is_dir") else data.get("size")
+        else:
+            base = _resolve_local_path(_local_sync_root(), dst.path)
+            path = _resolve_local_path(base, rel)
+            actual = path.stat().st_size if path.is_file() else None
+        verify_copy_size(expected_size, actual, before_delete=before_delete)
+
+    def _finish_local_copy(self, action, strategy, size, display_path, source_identity=None, published=None):
+        src, dst = action["src"], action["dst"]
+        src_rel, dst_rel = action["src_rel"], action["dst_rel"]
+        retire = strategy.delete_source_after_sync and action.get("one_way")
+        if src.type == "openlist" and size == 0:
+            retire = False  # 零字节伴随标记仅复制，保留源端。
+        mirror = strategy.one_way_delete_extras and dst.type == "openlist" and size != 0
+        remote_move = retire and dst.type == "openlist"
+        if remote_move and strategy.overwrite:
+            if not (published or {}).get("remote"):
+                return "OpenList 无法确认上传文件身份，已保留源文件"
+        else:
+            self._verify_copy_destination(dst, dst_rel, int(size or 0), before_delete=bool(retire or mirror))
+        if not retire:
+            return None
+        if remote_move and not strategy.overwrite:
+            return "OpenList 无法确认独占写入和文件身份，已保留源文件"
+        if src.type == "openlist" and not source_identity:
+            return "OpenList 无法确认源文件身份，已保留源文件"
+        destination = display_path(dst, dst_rel).rstrip("/")
+        if src.type == dst.type and display_path(src, src_rel).rstrip("/") == destination:
+            return "防自毁保护：源与目标路径相同，已跳过删源"
+        try:
+            result = self._delete_at(src, src_rel, size=size, source_identity=source_identity, published=published,
+                                     other=delete_guard.file_path(dst.path, dst_rel) if remote_move else None)
+            if result != "success":
+                raise RuntimeError("源文件已移动或不存在")
+        except Exception as exc:
+            logger.warning("同步后删源未确认（%s）", type(exc).__name__)
+            raise RuntimeError("文件已复制，源文件清理未确认，请核对") from exc
+        return "已删源"
+
     def _apply_local_actions(
         self,
         actions: list[dict[str, Any]],
@@ -1968,11 +1983,19 @@ class SyncExecutor:
                 path = display_path(dst, dst_rel)
                 size = a.get("_size")
                 try:
+                    identity = None
+                    if src.type == "local":
+                        base = _resolve_local_path(_local_sync_root(), src.path)
+                        identity = media_identity(_resolve_local_path(base, src_rel))
+                        if size is None:
+                            size = identity["size"]
+                        elif size != identity["size"]:
+                            raise RuntimeError("扫描后源文件大小已变化，已停止复制")
+                    elif src.type == "openlist" and strategy.delete_source_after_sync and a.get("one_way") and size:
+                        identity = delete_guard.remote_identity(
+                            self._get_openlist_client(), delete_guard.file_path(src.path, src_rel), size)
                     on_chunk = None
-                    try:
-                        total = int(size) if size is not None else 0
-                    except Exception:
-                        total = 0
+                    total = int(size or 0)
                     if total > 0:
                         bytes_done = 0
                         started_chunk_ts = _now_ts()
@@ -2027,29 +2050,13 @@ class SyncExecutor:
                                 log.line(f"[{dir_verb}进度] {path} · {pct:.1f}% ({_fmt_sz(bytes_done)}/{_fmt_sz(total)} · {rate_txt})")
 
                         on_chunk = _on_chunk
+                    published = {} if dst.type == "local" or a.get("one_way") else None
                     st = self._copy_between(
-                        src,
-                        dst,
-                        src_rel,
-                        dst_rel,
-                        strategy=strategy,
+                        src, dst, src_rel, dst_rel, strategy=strategy, expected_size=size, published=published,
                         dst_exists=bool(a.get("dst_exists")) if a.get("dst_exists") is not None else None,
                         on_chunk=on_chunk,
                     )
-                    del_msg: str | None = None
-                    if st == "success" and getattr(strategy, "delete_source_after_sync", False) and a.get("one_way"):
-                        norm_src_fp = display_path(src, src_rel).rstrip("/")
-                        norm_dst_fp = display_path(dst, dst_rel).rstrip("/")
-                        if src.type == dst.type and norm_src_fp == norm_dst_fp:
-                            logger.warning("sync delete source blocked (same endpoint & path): %s", norm_src_fp)
-                            del_msg = "防自毁保护：源与目标路径相同，已跳过删源"
-                        else:
-                            try:
-                                self._delete_at(src, src_rel)
-                                del_msg = "已删源"
-                            except Exception as del_exc:
-                                logger.warning("sync delete source failed src=%s err=%s", src_rel, del_exc)
-                                del_msg = f"同步成功但删源失败: {del_exc}"
+                    del_msg = self._finish_local_copy(a, strategy, size, display_path, identity, published) if st == "success" else None
                     return {"action": "copy", "status": st, "path": path, "size": size, "message": del_msg}
                 except Exception as e:
                     msg = str(e).strip() or type(e).__name__
@@ -2069,54 +2076,17 @@ class SyncExecutor:
             return {"action": "unknown", "status": "skipped", "path": "", "size": None, "message": None}
 
         workers = int(getattr(strategy, "concurrency", 1) or 1)
-        uses_openlist = False
-        for a in actions:
-            src = a.get("src")
-            dst = a.get("dst")
-            if isinstance(src, Endpoint) and src.type == "openlist":
-                uses_openlist = True
-                break
-            if isinstance(dst, Endpoint) and dst.type == "openlist":
-                uses_openlist = True
-                break
-        if uses_openlist:
+        if any(getattr(a.get(side), "type", None) == "openlist" for a in actions for side in ("src", "dst")):
             workers = 1
 
-        normalized: list[dict[str, Any]] = []
         for a in actions:
-            kind = str(a.get("kind") or "")
-            if kind == "copy":
-                src: Endpoint = a["src"]
-                dst: Endpoint = a["dst"]
-                src_rel = str(a.get("src_rel") or "")
-                dst_rel = str(a.get("dst_rel") or "")
-                size = a.get("_size")
-                if size is None and src.type == "local":
-                    try:
-                        root = _local_sync_root()
-                        base = _resolve_local_path(root, src.path)
-                        p = _resolve_local_path(base, src_rel)
-                        if p.exists() and p.is_file():
-                            size = int(p.stat().st_size)
-                    except Exception:
-                        size = None
-                a2 = dict(a)
-                a2["_size"] = size
-                push_event("copy", "syncing", display_path(dst, dst_rel), size=size)
+            if a.get("kind") in {"copy", "delete"}:
+                push_event(a["kind"], "syncing", display_path(a["dst"], a["dst_rel"]), size=a.get("_size"))
                 flush_now()
-                normalized.append(a2)
-            elif kind == "delete":
-                dst: Endpoint = a["dst"]
-                dst_rel = str(a.get("dst_rel") or "")
-                push_event("delete", "syncing", display_path(dst, dst_rel))
-                flush_now()
-                normalized.append(a)
-            else:
-                normalized.append(a)
 
         cancelled = False
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            it = iter(normalized)
+            it = iter(actions)
             inflight: set[Any] = set()
 
             def submit_next() -> bool:
@@ -2162,41 +2132,30 @@ class SyncExecutor:
 
     def _copy_between(
         self,
-        src: Endpoint,
-        dst: Endpoint,
-        src_rel: str,
-        dst_rel: str,
+        src: Endpoint, dst: Endpoint, src_rel: str, dst_rel: str,
         *,
         strategy: Strategy,
+        published: dict | None = None,
+        expected_size: int | None = None,
         dst_exists: bool | None = None,
         on_chunk: Callable[[int], None] | None = None,
     ) -> str:
+        if src.type == "openlist":
+            delete_guard.file_path(src.path, src_rel)
+        if dst.type == "openlist":
+            delete_guard.file_path(dst.path, dst_rel)
         src_rel = _norm_rel(src_rel)
         dst_rel = _norm_rel(dst_rel)
+        args = src.path, dst.path, src_rel, dst_rel
+        options = dict(strategy=strategy, expected_size=expected_size, on_chunk=on_chunk, published=published)
         if src.type == "local" and dst.type == "openlist":
-            return self._copy_local_to_openlist(
-                src.path,
-                dst.path,
-                src_rel,
-                dst_rel,
-                strategy=strategy,
-                dst_exists=dst_exists,
-                on_chunk=on_chunk,
-            )
+            return self._copy_local_to_openlist(*args, dst_exists=dst_exists, **options)
         if src.type == "openlist" and dst.type == "local":
-            return self._copy_openlist_to_local(src.path, dst.path, src_rel, dst_rel, strategy=strategy, on_chunk=on_chunk)
+            return self._copy_openlist_to_local(*args, **options)
         if src.type == "local" and dst.type == "local":
-            return self._copy_local_to_local(src.path, dst.path, src_rel, dst_rel, strategy=strategy, on_chunk=on_chunk)
+            return self._copy_local_to_local(*args, **options)
         if src.type == "openlist" and dst.type == "openlist":
-            return self._copy_openlist_to_openlist(
-                src.path,
-                dst.path,
-                src_rel,
-                dst_rel,
-                strategy=strategy,
-                dst_exists=dst_exists,
-                on_chunk=on_chunk,
-            )
+            return self._copy_openlist_to_openlist(*args, dst_exists=dst_exists, **options)
         raise bad_request("SYNC_COPY_UNSUPPORTED", "不支持的复制方向")
 
     def _copy_local_to_openlist(
@@ -2207,6 +2166,8 @@ class SyncExecutor:
         dst_rel: str,
         *,
         strategy: Strategy,
+        published: dict | None = None,
+        expected_size: int | None = None,
         dst_exists: bool | None = None,
         on_chunk: Callable[[int], None] | None = None,
     ) -> str:
@@ -2215,105 +2176,86 @@ class SyncExecutor:
         src_path = _resolve_local_path(base, src_rel)
         if not src_path.exists() or not src_path.is_file():
             return "skipped"
-        client = self._get_openlist_client()
-        dst_abs = _join_openlist(openlist_base, dst_rel)
-        dst_dir = posixpath.dirname(dst_abs) or "/"
-        dst_name = posixpath.basename(dst_abs)
-        openlist_key = normalize_account_key("openlist")
-        with acquire_account_write(openlist_key, paths=[dst_dir], owner="sync_task", wait_seconds=120.0):
-            self._ensure_openlist_dirs(client, openlist_base, dst_rel)
-        use_tmp = bool(strategy.overwrite and dst_exists)
-        tmp_abs = ""
-        if use_tmp:
-            tmp_abs = posixpath.normpath(posixpath.join(dst_dir, _tmp_name(dst_name)))
-        upload_abs = tmp_abs if use_tmp else dst_abs
         with src_path.open("rb") as f:
-            if on_chunk:
-                class _CountingReader:
-                    def __init__(self, fp):
-                        self._fp = fp
+            return self._upload_openlist(f, openlist_base, dst_rel, strategy=strategy, expected_size=expected_size,
+                                         dst_exists=dst_exists, published=published, on_chunk=on_chunk)
 
-                    def read(self, n: int = -1):
-                        data = self._fp.read(n)
-                        if data:
-                            on_chunk(len(data))
-                        return data
-
-                    def __getattr__(self, name: str):
-                        return getattr(self._fp, name)
-
-                client.fs_put(upload_abs, _CountingReader(f), content_length=int(src_path.stat().st_size))
-            else:
-                client.fs_put(upload_abs, f, content_length=int(src_path.stat().st_size))
-        if use_tmp and tmp_abs:
-            with acquire_account_write(openlist_key, paths=[dst_dir], owner="sync_task", wait_seconds=120.0):
-                try:
-                    client.fs_remove(dst_dir, [dst_name])
-                except Exception as exc:
-                    logger.debug("openlist remove old dst before rename skipped dir=%s name=%s err=%s", dst_dir, dst_name, exc)
-                try:
-                    client.fs_rename(tmp_abs, dst_name, overwrite=False)
-                except Exception:
-                    try:
-                        client.fs_remove(dst_dir, [posixpath.basename(tmp_abs)])
-                    except Exception as exc:
-                        logger.debug("openlist cleanup tmp after rename failed path=%s err=%s", tmp_abs, exc)
-                    raise
-        else:
-            mark_account_write_epoch(openlist_key, paths=[dst_dir])
+    def _upload_openlist(self, stream, base, rel, *, strategy, expected_size, dst_exists, published,
+                         other=None, on_chunk=None):
+        client = self._get_openlist_client()
+        dst_abs = delete_guard.file_path(base, rel)
+        dst_dir, dst_name = posixpath.split(dst_abs)
+        if not strategy.overwrite:
+            if dst_exists or not delete_guard.target_absent(client, dst_abs):
+                return "skipped"
+            delete_guard.require_exclusive_rename(client)
+        if other:
+            # Only spool a bridge download after checking the promotion contract.
+            client.download_by_path(other, fileobj=stream, on_chunk=on_chunk)
+            stream.seek(0)
+            on_chunk = None
+        length = os.fstat(stream.fileno()).st_size
+        if expected_size is not None and length != expected_size:
+            raise RuntimeError("源文件大小已变化，已停止上传")
+        with delete_guard.sync_writes(remote=[dst_dir]):
+            self._ensure_openlist_dirs(client, base, rel)
+        use_tmp = not strategy.overwrite or dst_exists
+        upload_abs = posixpath.join(dst_dir, ".sync_tmp_" + secrets.token_hex(16)) if use_tmp else dst_abs
+        bind = strategy.delete_source_after_sync and strategy.overwrite and published is not None and length > 0
+        reader = _UploadReader(stream, on_chunk, bind=bind)
+        # Only random staging names can be written outside the publication lease.
+        with nullcontext() if use_tmp else delete_guard.sync_writes(remote=[dst_dir]):
+            reply = client.fs_put(upload_abs, reader, content_length=length)
+        if not isinstance(reply, dict) or str(reply.get("code")) != "200":
+            raise RuntimeError("OpenList 未确认上传，已保留源文件")
+        if bind and reader.count != length:
+            raise RuntimeError("OpenList 未完整读取源文件，已保留源文件")
+        digest = reader.digest.hexdigest() if bind else None
+        receipt = delete_guard.upload_receipt(upload_abs, length, reply.get("data")) if bind else None
+        if use_tmp:
+            with delete_guard.sync_writes(remote=[dst_dir]):
+                receipt = delete_guard.finish_overwrite(client, upload_abs, dst_name, length, other=other,
+                                                        overwrite=strategy.overwrite, sha256=digest, receipt=receipt)
+        if bind:
+            current = delete_guard.remote_identity(client, dst_abs, length)
+            published.update(remote=delete_guard.confirm_upload(current, digest, receipt), sha256=digest)
         if strategy.request_interval_seconds > 0:
             time.sleep(strategy.request_interval_seconds)
         return "success"
 
     def _copy_openlist_to_local(
         self,
-        openlist_base: str,
-        local_base: str,
-        src_rel: str,
-        dst_rel: str,
+        openlist_base: str, local_base: str, src_rel: str, dst_rel: str,
         *,
         strategy: Strategy,
+        published: dict | None = None,
+        expected_size: int | None = None,
         on_chunk: Callable[[int], None] | None = None,
     ) -> str:
         root = _local_sync_root()
         base = _resolve_local_path(root, local_base)
         dst_path = _resolve_local_path(base, dst_rel)
-        dst_path.parent.mkdir(parents=True, exist_ok=True)
-        use_tmp = bool(strategy.overwrite and dst_path.exists())
-        tmp_path = dst_path
-        if use_tmp:
-            tmp_path = dst_path.with_name(_tmp_name(dst_path.name))
+        if dst_path.exists() and not strategy.overwrite:
+            return "skipped"
         client = self._get_openlist_client()
-        src_abs = _join_openlist(openlist_base, src_rel)
-        try:
-            client.download_by_path(src_abs, dst_path=tmp_path, on_chunk=on_chunk)
-            if use_tmp:
-                try:
-                    if dst_path.exists():
-                        dst_path.unlink()
-                except Exception as exc:
-                    logger.debug("unlink old local dst skipped path=%s err=%s", dst_path, exc)
-                os.replace(tmp_path, dst_path)
-        except Exception:
-            if use_tmp:
-                try:
-                    if tmp_path.exists():
-                        tmp_path.unlink()
-                except Exception as exc:
-                    logger.debug("cleanup local tmp file failed path=%s err=%s", tmp_path, exc)
-            raise
+        with ExitStack() as publication, media_output(
+            dst_path, stop_at=root, published=published, exclusive=not strategy.overwrite or expected_size is None,
+        ) as out:
+            client.download_by_path(_join_openlist(openlist_base, src_rel), fileobj=out, on_chunk=on_chunk)
+            if expected_size is not None:
+                delete_guard.verify_staged_size(out, expected_size)
+            publication.enter_context(delete_guard.sync_writes(local=[dst_path.parent]))
         if strategy.request_interval_seconds > 0:
             time.sleep(strategy.request_interval_seconds)
         return "success"
 
     def _copy_local_to_local(
         self,
-        src_base: str,
-        dst_base: str,
-        src_rel: str,
-        dst_rel: str,
+        src_base: str, dst_base: str, src_rel: str, dst_rel: str,
         *,
         strategy: Strategy,
+        published: dict | None = None,
+        expected_size: int | None = None,
         on_chunk: Callable[[int], None] | None = None,
     ) -> str:
         root = _local_sync_root()
@@ -2323,38 +2265,19 @@ class SyncExecutor:
         dst_path = _resolve_local_path(dst_root, dst_rel)
         if not src_path.exists() or not src_path.is_file():
             return "skipped"
-        dst_path.parent.mkdir(parents=True, exist_ok=True)
         if dst_path.exists() and not strategy.overwrite:
             return "skipped"
-        use_tmp = bool(strategy.overwrite and dst_path.exists())
-        tmp_path = dst_path
-        if use_tmp:
-            tmp_path = dst_path.with_name(_tmp_name(dst_path.name))
-        try:
-            with src_path.open("rb") as rf, tmp_path.open("wb") as wf:
-                while True:
-                    chunk = rf.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    wf.write(chunk)
-                    if on_chunk:
-                        on_chunk(len(chunk))
-            if use_tmp:
-                try:
-                    if dst_path.exists():
-                        dst_path.unlink()
-                except Exception as unlink_exc:
-                    logger.debug("remove existing dst before replace failed: %s", unlink_exc)
-                os.replace(tmp_path, dst_path)
-            shutil.copystat(src_path, dst_path)
-        except Exception:
-            if use_tmp:
-                try:
-                    if tmp_path.exists():
-                        tmp_path.unlink()
-                except Exception as tmp_exc:
-                    logger.debug("cleanup tmp sync file failed: %s", tmp_exc)
-            raise
+        with ExitStack() as publication, src_path.open("rb") as rf, media_output(
+            dst_path, stop_at=root, exclusive=not strategy.overwrite, published=published,
+        ) as wf:
+            meta = os.fstat(rf.fileno())
+            while chunk := rf.read(1024 * 1024):
+                wf.write(chunk)
+                if on_chunk:
+                    on_chunk(len(chunk))
+            delete_guard.verify_staged_size(wf, meta.st_size if expected_size is None else expected_size)
+            os.utime(wf.name, ns=(meta.st_atime_ns, meta.st_mtime_ns))
+            publication.enter_context(delete_guard.sync_writes(local=[dst_path.parent]))
         return "success"
 
     def _copy_openlist_to_openlist(
@@ -2365,133 +2288,87 @@ class SyncExecutor:
         dst_rel: str,
         *,
         strategy: Strategy,
+        published: dict | None = None,
+        expected_size: int | None = None,
         dst_exists: bool | None = None,
         on_chunk: Callable[[int], None] | None = None,
     ) -> str:
         client = self._get_openlist_client()
         openlist_key = normalize_account_key("openlist")
+        src_abs = delete_guard.file_path(src_base, src_rel)
+        dst_abs = delete_guard.file_path(dst_base, dst_rel)
+        dst_dir = posixpath.dirname(dst_abs)
         if src_rel == dst_rel:
-            src_abs = _join_openlist(src_base, src_rel)
-            dst_dir = posixpath.dirname(_join_openlist(dst_base, dst_rel)) or "/"
             src_dir = posixpath.dirname(src_abs) or "/"
             name = posixpath.basename(src_abs)
             with acquire_account_write(openlist_key, paths=[dst_dir], owner="sync_task", wait_seconds=120.0):
-                self._ensure_openlist_abs_dir(client, dst_dir)
-                client.fs_copy(src_dir, dst_dir, [name], overwrite=strategy.overwrite, skip_existing=not strategy.overwrite, merge=False)
+                self._ensure_openlist_dirs(client, dst_base, dst_rel)
+                delete_guard.copy_checked(client, src_dir, dst_dir, [name],
+                                          overwrite=strategy.overwrite and dst_exists is not False)
             return "success"
 
-        root = _local_sync_root()
-        tmp_dir = root / ".tmp"
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        tmp_path = (tmp_dir / f"{int(time.time() * 1000)}-{threading.get_ident()}").with_suffix(".bin")
-        try:
-            src_abs = _join_openlist(src_base, src_rel)
-            client.download_by_path(src_abs, dst_path=tmp_path, on_chunk=on_chunk)
-            dst_abs = _join_openlist(dst_base, dst_rel)
-            dst_dir = posixpath.dirname(dst_abs) or "/"
-            dst_name = posixpath.basename(dst_abs)
-            with acquire_account_write(openlist_key, paths=[dst_dir], owner="sync_task", wait_seconds=120.0):
-                self._ensure_openlist_dirs(client, dst_base, dst_rel)
-            use_tmp = bool(strategy.overwrite and dst_exists)
-            tmp_abs = ""
-            if use_tmp:
-                tmp_abs = posixpath.normpath(posixpath.join(dst_dir, _tmp_name(dst_name)))
-            upload_abs = tmp_abs if use_tmp else dst_abs
-            with tmp_path.open("rb") as f:
-                client.fs_put(upload_abs, f, content_length=int(tmp_path.stat().st_size))
-            if use_tmp and tmp_abs:
-                with acquire_account_write(openlist_key, paths=[dst_dir], owner="sync_task", wait_seconds=120.0):
-                    try:
-                        client.fs_remove(dst_dir, [dst_name])
-                    except Exception as exc:
-                        logger.debug("openlist2openlist remove old dst skipped dir=%s name=%s err=%s", dst_dir, dst_name, exc)
-                    try:
-                        client.fs_rename(tmp_abs, dst_name, overwrite=False)
-                    except Exception:
-                        try:
-                            client.fs_remove(dst_dir, [posixpath.basename(tmp_abs)])
-                        except Exception as exc:
-                            logger.debug("openlist2openlist cleanup tmp failed path=%s err=%s", tmp_abs, exc)
-                        raise
-            else:
-                mark_account_write_epoch(openlist_key, paths=[dst_dir])
-        finally:
-            try:
-                if tmp_path.exists():
-                    tmp_path.unlink()
-            except Exception as exc:
-                logger.debug("cleanup bridge tmp file failed path=%s err=%s", tmp_path, exc)
-        return "success"
+        # Private bridge spool, never visible to sync or media scans.
+        with tempfile.TemporaryFile() as spool:
+            return self._upload_openlist(spool, dst_base, dst_rel, strategy=strategy, expected_size=expected_size,
+                                         dst_exists=dst_exists, published=published, other=src_abs, on_chunk=on_chunk)
 
-    def _delete_at(self, dst: Endpoint, dst_rel: str) -> str:
-        dst_rel = _norm_rel(dst_rel)
+    def _delete_at(self, dst: Endpoint, dst_rel: str, *, size=None, other=None, source_identity=None, published=None) -> str:
+        retiring = size is not None
+        if retiring and (size <= 0 or not published or not published.get("sha256")):
+            raise RuntimeError("缺少目标文件校验值，已保留源文件")
+        local_dirs = [Path(published["path"]).parent] if published and not other else []
+        remote_paths = [other] if other else []
         if dst.type == "openlist":
+            abs_path = delete_guard.file_path(dst.path, dst_rel)
             client = self._get_openlist_client()
-            abs_path = _join_openlist(dst.path, dst_rel)
             dir_path = posixpath.dirname(abs_path) or "/"
             name = posixpath.basename(abs_path)
-            with acquire_account_write(
-                normalize_account_key("openlist"),
-                paths=[dir_path],
-                owner="sync_task",
-                wait_seconds=120.0,
-            ):
-                client.fs_remove(dir_path, [name])
+            with delete_guard.sync_writes(local=local_dirs, remote=[abs_path, *remote_paths]):
+                if retiring and source_identity and source_identity.get("sha256", published["sha256"]) != published["sha256"]:
+                    raise RuntimeError("下载内容与源文件不一致，已保留源文件")
+                if other:
+                    delete_guard.verify_remote_identity(client, other, size, published.get("remote"))
+                delete_guard.remove_checked(client, dir_path, [name], other=other, size=size,
+                                            source_identity=source_identity, published=None if other else published)
             return "success"
         if dst.type == "local":
+            scan_guard.checked_path(dst_rel)
+            dst_rel = _norm_rel(dst_rel)
             root = _local_sync_root()
             base = _resolve_local_path(root, dst.path)
             p = _resolve_local_path(base, dst_rel)
-            local_dir = str(p.parent)
-            with acquire_account_write(
-                normalize_account_key(None, is_local=True),
-                paths=[local_dir],
-                owner="sync_task",
-                wait_seconds=120.0,
-            ):
+            with delete_guard.sync_writes(local=[p.parent, *local_dirs], remote=remote_paths):
                 if p.exists() and p.is_file():
+                    delete_guard.check_local_removal(p, source_identity=source_identity, retiring=retiring)
+                    if other:
+                        delete_guard.verify_remote_identity(self._get_openlist_client(), other, size, published.get("remote"))
+                    elif published is not None:
+                        verify_published_media(published, require_digest=True)
+                    if retiring and not matches_media_identity(p, dict(source_identity, sha256=published["sha256"])):
+                        raise RuntimeError("核对目标期间源文件已变化，已保留源文件")
+                    if other:
+                        delete_guard.verify_remote_identity(self._get_openlist_client(), other, size, published.get("remote"))
+                    if retiring and not matches_media_identity(p, source_identity):
+                        raise RuntimeError("核对目标期间源文件已变化，已保留源文件")
                     p.unlink()
                     return "success"
             return "skipped"
         raise bad_request("SYNC_DELETE_UNSUPPORTED", "不支持的删除方向")
 
     def _ensure_openlist_dirs(self, client, openlist_base: str, rel: str) -> None:
+        cur = scan_guard.checked_path(openlist_base)
+        scan_guard.checked_path(rel)
         rel = _norm_rel(rel)
         parent = posixpath.dirname(rel)
         if not parent or parent == ".":
             return
         parts = [p for p in parent.split("/") if p]
-        cur = str(openlist_base or "").strip() or "/"
-        cur = "/" + cur.lstrip("/")
-        cur = posixpath.normpath(cur)
         for p in parts:
             cur = posixpath.normpath(posixpath.join(cur, p))
             try:
                 client.request_json("POST", "/api/fs/mkdir", json={"path": cur}, ensure_success=False)
             except Exception as exc:
                 logger.debug("openlist mkdir skipped path=%s err=%s", cur, exc)
-
-    def _ensure_openlist_abs_dir(self, client, abs_dir: str, *, log: ExecutionLog | None = None) -> None:
-        abs_dir = str(abs_dir or "").strip() or "/"
-        abs_dir = "/" + abs_dir.lstrip("/")
-        abs_dir = posixpath.normpath(abs_dir)
-        if abs_dir in {"/", "."}:
-            return
-        parts = [p for p in abs_dir.split("/") if p]
-        cur = "/"
-        for p in parts:
-            cur = posixpath.normpath(posixpath.join(cur, p))
-            try:
-                resp = client.request_json("POST", "/api/fs/mkdir", json={"path": cur}, ensure_success=False)
-                code = resp.get("code") if isinstance(resp, dict) else None
-                if code is not None and str(code) != "200" and log is not None:
-                    log.line(f"openlist mkdir non-200: path={cur} code={code} message={str(resp.get('message') or '')}")
-            except Exception as e:
-                if log is not None:
-                    log.line(
-                        f"openlist mkdir exception: path={cur} err={str(e).strip() or type(e).__name__} "
-                        f"http_status={getattr(e, 'http_status', None)} api_code={getattr(e, 'api_code', None)} api_message={getattr(e, 'api_message', None)}"
-                    )
 
     def _persist_snapshots(self, sync_task_id: int, source_map: dict[str, FileMeta], target_map: dict[str, FileMeta]) -> None:
         now = datetime.now(timezone.utc).replace(tzinfo=None)

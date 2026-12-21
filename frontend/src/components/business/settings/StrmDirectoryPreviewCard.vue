@@ -23,7 +23,8 @@ import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatTime } from '@/lib/monitorOrganize'
 import { useAuthStore } from '@/stores/auth'
 
-defineEmits<{
+const emit = defineEmits<{
+  (e: 'cache-updated', accounts: StrmPreviewAccountCacheItem[]): void
   (e: 'jump-sync'): void
   (e: 'jump-config'): void
 }>()
@@ -91,6 +92,7 @@ async function loadCacheStatus(opts?: { silent?: boolean }) {
     )
     if (controller.signal.aborted) return
     data.value = res
+    emit('cache-updated', res.accounts_cache)
     stopPoll()
     if (res.accounts_cache.some((a) => a.status === 'refreshing')) {
       pollTimer = setTimeout(() => void loadCacheStatus({ silent: true }), 2500)
@@ -130,6 +132,8 @@ function accountStatusBadge(status: string): { label: string; cls: string } {
       return { label: '缓存就绪', cls: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' }
     case 'refreshing':
       return { label: '刷新中', cls: 'bg-sky-500/15 text-sky-700 dark:text-sky-300' }
+    case 'empty_scan_dir':
+      return { label: '扫描目录为空', cls: 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]' }
     case 'empty_cache':
       return { label: '缓存为空', cls: 'bg-amber-500/15 text-amber-700 dark:text-amber-300' }
     case 'no_scan_path':
@@ -144,7 +148,7 @@ function accountStatusBadge(status: string): { label: string; cls: string } {
 }
 
 function openStrmInFileManager() {
-  void router.push('/organize/files')
+  void router.push({ path: '/organize/files', query: { source_key: 'local:1', path: '/strm' } })
 }
 
 onMounted(() => void loadCacheStatus())

@@ -5,6 +5,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy import inspect as sa_inspect, select, update
 from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request
@@ -29,7 +30,6 @@ def _now_iso() -> str:
 
 import re
 
-_SHAREURL_EXTRACT_CODE_FRAG_RE = re.compile(r"^[A-Za-z0-9]{4,8}$")
 # Issue #6: 移动云盘分享链接的必填 hash 路由（如 https://yun.139.com/shareweb/#/w/i/xxxx 或含 ?fid= 子目录参数）
 _CLOUD139_HOSTS = ("yun.139.com", "caiyun.139.com", "mcloud.139.com")
 _CLOUD139_HASH_PREFIXES = ("/w/", "/m/", "/share/", "/s/")
@@ -46,7 +46,7 @@ def sanitize_shareurl(raw_url: str | None) -> str:
     - 各网盘进入子目录后的非空定位片段（#/list/share/<fid>...，空壳 #/list/share 仍裁除）；
     - 115 / 百度等 4–8 位纯提取码片段（如 #abcd）。
     """
-    from app.services.resource_share_identity import extract_share_url_from_text
+    from app.services.resource_share_identity import extract_share_url_from_text, is_short_share_passcode
 
     url = extract_share_url_from_text(raw_url)
     if not url or url.lower().startswith(("magnet:", "ed2k:")) or "#" not in url:
@@ -64,7 +64,7 @@ def sanitize_shareurl(raw_url: str | None) -> str:
     if _SUBDIR_SHARE_FRAG_RE.match(frag_stripped):
         return url
     # 4. 115/百度 4-8 位纯提取码片段（如 #abcd）
-    if _SHAREURL_EXTRACT_CODE_FRAG_RE.match(frag_stripped):
+    if is_short_share_passcode(frag_stripped):
         return url
     return base.strip()
 
@@ -78,8 +78,16 @@ def _normalize_link(item: Any) -> dict[str, Any] | None:
     status = str(item.get("status") or STATUS_UNKNOWN).strip().lower()
     if status not in _VALID_STATUSES:
         status = STATUS_UNKNOWN
+    share_pwd = str(item.get("share_pwd") or item.get("password") or "").strip()
+    if not share_pwd and ("#" in url or "?" in url):
+        from app.services.resource_share_identity import normalize_share_identity
+
+        identity = normalize_share_identity(url)
+        if identity and identity[0] in ("115", "baidu"):
+            share_pwd = identity[3]
     return {
         "url": url,
+        **({"share_pwd": share_pwd} if share_pwd else {}),
         "status": status,
         "reason": str(item.get("reason") or "").strip() or None,
         "last_checked_at": item.get("last_checked_at") or None,
@@ -185,18 +193,28 @@ def save_share_links(db: Session, task: Task, links: list[dict[str, Any]]) -> li
     return normalized
 
 
-def set_share_links_from_urls(db: Session, task: Task, urls: list[str], *, source: str = "manual") -> list[dict[str, Any]]:
+def set_share_links_from_urls(
+    db: Session,
+    task: Task,
+    urls: list[str],
+    *,
+    source: str = "manual",
+    bump_on_change: bool = False,
+) -> list[dict[str, Any]]:
     """按 url 有序列表重建多链接：保留旧元数据，新 url 置 unknown；urls[0] 提升为活跃链接。"""
     cleaned = [sanitize_shareurl(x) for x in (urls or [])]
     cleaned = list(dict.fromkeys(x for x in cleaned if x))
     if not cleaned:
         raise bad_request("TASK_SHAREURLS_EMPTY", "分享链接列表不能为空")
+    previous_active = str(getattr(task, "shareurl", "") or "").strip()
     old_by_url = {x["url"]: x for x in load_share_links(task)}
     links: list[dict[str, Any]] = []
     for url in cleaned:
         old = old_by_url.get(url)
         links.append(old if old is not None else new_link(url, source=source))
     task.shareurl = cleaned[0]
+    if bump_on_change and previous_active != cleaned[0]:
+        _bump_binding_version(task, source=source, db=db)
     return save_share_links(db, task, links)
 
 
@@ -223,7 +241,143 @@ def mark_link_status(db: Session, task_id: int, url: str, *, status: str, reason
     return True
 
 
-def promote_link(db: Session, task_id: int, url: str) -> bool:
+def _safe_int_version(raw: Any) -> int:
+    try:
+        val = int(raw or 0)
+        return max(0, val)
+    except (TypeError, ValueError):
+        logger.warning("binding_version 非法值 %r，按 0 处理", raw)
+        return 0
+
+
+def preserve_monotonic_binding_version(task: Task, merged_extra: Any) -> Any:
+    """防止前端旧弹窗保存 extra 时把已递增的 auto_search.binding_version 倒退回旧值。"""
+    if not isinstance(merged_extra, dict):
+        return merged_extra
+    try:
+        prev_obj = json.loads(task.extra_json) if getattr(task, "extra_json", None) else {}
+    except Exception as exc:
+        logger.debug("preserve_monotonic_binding_version parse skipped: %s", type(exc).__name__)
+        return merged_extra
+    prev_auto = prev_obj.get("auto_search") if isinstance(prev_obj, dict) and isinstance(prev_obj.get("auto_search"), dict) else None
+    if not prev_auto:
+        return merged_extra
+    old_v = _safe_int_version(prev_auto.get("binding_version"))
+    m_auto = dict(merged_extra.get("auto_search") or {}) if isinstance(merged_extra.get("auto_search"), dict) else {}
+    if old_v > _safe_int_version(m_auto.get("binding_version")):
+        m_auto["binding_version"] = old_v
+        for bk in ("last_binding_source", "last_binding_at"):
+            if bk in prev_auto:
+                m_auto[bk] = prev_auto[bk]
+        merged_extra["auto_search"] = m_auto
+    return merged_extra
+
+
+def _bump_binding_version(task: Task, *, source: str = "manual", db: Session | None = None) -> int:
+    """门③ 原子版本锁：加行锁并新鲜读取 extra_json 后单调递增 binding_version；解析异常时保留原 blob 绝不清空兄弟键。"""
+    tid = int(getattr(task, "id", 0) or 0)
+    db_raw: Any = None
+    has_db_fresh = False
+    if db is not None and tid > 0:
+        try:
+            dialect = db.get_bind().dialect.name if db.get_bind() is not None else ""
+            if dialect == "sqlite":
+                db.execute(update(Task).where(Task.id == tid).values(updated_at=Task.updated_at))
+            stmt = select(Task.extra_json).where(Task.id == tid)
+            if dialect != "sqlite":
+                stmt = stmt.with_for_update()
+            row = db.execute(stmt.execution_options(populate_existing=True)).first()
+            if row is not None:
+                db_raw = row[0]
+                has_db_fresh = True
+        except Exception as exc:
+            logger.warning("bump_binding_version 行锁新鲜读取失败 task_id=%s err=%s", tid, type(exc).__name__)
+
+    extra_dirty = False
+    try:
+        state = sa_inspect(task)
+        extra_dirty = bool(state.attrs.extra_json.history.has_changes())
+    except Exception as exc:
+        logger.debug("bump_binding_version inspect extra_json skipped: %s", type(exc).__name__)
+        extra_dirty = False
+
+    raw_mem = getattr(task, "extra_json", None)
+    base_raw = raw_mem if (extra_dirty or not has_db_fresh) else db_raw
+
+    if base_raw:
+        try:
+            extra = json.loads(base_raw)
+        except Exception as exc:
+            logger.warning("bump_binding_version 保留损坏 extra_json 避免清空兄弟键 task_id=%s err=%s", tid, type(exc).__name__)
+            return -1
+        if not isinstance(extra, dict):
+            logger.warning("bump_binding_version extra_json 非 dict，保留原值 task_id=%s type=%s", tid, type(extra).__name__)
+            return -1
+    else:
+        extra = {}
+
+    db_ver = 0
+    if has_db_fresh and db_raw:
+        try:
+            parsed_db = json.loads(db_raw)
+            if isinstance(parsed_db, dict):
+                db_auto = parsed_db.get("auto_search")
+                if isinstance(db_auto, dict):
+                    db_ver = _safe_int_version(db_auto.get("binding_version"))
+        except Exception as exc:
+            logger.warning("bump_binding_version 解析库内版本跳过 task_id=%s err=%s", tid, type(exc).__name__)
+
+    auto_cfg = extra.get("auto_search")
+    if not isinstance(auto_cfg, dict):
+        auto_cfg = {"enabled": False} if auto_cfg is False else {}
+    else:
+        auto_cfg = dict(auto_cfg)
+    mem_ver = _safe_int_version(auto_cfg.get("binding_version"))
+    next_ver = max(db_ver, mem_ver) + 1
+    auto_cfg["binding_version"] = next_ver
+    auto_cfg["last_binding_source"] = str(source or "manual")
+    auto_cfg["last_binding_at"] = _now_iso()
+    extra["auto_search"] = auto_cfg
+    task.extra_json = json.dumps(extra, ensure_ascii=False)
+    if has_db_fresh and source in ("auto_search", "repair"):
+        from app.services.drama_writer_scope import committed_link_change
+        committed_link_change(db, task, db_ver, next_ver)
+    return next_ver
+
+
+def save_verified_anchor(db, task_id, url, anchor):
+    from app.services.drama_writer_scope import guard_callbacks
+
+    guard_callbacks(db, [task_id])
+    if anchor and anchor.state == "verified":
+        from app.services.drama_progress_marks import record_progress_mark
+        from app.services.drama_start_anchor import anchor_hash, binding_version
+        row = db.get(Task, task_id, with_for_update=True)
+        if (row and row.shareurl == url and binding_version(row) == anchor.binding_version
+                and anchor_hash(url, row.startfid) == anchor.anchor_fid_hash):
+            record_progress_mark(db, row, anchor=anchor)
+
+
+def switch_start_anchor(db, task, new_url, *, explicit=False):
+    """Invalidate source identity without turning a missing boundary into an unrestricted run."""
+    from app.services.drama_progress_marks import mark_view, read_progress_marks, record_progress_mark
+    from app.services.drama_start_anchor import resolve_start_anchor
+
+    mark = read_progress_marks(db, [task.id]).get(task.id)
+    prior = mark_view(task, mark).anchor
+    if explicit:
+        decision = resolve_start_anchor(dict(startfid=task.startfid, shareurl=new_url, clear_start_anchor=not task.startfid),
+                                        new_url, [])
+    else:
+        if prior.state == "none":
+            return
+        task.startfid = None
+        decision = resolve_start_anchor(task, new_url, [], prior)
+    if mark or decision.state != "none":
+        record_progress_mark(db, task, anchor=decision)
+
+
+def promote_link(db: Session, task_id: int, url: str, *, source: str = "manual") -> bool:
     """将指定链接提升为活跃链接（移到首位、置 ok、同步 shareurl、清空 shareurl_ban）。"""
     task = db.get(Task, int(task_id))
     if task is None:
@@ -234,6 +388,11 @@ def promote_link(db: Session, task_id: int, url: str) -> bool:
     if hit is None:
         return False
     previous_active = str(getattr(task, "shareurl", "") or "").strip()
+    _guard_backup_switch(db, task, url, source)
+    if previous_active != url:
+        from app.services.drama_writer_scope import guard_callbacks
+        guard_callbacks(db, [task.id])
+        _bump_binding_version(task, source=source, db=db)
     hit["status"] = STATUS_OK
     hit["reason"] = None
     hit["last_checked_at"] = _now_iso()
@@ -241,9 +400,8 @@ def promote_link(db: Session, task_id: int, url: str) -> bool:
     task.shareurl = url
     task.shareurl_ban = None
     task.shareurl_list_json = json.dumps(links, ensure_ascii=False)
-    if previous_active and previous_active != url:
-        # startfid 是旧主链接内的文件 fid，换链后失效，保留会使起始文件过滤静默失效
-        task.startfid = None
+    if previous_active != url and previous_active:
+        switch_start_anchor(db, task, url)
     db.flush()
     return True
 
@@ -265,6 +423,34 @@ def pick_run_link_candidates(task: Task | Any) -> list[str]:
     return out
 
 
+def _landing_key(db, task, url):
+    from app.services.drama_start_anchor import binding_version
+    from app.services.invalid_share_links import canonical_share_key
+
+    tx = db.get_nested_transaction() or db.get_transaction()
+    return tx, task.task_uid, binding_version(task), task.account_name, task.savepath, canonical_share_key(url) or url
+
+
+def remember_landing(db, task, url, *, cross_drive=False):
+    """Only a receipt in this transaction and binding can authorize a backup switch."""
+    if isinstance(task, Task) and db.in_transaction():
+        db.info["backup_landing"] = (cross_drive, _landing_key(db, task, url))
+
+
+def _guard_backup_switch(db, task, new_url, source):
+    from app.services.drama_link_stability import same_share
+
+    if source not in ("auto_search", "repair", "auto_cross_drive"):
+        return
+    # Compare the incoming share code. replace_url may only be an unrelated entry to remove.
+    if source != "auto_cross_drive" and not any(
+            same_share(link["url"], new_url) and not same_share(link["url"], task.shareurl)
+            for link in load_share_links(task)):
+        return
+    if db.info.pop("backup_landing", None) != (source == "auto_cross_drive", _landing_key(db, task, new_url)):
+        raise bad_request("TASK_SHAREURL_INVALID", "备用分享尚未确认转存落地，保留当前绑定")
+
+
 def replace_active_link(
     db: Session,
     task: Task,
@@ -279,30 +465,38 @@ def replace_active_link(
 
     replace_url：被 new_url 替代的原链接（如带 fid 重写前的备用链接），从列表中移除。
 
-    供自动修复/自动换链调用：与新链接不同网盘类型的历史链接会被丢弃（而非抛错），
-    避免历史脏数据导致整个任务永远修复失败。
+    保留其他网盘的可用历史链接，忽略无法识别的旧数据。
     """
     new_url = str(new_url or "").strip()
     if not new_url:
         raise bad_request("TASK_SHAREURLS_EMPTY", "分享链接列表不能为空")
     new_drive_type = AdapterRegistry.detect_drive_type(new_url)
     old_active = str(getattr(task, "shareurl", "") or "").strip()
-    drop = {str(replace_url or "").strip()} - {""}
-
-    def _same_drive(url: str) -> bool:
-        return AdapterRegistry.detect_drive_type(url) == new_drive_type
-
-    old_urls = [x["url"] for x in load_share_links(task) if x["url"] not in drop]
-    others = [u for u in old_urls if u not in (new_url, old_active) and _same_drive(u)]
-    urls = [new_url] + others
-    keep_old_active = bool(old_active) and old_active != new_url and _same_drive(old_active)
+    replaced = str(replace_url or "").strip()
+    _guard_backup_switch(db, task, new_url, source)
+    urls = [new_url]
+    for link in load_share_links(task):
+        url = link["url"]
+        drive = AdapterRegistry.detect_drive_type(url)
+        if not drive or url in (new_url, old_active):
+            continue
+        if drive == new_drive_type and url == replaced:
+            continue
+        if drive == new_drive_type or link["status"] != STATUS_INVALID:
+            urls.append(url)
+    old_drive = AdapterRegistry.detect_drive_type(old_active) if old_active else None
+    keep_old_active = bool(old_drive and old_active != new_url and (
+        (old_drive == new_drive_type and old_active != replaced) or
+        (old_drive != new_drive_type and not mark_old_invalid)
+    ))
     if keep_old_active:
         urls.append(old_active)
+    from app.services.drama_writer_scope import guard_callbacks
+    guard_callbacks(db, [task.id])
     links = set_share_links_from_urls(db, task, urls, source=source)
     now = _now_iso()
     if old_active and old_active != new_url:
-        # 换链后旧链接内的 startfid 失效，必须清空，否则起始文件过滤会静默失效
-        task.startfid = None
+        switch_start_anchor(db, task, new_url)
     for link in links:
         if link["url"] == new_url:
             link["status"] = STATUS_OK
@@ -314,6 +508,8 @@ def replace_active_link(
             link["last_checked_at"] = now
     task.shareurl_list_json = json.dumps(links, ensure_ascii=False)
     task.shareurl_ban = None
+    if old_active != new_url:
+        _bump_binding_version(task, source=source, db=db)
     db.flush()
     return links
 
@@ -326,6 +522,7 @@ def check_task_share_links(db: Session, task: Task, *, shareurls: list[str] | No
     """
     from app.schemas.task_browse import SharePreviewBatchIn
     from app.services.share_preview_batch import preview_share_batch
+    from app.services.share_preview_outcome import is_preview_usable_for_binding, preview_link_status
 
     links = load_share_links(task)
     stored_by_url = {x["url"]: x for x in links}
@@ -343,9 +540,9 @@ def check_task_share_links(db: Session, task: Task, *, shareurls: list[str] | No
     results: list[dict[str, Any]] = []
     for url in urls:
         row = by_url.get(url)
-        ok = bool(getattr(row, "ok", False)) if row is not None else False
+        ok = is_preview_usable_for_binding(row)
         message = (str(getattr(row, "message", "") or "").strip() or None) if row is not None else "验证无结果"
-        status = STATUS_OK if ok else STATUS_INVALID
+        status = preview_link_status(row)
         link = stored_by_url.get(url)
         if link is not None:
             link["status"] = status
@@ -358,7 +555,7 @@ def check_task_share_links(db: Session, task: Task, *, shareurls: list[str] | No
                 "ok": ok,
                 "message": message,
                 "status": status,
-                "latest_video": latest.model_dump() if latest is not None else None,
+                "latest_video": latest.model_dump() if hasattr(latest, "model_dump") else latest,
             }
         )
     task.shareurl_list_json = json.dumps(links, ensure_ascii=False)

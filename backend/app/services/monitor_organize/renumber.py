@@ -779,15 +779,14 @@ def renumber_variety(
     dir_cache: dict[str, str] = {}
     total_to_rename = len(pending)
     if pending:
-        renumber_lock_paths = list(
-            dict.fromkeys([root] + [str(e.get("dst_dir") or e.get("dir") or root) for e in pending])
-        )
+        renumber_lock_paths = list(dict.fromkeys([root] + [str(e.get("dst_dir") or e.get("dir") or root) for e in pending]))
         with acquire_account_write(
             normalize_account_key(resolved),
             paths=renumber_lock_paths,
             owner="variety_renumber",
             wait_seconds=60.0,
         ):
+            _capture_pending_versions(db, resolved, pending)
             for idx, entry in enumerate(pending, start=1):
                 if cancel_event is not None and cancel_event.is_set():
                     cancelled = True
@@ -936,6 +935,23 @@ def renumber_variety(
     }
 
 
+def _capture_pending_versions(db, name, entries):
+    from sqlalchemy import select
+    from app.models import DriveAccount
+    from app.services.delete_protection import snapshot_sources
+    if not db or name.lower() == "local":
+        return
+    aid = db.scalar(select(DriveAccount.id).where(DriveAccount.name == name))
+    if not aid:
+        return
+    paths = [applier.norm_join(e["dir"], e["old"]) for e in entries]
+    versions = snapshot_sources(db, aid, [{"path": p} for p in paths])
+    for path, entry in zip(paths, entries):
+        fid, version = versions.get(path) or ("", "")
+        if version and fid == str(entry["fid"]):
+            entry["removed_source"] = (path, dict(source_fid=fid, source_version=version))
+
+
 def _emit_renumber_mutation(
     account_name: str,
     root: str,
@@ -970,8 +986,9 @@ def _emit_renumber_mutation(
                 eff_acc_id = int(row[0] or 0)
                 eff_drive = eff_drive or str(row[1] or "")
         touched = list(dict.fromkeys([root] + [str(it.get("dst_dir") or it.get("dir") or root) for it in items if isinstance(it, dict)]))[:64]
+        sources = dict(it["removed_source"] for it in items if it.get("removed_source") and not it.get("error"))
         emit_simple_mutation(
-            source="variety_renumber",
+            source="variety_renumber", metadata={"removed_paths": list(sources), "removed_sources": sources},
             ops=["rename", "move"],
             paths=touched or [root],
             account_id=0 if is_local else eff_acc_id,

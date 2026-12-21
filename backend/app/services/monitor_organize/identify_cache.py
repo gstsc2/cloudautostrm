@@ -136,7 +136,9 @@ def _mem_get(engine_or_key: str, cache_key: str | None = None) -> tuple[dict[str
             _MEM_CACHE.pop(full_key, None)
             return None
         _MEM_CACHE.move_to_end(full_key)
-        return dict(meta), dict(payload)
+        import copy
+
+        return copy.deepcopy(meta), copy.deepcopy(payload)
 
 
 def _mem_set(
@@ -149,10 +151,14 @@ def _mem_set(
 ) -> None:
     if not cache_key or ttl_seconds <= 0:
         return
+    import copy
+
     full_key = (str(engine_id or ""), str(cache_key))
     expires_mono = time.monotonic() + float(ttl_seconds)
+    meta_copy = copy.deepcopy(meta)
+    payload_copy = copy.deepcopy(payload)
     with _MEM_LOCK:
-        _MEM_CACHE[full_key] = (expires_mono, dict(meta), dict(payload))
+        _MEM_CACHE[full_key] = (expires_mono, meta_copy, payload_copy)
         _MEM_CACHE.move_to_end(full_key)
         while len(_MEM_CACHE) > _MEM_MAXSIZE:
             _MEM_CACHE.popitem(last=False)
@@ -565,6 +571,10 @@ def invalidate_identify_cache_by_tmdb_or_titles(
         except Exception as exc:
             logger.debug("invalidate_identify_cache_by_tmdb_or_titles skipped: %s", exc)
     clear_memory_cache()
+    if db is not None and db.in_transaction():
+        from app.db.session import after_session_commit
+
+        after_session_commit(db, clear_memory_cache)
     return deleted
 
 

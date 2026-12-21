@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Bot, Clapperboard, Search } from 'lucide-vue-next'
 import SettingsSubRail, { type SettingsSubRailItem } from '@/components/business/settings/SettingsSubRail.vue'
@@ -25,28 +25,10 @@ function resolveSub(): EngineTab {
   return 'tmdb'
 }
 
-const activeSub = ref<EngineTab>(resolveSub())
-
-watch(
-  () => [route.query.sub, route.query.section],
-  () => {
-    const s = String(route.query.sub || '').toLowerCase()
-    if (s === 'tmdb' || s === 'ai' || s === 'search') {
-      activeSub.value = s
-    } else if (s === 'hdhive') {
-      activeSub.value = 'search'
-    } else if (route.query.section === 'ai') {
-      activeSub.value = 'ai'
-    } else if (route.query.section === 'resource_search') {
-      activeSub.value = 'search'
-    } else if (route.query.section === 'tmdb') {
-      activeSub.value = 'tmdb'
-    }
-  },
-)
+// Keep the editor mounted until the settings navigation guard accepts the route.
+const activeSub = computed(resolveSub)
 
 function selectSub(tab: EngineTab) {
-  activeSub.value = tab
   void router.replace({ path: route.path, query: { ...route.query, section: 'engines', sub: tab } })
 }
 </script>

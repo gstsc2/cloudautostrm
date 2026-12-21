@@ -59,7 +59,7 @@ const StubBox = defineComponent({
       h(
         'div',
         { 'data-open': String(props.open ?? ''), 'data-title': String(props.title ?? '') },
-        [slots.default?.(), slots.actions?.(), slots.footer?.()],
+        [slots['header-extra']?.(), slots.default?.(), slots.actions?.(), slots.footer?.()],
       )
   },
 })
@@ -70,10 +70,12 @@ describe('UX31-INV-5: PluginsSection RBAC isolation, legacy redirects & standalo
     const pluginsEnabledResults: boolean[] = []
     const syncPluginsEnabledResults: boolean[] = []
     const uploadPolicyEnabledResults: boolean[] = []
+    const permissions = ['task:read']
+    const query = { section: 'plugins', builtin: 'edge_gateway' }
 
     const Comp = loadSfc(sfcPath, {
       'vue-router': {
-        useRoute: () => ({ path: '/settings', query: { section: 'plugins', builtin: 'edge_gateway' } }),
+        useRoute: () => ({ path: '/settings', query }),
         useRouter: () => ({ replace: vi.fn(), push: vi.fn() }),
       },
       '@tanstack/vue-query': {
@@ -94,6 +96,9 @@ describe('UX31-INV-5: PluginsSection RBAC isolation, legacy redirects & standalo
       '@/components/ui/badge': { Badge: StubBox },
       '@/components/ui/toggle-switch': { ToggleSwitch: StubBox },
       '@/components/business/settings/PluginHubMarketAndAI.vue': StubBox,
+      '@/components/business/settings/ptQb/PtQbModalPanel.vue': StubBox,
+      '@/components/business/settings/musicStrm/MusicStrmModalPanel.vue': StubBox,
+      '@/components/business/settings/dl302/Dl302EdgeGatewayPanel.vue': StubBox,
       '@/hooks/queries/extensions': {
         usePluginsQuery: (enabledFn?: () => boolean) => {
           pluginsEnabledResults.push(Boolean(enabledFn ? enabledFn() : true))
@@ -101,10 +106,16 @@ describe('UX31-INV-5: PluginsSection RBAC isolation, legacy redirects & standalo
         },
         useSyncPluginsQuery: (enabledFn?: () => boolean) => {
           syncPluginsEnabledResults.push(Boolean(enabledFn ? enabledFn() : true))
-          return { data: ref([]), isLoading: ref(false) }
+          return { data: ref([
+            { plugin_key: 'emby', module_name: 'old-emby', source_type: 'py', runtime_status: 'migrated_to_media_targets' },
+            { plugin_key: 'plex', module_name: 'old-plex', source_type: 'py', runtime_status: 'migration_needs_manual' },
+            { plugin_key: 'custom_sync', module_name: 'custom_sync', source_type: 'custom_py', config_fields: [] },
+          ]), isLoading: ref(false) }
         },
         useBuiltinExtensionModulesQuery: () => ({
           data: ref([
+            { module_key: 'pt_qb', name: 'PT 下载与保种', badge_label: '内测插件', enabled: false },
+            { module_key: 'music_strm', name: '音乐流 STRM', badge_label: '内测插件', enabled: false },
             {
               module_key: 'edge_gateway',
               name: '外部 302 边缘网关',
@@ -144,7 +155,7 @@ describe('UX31-INV-5: PluginsSection RBAC isolation, legacy redirects & standalo
         TASK_READ: 'task:read',
       },
       '@/stores/auth': {
-        useAuthStore: () => ({ permissions: ['task:read'] }),
+        useAuthStore: () => ({ permissions }),
       },
       '@/types/extensions': { PLUGIN_CATEGORIES: ['联动与工具'] },
     })
@@ -159,6 +170,29 @@ describe('UX31-INV-5: PluginsSection RBAC isolation, legacy redirects & standalo
     // ?builtin=edge_gateway auto-opens the modal
     expect(html).toContain('data-open="true"')
     expect(html).toContain('data-title="外部 302 边缘网关"')
+    expect(html).not.toContain('需要手动核对')
+
+    permissions.push('plugin:read')
+    const visible = await renderToString(createSSRApp(Comp))
+    expect(syncPluginsEnabledResults).toEqual([false, true])
+    expect(visible).toContain('Plex 需要手动核对')
+    expect(visible).toContain('媒体库与刮削补全 → 媒体库目标')
+    expect(visible).not.toContain('old-emby')
+    expect(visible).not.toContain('old-plex')
+    expect(visible).toContain('custom_sync')
+    expect(html).toMatch(/PT 下载与保种<\/h3>\s*<span[^>]*>内测插件/)
+    expect(html).toMatch(/音乐流 STRM<\/h3>\s*<span[^>]*>内测插件/)
+    expect(html.match(/内测插件/g)).toHaveLength(2)
+    for (const [key, title, permission] of [
+      ['pt_qb', 'PT 下载与保种', 'task:read'],
+      ['music_strm', '音乐流 STRM', 'sync:read'],
+    ]) {
+      permissions.splice(0, permissions.length, permission)
+      query.builtin = key
+      const dialog = await renderToString(createSSRApp(Comp))
+      expect(dialog).toContain(`data-title="${title}"`)
+      expect(dialog.match(/内测插件/g)).toHaveLength(3)
+    }
   })
 
   it('mounts Dl302EdgeGatewayPanel standalone without DL302_CTX_KEY provide (zero throw)', async () => {
@@ -186,36 +220,79 @@ describe('UX31-INV-5: PluginsSection RBAC isolation, legacy redirects & standalo
       './useDl302State': { DL302_CTX_KEY: Symbol('dl302') },
     })
 
-    const html = await renderToString(createSSRApp(Comp))
+    const html = await renderToString(createSSRApp(Comp).component('RouterLink', StubBox))
     expect(html).toBeTruthy()
   })
 
   it('gates OpenListSection test-escape-hatch button strictly by TASK_WRITE while allowing SYNC_WRITE to save', async () => {
     const sfcPath = path.resolve(SRC_ROOT, 'components/business/settings/system/OpenListSection.vue')
+    const permissions = ['sync:write']
+    const mutate = vi.fn()
+    const testOpenListEscapeHatch = vi.fn().mockResolvedValue({ ok: true, message: '连接成功', mappings: [] })
+    const mappings = { '115': '/媒体库' }
+    const buttons = new Map<string, () => void | Promise<void>>()
+    const Button = defineComponent({
+      props: ['onClick', 'disabled'],
+      setup(props, { slots }) {
+        return () => {
+          const children = slots.default?.() ?? []
+          const label = children.map((node) => typeof node.children === 'string' ? node.children : '').join('').trim()
+          if (!props.disabled) buttons.set(label, props.onClick)
+          return h('button', children)
+        }
+      },
+    })
     const Comp = loadSfc(sfcPath, {
-      '@/components/ui/button': { Button: StubBox },
+      '@/components/ui/button': { Button },
       '@/components/ui/input': { Input: StubBox },
       '@/components/ui/badge': { Badge: StubBox },
       '@/components/ui/setting-card': { SettingCard: StubBox },
       '@/composables/useToast': { useToast: () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() } }) },
       '@/constants/permissions': { SYNC_WRITE: 'sync:write', TASK_WRITE: 'task:write' },
-      '@/stores/auth': { useAuthStore: () => ({ permissions: ['sync:write'] }) },
+      '@/stores/auth': { useAuthStore: () => ({ permissions }) },
       '@/hooks/queries/settings': {
-        useOpenListConfigQuery: () => ({ data: ref({ url: '', has_token: false, fallback_mappings: {} }), isLoading: ref(false), isFetching: ref(false), refetch: vi.fn() }),
+        useOpenListConfigQuery: () => ({ data: ref({ url: ' https://example.org ', has_token: true, fallback_mappings: mappings }), isLoading: ref(false), isFetching: ref(false), refetch: vi.fn() }),
       },
       '@/hooks/mutations/settings': {
-        usePatchOpenListConfigMutation: () => ({ mutate: vi.fn(), isPending: ref(false) }),
+        usePatchOpenListConfigMutation: () => ({ mutate, isPending: ref(false) }),
       },
-      '@/api/openlist': { testOpenListEscapeHatch: vi.fn() },
+      '@/api/openlist': { testOpenListEscapeHatch },
       '@/utils/driveType': { getDriveTypeLabel: (k: string) => k },
     })
 
     const html = await renderToString(createSSRApp(Comp))
-    expect(html).toContain('保存 OpenList 配置')
+    expect(html).toContain('访问令牌 Token')
+    expect(html).toContain('已设置')
+    expect(html).not.toContain('播放兜底回退映射')
+    expect(html).not.toContain('Pro')
+    expect(html).not.toContain('测试基础连接')
     expect(html).not.toContain('测试连通与全部映射')
+    buttons.get('保存 OpenList 配置')!()
+    const url = 'https://example.org'
+    expect(mutate.mock.calls[0][0]).toStrictEqual({ url })
+
+    const pro = { mode: 'pro_fallback' }
+    const restricted = await renderToString(createSSRApp(Comp, pro))
+    expect(restricted).toContain('播放兜底回退映射')
+    expect(restricted).not.toContain('测试连通与全部映射')
+    expect(restricted).not.toContain('测试基础连接')
+
+    permissions.splice(0, 1, 'task:write')
+    const syncHtml = await renderToString(createSSRApp(Comp))
+    expect(syncHtml).toContain('测试基础连接')
+    await buttons.get('测试基础连接')!()
+    expect(testOpenListEscapeHatch).toHaveBeenCalledWith({ url, token: null, fallback_mappings: {} })
+
+    buttons.clear()
+    const proHtml = await renderToString(createSSRApp(Comp, pro))
+    expect(proHtml).toContain('测试连通与全部映射')
+    await buttons.get('测试连通与全部映射')!()
+    expect(testOpenListEscapeHatch).toHaveBeenLastCalledWith({ url, token: null, fallback_mappings: mappings })
+    buttons.get('保存 OpenList 配置')!()
+    expect(mutate.mock.calls[1][0]).toStrictEqual({ url, fallback_mappings: mappings })
   })
 
-  it('verifies SettingsPage redirects legacy dl302&sub=edge and openlist to plugins builtin modals and LibraryHealthSection defaults to /', () => {
+  it('verifies SettingsPage redirects legacy dl302&sub=edge to plugins and openlist to sync and LibraryHealthSection defaults to /', () => {
     const settingsSrc = fs.readFileSync(path.resolve(SRC_ROOT, 'pages/SettingsPage.vue'), 'utf8')
     const pluginsSrc = fs.readFileSync(path.resolve(SRC_ROOT, 'components/business/settings/PluginsSection.vue'), 'utf8')
     const dl302Src = fs.readFileSync(path.resolve(SRC_ROOT, 'components/business/settings/Dl302Section.vue'), 'utf8')
@@ -224,13 +301,14 @@ describe('UX31-INV-5: PluginsSection RBAC isolation, legacy redirects & standalo
 
     expect(settingsSrc).toContain('permission: [PLUGIN_READ, TASK_READ, SYNC_READ]')
     expect(settingsSrc).toContain("builtin: 'edge_gateway'")
-    expect(settingsSrc).toContain("openlist: '/settings?section=plugins&builtin=openlist_bridge'")
+    expect(settingsSrc).toContain("openlist: '/sync?openlist=1'")
 
     expect(pluginsSrc).toContain('z-class="z-[85]"')
     expect(pluginsSrc).not.toContain('<Sheet')
 
     expect(dl302Src).not.toContain('Dl302EdgeGatewayPanel')
     expect(healthSrc).not.toContain('scanRoot.value = latestRoot')
-    expect(syncSrc).toContain("builtin: 'openlist_bridge'")
+    expect(syncSrc).toContain('<OpenListSection mode="sync"')
+    expect(syncSrc).not.toContain("builtin: 'openlist_bridge'")
   })
 })

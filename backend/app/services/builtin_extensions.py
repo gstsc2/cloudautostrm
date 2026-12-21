@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -17,6 +17,7 @@ from app.db.config_store import read_config_raw, write_config_raw
 from app.models.edge_gateway_node import EdgeGatewayNode
 from app.models.hdhive_account import HDHiveAccount
 from app.models.resource_search_source import ResourceSearchSource
+from app.services import pro_engine_bridge
 from app.services.openlist_settings import get_openlist_setting_readonly
 
 logger = logging.getLogger(__name__)
@@ -25,7 +26,32 @@ BUILTIN_EXTENSIONS_CONFIG_KEY = "builtin_extensions_config"
 
 BUILTIN_MODULE_SPECS: tuple[dict[str, Any], ...] = (
     {
+        "module_key": "pt_qb",
+        "pro_required": True,
+        "name": "PT 下载与保种",
+        "badge_label": "内测插件",
+        "description": "RSS 与 Torznab 搜种、追剧订阅、qBittorrent 下载和硬链接入库。",
+        "category": "下载与整理",
+        "read_permissions": (TASK_READ,),
+        "write_permissions": (TASK_WRITE,),
+        "action_label": "管理下载",
+        "modal_width": "max-w-5xl",
+    },
+    {
+        "module_key": "music_strm",
+        "name": "音乐流 STRM",
+        "badge_label": "内测插件",
+        "description": "为网盘无损/高码率音乐独立生成 .strm 并同步歌词与封面，隔离影视主库、默认关闭零负载。",
+        "category": "音乐与播放",
+        "read_permissions": (TASK_READ, SYNC_READ),
+        "write_permissions": (TASK_WRITE, SYNC_WRITE),
+        "action_label": "配置音乐库",
+        "modal_width": "max-w-4xl",
+        "pro_required": True,
+    },
+    {
         "module_key": "edge_gateway",
+        "pro_required": True,
         "name": "外部 302 边缘网关",
         "description": "配对与管理外部 strmedge 边缘节点，提供 HMAC 签发解析、心跳监测与失效 Webhook 推送。",
         "category": "播放与加速",
@@ -56,8 +82,8 @@ BUILTIN_MODULE_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "module_key": "openlist_bridge",
-        "name": "OpenList 辅助连接",
-        "description": "配置 OpenList 服务地址、Token 与播放回退映射，用于跨盘同步与本地互传。",
+        "name": "OpenList 跨盘同步连接",
+        "description": "配置 OpenList 地址与令牌，用于跨盘同步、本地互传与播放回退。",
         "category": "跨盘与挂载",
         "read_permissions": (SYNC_READ, TASK_READ),
         "write_permissions": (SYNC_WRITE, TASK_WRITE),
@@ -66,8 +92,9 @@ BUILTIN_MODULE_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "module_key": "openlist_drive",
-        "name": "OpenList 边缘网盘驱动",
-        "description": "通过外部 OpenList 聚合挂载 PikPak / OneDrive / Google Drive / SMB 等长尾存储，支持非根子目录白名单与 302/流代双模播放。",
+        "name": "OpenList 海外与边缘网盘（Pro）",
+        "pro_required": True,
+        "description": "通过外部服务挂载海外网盘与边缘存储，支持子目录白名单、直连和代理播放。",
         "category": "跨盘与挂载",
         "read_permissions": (SYNC_READ, TASK_READ),
         "write_permissions": (SYNC_WRITE, TASK_WRITE),
@@ -96,6 +123,8 @@ def _safe_decode_json_dict(raw: str | None) -> dict[str, Any]:
 
 def infer_builtin_module_enabled(db: Session, module_key: str) -> bool:
     """纯只读推导单个官方内建模块的存量默认启用状态（零 DB 写操作）。"""
+    if module_key == "music_strm":
+        return False
     if module_key == "edge_gateway":
         return int(db.scalar(select(func.count(EdgeGatewayNode.id))) or 0) > 0
     if module_key == "site_checkin":
@@ -170,6 +199,14 @@ def is_builtin_module_enabled(db: Session, module_key: str) -> bool:
     return infer_builtin_module_enabled(db, module_key)
 
 
+def _is_module_licensed(module_key: str, spec: dict[str, Any]) -> bool:
+    if not spec.get("pro_required"):
+        return True
+    if module_key == "openlist_drive":
+        return bool(pro_engine_bridge.enabled("openlist"))
+    return bool(pro_engine_bridge.is_pro_active())
+
+
 def list_builtin_extension_modules(db: Session, *, permissions: set[str]) -> list[dict[str, Any]]:
     """纯只读列出调用者有权限查看的官方内建扩展模块状态（零写锁）。"""
     from app.services.openlist_drive_plugin import is_openlist_drive_feature_enabled
@@ -188,9 +225,12 @@ def list_builtin_extension_modules(db: Session, *, permissions: set[str]) -> lis
         items.append({
             "module_key": key,
             "name": spec["name"],
+            "badge_label": spec.get("badge_label"),
             "description": spec["description"],
             "category": spec["category"],
             "enabled": bool(explicit[key]["enabled"] if has_explicit else inferred),
+            "pro_required": bool(spec.get("pro_required")),
+            "licensed": _is_module_licensed(key, spec),
             "explicit": has_explicit,
             "inferred_enabled": bool(inferred),
             "can_write": any(p in permissions for p in spec["write_permissions"]),
@@ -217,6 +257,8 @@ def apply_builtin_extension_schedules(scheduler_manager: Any, *, library_health_
     scheduler = getattr(scheduler_manager, "scheduler", None)
     if scheduler is None:
         return
+    sync_pt_qb_schedules(scheduler_manager)
+    sync_music_strm_schedules(scheduler_manager)
     enabled = library_health_enabled
     if enabled is None:
         from app.db.session import SessionLocal
@@ -243,3 +285,71 @@ def apply_builtin_extension_schedules(scheduler_manager: Any, *, library_health_
                 scheduler.remove_job("library_health_weekly")
         except Exception as exc:
             logger.debug("remove library_health_weekly job skipped: %s", exc)
+
+
+def sync_music_strm_schedules(scheduler_manager: Any) -> None:
+    from app.db.session import session_scope
+
+    scheduler = getattr(scheduler_manager, "scheduler", None)
+    with session_scope(auto_commit=False) as db:
+        enabled = pro_engine_bridge.is_pro_active() and is_builtin_module_enabled(db, "music_strm")
+        raw = read_config_raw(db, "music_strm_plugin_config") if enabled else None
+    if not enabled:
+        from app.services.background_jobs import background_job_manager
+
+        for job in background_job_manager.list_jobs("music_strm", limit=1):
+            if not job["finished"]:
+                background_job_manager.cancel("music_strm", job["job_id"])
+    if scheduler is None:
+        return
+    job_id = "music_strm_sync"
+    hours = raw.get("interval_hours") if isinstance(raw, dict) else None
+    if scheduler.get_job(job_id) is not None:
+        scheduler.remove_job(job_id)
+    if type(hours) is not int or hours not in (1, 6, 12, 24):
+        return
+    from app.services.music_strm.jobs import scheduled_sync
+
+    scheduler.add_job(
+        scheduled_sync, trigger="interval", hours=hours, id=job_id, replace_existing=True,
+        max_instances=1, coalesce=True, misfire_grace_time=600,
+    )
+
+
+def _run_scheduled_pt_qb(operation: Callable[[], Any]) -> None:
+    # 授权可能在两次调度同步之间到期，已排队的任务应安静跳过。
+    if pro_engine_bridge.is_pro_active():
+        operation()
+
+
+def sync_pt_qb_schedules(scheduler_manager: Any) -> None:
+    from apscheduler.triggers.interval import IntervalTrigger
+    from app.db.session import session_scope
+    from app.services.pt_qb import orchestrator
+    from app.services.pt_qb.qb_client import clear_session
+
+    scheduler = getattr(scheduler_manager, "scheduler", None)
+    clear_session()
+    if scheduler is None:
+        return
+    with session_scope(auto_commit=False) as db:
+        enabled = pro_engine_bridge.is_pro_active() and is_builtin_module_enabled(db, "pt_qb")
+        raw = read_config_raw(db, "pt_qb_plugin_config") if enabled else None
+    qb = (raw or {}).get("qb", {})
+    for job_id in ("pt_qb_rss_poll", "pt_qb_lifecycle_watch"):
+        if scheduler.get_job(job_id) is not None:
+            scheduler.remove_job(job_id)
+    if not qb.get("url"):
+        orchestrator._active.clear()
+        return
+    orchestrator._active.set()
+    scheduler.add_job(
+        _run_scheduled_pt_qb, args=(orchestrator.pt_qb_rss_poll,), id="pt_qb_rss_poll",
+        trigger=IntervalTrigger(minutes=qb.get("rss_poll_interval_min", 15), jitter=25),
+        max_instances=1, coalesce=True, replace_existing=True,
+    )
+    scheduler.add_job(
+        _run_scheduled_pt_qb, args=(orchestrator.pt_qb_lifecycle_watch,), id="pt_qb_lifecycle_watch",
+        trigger=IntervalTrigger(minutes=2, jitter=10),
+        max_instances=1, coalesce=True, replace_existing=True,
+    )

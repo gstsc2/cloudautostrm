@@ -168,20 +168,85 @@ class DramaSharePlanStageMixin:
 
         plan: list[DramaPlanItem] = []
         for f in candidates:
+            if self.coexist:
+                dest = self.destinations.folder(f["target_season_dir"])
+                if dest.contains_version(f["file_name"], f["file_name_re"]):
+                    continue
+                dest.reserve_version(f["file_name_re"], f["file_name"])
             plan.append(
                 DramaPlanItem(
                     fid=str(f["fid"]),
                     fid_token=(str(f.get("fid_token")) if f.get("fid_token") is not None else None),
                     origin_name=str(f["file_name"]),
                     target_name=str(f["file_name_re"]),
+                    target_season_dir=f.get("target_season_dir", ""),
                     ep_key=f.get("ep_key"),
                     quality_fallback=bool(f.get("quality_fallback") or False),
                     replace_target=f.get("replace_target"),
                     quality_label=str(f.get("quality_label") or ""),
                     file_size=max(0, int(_to_size(f.get("size")) or 0)),
+                    fingerprints=f.get("fingerprints"),
                 )
             )
         return plan
+
+    def _skip_subdir_file(
+        self, *, name, target_name, raw, dest_file_names, ignore_extension, existing_metas,
+        sub_full_path, share_dir_name, effective_share_parent, rename_cfg, bypass_library_dedup, destination,
+    ) -> bool:
+        if self.coexist:
+            if destination.contains_version(name, target_name):
+                self._line(f"跳过: 目标目录已存在相同版本 {target_name}")
+                return True
+            return self._check_library_episode_dedup(
+                name, target_name, file_size=raw.get("size"), full_path=sub_full_path,
+            )[0]
+        relative = destination.relative if destination else ""
+        if existing_metas:
+            if _normalize_name(name, ignore_extension) in dest_file_names:
+                return True
+            if self._is_history_transferred(origin_name=name, target_name="", relative_dir=relative):
+                self._line(f"跳过: 历史已转存 origin={name}")
+                return True
+            skip_after, after_reason = self._check_library_episode_dedup(
+                name, target_name, file_size=raw.get("size"), only_after_only=True, full_path=sub_full_path,
+            )
+            if skip_after:
+                self._line(f"跳过: {after_reason} file={share_dir_name}/{name}")
+                return True
+        else:
+            if (
+                _normalize_name(name, ignore_extension) in dest_file_names
+                or _normalize_name(target_name, ignore_extension) in dest_file_names
+            ):
+                return True
+            if not bypass_library_dedup:
+                if self._is_history_transferred(origin_name=name, target_name=target_name, relative_dir=relative):
+                    self._line(f"跳过: 历史已转存 origin={name} target={target_name}")
+                    return True
+                skip_ep, skip_ep_reason = self._check_library_episode_dedup(
+                    name, target_name, file_size=raw.get("size"), full_path=sub_full_path,
+                )
+                if skip_ep:
+                    self._line(f"跳过: {skip_ep_reason} file={share_dir_name}/{name}")
+                    return True
+                if _is_video_name(name) and dest_file_names:
+                    from app.services.drama_episode_slot import find_dest_slot_collision
+
+                    hit_dest, hit_slot = find_dest_slot_collision(
+                        name,
+                        target_name,
+                        dest_file_list=destination.items if destination else list(dest_file_names),
+                        parent_dir=effective_share_parent or share_dir_name,
+                        full_path=sub_full_path,
+                        task_tmdb_title=str(rename_cfg.get("tmdb_series_title") or self.task_data.get("taskname") or ""),
+                        media_type=str(rename_cfg.get("tmdb_media_type") or ""),
+                        allow_hdr_variants_coexist=bool(self.task_data.get("allow_hdr_variants_coexist", False)),
+                    )
+                    if hit_dest is not None:
+                        self._line(f"跳过: 目标目录已存在同集（异名/跨格式命中 {hit_slot.ep_key or hit_dest.get('file_name', '')}） file={share_dir_name}/{name}")
+                        return True
+        return False
 
     def _sync_share_dir_stage_items(
         self,
@@ -198,6 +263,7 @@ class DramaSharePlanStageMixin:
         sibling_video_names: list[str],
         subdir_summary: Any,
         bypass_library_dedup: bool,
+        dest_relative_path: str = "",
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         from app.services.library_episode_dedup import is_transfer_junk
 
@@ -213,6 +279,8 @@ class DramaSharePlanStageMixin:
                 continue
             if _is_dir(raw):
                 dir_raws.append(raw)
+                continue
+            if self.task_data.get("_cross_drive_trial") and not _is_video_name(name):
                 continue
             if file_pattern and not file_pattern.search(name):
                 self._line(f"跳过: 未命中过滤规则 {share_dir_name}/{name}")
@@ -260,12 +328,32 @@ class DramaSharePlanStageMixin:
             ):
                 self._line(f"跳过: TMDB 全季未匹配到任何候选剧集（已开启跳过未匹配） {share_dir_name}/{name}")
                 continue
+            existing_episodes = None
+            if is_video_or_archive and rename_cfg["can_tmdb_rename"]:
+                if self.destinations.auto or self.coexist:
+                    existing_episodes = self.destinations.resolve(name, name, dest_relative_path).episode_pairs()
+                else:
+                    existing_episodes = extract_existing_dest_episodes(dest_file_names)
             target_name = (
-                self._resolve_subdir_target_name(name, cfg=rename_cfg, sibling_names=sibling_video_names, parent_dir=effective_share_parent, dir_summary=subdir_summary, existing_dest_episodes=extract_existing_dest_episodes(dest_file_names))
-                if is_video_or_archive
-                else name
+                self._resolve_subdir_target_name(
+                    name, cfg=rename_cfg, sibling_names=sibling_video_names, parent_dir=effective_share_parent,
+                    dir_summary=subdir_summary, existing_dest_episodes=existing_episodes,
+                )
+                if is_video_or_archive else name
             )
+            destination = None
+            if self.destinations.auto or self.coexist:
+                destination = self.destinations.resolve(target_name, name, dest_relative_path)
+                target_name = self.destinations.target_name(target_name)
+                if not self.coexist:
+                    dest_file_names = {_normalize_name(n, ignore_extension) for n in destination.names}
             sub_full_path = f"{effective_share_parent}/{name}" if effective_share_parent else f"{share_dir_name}/{name}"
+            from app.services.drama_cross_progress import already_covered
+
+            if selected_fids is None and already_covered(
+                self.task_data.get("_cross_drive_pairs"), target_name, name, effective_share_parent,
+            ):
+                continue
             existing_metas = (
                 []
                 if bypass_library_dedup
@@ -274,66 +362,32 @@ class DramaSharePlanStageMixin:
                     target_name=target_name,
                     parent_dir=effective_share_parent or share_dir_name,
                     full_path=sub_full_path,
+                    dest_file_list=destination.items if destination else None,
+                    dest_relative_path=destination.relative if destination else dest_relative_path,
                 )
             )
-            if existing_metas:
-                if _normalize_name(name, ignore_extension) in dest_file_names:
-                    continue
-                if self._is_history_transferred(origin_name=name, target_name=""):
-                    self._line(f"跳过: 历史已转存 origin={name}")
-                    continue
-                skip_after, after_reason = self._check_library_episode_dedup(
-                    name, target_name, file_size=raw.get("size"), only_after_only=True, full_path=sub_full_path,
-                )
-                if skip_after:
-                    self._line(f"跳过: {after_reason} file={share_dir_name}/{name}")
-                    continue
-            else:
-                if (
-                    _normalize_name(name, ignore_extension) in dest_file_names
-                    or _normalize_name(target_name, ignore_extension) in dest_file_names
-                ):
-                    continue
-                if not bypass_library_dedup:
-                    if self._is_history_transferred(origin_name=name, target_name=target_name):
-                        self._line(f"跳过: 历史已转存 origin={name} target={target_name}")
-                        continue
-                    skip_ep, skip_ep_reason = self._check_library_episode_dedup(
-                        name, target_name, file_size=raw.get("size"), full_path=sub_full_path,
-                    )
-                    if skip_ep:
-                        self._line(f"跳过: {skip_ep_reason} file={share_dir_name}/{name}")
-                        continue
-                    if _is_video_name(name) and dest_file_names:
-                        from app.services.drama_episode_slot import find_dest_slot_collision
-
-                        hit_dest, hit_slot = find_dest_slot_collision(
-                            name,
-                            target_name,
-                            dest_file_list=list(dest_file_names),
-                            parent_dir=effective_share_parent or share_dir_name,
-                            full_path=sub_full_path,
-                            task_tmdb_title=str(rename_cfg.get("tmdb_series_title") or self.task_data.get("taskname") or ""),
-                            media_type=str(rename_cfg.get("tmdb_media_type") or ""),
-                            allow_hdr_variants_coexist=bool(self.task_data.get("allow_hdr_variants_coexist", False)),
-                        )
-                        if hit_dest is not None:
-                            self._line(f"跳过: 目标目录已存在同集（异名/跨格式命中 {hit_slot.ep_key or hit_dest.get('file_name', '')}） file={share_dir_name}/{name}")
-                            continue
+            if self._skip_subdir_file(
+                name=name, target_name=target_name, raw=raw, dest_file_names=dest_file_names,
+                ignore_extension=ignore_extension, existing_metas=existing_metas, sub_full_path=sub_full_path,
+                share_dir_name=share_dir_name, effective_share_parent=effective_share_parent, rename_cfg=rename_cfg,
+                bypass_library_dedup=bypass_library_dedup, destination=destination,
+            ):
+                continue
             q_decision = self._precheck_quality_gate(
                 origin_name=name,
                 file_size=raw.get("size"),
                 context_label=f"{share_dir_name}/{name}",
                 existing_metas=existing_metas or None,
                 parent_path=effective_share_parent,
-                context_hint=share_ctx_hint,
+                context_hint=share_ctx_hint, destination=destination,
             )
             if q_decision is not None and q_decision.action in (
                 "skip_cam_blocked", "skip_oversize", "skip_dv_excluded",
                 "skip_already_saved_ep", "skip_existing", "skip_existing_quality_ok",
             ):
                 continue
-            staged_files.append({"raw": raw, "name": name, "fid": fid, "target_name": target_name, "q_decision": q_decision})
+            staged_files.append({"raw": raw, "name": name, "fid": fid, "target_name": target_name,
+                                 "q_decision": q_decision, "destination": destination})
 
         if selected_fids is None and allow_archives and staged_files:
             staged_files = self._filter_covered_companion_archives(

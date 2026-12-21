@@ -102,6 +102,21 @@ class DriveAccountOut(BaseModel):
     dl2_cooldown_remaining_s: int = 0
     dl2_daily_redirects: int = 0
     dl2_quota_exhausted: bool = False
+    dl2_last_error: str = ""
+    dl2_vip_limited: bool = False
+    dl2_daily_streamed_bytes: int = 0
+    dl2_throttled: bool = False
+    dl2_throttle_detail: str = ""
+    capacity_unknown: bool = False
+    share_recently_restricted: bool = False
+    share_restricted_until_unix: int = 0
+    share_restricted: bool = False
+    share_restricted_reason: str = ""
+    share_cooldown_remaining_sec: int = 0
+    active_strict_leases: int = 0
+    cooldown_leases_count: int = 0
+    risk_frozen: bool = False
+    risk_freeze_remaining_sec: int = 0
     account_role: str = "standalone"
     master_account_id: int | None = None
     master_playback_policy: str = "master_fallback_only"
@@ -114,6 +129,8 @@ class DriveAccountOut(BaseModel):
 
 
 class DriveAccountBatchActionIn(BaseModel):
+    expected_revision: str | None = Field(None, min_length=1, max_length=64)
+    expected_policy_revision: int | None = Field(None, ge=1)
     account_ids: list[int] = Field(min_length=1, max_length=200)
     action: str = Field(min_length=1, max_length=32)  # enable | disable | probe | update_routing | delete
     priority: int | None = Field(default=None, ge=1, le=999)

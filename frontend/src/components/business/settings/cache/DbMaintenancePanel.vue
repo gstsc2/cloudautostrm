@@ -27,7 +27,7 @@ const lastResult = ref<SystemMaintenanceCleanupResult | null>(null)
 
 const TABLE_META: Record<string, { label: string; desc: string }> = {
   operation_logs: { label: '运行日志', desc: '全模块运行审计记录（默认保留 90 天）' },
-  monitor_file_records: { label: '整理文件台账', desc: '监控源扫描指纹与入库台账（默认保留 180 天，长期保护 planned）' },
+  monitor_file_records: { label: '整理文件台账', desc: '监控源扫描指纹与入库台账（默认保留 180 天，始终保护待确认记录）' },
   drive_account_lsdir_cache: { label: '网盘目录缓存', desc: '用于 302 直连与 STRM 生成的目录树快照' },
   playback_records: { label: '播放遥测记录', desc: '302 反代播放申请与延迟遥测流水' },
   tasks: { label: '追剧 / 离线任务', desc: '自动转存与离线下载配置任务' },
@@ -127,19 +127,19 @@ onMounted(() => {
 
     <SettingCard
       title="保留期清理维护"
-      description="仅清理超过保留天数的历史运行日志与非 planned 状态整理记录，绝不影响正在计划/待确认的文件或业务任务"
+      description="仅清理超过保留天数的历史运行日志与非待确认状态的整理记录，绝不影响正在计划/待确认的文件或业务任务"
       :icon="Sparkles"
     >
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div>
           <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">
-            运行日志保留天数（operation_logs）
+            运行日志保留天数
           </label>
           <Input v-model.number="opDays" type="number" min="1" max="3650" />
         </div>
         <div>
           <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">
-            整理台账保留天数（monitor_file_records）
+            整理台账保留天数
           </label>
           <Input v-model.number="mfrDays" type="number" min="1" max="3650" />
         </div>
@@ -159,7 +159,7 @@ onMounted(() => {
         <div class="mt-1 tabular-nums">
           运行日志（&gt;{{ lastResult.operation_logs_retention_days }} 天）：
           {{ lastResult.dry_run ? `可清理 ${lastResult.would_delete_operation_logs} 条` : `已清理 ${lastResult.deleted_operation_logs} 条` }}
-          · 整理台账（&gt;{{ lastResult.monitor_file_records_retention_days }} 天，保护 planned）：
+          · 整理台账（&gt;{{ lastResult.monitor_file_records_retention_days }} 天，保护待确认记录）：
           {{ lastResult.dry_run ? `可清理 ${lastResult.would_delete_monitor_file_records} 条` : `已清理 ${lastResult.deleted_monitor_file_records} 条` }}
         </div>
       </div>

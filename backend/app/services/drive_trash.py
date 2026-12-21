@@ -1,6 +1,6 @@
 """F-078 / R2-149 / R2-151 / R2-152:
 可审计的网盘文件浏览、分级删除语义（recycle / permanent / unknown）、
-永久删除类驱动软删除隔离区（/_回收/<YYYY-MM-DD>/...，保留 30 天可一键还原与到期清理）及原生回收站还原服务。
+直接删除不可恢复的驱动使用软删除隔离区（/_回收/<YYYY-MM-DD>/...），仅支持彻底删除的驱动可到期清理。
 """
 
 from __future__ import annotations
@@ -9,23 +9,29 @@ import math
 
 from datetime import datetime, timedelta, timezone
 import logging
+
+from app.services.drive_account_lsdir_cache import compact_lsdir_cache_fid
+from app.services.delete_protection import live_cache_fid
 import posixpath
 import time
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
+from app.db.session import after_session_commit, session_scope, sqlite_session_holds_write_lock
 from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request, not_found
-from app.core.net_safety import humanize_adapter_error
+from app.core.net_safety import humanize_adapter_error, scrub_sensitive_text
+from app.services import trash_verification as verify
 from app.core.settings import get_settings
 from app.extensions.adapters.adapter_factory import AdapterFactory
 from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.soft_delete_item import SoftDeleteItem
-from app.services import operation_logs
+from app.services import drive_trash_ledger as ledger, operation_logs
 from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
+from app.services.backup_restore_parts.generational_state import assert_external_writes_enabled
 from app.services.lsdir_engine.profiles import get_drive_scan_profile
 
 logger = logging.getLogger(__name__)
@@ -34,17 +40,19 @@ MAX_TRASH_BATCH = 50
 SOFT_DELETE_ROOT = "/_回收"
 _PROTECTED_ROOT_PATHS = {"/", "/媒体库", "/转存目录", "/冗余", "/来自：分享", SOFT_DELETE_ROOT}
 
-_DEFAULT_DELETE_SEMANTICS: dict[str, str] = {
-    "quark": "recycle",
-    "uc": "recycle",
-    "115": "recycle",
-    "cloud189": "permanent",
-}
-_DEFAULT_SUPPORTS_RECYCLE: dict[str, bool] = {
-    "quark": True,
-    "uc": True,
-    "115": True,
-}
+_DEFAULT_DELETE_SEMANTICS: dict[str, str] = {"quark": "recycle", "uc": "recycle", "115": "recycle", "cloud189": "permanent"}
+_DEFAULT_SUPPORTS_RECYCLE: dict[str, bool] = {"quark": True, "uc": True, "115": True}
+
+
+def _purge_block_reason(drive_type: str, adapter: Any = None) -> str:
+    dt = drive_type.strip().lower()
+    if dt == "guangya":
+        return "光鸭云盘为防误删已禁用接口彻底删除，请按需在光鸭云盘 App 中手动清理 /_回收 目录"
+    if adapter is None:
+        adapter = AdapterFactory.get_adapter_class(dt, include_plugins=True)
+    if getattr(adapter, "supports_permanent_delete", True) is False:
+        return "该网盘已禁用接口彻底删除，请按需在网盘 App 中手动清理 /_回收 目录"
+    return ""
 
 
 def compute_left_days(purge_after: Any, now_utc: Any) -> int:
@@ -106,19 +114,8 @@ def get_drive_safe_trash_capability(drive_type: str) -> tuple[bool, str, bool]:
 
 
 def get_soft_delete_keep_days(account: DriveAccount | None = None) -> int:
-    """R2-152: 读取软删除保留天数（优先账号 config_json.soft_delete_keep_days，缺省读 settings 默认 30 天）。"""
-    if account is not None:
-        try:
-            cfg = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
-            val = cfg.get("soft_delete_keep_days") if isinstance(cfg, dict) else None
-            if val is not None and str(val).strip() != "":
-                return max(1, min(365, int(val)))
-        except Exception as exc:
-            logger.debug("解析账号软删除保留天数失败 account_id=%s: %s", getattr(account, "id", None), exc)
-    try:
-        return max(1, min(365, int(get_settings().soft_delete_keep_days or 30)))
-    except Exception:
-        return 30
+    cfg = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie) if account else {}
+    return AdapterRegistry.retention_days(cfg, "soft_delete_keep_days", get_settings().soft_delete_keep_days)
 
 
 def _is_soft_delete_enabled(adapter: Any, semantics: str) -> bool:
@@ -171,6 +168,10 @@ def _load_account_and_adapter(
     account = db.get(DriveAccount, int(account_id))
     if account is None:
         raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "网盘账号不存在")
+    return _adapter_for_account(account, adapter_override)
+
+
+def _adapter_for_account(account, adapter_override):
     if adapter_override is not None:
         return account, adapter_override
     if not bool(account.enabled):
@@ -178,9 +179,9 @@ def _load_account_and_adapter(
     cfg = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
     adapter = AdapterFactory.create_adapter(
         account.drive_type,
-        cookie=account.cookie or "",
-        config=cfg,
+        cookie=account.cookie or "", config=cfg,
         account_name=str(account.name or ""),
+        generation=(account.id, account.credential_epoch),
     )
     if adapter is None:
         raise bad_request("DRIVE_ADAPTER_UNSUPPORTED", f"不支持的网盘类型：{account.drive_type}")
@@ -220,18 +221,9 @@ def _ensure_remote_dir_fid(adapter: Any, dir_path: str, fid_cache: dict[str, str
 
 
 def _list_dir_names(adapter: Any, dir_fid: str) -> set[str]:
-    names: set[str] = set()
-    try:
-        listing = adapter.ls_dir(dir_fid) or {}
-        raw_items = ((listing.get("data") or {}).get("list")) or []
-        for raw in raw_items:
-            if not isinstance(raw, dict):
-                continue
-            n = str(raw.get("file_name") or raw.get("server_filename") or raw.get("fileName") or raw.get("name") or "").strip()
-            if n:
-                names.add(n)
-    except Exception as exc:
-        logger.debug("列举目录名称用于重名检测失败 fid=%s: %s", dir_fid, exc)
+    from app.services.monitor_organize.applier import _list_entries
+    items = _list_entries(adapter, dir_fid, strict=True)
+    names = {str(i.get("file_name") or i.get("name") or i.get("fileName") or i.get("server_filename")) for i in items}
     return names
 
 
@@ -239,12 +231,17 @@ def _dedup_name(name: str, fid: str, existing_names: set[str], *, is_dir: bool =
     """R2-152: 同名已存在时追加 `__<fid前8>` 后缀，绝不覆盖。"""
     if name not in existing_names:
         return name
+    import hashlib
     tag = str(fid or "item")[:8]
+    if "/" in tag or "\\" in tag:
+        tag = hashlib.sha256(str(fid).encode()).hexdigest()[:8]
     if is_dir or "." not in name:
         candidate = f"{name}__{tag}"
     else:
         stem, ext = posixpath.splitext(name)
         candidate = f"{stem}__{tag}{ext}"
+    if candidate in existing_names:
+        raise ValueError("隔离区已存在同名备份，拒绝覆盖")
     return candidate
 
 
@@ -326,16 +323,11 @@ def list_drive_account_files(
             if not dir_fid:
                 raise not_found("DRIVE_DIR_NOT_FOUND", f"未找到目录：{norm_p}")
 
-    try:
-        db.commit()
-    except Exception as exc:
-        logger.debug("list_drive_account_files pre-commit rollback: %s", exc)
-        db.rollback()
 
     browse_cap = max(100, int(prof.browse_max_items or 1000))
     with drive_op_priority(PRIORITY_INTERACTIVE):
         listing = adapter.ls_dir(dir_fid, max_items=browse_cap) or {}
-    raw_items = ((listing.get("data") or {}).get("list")) or []
+    raw_items = verify.browse_items(listing)
     items: list[dict[str, Any]] = []
     for raw in raw_items:
         if not isinstance(raw, dict):
@@ -465,7 +457,7 @@ def list_drive_account_files_short_session(
     browse_cap = max(100, int(prof.browse_max_items or 1000))
     with drive_op_priority(PRIORITY_INTERACTIVE):
         listing = adapter.ls_dir(dir_fid, max_items=browse_cap) or {}
-    raw_items = ((listing.get("data") or {}).get("list")) or []
+    raw_items = verify.browse_items(listing)
     items: list[dict[str, Any]] = []
     for raw in raw_items:
         if not isinstance(raw, dict):
@@ -512,29 +504,23 @@ def list_drive_account_files_short_session(
 def _clean_lsdir_cache(db: Session, account_id: int, fid_list: list[str], targets: list[dict[str, Any]]) -> None:
     from app.services.drive_account_lsdir_cache import _escape_like
 
-    try:
-        if fid_list:
+    drive = db.scalar(select(DriveAccount.drive_type).where(DriveAccount.id == account_id))
+    ids = {v for fid in fid_list if fid for v in (fid, compact_lsdir_cache_fid(fid, drive))}
+    paths = {_norm_path(p) for t in targets if (p := t.get("path") or t.get("full_path"))}
+    table = DriveAccountLsdirCache
+    db.execute(delete(table).where(table.account_id == account_id,
+        table.fid.in_(ids) | table.full_path.in_(paths)))
+    for t in targets:
+        raw_path = t.get("path") or t.get("full_path")
+        if t.get("is_dir") and raw_path:
+            p = _norm_path(raw_path)
+            escaped_p = _escape_like(p)
             db.execute(
                 delete(DriveAccountLsdirCache).where(
                     DriveAccountLsdirCache.account_id == int(account_id),
-                    DriveAccountLsdirCache.fid.in_(fid_list),
+                    DriveAccountLsdirCache.full_path.like(f"{escaped_p}/%", escape="\\"),
                 )
             )
-        for t in targets:
-            raw_path = t.get("path") or t.get("full_path")
-            if t.get("is_dir") and raw_path:
-                p = _norm_path(raw_path)
-                escaped_p = _escape_like(p)
-                db.execute(
-                    delete(DriveAccountLsdirCache).where(
-                        DriveAccountLsdirCache.account_id == int(account_id),
-                        DriveAccountLsdirCache.full_path.like(f"{escaped_p}/%", escape="\\"),
-                    )
-                )
-        db.commit()
-    except Exception as exc:
-        logger.warning("清理 lsdir 缓存失败 account_id=%s: %s", account_id, exc)
-        db.rollback()
 
 
 def _lock_paths_from_targets(targets: list[dict[str, Any]], *, include_soft_root: bool = False) -> list[str]:
@@ -551,6 +537,18 @@ def _lock_paths_from_targets(targets: list[dict[str, Any]], *, include_soft_root
     return deduped or ["/"]
 
 
+def _submit_deferred_rebuild(db: Session, result: dict[str, Any] | None, trigger: str) -> None:
+    if not isinstance(result, dict) or not result.get("needs_full_rebuild"):
+        return
+    try:
+        from app.services.dl302_strm_parts.jobs import submit_strm_rebuild_job
+
+        submit_strm_rebuild_job(db, trigger=trigger)
+    except Exception as exc:
+        logger.warning("drive_trash deferred strm rebuild failed trigger=%s err=%s", trigger, exc)
+
+
+@verify.owned_mutation(allow_native=True)
 def trash_drive_files(
     db: Session,
     *,
@@ -567,33 +565,38 @@ def trash_drive_files(
     sync_strm_delete: bool = True,
     require_safe_trash: bool = False,
     path_hints: dict[str, str] | None = None,
+    upgrade_recycle: Any = None, selected_items=None, preview_token: str | None = None,
 ) -> dict[str, Any]:
-    """F-078 / R2-151 / R2-152: 按驱动删除语义安全删除网盘文件。
-
-    - `recycle`（夸克/UC/115）：调用原生删除进网盘回收站；
-    - `permanent`（天翼云盘）：默认启用软删除（R2-152），move 至 `/_回收/<YYYY-MM-DD>/...` 并写 `soft_delete_items`，
-      保留 30 天可一键还原；显式传 `permanent=True` 或驱动不支持移动时走真删（R2-151）并返回「永久删除，不可恢复」文案；
-    - `unknown`：按不可恢复对待并明确提示。
-    """
-    raw_fids = [str(x or "").strip() for x in (fids or []) if str(x or "").strip()]
+    """仅在用户明确要求时允许彻底删除。"""
+    raw_fids = [str(x or "").strip() for x in (fids or [])]
     raw_paths = [_validate_trash_path(x) for x in (paths or []) if str(x or "").strip()]
     if not raw_fids and not raw_paths:
         raise bad_request("DRIVE_TRASH_EMPTY", "请至少指定一个文件 fid 或路径")
+    if not dry_run:
+        assert_external_writes_enabled("网盘删除/移入回收站")
 
     from app.services.delete_protection import assert_no_protected_delete_conflicts, validate_trash_targets_protected
     if raw_paths:
         assert_no_protected_delete_conflicts(db, storage_kind="cloud", account_id=account_id, paths=raw_paths)
 
     account, adapter = _load_account_and_adapter(db, account_id, adapter_override=adapter_override)
+    if permanent and (reason := _purge_block_reason(account.drive_type, adapter)):
+        raise bad_request("DRIVE_TRASH_UNSUPPORTED", reason)
     semantics = get_adapter_delete_semantics(adapter, account.drive_type)
+    verify.check_storage_space(account, adapter)
     soft_delete_available = _is_soft_delete_enabled(adapter, semantics)
     use_soft_delete = (not bool(permanent)) and soft_delete_available
-    if require_safe_trash and not (semantics == "recycle" or use_soft_delete):
-        raise bad_request(
-            "DRIVE_TRASH_UNSUPPORTED",
-            f"安全拦截：当前网盘（{account.drive_type}，删除语义={semantics}）不支持回收站或软删隔离区，拒绝静默永久物理删除",
-        )
+    if upgrade_recycle is not None and (not require_safe_trash or permanent or semantics != "recycle"
+                                        or not account.enabled or adapter_override is None):
+        raise bad_request("DRIVE_TRASH_UNSUPPORTED", "跨账号洗版只能使用旧账号的原生回收站")
+    will_permanent = semantics != "recycle" and not use_soft_delete
+    blocked = _purge_block_reason(account.drive_type, adapter)
+    if will_permanent and blocked:
+        raise bad_request("DRIVE_TRASH_UNSUPPORTED", blocked)
+    if will_permanent and (require_safe_trash or (not dry_run and permanent is not True)):
+        raise bad_request("DRIVE_TRASH_UNSUPPORTED", "此网盘无法安全回收文件，已停止删除")
     keep_days = get_soft_delete_keep_days(account)
+    retention = "需手动清理" if blocked else f"保留 {keep_days} 天"
 
     targets: list[dict[str, Any]] = []
     seen_fids: set[str] = set()
@@ -614,13 +617,14 @@ def trash_drive_files(
         for p in raw_paths:
             row = cache_rows.get(p)
             if row is not None and row.fid:
-                fid_s = str(row.fid).strip()
+                fid_s = live_cache_fid(row.fid, row.full_path, account.drive_type)
                 if fid_s not in seen_fids:
                     seen_fids.add(fid_s)
                     targets.append(
                         {
-                            "fid": fid_s,
-                            "path": str(row.full_path),
+                            "fid": fid_s, "path": str(row.full_path),
+                            "expected_parent_fid": row.parent_fid if account.drive_type == "aliyun" else None,
+                            "expected_size": row.size, "expected_modified": row.updated_at_remote,
                             "name": str(row.name or posixpath.basename(p)),
                             "is_dir": bool(row.is_dir),
                             "size": int(row.size or 0),
@@ -630,12 +634,7 @@ def trash_drive_files(
                 missing_paths.append(p)
 
         if missing_paths:
-            try:
-                db.commit()
-            except Exception as exc:
-                logger.debug("trash_drive_files pre-resolve rollback: %s", exc)
-                db.rollback()
-            resolved_by_adapter: dict[str, str] = {}
+            resolved_by_adapter = {}
             if hasattr(adapter, "get_fids"):
                 try:
                     resp_list = adapter.get_fids(missing_paths) or []
@@ -643,24 +642,19 @@ def trash_drive_files(
                         if not isinstance(item, dict):
                             continue
                         fp = _norm_path(item.get("file_path") or item.get("path") or "")
-                        fid_v = str(item.get("fid") or item.get("file_id") or "").strip()
+                        fid_v = str(item.get("fid") or item.get("fs_id") or item.get("file_id") or "").strip()
                         if fp and fid_v:
-                            resolved_by_adapter[fp] = fid_v
+                            resolved_by_adapter[fp] = (fid_v, item.get("dir", item.get("is_dir")), verify.object_identity(item))
                 except Exception as exc:
-                    logger.warning("drive_trash get_fids failed: %s", exc)
+                    logger.warning("drive_trash get_fids failed: %s", scrub_sensitive_text(str(exc)))
             for p in missing_paths:
-                fid_v = resolved_by_adapter.get(p)
+                fid_v, folder, identity = resolved_by_adapter.get(p, ("", None, {}))
+                if permanent and folder is True and not selected_items and not verify._path_based(adapter, fid_v):
+                    raise bad_request("DRIVE_TRASH_PROTECTED_PATH", "无法确认原选项是目录，请刷新后重新选择")
                 if fid_v and fid_v not in seen_fids:
                     seen_fids.add(fid_v)
-                    targets.append(
-                        {
-                            "fid": fid_v,
-                            "path": p,
-                            "name": posixpath.basename(p),
-                            "is_dir": False,
-                            "size": 0,
-                        }
-                    )
+                    targets.append(dict(fid=fid_v, path=p, name=posixpath.basename(p), is_dir=folder,
+                                        size=identity.get("size", 0), object_identity=identity))
                 else:
                     unresolved_paths.append(p)
 
@@ -682,59 +676,70 @@ def trash_drive_files(
                 )
             ).all()
         }
-        root_fid_s = str(get_drive_scan_profile(account.drive_type).root_fid or "0")
         for fid_s in raw_fids:
-            if fid_s in ("0", "root", "/", root_fid_s):
-                raise bad_request("DRIVE_TRASH_PROTECTED_PATH", "安全限制：禁止删除网盘根目录")
             if fid_s in seen_fids:
                 continue
             row = cache_by_fid.get(fid_s)
             hint_path = validated_hints.get(fid_s, "")
-            eff_path = str(row.full_path) if row is not None else hint_path
-            eff_name = (
-                str(row.name)
-                if row is not None
-                else (posixpath.basename(hint_path) if hint_path else fid_s)
-            )
+            if hint_path and row is not None and row.full_path != hint_path:
+                row = None
+            eff_path = hint_path or (str(row.full_path) if row is not None else "")
+            if not eff_path and fid_s.startswith("/"):
+                eff_path = _validate_trash_path(fid_s)
+            fid_s = live_cache_fid(fid_s, eff_path, account.drive_type)
+            if fid_s in seen_fids:
+                continue
+            eff_name = str(row.name) if row is not None else posixpath.basename(eff_path) or fid_s
             seen_fids.add(fid_s)
             targets.append(
                 {
                     "fid": fid_s,
-                    "path": eff_path,
-                    "name": eff_name,
-                    "is_dir": bool(row.is_dir) if row is not None else False,
+                    "path": eff_path, "expected_size": row.size if row else None,
+                    "expected_modified": row.updated_at_remote if row else None, "name": eff_name,
+                    "expected_parent_fid": row.parent_fid if row and account.drive_type == "aliyun" else None,
+                    "is_dir": bool(row.is_dir) if row is not None else None,
                     "size": int(row.size or 0) if row is not None else 0,
                 }
             )
-    validate_trash_targets_protected(db, account_id=int(account.id), targets=targets, adapter=adapter)
-
+    if trigger == "drama_quality_upgrade":
+        for item in targets:
+            if item["is_dir"]:
+                raise bad_request("DRIVE_TRASH_PROTECTED_PATH", "洗版目标已经变为目录")
+            item["is_dir"] = False
+    if selected_items is not None:
+        from app.services._parts_b7_fix1.cloud import check_selection
+        check_selection(selected_items, targets, account.drive_type)
+    root = get_drive_scan_profile(account.drive_type).root_fid
+    for fid in raw_fids + [item["fid"] for item in targets]:
+        verify.guard_target(fid, root)
     if len(targets) > MAX_TRASH_BATCH:
-        raise bad_request(
-            "DRIVE_TRASH_LIMIT_EXCEEDED",
-            f"单次最多允许删除 {MAX_TRASH_BATCH} 项（当前 {len(targets)} 项），请分批操作",
-        )
+        raise bad_request("DRIVE_TRASH_LIMIT_EXCEEDED",
+                          f"单次最多允许删除 {MAX_TRASH_BATCH} 项（当前 {len(targets)} 项），请分批操作")
 
+    validate_trash_targets_protected(db, account_id=int(account.id), targets=targets, adapter=adapter)
+    if will_permanent and unresolved_paths:
+        raise bad_request("DRIVE_TRASH_PROTECTED_PATH", "无法确认全部彻底删除目标")
+    signature = verify.permanent_preview(account, adapter, targets, dry_run=dry_run, token=preview_token) if will_permanent else ""
     if dry_run:
         if use_soft_delete:
             preview_msg = (
                 f"[预览] 将把 {len(targets)} 个项目移入「{account.name}」软删隔离区 {SOFT_DELETE_ROOT}"
-                f"（保留 {keep_days} 天，可在回收站页签还原，未实际删除）"
+                f"（{retention}，可在回收站页签还原，未实际删除）"
             )
         elif semantics == "permanent":
-            preview_msg = f"[预览] 将永久删除「{account.name}」上的 {len(targets)} 个项目（该网盘开放接口不进回收站，无法恢复）"
+            preview_msg = f"[预览] 将彻底删除「{account.name}」上的 {len(targets)} 个项目（该网盘开放接口不进回收站，无法恢复）"
         elif semantics == "unknown":
-            preview_msg = f"[预览] 将永久删除「{account.name}」上的 {len(targets)} 个项目（该网盘删除语义未确认，按不可恢复对待）"
+            preview_msg = f"[预览] 将彻底删除「{account.name}」上的 {len(targets)} 个项目（该网盘删除语义未确认，按不可恢复对待）"
         else:
             preview_msg = f"[预览] 将把 {len(targets)} 个项目移入「{account.name}」回收站（未实际删除）"
         return {
-            "ok": True,
-            "dry_run": True,
+            "ok": True, "dry_run": True, "preview_token": signature or "",
             "account_id": int(account.id),
             "account_name": account.name,
             "drive_type": account.drive_type,
             "delete_semantics": semantics,
             "soft_delete_available": soft_delete_available,
-            "will_soft_delete": use_soft_delete,
+            "will_soft_delete": use_soft_delete, "will_permanent": will_permanent,
             "keep_days": keep_days,
             "count": len(targets),
             "max_batch": MAX_TRASH_BATCH,
@@ -765,20 +770,25 @@ def trash_drive_files(
             "message": "未解析到任何可删除的网盘文件",
         }
 
+    from app.services.delete_protection import snapshot_sources, retire_sources
+    from app.services.storage_mutation_bus import emit_trash_event
+    from app.services.storage_mutation_retirement import begin_recycle
+    from app.services._parts_b7_fix1.links import apply_links, cloud_links
+    original = snapshot_sources(db, account.id, targets)
+    links = cloud_links(db, account.id, targets, sources=original) if sync_strm_delete else []
     # 释放事务后发起网盘 API 调用
-    try:
-        db.commit()
-    except Exception as exc:
-        logger.debug("trash_drive_files pre-exec rollback: %s", exc)
-        db.rollback()
 
     fid_list = [t["fid"] for t in targets]
     names_preview = "、".join(t["name"] for t in targets[:3])
     if len(targets) > 3:
         names_preview += f" 等 {len(targets)} 项"
 
-    # ---------------- R2-152 分支：永久删除类驱动默认走软删除（move 到 /_回收/<YYYY-MM-DD>/...）
+    # ---------------- R2-152 分支：直接删除不可恢复的驱动默认走软删除（move 到 /_回收/<YYYY-MM-DD>/...）
+    owned = db.info.get("owned_delete")
     if use_soft_delete:
+        if not owned:
+            raise bad_request("DRIVE_TRASH_FAILED", "软删除需要独立的隔离记录事务")
+        db.commit()
         now_utc = _utcnow()
         date_str = now_utc.strftime("%Y-%m-%d")
         purge_after = now_utc + timedelta(days=keep_days)
@@ -793,6 +803,8 @@ def trash_drive_files(
             wait_seconds=15.0,
         ):
             try:
+                verify.verify_targets(adapter, targets)
+                validate_trash_targets_protected(db, account_id=account.id, targets=targets, adapter=adapter)
                 for t in targets:
                     src_path = _norm_path(t.get("path") or f"/{t['name']}")
                     parent_dir = posixpath.dirname(src_path)
@@ -806,16 +818,8 @@ def trash_drive_files(
                     orig_name = str(t.get("name") or posixpath.basename(src_path) or t["fid"])
                     final_name = _dedup_name(orig_name, t["fid"], existing_names, is_dir=bool(t.get("is_dir")))
 
-                    if final_name != orig_name and hasattr(adapter, "rename"):
-                        try:
-                            adapter.rename(t["fid"], final_name)
-                        except Exception as ren_exc:
-                            logger.warning("软删除重名重命名失败 fid=%s -> %s: %s", t["fid"], final_name, ren_exc)
-
-                    move_resp = adapter.move_files([t["fid"]], dst_dir_fid)
-                    if isinstance(move_resp, dict) and move_resp.get("code") not in (None, 0, "0"):
-                        raise RuntimeError(str(move_resp.get("message") or move_resp.get("msg") or f"move code={move_resp.get('code')}"))
-
+                    begin_recycle(db, account.id, targets)
+                    moved_fid = verify.move_to_trash(adapter, t, final_name, dst_dir, dst_dir_fid)
                     dst_path = f"{dst_dir}/{final_name}"
                     dst_paths.append(dst_path)
                     row = SoftDeleteItem(
@@ -824,7 +828,7 @@ def trash_drive_files(
                         drive_type=str(account.drive_type or "")[:32],
                         src_path=src_path[:512],
                         dst_path=dst_path[:512],
-                        fid=str(t["fid"])[:128],
+                        fid=compact_lsdir_cache_fid(moved_fid, account.drive_type),
                         size=int(t.get("size") or 0),
                         is_dir=bool(t.get("is_dir")),
                         deleted_at=now_utc,
@@ -833,29 +837,23 @@ def trash_drive_files(
                         purge_after=purge_after,
                     )
                     db.add(row)
+                    if not db.info.get("retiring_operation"):
+                        retire_sources(db, account.id, [t], original)
                     # P2-2 (M-24): 每次网盘 move_files 成功后立即提交台账，防止后续项失败 rollback 丢失已移入 /_回收 的记录
                     db.flush()
                     db.commit()
                     created_rows.append(row)
                 record_ids = [int(r.id) for r in created_rows]
             except Exception as exc:
-                db.rollback()
-                partial_record_ids = [int(r.id) for r in created_rows if getattr(r, "id", None) is not None]
+                partial_record_ids = [r.id for r in created_rows]
                 if created_rows:
-                    partial_fids = [str(r.fid) for r in created_rows if getattr(r, "fid", None)]
-                    partial_targets = [
-                        {"fid": str(r.fid), "path": str(r.src_path), "is_dir": bool(r.is_dir)}
-                        for r in created_rows
-                    ]
-                    try:
-                        _clean_lsdir_cache(db, int(account.id), partial_fids, partial_targets)
-                    except Exception as clean_exc:
-                        logger.warning(
-                            "软删除中途异常后补清部分 lsdir 缓存失败 account_id=%s err=%s",
-                            account.id,
-                            clean_exc,
-                        )
-                err_msg = humanize_adapter_error(exc)
+                    done = targets[:len(created_rows)]
+                    _clean_lsdir_cache(db, account.id, [t["fid"] for t in done], done)
+                    sync = apply_links(db, account, done, links)
+                    emit_trash_event(db, account, done, original)
+                    db.commit()
+                    _submit_deferred_rebuild(db, sync, "drive_trash.partial")
+                err_msg = scrub_sensitive_text(humanize_adapter_error(exc))
                 operation_logs.write_operation_log(
                     None,
                     module="drive_trash",
@@ -876,12 +874,15 @@ def trash_drive_files(
                     },
                     entries=[("ERROR", "soft_delete", err_msg)],
                 )
-                raise bad_request("DRIVE_TRASH_FAILED", f"软删除移入隔离区失败：{err_msg}")
+                if created_rows:
+                    raise verify.PartialTrashError(f"软删除移入隔离区失败：{err_msg}", done) from exc
+                raise bad_request("DRIVE_TRASH_FAILED", f"软删除移入隔离区失败：{err_msg}") from exc
 
             _clean_lsdir_cache(db, int(account.id), fid_list, targets)
+            db.commit()
         summary_text = (
             f"已软删除 {len(targets)} 项至「{account.name}」隔离区 {dst_paths[0] if len(dst_paths) == 1 else SOFT_DELETE_ROOT}"
-            f"（保留 {keep_days} 天，可在回收站页签还原）：{names_preview}"
+            f"（{retention}，可在回收站页签还原）：{names_preview}"
         )
         operation_logs.write_operation_log(
             None,
@@ -907,25 +908,14 @@ def trash_drive_files(
         )
         strm_sync_res: dict[str, Any] | None = None
         if sync_strm_delete and targets:
-            from app.services.dl302_strm_parts.delete_sync import apply_instant_cloud_delete_strm_sync
-
-            strm_sync_res = apply_instant_cloud_delete_strm_sync(
-                db,
-                account=account,
-                deleted_items=targets,
-                trigger=f"drive_trash.soft_delete.{trigger}",
-            )
-            if isinstance(strm_sync_res, dict) and strm_sync_res.get("needs_full_rebuild"):
-                try:
-                    from app.services.dl302_strm_parts.jobs import submit_strm_rebuild_job
-
-                    submit_strm_rebuild_job(db, trigger=f"drive_trash.soft_delete.{trigger}")
-                except Exception as rb_exc:
-                    logger.warning("drive_trash soft_delete deferred strm rebuild failed: %s", rb_exc)
+            strm_sync_res = apply_links(db, account, targets, links)
+        metadata = emit_trash_event(db, account, targets, original)
+        db.commit()
+        _submit_deferred_rebuild(db, strm_sync_res, f"drive_trash.soft_delete.{trigger}")
         return {
             "ok": True,
             "dry_run": False,
-            "soft_deleted": True,
+            "soft_deleted": True, "mutation": metadata,
             "source": "soft_delete",
             "delete_semantics": semantics,
             "dst_path": dst_paths[0] if dst_paths else "",
@@ -943,12 +933,13 @@ def trash_drive_files(
             "message": summary_text,
         }
 
-    # ---------------- 原生删除分支（recycle 移入网盘回收站；permanent/unknown 永久删除）
+    # ---------------- 原生删除分支（recycle 移入网盘回收站；permanent/unknown 彻底删除）
     if not hasattr(adapter, "delete"):
         raise bad_request("DRIVE_TRASH_UNSUPPORTED", f"当前网盘类型（{account.drive_type}）暂不支持删除接口")
 
     is_permanent = semantics in ("permanent", "unknown")
     log_stage = "permanent_delete" if is_permanent else "recycle_delete"
+    partial = ""
 
     with acquire_account_write(
         normalize_account_key(account.name),
@@ -956,13 +947,24 @@ def trash_drive_files(
         owner="drive_trash",
         wait_seconds=15.0,
     ):
+        if upgrade_recycle is None:
+            verify.verify_targets(adapter, targets, permanent=is_permanent)
+            validate_trash_targets_protected(db, account_id=account.id, targets=targets, adapter=adapter)
+        begin_recycle(db, account.id, targets)
         try:
-            resp = adapter.delete(fid_list)
+            if upgrade_recycle is not None:
+                resp = upgrade_recycle.locked_delete(db, account, adapter, targets)
+            else:
+                resp = verify.delete_verified(adapter, targets, permanent=permanent is True and semantics == "permanent")
+            verify.checked(resp)
+        except verify.PartialTrashError as exc:
+            targets, fid_list = list(exc.confirmed), exc.deleted_fids
+            partial = str(exc)
         except Exception as exc:
-            err_msg = humanize_adapter_error(exc)
-            op_verb = "永久删除" if is_permanent else "移入回收站"
+            err_msg = scrub_sensitive_text(humanize_adapter_error(exc))
+            op_verb = "彻底删除" if is_permanent else "移入回收站"
             operation_logs.write_operation_log(
-                None,
+                db,
                 module="drive_trash",
                 action="trash",
                 status="failed",
@@ -975,41 +977,28 @@ def trash_drive_files(
                 detail={"fids": fid_list, "targets": targets, "delete_semantics": semantics},
                 entries=[("ERROR", log_stage, err_msg)],
             )
-            raise bad_request("DRIVE_TRASH_FAILED", f"{op_verb}失败：{err_msg}")
-
-        if isinstance(resp, dict) and resp.get("code") not in (None, 0, "0"):
-            err_msg = str(resp.get("message") or resp.get("msg") or f"code={resp.get('code')}")
-            op_verb = "永久删除" if is_permanent else "移入回收站"
-            operation_logs.write_operation_log(
-                None,
-                module="drive_trash",
-                action="trash",
-                status="failed",
-                trigger=trigger,
-                target_type="drive_account",
-                target_id=str(account.id),
-                target_name=account.name,
-                summary=f"{op_verb}被网盘拒绝（{account.name}）：{err_msg}",
-                error_message=err_msg,
-                detail={"fids": fid_list, "targets": targets, "delete_semantics": semantics},
-                entries=[("ERROR", log_stage, err_msg)],
-            )
+            if owned:
+                db.commit()
             raise bad_request("DRIVE_TRASH_FAILED", f"{op_verb}失败：{err_msg}")
 
         _clean_lsdir_cache(db, int(account.id), fid_list, targets)
+        if owned:
+            db.commit()
 
-    if semantics == "permanent":
-        summary_text = f"已永久删除 {len(targets)} 项（该网盘开放接口不进回收站，无法恢复）：{names_preview}"
+    if partial:
+        summary_text = f"已确认删除 {len(targets)} 项，{partial}"
+    elif semantics == "permanent":
+        summary_text = f"已彻底删除 {len(targets)} 项（该网盘开放接口不进回收站，无法恢复）：{names_preview}"
     elif semantics == "unknown":
-        summary_text = f"已永久删除 {len(targets)} 项（该网盘删除语义未确认，按不可恢复对待）：{names_preview}"
+        summary_text = f"已彻底删除 {len(targets)} 项（该网盘删除语义未确认，按不可恢复对待）：{names_preview}"
     else:
         summary_text = f"已将 {len(targets)} 项移入「{account.name}」回收站：{names_preview}"
 
     operation_logs.write_operation_log(
-        None,
+        db,
         module="drive_trash",
         action="trash",
-        status="success",
+        status="partial" if partial else "success",
         trigger=trigger,
         target_type="drive_account",
         target_id=str(account.id),
@@ -1028,27 +1017,14 @@ def trash_drive_files(
 
     strm_sync_res_native: dict[str, Any] | None = None
     if sync_strm_delete and targets:
-        from app.services.dl302_strm_parts.delete_sync import apply_instant_cloud_delete_strm_sync
-
-        strm_sync_res_native = apply_instant_cloud_delete_strm_sync(
-            db,
-            account=account,
-            deleted_items=targets,
-            trigger=f"drive_trash.{log_stage}.{trigger}",
-        )
-        if isinstance(strm_sync_res_native, dict) and strm_sync_res_native.get("needs_full_rebuild"):
-            try:
-                from app.services.dl302_strm_parts.jobs import submit_strm_rebuild_job
-
-                submit_strm_rebuild_job(db, trigger=f"drive_trash.{log_stage}.{trigger}")
-            except Exception as rb_exc:
-                logger.warning("drive_trash native deferred strm rebuild failed: %s", rb_exc)
-
-    if targets:
-        from app.services.storage_mutation_bus import emit_simple_mutation
-        emit_simple_mutation(source="drive_trash:trash", ops=["delete"], paths=[str(t.get("path") or "/") for t in targets[:64]], account_id=int(account.id), account_name=str(account.name or ""), drive_type=str(account.drive_type or ""), write_through_done=True, rebuild_strm=False, refresh_media=False)
+        strm_sync_res_native = apply_links(db, account, targets, links)
+    metadata = emit_trash_event(db, account, targets, original)
+    if owned:
+        db.commit()
+    _submit_deferred_rebuild(db, strm_sync_res_native, f"drive_trash.{log_stage}.{trigger}")
     return {
-        "ok": True, "dry_run": False, "soft_deleted": False,
+        "ok": not partial, "dry_run": False, "soft_deleted": False, "mutation": metadata,
+        "deleted_fids": fid_list, "errors": [partial] if partial else [],
         "source": "permanent" if is_permanent else "native", "delete_semantics": semantics,
         "account_id": int(account.id), "account_name": account.name, "drive_type": account.drive_type,
         "count": len(targets), "trashed_count": len(targets),
@@ -1093,11 +1069,7 @@ def list_drive_trash(
         req_scope == "auto" and supports_recycle
     ):
         try:
-            db.commit()
-        except Exception as exc:
-            logger.debug("list_drive_trash pre-native rollback: %s", exc)
-            db.rollback()
-        try:
+            verify.check_storage_space(account, adapter)
             raw_list = adapter.recycle_list(page=p, size=ps)
         except Exception as exc:
             raise bad_request("DRIVE_TRASH_LIST_FAILED", f"获取回收站列表失败：{humanize_adapter_error(exc)}")
@@ -1131,7 +1103,7 @@ def list_drive_trash(
         msg = (
             f"共 {len(items)} 项回收站记录"
             if restorable
-            else f"官方原生回收站共 {len(items)} 项（仅支持查看与彻底清空，清空后永久不可恢复；如需还原请前往官方客户端）"
+            else f"官方原生回收站共 {len(items)} 项（仅支持查看与彻底清空，清空后不可恢复；如需还原请前往官方客户端）"
         )
         return {
             "ok": True,
@@ -1152,17 +1124,12 @@ def list_drive_trash(
             "message": msg,
         }
 
-    # 2. 永久删除类驱动（如天翼云盘）启用 R2-152 软删除隔离区
+    # 2. 直接删除不可恢复的驱动（如天翼云盘）启用 R2-152 软删除隔离区
     if soft_delete_avail and req_scope in ("auto", "soft_delete"):
         now_utc = _utcnow()
         rows = list(
             db.scalars(
-                select(SoftDeleteItem)
-                .where(
-                    SoftDeleteItem.account_id == int(account.id),
-                    SoftDeleteItem.restored_at.is_(None),
-                    SoftDeleteItem.purged_at.is_(None),
-                )
+                ledger.isolated_items(account.id)
                 .order_by(SoftDeleteItem.deleted_at.desc(), SoftDeleteItem.id.desc())
                 .offset((p - 1) * ps)
                 .limit(ps)
@@ -1254,6 +1221,7 @@ def restore_drive_trash(
     require_safe_trash: bool = False,
 ) -> dict[str, Any]:
     """F-078 / R2-82 / R2-149 / R2-152: 还原回收站或软删隔离区记录。"""
+    assert_external_writes_enabled("回收站还原")
     clean_ids = list(dict.fromkeys(str(x or "").strip() for x in (record_ids or []) if str(x or "").strip()))
     if not clean_ids:
         raise bad_request("DRIVE_TRASH_RESTORE_EMPTY", "请至少选择一条回收站记录")
@@ -1264,18 +1232,11 @@ def restore_drive_trash(
     semantics = get_adapter_delete_semantics(adapter, account.drive_type)
     supports_recycle = get_adapter_supports_recycle(adapter, account.drive_type)
 
+    verify.check_storage_space(account, adapter)
     # ---------------- R2-152 软删除还原（反向 move 回 src_path，父目录不存在则重建）
     if not supports_recycle and _is_soft_delete_enabled(adapter, semantics):
         int_ids = [int(x) for x in clean_ids if x.isdigit()]
-        rows = list(
-            db.scalars(
-                select(SoftDeleteItem).where(
-                    SoftDeleteItem.account_id == int(account.id),
-                    SoftDeleteItem.restored_at.is_(None),
-                    SoftDeleteItem.purged_at.is_(None),
-                )
-            ).all()
-        )
+        rows = db.scalars(ledger.isolated_items(account.id))
         matched_rows: list[SoftDeleteItem] = []
         matched_keys: set[str] = set()
         for r in rows:
@@ -1320,20 +1281,23 @@ def restore_drive_trash(
                     src_path = _norm_path(r.src_path)
                     parent_dir = posixpath.dirname(src_path) or "/"
                     parent_fid = _ensure_remote_dir_fid(adapter, parent_dir, dir_fid_cache)
-                    move_resp = adapter.move_files([r.fid], parent_fid)
-                    if isinstance(move_resp, dict) and move_resp.get("code") not in (None, 0, "0"):
-                        raise RuntimeError(str(move_resp.get("message") or move_resp.get("msg") or f"move code={move_resp.get('code')}"))
+                    from app.services.monitor_organize import applier
                     orig_name = posixpath.basename(src_path)
                     dst_name = posixpath.basename(_norm_path(r.dst_path))
-                    if orig_name and dst_name and orig_name != dst_name and hasattr(adapter, "rename"):
-                        try:
-                            adapter.rename(r.fid, orig_name)
-                        except Exception as ren_exc:
-                            logger.warning("软删除还原重命名回原名失败 fid=%s -> %s: %s", r.fid, orig_name, ren_exc)
+                    handle = live_cache_fid(r.fid, r.dst_path, account.drive_type)
+                    moved_path = posixpath.join(parent_dir, dst_name)
+                    if moved_path != r.dst_path:
+                        receipt = verify.checked(adapter.move_files([handle], parent_fid))
+                        handle = applier.derive_moved_fid(handle, moved_path, receipt)
+                        r.dst_path, r.fid = moved_path, compact_lsdir_cache_fid(handle, account.drive_type)
+                    if orig_name and dst_name and orig_name != dst_name:
+                        receipt = verify.checked(adapter.rename(handle, orig_name))
+                        handle = applier._derive_renamed_fid(handle, orig_name, receipt.get("data"))
+                    r.fid = compact_lsdir_cache_fid(handle, account.drive_type)
                     r.restored_at = now_utc
                     restored_ids.append(str(r.id))
                 except Exception as exc:
-                    errors.append(f"id={r.id}: {humanize_adapter_error(exc)}")
+                    errors.append(f"id={r.id}: {scrub_sensitive_text(humanize_adapter_error(exc))}")
 
             db.commit()
         restored_count = len(restored_ids)
@@ -1392,13 +1356,9 @@ def restore_drive_trash(
         )
 
     # ---------------- 原生回收站还原（夸克 / UC，保持 R2-82 核验逻辑不变）
-    try:
-        db.commit()
-    except Exception as exc:
-        logger.debug("restore_drive_trash pre-native rollback: %s", exc)
-        db.rollback()
 
     before_ids: set[str] | None = None
+    before_raw = None
     try:
         before_raw = adapter.recycle_list(page=1, size=100)
         if isinstance(before_raw, list):
@@ -1451,7 +1411,7 @@ def restore_drive_trash(
         except NotImplementedError as exc:
             raise bad_request("DRIVE_TRASH_RESTORE_UNSUPPORTED", str(exc))
         except Exception as exc:
-            err_msg = humanize_adapter_error(exc)
+            err_msg = scrub_sensitive_text(humanize_adapter_error(exc))
             operation_logs.write_operation_log(
                 None,
                 module="drive_trash",
@@ -1467,11 +1427,8 @@ def restore_drive_trash(
             )
             raise bad_request("DRIVE_TRASH_RESTORE_FAILED", f"回收站还原失败：{err_msg}")
 
-    if isinstance(resp, dict) and (
-        resp.get("code") not in (None, 0, "0")
-        or resp.get("status") not in (None, 200, "200")
-    ):
-        err_msg = str(resp.get("message") or resp.get("msg") or resp.get("error") or f"status={resp.get('status')} code={resp.get('code')}")
+    if not verify.accepted(resp):
+        err_msg = scrub_sensitive_text(str(resp.get("message") or "未确认还原") if isinstance(resp, dict) else "未确认还原")
         operation_logs.write_operation_log(
             None,
             module="drive_trash",
@@ -1492,12 +1449,14 @@ def restore_drive_trash(
     async_pending = bool(async_task_id) and (resp_data.get("finish") is False or bool(resp_data.get("pending")))
 
     restored_ids = list(target_ids)
+    verified_restore = False
     if before_ids is not None:
         try:
             after_raw = adapter.recycle_list(page=1, size=100)
             if isinstance(after_raw, list):
                 after_ids = _extract_recycle_record_ids(after_raw)
                 restored_ids = [rid for rid in target_ids if rid not in after_ids]
+                verified_restore = True
         except Exception as exc:
             logger.debug("restore_drive_trash after_list skipped: %s", exc)
 
@@ -1562,6 +1521,8 @@ def restore_drive_trash(
         },
     )
     if restored_count > 0:
+        if verified_restore:
+            ledger.mark_restored(db, account.id, before_raw, restored_ids, adapter)
         db.commit()
         from app.services.dl302_settings import extract_dl302_cache_base_paths
         from app.services.storage_mutation_bus import emit_simple_mutation
@@ -1595,27 +1556,24 @@ def clean_drive_native_recycle(
     """D-51 / v2.37.12: 显式确认后彻底清空网盘官方原生回收站（支持单条/批量/全量，不可恢复，仅对声明 supports_recycle_clean 的驱动开放）。"""
     if not confirm:
         raise bad_request("DRIVE_TRASH_CONFIRM_REQUIRED", "彻底清空网盘官方原生回收站不可恢复，必须显式确认（confirm=true）")
+    assert_external_writes_enabled("清空网盘回收站")
 
     account, adapter = _load_account_and_adapter(db, account_id, adapter_override=adapter_override)
+    if reason := _purge_block_reason(account.drive_type, adapter):
+        raise bad_request("DRIVE_TRASH_UNSUPPORTED", reason)
+    verify.check_storage_space(account, adapter)
     if not (bool(getattr(adapter, "supports_recycle_clean", False)) and hasattr(adapter, "recycle_clean")):
         raise bad_request("DRIVE_TRASH_UNSUPPORTED", f"网盘 {account.drive_type} 暂不支持通过面板清空官方原生回收站")
 
     clean_ids: list[str] | None = None
     if record_ids is not None:
         cleaned = [str(x).strip() for x in record_ids if str(x).strip()]
-        if not cleaned:
-            raise bad_request("DRIVE_TRASH_EMPTY", "请至少指定一条原生回收站记录")
+        if not cleaned or len(cleaned) != len(record_ids) or not all(record_ids):
+            raise bad_request("DRIVE_TRASH_EMPTY", "请选择有效的回收站记录")
         clean_ids = cleaned
 
     cfg = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
     recycle_pwd = str(cfg.get("recycle_password") or "").strip() if isinstance(cfg, dict) else ""
-
-    try:
-        db.commit()
-    except Exception as exc:
-        logger.debug("clean_drive_native_recycle pre-clean rollback: %s", exc)
-        db.rollback()
-
     t0 = time.monotonic()
     with acquire_account_write(
         normalize_account_key(account.name),
@@ -1628,11 +1586,8 @@ def clean_drive_native_recycle(
         except Exception as exc:
             raise bad_request("DRIVE_TRASH_FAILED", f"清空官方原生回收站失败：{humanize_adapter_error(exc)}")
 
-    if isinstance(resp, dict) and resp.get("code") not in (None, 0, "0"):
-        raise bad_request(
-            "DRIVE_TRASH_FAILED",
-            str(resp.get("message") or resp.get("msg") or f"清空官方原生回收站失败（code={resp.get('code')}）"),
-        )
+    if not verify.accepted(resp):
+        raise bad_request("DRIVE_TRASH_FAILED", "网盘未确认清空回收站")
 
     cleaned_cnt = 0
     if isinstance(resp, dict):
@@ -1641,7 +1596,7 @@ def clean_drive_native_recycle(
             try:
                 cleaned_cnt = int(data_obj["cleaned"])
             except (TypeError, ValueError) as exc:
-                logger.debug("parse native recycle cleaned count failed: %s", exc)
+                logger.debug("parse native recycle cleaned count failed: %s", scrub_sensitive_text(str(exc)))
         elif clean_ids is not None:
             cleaned_cnt = len(clean_ids)
     msg = str((resp or {}).get("message") or f"已彻底清理官方原生回收站 {cleaned_cnt} 项")
@@ -1668,8 +1623,8 @@ def clean_drive_native_recycle(
         )
         db.commit()
     except Exception as exc:
-        logger.debug("clean_drive_native_recycle write op_log failed: %s", exc)
-        db.rollback()
+        logger.debug("clean_drive_native_recycle write op_log failed: %s", scrub_sensitive_text(str(exc)))
+        raise
 
     return {
         "ok": True,
@@ -1687,48 +1642,107 @@ def _parse_bool_flag(val: Any) -> bool:
     return str(val or "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _parse_recycle_keep_days(val: Any, default: int = 30) -> int:
-    if val is None or str(val).strip() == "":
-        return default
-    try:
-        return max(0, min(365, int(float(str(val).strip()))))
-    except (TypeError, ValueError):
-        return default
+def _parse_recycle_keep_days(val: Any = 30) -> int:
+    return AdapterRegistry.retention_days({"recycle_keep_days": val}, "recycle_keep_days")
+
+
+def _notify_purge(db, account_id):
+    from app.services.storage_mutation_bus import emit_simple_mutation
+    after_session_commit(db, lambda: emit_simple_mutation(
+        source="drive_trash:purge", ops=["delete"], paths=["/"], account_id=account_id,
+        write_through_done=True, rebuild_strm=False, refresh_media=False))
+
+
+def _purge_batches(bind, acc_id, now, adapter_override):
+    """Keyset read under the account lease. Only acknowledged, unchanged rows may be retired."""
+    last_id = 0
+    with session_scope(bind=bind, auto_commit=False) as read:
+        account = read.get(DriveAccount, acc_id)
+    if account is None or not account.enabled:
+        raise RuntimeError("软删账号不存在或已禁用")
+    get_soft_delete_keep_days(account)
+    _, adapter = _adapter_for_account(account, adapter_override)
+    while True:
+        with acquire_account_write(normalize_account_key(account.name), paths=[SOFT_DELETE_ROOT],
+                                   owner="drive_trash", wait_seconds=15.0):
+            with session_scope(bind=bind, auto_commit=False) as read:
+                stmt = ledger.isolated_items(acc_id).where(SoftDeleteItem.purge_after <= now, SoftDeleteItem.id > last_id)
+                batch = list(read.scalars(stmt.order_by(SoftDeleteItem.id).limit(MAX_TRASH_BATCH)))
+            if not batch:
+                return
+            last_id = batch[-1].id
+            try:
+                purged, unknown = verify.purge_batch(bind, account, adapter, batch, now)
+                with session_scope(bind=bind) as writer:
+                    for row in batch:
+                        if row.purged_at is None and row.restored_at is None:
+                            continue
+                        receipt = writer.execute(update(SoftDeleteItem).where(
+                            SoftDeleteItem.id == row.id, SoftDeleteItem.account_id == acc_id,
+                            SoftDeleteItem.fid == row.fid, SoftDeleteItem.dst_path == row.dst_path,
+                            SoftDeleteItem.purged_at.is_(None), SoftDeleteItem.restored_at.is_(None)
+                        ).values(purged_at=row.purged_at, restored_at=row.restored_at))
+                        if receipt.rowcount != 1:
+                            raise RuntimeError(f"软删记录已变更 id={row.id}")
+                    if purged:
+                        _notify_purge(writer, acc_id)
+                error = f"{unknown} 项位置未确认，已保留" if unknown else ""
+            except Exception as exc:
+                purged, unknown, error = 0, len(batch), scrub_sensitive_text(humanize_adapter_error(exc))
+        yield purged, unknown, error
 
 
 def purge_expired_soft_delete_items(
-    db: Session,
+    db: Session | None = None,
     *,
     account_id: int | None = None,
     trigger: str = "scheduler",
     adapter_override: Any = None,
 ) -> dict[str, Any]:
     """R2-152 / D-44 / v2.37.6:
-    1) 清理永久删除类驱动（如天翼）到期的软删除隔离区记录（调用 adapter.delete() 真删）；
+    1) 仅对允许彻底删除的驱动清理到期的软删除隔离区记录（调用 adapter.delete() 真删）；
     2) 对支持原生回收站清空的驱动（如 115）：若账号开启「定时自动清空回收站（recycle_auto_clean_enabled）」，
-       按 `recycle_keep_days`（0=全量清空，>0=仅清理删除满 N 天条目）调用 `adapter.recycle_clean()` 彻底清空；
+       按 `recycle_keep_days`（只清理已满指定天数的条目）调用 `adapter.recycle_clean()` 彻底清空；
        未开启则写入 `skipped_accounts` 提示引导；
     3) 对不支持接口清空原生回收站的驱动显式记录 `skipped_accounts`（reason=supports_recycle=false），杜绝静默成功。
     """
     now_utc = _utcnow()
     now_ts = int(now_utc.timestamp())
+    assert_external_writes_enabled("回收站到期清理")
     skipped_accounts: list[dict[str, Any]] = []
-    recycle_clean_targets: list[tuple[DriveAccount, int, str]] = []
+    recycle_clean_targets: list[tuple[DriveAccount, Any, str]] = []
 
     acc_stmt = select(DriveAccount)
     if account_id is not None:
         acc_stmt = acc_stmt.where(DriveAccount.id == int(account_id))
     else:
         acc_stmt = acc_stmt.where(DriveAccount.enabled.is_(True))
-    for acc in db.scalars(acc_stmt.order_by(DriveAccount.id.asc())).all():
+    if db is not None and sqlite_session_holds_write_lock(db):
+        raise bad_request("DRIVE_TRASH_FAILED", "已有未提交的写事务，未执行清理")
+    bind = db.get_bind() if db is not None else None
+    bind = getattr(bind, "engine", bind)
+    with session_scope(bind=bind, auto_commit=False) as read:
+        accounts = list(read.scalars(acc_stmt.order_by(DriveAccount.id.asc())))
+        due = ledger.isolated_items(account_id).where(SoftDeleteItem.purge_after <= now_utc)
+        expired = set(read.scalars(due.with_only_columns(SoftDeleteItem.account_id).distinct()))
+    for acc in accounts:
         dt = str(acc.drive_type or "").strip().lower()
+        if dt == "guangya" or acc.id in expired:
+            blocked = _purge_block_reason(dt, adapter_override)
+            if blocked:
+                expired.discard(acc.id)
+                skipped_accounts.append({
+                    "account_id": int(acc.id), "account": str(acc.name or f"account-{acc.id}"),
+                    "drive_type": dt, "reason": "supports_permanent_delete=false", "message": blocked,
+                })
+                continue
         semantics = get_adapter_delete_semantics(None, dt)
         supports_recycle = get_adapter_supports_recycle(None, dt)
         if dt in ("115", "cloud189"):
             cfg = AdapterRegistry.parse_config_json(acc.drive_type, acc.config_json, acc.cookie)
             auto_clean = _parse_bool_flag(cfg.get("recycle_auto_clean_enabled")) if isinstance(cfg, dict) else False
             if auto_clean:
-                keep_days = _parse_recycle_keep_days(cfg.get("recycle_keep_days"), default=30) if isinstance(cfg, dict) else 30
+                keep_days = cfg.get("recycle_keep_days", 30)
                 recycle_pwd = str(cfg.get("recycle_password") or "").strip() if isinstance(cfg, dict) else ""
                 recycle_clean_targets.append((acc, keep_days, recycle_pwd))
             else:
@@ -1750,14 +1764,6 @@ def purge_expired_soft_delete_items(
                 }
             )
 
-    stmt = select(SoftDeleteItem).where(
-        SoftDeleteItem.restored_at.is_(None),
-        SoftDeleteItem.purged_at.is_(None),
-        SoftDeleteItem.purge_after <= now_utc,
-    )
-    if account_id is not None:
-        stmt = stmt.where(SoftDeleteItem.account_id == int(account_id))
-    expired = list(db.scalars(stmt.order_by(SoftDeleteItem.account_id.asc(), SoftDeleteItem.id.asc())).all())
 
     if not expired and not recycle_clean_targets:
         if skipped_accounts:
@@ -1765,14 +1771,14 @@ def purge_expired_soft_delete_items(
             disabled_115 = [x["account"] for x in skipped_accounts if x.get("reason") == "recycle_auto_clean_disabled" and x.get("drive_type") == "115"]
             disabled_189 = [x["account"] for x in skipped_accounts if x.get("reason") == "recycle_auto_clean_disabled" and x.get("drive_type") == "cloud189"]
             unsupported_other = [x["account"] for x in skipped_accounts if x.get("reason") == "supports_recycle=false"]
-            hints: list[str] = []
+            hints = list(dict.fromkeys(x["message"] for x in skipped_accounts if x.get("message")))
             if disabled_115:
                 hints.append(f"115 账号（{'、'.join(disabled_115)}）未开启「定时自动清空回收站」（可在网盘账号设置中开启）")
             if disabled_189:
                 hints.append(f"天翼账号（{'、'.join(disabled_189)}）未开启「定时自动清空原生回收站」（可在网盘账号设置中开启）")
             if unsupported_other:
                 hints.append(f"{'、'.join(unsupported_other)} 暂不支持接口清空回收站，需到对应 App 清空")
-            msg = f"无到期软删除记录；已跳过 {len(skipped_accounts)} 个账号（{skipped_names}）：{'；'.join(hints)}"
+            msg = f"无可自动清理的到期软删除记录；已跳过 {len(skipped_accounts)} 个账号（{skipped_names}）：{'；'.join(hints)}"
         else:
             msg = "当前无到期的软删除记录"
         return {
@@ -1785,104 +1791,69 @@ def purge_expired_soft_delete_items(
             "message": msg,
         }
 
-    grouped: dict[int, list[SoftDeleteItem]] = {}
-    for row in expired:
-        grouped.setdefault(int(row.account_id), []).append(row)
-
     purged_total = 0
     failed_total = 0
     errors: list[str] = []
     touched_account_ids: set[int] = set()
     recycle_cleaned_accounts = 0
 
-    for acc_id, rows in grouped.items():
+    for acc_id in sorted(expired):
         touched_account_ids.add(acc_id)
         try:
-            account, adapter = _load_account_and_adapter(db, acc_id, adapter_override=adapter_override)
-            fids = [str(r.fid) for r in rows if str(r.fid or "").strip()]
-            with acquire_account_write(
-                normalize_account_key(account.name),
-                paths=[SOFT_DELETE_ROOT],
-                owner="drive_trash",
-                wait_seconds=15.0,
-            ):
-                if fids:
-                    resp = adapter.delete(fids)
-                    if isinstance(resp, dict) and resp.get("code") not in (None, 0, "0"):
-                        raise RuntimeError(str(resp.get("message") or resp.get("msg") or f"code={resp.get('code')}"))
-                for r in rows:
-                    r.purged_at = now_utc
-                    purged_total += 1
-                db.commit()
+            for purged, unknown, error in _purge_batches(bind, acc_id, now_utc, adapter_override):
+                purged_total += purged
+                failed_total += unknown
+                if error:
+                    errors.append(f"account_id={acc_id}: {error}")
+                    logger.warning("到期软删除核验失败 %s", errors[-1])
         except Exception as exc:
-            db.rollback()
-            failed_total += len(rows)
-            err_msg = f"account_id={acc_id}: {humanize_adapter_error(exc)}"
-            errors.append(err_msg)
-            logger.warning("到期软删除真删失败 %s", err_msg)
+            failed_total += 1
+            errors.append(f"account_id={acc_id}: {scrub_sensitive_text(humanize_adapter_error(exc))}")
 
-    # v2.37.6 / v2.37.10: 115 与天翼云盘原生回收站定时/手动按保留天数或全量清空
     for acc, keep_days, recycle_pwd in recycle_clean_targets:
         acc_id = int(acc.id)
         dt_label = "天翼" if str(acc.drive_type or "").lower() == "cloud189" else str(acc.drive_type or "网盘")
         touched_account_ids.add(acc_id)
         try:
-            _account, adapter = _load_account_and_adapter(db, acc_id, adapter_override=adapter_override)
+            keep_days = _parse_recycle_keep_days(keep_days)
+            _account, adapter = _adapter_for_account(acc, adapter_override)
+            verify.check_storage_space(acc, adapter)
             if not hasattr(adapter, "recycle_clean"):
-                raise RuntimeError("适配器未实现 recycle_clean")
-            if keep_days == 0:
+                raise RuntimeError("此网盘暂不支持清理回收站")
+            cutoff_ts = now_ts - keep_days * 86400
+            expired_rids: list[str] = []
+            for page_no in range(1, 21):
+                page_items = adapter.recycle_list(page=page_no, size=100) or []
+                if not page_items:
+                    break
+                for it in page_items:
+                    if not isinstance(it, dict):
+                        continue
+                    rid = str(it.get("record_id") or it.get("id") or "").strip()
+                    try:
+                        dt_val = int(it.get("dtime") or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        dt_val = 0
+                    if rid and dt_val > 0 and dt_val <= cutoff_ts:
+                        expired_rids.append(rid)
+                if len(page_items) < 100:
+                    break
+            if expired_rids:
+                expired_rids = list(dict.fromkeys(expired_rids))
                 with acquire_account_write(
                     normalize_account_key(acc.name),
                     paths="/",
                     owner="drive_trash",
                     wait_seconds=15.0,
                 ):
-                    resp = adapter.recycle_clean(record_ids=None, password=recycle_pwd)
-                if not isinstance(resp, dict) or resp.get("code") not in (None, 0, "0"):
-                    raise RuntimeError(str((resp or {}).get("message") or f"清空 {dt_label} 回收站失败"))
-                cleaned_n = (resp.get("data") or {}).get("cleaned") if isinstance(resp.get("data"), dict) else None
-                if cleaned_n is None:
-                    recycle_cleaned_accounts += 1
-                    purged_total += 1
-                else:
-                    cleaned_int = max(0, int(cleaned_n))
-                    purged_total += cleaned_int
-                    if cleaned_int > 0:
-                        recycle_cleaned_accounts += 1
-            else:
-                cutoff_ts = now_ts - keep_days * 86400
-                expired_rids: list[str] = []
-                for page_no in range(1, 21):
-                    page_items = adapter.recycle_list(page=page_no, size=100) or []
-                    if not page_items:
-                        break
-                    for it in page_items:
-                        if not isinstance(it, dict):
-                            continue
-                        rid = str(it.get("record_id") or it.get("id") or "").strip()
-                        try:
-                            dt_val = int(it.get("dtime") or 0)
-                        except (TypeError, ValueError):
-                            dt_val = 0
-                        if rid and dt_val > 0 and dt_val <= cutoff_ts:
-                            expired_rids.append(rid)
-                    if len(page_items) < 100:
-                        break
-                if expired_rids:
-                    with acquire_account_write(
-                        normalize_account_key(acc.name),
-                        paths="/",
-                        owner="drive_trash",
-                        wait_seconds=15.0,
-                    ):
-                        resp = adapter.recycle_clean(record_ids=expired_rids, password=recycle_pwd)
-                    if not isinstance(resp, dict) or resp.get("code") not in (None, 0, "0"):
-                        raise RuntimeError(str((resp or {}).get("message") or f"清理 {dt_label} 到期回收站条目失败"))
-                    purged_total += len(expired_rids)
-                    recycle_cleaned_accounts += 1
+                    resp = adapter.recycle_clean(record_ids=expired_rids, password=recycle_pwd)
+                if not verify.accepted(resp):
+                    raise RuntimeError(str((resp or {}).get("message") or f"清理 {dt_label} 到期回收站条目失败"))
+                purged_total += len(expired_rids)
+                recycle_cleaned_accounts += 1
         except Exception as exc:
             failed_total += 1
-            err_msg = f"{dt_label} 回收站({acc.name}): {humanize_adapter_error(exc)}"
+            err_msg = scrub_sensitive_text(f"{dt_label} 回收站({acc.name}): {humanize_adapter_error(exc)}")
             errors.append(err_msg)
             logger.warning("%s 回收站自动清空失败 %s", dt_label, err_msg)
 
@@ -1894,31 +1865,33 @@ def purge_expired_soft_delete_items(
     if skipped_accounts:
         skipped_names = "、".join(x["account"] for x in skipped_accounts)
         summary += f"；已跳过 {len(skipped_accounts)} 个账号（{skipped_names}）"
-    operation_logs.write_operation_log(
-        None,
-        module="drive_trash",
-        action="soft_delete_purge",
-        status=status,
-        trigger=trigger,
-        target_type="soft_delete",
-        target_id=str(account_id) if account_id is not None else "all",
-        target_name="回收站与软删隔离区",
-        summary=summary,
-        error_message="；".join(errors[:3]) if errors else None,
-        detail={
-            "stage": "soft_delete_purge",
-            "purged": purged_total,
-            "failed": failed_total,
-            "accounts": len(touched_account_ids),
-            "recycle_cleaned_accounts": recycle_cleaned_accounts,
-            "skipped_accounts": skipped_accounts,
-            "errors": errors[:5],
-        },
-        entries=[("INFO" if failed_total == 0 else "WARNING", "soft_delete_purge", summary)],
-    )
-    if purged_total > 0:
-        from app.services.storage_mutation_bus import emit_simple_mutation
-        emit_simple_mutation(source="drive_trash:purge", ops=["delete"], paths=["/"], account_id=int(account_id or 0), write_through_done=True, rebuild_strm=False, refresh_media=False)
+        for hint in dict.fromkeys(x["message"] for x in skipped_accounts if x.get("message")):
+            summary += f"；{hint}"
+    with session_scope(bind=bind) as log_db:
+        operation_logs.write_operation_log(
+            log_db,
+            module="drive_trash",
+            action="soft_delete_purge",
+            status=status,
+            trigger=trigger,
+            target_type="soft_delete",
+            target_id=str(account_id) if account_id is not None else "all",
+            target_name="回收站与软删隔离区",
+            summary=summary,
+            error_message="；".join(errors[:3]) if errors else None,
+            detail={
+                "stage": "soft_delete_purge",
+                "purged": purged_total,
+                "failed": failed_total,
+                "accounts": len(touched_account_ids),
+                "recycle_cleaned_accounts": recycle_cleaned_accounts,
+                "skipped_accounts": skipped_accounts,
+                "errors": errors[:5],
+            },
+            entries=[("INFO" if failed_total == 0 else "WARNING", "soft_delete_purge", summary)],
+        )
+        if recycle_cleaned_accounts:
+            _notify_purge(log_db, int(account_id or 0))
     return {
         "ok": failed_total == 0, "purged": purged_total, "failed": failed_total,
         "accounts": len(touched_account_ids), "recycle_cleaned_accounts": recycle_cleaned_accounts,

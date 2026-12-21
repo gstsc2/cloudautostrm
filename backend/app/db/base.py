@@ -1,8 +1,13 @@
-from sqlalchemy import Text
+from sqlalchemy import Float, Text
+from sqlalchemy.dialects import mysql
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import DeclarativeBase
 
 from app.core.crypto import attach_orm_decrypt_audit
+
+
+# SQLite REAL already stores double precision. MySQL FLOAT cannot represent second-scale leases.
+EPOCH_SECONDS = Float().with_variant(mysql.DOUBLE(asdecimal=False), "mysql")
 
 
 class Base(DeclarativeBase):

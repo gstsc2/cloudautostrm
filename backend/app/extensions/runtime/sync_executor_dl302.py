@@ -22,8 +22,11 @@ from app.core.settings import settings
 from app.db.session import SessionLocal, is_lock_error
 from app.extensions.runtime.execution_log import ExecutionLog
 from app.extensions.runtime.plugin_hooks import PluginHookRunner
+from app.extensions.runtime.sync_executor_post_delete import NativeSyncBatch, after_target_refresh
+from app.extensions.runtime.sync_openlist_delete_guard import check_netdisk_roots, netdisk_paths_overlap, same_netdisk_account
 from app.extensions.runtime.sync_plugin_loader import sync_sync_plugin_definitions
 from app.extensions.runtime.sync_plugin_registry import SyncPluginRegistry
+from app.services.sync_plugin_legacy_migration import disabled_media_kinds, sync_task_addition
 from app.models.sync_execution import SyncExecution
 from app.models.sync_execution_file import SyncExecutionFile
 from app.models.sync_task import SyncTask
@@ -33,7 +36,7 @@ from app.services.account_write_coordinator import (
     mark_account_write_epoch,
     normalize_account_key,
 )
-from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
+from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths, scan_is_complete
 from app.services.notifications.sync_notify import send_sync_execution_notification
 from app.services.media_parser.types import VIDEO_EXTS as _VIDEO_EXTS_SYNC
 from app.services.sync_tasks import (
@@ -190,6 +193,9 @@ class Dl302SyncExecutor:
         task = task_snap
         if not bool(task.enabled):
             raise bad_request("SYNC_TASK_DISABLED", "同步任务已禁用")
+        from app.services.backup_restore_parts.generational_state import assert_external_writes_enabled
+
+        assert_external_writes_enabled("跨盘同步")
 
         log = log or ExecutionLog()
         log.set_stage("start")
@@ -201,6 +207,7 @@ class Dl302SyncExecutor:
 
         source = self._build_endpoint(task, side="source")
         target = self._build_endpoint(task, side="target")
+        check_netdisk_roots(source, target)
         if "openlist" in {source.type, target.type}:
             raise bad_request("SYNC_ENDPOINT_COMBO_INVALID", "暂不支持网盘与 OpenList 混合同步")
 
@@ -317,19 +324,17 @@ class Dl302SyncExecutor:
                             f"暂不支持原生直写 {target.drive_type or '未知'}；如需写入夸克/UC 等其他网盘，请将两端改选为 OpenList"
                         ),
                     )
-                native_stats, native_items = self._run_native_netdisk_sync(
-                    execution_id=int(execution.id),
-                    source=source,
-                    target=target,
-                    strategy=strategy,
-                    task_mode=str(getattr(task, "mode", "one_way") or "one_way"),
-                    log=log,
-                    cancel_checker=cancel_checker,
-                    initial_stats=initial_stats,
-                    persist_execution_state=persist_execution_state,
-                    records=cached_items,
-                )
-                cached_items = native_items
+                batch = NativeSyncBatch(task_id, source, target, strategy.fake_ext,
+                                        skip_media_kinds=disabled_media_kinds(sync_task_addition(task.addition_json)))
+                try:
+                    native_stats, cached_items = self._run_native_netdisk_sync(
+                        execution_id=int(execution.id), source=source, target=target, strategy=strategy,
+                        task_mode=task.mode, log=log, cancel_checker=cancel_checker, initial_stats=initial_stats,
+                        persist_execution_state=persist_execution_state, records=cached_items,
+                    )
+                finally:
+                    batch.finish(self, cached_items, log)
+                batch.report(native_stats, log)
                 native_stats["active_files"] = {}
                 last_stats = dict(native_stats)
                 log.set_stage("done")
@@ -354,10 +359,6 @@ class Dl302SyncExecutor:
                         )
                     finally:
                         log.set_stage("done")
-                try:
-                    self._trigger_post_sync_lsdir_refresh(target=target, items=native_items, log=log)
-                except Exception as exc:
-                    log.line(f"WARN: ls_dir 缓存刷新触发失败 err={str(exc).strip() or type(exc).__name__}")
                 execution.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
                 execution.stage = log.stage
                 native_stats["log_version"] = int(log.version)
@@ -395,14 +396,12 @@ class Dl302SyncExecutor:
             log.set_stage("aborted")
             log.section("已停止")
             log.line(message)
-            # 已复制成功的文件仍需刷新目录缓存（尽力而为）
             try:
                 aborted_items = list(cached_items)
                 self._sync_file_rows(int(execution.id), aborted_items, active_only=False)
                 self._mark_inflight_rows_aborted(int(execution.id))
-                self._trigger_post_sync_lsdir_refresh(target=target, items=aborted_items, log=log)
             except Exception as abort_refresh_exc:
-                logger.debug("aborted sync post-refresh skipped err=%s", abort_refresh_exc)
+                logger.debug("aborted sync file rows skipped err=%s", abort_refresh_exc)
             final_abort_stats = dict(last_stats)
             final_abort_stats["active_files"] = {}
             final_abort_stats["log_version"] = int(log.version)
@@ -423,14 +422,13 @@ class Dl302SyncExecutor:
             log.set_stage("error")
             log.section("异常")
             log.line(message)
-            # 已复制成功的文件仍需刷新目录缓存并收敛残留 pending/syncing 行（尽力而为）
+            # 收敛残留 pending/syncing 行（尽力而为）
             try:
                 err_items = list(cached_items)
                 self._sync_file_rows(int(execution.id), err_items, active_only=False)
                 self._mark_inflight_rows_failed(int(execution.id), message)
-                self._trigger_post_sync_lsdir_refresh(target=target, items=err_items, log=log)
             except Exception as err_refresh_exc:
-                logger.debug("failed sync post-refresh skipped err=%s", err_refresh_exc)
+                logger.debug("failed sync file rows skipped err=%s", err_refresh_exc)
             final_err_stats = dict(last_stats)
             final_err_stats["active_files"] = {}
             final_err_stats["log_version"] = int(log.version)
@@ -465,9 +463,8 @@ class Dl302SyncExecutor:
     ) -> tuple[dict[str, Any], list[Any]]:
         """D-37 / v2.41.0: 纯 Python 原生跨盘同步执行器（支持目标 cloud189 / 115 / cloud139 + 删源/假后缀/强制洗码/仅重试失败项）。"""
         from types import SimpleNamespace
-        from app.services import cloud115_upload, cloud139_upload, cloud189_upload, drive_trash, library_migrate
+        from app.services import cloud115_upload, cloud139_upload, cloud189_upload, library_migrate
         from app.services.account_resolver import resolve_write_adapter
-        from app.services.file_manager import invalidate_lsdir_cache_for_paths
 
         log.set_stage("copying")
         log.section("纯 Python 原生跨盘同步")
@@ -666,6 +663,7 @@ class Dl302SyncExecutor:
             full_dst = library_migrate._clean(f"{dst_dir}/{file_name}")
             apply_wash = force_wash and _is_video_filename(orig_file_name)
             wash_pad = (b"\x00" * 16 + os.urandom(16)) if apply_wash else b""
+            upload_size = size + len(wash_pad) if size > 0 else 0
             file_started_mono = time.monotonic()
             file_milestone: dict[str, Any] = {"bucket": 0, "log_mono": file_started_mono, "row_mono": file_started_mono}
 
@@ -705,7 +703,7 @@ class Dl302SyncExecutor:
                         if any(
                             (not e["is_dir"])
                             and e["name"] == file_name
-                            and (not size or e["size"] == size or (apply_wash and abs(int(e["size"]) - size) <= 64))
+                            and (not size or e["size"] == size or (apply_wash and 0 < int(e["size"]) and abs(int(e["size"]) - size) <= 64))
                             for e in existing
                         ):
                             already_exists = True
@@ -781,9 +779,7 @@ class Dl302SyncExecutor:
                     try:
                         # D-47: 延迟打开源流（stream=None），先做 115 预检或已知 SHA1 init_upload，失败不白下源流；
                         # 开启强制洗码时跳过历史秒传哈希并追加 32B 随机尾字节（缓存 size=0 时传 0 交由真实流推导，防误截断为 32B）。
-                        raw_sz = int(size or 0)
-                        upload_size = (raw_sz + len(wash_pad)) if raw_sz > 0 else 0
-                        cloud115_upload.upload_stream(
+                        upload_result = cloud115_upload.upload_stream(
                             dst_adapter,
                             parent_folder_id=parent_fid,
                             file_name=file_name,
@@ -835,9 +831,7 @@ class Dl302SyncExecutor:
                         return _wrap_wash_stream(chunks, _pad) if _pad else chunks
 
                     try:
-                        raw_sz_139 = int(size or 0)
-                        upload_size = (raw_sz_139 + len(wash_pad)) if raw_sz_139 > 0 else 0
-                        cloud139_upload.upload_stream(
+                        upload_result = cloud139_upload.upload_stream(
                             dst_adapter,
                             parent_folder_id=parent_fid,
                             file_name=file_name,
@@ -861,7 +855,7 @@ class Dl302SyncExecutor:
                         content_len = int(resp.headers.get("Content-Length") or size or 0)
                         base_chunks = resp.iter_content(chunk_size=1024 * 1024)
                         stream_iter = _wrap_wash_stream(base_chunks, wash_pad) if wash_pad else base_chunks
-                        cloud189_upload.upload_stream(
+                        upload_result = cloud189_upload.upload_stream(
                             dst_adapter,
                             parent_folder_id=parent_fid,
                             file_name=file_name,
@@ -875,69 +869,36 @@ class Dl302SyncExecutor:
                         resp.close()
 
                 mark_account_write_epoch(dst_account_key, paths=[dst_dir])
+                target_fid = library_migrate.verify_native_upload(
+                    dst_adapter, dst_dir, file_name, upload_size, upload_result, delete_source=delete_source,
+                )
                 ok_msg_parts = ["ok"]
                 if file_name != orig_file_name:
                     ok_msg_parts.append(f"假后缀:{file_name}")
                 if apply_wash:
                     ok_msg_parts.append("已洗码")
+                retirement = None
                 if delete_source and source.account_id:
-                    same_account = (
-                        (target.account_id and int(source.account_id) == int(target.account_id))
-                        or (
-                            source.account_name
-                            and target.account_name
-                            and str(source.account_name).strip() == str(target.account_name).strip()
-                            and str(source.drive_type or "").strip().lower() == str(target.drive_type or "").strip().lower()
-                        )
-                    )
-                    if same_account and library_migrate._clean(full_src) == library_migrate._clean(full_dst):
-                        log.line(f"[防自毁保护] {rel} 源与目标指向同账号同路径（{full_src}），已跳过删源")
-                        ok_msg_parts.append("防自毁跳过删源")
+                    if same_netdisk_account(source, target) and netdisk_paths_overlap(
+                        library_migrate._clean(full_src), library_migrate._clean(full_dst),
+                    ):
+                        ok_msg_parts.append("源文件和目标文件路径重叠，已保留源文件")
                     else:
-                        try:
-                            with SessionLocal() as ddb:
-                                trash_res = drive_trash.trash_drive_files(
-                                    ddb,
-                                    account_id=int(source.account_id),
-                                    fids=[fid] if fid else None,
-                                    paths=[full_src],
-                                    dry_run=False,
-                                    confirm=True,
-                                    permanent=False,
-                                    deleted_by="sync_task",
-                                    reason="跨盘同步完成后自动清理源文件",
-                                )
-                                trashed_cnt = int((trash_res or {}).get("trashed_count") or 0)
-                                if trashed_cnt > 0:
-                                    invalidate_lsdir_cache_for_paths(ddb, account_id=int(source.account_id), paths=[full_src])
-                                    ddb.commit()
-                                    stats["source_deleted_files"] = int(stats.get("source_deleted_files", 0)) + 1
-                                    ok_msg_parts.append("已删源")
-                                else:
-                                    ddb.rollback()
-                                    raw_errs = (trash_res or {}).get("errors") or []
-                                    hint = "; ".join(str(x) for x in raw_errs[:2]) if raw_errs else "trashed_count=0"
-                                    log.line(f"[删源警告] {rel} 上传成功但源文件未移入回收站：{hint}")
-                                    ok_msg_parts.append("删源未命中")
-                        except Exception as del_exc:
-                            logger.warning("native sync delete source failed path=%s err=%s", full_src, del_exc)
-                            log.line(f"[删源警告] {rel} 上传成功但删除源文件失败：{del_exc}")
-                            ok_msg_parts.append("删源失败")
+                        retirement = dict(path=full_src, fid=fid, size=size, recycle=True)
+                        ok_msg_parts.append("待目标快照与播放链接核验")
 
                 file_elapsed = max(0.01, time.monotonic() - file_started_mono)
                 is_rapid = bool(size >= 50 * 1024 * 1024 and file_elapsed < 1.5 and not apply_wash)
-                speed_summary = (
-                    "秒传完成"
-                    if is_rapid
-                    else f"耗时 {file_elapsed:.1f}s · 均速 {_fmt_speed(size, file_elapsed)}"
-                )
+                speed_summary = "秒传完成" if is_rapid else f"耗时 {file_elapsed:.1f}s · 均速 {_fmt_speed(size, file_elapsed)}"
                 avg_speed_bps = int(float(size) / float(file_elapsed)) if (file_elapsed > 0.05 and size > 0) else 0
                 ok_msg = " · ".join(ok_msg_parts + [speed_summary])
                 stats["done_files"] = int(stats.get("done_files", 0)) + 1
                 stats["copied_files"] = int(stats.get("copied_files", 0)) + 1
                 done_bytes_base += size
                 stats["done_bytes"] = max(int(stats.get("done_bytes", 0) or 0), done_bytes_base)
-                item_records.append(SimpleNamespace(path=rel, dst_path=full_dst, status="done", size=size, done_bytes=size, message=ok_msg))
+                item_records.append(SimpleNamespace(path=rel, dst_path=full_dst, status="done", size=size,
+                                                    target_size=upload_size, done_bytes=size, message=ok_msg,
+                                                    retirement=retirement, target_fid=target_fid, execution_id=execution_id))
                 _push_native_event(
                     full_dst,
                     rel,
@@ -1275,10 +1236,12 @@ class Dl302SyncExecutor:
     def _enqueue_post_sync_ingest(
         self,
         *,
+        skip_media_kinds: frozenset[str] = frozenset(),
         account_id: int,
         mutated_paths: list[str],
         copied_file_paths: list[str],
         log: ExecutionLog,
+        want_strm: bool = True,
         allow_in_pytest: bool = False,
     ) -> dict[str, Any]:
         """将跨盘同步落盘变更统一汇入 PostIngestPipeline（STRM → 伴随 → NFO → Emby/Jellyfin 刷库 → CAS → Prewarm）。"""
@@ -1293,7 +1256,8 @@ class Dl302SyncExecutor:
                     storage_kind="cloud",
                     changed_paths=list(mutated_paths or []),
                     trigger="sync_executor",
-                    want_strm=True,
+                    skip_media_kinds=skip_media_kinds,
+                    want_strm=want_strm,
                     want_sidecar=True,
                     want_nfo=True,
                     want_media_refresh=True,
@@ -1318,9 +1282,11 @@ class Dl302SyncExecutor:
     def _trigger_post_sync_lsdir_refresh(
         self,
         *,
+        skip_media_kinds: frozenset[str] = frozenset(),
         target: Dl302Endpoint,
         items,
         log: ExecutionLog,
+        batch: NativeSyncBatch | None = None,
         allow_in_pytest: bool = False,
     ) -> None:
         """同步结束后，对有新增文件的目标目录刷新 lsdir 缓存并统一汇入 PostIngestPipeline（STRM/伴随/NFO/媒体库刷库）。"""
@@ -1373,7 +1339,7 @@ class Dl302SyncExecutor:
                 include_cas_root_dir=False,
                 trigger_strm=False,
             )
-            refreshed_ok = True
+            refreshed_ok = scan_is_complete(stats) and bool(stats.scanned_dirs)
             log.line(
                 "ls_dir 缓存刷新: 完成"
                 f" account_id={int(target.account_id)} target={base} copied_files={copied}"
@@ -1383,30 +1349,15 @@ class Dl302SyncExecutor:
         except Exception as exc:
             log.line(f"ls_dir 缓存刷新: 失败（将交由后置管线补刷） err={exc}")
 
-        # 统一上报变更协调中枢（失效适配器缓存、未刷成时标记脏目录，并防抖唤醒匹配监控整理源）
-        try:
-            from app.services.cache_freshness_coordinator import notify_mutation
-
-            notify_mutation(
-                {
-                    "id": int(target.account_id),
-                    "name": str(target.account_name or ""),
-                    "drive_type": str(target.drive_type or ""),
-                },
-                mutated,
-                write_through_done=refreshed_ok,
-                invalidate_adapter_cache=True,
-                source="sync_executor.post_sync_refresh",
-                wake_monitor=True,
-            )
-        except Exception as hook_exc:
-            logger.debug("sync_executor unified monitor wakeup skipped err=%s", hook_exc)
+        scheduled = after_target_refresh(target, mutated, copied_file_paths, refreshed_ok, batch)
 
         # 统一汇入 PostIngestPipeline：串行推进 STRM → Sidecar → NFO → Emby/Jellyfin/飞牛刷库 → CAS → Prewarm
         self._enqueue_post_sync_ingest(
+            skip_media_kinds=skip_media_kinds,
             account_id=int(target.account_id),
             mutated_paths=mutated,
             copied_file_paths=copied_file_paths,
+            want_strm=not scheduled,
             log=log,
             allow_in_pytest=allow_in_pytest,
         )
@@ -1437,15 +1388,7 @@ class Dl302SyncExecutor:
             if not plugins:
                 return
 
-            addition: dict[str, Any] = {}
-            raw_addition = getattr(task, "addition_json", None)
-            if raw_addition:
-                try:
-                    parsed = json.loads(raw_addition)
-                except Exception:
-                    parsed = None
-                if isinstance(parsed, dict):
-                    addition = parsed
+            addition = sync_task_addition(getattr(task, "addition_json", None))
 
             sync_task_data: dict[str, Any] = {
                 "uid": str(getattr(task, "uid", "") or ""),

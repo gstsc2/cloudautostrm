@@ -11,13 +11,13 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from functools import lru_cache
+import posixpath
+import re
 import logging
 from typing import Any, Mapping, Sequence
 
-from sqlalchemy import delete, func, select
-from sqlalchemy.dialects import mysql as mysql_dialect
-from sqlalchemy.dialects import sqlite as sqlite_dialect
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.drama_episode_progress_index import DramaEpisodeProgressIndex
@@ -28,16 +28,14 @@ MAIN_CONTENT_VARIANT = "main"
 _MAIN_ALIASES = frozenset({"", "main", "normal", "regular", "正片"})
 
 
-def _utcnow() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+def canonical_content_variant(raw_variant: str | None) -> str:
+    text = str(raw_variant or "").strip().strip(". _-").lower()
+    return MAIN_CONTENT_VARIANT if text in _MAIN_ALIASES else text
 
 
 def normalize_content_variant(raw_variant: str | None) -> str:
     """将一等 `content_variant` 规范化为稳定短标识（正片恒为 `'main'`，衍生版保留语义且 <= 32 字符）。"""
-    text = str(raw_variant or "").strip().strip(". _-").lower()
-    if not text or text in _MAIN_ALIASES:
-        return MAIN_CONTENT_VARIANT
-    return text[:32]
+    return canonical_content_variant(raw_variant)[:32]
 
 
 def is_same_content_variant(existing_variant: str | None, incoming_variant: str | None) -> bool:
@@ -62,131 +60,51 @@ def can_quality_upgrade_replace(
     return False, "quality_not_higher"
 
 
-def _dialect_name(db: Session) -> str:
-    bind = getattr(db, "bind", None)
-    if bind is None:
-        try:
-            bind = db.connection().engine
-        except Exception as exc:
-            logger.debug("drama_progress_index dialect inspect fallback: %s", exc)
-            return ""
-    return str(getattr(getattr(bind, "dialect", None), "name", "") or "").lower()
-
-
 def upsert_drama_episode_progress(
-    db: Session,
-    *,
-    task_id: int,
-    account_id: int | None,
-    entries: Sequence[Mapping[str, Any]],
-    replace_task: bool = False,
+    db: Session, *, task_id: int, account_id: int | None,
+    entries: Sequence[Mapping[str, Any]], replace_task: bool = False,
 ) -> int:
-    """增量物化追剧分集进度索引（SQLite ON CONFLICT / MySQL ON DUPLICATE KEY UPDATE）。"""
-    tid = int(task_id)
-    if tid <= 0:
+    """Write both projections in the caller's transaction, before any lossy deduplication."""
+    if int(task_id) <= 0 or (not entries and not replace_task):
         return 0
-    now = _utcnow()
-    if replace_task:
-        db.execute(delete(DramaEpisodeProgressIndex).where(DramaEpisodeProgressIndex.task_id == tid))
+    from sqlalchemy.orm import lazyload
+    from app.models.task import Task
+    from app.services.drama_cross_progress import mark_reused_rows
+    from app.services.drama_slot_v2_store import dual_write
 
-    dedup: dict[tuple[int, int, str], dict[str, Any]] = {}
-    for raw in entries or ():
-        if not isinstance(raw, Mapping):
-            continue
-        try:
-            season = int(raw.get("season") or 1)
-            episode = int(raw.get("episode") or 0)
-        except (TypeError, ValueError) as exc:
-            logger.debug("drama_progress_index skip invalid season/ep row=%r err=%s", raw, exc)
-            continue
-        if season < 0 or episode <= 0:
-            continue
-        cv = normalize_content_variant(raw.get("content_variant") or raw.get("version"))
-        qrank = int(raw.get("quality_rank") if raw.get("quality_rank") is not None else 1)
-        fsize_raw = raw.get("file_size")
-        fsize = int(fsize_raw) if (fsize_raw is not None and str(fsize_raw).strip() != "") else None
-        fid = str(raw.get("fid") or "").strip()[:128] or None
-        key = (season, episode, cv)
-        prev = dedup.get(key)
-        # 同批同槽位仅保留更高画质（画质相同则保留体积较大者）
-        if prev is not None:
-            if qrank < int(prev["quality_rank"]):
-                continue
-            if qrank == int(prev["quality_rank"]) and (fsize or 0) < int(prev["file_size"] or 0):
-                continue
-        dedup[key] = {
-            "task_id": tid,
-            "account_id": int(account_id) if account_id is not None else None,
-            "season": season,
-            "episode": episode,
-            "content_variant": cv,
-            "quality_rank": qrank,
-            "file_size": fsize,
-            "fid": fid,
-            "updated_at": now,
-        }
-
-    rows = list(dedup.values())
-    if not rows:
-        db.flush()
-        return 0
-
-    dname = _dialect_name(db)
-    table = DramaEpisodeProgressIndex.__table__
-    for idx in range(0, len(rows), 500):
-        batch = rows[idx : idx + 500]
-        if dname == "sqlite":
-            stmt = sqlite_dialect.insert(table).values(batch)
-            stmt = stmt.on_conflict_do_update(
-                index_elements=["task_id", "season", "episode", "content_variant"],
-                set_={
-                    "account_id": func.coalesce(stmt.excluded.account_id, table.c.account_id),
-                    "quality_rank": func.max(table.c.quality_rank, stmt.excluded.quality_rank),
-                    "file_size": func.coalesce(stmt.excluded.file_size, table.c.file_size),
-                    "fid": func.coalesce(stmt.excluded.fid, table.c.fid),
-                    "updated_at": stmt.excluded.updated_at,
-                },
-            )
-            db.execute(stmt)
-        elif dname.startswith(("mysql", "mariadb")):
-            stmt = mysql_dialect.insert(table).values(batch)
-            stmt = stmt.on_duplicate_key_update(
-                account_id=func.coalesce(stmt.inserted.account_id, table.c.account_id),
-                quality_rank=func.greatest(table.c.quality_rank, stmt.inserted.quality_rank),
-                file_size=func.coalesce(stmt.inserted.file_size, table.c.file_size),
-                fid=func.coalesce(stmt.inserted.fid, table.c.fid),
-                updated_at=stmt.inserted.updated_at,
-            )
-            db.execute(stmt)
-        else:
-            existing = {
-                (int(r.season), int(r.episode), str(r.content_variant)): r
-                for r in db.execute(
-                    select(DramaEpisodeProgressIndex).where(DramaEpisodeProgressIndex.task_id == tid)
-                ).scalars().all()
-            }
-            for item in batch:
-                hit = existing.get((item["season"], item["episode"], item["content_variant"]))
-                if hit is not None:
-                    if item["account_id"] is not None:
-                        hit.account_id = item["account_id"]
-                    if int(item["quality_rank"]) >= int(hit.quality_rank):
-                        hit.quality_rank = int(item["quality_rank"])
-                        if item["file_size"] is not None:
-                            hit.file_size = item["file_size"]
-                        if item["fid"] is not None:
-                            hit.fid = item["fid"]
-                    hit.updated_at = item["updated_at"]
-                else:
-                    db.add(DramaEpisodeProgressIndex(**item))
-    db.flush()
-    return len(rows)
+    from app.services.drama_writer_scope import bind_callbacks
+    bind_callbacks(db)  # dual_write locks Control before State.
+    task = db.get(Task, int(task_id), options=[lazyload(Task.executions)]) if account_id else None
+    count = dual_write(db, int(task_id), account_id, entries or (), replace_task)
+    if task is not None and entries:
+        mark_reused_rows(db, task, account_id, entries)
+    return count
 
 
 def delete_task_episode_progress(db: Session, task_id: int) -> int:
-    res = db.execute(delete(DramaEpisodeProgressIndex).where(DramaEpisodeProgressIndex.task_id == int(task_id)))
-    db.flush()
-    return int(getattr(res, "rowcount", 0) or 0)
+    from app.services.drama_slot_v2_store import reset_task
+
+    from app.services.drama_writer_scope import bind_callbacks
+    bind_callbacks(db)
+    return reset_task(db, int(task_id))
+
+
+def evict_drama_episode_progress_by_targets(
+    db: Session, account_id: int | None, fids: Sequence[str], paths: Sequence[str] | Mapping[str, str],
+    *, preserve_cache: bool = False,
+) -> int:
+    """Resolve deleted paths before lsdir invalidation, without guessing a task from a filename."""
+    from app.services.drama_slot_v2_retire import retire
+    from app.services.delete_protection import norm_cloud_path
+
+    if not account_id:
+        return 0
+    ids = {str(fid).strip() for fid in fids or () if fid and str(fid).strip()}
+    expected = {norm_cloud_path(p): fid for p, fid in paths.items()} if isinstance(paths, Mapping) else {}
+    normalized = sorted({norm_cloud_path(path) for path in paths or ()} - {"/"})
+    from app.services.drama_writer_scope import bind_callbacks
+    bind_callbacks(db)
+    return retire(db, account_id, ids, normalized, expected, preserve_cache=preserve_cache)
 
 
 def query_drama_episode_progress_batch(
@@ -226,23 +144,40 @@ def extract_progress_entry_from_file(
     from app.services import drama_quality_policy as dqp
     from app.services import library_episode_dedup
 
+    from app.services.media_parser import parse_media_path
+
     sig = library_episode_dedup.extract_episode_signature(filename, full_path=full_path)
+    ir = parse_media_path(filename, parent_dir=full_path)
     ep = sig.get("episode")
-    if ep is None or int(ep) <= 0:
+    period = sig.get("period")
+    token = library_episode_dedup._CN_PERIOD_RE.search(filename)
+    if token or period:
+        date_token = re.search(r"(?i)EP?(\d{4,8})(?!\d)", filename)
+        period = date_token[1] if date_token else (token[0] if token else period)
+    if not ep and not period:
         return None
-    season = int(sig.get("season") or default_season or 1)
-    cv = normalize_content_variant(sig.get("content_variant") or sig.get("version"))
+    season = sig.get("season")
+    cv = normalize_content_variant(sig.get("content_variant") or sig.get("version") or ir.content_variant)
+    from app.services import drama_variety as variety
+    if cv == MAIN_CONTENT_VARIANT:
+        if variety.excluded(filename, full_path.split("/")):
+            cv = "derivative"
+        elif variety.part_of(filename) or variety.uncertain_part(filename):
+            cv = "segment"
     qinfo = dqp.parse_media_quality(filename, parent_path=full_path)
+    path = full_path if posixpath.basename(full_path) == filename else posixpath.join(full_path, filename)
     return {
-        "season": season,
-        "episode": int(ep),
-        "content_variant": cv,
-        "quality_rank": int(qinfo.rank),
-        "file_size": int(file_size) if file_size is not None else None,
-        "fid": str(fid or "").strip()[:128] or None,
+        "season": int(season if season is not None else default_season),
+        "episode": int(ep) if ep else None, "episode_end": ir.ep_end if ir.ep_start == ep else None,
+        "period": sig.get("period"), "period_raw": period,
+        "content_variant": cv, "part": ir.part or sig.get("part") or variety.part_of(filename), "edition": ir.edition,
+        "hdr_bucket": qinfo.hdr_tag, "full_path": path if full_path else "",
+        "quality_rank": int(qinfo.rank), "file_size": int(file_size) if file_size is not None else None,
+        "fid": str(fid or "").strip() or None,
     }
 
 
+@lru_cache(maxsize=4096)
 def extract_content_variant_from_name(filename: str | None, *, full_path: str = "") -> str:
     """GAP-08: 从文件名/路径提取一等 `content_variant`（正片返回 `'main'`）。"""
     text = str(filename or "").strip()
@@ -259,8 +194,7 @@ def extract_content_variant_from_name(filename: str | None, *, full_path: str = 
     try:
         from app.services import library_episode_dedup
 
-        sig = library_episode_dedup.extract_episode_signature(text, full_path=full_path)
-        return normalize_content_variant(sig.get("content_variant") or sig.get("version"))
+        return normalize_content_variant(library_episode_dedup.extract_content_version(text))
     except Exception as exc:
         logger.debug("extract_content_variant dedup fallback filename=%s err=%s", text[:80], exc)
         return MAIN_CONTENT_VARIANT
@@ -306,7 +240,7 @@ def compute_progress_summary_from_index_rows(
     rows: Sequence[DramaEpisodeProgressIndex],
 ) -> dict[str, Any]:
     """从 `drama_episode_progress_index` 物化行计算与 `compute_task_library_progress` 完全对齐的进度视图。"""
-    from app.services.drama_update_progress import resolve_tmdb_latest_aired_episode
+    from app.services.drama_update_progress import EpisodeSlotMapper, resolve_tmdb_latest_aired_episode
 
     ext_cfg = extra if isinstance(extra, dict) else {}
     raw_mt = str(getattr(task, "tmdb_media_type", "") or ext_cfg.get("media_type") or "").strip().lower()
@@ -327,13 +261,19 @@ def compute_progress_summary_from_index_rows(
 
     main_eps: set[tuple[int, int]] = set()
     variant_keys: dict[str, set[tuple[int, int]]] = {}
+    mapper = EpisodeSlotMapper(tmdb_payload)
+    from app.services.canonical_episode_slot import whole_row
     for row in rows:
-        se = (int(row.season), int(row.episode))
         cv = normalize_content_variant(row.content_variant)
-        if cv == MAIN_CONTENT_VARIANT:
-            main_eps.add(se)
+        if row.season <= 0 or (cv == MAIN_CONTENT_VARIANT and not whole_row(row)):
+            continue
+        if getattr(row, "slot_hash", None):
+            from app.services.canonical_episode_slot import episode_numbers
+            episodes = episode_numbers(row)
         else:
-            variant_keys.setdefault(cv, set()).add(se)
+            episodes = [mapper.episode(int(row.season), int(row.episode))]
+        target = main_eps if cv == MAIN_CONTENT_VARIANT else variant_keys.setdefault(cv, set())
+        target.update((int(row.season), ep) for ep in episodes if ep)
 
     # GAP-08 严格隔离：衍生版绝不占正片坑位！仅 main_eps 计入正片已存集数
     effective_se = sorted(main_eps)
@@ -392,6 +332,11 @@ def compute_progress_summary_from_index_rows(
                         break
         if total_eps <= 0 and int(tmdb_payload.get("number_of_episodes") or 0) > 0:
             total_eps = int(tmdb_payload.get("number_of_episodes") or 0)
+            seasons = [s for s in tmdb_payload.get("seasons") or [] if isinstance(s, dict)]
+            counts = {int(s["season_number"]): int(s["episode_count"]) for s in seasons
+                      if str(s.get("season_number")).isdigit() and str(s.get("episode_count")).isdigit()}
+            if 0 in counts and len(counts) == len(seasons) and sum(counts.values()) == total_eps:
+                total_eps -= counts[0]
             total_source = "tmdb"
     if total_eps <= 0 and isinstance(ext_cfg.get("total_episodes"), (int, float)) and int(ext_cfg["total_episodes"]) > 0:
         total_eps = int(ext_cfg["total_episodes"])

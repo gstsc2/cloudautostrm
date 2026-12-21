@@ -33,7 +33,7 @@ from sqlalchemy.orm import Session
 
 from app.core.crypto import UndecryptableSentinel, decrypt_secret, is_encrypted, verify_encrypted_secret
 from app.core.errors import conflict
-from app.core.net_safety import is_secret_key, mask_secrets
+from app.core.net_safety import is_secret_key, is_sensitive_text_key, scrub_sensitive_text
 from app.core.settings import settings
 from app.core.version import APP_VERSION
 from app.models.audit_log import AuditLog
@@ -97,7 +97,21 @@ _SENSITIVE_KEY_PARTS = (
     "pepper",
     "sign_key",
     "signing_key",
+    "license",
+    "installation_id",
+    "device_key",
+    "bduss",
+    "stoken",
+    "sson",
+    "passkey",
+    "lease_token",
+    "reply_token",
 )
+
+_NUMERIC_TELEMETRY = frozenset({
+    "auth_failures", "auth_alerts_sent", "auth_ms", "push_ok", "push_failed", "push_key_ready",
+    "webhooks_sent", "webhooks_failed", "invalid_tokens_count", "has_token",
+})
 
 _LOCK = threading.Lock()
 _BUNDLE_LOCK = threading.Lock()
@@ -106,34 +120,15 @@ _ACTIVE_HANDLER: RotatingFileHandler | None = None
 _DIAGNOSTIC_ENABLED = False
 _DEFAULT_LEVEL_NAME = (os.getenv("LOG_LEVEL") or ("DEBUG" if os.getenv("DEBUG", "").strip().lower() in {"1", "true", "yes", "on"} else "INFO")).strip().upper() or "INFO"
 _STREAM_CHUNK_BYTES = 256 * 1024
-
-_MASK_FAST_PREFILTER_RE = re.compile(
-    r"(?i)(?:enc:v1:|://|cookie|authorization|bearer|basic|token|secret|pass|pwd|key|"
-    r"__pus|__puus|b-user-id|api_hash|session_string|qywx_am|bark_push|dd_bot_sign|\bbot\d{5,}:|:AA[A-Za-z0-9_-]{20,})"
-)
-
-_DIAG_EXTRA_MASK_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # Fernet 密文（enc:v1:...）统一打码，严禁任何密文进入诊断包
-    (re.compile(r"enc:v1:[A-Za-z0-9_\-=+/]+"), "***ENCRYPTED***"),
-    # HTTP Header 形式：Cookie: ... / Set-Cookie: ... / Authorization: ...
-    (re.compile(r"(?i)(\b(?:set-cookie|cookie|authorization)\s*:\s*)([^\r\n]+)"), r"\1***"),
-    # 脱离 Authorization 头单独打印的 Bearer / Basic 令牌
-    (re.compile(r"(?i)(\b(?:bearer|basic)\s+)[A-Za-z0-9._\-+/=]{12,}"), r"\1***"),
-    # key=value 形式：cookie=... / __pus=... / __puus=... / b-user-id=... / api_hash=... / session_string=... / qywx_am=... / bark_push=... / dd_bot_sign=...
-    (
-        re.compile(
-            r"(?i)(\b(?:cookie|__pus|__puus|b-user-id|refresh_token|access_token|api_hash|session_string|qywx_am|bark_push|dd_bot_sign)\s*=\s*)([^\s;,&\"']+)"
-        ),
-        r"\1***",
-    ),
-)
+_MAX_LOG_RECORD_BYTES = 1024 * 1024
+_LOG_RECORD_START = re.compile(rb"(?m)^(?:\d{4}-\d\d-\d\d[ T]|(?:INFO|DEBUG|WARN(?:ING)?|ERROR|CRITICAL)\s)")
 
 
 def _is_sensitive_key(key: str) -> bool:
     raw = str(key or "").strip()
     if not raw:
         return False
-    if is_secret_key(raw):
+    if is_secret_key(raw) or is_sensitive_text_key(raw):
         return True
     k_low = raw.lower()
     return any(tok in k_low for tok in _SENSITIVE_KEY_PARTS)
@@ -141,22 +136,13 @@ def _is_sensitive_key(key: str) -> bool:
 
 def _mask_diagnostic_text(text: str) -> str:
     raw = str(text or "")
-    if not raw or not _MASK_FAST_PREFILTER_RE.search(raw):
-        return raw
-    masked = mask_secrets(raw)
-    for pat, repl in _DIAG_EXTRA_MASK_PATTERNS:
-        masked = pat.sub(repl, masked)
-    return masked
+    masked = scrub_sensitive_text(raw, max_len=max(len(raw) * 2, 4096))
+    return masked + ("\n" if raw.endswith("\n") else "")
 
 
 def _mask_diagnostic_chunk_fast(text: str) -> str:
-    """按行快筛脱敏：无任何敏感线索的普通日志行零正则拷贝直通，命中线索行 100% 走全量脱敏，提速 10x+ 防打包 504。"""
-    if not text or not _MASK_FAST_PREFILTER_RE.search(text):
-        return text
-    out: list[str] = []
-    for line in text.splitlines(keepends=True):
-        out.append(_mask_diagnostic_text(line) if _MASK_FAST_PREFILTER_RE.search(line) else line)
-    return "".join(out)
+    """Use the same rules for historical logs and live records, including multi-line values."""
+    return _mask_diagnostic_text(text)
 
 
 class _MaskingFormatter(logging.Formatter):
@@ -173,7 +159,7 @@ def resolve_logs_dir() -> Path:
 
 
 def _resolve_diagnostic_log_filename() -> str:
-    """按进程角色分文件落盘：播放面 :8001 独立写 diagnostic_playback.log，杜绝双进程争抢轮转损坏。"""
+    """按进程角色分文件落盘：兼容旧播放进程独立写 diagnostic_playback.log，杜绝双进程争抢轮转损坏。"""
     from app.services.playback_sync import get_app_role
 
     if get_app_role() == "playback":
@@ -254,7 +240,7 @@ def _apply_runtime_diagnostic_mode(enabled: bool) -> None:
 
         if enabled:
             logs_dir = resolve_logs_dir()
-            logs_dir.mkdir(parents=True, exist_ok=True)
+            logs_dir.mkdir(parents=True, exist_ok=True)  # media-fs-perm: allowed-private-data
             log_file = logs_dir / _resolve_diagnostic_log_filename()
             handler = RotatingFileHandler(
                 filename=str(log_file),
@@ -315,7 +301,7 @@ def restore_diagnostic_mode_on_startup(db: Session) -> bool:
 
 
 def apply_playback_diagnostic_sync(*, enabled: bool | None = None, clear_logs: bool = False) -> dict[str, Any]:
-    """供播放面 :8001 热同步/清理自身 diagnostic_playback.log，不重启 :8097 也不清直链缓存。"""
+    """供旧播放进程兼容接口 热同步/清理自身 diagnostic_playback.log，不重启 :8097 也不清直链缓存。"""
     deleted_files = 0
     freed_bytes = 0
     if clear_logs:
@@ -363,11 +349,15 @@ def get_diagnostic_status(
     *,
     persisted_override: bool | None = None,
     active_overrides_override: dict[str, dict[str, Any]] | None = None,
+    strm_v2_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from app.core.exception_handlers import count_unhandled_5xx_24h
+    from app.services.drive_protocol_overrides import snapshot_with_staleness
     from app.services.lsdir_engine.profiles import snapshot_active_protocol_overrides
 
+    from app.services.strm_v2.publisher import get_strm_v2_diagnostics
     if persisted_override is not None:
+        strm_v2 = strm_v2_override or get_strm_v2_diagnostics(db)
         persisted = bool(persisted_override)
         active_overrides = (
             dict(active_overrides_override)
@@ -376,13 +366,16 @@ def get_diagnostic_status(
         )
     elif db is not None:
         persisted = _read_persisted_enabled(db)
+        strm_v2 = get_strm_v2_diagnostics(db)
         active_overrides = snapshot_active_protocol_overrides(db)
     else:
         from app.db.session import session_scope
 
         with session_scope(auto_commit=False) as short_db:
             persisted = _read_persisted_enabled(short_db)
+            strm_v2 = get_strm_v2_diagnostics(short_db)
             active_overrides = snapshot_active_protocol_overrides(short_db)
+    active_overrides = snapshot_with_staleness(active_overrides)
     # 若持久化为开启但运行态尚未挂接（例如单元测试或热重载），自动对齐
     if persisted and not _DIAGNOSTIC_ENABLED:
         _apply_runtime_diagnostic_mode(True)
@@ -393,7 +386,7 @@ def get_diagnostic_status(
     total_all_bytes = sum(int(s["size_bytes"]) for s in sources)
     dl2_playback = _snapshot_dl2_playback_safe()
     edge_snap = _snapshot_edge_gateway_safe(dl2_playback)
-    return {
+    return _sanitize_obj({
         "enabled": bool(_DIAGNOSTIC_ENABLED),
         "current_level": "DEBUG" if _DIAGNOSTIC_ENABLED else _DEFAULT_LEVEL_NAME,
         "restore_level": _DEFAULT_LEVEL_NAME,
@@ -414,12 +407,13 @@ def get_diagnostic_status(
         "static_library_probe": _snapshot_static_probe_safe(),
         "drive_runtime": _snapshot_drive_runtime_safe(),
         "active_overrides": active_overrides,
+        "strm_v2": strm_v2,
         "edge_gateway": edge_snap,
         "dl2_playback": dl2_playback,
         "dataplane": (dl2_playback.get("dataplane") if isinstance(dl2_playback, dict) else {}) or {},
         "multi_account_offload": _snapshot_multi_account_offload_safe(db),
         "unhandled_5xx_24h": count_unhandled_5xx_24h(),
-    }
+    })
 
 
 def _snapshot_dl2_playback_safe() -> dict[str, Any]:
@@ -491,22 +485,10 @@ def set_diagnostic_mode(db: Session, *, enabled: bool) -> dict[str, Any]:
 
 def clear_diagnostic_logs(db: Session) -> dict[str, Any]:
     """清理落盘目录中的诊断日志文件（不影响当前开启状态；开启中时会自动重建空文件）。"""
-    from app.services.playback_sync import is_control_with_split_playback, notify_playback_sync
-
     logs_dir = resolve_logs_dir()
     was_enabled = bool(_DIAGNOSTIC_ENABLED)
     deleted_files = 0
     freed_bytes = 0
-    remote_cleared_playback = False
-
-    # 双进程控制面：先通知 :8001 优雅释放 diagnostic_playback.log 句柄并清理，避免 Linux 删打开 fd 留空洞
-    if is_control_with_split_playback():
-        remote_res = notify_playback_sync(diagnostic_clear_logs=True, return_detail=True)
-        if isinstance(remote_res, dict) and remote_res.get("ok"):
-            remote_cleared_playback = True
-            diag_detail = remote_res.get("diagnostic_sync") if isinstance(remote_res.get("diagnostic_sync"), dict) else {}
-            deleted_files += int(diag_detail.get("deleted_files") or 0)
-            freed_bytes += int(diag_detail.get("freed_bytes") or 0)
 
     if was_enabled:
         _apply_runtime_diagnostic_mode(False)
@@ -515,10 +497,7 @@ def clear_diagnostic_logs(db: Session) -> dict[str, Any]:
         for p in list(logs_dir.iterdir()):
             if not _is_safe_log_file(p, logs_dir):
                 continue
-            if remote_cleared_playback:
-                if not p.name.startswith(DIAGNOSTIC_LOG_FILENAME):
-                    continue
-            elif not _is_diagnostic_log_name(p.name):
+            if not _is_diagnostic_log_name(p.name):
                 continue
             try:
                 sz = int(p.stat().st_size)
@@ -540,13 +519,22 @@ def clear_diagnostic_logs(db: Session) -> dict[str, Any]:
     }
 
 
-def _sanitize_obj(obj: Any, key_hint: str = "") -> Any:
-    if _is_sensitive_key(key_hint):
+def _sanitize_obj(obj: Any, key_hint: str = "", *, _path: tuple[str, ...] = ()) -> Any:
+    # outbound_probes.domains / outbound_probes.sources 的键名为遥测域名/源名（如 "license" / "license_rules:*"），
+    # 并非密钥字段；跳过键名整段遮蔽，内部字段与字符串仍按常规脱敏规则递归处理。
+    in_probe_telemetry_map = (
+        len(_path) == 2 and _path[0] == "outbound_probes" and _path[1] in {"domains", "sources"}
+    )
+    if not in_probe_telemetry_map and _is_sensitive_key(key_hint):
+        # auth_failures、webhooks_sent 等指标保留类型，直接以凭据命名的数值仍须遮蔽。
+        if isinstance(obj, (int, float, bool)) and key_hint.lower() in _NUMERIC_TELEMETRY:
+            return obj
         return "***REDACTED***" if obj not in (None, "", [], {}) else ""
     if isinstance(obj, dict):
-        return {str(k): _sanitize_obj(v, str(k)) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_sanitize_obj(x, key_hint) for x in obj[:200]]
+        next_path = (*_path, key_hint) if key_hint else _path
+        return {str(k): _sanitize_obj(v, str(k), _path=next_path) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_obj(x, key_hint, _path=_path) for x in obj[:200]]
     if isinstance(obj, str):
         if is_encrypted(obj.strip()):
             return "***ENCRYPTED***"
@@ -569,7 +557,7 @@ def _collect_system_info(db: Session) -> dict[str, Any]:
     dialect_name = str(getattr(getattr(conn, "dialect", None), "name", "unknown"))
     bundle_dl2_playback = _snapshot_dl2_playback_safe()
     bundle_edge_snap = _snapshot_edge_gateway_safe(bundle_dl2_playback)
-    return {
+    info = {
         "app_name": settings.app_name,
         "version": APP_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -590,6 +578,7 @@ def _collect_system_info(db: Session) -> dict[str, Any]:
         "edge_gateway": bundle_edge_snap,
         "dl2_playback": bundle_dl2_playback,
     }
+    return _sanitize_obj(info, "system_info")
 
 
 def _collect_recent_failures(db: Session) -> dict[str, Any]:
@@ -634,7 +623,7 @@ def _collect_recent_failures(db: Session) -> dict[str, Any]:
         .all()
     )
 
-    return {
+    return _sanitize_obj({
         "failed_task_executions": [
             {
                 "id": int(r.id),
@@ -644,7 +633,7 @@ def _collect_recent_failures(db: Session) -> dict[str, Any]:
                 "message": _mask_diagnostic_text(str(r.message or ""))[:500],
                 "started_at": _iso_utc(r.started_at),
                 "finished_at": _iso_utc(r.finished_at),
-                "log_tail": _mask_diagnostic_text(str(getattr(r, "run_log", "") or "")[-2000:]),
+                "log_tail": _mask_diagnostic_text(str(getattr(r, "run_log", "") or ""))[-2000:],
             }
             for r in task_rows
         ],
@@ -683,7 +672,7 @@ def _collect_recent_failures(db: Session) -> dict[str, Any]:
             }
             for r in audit_rows
         ],
-    }
+    })
 
 
 def _collect_sanitized_config_snapshot(db: Session) -> dict[str, Any]:
@@ -723,7 +712,7 @@ def _collect_sanitized_config_snapshot(db: Session) -> dict[str, Any]:
             parsed = json.loads(raw_val)
             configs[key] = _sanitize_obj(parsed, key)
         except (ValueError, TypeError):
-            configs[key] = _mask_diagnostic_text(raw_val[:500])
+            configs[key] = _mask_diagnostic_text(raw_val)[:500]
 
     acc_rows = db.execute(select(DriveAccount).order_by(DriveAccount.id.asc())).scalars().all()
     accounts = [
@@ -740,7 +729,7 @@ def _collect_sanitized_config_snapshot(db: Session) -> dict[str, Any]:
     ]
     return {
         "system_configs": configs,
-        "drive_accounts": accounts,
+        "drive_accounts": _sanitize_obj(accounts),
     }
 
 
@@ -764,27 +753,52 @@ def _stream_masked_log_into_zip(
     file_size = int(fpath.stat().st_size)
     truncated = file_size > max_bytes
     to_read = min(file_size, max_bytes)
+    trimmed_head_bytes = 0
     written_raw = 0
     with fpath.open("rb") as src_fp, zf.open(arcname, "w") as dst_fp:
         if truncated:
             src_fp.seek(file_size - max_bytes)
-        carry = ""
+            # Phase 4-3 (E-02): Drop partial first line after mid-file seek so a cut right after `token=` never leaks raw tail!
+            while to_read:
+                fragment = src_fp.readline(min(to_read, _STREAM_CHUNK_BYTES))
+                if not fragment:
+                    break
+                trimmed_head_bytes += len(fragment)
+                to_read -= len(fragment)
+                if fragment.endswith(b"\n"):
+                    break
+        # A pretty-printed credential may span lines. Split at record starts, not
+        # arbitrary newlines. Discard any unknown continuation after a tail seek.
+        carry = b""
+        discard = truncated
         while written_raw < to_read:
             chunk = src_fp.read(min(_STREAM_CHUNK_BYTES, to_read - written_raw))
             if not chunk:
                 break
             written_raw += len(chunk)
-            text_chunk = carry + chunk.decode("utf-8", errors="replace")
-            last_nl = text_chunk.rfind("\n")
-            if last_nl >= 0:
-                emit_part = text_chunk[: last_nl + 1]
-                carry = text_chunk[last_nl + 1 :]
-                dst_fp.write(_mask_diagnostic_chunk_fast(emit_part).encode("utf-8"))
-            else:
-                carry = text_chunk
-        if carry:
-            dst_fp.write(_mask_diagnostic_chunk_fast(carry).encode("utf-8"))
-    return written_raw, truncated
+            chunk = carry + chunk
+            if discard:
+                first = _LOG_RECORD_START.search(chunk)
+                if not first:
+                    carry = chunk[chunk.rfind(b"\n") + 1:]
+                    if len(carry) > 32:
+                        carry = b"?"  # a partial long line cannot be a record start
+                    continue
+                chunk = chunk[first.start():]
+                discard = False
+            last = 0
+            for match in _LOG_RECORD_START.finditer(chunk):
+                last = match.start()
+            if last:
+                text = chunk[:last].decode("utf-8", errors="replace")
+                dst_fp.write(_mask_diagnostic_chunk_fast(text).encode("utf-8"))
+            carry = chunk[last:]
+            if len(carry) > _MAX_LOG_RECORD_BYTES:
+                dst_fp.write(b"[oversized log record omitted]\n")
+                carry, discard = b"?", True
+        if carry and not discard:
+            dst_fp.write(_mask_diagnostic_chunk_fast(carry.decode("utf-8", errors="replace")).encode("utf-8"))
+    return written_raw + trimmed_head_bytes, truncated
 
 
 def build_diagnostic_bundle_file(
@@ -815,7 +829,7 @@ def build_diagnostic_bundle_file(
         now_tag = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         filename = f"cloudautostrm-diagnostic-{now_tag}.zip"
 
-        fd, tmp_name = tempfile.mkstemp(prefix="cloudautostrm-diag-", suffix=".zip")
+        fd, tmp_name = tempfile.mkstemp(prefix="cloudautostrm-diag-", suffix=".zip")  # media-fs-perm: allowed-private-data
         os.close(fd)
         tmp_path = Path(tmp_name)
 

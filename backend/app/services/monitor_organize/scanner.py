@@ -14,9 +14,11 @@ import logging
 import os
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 
+from app.core.drive_content import content_digest
+from app.core.path_utils import is_media_staging_name
 from app.core.settings import get_settings
 from app.extensions.runtime.drama_executor import get_fid, get_name, get_updated_at, is_dir
 from app.models.monitor_file_record import MonitorFileRecord
@@ -60,6 +62,7 @@ class ScannedFile:
     parent_rel: str
     size: int
     updated_at: str
+    content_hash: str = ""
 
     @property
     def fingerprint(self) -> str:
@@ -82,6 +85,7 @@ class ScanOutcome:
     # 本次扫描「看到的全部记录」（含未变化的）：计划表要以它为准，
     # 否则上次留成 needs_confirm 的文件下一次会从计划里凭空消失
     seen: list[MonitorFileRecord] = field(default_factory=list)
+    observed: list[MonitorFileRecord] = field(default_factory=list)
     # v2.48.0: 分网盘自适应监控策略遥测字段
     strategy_used: str = "full_poll"
     strategy_detail: str = ""
@@ -118,7 +122,7 @@ def normalize_keywords(raw: str | None) -> tuple[str, ...]:
 def is_incomplete_name(name: str) -> bool:
     """F-061: 判定是否为离线/BT 尚未下载完成的临时文件名。"""
     lower = str(name or "").strip().lower()
-    return any(lower.endswith(sfx) for sfx in INCOMPLETE_SUFFIXES)
+    return is_media_staging_name(lower) or any(lower.endswith(sfx) for sfx in INCOMPLETE_SUFFIXES)
 
 
 def is_offline_bt_junk(name: str, rel_dir: str = "") -> bool:
@@ -242,7 +246,7 @@ def walk_videos(
 
         for item in children:
             name = get_name(item).strip()
-            if not name:
+            if not name or is_media_staging_name(name):
                 continue
             if is_dir(item):
                 if not recursive:
@@ -278,7 +282,7 @@ def walk_videos(
                     rel_path=_join_rel(rel_dir, name),
                     parent_rel=rel_dir,
                     size=size,
-                    updated_at=str(get_updated_at(item) or ""),
+                    updated_at=str(get_updated_at(item) or ""), content_hash=content_digest(item),
                 )
             )
             if len(files) >= max_files:
@@ -297,7 +301,7 @@ def _now() -> datetime:
 
 def _mtime_text(path: str) -> str:
     try:
-        return datetime.fromtimestamp(os.stat(path).st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        return datetime.fromtimestamp(os.stat(path).st_mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     except OSError as exc:
         logger.debug("scanner stat mtime skipped for %s: %s", path, exc)
         return ""
@@ -338,7 +342,7 @@ def walk_local_videos(
                 logger.info("本地扫描检测到蓝光/DVD 原盘目录（BDMV/VIDEO_TS），整棵跳过防拆毁 dir=%s", current)
                 dirnames[:] = []
                 continue
-            dirnames[:] = [d for d in dirnames if str(d).strip().lower() not in BLURAY_DVD_DISC_DIRS]
+            dirnames[:] = [d for d in dirnames if not is_media_staging_name(d) and str(d).strip().lower() not in BLURAY_DVD_DISC_DIRS]
         dirnames.sort()
         dirs_scanned += 1
         if dirs_scanned > limit_dirs:
@@ -382,6 +386,30 @@ def is_local_source(source: MonitorSource) -> bool:
     return (getattr(source, "source_type", "account") or "account").strip().lower() == "local"
 
 
+def _publish_cursors(db: Session) -> None:
+    from app.services.monitor_organize.strategy_scanners import commit_strategy_state_after_scan
+
+    if not db.in_nested_transaction():
+        for source_id, kwargs in db.info.pop("monitor_cursors", {}).items():
+            commit_strategy_state_after_scan(source_id, **kwargs)
+
+
+def _discard_cursors(db: Session, transaction: Any) -> None:
+    if transaction.parent is None:
+        db.info.pop("monitor_cursors", None)
+
+
+def _defer_cursor(db, source_id, prev_state, result, was_full_reconcile, scan_started):
+    # A scan can be committed by the runner, the preview API, or a scan-only job.
+    # Never publish on a flush, a savepoint release, a rollback or session close.
+    if not event.contains(db, "after_commit", _publish_cursors):
+        event.listen(db, "after_commit", _publish_cursors)
+        event.listen(db, "after_transaction_end", _discard_cursors)
+    db.info.setdefault("monitor_cursors", {})[source_id] = dict(
+        prev_state=prev_state, result=result, was_full_reconcile=was_full_reconcile, scan_started=scan_started,
+    )
+
+
 def scan_source(
     db: Session,
     source: MonitorSource,
@@ -405,11 +433,19 @@ def scan_source(
     )
     from app.services.monitor_organize.strategy_scanners import (
         StrategyScanResult, _rel_matches_prefix, _unsettled_parent_rels,
-        commit_strategy_state_after_scan, try_scan_115_life_event,
+        try_scan_115_life_event,
         try_scan_aliyun_openapi_shortcut, try_scan_baidu_fast_listall,
         try_scan_cloud_dirty_dirs, walk_local_videos_smart, walk_videos_with_mtime_prune,
     )
 
+    from app.models.monitor_organize_run import MonitorOrganizeRun as Run
+    pending = db.scalar(select(Run).where(Run.source_id == source.id, Run.mode == "apply",
+                                          Run.stats_json.contains('"apply_intent"')).limit(1))
+    if pending:
+        from .recovery import observe_pending_name
+        observe_pending_name(db, pending, adapter, root_fid)
+        return ScanOutcome(fast_skipped=True, errors=["当前监控源有整理操作待恢复，请在恢复后重新扫描"])
+    scan_started = datetime.now(timezone.utc)
     limit_dirs = _default_max_walk_dirs()
     outcome = ScanOutcome(max_walk_dirs=limit_dirs)
     exts = normalize_exts(source.video_exts)
@@ -436,6 +472,8 @@ def scan_source(
             ).scalar_one_or_none()
             drive_type = str(acc_row or "") or None
 
+    if db.info.get("short_worker_reads"):
+        db.commit()
     resolved = resolve_monitor_strategy(
         source_type=getattr(source, "source_type", "account"),
         drive_type=drive_type,
@@ -583,7 +621,7 @@ def scan_source(
             )
             was_full_reconcile = not bool(pruned_pfxs)
 
-    files = strat_res.files
+    files = [item for item in strat_res.files if not any(is_media_staging_name(p) for p in item.rel_path.split("/"))]
     outcome.dirs_scanned = strat_res.dirs_scanned
     outcome.errors.extend(strat_res.errors)
     outcome.scanned_files = len(files)
@@ -600,7 +638,9 @@ def scan_source(
         req_settle = 2
     exempt_settle = (not is_local_source(source)) and (trig_norm in {"internal_hook", "offline_complete"})
     seen_fids: set[str] = set()
+    from app.services.drive_account_lsdir_cache import compact_lsdir_cache_fid
     for item in files:
+        item.fid = compact_lsdir_cache_fid(item.fid, drive_type)
         if item.fid in seen_fids:
             continue
         seen_fids.add(item.fid)
@@ -613,6 +653,7 @@ def scan_source(
                 stable_scans=init_stable, status="pending", first_seen_at=now, scanned_at=now,
             )
             db.add(record)
+            record.content_hash = item.content_hash
             existing[item.fid] = record
             outcome.new_files.append(record)
             outcome.seen.append(record)
@@ -634,7 +675,7 @@ def scan_source(
         record.name = item.name
         record.rel_path = item.rel_path
         record.parent_rel = item.parent_rel
-        record.size = item.size
+        record.size, record.content_hash = item.size, item.content_hash
         record.updated_at_raw = item.updated_at
         record.fingerprint = item.fingerprint
         record.scanned_at = now
@@ -650,19 +691,15 @@ def scan_source(
             outcome.unchanged += 1
         outcome.seen.append(record)
 
-    # v2.48.0: 局部扫描/剪枝跳过子树内的存量记录全部保活进 outcome.seen（严禁误驱逐未扫目录！）
+    outcome.observed = outcome.seen.copy()  # Snapshot before retaining unlisted subtrees.
     if strat_res.partial:
         for old_fid, old_rec in existing.items():
             if old_fid in seen_fids:
                 continue
             old_parent = str(old_rec.parent_rel or "").strip("/")
-            in_scoped_evict = (
-                strat_res.scoped_evict_rel_dirs is not None
-                and old_parent in strat_res.scoped_evict_rel_dirs
-            )
             in_pruned_subtree = _rel_matches_prefix(old_parent, strat_res.pruned_rel_prefixes)
             if strat_res.scoped_evict_rel_dirs is not None:
-                if in_scoped_evict and not outcome.errors and not outcome.truncated:
+                if old_parent in strat_res.scoped_evict_rel_dirs and not outcome.errors and not outcome.truncated:
                     if str(old_rec.status or "").strip().lower() != "applied":
                         db.delete(old_rec)
                         outcome.evicted += 1
@@ -683,15 +720,9 @@ def scan_source(
                 db.delete(old_rec)
                 outcome.evicted += 1
 
-    if not outcome.errors and not outcome.truncated:
-        commit_strategy_state_after_scan(
-            int(source.id),
-            prev_state=prev_state,
-            result=strat_res,
-            was_full_reconcile=was_full_reconcile,
-        )
-
     db.flush()
+    if not outcome.errors and not outcome.truncated and not db.in_nested_transaction():
+        _defer_cursor(db, int(source.id), prev_state, strat_res, was_full_reconcile, scan_started)
     return outcome
 
 

@@ -20,6 +20,7 @@ from app.services.custom_plugins import (
     render_custom_plugin_template,
 )
 from app.services.plugin_triggers import infer_plugin_category
+from app.services.sync_plugin_legacy_migration import NEEDS_MANUAL, is_retired_builtin
 from app.services.sync_plugins import (
     delete_custom_sync_plugin,
     list_sync_plugins,
@@ -30,6 +31,10 @@ from app.services.sync_plugins import (
 
 
 router = APIRouter()
+
+
+def _is_visible_in_sync_plugin_list(item) -> bool:
+    return not is_retired_builtin(item) or getattr(item.config, "runtime_status", None) == NEEDS_MANUAL
 
 
 def _descriptor_map() -> dict[str, object]:
@@ -45,7 +50,9 @@ def _secret_keys_from_descriptor(descriptor: object | None) -> set[str]:
 def _out(item, descriptors: dict[str, object] | None = None) -> PluginOut:
     config = item.config
     descriptor = (descriptors or {}).get(item.plugin_key)
-    raw_cfg = json.loads(config.config_json) if config and config.config_json else {}
+    # 旧数据可能含损坏 JSON 或明文凭据，提示只需名称与状态。
+    editable = config is not None and not is_retired_builtin(item)
+    raw_cfg = json.loads(config.config_json) if editable and config.config_json else {}
     masked_cfg = mask_dict_secrets(raw_cfg, explicit_secret_keys=_secret_keys_from_descriptor(descriptor))
     category = str(getattr(descriptor, "category", None) or infer_plugin_category(item.plugin_key, trigger_type="sync"))
     return PluginOut(
@@ -60,10 +67,10 @@ def _out(item, descriptors: dict[str, object] | None = None) -> PluginOut:
         priority=int(config.priority) if config else 0,
         runtime_status=config.runtime_status if config else None,
         last_checked_at=config.last_checked_at if config else None,
-        last_error=config.last_error if config else None,
+        last_error=config.last_error if editable else None,
         config=masked_cfg,
         config_fields=getattr(descriptor, "config_fields", []),
-        default_task_config=json.loads(config.default_task_config_json) if config and config.default_task_config_json else {},
+        default_task_config=json.loads(config.default_task_config_json) if editable and config.default_task_config_json else {},
         task_config_fields=getattr(descriptor, "task_config_fields", []),
         category=category,
         trigger_type="sync",
@@ -74,7 +81,7 @@ def _out(item, descriptors: dict[str, object] | None = None) -> PluginOut:
 @router.get("", response_model=list[PluginOut], dependencies=[Depends(require_permissions(PLUGIN_READ))])
 def get_sync_plugins(db: Session = Depends(get_db)):
     descriptors = _descriptor_map()
-    return [_out(item, descriptors) for item in list_sync_plugins(db)]
+    return [_out(item, descriptors) for item in list_sync_plugins(db) if _is_visible_in_sync_plugin_list(item)]
 
 
 @router.post("/refresh", response_model=list[PluginOut], dependencies=[Depends(require_permissions(PLUGIN_WRITE))])
@@ -92,7 +99,7 @@ def post_refresh_sync_plugins(request: Request, current: CurrentUser = Depends(g
     )
     db.commit()
     descriptors = _descriptor_map()
-    return [_out(item, descriptors) for item in items]
+    return [_out(item, descriptors) for item in items if _is_visible_in_sync_plugin_list(item)]
 
 
 @router.get("/template", dependencies=[Depends(require_permissions(PLUGIN_READ))])

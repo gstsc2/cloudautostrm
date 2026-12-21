@@ -5,6 +5,10 @@ import logging
 from typing import Any
 import requests
 
+from app.core.net_safety import humanize_adapter_error, scrub_sensitive_text
+from app.core.outbound import build_proxies
+from app.core.subscription_http import checked_list, safe_fetch
+
 logger = logging.getLogger(__name__)
 class DoubanClient:
     def __init__(self):
@@ -66,10 +70,17 @@ class DoubanClient:
                 return self._get_tv_ranking(main_category, sub_category, start=start, limit=limit)
             return {"success": False, "message": f"不支持的主分类: {main_category}", "data": {"items": []}}
         except Exception as e:
-            return {"success": False, "message": f"获取榜单数据失败: {str(e)}", "data": {"items": []}}
+            return {"success": False, "message": f"获取榜单数据失败: {scrub_sensitive_text(str(e))}", "data": {"items": []}}
 
     def _process_item(self, item: dict[str, Any]) -> dict[str, Any] | None:
         try:
+            if not isinstance(item, dict) or item.get("type") == "ad" or item.get("card") == "ad":
+                return None
+            content = item.get("content")
+            subject = content.get("subject") if isinstance(content, dict) else None
+            for nested in (item.get("subject"), item.get("target"), subject):
+                if isinstance(nested, dict) and (row := self._process_item(nested)):
+                    return row
             pic_data = item.get("pic") if isinstance(item.get("pic"), dict) else {}
             cover_raw = item.get("cover")
             cover_url = cover_raw.get("url", "") if isinstance(cover_raw, dict) else (cover_raw if isinstance(cover_raw, str) else "")
@@ -128,31 +139,50 @@ class DoubanClient:
             params["type"] = sub_category
 
         url = f"{self.base_url}/subject/recent_hot/movie"
+        primary_err: Exception | None = None
+        primary_status: int | None = None
         try:
-            res = self.session.get(url, params=params, timeout=15)
-            res.raise_for_status()
-            if res.text.strip():
-                data = res.json()
-                items = data.get("items", []) or data.get("subjects", []) or []
-                processed: list[dict[str, Any]] = []
-                for item in items[:limit]:
-                    row = self._process_item(item)
-                    if row:
-                        processed.append(row)
-                if processed:
-                    return {"success": True, "message": "获取成功", "data": {"items": processed, "total": data.get("total", len(processed))}}
+            proxies = build_proxies("subreq", target_url=url)
+            res = safe_fetch(url, session=self.session, proxies=proxies, redirects=3, params=params, timeout=15)
+            return self._ranking(res, limit, "items", "subjects")
         except Exception as exc:
-            logger.debug("douban recent_hot/movie failed (%s), switching to recommend fallback", exc)
+            primary_err = exc
+            primary_status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+            logger.debug("douban recent_hot/movie failed (%s)", scrub_sensitive_text(str(exc)))
+            if primary_status in (403, 429):
+                return {
+                    "success": False,
+                    "status_code": int(primary_status),
+                    "message": f"豆瓣电影榜单触发风控或限流（HTTP {primary_status}）：{scrub_sensitive_text(humanize_adapter_error(exc))}",
+                    "data": {"items": [], "total": 0},
+                }
 
-        # 豆瓣近期对 recent_hot/movie 返回空列表时，自动切至官方 movie/recommend & subject_collection 接口
-        fallback = self._get_movie_recommend_fallback(main_category, sub_category, start=start, limit=limit)
+        # 豆瓣 recent_hot/movie 请求失败（非 403/429 风控）时，自动切至官方 movie/recommend & subject_collection 接口
+        fallback, fallback_err = self._get_movie_recommend_fallback(main_category, sub_category, start=start, limit=limit)
         if fallback is not None:
             return fallback
 
+        fb_sc = getattr(fallback_err, "status_code", None) or getattr(getattr(fallback_err, "response", None), "status_code", None)
+        has_http_failure = bool(
+            primary_status
+            or fb_sc
+            or isinstance(primary_err, requests.RequestException)
+            or isinstance(fallback_err, requests.RequestException)
+        )
+        err_parts: list[str] = []
+        if has_http_failure:
+            if primary_err is not None:
+                sc_txt = f"HTTP {primary_status} " if primary_status else ""
+                err_parts.append(f"主接口({sc_txt}{scrub_sensitive_text(humanize_adapter_error(primary_err))})")
+            if fallback_err is not None:
+                fb_txt = f"HTTP {fb_sc} " if fb_sc else ""
+                err_parts.append(f"备用接口({fb_txt}{scrub_sensitive_text(humanize_adapter_error(fallback_err))})")
+        detail_msg = "；".join(err_parts)
         return {
-            "success": True,
-            "message": "获取成功（模拟数据）",
-            "data": {"items": self._get_mock_movie_items(limit), "total": limit, "is_mock_data": True, "mock_reason": "API返回空数据"},
+            "success": False,
+            "status_code": primary_status or fb_sc,
+            "message": f"未能获取有效的豆瓣电影榜单：{detail_msg}" if detail_msg else "未能获取有效的豆瓣电影榜单",
+            "data": {"items": [], "total": 0},
         }
 
     def _get_movie_recommend_fallback(
@@ -162,7 +192,7 @@ class DoubanClient:
         *,
         start: int = 0,
         limit: int = 20,
-    ) -> dict[str, Any] | None:
+    ) -> tuple[dict[str, Any] | None, Exception | None]:
         sub = str(sub_category or "").strip()
         has_region = bool(sub and sub != "全部")
         req_headers = {
@@ -199,27 +229,12 @@ class DoubanClient:
                     "tags": ",".join(tags_parts),
                     "selected_categories": json.dumps(selected, ensure_ascii=False),
                 }
-            res = self.session.get(url, params=params, headers=req_headers, timeout=15)
-            res.raise_for_status()
-            data = res.json() if res.text.strip() else {}
-            raw_items = data.get("items") or data.get("subject_collection_items") or []
-            processed: list[dict[str, Any]] = []
-            for item in raw_items:
-                if not isinstance(item, dict):
-                    continue
-                if item.get("type") == "ad" or item.get("card") == "ad":
-                    continue
-                row = self._process_item(item)
-                if row:
-                    processed.append(row)
-                if len(processed) >= limit:
-                    break
-            if processed:
-                total = int(data.get("total") or len(processed))
-                return {"success": True, "message": "获取成功", "data": {"items": processed, "total": total}}
+            proxies = build_proxies("subreq", target_url=url)
+            res = safe_fetch(url, session=self.session, proxies=proxies, redirects=3, params=params, headers=req_headers, timeout=15)
+            return self._ranking(res, limit, "items", "subject_collection_items"), None
         except Exception as exc:
-            logger.warning("douban movie recommend fallback failed cat=%s sub=%s err=%s", main_category, sub_category, exc)
-        return None
+            logger.warning("douban movie recommend fallback failed cat=%s sub=%s err=%s", main_category, sub_category, scrub_sensitive_text(str(exc)))
+            return None, exc
 
     def _get_tv_ranking(self, main_category: str, sub_category: str, *, start: int = 0, limit: int = 20) -> dict[str, Any]:
         category_mapping = {
@@ -235,31 +250,24 @@ class DoubanClient:
             params["category"] = cat["category"]
 
         url = f"{self.base_url}/subject/recent_hot/tv"
-        try:
-            res = self.session.get(url, params=params, timeout=30)
-            res.raise_for_status()
-            if not res.text.strip():
-                raise ValueError("TV API返回空响应")
-            data = res.json()
-            items = data.get("items", []) or data.get("subjects", []) or []
-            processed: list[dict[str, Any]] = []
-            for item in items[:limit]:
-                row = self._process_item(item)
-                if row:
-                    processed.append(row)
-            if not processed:
-                return {
-                    "success": True,
-                    "message": "获取成功（模拟数据）",
-                    "data": {"items": self._get_mock_tv_items(limit), "total": limit, "is_mock_data": True, "mock_reason": "API返回空数据"},
-                }
-            return {"success": True, "message": "获取成功", "data": {"items": processed, "total": data.get("total", len(processed))}}
-        except Exception:
-            return {
-                "success": True,
-                "message": "获取成功（模拟数据）",
-                "data": {"items": self._get_mock_tv_items(limit), "total": limit, "is_mock_data": True, "mock_reason": "API调用失败"},
-            }
+        proxies = build_proxies("subreq", target_url=url)
+        res = safe_fetch(url, session=self.session, proxies=proxies, redirects=3, params=params, timeout=30)
+        return self._ranking(res, limit, "items", "subjects")
+
+    def _ranking(self, res, limit, *keys):
+        res.raise_for_status()
+        data = {"items": []} if res.status_code == 304 else res.json()
+        items = checked_list(data, *keys)
+        processed = []
+        for item in items:
+            if (row := self._process_item(item)) and row["id"].strip():
+                processed.append(row)
+                if len(processed) >= limit:
+                    break
+        if items and not processed:
+            raise ValueError("豆瓣榜单缺少有效条目")
+        return {"success": True, "message": "获取成功",
+                "data": {"items": processed, "total": data.get("total", len(processed))}}
 
     def _map_tv_sub_type(self, main_category: str, sub_category: str) -> str:
         if main_category == "tv_variety":
@@ -275,68 +283,4 @@ class DoubanClient:
             "纪录片": "tv_documentary",
         }
         return mapping.get(sub_category, "tv")
-
-    def _get_mock_movie_items(self, limit: int) -> list[dict[str, Any]]:
-        base = [
-            {
-                "id": "1292052",
-                "title": "肖申克的救赎",
-                "rating": {"value": 9.7},
-                "year": "1994",
-                "url": "https://movie.douban.com/subject/1292052/",
-                "pic": {"normal": ""},
-                "card_subtitle": "1994 / 美国 / 剧情 犯罪 / 弗兰克·德拉邦特 / 蒂姆·罗宾斯 摩根·弗里曼",
-            },
-            {
-                "id": "1291546",
-                "title": "霸王别姬",
-                "rating": {"value": 9.6},
-                "year": "1993",
-                "url": "https://movie.douban.com/subject/1291546/",
-                "pic": {"normal": ""},
-                "card_subtitle": "1993 / 中国大陆 香港 / 剧情 爱情 同性 / 陈凯歌 / 张国荣 张丰毅",
-            },
-            {
-                "id": "1295644",
-                "title": "阿甘正传",
-                "rating": {"value": 9.5},
-                "year": "1994",
-                "url": "https://movie.douban.com/subject/1295644/",
-                "pic": {"normal": ""},
-                "card_subtitle": "1994 / 美国 / 剧情 爱情 / 罗伯特·泽米吉斯 / 汤姆·汉克斯 罗宾·怀特",
-            },
-        ]
-        return base[: max(1, min(limit, len(base)))]
-
-    def _get_mock_tv_items(self, limit: int) -> list[dict[str, Any]]:
-        base = [
-            {
-                "id": "26794435",
-                "title": "请回答1988",
-                "rating": {"value": 9.7},
-                "year": "2015",
-                "url": "https://movie.douban.com/subject/26794435/",
-                "pic": {"normal": ""},
-                "card_subtitle": "2015 / 韩国 / 剧情 喜剧 家庭 / 申源浩 / 李惠利 朴宝剑",
-            },
-            {
-                "id": "1309163",
-                "title": "大明王朝1566",
-                "rating": {"value": 9.7},
-                "year": "2007",
-                "url": "https://movie.douban.com/subject/1309163/",
-                "pic": {"normal": ""},
-                "card_subtitle": "2007 / 中国大陆 / 剧情 历史 / 张黎 / 陈宝国 黄志忠",
-            },
-            {
-                "id": "1309169",
-                "title": "亮剑",
-                "rating": {"value": 9.3},
-                "year": "2005",
-                "url": "https://movie.douban.com/subject/1309169/",
-                "pic": {"normal": ""},
-                "card_subtitle": "2005 / 中国大陆 / 剧情 战争 / 陈健 张前 / 李幼斌 何政军",
-            },
-        ]
-        return base[: max(1, min(limit, len(base)))]
 

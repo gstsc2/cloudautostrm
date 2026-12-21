@@ -20,6 +20,7 @@ const emit = defineEmits<{
 
 const { toast } = useToast()
 const submitting = ref(false)
+const failures = ref<Array<{ line: number; name: string; reason: string }>>([])
 const form = reactive({
   drive_type: '115' as '115' | '123pan',
   mode_123: 'openapi' as 'openapi' | 'web',
@@ -37,8 +38,8 @@ const form = reactive({
 const parsedPreview = computed(() => {
   const lines = form.raw_lines
     .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l && !l.startsWith('#'))
+    .map((raw, index) => ({ line: raw.trim(), number: index + 1 }))
+    .filter(({ line }) => line && !line.startsWith('#'))
   const items: DriveAccountBatchImportItem[] = []
   const invalidLines: number[] = []
   const rawWeightStr = String(form.dl2_weight ?? '').trim()
@@ -55,7 +56,7 @@ const parsedPreview = computed(() => {
   }
   if (form.proxy_url.trim()) baseCfg.proxy_url = form.proxy_url.trim()
 
-  lines.forEach((line, idx) => {
+  lines.forEach(({ line, number }, idx) => {
     const seq = String(idx + 1).padStart(2, '0')
     const defaultName = `${form.name_prefix.trim() || form.drive_type}-${seq}`
     if (form.drive_type === '115') {
@@ -63,7 +64,7 @@ const parsedPreview = computed(() => {
         const [n, ...rest] = line.split('|')
         const ck = rest.join('|').trim()
         if (!ck) {
-          invalidLines.push(idx + 1)
+          invalidLines.push(number)
           return
         }
         items.push({
@@ -100,7 +101,7 @@ const parsedPreview = computed(() => {
           csec = parts[1]
         }
         if (!cid || !csec) {
-          invalidLines.push(idx + 1)
+          invalidLines.push(number)
           return
         }
         items.push({
@@ -124,7 +125,7 @@ const parsedPreview = computed(() => {
           pwd = parts[1]
         }
         if (!phone || !pwd) {
-          invalidLines.push(idx + 1)
+          invalidLines.push(number)
           return
         }
         items.push({
@@ -137,7 +138,7 @@ const parsedPreview = computed(() => {
       }
     }
   })
-  return { items, invalidLines }
+  return { items, invalidLines, lines }
 })
 
 watch(
@@ -148,8 +149,16 @@ watch(
   },
 )
 
+function closeModal() {
+  if (submitting.value) return
+  failures.value = []
+  form.raw_lines = ''
+  emit('close')
+}
+
 async function handleSubmit() {
-  const { items, invalidLines } = parsedPreview.value
+  if (submitting.value) return
+  const { items, invalidLines, lines } = parsedPreview.value
   if (!items.length) {
     toast.error('请至少粘贴 1 条有效账号记录')
     return
@@ -163,13 +172,42 @@ async function handleSubmit() {
     return
   }
   submitting.value = true
+  failures.value = []
   try {
     const res = await batchImportDriveAccounts({
       items,
       skip_existing: form.skip_existing,
       probe_after_import: form.probe_after_import,
     })
-    toast.success(`批量导入完成：新增 ${res.created_count} 个，跳过 ${res.skipped.length} 个，失败 ${res.errors.length} 个`)
+    const summary = `新增 ${res.created_count} 个，跳过 ${res.skipped.length} 个，失败 ${res.errors.length} 个`
+    if (res.errors.length) {
+      // The server numbers submitted accounts from 1, excluding comments and blank lines.
+      failures.value = res.errors.map(({ index, name, reason }) => ({
+        line: lines[index - 1]?.number ?? index,
+        name,
+        reason,
+      }))
+      const failed = new Set(res.errors.map(error => error.index))
+      const retryLines: string[] = []
+      lines.forEach(({ line }, index) => {
+        if (!failed.has(index + 1)) return
+        // Keep generated names stable when successful or skipped lines are removed.
+        const hasNameField = form.drive_type === '115' ? line.includes('|') : line.split('|').length >= 3
+        if (retryLines.length !== index && (!hasNameField || line.startsWith('|'))) {
+          line = items[index].name + (hasNameField ? line : '|' + line)
+        }
+        retryLines.push(line)
+      })
+      if (retryLines.length === failed.size) form.raw_lines = retryLines.join('\n')
+      if (res.created_count > 0) {
+        emit('imported')
+        toast.info(`部分账号导入成功：${summary}。请在弹窗中查看原因。`)
+      } else {
+        toast.error(`批量导入失败：${summary}。请在弹窗中查看原因。`)
+      }
+      return
+    }
+    toast.success(`批量导入完成：${summary}`)
     form.raw_lines = ''
     emit('imported')
     emit('close')
@@ -186,8 +224,7 @@ async function handleSubmit() {
       :open="Boolean(open)"
       hide-header
       width="max-w-2xl"
-      z-class="z-50"
-      @close="emit('close')"
+      @close="closeModal"
     >
         <div class="modal-header flex items-center justify-between gap-3 px-5 py-4 sm:px-6">
           <div class="flex items-center gap-2.5">
@@ -202,13 +239,14 @@ async function handleSubmit() {
           <button
             type="button"
             class="inline-flex h-8 w-8 items-center justify-center rounded-full text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] cursor-pointer"
-            @click="emit('close')"
+            :disabled="submitting"
+            @click="closeModal"
           >
             <X class="h-4 w-4" />
           </button>
         </div>
 
-        <div class="flex-1 overflow-y-auto px-5 py-4 sm:px-6 space-y-4 text-xs">
+        <fieldset :disabled="submitting" class="min-w-0 flex-1 overflow-y-auto px-5 py-4 sm:px-6 space-y-4 text-xs">
           <div class="grid gap-3 sm:grid-cols-3">
             <label class="block space-y-1">
               <span class="font-medium text-[hsl(var(--foreground))]">网盘类型</span>
@@ -272,6 +310,15 @@ async function handleSubmit() {
             />
           </label>
 
+          <div v-if="failures.length" role="alert" class="space-y-1 rounded-xl border border-red-500/30 bg-red-500/5 p-3 text-red-700 dark:text-red-300">
+            <p class="font-medium">以下账号导入失败，请修改后重试。</p>
+            <ul class="max-h-40 space-y-1 overflow-y-auto break-words">
+              <li v-for="failure in failures" :key="failure.line">
+                原第 {{ failure.line }} 行{{ failure.name ? '（' + failure.name + '）' : '' }}：{{ failure.reason }}
+              </li>
+            </ul>
+          </div>
+
           <div class="flex flex-wrap items-center gap-4">
             <label class="inline-flex items-center gap-2 cursor-pointer">
               <input v-model="form.skip_existing" type="checkbox" class="rounded" />
@@ -282,10 +329,10 @@ async function handleSubmit() {
               导入后后台异步探测状态与容量
             </label>
           </div>
-        </div>
+        </fieldset>
 
         <div class="modal-footer flex items-center justify-end gap-2 px-5 py-3.5 sm:px-6">
-          <Button size="sm" variant="outline" @click="emit('close')">取消</Button>
+          <Button size="sm" variant="outline" :disabled="submitting" @click="closeModal">取消</Button>
           <Button size="sm" :disabled="submitting || !parsedPreview.items.length" @click="handleSubmit">
             <Upload class="mr-1.5 h-3.5 w-3.5" />
             {{ submitting ? '导入中...' : `批量导入 (${parsedPreview.items.length})` }}

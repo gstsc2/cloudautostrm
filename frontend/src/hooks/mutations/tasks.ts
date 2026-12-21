@@ -85,7 +85,7 @@ export function useSyncSnapshotsMutation() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: syncDramaSavepathSnapshots,
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['tasks'] }) },
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['tasks'] }),
   })
 }
 

@@ -28,6 +28,10 @@ import {
   type StrmHealthCheckResult,
   type ThreeWayReconcileResult,
 } from '@/api/opsCenter'
+import { fetchDriveAccounts } from '@/api/extensions'
+import type { DriveAccountItem } from '@/types/extensions'
+import { getDriveTypeLabel } from '@/utils/driveType'
+import ReconcileLimitBanner from './ReconcileLimitBanner.vue'
 import { useToast } from '@/composables/useToast'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useAuthStore } from '@/stores/auth'
@@ -51,6 +55,10 @@ const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const loading = ref(false)
 const scanningDrive = ref(false)
 const includeDriveScan = ref(false)
+const selectedAccountId = ref<number | null>(null)
+const driveAccounts = ref<DriveAccountItem[]>([])
+const budgetLimitHint = ref('')
+const limitRootDir = ref('')
 const activeJobId = ref<string | null>(null)
 const jobStatusText = ref('')
 const exporting = ref(false)
@@ -59,6 +67,8 @@ const data = ref<ThreeWayReconcileResult | null>(null)
 const healthChecking = ref(false)
 const healthHealing = ref(false)
 const healthResult = ref<StrmHealthCheckResult | null>(null)
+const scopeUnconfirmed = computed(() => selectedAccountId.value != null
+  && healthResult.value?.account_id !== selectedAccountId.value)
 
 type DiffTabKey = 'drive_missing' | 'drive_extra' | 'size_mismatch' | 'missing_strm' | 'orphan_strm'
 const activeDiffTab = ref<DiffTabKey>('missing_strm')
@@ -151,6 +161,8 @@ async function loadReconcile() {
   const ctrl = new AbortController()
   loadAbort = ctrl
   page.value = 1
+  limitRootDir.value = ''
+  budgetLimitHint.value = ''
   if (includeDriveScan.value) {
     scanningDrive.value = true
     jobStatusText.value = '正在提交后台网盘扫描任务...'
@@ -176,16 +188,38 @@ async function loadReconcile() {
   loading.value = true
   activeJobId.value = null
   try {
-    const res = await fetchThreeWayReconcile(500, ctrl.signal)
+    const accountId = selectedAccountId.value
+    const res = await fetchThreeWayReconcile(500, ctrl.signal, accountId, true)
     if (disposed || seq !== loadSeq) return
+    if (res.limit_exceeded === true) {
+      limitRootDir.value = res.strm_root_dir
+      budgetLimitHint.value = res.message || '请按单个网盘账号分批核对'
+      data.value = null
+      return
+    }
     data.value = res
   } catch (e: unknown) {
     if (disposed || seq !== loadSeq || isAbortError(e)) return
-    toast.error(extractErrorMessage(e, '获取三方差集对账失败'))
+    const errCode = String((e as any)?.response?.data?.code || (e as any)?.code || '')
+    const msg = extractErrorMessage(e, '获取三方差集对账失败')
+    if (errCode === 'LIBRARY_REPAIR_LIMIT_EXCEEDED') {
+      budgetLimitHint.value = msg
+      data.value = null
+      toast.info('当前媒体库缓存规模较大，请选择单个网盘账号分批核对缺漏')
+    } else {
+      toast.error(msg)
+    }
   } finally {
     if (loadAbort === ctrl) loadAbort = null
     if (seq === loadSeq) loading.value = false
   }
+}
+
+function selectAccountAndLoad(accId: number | null) {
+  if (accId !== selectedAccountId.value) healthResult.value = null
+  selectedAccountId.value = accId
+  includeDriveScan.value = false
+  void loadReconcile()
 }
 
 async function handleExportCsv() {
@@ -193,6 +227,7 @@ async function handleExportCsv() {
   try {
     const blob = await downloadThreeWayReconcileExport({
       format: 'csv',
+      account_id: selectedAccountId.value,
       include_drive_scan: includeDriveScan.value || Boolean(data.value?.drive_scan?.enabled),
       job_id: activeJobId.value,
     })
@@ -204,9 +239,9 @@ async function handleExportCsv() {
     a.click()
     a.remove()
     URL.revokeObjectURL(url)
-    toast.success('对账报告 CSV 已导出')
+    toast.success('已导出对账表格')
   } catch (e: unknown) {
-    toast.error(extractErrorMessage(e, '导出对账 CSV 失败'))
+    toast.error(extractErrorMessage(e, '导出对账表格失败'))
   } finally {
     exporting.value = false
   }
@@ -214,21 +249,29 @@ async function handleExportCsv() {
 
 async function handleHealthCheck(autoHeal = false) {
   if (healthChecking.value || healthHealing.value) return
+  const accountId = selectedAccountId.value
   if (autoHeal) {
+    if (scopeUnconfirmed.value) return
     const ok = await confirmDialog({
       title: '确认重建修复异常 .strm',
       description: `检测到 ${healthResult.value?.broken ?? 0} 个异常 .strm（空文件/非法链接/缓存已缺失），将按当前本地网盘缓存重新生成覆盖修复，不触碰 .trash/ 回收区与外部工具文件。`,
       confirmText: '开始重建修复',
     })
-    if (!ok) return
+    if (!ok || accountId !== selectedAccountId.value) return
     healthHealing.value = true
   } else {
     healthChecking.value = true
   }
   try {
-    const res = await runStrmHealthCheck({ auto_heal: autoHeal, limit: 500 })
+    const res = await runStrmHealthCheck({
+      auto_heal: autoHeal, limit: 500,
+      ...(accountId != null ? { account_id: accountId } : {}),
+    })
+    if (accountId !== selectedAccountId.value) return
     healthResult.value = res
-    if (res.broken === 0) {
+    if (scopeUnconfirmed.value) {
+      toast.info('检查结果可能包含其他账号，请核对下方记录')
+    } else if (res.broken === 0) {
       toast.success('坏链检查通过', { description: res.message })
     } else if (autoHeal && res.healed) {
       toast.success('已完成重建修复', { description: res.message })
@@ -237,6 +280,7 @@ async function handleHealthCheck(autoHeal = false) {
       toast.info(res.message || `检查发现 ${res.broken} 个异常 .strm`)
     }
   } catch (e: unknown) {
+    if (accountId !== selectedAccountId.value) return
     toast.error(extractErrorMessage(e, autoHeal ? '重建修复失败' : '检查坏链失败'))
   } finally {
     healthChecking.value = false
@@ -248,9 +292,9 @@ async function handleRepair(action: 'generate_missing_strm' | 'trash_orphans' | 
   if (action === 'trash_orphans') {
     const orphanCount = data.value?.summary?.orphan_strm_count ?? 0
     const ok = await confirmDialog({
-      title: '确认将孤儿 .strm 移入 .trash/ 回收区',
+      title: '确认将孤儿 .strm 移入回收站 回收区',
       description: `共 ${orphanCount} 个本系统归属的孤儿 .strm 将安全移至 ${data.value?.strm_root_dir || '/strm'}/.trash/（可随时手工恢复，外部非 /dl2/ 文件自动跳过不触碰）。`,
-      confirmText: `移入 .trash/ (${orphanCount})`,
+      confirmText: `移入回收站 (${orphanCount})`,
       variant: 'destructive',
     })
     if (!ok) return
@@ -360,6 +404,15 @@ function switchDiffTab(key: DiffTabKey) {
 }
 
 onMounted(() => {
+  void fetchDriveAccounts()
+    .then((rows) => {
+      if (!disposed) {
+        driveAccounts.value = (rows || []).filter((a) => a.enabled)
+      }
+    })
+    .catch(() => {
+      // ignore optional account scope list error
+    })
   void loadReconcile()
 })
 </script>
@@ -384,16 +437,29 @@ onMounted(() => {
 
     <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
       <div class="text-[11px] text-[hsl(var(--muted-foreground))]">
-        根目录：<span class="font-mono text-[hsl(var(--foreground))]">{{ data?.strm_root_dir || '/strm' }}</span>
+        根目录：<span class="font-mono text-[hsl(var(--foreground))]">{{ data?.strm_root_dir || limitRootDir || '/strm' }}</span>
         <span v-if="data?.generated_at" class="ml-1.5">· {{ formatTime(data.generated_at) }}</span>
         <span v-if="data?.drive_scan?.enabled" class="ml-1.5 text-emerald-600 dark:text-emerald-400">
-          · 实扫 {{ data.drive_scan.account_count }} 号 / {{ data.drive_scan.scanned_files }} 文件（{{ (data.drive_scan.duration_ms / 1000).toFixed(1) }}s）
+          · 已检查 {{ data.drive_scan.account_count }} 个账号、{{ data.drive_scan.scanned_files }} 个文件（{{ (data.drive_scan.duration_ms / 1000).toFixed(1) }} 秒）
         </span>
         <span v-if="data?.summary?.skipped_unmanaged_external" class="ml-1.5 text-[hsl(var(--muted-foreground))]">
           · 已保护外部未纳管 {{ data.summary.skipped_unmanaged_external }}
         </span>
       </div>
       <div class="flex flex-wrap items-center gap-1.5">
+        <select
+          v-if="driveAccounts.length > 0 && !includeDriveScan"
+          :value="selectedAccountId ?? ''"
+          class="h-7 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 text-[11px] text-[hsl(var(--foreground))]"
+          :disabled="loading || scanningDrive"
+          title="全库缓存超过 5 万条时，可按单个网盘账号分批核对缺漏"
+          @change="selectAccountAndLoad(($event.target as HTMLSelectElement).value ? Number(($event.target as HTMLSelectElement).value) : null)"
+        >
+          <option value="">全部账号</option>
+          <option v-for="acc in driveAccounts" :key="acc.id" :value="acc.id">
+            {{ acc.name }}（{{ getDriveTypeLabel(acc.drive_type) }}）
+          </option>
+        </select>
         <Tooltip text="开启后会直接连网盘拉取最新文件列表参与核对（耗时较长，只读不删）">
           <label class="inline-flex items-center gap-1.5 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 px-2 py-1 text-[11px] cursor-pointer">
             <HardDrive class="h-3 w-3 text-[hsl(var(--muted-foreground))]" />
@@ -401,7 +467,7 @@ onMounted(() => {
             <ToggleSwitch v-model="includeDriveScan" :disabled="scanningDrive" />
           </label>
         </Tooltip>
-        <Tooltip text="对比网盘缓存、本地 /strm 与 Emby 清单，找出漏生成或多余的文件（只查不改）">
+        <Tooltip text="对比网盘缓存、本地播放文件与 Emby 清单，找出漏生成或多余的文件（只查不改）">
           <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="loading || scanningDrive" @click="loadReconcile">
             <RefreshCw class="mr-1 h-3 w-3" :class="loading || scanningDrive ? 'animate-spin' : ''" />
             {{ scanningDrive ? '扫描中...' : (includeDriveScan ? '联盘核对缺漏' : '核对缺漏') }}
@@ -419,10 +485,10 @@ onMounted(() => {
             {{ healthChecking ? '检查中...' : '检查坏链' }}
           </Button>
         </Tooltip>
-        <Tooltip text="将本次核对出的差异明细导出为 CSV 表格文件，方便离线排查">
-          <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="exporting || !data" @click="handleExportCsv">
+        <Tooltip text="将本次核对出的差异明细导出为表格文件，方便离线排查">
+          <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="exporting || loading || !data" @click="handleExportCsv">
             <Download class="mr-1 h-3 w-3" />
-            导出 CSV
+            导出表格
           </Button>
         </Tooltip>
       </div>
@@ -430,6 +496,9 @@ onMounted(() => {
 
     <!-- 坏链检查结果条（仅点击检查后显示，仅异常 > 0 时浮现重建修复） -->
     <div v-if="healthResult" class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] p-2.5 space-y-1.5 text-xs">
+      <p v-if="scopeUnconfirmed" class="text-amber-700 dark:text-amber-300">
+        未能确认检查范围，结果可能包含其他账号。如需修复，请选择全部账号后重新检查。
+      </p>
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-1.5">
           <span class="font-medium">坏链检查</span>
@@ -445,7 +514,7 @@ onMounted(() => {
         </div>
         <div class="flex items-center gap-2">
           <Tooltip
-            v-if="healthResult.broken > 0 && canWrite"
+            v-if="healthResult.broken > 0 && canWrite && !scopeUnconfirmed"
             text="按当前本地网盘缓存重新生成并覆盖修复异常 .strm（不触碰 .trash/ 回收区与外部工具文件）"
           >
             <Button
@@ -473,6 +542,18 @@ onMounted(() => {
           <span class="shrink-0 text-rose-500">{{ bi.reason }}</span>
         </div>
       </div>
+    </div>
+
+    <ReconcileLimitBanner
+      v-if="budgetLimitHint"
+      :budget-limit-hint="budgetLimitHint"
+      :drive-accounts="driveAccounts"
+      @select="selectAccountAndLoad"
+    />
+
+    <div v-if="data?.scoped_account_name" class="rounded-lg border border-sky-500/30 bg-sky-500/8 px-2.5 py-1.5 text-[11px] text-sky-700 dark:text-sky-300">
+      可导出当前账号的报告，批量修复需选择全部账号。当前核对：<strong>{{ data.scoped_account_name }}</strong>
+      <span v-if="data.scoped_orphan_checked === false" class="ml-1 opacity-85">（共用目录时只检查遗漏和更新延迟）</span>
     </div>
 
     <div v-if="scanningDrive" class="rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-[11px] text-sky-700 dark:text-sky-300">
@@ -541,7 +622,7 @@ onMounted(() => {
               size="sm"
               variant="outline"
               class="h-6 px-2 text-[11px]"
-              :disabled="!canWrite || Boolean(repairingAction)"
+              :disabled="!canWrite || !!data?.scoped_account_id || Boolean(repairingAction) || loading"
               @click="handleRepair('generate_missing_strm')"
             >
               <FolderPlus class="mr-1 h-3 w-3" />
@@ -552,11 +633,11 @@ onMounted(() => {
               size="sm"
               variant="outline"
               class="h-6 px-2 text-[11px]"
-              :disabled="!canWrite || Boolean(repairingAction)"
+              :disabled="!canWrite || !!data?.scoped_account_id || Boolean(repairingAction) || loading"
               @click="handleRepair('trash_orphans')"
             >
               <Trash2 class="mr-1 h-3 w-3" />
-              {{ repairingAction === 'trash_orphans' ? '移入中...' : '移入 .trash/' }}
+              {{ repairingAction === 'trash_orphans' ? '移入中...' : '移入回收站' }}
             </Button>
           </div>
         </div>
@@ -610,7 +691,7 @@ onMounted(() => {
             :title="`上次刷新：${t.last_refreshed_at ? formatTime(t.last_refreshed_at) : '从未刷新'}`"
           >
             <span class="font-medium text-[hsl(var(--foreground))]">{{ t.name }}</span>
-            <span class="text-[10px] text-[hsl(var(--muted-foreground))]">({{ t.kind }})</span>
+            <span class="text-[10px] text-[hsl(var(--muted-foreground))]">{{ t.kind === 'emby' ? 'Emby 媒体库' : t.kind === 'jellyfin' ? 'Jellyfin 媒体库' : '媒体库' }}</span>
             <span
               class="rounded-full px-1.5 py-0 text-[10px] font-semibold"
               :class="t.pending_count > 0 ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300' : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'"
@@ -624,7 +705,7 @@ onMounted(() => {
           size="sm"
           variant="outline"
           class="h-6 px-2 text-[11px] shrink-0"
-          :disabled="!canWrite || Boolean(repairingAction)"
+          :disabled="!canWrite || !!data?.scoped_account_id || Boolean(repairingAction) || loading"
           @click="handleRepair('refresh_targets')"
         >
           <Tv class="mr-1 h-3 w-3" />

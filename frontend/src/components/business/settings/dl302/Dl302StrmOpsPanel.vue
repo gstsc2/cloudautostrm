@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SettingCard } from '@/components/ui/setting-card'
-import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import {
   AlertTriangle,
   ArrowRight,
@@ -26,14 +25,44 @@ import StrmDirectoryPreviewCard from '../StrmDirectoryPreviewCard.vue'
 import StrmPlatformMigrateCard from './StrmPlatformMigrateCard.vue'
 import StrmControlCard from './StrmControlCard.vue'
 import StrmSidecarMirrorPanel from './StrmSidecarMirrorPanel.vue'
+import StrmGhostDeadlinksCard from './StrmGhostDeadlinksCard.vue'
 import {
   fetchStrmDirectoryPreview,
   type StrmPreviewAccountCacheItem,
 } from '@/api/dl302'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
+import { getDriveTypeLabel } from '@/utils/driveType'
+import { isUnscannedStrmAccount } from './strmSyncGuard'
 import { useDl302Context } from './useDl302State'
 
 const { confirm: confirmDialog } = useConfirmDialog()
+const CoordinateProbeCard = defineAsyncComponent(() => import('./CoordinateProbeCard.vue'))
+const coordinateOpen = ref(false)
+const ghostDeadlinksOpen = ref(false)
+
+const SIDECAR_MODE_OPTIONS = [
+  {
+    value: 'incremental_subtitle' as const,
+    label: '仅新入库增量拉外挂字幕（推荐，不扫老库不拉海报）',
+    badge: '增量字幕',
+  },
+  {
+    value: 'manual_full' as const,
+    label: '手动全量补扫',
+    badge: '手动全量',
+  },
+  {
+    value: 'off' as const,
+    label: '关闭',
+    badge: '关闭',
+  },
+]
+
+function handleSelectSidecarMode(mode: 'off' | 'incremental_subtitle' | 'manual_full') {
+  if (!canWrite.value || savingSidecarPrefs.value || form.strm_sidecar_mode === mode) return
+  if (mode === 'manual_full') sidecarControlsOpen.value = true
+  void saveSidecarPrefs({ strm_sidecar_mode: mode })
+}
 
 type ActiveToolKey = 'preview' | 'maintenance' | 'migrate' | null
 
@@ -62,6 +91,7 @@ const {
   rewriteResult,
   strmHealthResult,
   lastMigrationSnapshot,
+  oldPrefixValidation,
   newPrefixValidation,
   loadPrefixAudit,
   handleRewritePrefix,
@@ -142,34 +172,7 @@ async function loadAccountsCacheSummary() {
   }
 }
 
-const emptyCacheSyncAccounts = computed(() => {
-  const fromPreview = accountsCacheItems.value
-    .filter(
-      (acc) =>
-        acc.supports_302 !== false &&
-        Array.isArray(acc.scan_base_paths) &&
-        acc.scan_base_paths.length > 0 &&
-        (acc.status === 'empty_cache' ||
-          (acc.status !== 'refreshing' &&
-            acc.status !== 'no_scan_path' &&
-            acc.status !== 'unsupported_cookie' &&
-            acc.status !== 'refresh_failed' &&
-            acc.cache_total_entries === 0)),
-    )
-    .map((acc) => ({
-      account_id: acc.account_id,
-      account_name: acc.account_name,
-      drive_type: acc.drive_type,
-    }))
-  if (accountsCacheItems.value.length > 0) return fromPreview
-  return syncEmptyCacheAccounts.value
-    .filter((acc) => Number(acc.account_id || 0) > 0 && Boolean(acc.name))
-    .map((acc) => ({
-      account_id: Number(acc.account_id),
-      account_name: String(acc.name),
-      drive_type: String(acc.drive_type || ''),
-    }))
-})
+const emptyCacheSyncAccounts = computed(() => accountsCacheItems.value.filter(isUnscannedStrmAccount))
 
 onMounted(() => {
   if (activeTab.value === 'strm') {
@@ -218,11 +221,6 @@ const sidecarCategorySummary = computed(() => {
   const picked = sidecarMirrorCategories.value.map((k) => labels[k] || k)
   return picked.length ? picked.join(' · ') : '未选类型'
 })
-
-function handleToggleSidecarMirror(enabled: boolean) {
-  if (enabled) sidecarControlsOpen.value = true
-  void saveSidecarPrefs({ strm_mirror_sidecars: enabled })
-}
 
 const sidecarProgress = computed(() => sidecarMirrorStatus.value?.progress || null)
 
@@ -397,7 +395,11 @@ const activeToolMeta = computed(() => {
     case 'preview':
       return { title: '各网盘目录缓存状态', subtitle: '核对各盘缓存条数与单盘一键刷新（查看 /strm 文件请直达文件管理）', icon: FolderOpen }
     case 'maintenance':
-      return { title: '三方对账与坏链检查', subtitle: '核对缺漏或多余 STRM 并一键补齐/移入回收区，支持检查坏链与重建修复', icon: ShieldAlert }
+      return {
+        title: '媒体库对账与修复',
+        subtitle: '按顺序完成路径映射抽检、全库对账补漏修复与失效死链复核清理',
+        icon: ShieldAlert,
+      }
     case 'migrate':
       return { title: '跨平台迁移与播放地址切换', subtitle: '原地改写他平台 .strm 保留 NFO、只读导入元数据或批量换前缀', icon: Globe }
     default:
@@ -649,27 +651,28 @@ const activeToolMeta = computed(() => {
             </div>
           </div>
 
-          <!-- v2.57.1 伴随外挂字幕 / NFO / 海报补全（唯一真相来源：手动同步 + 后台自动入库共用） -->
-          <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.16)] overflow-hidden">
-            <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
-              <div class="flex flex-wrap items-center gap-2.5 min-w-0">
-                <ToggleSwitch
-                  :model-value="Boolean(form.strm_mirror_sidecars)"
-                  :disabled="!canWrite || savingSidecarPrefs"
-                  @update:model-value="handleToggleSidecarMirror"
-                />
+          <!-- v3.5.0-beta.4: STRM 两档外挂字幕与伴随文件模式（仅新入库增量拉外挂字幕 / 手动全量补扫 / 关闭） -->
+          <div data-testid="strm-sidecar-mode-card" class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.16)] overflow-hidden">
+            <div class="space-y-2.5 px-3 py-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="min-w-0">
                   <div class="flex flex-wrap items-center gap-1.5">
-                    <span class="font-medium text-[hsl(var(--foreground))]">同步时伴随补全外挂字幕 / NFO / 海报</span>
+                    <span class="font-medium text-[hsl(var(--foreground))]">外挂字幕与伴随元数据策略</span>
                     <span
                       class="rounded-full px-2 py-0.5 text-[10.5px] font-medium tabular-nums"
                       :class="
-                        form.strm_mirror_sidecars
+                        form.strm_sidecar_mode !== 'off'
                           ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
                           : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
                       "
                     >
-                      {{ form.strm_mirror_sidecars ? `${sidecarCategorySummary} · 单批 ${sidecarMirrorMaxFiles}` : '未开启' }}
+                      {{
+                        form.strm_sidecar_mode === 'incremental_subtitle'
+                          ? '仅新入库增量拉外挂字幕'
+                          : form.strm_sidecar_mode === 'manual_full'
+                            ? `手动全量补扫 · ${sidecarCategorySummary} · 单批 ${sidecarMirrorMaxFiles}`
+                            : '已关闭'
+                      }}
                     </span>
                     <span
                       v-if="sidecarMirrorStatus?.running"
@@ -680,19 +683,37 @@ const activeToolMeta = computed(() => {
                     </span>
                   </div>
                   <p class="mt-0.5 text-[10.5px] text-[hsl(var(--muted-foreground))]">
-                    .strm 先落盘秒播，随后后台直连限速补全（全量=所选账号全库补漏；增量/后台入库=仅补变动目录）
+                    默认推荐「仅新入库增量拉外挂字幕」，不扫存量老库也不下载云端海报，最大限度降低网盘接口请求与风控风险。
                   </p>
                 </div>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-[hsl(var(--muted-foreground))] transition hover:bg-[hsl(var(--muted)/0.6)] hover:text-[hsl(var(--foreground))] cursor-pointer shrink-0"
+                  @click="sidecarControlsOpen = !sidecarControlsOpen"
+                >
+                  <span>{{ sidecarControlsOpen ? '收起细项' : '细项 / 手动补扫' }}</span>
+                  <ChevronDown v-if="sidecarControlsOpen" class="h-3.5 w-3.5" />
+                  <ChevronRight v-else class="h-3.5 w-3.5" />
+                </button>
               </div>
-              <button
-                type="button"
-                class="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-[hsl(var(--muted-foreground))] transition hover:bg-[hsl(var(--muted)/0.6)] hover:text-[hsl(var(--foreground))] cursor-pointer shrink-0"
-                @click="sidecarControlsOpen = !sidecarControlsOpen"
-              >
-                <span>{{ sidecarControlsOpen ? '收起细项' : '细项 / 仅补伴随' }}</span>
-                <ChevronDown v-if="sidecarControlsOpen" class="h-3.5 w-3.5" />
-                <ChevronRight v-else class="h-3.5 w-3.5" />
-              </button>
+              <div class="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                <button
+                  v-for="opt in SIDECAR_MODE_OPTIONS"
+                  :key="opt.value"
+                  type="button"
+                  :data-testid="`strm-sidecar-mode-${opt.value}`"
+                  :disabled="!canWrite || savingSidecarPrefs"
+                  class="rounded-lg border px-2.5 py-2 text-left text-[11px] font-medium transition cursor-pointer disabled:opacity-50"
+                  :class="
+                    form.strm_sidecar_mode === opt.value
+                      ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.1)] text-[hsl(var(--foreground))]'
+                      : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+                  "
+                  @click="handleSelectSidecarMode(opt.value)"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
             </div>
             <div
               v-if="sidecarControlsOpen || sidecarMirrorStatus?.running || lastSidecarMirrorResult"
@@ -714,7 +735,7 @@ const activeToolMeta = computed(() => {
                 >
                   <option value="">全部已配目录账号（未填目录的播放号自动跳过）</option>
                   <option v-for="acc in strmSyncAccounts" :key="acc.id" :value="String(acc.id)">
-                    {{ acc.name }} ({{ acc.drive_type }})
+                    {{ acc.name }} ({{ getDriveTypeLabel(acc.drive_type) }})
                   </option>
                 </select>
               </label>
@@ -911,7 +932,7 @@ const activeToolMeta = computed(() => {
               >
                 <option value="">全部已配目录账号（未填目录的播放号自动跳过）</option>
                 <option v-for="acc in strmSyncAccounts" :key="acc.id" :value="String(acc.id)">
-                  {{ acc.name }} ({{ acc.drive_type }})
+                  {{ acc.name }} ({{ getDriveTypeLabel(acc.drive_type) }})
                 </option>
               </select>
             </div>
@@ -1000,12 +1021,12 @@ const activeToolMeta = computed(() => {
           </span>
           <div class="min-w-0 flex-1">
             <div class="flex items-center justify-between gap-1 text-xs font-semibold text-[hsl(var(--foreground))]">
-              <span class="truncate">三方对账与坏链检查</span>
+              <span class="truncate">媒体库对账与修复</span>
               <ChevronDown v-if="activeTool === 'maintenance'" class="h-3.5 w-3.5 shrink-0 text-[hsl(var(--primary))]" />
               <ChevronRight v-else class="h-3.5 w-3.5 shrink-0 opacity-45 group-hover:opacity-90" />
             </div>
             <p class="mt-0.5 line-clamp-1 text-[11px] text-[hsl(var(--muted-foreground))]">
-              核对缺漏修复 · 检查坏链重建
+              路径抽检 · 全库对账补漏 · 死链复核清理
             </p>
           </div>
         </button>
@@ -1078,14 +1099,73 @@ const activeToolMeta = computed(() => {
         <div v-if="activeTool === 'preview'" class="p-3 sm:p-4">
           <StrmDirectoryPreviewCard
             :key="previewRenderKey"
+            @cache-updated="accountsCacheItems = $event"
             @jump-sync="scrollToSync"
             @jump-config="openControlCard()"
           />
         </div>
 
-        <!-- 工具 2：三方对账与死链巡检（直出主体，消除顶部 5 冗余按钮与折叠套折叠） -->
-        <div v-else-if="activeTool === 'maintenance'" class="p-4">
-          <ThreeWayReconcileCard embedded />
+        <!-- 工具 2：媒体库对账与修复（按顺序平铺 3 步：路径映射快速抽检 → 全库对账与补漏修复 → 失效死链复核清理） -->
+        <div v-else-if="activeTool === 'maintenance'" class="space-y-4 p-4">
+          <!-- 步骤 ①：路径映射快速抽检（只读） -->
+          <section class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.16)] p-3.5">
+            <button
+              type="button"
+              data-testid="coordinate-probe-toggle"
+              class="flex w-full items-center justify-between gap-2 text-left cursor-pointer"
+              :aria-expanded="coordinateOpen"
+              @click="coordinateOpen = !coordinateOpen"
+            >
+              <div class="min-w-0">
+                <div class="flex items-center gap-2 text-sm font-semibold text-[hsl(var(--foreground))]">
+                  <span class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[hsl(var(--primary)/0.14)] text-[11px] font-bold text-[hsl(var(--primary))]">1</span>
+                  <span>路径映射快速抽检（只读）</span>
+                </div>
+                <p class="mt-0.5 pl-7 text-[11px] text-[hsl(var(--muted-foreground))]">
+                  随机抽检本地 STRM、网盘缓存与 Emby/Jellyfin 路径是否一一对应，只看不改文件
+                </p>
+              </div>
+              <ChevronDown class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))] transition-transform" :class="{ 'rotate-180': coordinateOpen }" />
+            </button>
+            <CoordinateProbeCard v-if="coordinateOpen && activeTab === 'strm'" />
+          </section>
+
+          <!-- 步骤 ②：全库对账与补漏修复 -->
+          <section class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card))] p-3.5 space-y-3">
+            <div class="min-w-0">
+              <div class="flex items-center gap-2 text-sm font-semibold text-[hsl(var(--foreground))]">
+                <span class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[hsl(var(--primary)/0.14)] text-[11px] font-bold text-[hsl(var(--primary))]">2</span>
+                <span>全库对账与补漏修复</span>
+              </div>
+              <p class="mt-0.5 pl-7 text-[11px] text-[hsl(var(--muted-foreground))]">
+                核对网盘缓存与本地 STRM 的缺失/多余差异，支持一键补漏、检查坏链并安全移入回收区
+              </p>
+            </div>
+            <ThreeWayReconcileCard embedded />
+          </section>
+
+          <!-- 步骤 ③：失效死链复核清理 -->
+          <section class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.16)] p-3.5">
+            <button
+              type="button"
+              data-testid="ghost-deadlinks-toggle"
+              class="flex w-full items-center justify-between gap-2 text-left cursor-pointer"
+              :aria-expanded="ghostDeadlinksOpen"
+              @click="ghostDeadlinksOpen = !ghostDeadlinksOpen"
+            >
+              <div class="min-w-0">
+                <div class="flex items-center gap-2 text-sm font-semibold text-[hsl(var(--foreground))]">
+                  <span class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[hsl(var(--primary)/0.14)] text-[11px] font-bold text-[hsl(var(--primary))]">3</span>
+                  <span>失效死链复核清理</span>
+                </div>
+                <p class="mt-0.5 pl-7 text-[11px] text-[hsl(var(--muted-foreground))]">
+                  复核播放时多次提示不存在的失效 STRM 链接，经确认后仅清理本系统生成的失效文件
+                </p>
+              </div>
+              <ChevronDown class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))] transition-transform" :class="{ 'rotate-180': ghostDeadlinksOpen }" />
+            </button>
+            <StrmGhostDeadlinksCard v-if="ghostDeadlinksOpen && activeTab === 'strm'" :can-write="canWrite" />
+          </section>
         </div>
 
         <!-- 工具 4：跨平台迁移与前缀替换 -->
@@ -1158,6 +1238,7 @@ const activeToolMeta = computed(() => {
                   <label class="block">
                     <span class="mb-1 block font-medium text-[hsl(var(--foreground))]">旧前缀（可选，留空匹配所有 .strm）</span>
                     <Input v-model="rewriteForm.old_prefix" placeholder="例如：http://192.168.1.100:5115" :disabled="!canWrite" />
+                    <p v-if="oldPrefixValidation.error" class="mt-1 text-[11px] text-rose-500">{{ oldPrefixValidation.error }}</p>
                   </label>
                   <label class="block">
                     <span class="mb-1 block font-medium text-[hsl(var(--foreground))]">新前缀（必填，仅含协议 + 域名/IP + 端口）</span>
@@ -1195,10 +1276,10 @@ const activeToolMeta = computed(() => {
                 </div>
 
                 <div class="flex flex-wrap items-center gap-2 border-t border-[hsl(var(--border)/0.6)] pt-3">
-                  <Button size="sm" variant="outline" :disabled="!canWrite || rewriteLoading || Boolean(newPrefixValidation.error)" @click="handleRewritePrefix(true)">
+                  <Button size="sm" variant="outline" :disabled="!canWrite || rewriteLoading || Boolean(oldPrefixValidation.error || newPrefixValidation.error)" @click="handleRewritePrefix(true)">
                     步骤 2 · 预览变更
                   </Button>
-                  <Button size="sm" :disabled="!canWrite || rewriteLoading || Boolean(newPrefixValidation.error)" @click="handleRewritePrefix(false)">
+                  <Button size="sm" :disabled="!canWrite || rewriteLoading || Boolean(oldPrefixValidation.error || newPrefixValidation.error)" @click="handleRewritePrefix(false)">
                     步骤 3 · 执行迁移并巡检
                   </Button>
                   <Button v-if="lastMigrationSnapshot && canWrite" size="sm" variant="outline" :disabled="rewriteLoading" @click="handleRollbackMigration">

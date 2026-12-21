@@ -10,7 +10,7 @@ defineProps<{
 
 <template>
   <header class="mp-page-header shrink-0 px-4 pt-6 pb-5 sm:px-6">
-    <div class="mx-auto max-w-[1440px]">
+    <div class="mx-auto max-w-[1680px]">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex min-w-0 items-center gap-3.5">
           <div v-if="icon" class="mp-icon-badge h-11 w-11 shrink-0">

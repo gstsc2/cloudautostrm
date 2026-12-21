@@ -1396,7 +1396,7 @@ def fetch_market_catalog(db: Session, *, kind: str = "all") -> dict[str, Any]:
     if want_all or kind != "sync":
         installed_rows.extend(list_plugins(db))
     if want_all or kind == "sync":
-        installed_rows.extend(list_sync_plugins(db))
+        installed_rows.extend(row for row in list_sync_plugins(db) if row.installed)
     installed_map = {
         str(row.plugin_key): {
             "version": str(row.version or ""),

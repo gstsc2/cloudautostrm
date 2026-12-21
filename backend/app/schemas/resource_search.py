@@ -25,6 +25,11 @@ class ResourceSearchSourceItemOut(BaseModel):
     tg_monitored_chats_count: int | None = None
     tg_monitor_connected: bool | None = None
     tg_monitor_running: bool | None = None
+    default_channels: list[str] = Field(default_factory=list)
+    default_channel_labels: dict[str, str] = Field(default_factory=dict)
+    effective_channels_count: int | None = None
+    proxy_mode: str | None = None
+    proxy_summary: str | None = None
 
 
 class ResourceSearchSourceListOut(BaseModel):
@@ -104,6 +109,7 @@ class TaskSuggestionVerifyIn(BaseModel):
 
 
 class TaskSuggestionVerifyItemOut(BaseModel):
+    status: str = "unknown"
     shareurl: str
     drive_type: str | None = None
     ok: bool = False
@@ -119,3 +125,4 @@ class TaskSuggestionVerifyOut(BaseModel):
     total: int = 0
     valid: int = 0
     invalid: int = 0
+    unknown: int = 0

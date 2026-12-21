@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, defineComponent, h, ref, watch, markRaw, type AsyncComponentLoader, type Component } from 'vue'
-import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import { computed, defineAsyncComponent, defineComponent, h, onBeforeUnmount, onMounted, ref, watch, markRaw, type AsyncComponentLoader, type Component } from 'vue'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import {
   Bell,
   FileSearch,
@@ -186,7 +186,7 @@ const TABS: SettingsTab[] = [
   },
   {
     key: 'system',
-    label: '网络与外观',
+    label: '授权、网络与外观',
     icon: markRaw(SlidersHorizontal),
     component: markRaw(SystemMaintenanceSection),
     permission: TASK_READ,
@@ -203,12 +203,13 @@ const MOVED_SECTIONS: Record<string, string> = {
   cache: '/logs?tab=cache',
   diagnostics: '/logs?tab=diagnostics',
   edge_gateway: '/settings?section=plugins&builtin=edge_gateway',
-  openlist: '/settings?section=plugins&builtin=openlist_bridge',
+  openlist: '/sync?openlist=1',
   library_health: '/settings?section=plugins&builtin=library_health',
 }
 
 /** 兼容旧版 12 项 section URL 映射至新版 8 Tab */
 const LEGACY_SECTION_MAP: Record<string, { section: string; sub?: string }> = {
+  license: { section: 'system', sub: 'license' },
   transfer: { section: 'magic_regex' },
   tmdb: { section: 'engines', sub: 'tmdb' },
   ai: { section: 'engines', sub: 'ai' },
@@ -225,6 +226,12 @@ const { confirmLeaveIfDirty } = useSettingsDirtyGuard()
 onBeforeRouteLeave(async () => {
   return await confirmLeaveIfDirty('离开系统设置页面将丢失当前未保存的配置修改，确认离开吗？')
 })
+onBeforeRouteUpdate((to, from) => {
+  const guardedSub = activeKey.value === 'magic_regex' || activeKey.value === 'engines'
+  if (to.query.section !== from.query.section || (guardedSub && to.query.sub !== from.query.sub)) {
+    return confirmLeaveIfDirty()
+  }
+})
 const visibleTabs = computed(() =>
   TABS.filter((t) => hasPermission(t.permission ?? null, auth.permissions)),
 )
@@ -232,6 +239,22 @@ const visibleTabKeys = computed(() => new Set(visibleTabs.value.map((t) => t.key
 
 const searchQuery = ref('')
 const searchOpen = ref(false)
+const searchBoxRef = ref<HTMLElement | null>(null)
+
+function handleSearchOutside(e: MouseEvent) {
+  if (!searchOpen.value) return
+  if (searchBoxRef.value && !searchBoxRef.value.contains(e.target as Node)) {
+    searchOpen.value = false
+  }
+}
+
+onMounted(() => {
+  document.addEventListener('mousedown', handleSearchOutside)
+})
+
+onBeforeUnmount(() => {
+  document.removeEventListener('mousedown', handleSearchOutside)
+})
 
 function shortcutPermitted(item: SearchShortcut): boolean {
   if (item.permission !== undefined) {
@@ -275,9 +298,19 @@ function redirectMovedSection(value: unknown, subValue?: unknown): boolean {
     }
   }
   const target = MOVED_SECTIONS[key]
-  if (!target) return false
-  void router.replace(target)
-  return true
+  if (target) {
+    void router.replace(target)
+    return true
+  }
+  const legacy = LEGACY_SECTION_MAP[key]
+  if (legacy) {
+    const nextQuery: Record<string, string> = { section: legacy.section }
+    const effSub = String(subValue ?? route.query.sub ?? '').trim() || legacy.sub
+    if (effSub) nextQuery.sub = effSub
+    void router.replace({ path: route.path, query: nextQuery })
+    return true
+  }
+  return false
 }
 
 function resolveTabKey(value: unknown): string {
@@ -371,7 +404,7 @@ const matchedShortcuts = computed(() => {
 
     <!-- Preset A：MP v2 风格顶部横排 8 Tab + 右侧「搜设置项」直达搜索（悬浮白卡强化视觉层级） -->
     <div class="shrink-0 bg-[hsl(var(--background)/0.86)] backdrop-blur-md lg:sticky lg:top-0 lg:z-20">
-      <div class="mx-auto w-full max-w-[1440px] px-4 pt-3 pb-2 sm:px-6">
+      <div class="mx-auto w-full max-w-[1680px] px-4 pt-3 pb-2 sm:px-6">
         <div class="flex flex-col gap-2 rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2 shadow-sm lg:flex-row lg:items-center lg:justify-between">
         <!-- 横排 8 Tab（全断点自适应换行防裁切，避免平板/窄屏静默截断末项） -->
         <nav
@@ -396,7 +429,7 @@ const matchedShortcuts = computed(() => {
         </nav>
 
         <!-- 右侧直达搜索框 -->
-        <div class="relative w-full shrink-0 lg:w-44 xl:w-56">
+        <div ref="searchBoxRef" class="relative w-full shrink-0 lg:w-44 xl:w-56">
           <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
           <input
             v-model="searchQuery"
@@ -415,11 +448,6 @@ const matchedShortcuts = computed(() => {
             <X class="h-3.5 w-3.5" />
           </button>
 
-          <div
-            v-if="searchOpen"
-            class="fixed inset-0 z-20"
-            @click="searchOpen = false"
-          />
           <div
             v-if="searchOpen"
             class="absolute right-0 top-10 z-30 max-h-80 w-full min-w-[260px] overflow-y-auto rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-1.5 shadow-xl"
@@ -449,7 +477,7 @@ const matchedShortcuts = computed(() => {
 
     <!-- 100% 全宽设置内容区（统一随 AppLayout <main> 单层滚动，避免移动端双层滚动与顶部挤压） -->
     <div class="min-w-0 flex-1">
-      <div class="mx-auto w-full max-w-[1440px] px-4 pt-3 pb-8 sm:px-6">
+      <div class="mx-auto w-full max-w-[1680px] px-4 pt-3 pb-8 sm:px-6">
         <PageFrame>
           <Transition name="page-pane" mode="out-in">
             <component :is="activeTab.component" v-if="activeTab" :key="activeKey" />

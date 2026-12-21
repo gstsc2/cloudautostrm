@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.deps import CurrentUser, get_current_user, get_current_user_scoped, require_permissions, require_permissions_scoped
 from app.core.net_safety import is_masked_secret_placeholder, get_client_ip
 from app.core.permissions import NOTIFY_READ, NOTIFY_WRITE, TASK_READ, TASK_WRITE
 from app.db.session import get_db
@@ -91,6 +91,12 @@ class TelegramUserAuthVerifyIn(BaseModel):
     session_id: str = Field(..., min_length=4, max_length=64)
     code: str = Field(default="", max_length=32)
     password: str = Field(default="", max_length=256)
+
+
+class TelegramUserResolveChatIn(BaseModel):
+    chat_ref: str = Field(..., min_length=2, max_length=256)
+    auto_join: bool = True
+    add_to_monitor: bool = True
 
 
 class TelegramUserScanRecentIn(BaseModel):
@@ -495,6 +501,21 @@ def get_tg_user_dialogs(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     return {"items": telegram_user_monitor.list_user_dialogs(db, limit=limit)}
+
+
+@router.post("/user-monitor/resolve-chat", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
+def resolve_tg_user_monitor_chat_api(
+    request: Request,
+    payload: TelegramUserResolveChatIn,
+    current: CurrentUser = Depends(get_current_user_scoped),
+) -> dict[str, Any]:
+    return telegram_user_monitor.resolve_and_add_user_monitor_chat(
+        payload.chat_ref,
+        auto_join=payload.auto_join,
+        add_to_monitor=payload.add_to_monitor,
+        actor_user_id=current.user.id,
+        ip=get_client_ip(request),
+    )
 
 
 @router.post("/user-monitor/scan-recent", dependencies=[Depends(require_permissions(TASK_WRITE))])

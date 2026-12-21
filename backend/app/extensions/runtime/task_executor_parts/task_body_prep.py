@@ -7,6 +7,9 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
+from app.services import drama_autosource_ephemeral as ephemeral
+from app.services.drama_run_policy import drama_runner, pending_trial
+
 from sqlalchemy import select
 
 from app.extensions.runtime.drama_executor import evaluate_drama_schedule_skip_reason
@@ -18,11 +21,20 @@ from app.extensions.runtime.task_executor_parts.history_and_state import (
     _normalize_transferred_history,
     _plugin_meta_value,
 )
+from app.extensions.runtime.drama_orchestrator.multi_version import drama_destination_options
 from app.models.task import Task
 from app.models.task_execution import TaskExecution
+from app.services.drama_cross_progress import active_account
 from app.services.system_settings import get_save_rule_runtime_config
 
 logger = logging.getLogger(__name__)
+
+
+def _library_accounts(task, extra, data):
+    if active_account(task):
+        return [data.get("account_name")]
+    names = extra.get("preferred_accounts")
+    return [name.strip() for name in names if isinstance(name, str) and name.strip()] if isinstance(names, list) else []
 
 
 def _te_mod():
@@ -32,6 +44,29 @@ def _te_mod():
 
 
 class TaskBodyPrepMixin:
+    def _check_initial_catchup_pending(self, task: Task, task_data: dict[str, Any]) -> bool:
+        task_id_val = int(getattr(task, "id", 0) or 0)
+        if task_id_val <= 0:
+            return False
+        has_prior_success = self._read_with_session(
+            lambda db: db.scalar(
+                select(TaskExecution.id)
+                .where(TaskExecution.task_id == task_id_val, TaskExecution.status == "success")
+                .limit(1)
+            )
+            is not None
+        )
+        return not bool(has_prior_success)
+
+    def _prepare_auto_runweek(self, task: Task, task_data: dict, now: datetime) -> None:
+        from app.services.drama_share_queue_policy import auto_runweek_bypass, last_finished_start
+
+        task_data["initial_catchup_pending"] = self._check_initial_catchup_pending(task, task_data)
+        cfg = task_data["extra"].get("auto_search")
+        if isinstance(cfg, dict) and cfg.get("last_switch_diff"):
+            task_data["last_non_skipped_at"] = self._read_with_session(lambda db: last_finished_start(db, task.id))
+        task_data["auto_runweek_reason"] = auto_runweek_bypass(task_data, now)
+
     def _prepare_task_data_and_rules(
         self,
         *,
@@ -64,6 +99,9 @@ class TaskBodyPrepMixin:
             task_data["skip_transferred_history_enabled"] = bool(save_rule_config.get("enable_skip_transferred_history") or False)
         except Exception:
             task_data["skip_transferred_history_enabled"] = False
+        if ephemeral.is_linkless_autosource(task, task_data.get("extra")):
+            task_data["_source_refs"] = ephemeral.prior_refs(task_data.get("transferred_history"))
+            task_data.update(shareurl="", shareurls=[], startfid=None, _linkless=True)
         task_data["transferred_history"] = _normalize_transferred_history(task_data.get("transferred_history"))
 
         # 同步监控整理的全局综艺集号与加更/衍生版策略（支持单任务 extra 覆写）及单任务自定义命名模板方案（v2.60.1）
@@ -137,6 +175,8 @@ class TaskBodyPrepMixin:
                             parsed_tp = json.loads(raw_tp)
                             if isinstance(parsed_tp, dict):
                                 genres_val = parsed_tp.get("genres")
+                                if mt_q == "tv" and task_data["auto_season_subdir"]:
+                                    task_data["tmdb_tv_seasons"] = parsed_tp.get("seasons") or parsed_tp.get("seasons_full")
                                 raw_t = parsed_tp.get("name") if mt_q == "tv" else parsed_tp.get("title")
                                 if raw_t and str(raw_t).strip():
                                     series_title = str(raw_t).strip()
@@ -153,15 +193,11 @@ class TaskBodyPrepMixin:
             logger.debug("task_executor preload tmdb/quality inputs skipped: %s", preload_exc)
 
         # F-078 + v2.40.0: 收集目标媒体库（含任务多账号优先级全部账号）已入库的集/期签名，避免换盘/重命名后重复转存
-        if extra_cfg.get("dedup_library_episodes", True) is not False:
+        if not task_data["allow_multi_version_coexist"] and extra_cfg.get("dedup_library_episodes", True) is not False:
             try:
                 from app.services.library_episode_dedup import collect_library_existing_episodes
 
-                pref_accs = [
-                    str(x or "").strip()
-                    for x in (extra_cfg.get("preferred_accounts") if isinstance(extra_cfg.get("preferred_accounts"), list) else [])
-                    if str(x or "").strip()
-                ]
+                pref_accs = _library_accounts(task, extra_cfg, task_data)
                 task_data["library_existing_episodes"] = self._read_with_session(
                     lambda db: collect_library_existing_episodes(
                         db,
@@ -181,6 +217,14 @@ class TaskBodyPrepMixin:
         else:
             task_data["library_existing_episodes"] = set()
 
+        if active_account(task):
+            from app.services.drama_cross_progress import covered_pairs
+
+            allow = task_data["allow_multi_version_coexist"] or extra_cfg.get("manual_full_upgrade")
+            task_data["_cross_drive_pairs"] = self._read_with_session(
+                lambda db: covered_pairs(db, task, allow_current_upgrade=allow)
+            )
+            task_data["transferred_history"] = []
         return task_data, extra_cfg, preloaded_quality_policy, preloaded_tmdb_genres
 
     def _prepare_task_tmdb_and_ownership(
@@ -197,21 +241,17 @@ class TaskBodyPrepMixin:
         persist_execution: bool,
         keep_runtime_tree: bool,
         quality_now_utc: datetime, force_bypass_quality_wait: bool = False, bypass_runweek: bool = False,
+        manual_trigger: bool = False,
     ) -> tuple[bool, TaskExecution | None]:
+        task_data["library_existing_episodes_detailed"] = {}
         try:
             from app.services.drama_quality_policy import normalize_quality_state, resolve_effective_quality_policy
             from app.services.system_settings import get_drama_quality_policy
 
-            g_quality_policy = (
-                preloaded_quality_policy
-                if preloaded_quality_policy is not None
-                else self._read_with_session(get_drama_quality_policy)
-            )
-            tmdb_genres_for_quality = preloaded_tmdb_genres
+            g_quality_policy = (preloaded_quality_policy if preloaded_quality_policy is not None
+                                else self._read_with_session(get_drama_quality_policy))
             eff_quality_policy = resolve_effective_quality_policy(
-                g_quality_policy,
-                task_or_data=task_data,
-                tmdb_genres=tmdb_genres_for_quality,
+                g_quality_policy, task_or_data=task_data, tmdb_genres=preloaded_tmdb_genres,
             )
             task_data["task_id"] = int(getattr(task, "id", 0) or 0)
             task_data["effective_quality_policy"] = eff_quality_policy
@@ -224,13 +264,13 @@ class TaskBodyPrepMixin:
             # v2.59.0 Stage 2: 洗版模式下装载带画质与体积元数据的库内集数索引（零额外外网调用）
             if (
                 extra_cfg.get("dedup_library_episodes", True) is not False
-                and eff_quality_policy.enabled
+                and not task_data.get("allow_multi_version_coexist") and eff_quality_policy.enabled
                 and eff_quality_policy.mode in ("upgrade", "wait_then_upgrade")
             ):
                 try:
                     from app.services.library_episode_dedup import collect_library_existing_episodes_detailed
 
-                    pref_accs_q = [str(x or "").strip() for x in (extra_cfg.get("preferred_accounts") if isinstance(extra_cfg.get("preferred_accounts"), list) else []) if str(x or "").strip()]
+                    pref_accs_q = _library_accounts(task, extra_cfg, task_data)
                     task_data["library_existing_episodes_detailed"] = self._read_with_session(
                         lambda db: collect_library_existing_episodes_detailed(
                             db, account_name=task_data.get("account_name"), account_names=pref_accs_q or None,
@@ -240,14 +280,10 @@ class TaskBodyPrepMixin:
                     )
                 except Exception as det_exc:
                     logger.debug("task_executor collect library_existing_episodes_detailed failed: %s", det_exc)
-                    task_data["library_existing_episodes_detailed"] = {}
-            else:
-                task_data["library_existing_episodes_detailed"] = {}
         except Exception as qp_exc:
             logger.debug("task_executor load drama_quality_policy failed: %s", qp_exc)
             task_data["effective_quality_policy"] = None
             task_data["quality_state"] = {}
-            task_data["library_existing_episodes_detailed"] = {}
             task_data["force_bypass_quality_wait"], task_data["bypass_runweek"] = bool(force_bypass_quality_wait), bool(bypass_runweek)
             task_data["manual_full_upgrade"] = False
 
@@ -259,6 +295,8 @@ class TaskBodyPrepMixin:
             task_data["tmdb_configured"] = False
             task_data["tmdb_update_weekdays"] = []
             task_data["tmdb_episode_weekdays"] = []
+            if runweek_mode == "auto" or not task_data.get("runweek"):
+                self._prepare_auto_runweek(task, task_data, quality_now_utc)
             if runweek_mode == "auto" and tmdb_id > 0 and tmdb_media_type == "tv":
                 try:
                     from app.services.tmdb_cache import get_tmdb_detail_cached
@@ -269,7 +307,11 @@ class TaskBodyPrepMixin:
                     task_data["tmdb_configured"] = bool(configured)
                     task_data["tmdb_update_weekdays"] = update_weekdays or []
                     task_data["tmdb_episode_weekdays"] = episode_weekdays or []
-                except Exception:
+                    if isinstance(_detail, dict):
+                        task_data["_schedule_detail"] = _detail
+                        task_data["tmdb_next_air_date"] = getattr(_row, "next_episode_air_date", None)
+                except Exception as exc:
+                    logger.debug("task_executor tmdb weekday precheck failed: %s", exc)
                     task_data["tmdb_configured"] = False
                     task_data["tmdb_update_weekdays"] = []
                     task_data["tmdb_episode_weekdays"] = []
@@ -324,7 +366,7 @@ class TaskBodyPrepMixin:
                         if fresh_title and str(fresh_title).strip():
                             task_data["tmdb_series_title"] = str(fresh_title).strip()
                         if tmdb_media_type == "tv":
-                            raw_seasons = detail.get("seasons")
+                            raw_seasons = detail.get("seasons") or task_data.get("tmdb_tv_seasons")
                             task_data["tmdb_tv_seasons"] = raw_seasons if isinstance(raw_seasons, list) else None
                             raw_seasons_full = detail.get("seasons_full")
                             task_data["tmdb_tv_seasons_full"] = raw_seasons_full if isinstance(raw_seasons_full, list) else None
@@ -338,28 +380,31 @@ class TaskBodyPrepMixin:
                     task_data.setdefault("tmdb_series_title", None)
             else:
                 task_data.setdefault("tmdb_series_title", None)
+        if drama_runner(extra_cfg).selected or (pending_trial(extra_cfg) and not ephemeral.is_linkless_autosource(task, extra_cfg)):
+            task_data["shareurls"] = [task.shareurl]
+            task_data["_autoupdate_searched_in_prep"] = True
+            if init_account_for_task:
+                account_manager.init_for_tasks([task_data])
+            return False, None
         dyn_refreshed, dyn_early = self._prepare_dynamic_search_gate(
             task=task, task_data=task_data, extra_cfg=extra_cfg,
             preloaded_quality_policy=preloaded_quality_policy, log=log,
             persist_execution=persist_execution, quality_now_utc=quality_now_utc,
+            manual=bool(manual_trigger),
         )
         if dyn_early is not None:
             return bool(dyn_refreshed), dyn_early
 
         zero_link_backfilled, early_execution = self._prepare_zero_link_drama_backfill(
-            task=task,
-            task_data=task_data,
-            log=log,
-            persist_execution=persist_execution,
+            task=task, task_data=task_data, log=log, persist_execution=persist_execution,
         )
+        if zero_link_backfilled:
+            task_data["_autoupdate_searched_in_prep"] = True
         if early_execution is not None:
             return bool(zero_link_backfilled), early_execution
 
         if init_account_for_task or zero_link_backfilled or dyn_refreshed:
             account_manager.init_for_tasks([task_data])
-        default_adapter = account_manager.get_default_adapter()
-        if str(getattr(task, "task_type", "") or "") == "drama":
-            self._apply_ingest_ownership_to_task_data(task_data)
         return bool(zero_link_backfilled or dyn_refreshed), None
 
     def _prepare_dynamic_search_gate(
@@ -372,11 +417,15 @@ class TaskBodyPrepMixin:
         log: ExecutionLog,
         persist_execution: bool,
         quality_now_utc: datetime,
+        manual: bool = False,
     ) -> tuple[bool, TaskExecution | None]:
         """v3.3.1 WP-D (INV-53): dynamic_search_each_run 前置门控（0 请求早退 / 动态搜源后同步账号与所有权）。"""
         is_drama_task = str(task_data.get("task_type") or "drama").strip().lower() in ("drama", "generic", "")
         task_id = int(getattr(task, "id", 0) or 0)
-        if not is_drama_task or task_id <= 0 or not bool(extra_cfg.get("dynamic_search_each_run")):
+        linkless = ephemeral.is_linkless_autosource(task, extra_cfg)
+        if drama_runner(extra_cfg).selected or (pending_trial(extra_cfg) and not linkless) or "selected_fids" in (task_data.get("extra") or {}):
+            return False, None
+        if not is_drama_task or task_id <= 0 or not (linkless or extra_cfg.get("dynamic_search_each_run")):
             return False, None
 
         from app.services import drama_share_autoupdate
@@ -395,7 +444,7 @@ class TaskBodyPrepMixin:
                 status="skipped",
                 started_at=log.started_at,
                 finished_at=finished_at,
-                message=f"阶段=dynamic_search_gate：{reason_msg}",
+                message=f"动态搜源检查：{reason_msg}",
                 stage="dynamic_search_gate",
                 run_log=log.render(),
                 adapter_snapshot=json.dumps({}, ensure_ascii=False),
@@ -406,6 +455,15 @@ class TaskBodyPrepMixin:
             else:
                 self._persist_execution_detached(ex)
             return ex
+
+        if linkless:
+            log.set_stage("dynamic_search_gate")
+            if pending_trial(extra_cfg):
+                return False, _make_skipped("上次转存尚待核对")
+            reason = ephemeral.prepare(self, task, task_data, now_utc, manual=manual)
+            if reason:
+                return False, _make_skipped(ephemeral.skip_message(reason))
+            return True, None
 
         def _check_gate(db: Session) -> tuple[bool, str, bool, bool]:
             db_task = db.get(Task, task_id)
@@ -421,7 +479,7 @@ class TaskBodyPrepMixin:
             return should_skip, caught_reason, is_soft_probe, needs_q
 
         should_skip, caught_reason, is_soft_probe, needs_q = self._read_with_session(_check_gate)
-        if should_skip and not needs_q:
+        if should_skip and not needs_q and not task_data.get("auto_runweek_reason"):
             return False, _make_skipped(f"已追平进度且画质达标（{caught_reason}），0 次外网请求快速跳过")
 
         log.set_stage("dynamic_search_gate")
@@ -439,21 +497,31 @@ class TaskBodyPrepMixin:
             return {
                 **(res or {}),
                 "db_shareurl": str(getattr(db_task, "shareurl", "") or "").strip(),
+                "db_shareurl_list_json": db_task.shareurl_list_json,
+                "db_shareurl_ban": db_task.shareurl_ban,
                 "db_account_name": getattr(db_task, "account_name", None),
                 "db_savepath": str(getattr(db_task, "savepath", "") or "").strip(),
                 "db_extra_json": getattr(db_task, "extra_json", None),
             }
 
         res = self._write_with_session(_run_search_tx) or {}
+        task_data["_autoupdate_searched_in_prep"] = True
         if res.get("magnet_fallback_submitted"):
             mf = res.get("magnet_fallback") or {}
             return False, _make_skipped(f"已提交 115 磁力离线兜底（{mf.get('savepath') or '/云下载'}），等待离线完成后自动整理入库")
 
         new_url = str(res.get("new_shareurl") or res.get("db_shareurl") or "").strip()
         if new_url:
-            task_data["shareurl"] = new_url
-            task_data["shareurls"] = [new_url]
-            task.shareurl = new_url
+            from app.services.task_share_links import load_share_links
+
+            changed_url = new_url != str(task_data.get("shareurl") or task.shareurl or "").strip()
+            task_data["shareurl"] = task.shareurl = new_url
+            if "db_shareurl_list_json" in res:
+                task.shareurl_list_json = res["db_shareurl_list_json"]
+                task.shareurl_ban = res["db_shareurl_ban"]
+                task_data["shareurls"] = [item["url"] for item in load_share_links(task)]
+            if res.get("updated"):
+                task_data["startfid"] = task.startfid = None
             if res.get("db_account_name"):
                 task_data["account_name"] = res["db_account_name"]
                 task.account_name = res["db_account_name"]
@@ -466,15 +534,62 @@ class TaskBodyPrepMixin:
                     parsed = json.loads(res["db_extra_json"])
                     if isinstance(parsed, dict):
                         task_data["extra"] = {**(task_data.get("extra") or {}), **parsed}
+                        task_data.update(drama_destination_options(task_data["extra"]))
                 except ValueError:
                     logger.debug("dynamic_search_gate parse extra_json skipped")
-            log.line(f"OK: 动态搜源就绪，绑定分享链接 {new_url}")
+            if changed_url:
+                log.line("OK: 动态搜源就绪，已绑定新的分享链接")
             return True, None
 
         return False, _make_skipped(f"动态搜源暂未命中可用链接（{res.get('reason') or 'no_candidates'}）")
 
+    def _prepare_runtime_destination(self, task, task_data, log, name, drive, original_path, original_meta):
+        from app.services.savepath_reanchor import compute_reanchored_savepath, find_account_managed_root
+
+        task_data.update(account_name=name, savepath=original_path, drive_type=drive,
+                         _runtime_account_name=name, _runtime_drive_type=drive)
+        task_data.pop("_runtime_account_id", None)
+        task_data.pop("_direct_library_verified", None)
+        task_data.pop("_savepath_fallback_reason", None)
+        if isinstance(original_meta, dict) and not original_meta.get("user_customized"):
+            mode = original_meta.get("mode") or "transfer"
+            root, _ = self._read_with_session(lambda db: find_account_managed_root(
+                db, account_name=name, drive_type=drive, mode=mode, strict_account=True,
+            ))
+            path, meta, _ = compute_reanchored_savepath(
+                current_savepath=original_path, savepath_auto=original_meta, target_drive_type=drive, target_root=root,
+            )
+            task_data["savepath"] = path
+            task_data["extra"] = {**task_data["extra"], "savepath_auto": meta}
+        self._apply_direct_library_savepath_gate(task=task, task_data=task_data, log=log)
+        self._apply_ingest_ownership_to_task_data(task_data)
+
+    def _apply_direct_library_savepath_gate(
+        self,
+        *,
+        task: Task,
+        task_data: dict[str, Any],
+        log: ExecutionLog,
+    ) -> None:
+        """Phase 5-2: 直达媒体库执行前二次把关（不满足 TMDB/分类/目录校验时安全回退转存目录，不改用户偏好）。"""
+        try:
+            from app.services.drama_savepath_policy import evaluate_direct_library_execution_gate
+
+            gate = self._read_with_session(
+                lambda db: evaluate_direct_library_execution_gate(db, task=task, task_data=task_data)
+            )
+            if gate.get("fell_back") and gate.get("savepath"):
+                log.line(f"提示：{gate.get('reason') or '未满足直达媒体库条件，已安全回退转存目录'} -> {gate['savepath']}")
+            elif gate.get("checked") and gate.get("allowed_direct"):
+                task_data["_direct_library_verified"] = True
+        except Exception as gate_exc:
+            logger.debug("task_executor direct_library_savepath_gate skipped: %s", gate_exc)
+
     def _apply_ingest_ownership_to_task_data(self, task_data: dict[str, Any]) -> None:
         """v2.66.0: IngestOwnership 裁定——追剧目录落入活跃监控源时将重命名/刷库/通知权移交监控整理。"""
+        task_data["_ingest_owner_account"] = task_data.get("account_name")
+        for key in ("_ingest_owner", "_ingest_handoff_rename", "_ingest_handoff_media_refresh", "_ingest_handoff_notify"):
+            task_data.pop(key, None)
         try:
             from app.services.ingest_ownership import resolve_ingest_ownership
 
@@ -491,6 +606,39 @@ class TaskBodyPrepMixin:
             task_data["_ingest_handoff_notify"] = bool(ownership.handoff_notify)
         except Exception as own_exc:
             logger.debug("task_executor resolve_ingest_ownership skipped: %s", own_exc)
+
+    def _account_failure_message(self, data, last_error):
+        from app.core.net_safety import scrub_sensitive_text
+        from app.extensions.runtime.adapter_registry import AdapterRegistry
+        from app.models.drive_account import DriveAccount
+        from app.services.account_selector import drive_mismatch_message, is_in_cooldown
+        from app.services.drive_account_roles import get_account_role, is_non_ingest_role
+        from sqlalchemy import select
+
+        name = str(data.get("account_name") or "").strip()
+        drive = AdapterRegistry.detect_drive_type(data.get("shareurl") or "")
+
+        def inspect_accounts(db):
+            selected = db.scalar(select(DriveAccount.drive_type).where(DriveAccount.name == name)) if name else None
+            target = drive or selected or data.get("drive_type")
+            rows = db.scalars(select(DriveAccount).where(DriveAccount.drive_type == target, DriveAccount.enabled.is_(True)))
+            return selected, [row.name for row in rows if not is_non_ingest_role(get_account_role(row))]
+
+        selected, accounts = self._read_with_session(inspect_accounts)
+        if message := drive_mismatch_message(name, selected, drive):
+            return message
+        target = drive or selected or data.get("drive_type")
+        label = AdapterRegistry.get_drive_type_meta(target).get("drive_name") if target else "该网盘"
+        if not accounts:
+            return f"{label}暂无启用的入库账号，请先添加或启用匹配的账号。"
+        if all(is_in_cooldown(n) for n in accounts):
+            return f"{label}的入库账号正在冷却，请稍后重试。"
+        if data.get("_cold_login_limited"):
+            return f"{label}连续登录失败，已暂停尝试其他账号。请稍后重试或手动指定其他账号。"
+        if not last_error:
+            return f"{label}暂无健康的入库账号，请检查账号状态或稍后重试。"
+        detail = f"（{scrub_sensitive_text(str(last_error))}）"
+        return f"{label}账号登录已失效或登录失败，请检查网络并重新登录。{detail}"
 
     def _prepare_plugins_and_adapter(
         self,
@@ -536,7 +684,7 @@ class TaskBodyPrepMixin:
             task_list = PluginHookRunner.task_before(plugins, [task_data], default_adapter, emit_line=log.line)
             task_data = task_list[0] if task_list else task_data
         adapter = account_manager.get_adapter_for_task(task_data)
-        if adapter is None and external_manager:
+        if adapter is None and external_manager and not getattr(account_manager, "account_generations", None):
             try:
                 fallback_manager = self._read_with_session(lambda db: _te_mod().DatabaseAccountManager(db))
                 fallback_manager.init_for_tasks([task_data])
@@ -544,14 +692,19 @@ class TaskBodyPrepMixin:
                 adapter = account_manager.get_adapter_for_task(task_data)
             except Exception:
                 adapter = None
+        if "selected_fids" in (task_data.get("extra") or {}) and task.account_name:
+            if getattr(adapter, "account_name", None) != task.account_name:
+                adapter = None
         started_at = datetime.now(timezone.utc).replace(tzinfo=None)
         task_id = int(getattr(task, "id", 0) or 0)
         snapshot_row_id: int | None = None
 
-        if adapter is None:
+        from .cross_drive_runner import can_try
+
+        if adapter is None and not task_data.get("_linkless") and not can_try(task, task_data, persist_execution):
             init_err_fn = getattr(account_manager, "get_last_init_error", None)
             last_err = init_err_fn(task_data) if callable(init_err_fn) else None
-            fail_msg = f"没有可用的驱动账号（{last_err}）" if last_err else "没有可用的驱动账号"
+            fail_msg = self._account_failure_message(task_data, last_err)
             log.set_stage("select_account")
             log.section("验证账户")
             log.line(f"FAIL: {fail_msg}")

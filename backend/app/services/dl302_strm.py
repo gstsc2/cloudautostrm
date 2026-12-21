@@ -22,9 +22,11 @@ from fastapi import Request
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.path_utils import ensure_world_readable_dir
 from app.core.settings import settings
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
+from app.services.lsdir_engine.cache_versions import descendants, real_path
 from app.models.strm_sync_state import StrmSyncState
 from app.services.dl302_settings import (
     DL302_SUPPORTED_DRIVE_TYPES,
@@ -34,6 +36,11 @@ from app.services.dl302_settings import (
     inspect_dl302_account_capability,
     load_dl302_config,
     update_dl302_setting,
+)
+from app.services.dl302_strm_parts import rebuild_journal
+from app.services.dl302_strm_parts.rebuild_journal import (
+    _ADDED_DURING_FULL_REBUILD, _DELETED_DURING_FULL_REBUILD,
+    is_full_strm_rebuild_active, record_strm_added_during_full_rebuild, record_strm_deleted_during_full_rebuild,
 )
 from app.services.openlist_drive_plugin import active_strm_drive_types, collect_openlist_protected_account_names
 
@@ -60,7 +67,7 @@ _DL2_DRIVE_TYPE_ROUTE_MAP = {
     "aliyun": "/dl2/aliyun",
     "quark": "/dl2/quark",
     "uc": "/dl2/uc",
-    "guangya": "/dl2/guangya", "openlist": "/dl2/openlist",
+    "guangya": "/dl2/guangya", "openlist": "/dl2/openlist", "xunlei": "/dl2/xunlei", "baidu": "/dl2/baidu",
 }
 
 # STAGING-B2 单一真相源：仅认本系统直链引擎生成的 /dl2/<drive>/ 与历史 /dl/<drive>/ 路由归属，
@@ -122,7 +129,7 @@ def _drive_route_for(
     dl2_drives: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> str | None:
     """返回驱动对应的 STRM 路由段；已启用自研 /dl2/ 的网盘（189/115/139/123/aliyun）走自研 /dl2/<drive>。"""
-    key = str(drive_type or "").strip()
+    key = str(drive_type or "").strip().lower()
     effective_dl2 = _effective_dl2_strm_drives(dl2_drives)
     if key == "openlist" or (key in effective_dl2 and key in _DL2_DRIVE_TYPE_ROUTE_MAP):
         return _DL2_DRIVE_TYPE_ROUTE_MAP[key]
@@ -134,6 +141,7 @@ _MAX_COMPONENT_UTF8_BYTES = 240
 _CONFIG_REBUILD_LOCK = threading.Lock()
 _CONFIG_REBUILD_RUNNING = False
 _CONFIG_REBUILD_PENDING = False
+_CONFIG_PENDING_PRUNE = True
 
 
 _SIDECAR_MULTI_SUFFIX_RE = re.compile(
@@ -247,28 +255,34 @@ def schedule_async_strm_rebuild(
     *,
     trigger: str = "config_update",
     persist_prefix_if_empty: bool = True,
+    prune_orphans: bool = True,
 ) -> bool:
     """v2.46.1: 配置变更后异步单飞合并触发 STRM 重建，避免阻塞 PATCH /api/dl302/config 几十秒。"""
-    global _CONFIG_REBUILD_RUNNING, _CONFIG_REBUILD_PENDING
+    global _CONFIG_REBUILD_RUNNING, _CONFIG_REBUILD_PENDING, _CONFIG_PENDING_PRUNE
     with _CONFIG_REBUILD_LOCK:
         if _CONFIG_REBUILD_RUNNING:
+            _CONFIG_PENDING_PRUNE = _CONFIG_PENDING_PRUNE and prune_orphans
             _CONFIG_REBUILD_PENDING = True
             return False
         _CONFIG_REBUILD_RUNNING = True
+        _CONFIG_PENDING_PRUNE = bool(prune_orphans)
         _CONFIG_REBUILD_PENDING = False
 
     def _run_loop() -> None:
-        global _CONFIG_REBUILD_RUNNING, _CONFIG_REBUILD_PENDING
+        global _CONFIG_REBUILD_RUNNING, _CONFIG_REBUILD_PENDING, _CONFIG_PENDING_PRUNE
         from app.db.session import SessionLocal
 
         while True:
+            with _CONFIG_REBUILD_LOCK:
+                allow_prune = _CONFIG_PENDING_PRUNE
+                _CONFIG_REBUILD_PENDING = False
             try:
                 with SessionLocal() as bg_db:
                     res = rebuild_dl302_strm(
                         bg_db,
                         request=None,
                         trigger=trigger,
-                        persist_prefix_if_empty=persist_prefix_if_empty,
+                        persist_prefix_if_empty=persist_prefix_if_empty, prune_orphans=allow_prune,
                     )
                     bg_db.commit()
                     if not bool(res.get("ok")):
@@ -277,7 +291,7 @@ def schedule_async_strm_rebuild(
                             _queue_pending_rebuild_after_sync(
                                 rk,
                                 trigger=trigger,
-                                persist_prefix_if_empty=persist_prefix_if_empty,
+                                persist_prefix_if_empty=persist_prefix_if_empty, prune_orphans=allow_prune,
                             )
                         logger.warning("async dl302 strm rebuild skipped trigger=%s msg=%s", trigger, res.get("message"))
             except Exception:
@@ -313,7 +327,8 @@ class StrmSource(tuple):
         return bool(self[2])
 
 
-def load_effective_strm_config(db: Session, *, mode: str | None = None, create_if_missing: bool = True) -> dict[str, Any]:
+def load_effective_strm_config(db: Session, *, mode: str | None = None, create_if_missing: bool = False) -> dict[str, Any]:
+    """默认只读，避免扫描预检在外层会话隐式创建设置并持有写锁。"""
     item = get_or_create_dl302_setting(db) if create_if_missing else get_dl302_setting_readonly(db)
     config = load_dl302_config(item)
     if mode in {"auto", "independent"}:
@@ -322,7 +337,7 @@ def load_effective_strm_config(db: Session, *, mode: str | None = None, create_i
 
 
 def ensure_strm_prefix_url(db: Session, request: Request | None = None, *, persist_if_empty: bool = True) -> str | None:
-    item = get_or_create_dl302_setting(db) if persist_if_empty else get_dl302_setting_readonly(db)
+    item = get_dl302_setting_readonly(db)
     config = load_dl302_config(item)
     prefix = str(config.get("strm_prefix_url") or "").strip() or None
     if prefix or not persist_if_empty or request is None:
@@ -330,8 +345,29 @@ def ensure_strm_prefix_url(db: Session, request: Request | None = None, *, persi
     derived = derive_request_prefix_url(request)
     if not derived:
         return None
-    update_dl302_setting(db, payload={"strm_prefix_url": derived})
-    db.flush()
+    # 前缀持久化不能占用流式清单写入所需的 SQLite 写锁，也不能提交调用方的其他修改。
+    from app.db.session import is_lock_error, with_db_retry
+
+    try:
+        with Session(bind=db.get_bind()) as short_db:
+            def initialize():
+                current = get_dl302_setting_readonly(short_db)
+                existing = str(load_dl302_config(current).get("strm_prefix_url") or "").strip()
+                if not existing:
+                    update_dl302_setting(short_db, payload={"strm_prefix_url": derived})
+                short_db.commit()
+                return existing or derived
+
+            derived = with_db_retry(short_db, initialize, attempts=5, base_delay=0.05,
+                                    module="dl302_strm", action="init_prefix")
+        if item is not None:
+            db.expire(item, ["config_kv"])
+    except Exception as exc:
+        if not is_lock_error(exc):
+            raise
+        # 外层会话已持有未提交的 SQLite 写锁（如首次自动建表 flush）：复用外层会话避免双会话自锁。
+        update_dl302_setting(db, payload={"strm_prefix_url": derived})
+        db.flush()
     return derived
 
 
@@ -346,19 +382,22 @@ def derive_request_prefix_url(request: Request | None) -> str | None:
 
 
 def account_supports_strm_302(account: DriveAccount) -> tuple[bool, str | None]:
-    """BUG-036: 判断账号是否具备生成可用 302 STRM 的完整凭据（夸克/UC 缺网页 Cookie 不可参与）。"""
+    """BUG-036: 判断账号是否具备生成可用 302/代理 STRM 的完整凭据（夸克/UC 缺网页 Cookie 不可参与）。"""
     cap = inspect_dl302_account_capability(account)
-    return bool(cap.get("supports_302")), (str(cap.get("unsupported_reason")) if cap.get("unsupported_reason") else None)
+    return (True, None) if str(getattr(account, "drive_type", "") or "").strip().lower() in ("xunlei", "baidu") else (bool(cap.get("supports_302")), (str(cap.get("unsupported_reason")) if cap.get("unsupported_reason") else None))
 
 
+def _strm_active_drive_types(db: Session) -> tuple[str, ...]:
+    sel = _effective_dl2_strm_drives(load_dl302_config(row).get("dl2_strm_drives") if (row := get_dl302_setting_readonly(db)) is not None else None)
+    return active_strm_drive_types(tuple(DL302_SUPPORTED_DRIVE_TYPES) + ("123pan", "aliyun") + tuple(d for d in ("xunlei", "baidu") if d in sel), db)
 def _list_active_dl302_accounts(db: Session) -> list[DriveAccount]:
-    strm_drive_types = active_strm_drive_types(tuple(DL302_SUPPORTED_DRIVE_TYPES) + ("123pan", "aliyun"), db)
+    strm_drive_types = _strm_active_drive_types(db)
     rows = (
         db.execute(
             select(DriveAccount).where(
                 DriveAccount.enabled.is_(True),
                 DriveAccount.runtime_status == "active",
-                DriveAccount.drive_type.in_(strm_drive_types),
+                func.lower(func.trim(DriveAccount.drive_type)).in_(strm_drive_types),
             )
         )
         .scalars()
@@ -478,6 +517,8 @@ def iter_cached_media_entries_with_size_batched(
     max_items: int | None = None,
 ):
     """v2.50.0 (B-01/M-04): PB 级大库游标分页流式读取媒体缓存，投影 (id, full_path, fid, pick_code, size) 五列。"""
+    from app.services.library_episode_dedup_targets import load_sync_fake_exts, strip_sync_fake_ext
+    rules = load_sync_fake_exts(db, [account_id]).get(account_id, ()) if allowed_exts != _CAS_EXTS else ()
     base = _normalize_posix_dir(media_base_path)
     eff_batch = max(200, min(20000, int(batch_size or _STREAM_MEDIA_BATCH_SIZE)))
     since_naive = None
@@ -488,7 +529,7 @@ def iter_cached_media_entries_with_size_batched(
     while True:
         stmt = select(
             DriveAccountLsdirCache.id,
-            DriveAccountLsdirCache.full_path,
+            real_path().label("full_path"),
             DriveAccountLsdirCache.fid,
             DriveAccountLsdirCache.pick_code,
             DriveAccountLsdirCache.size,
@@ -498,11 +539,7 @@ def iter_cached_media_entries_with_size_batched(
             DriveAccountLsdirCache.id > last_id,
         )
         if base != "/":
-            escaped_base = base.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            stmt = stmt.where(
-                (DriveAccountLsdirCache.full_path == base)
-                | (DriveAccountLsdirCache.full_path.like(f"{escaped_base}/%", escape="\\"))
-            )
+            stmt = stmt.where((real_path() == base) | descendants(base))
         if since_naive is not None:
             stmt = stmt.where(DriveAccountLsdirCache.scanned_at >= since_naive)
         stmt = stmt.order_by(DriveAccountLsdirCache.id.asc()).limit(eff_batch)
@@ -512,14 +549,9 @@ def iter_cached_media_entries_with_size_batched(
         for row_id, full_path, fid_val, pick_code_val, size_val in rows:
             last_id = int(row_id or 0)
             fp = str(full_path or "")
-            if not _is_allowed_media_file_path(fp, allowed_exts):
+            if not _is_allowed_media_file_path(strip_sync_fake_ext(fp, rules, _VIDEO_EXTS) if rules else fp, allowed_exts):
                 continue
-            yield (
-                fp,
-                str(fid_val or "").strip(),
-                str(pick_code_val or "").strip(),
-                max(0, int(size_val or 0)),
-            )
+            yield fp, str(fid_val or "").strip(), str(pick_code_val or "").strip(), max(0, int(size_val or 0))
             yielded += 1
             if max_items is not None and yielded >= max_items:
                 return
@@ -562,13 +594,8 @@ def iter_cached_media_items_batched(
 ):
     """PB 级大库游标分页流式读取媒体缓存路径（向后兼容包装）。"""
     for fp, _fid, _pc in iter_cached_media_entries_batched(
-        db,
-        account_id,
-        media_base_path,
-        allowed_exts=allowed_exts,
-        since=since,
-        batch_size=batch_size,
-        max_items=max_items,
+        db, account_id, media_base_path, allowed_exts=allowed_exts,
+        since=since, batch_size=batch_size, max_items=max_items,
     ):
         yield fp
 
@@ -587,19 +614,13 @@ def list_cached_media_items(
         DriveAccountLsdirCache.is_dir.is_(False),
     )
     if base != "/":
-        from app.services.drive_account_lsdir_cache import _escape_like
-
-        esc_base = _escape_like(base)
-        stmt = stmt.where(
-            (DriveAccountLsdirCache.full_path == base)
-            | (DriveAccountLsdirCache.full_path.like(f"{esc_base}/%", escape="\\"))
-        )
+        stmt = stmt.where((real_path() == base) | descendants(base))
     if since is not None:
         since_naive = since.astimezone(timezone.utc).replace(tzinfo=None) if since.tzinfo else since
         stmt = stmt.where(DriveAccountLsdirCache.scanned_at >= since_naive)
-    stmt = stmt.order_by(DriveAccountLsdirCache.full_path.asc())
+    stmt = stmt.order_by(real_path().asc())
     rows = db.execute(stmt).scalars().all()
-    return [row for row in rows if _is_allowed_media_file_path(str(getattr(row, "full_path", "") or ""), allowed_exts)]
+    return [row for row in rows if _is_allowed_media_file_path(row.full_path_overflow or row.full_path, allowed_exts)]
 
 
 _ANCHOR_SKIP_DRIVE_TYPES = frozenset({"baidu", "local", "openlist"})
@@ -639,7 +660,8 @@ def _append_strm_anchor_params(
     if dtype in _ANCHOR_SKIP_DRIVE_TYPES:
         return url
     fid_clean = str(fid or "").strip()
-    if not fid_clean or fid_clean.startswith("/") or not _ANCHOR_SAFE_RE.match(fid_clean):
+    from app.services.storage_identity import real_fid
+    if not real_fid(fid_clean) or not _ANCHOR_SAFE_RE.match(fid_clean):
         return url
     dkey = resolve_dl2_drive_key(dtype)
     pc_clean = str(pick_code or "").strip() if dkey == "115" else ""
@@ -828,6 +850,11 @@ def rebuild_dl302_strm(
     skip_post_hooks: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
+    from app.services.backup_restore_parts.generational_state import assert_external_writes_enabled
+
+    from .dl302_strm_parts.targeted import log_rebuild_completion
+
+    assert_external_writes_enabled("STRM 重建")
     _invalidate_strm_derived_caches()
     config = load_effective_strm_config(db, mode=mode)
     effective_mode = str(config.get("strm_mode") or "auto")
@@ -862,6 +889,8 @@ def rebuild_dl302_strm(
         }
     effective_persist = bool(persist_prefix_if_empty and has_ready_accounts)
     prefix_url = ensure_strm_prefix_url(db, request, persist_if_empty=effective_persist) or str(config.get("strm_prefix_url") or "").strip()
+    if effective_persist and prefix_url and not config.get("strm_prefix_url"):
+        config = load_effective_strm_config(db, mode=mode)
     if not prefix_url:
         return {
             "ok": False,
@@ -877,10 +906,9 @@ def rebuild_dl302_strm(
     from app.services import task_heartbeat
     from app.services.cache_freshness_coordinator import ensure_fresh
     from app.services.write_gate import write_gate
-
     # M-19 / P1-R4: 占用 _active_strm_sync_keys 并等待在途增量 O(1) 写盘收尾，杜绝竞写清单/哈希
     lock_key = _strm_root_lock_key(root_dir)
-    if not _acquire_strm_root_lock(lock_key):
+    if not _acquire_strm_root_lock(lock_key, rebuild=True):
         return {
             "ok": False,
             "mode": effective_mode,
@@ -895,13 +923,13 @@ def rebuild_dl302_strm(
 
     try:
         # P1-3 (M-10) & P1-1 (B-02): 先在 write_gate 之外执行网盘缓存新鲜度保障，避免持重型写锁跨网盘网络 I/O；
-        # 独立会话刷完缓存后立即 rollback + expire_all，确保 MySQL 事务读到最新 lsdir_cache 快照
+        drain_failures = set()
         pre_accounts = list_strm_source_accounts(db)
         for acc in pre_accounts:
             if list_account_strm_sources(config, acc):
-                ensure_fresh(db, acc, "/", intent="strm_sync")
-        db.rollback()
-        db.expire_all()
+                decision = ensure_fresh(db, acc, "/", intent="strm_sync")
+                if decision.action in ("write_timeout", "drain_failed"):
+                    drain_failures.add(acc.id)
 
         with write_gate(
             db,
@@ -909,7 +937,7 @@ def rebuild_dl302_strm(
             module="dl302_strm",
             action=f"rebuild:{trigger}",
             register_heartbeat=False,
-            use_heavy_slot=True,
+            use_heavy_slot=False,
         ), task_heartbeat.start_task(
             f"strm_rebuild:{trigger}:{effective_mode}",
             kind="strm_rebuild",
@@ -919,24 +947,25 @@ def rebuild_dl302_strm(
             stage="build_tree",
             timeout_seconds=600.0,
         ) as hb:
-            from app.services.dl302_strm_parts.streaming_writer import (
-                estimate_strm_candidate_count,
-                iter_strm_entries,
-            )
-
+            from .strm_v2 import entrypoints, publisher
+            from app.services.dl302_strm_parts.streaming_writer import estimate_strm_candidate_count, iter_strm_entries
             accounts = list_strm_source_accounts(db)
+            if publisher.is_strm_v2_enabled(db):
+                receipt = entrypoints.rebuild(db, config, accounts, prefix_url, hb, progress_cb, drain_failures)
+                log_rebuild_completion(db, receipt, effective_mode, trigger, root_dir)
+                return receipt
             cookie_missing_accounts = list_strm_cookie_missing_accounts(db)
             effective_mode = "independent" if effective_mode == "independent" else "auto"
 
             # v2.41.4 P0-1: 预收集失活/缺 Cookie 账号名；空缓存账号在流式遍历结束后、删孤儿前合并判定
-            strm_drive_types = active_strm_drive_types(tuple(DL302_SUPPORTED_DRIVE_TYPES) + ("123pan", "aliyun"), db)
+            strm_drive_types = _strm_active_drive_types(db)
             inactive_enabled_accounts = [
                 acc
                 for acc in db.execute(
                     select(DriveAccount).where(
                         DriveAccount.enabled.is_(True),
-                        DriveAccount.runtime_status != "active",
-                        DriveAccount.drive_type.in_(strm_drive_types),
+                        DriveAccount.runtime_status.is_distinct_from("active"),
+                        func.lower(func.trim(DriveAccount.drive_type)).in_(strm_drive_types),
                     )
                 )
                 .scalars()
@@ -945,7 +974,7 @@ def rebuild_dl302_strm(
             ]
             base_protected_names: set[str] = collect_openlist_protected_account_names(db)
             for acc in inactive_enabled_accounts:
-                nm = str(getattr(acc, "name", "") or "").strip()
+                nm = str(getattr(acc, "name", "") or "").strip() or f"account-{acc.id}"
                 if nm:
                     base_protected_names.add(nm)
             for item in cookie_missing_accounts:
@@ -966,18 +995,12 @@ def rebuild_dl302_strm(
 
             if use_streaming:
                 estimated_total = estimate_strm_candidate_count(db, accounts)
-                # R2-65: 落盘写 .strm 文件前先提交/释放当前写事务，杜绝磁盘 I/O 期间持有 SQLite 写锁
-                try:
-                    db.commit()
-                except Exception as commit_exc:
-                    logger.debug("STRM 重建流式写前提交事务回退 err=%s", commit_exc)
-                    db.rollback()
                 stream_entries = iter_strm_entries(
                     db,
                     accounts,
                     prefix_url,
                     config,
-                    mode=effective_mode,
+                    mode=effective_mode, with_owner=True, with_source_path=True,
                     stats_out=tree_stats,
                 )
                 hb.beat("write_files", progress=f"流式并发落盘（预估 {estimated_total} 文件）")
@@ -990,22 +1013,21 @@ def rebuild_dl302_strm(
                     legacy_tree, path_skipped_accounts = build_auto_strm_tree(
                         db, accounts, prefix_url, config, stats_out=tree_stats
                     )
-                try:
-                    db.commit()
-                except Exception as commit_exc:
-                    logger.debug("STRM 重建落盘前提交事务回退 err=%s", commit_exc)
-                    db.rollback()
                 estimated_total = len(legacy_tree)
                 hb.beat("write_files", progress=f"{len(legacy_tree)} 文件")
 
-            def _resolve_rebuild_prune_safety() -> tuple[bool, Any]:
-                from app.services.drive_account_lsdir_scan import is_account_scan_running, scan_is_complete
+            safety_reason = None
 
+            def _resolve_rebuild_prune_safety() -> tuple[bool, Any]:
+                from .dl302_strm_parts.prune_safety import cache_risks
+
+                nonlocal safety_reason
                 eff_prune = bool(prune_orphans)
                 eff_pred = None
                 if not eff_prune:
                     return False, None
                 if not any(list_account_strm_sources(config, acc) for acc in accounts):
+                    safety_reason = "no_scan_path"
                     return False, None
                 protected_account_names = set(base_protected_names)
                 for item in list(tree_stats.get("empty_cache_accounts") or []):
@@ -1018,18 +1040,15 @@ def rebuild_dl302_strm(
                     if not list_account_strm_sources(config, acc):
                         continue
                     aid = int(acc.id)
-                    dt = str(getattr(acc, "drive_type", "") or "")
-                    nm = str(getattr(acc, "name", "") or "").strip()
-                    if not nm:
-                        continue
-                    if is_account_scan_running(aid) or not scan_is_complete(account_id=aid, drive_type=dt):
+                    nm = str(getattr(acc, "name", "") or "").strip() or f"account-{aid}"
+                    if aid in drain_failures or any(cache_risks(db, acc, list_account_strm_sources(config, acc), require_recent=True)):
                         protected_account_names.add(nm)
                 if not protected_account_names:
                     return True, None
                 strm_layout = str(config.get("strm_layout") or "account").strip().lower()
                 if effective_mode == "independent" and strm_layout == "account":
                     protected_prefixes = {
-                        _sanitize_path_segment(nm) for nm in protected_account_names if _sanitize_path_segment(nm)
+                        truncate_component_utf8(_sanitize_path_segment(nm)) for nm in protected_account_names if _sanitize_path_segment(nm)
                     }
 
                     def _protect_unavailable_accounts(rel_candidate: str, _cand_path: Path) -> bool:
@@ -1049,6 +1068,7 @@ def rebuild_dl302_strm(
                     effective_mode,
                     strm_layout,
                 )
+                safety_reason = "unsafe_partial_cache"
                 return False, None
 
             stats = _write_strm_files(
@@ -1099,7 +1119,7 @@ def rebuild_dl302_strm(
             trigger,
             skipped_unmanaged_cas,
         )
-    rebuild_prune_downgraded_reason = stats.get("prune_downgraded_reason")
+    rebuild_prune_downgraded_reason = stats.get("prune_downgraded_reason") or safety_reason
     rebuild_skipped_unmanaged_external = int(stats.get("skipped_unmanaged_external") or 0)
     if rebuild_prune_downgraded_reason == "first_sync_no_manifest":
         extra_parts.append("首次建立本地清单已禁删孤儿（保护外部/存量目录）")
@@ -1107,7 +1127,9 @@ def rebuild_dl302_strm(
         extra_parts.append(f"已保护跳过 {rebuild_skipped_unmanaged_external} 个外部未纳管 .strm")
     extra_suffix = ("；" + "；".join(extra_parts)) if extra_parts else ""
     result_payload = {
-        "ok": True,
+        "ok": not (drain_failures or stats.get("skipped_os_errors") or stats.get("prune_downgraded_reason") == "output_cliff"),
+        "skipped_os_errors": stats.get("skipped_os_errors", 0),
+        "delete_failed": stats.get("delete_failed", 0),
         "mode": effective_mode,
         "strm_root_dir": root_dir,
         "generated_files": int(stats["generated_files"]),
@@ -1143,27 +1165,7 @@ def rebuild_dl302_strm(
             f"unchanged={stats['unchanged_files']}{extra_suffix}"
         ),
     }
-    try:
-        from app.services import operation_logs
-
-        operation_logs.write_operation_log(
-            db,
-            module="dl302_strm",
-            action=f"rebuild:{effective_mode}",
-            status="success",
-            trigger=trigger,
-            target_type="strm",
-            target_name=root_dir,
-            summary=result_payload["message"],
-            detail={
-                "generated_files": result_payload["generated_files"],
-                "added_files": result_payload["added_files"],
-                "updated_files": result_payload["updated_files"],
-                "removed_files": result_payload["removed_files"],
-            },
-        )
-    except Exception as exc:
-        logger.debug("记录 STRM 重建操作日志失败 trigger=%s err=%s", trigger, exc)
+    log_rebuild_completion(db, result_payload, effective_mode, trigger, root_dir)
 
     tls_state = getattr(_POST_HOOK_SUPPRESS_TLS, "state", None) or {}
     eff_skip_all = bool(skip_post_hooks or tls_state.get("skip_all"))
@@ -1203,7 +1205,7 @@ def rebuild_dl302_strm(
         _dispatch_strm_phase3_post_hooks(
             config=config,
             root_dir=root_dir,
-            stats=stats,
+            stats=stats, sync_safe=bool(result_payload["ok"] and prune_orphans and not rebuild_prune_downgraded_reason),
             trigger=f"rebuild:{trigger}",
             trigger_nfo_after_mirror=defer_nfo_after_mirror,
             skip_media_refresh=eff_skip_refresh,
@@ -1223,7 +1225,7 @@ def _dispatch_strm_phase3_post_hooks(
     skip_media_refresh: bool = False,
     skip_mediainfo_preprobe: bool = False,
     sidecar_full_library: bool = False,
-    debounce_seconds: float | None = None,
+    debounce_seconds: float | None = None, sync_safe: bool = False,
 ) -> dict[str, bool]:
     """v2.50.0 P0 / v2.57.1: 将 STRM 落盘后的伴随镜像（全量支持全库补漏 / 增量仅补变动目录）、NFO、单次媒体库刷新与 302 预热统一并入 PostIngestPipeline。"""
     changed_dirs = list(stats.get("changed_dirs") or [])
@@ -1265,7 +1267,7 @@ def _dispatch_strm_phase3_post_hooks(
                 prewarm_urls=prewarm_urls,
                 trigger=trigger,
                 debounce_seconds=debounce_seconds,
-                want_strm=False,
+                want_strm=False, strm_sync_safe=sync_safe,
                 want_sidecar=want_mirror,
                 want_nfo=want_nfo,
                 want_media_refresh=want_refresh,
@@ -1320,6 +1322,7 @@ def maybe_auto_generate_dl302_strm(
     prune_orphans: bool = True,
     skip_async_nfo_backfill: bool = False,
     skip_post_hooks: bool = False,
+    defer_busy_rebuild: bool = False,
 ) -> dict[str, Any] | None:
     config = load_effective_strm_config(db)
     if not bool(config.get("strm_enabled")):
@@ -1328,17 +1331,21 @@ def maybe_auto_generate_dl302_strm(
         logger.info("dl302 strm auto generation skipped: missing prefix_url source=%s", source)
         return None
     # R2-65: 单实例互斥，避免后台自动重建与手动同步叠加放大写锁竞争
+    lock_key = _strm_root_lock_key(config.get("strm_root_dir") or "/strm")
     with _strm_sync_guard_lock:
-        if _active_strm_sync_keys:
-            logger.info("dl302 strm auto generation skipped: manual sync active source=%s", source)
-            return None
-    if not _auto_strm_rebuild_lock.acquire(blocking=False):
-        logger.info("dl302 strm auto generation skipped: another rebuild running source=%s", source)
+        busy = lock_key in _active_strm_sync_keys
+    if busy or not _auto_strm_rebuild_lock.acquire(blocking=False):
+        if defer_busy_rebuild:
+            return {"ok": False, "reason": "strm_sync_running"}
+        if busy:
+            _queue_pending_rebuild_after_sync(lock_key, trigger=source, persist_prefix_if_empty=False, prune_orphans=prune_orphans)
+        else:
+            schedule_async_strm_rebuild(trigger=source, persist_prefix_if_empty=False, prune_orphans=prune_orphans)
         return None
     try:
         from app.services import task_heartbeat
 
-        with task_heartbeat.heavy_write_slot("dl302_strm", f"auto:{source}"), task_heartbeat.start_task(
+        with task_heartbeat.start_task(
             f"strm_auto:{source}",
             kind="strm_rebuild",
             module="dl302_strm",
@@ -1355,10 +1362,8 @@ def maybe_auto_generate_dl302_strm(
                 skip_async_nfo_backfill=bool(skip_async_nfo_backfill),
                 skip_post_hooks=bool(skip_post_hooks),
             )
-            try:
-                db.commit()
-            except Exception:
-                db.rollback()
+            if res.get("reason") == "strm_sync_running" and not defer_busy_rebuild:
+                _queue_pending_rebuild_after_sync(lock_key, trigger=source, persist_prefix_if_empty=False, prune_orphans=prune_orphans)
             return res
     finally:
         _auto_strm_rebuild_lock.release()
@@ -1366,6 +1371,13 @@ def maybe_auto_generate_dl302_strm(
 
 def cleanup_dl302_strm_outputs(*, root_dir: str, mode: str) -> dict[str, Any]:
     """P1-R4 (M-19): 清理存量 .strm、manifest 与 hashes 快照，纳入 _active_strm_sync_keys 互斥并失效摘要缓存。"""
+    from app.services.backup_restore_parts.generational_state import (
+        assert_external_writes_enabled,
+        is_generation_first_write_hook_suppressed,
+    )
+
+    if not is_generation_first_write_hook_suppressed():
+        assert_external_writes_enabled("STRM 清理")
     norm_mode = _normalize_strm_mode(mode)
     lock_key = _strm_root_lock_key(root_dir)
     if not _acquire_strm_root_lock(lock_key):
@@ -1377,24 +1389,55 @@ def cleanup_dl302_strm_outputs(*, root_dir: str, mode: str) -> dict[str, Any]:
         }
     try:
         root = Path(str(root_dir or "").strip() or "/strm")
+        if root.is_symlink() or getattr(root, "is_junction", lambda: False)():
+            return {"ok": False, "reason": "protected_skip", "removed_files": 0}
         manifest_path = root / f"{_MANIFEST_PREFIX}{norm_mode}.json"
         hashes_path = root / f"{_HASHES_PREFIX}{norm_mode}.json"
         from app.services.dl302_strm_parts.manifest_store import (
-            clear_manifest_entries_detached,
-            collect_all_manifest_rel_paths_for_cleanup,
+            collect_all_manifest_rel_paths_for_cleanup, migration_state_path,
         )
+        from app.services.dl302_strm_parts.orphan_cleanup import clean_parents, delete_managed, grouped_paths
+        from app.services.dl302_strm_parts.seen_index import _persist_manifest_delta
+
         previous_files = collect_all_manifest_rel_paths_for_cleanup(root_dir=root, mode=norm_mode, manifest_path=manifest_path)
-        removed_files = sum(1 for rel_p in previous_files if _delete_managed_file(root, rel_p))
-        for meta_path in (manifest_path, hashes_path):
+        counts = {"deleted": 0, "already_missing": 0, "delete_failed": 0, "protected_skip": 0}
+        pending, parents, retained = [], set(), set()
+        for index, group in grouped_paths(previous_files):
+            for rel in group:
+                status, _ = delete_managed(root, rel, index)
+                counts[status] += 1
+                if status in ("deleted", "already_missing"):
+                    pending.append(rel)
+                    if len(pending) == 300:
+                        _persist_manifest_delta(root, norm_mode, deletes=pending)
+                        pending.clear()
+                else:
+                    retained.add(rel)
+            parents.add(index.parent)
+        clean_parents(parents, root)
+        if pending:
+            _persist_manifest_delta(root, norm_mode, deletes=pending)
+        with _MANIFEST_SUMMARY_LOCK:
+            _MANIFEST_SUMMARY_CACHE.pop(str(manifest_path), None)
+        result = {"removed_files": counts["deleted"], **counts}
+        if retained:
+            # 旧清单也只保留待复核的行，重试时不能再次删除已由用户重建的同名文件。
+            if manifest_path.is_file() and not manifest_path.is_symlink():
+                from app.services.dl302_strm_parts.streaming_writer import _atomic_write_text
+
+                legacy = sorted(retained.intersection(_load_manifest(manifest_path)))
+                _atomic_write_text(manifest_path, json.dumps(legacy, ensure_ascii=False))
+                if hashes_path.is_file() and not hashes_path.is_symlink():
+                    hashes = {k: v for k, v in _load_hashes_manifest(hashes_path).items() if k in retained}
+                    _atomic_write_text(hashes_path, json.dumps(hashes, ensure_ascii=False))
+            return dict(result, ok=False, reason="partial_cleanup", message="部分文件清理失败或受保护，已保留清单供复核重试")
+        for meta_path in (manifest_path, hashes_path, migration_state_path(root, norm_mode)):
             try:
                 if meta_path.exists() or meta_path.is_symlink():
                     meta_path.unlink()
             except OSError as exc:
                 logger.debug("删除 STRM 元数据文件失败 path=%s err=%s", meta_path, exc)
-        with _MANIFEST_SUMMARY_LOCK:
-            _MANIFEST_SUMMARY_CACHE.pop(str(manifest_path), None)
-        clear_manifest_entries_detached(root_dir=root, mode=norm_mode)
-        return {"ok": True, "removed_files": removed_files}
+        return dict(result, ok=True)
     finally:
         _release_strm_root_lock(lock_key)
 
@@ -1513,18 +1556,13 @@ def _write_strm_files(
     )
 
 
-# ---------------------------------------------------------------- F-057: .strm 地址前缀审计与原地批量替换
-
-
-
-
 # ---------------------------------------------------------------- F-060: STRM 显式全量/增量同步
 
 _strm_sync_guard_lock = threading.Lock()
 _strm_sync_guard_cond = threading.Condition(_strm_sync_guard_lock)
 _active_strm_sync_keys: set[str] = set()
 _active_incremental_roots: dict[str, int] = {}
-_pending_rebuild_after_sync: dict[str, tuple[str, bool]] = {}
+_pending_rebuild_after_sync: dict[str, tuple[str, bool, bool]] = {}
 
 
 def _wait_incremental_drain_locked(lock_key: str, timeout: float = 5.0) -> bool:
@@ -1537,7 +1575,7 @@ def _wait_incremental_drain_locked(lock_key: str, timeout: float = 5.0) -> bool:
     return _active_incremental_roots.get(lock_key, 0) <= 0
 
 
-def _acquire_strm_root_lock(lock_key: str, *, wait_incremental_sec: float = 5.0) -> bool:
+def _acquire_strm_root_lock(lock_key: str, *, wait_incremental_sec: float = 5.0, rebuild: bool = False) -> bool:
     timed_out = False
     with _strm_sync_guard_cond:
         if lock_key in _active_strm_sync_keys:
@@ -1545,6 +1583,8 @@ def _acquire_strm_root_lock(lock_key: str, *, wait_incremental_sec: float = 5.0)
         _active_strm_sync_keys.add(lock_key)
         if not _wait_incremental_drain_locked(lock_key, timeout=wait_incremental_sec):
             timed_out = True
+        elif rebuild:
+            rebuild_journal.begin(lock_key)
     if timed_out:
         # P2-0.2 / P2-F1: 5s 内增量写盘仍未收尾时 Fail-Closed 释放锁，并清理/补派发等待期间入队的待补写任务
         _release_strm_root_lock(lock_key, dispatch_pending=True)
@@ -1557,14 +1597,16 @@ def _queue_pending_rebuild_after_sync(
     *,
     trigger: str = "config_update",
     persist_prefix_if_empty: bool = True,
+    prune_orphans: bool = True,
 ) -> bool:
     """P2-0.2: 仅在 lock_key 仍被同步持有时挂起补写；若锁已释放则立即补派发防 TOCTOU 丢唤醒。"""
     dispatch_now = False
     with _strm_sync_guard_cond:
         if lock_key in _active_strm_sync_keys:
+            prev = _pending_rebuild_after_sync.get(lock_key, ("", False, True))
             _pending_rebuild_after_sync[lock_key] = (
                 str(trigger or "config_update"),
-                bool(persist_prefix_if_empty),
+                bool(persist_prefix_if_empty or prev[1]), bool(prune_orphans and prev[2]),
             )
         else:
             dispatch_now = True
@@ -1572,7 +1614,7 @@ def _queue_pending_rebuild_after_sync(
         try:
             schedule_async_strm_rebuild(
                 trigger=f"{str(trigger or 'config_update')}:immediate",
-                persist_prefix_if_empty=bool(persist_prefix_if_empty),
+                persist_prefix_if_empty=bool(persist_prefix_if_empty), prune_orphans=prune_orphans,
             )
         except Exception as exc:
             logger.warning("dispatch immediate pending strm rebuild failed root=%s err=%s", lock_key, exc)
@@ -1581,23 +1623,24 @@ def _queue_pending_rebuild_after_sync(
 
 
 def _release_strm_root_lock(lock_key: str, *, dispatch_pending: bool = True) -> None:
-    pending_spec: tuple[str, bool] | None = None
+    pending_spec: tuple[str, bool, bool] | None = None
     with _strm_sync_guard_cond:
+        rebuild_journal.finish(lock_key)
         _active_strm_sync_keys.discard(lock_key)
         _strm_sync_guard_cond.notify_all()
         if dispatch_pending:
             pending_spec = _pending_rebuild_after_sync.pop(lock_key, None)
     if pending_spec is not None:
-        trig, persist_flag = pending_spec
+        trig, persist_flag, *flags = pending_spec
         try:
-            schedule_async_strm_rebuild(trigger=f"{trig}:after_sync", persist_prefix_if_empty=persist_flag)
+            schedule_async_strm_rebuild(trigger=f"{trig}:after_sync", persist_prefix_if_empty=persist_flag, prune_orphans=all(flags))
         except Exception as exc:
             logger.warning("dispatch pending strm rebuild after sync failed root=%s err=%s", lock_key, exc)
 
 
 def _try_enter_incremental_strm_root(lock_key: str) -> bool:
     with _strm_sync_guard_cond:
-        if lock_key in _active_strm_sync_keys:
+        if lock_key in _active_strm_sync_keys and not is_full_strm_rebuild_active(lock_key):
             return False
         _active_incremental_roots[lock_key] = _active_incremental_roots.get(lock_key, 0) + 1
         return True
@@ -1621,6 +1664,7 @@ def _upsert_strm_sync_state(
     mode: str,
     ok: bool,
     result_payload: dict[str, Any],
+    scan_started_at: str | None = None,
     error: str | None = None,
 ) -> StrmSyncState:
     row = (
@@ -1643,7 +1687,9 @@ def _upsert_strm_sync_state(
     if ok:
         if mode == "full":
             row.last_full_at = now
-        else:
+        if scan_started_at:
+            row.last_incremental_at = datetime.fromisoformat(scan_started_at)
+        elif mode != "full":
             row.last_incremental_at = now
     db.flush()
     return row
@@ -1755,12 +1801,13 @@ def run_strm_sync(
     force_empty_overwrite: bool = False,
 ) -> dict[str, Any]:
     """F-060 / v2.58.0 (P3-1): 显式全量/增量 STRM 同步编排门面，委托 dl302_strm_parts.sync_stages 5 阶段执行。"""
+    if not dry_run:
+        from app.services.backup_restore_parts.generational_state import assert_external_writes_enabled
+
+        assert_external_writes_enabled("STRM 同步写入")
     from app.services.dl302_strm_parts.sync_stages import (
-        stage1_select_accounts,
-        stage2_refresh_accounts_cache,
-        stage3_prepare_prune_and_entries,
-        stage4_write_strm_files,
-        stage5_finalize_sync_result,
+        stage1_select_accounts, stage2_refresh_accounts_cache, stage3_prepare_prune_and_entries,
+        stage4_write_strm_files, stage5_finalize_sync_result,
     )
 
     _invalidate_strm_derived_caches()
@@ -1803,6 +1850,8 @@ def run_strm_sync(
         or in_memory_prefix
         or (derive_request_prefix_url(request) if (dry_run and has_ready_accounts) else "")
     )
+    if allow_persist_prefix and prefix_url and not config.get("strm_prefix_url"):
+        config = load_effective_strm_config(db)
     if not prefix_url:
         return {
             "ok": False,
@@ -1813,21 +1862,19 @@ def run_strm_sync(
 
     lock_key = _strm_root_lock_key(root_dir)
     if not _lock_preacquired:
-        if not _acquire_strm_root_lock(lock_key):
+        if not _acquire_strm_root_lock(lock_key, rebuild=(sync_mode == "full" and not dry_run)):
             return {
-                "ok": False,
-                "mode": sync_mode,
-                "reason": "sync_already_running",
+                "ok": False, "mode": sync_mode, "reason": "sync_already_running",
                 "message": "已有 STRM 同步任务正在运行，请稍后再试",
             }
     else:
         with _strm_sync_guard_cond:
             drained = _wait_incremental_drain_locked(lock_key, timeout=5.0)
+            if drained and sync_mode == "full" and not dry_run:
+                rebuild_journal.begin(lock_key)
         if not drained:
             return {
-                "ok": False,
-                "mode": sync_mode,
-                "reason": "incremental_ops_busy",
+                "ok": False, "mode": sync_mode, "reason": "incremental_ops_busy",
                 "message": "当前 STRM 目录仍有增量写盘尚未收尾，请稍后再试",
             }
 
@@ -1845,21 +1892,11 @@ def run_strm_sync(
             timeout_seconds=600.0,
         ) as hb:
             all_configured_accounts, accounts, skipped_unconfigured_accounts, stage1_early = stage1_select_accounts(
-                db,
-                config=config,
-                account_ids=account_ids,
-                include_staging=bool(include_staging),
-                sync_mode=sync_mode,
-                dry_run=bool(dry_run),
+                db, config=config, account_ids=account_ids, include_staging=bool(include_staging),
+                sync_mode=sync_mode, dry_run=bool(dry_run),
             )
             if stage1_early is not None:
                 return stage1_early
-
-            try:
-                db.commit()
-            except Exception:
-                db.rollback()
-
             refresh_out = stage2_refresh_accounts_cache(
                 db,
                 accounts=accounts,
@@ -1882,6 +1919,13 @@ def run_strm_sync(
                 return refresh_out.early_return
 
             hb.beat("build_tree", progress=f"已扫 {refresh_out.scanned_dirs} 目录")
+            from .strm_v2 import entrypoints, publisher
+            if not dry_run and publisher.is_strm_v2_enabled(db):
+                return entrypoints.sync(
+                    db, config, accounts, all_configured_accounts, prefix_url, hb, cancel_event,
+                    refresh_out=refresh_out, sync_mode=sync_mode, account_ids=account_ids, root_dir=root_dir,
+                    trigger=trigger, label=label, started_mono=started_mono,
+                    skipped_unconfigured_accounts=skipped_unconfigured_accounts)
             prep = stage3_prepare_prune_and_entries(
                 db,
                 config=config,
@@ -2020,6 +2064,8 @@ def _normalize_strm_output_relative_path(relative_media_path: str | None) -> str
     name = path.name
     if name.lower().endswith(".cas"):
         name = name[:-4]
+    elif path.suffix.lower() not in _VIDEO_EXTS and PurePosixPath(path.stem).suffix.lower() in _VIDEO_EXTS:
+        name = path.stem  # 同步假后缀仅从输出名剥离，播放 URL 保留真实路径
     if not name:
         return str(path.parent) if str(path.parent) not in {"", "."} else "/"
     parent = str(path.parent)
@@ -2095,12 +2141,16 @@ def is_cloudautostrm_owned_strm_url(raw_text: str, *, prefix_url: str = "") -> b
     clean_prefix = str(prefix_url or "").strip()
     if clean_prefix:
         try:
-            pfx_path = (urlsplit(clean_prefix).path or "").rstrip("/").lower()
+            prefix = urlsplit(clean_prefix)
+            if prefix.netloc.lower() != parsed.netloc.lower() or prefix.scheme != parsed.scheme:
+                return False
+            pfx_path = prefix.path.rstrip("/")
         except ValueError as exc:
-            logger.debug("解析 STRM 前缀 URL 失败 prefix=%s err=%s", clean_prefix[:80], exc)
-            pfx_path = ""
-        if pfx_path and pfx_path != "/" and path_low.startswith(f"{pfx_path}/"):
-            candidate_paths.append(path_low[len(pfx_path) :])
+            logger.debug("Invalid STRM prefix (%s)", type(exc).__name__)
+            return False
+        if not raw_path.startswith(pfx_path + "/"):
+            return False
+        candidate_paths = [path_low[len(pfx_path):]]
 
     for cand_path in candidate_paths:
         for route_prefix in _OWNED_STRM_ROUTE_PREFIXES:
@@ -2165,176 +2215,13 @@ def _read_managed_file(target: Path) -> str | None:
 
 _SIDECAR_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".tbn")
 _SIDECAR_SUBTITLE_EXTS = (".ass", ".ssa", ".srt", ".vtt", ".sub", ".idx", ".sup", ".lrc")
-_STRM_DIR_SIDECAR_NAMES = {
-    "tvshow.nfo",
-    "season.nfo",
-    "movie.nfo",
-    *(
-        f"{stem}{ext}"
-        for stem in (
-            "poster",
-            "fanart",
-            "backdrop",
-            "banner",
-            "landscape",
-            "clearlogo",
-            "clearart",
-            "logo",
-            "thumb",
-            "disc",
-            "folder",
-            "cover",
-        )
-        for ext in _SIDECAR_IMAGE_EXTS
-    ),
-}
-_SIDECAR_ARTWORK_RE = re.compile(
-    r"^(?:season(?:\d+|-specials)-(?:poster|banner|thumb|fanart)|.+-(?:thumb|poster|fanart|backdrop|banner|landscape|clearlogo|clearart|logo|disc|cover))\.(?:jpe?g|png|webp|tbn)$",
-    re.IGNORECASE,
-)
-
-
-def _is_orphan_strm_sidecar_file(path: Path) -> bool:
-    """D-42 / v2.50.0 (M-06): 识别孤儿元数据、图片与外挂字幕 sidecar（不含视频与 .strm）。"""
-    if not path.is_file() or path.is_symlink():
-        return False
-    low = path.name.lower()
-    if (
-        low in _STRM_DIR_SIDECAR_NAMES
-        or low.endswith("-mediainfo.json")
-        or low.endswith(".nfo")
-        or low.endswith(_SIDECAR_SUBTITLE_EXTS)
-    ):
-        return True
-    return bool(_SIDECAR_ARTWORK_RE.match(low))
 
 
 def _delete_managed_file_with_stats(root: Path, relative_strm_path: str) -> tuple[bool, int]:
-    """R2-72 / D-42 / v2.50.0 (M-06) / M-15: 删除孤儿 .strm（遇到符号链接仅删软链自身绝不追删指向目标），联动清理同名 sidecar 与空目录。"""
-    from app.core.net_safety import is_path_within
+    from app.services.dl302_strm_parts.orphan_cleanup import delete_managed
 
-    resolved_root = root.resolve()
-    rel_clean = str(relative_strm_path or "").strip().replace("\\", "/").lstrip("/")
-    rel_parts = [p for p in PurePosixPath(rel_clean).parts if p not in ("", "/", ".")]
-    if not rel_parts or ".." in rel_parts:
-        return False, 0
-    raw_target = resolved_root.joinpath(*rel_parts)
-    # P1-R3 (M-15): 先逐级检查所有中间父目录段是否为软链，杜绝通过中间目录软链删除根外或根内受保护文件
-    cur_parent = resolved_root
-    for parent_seg in rel_parts[:-1]:
-        cur_parent = cur_parent / parent_seg
-        try:
-            if cur_parent.is_symlink():
-                logger.warning("拒绝经由符号链接父目录删除 STRM 路径：%s", rel_clean[:180])
-                return False, 0
-        except OSError as exc:
-            logger.debug("检查 STRM 父目录软链失败 path=%s err=%s", cur_parent, exc)
-            return False, 0
-    # M-15: 再按未 resolve 路径检测叶节点符号链接：若是软链，验证父目录在根内后仅 unlink 软链本身，绝不跟随删除目标文件及其 sidecar
-    if raw_target.is_symlink():
-        try:
-            parent_resolved = raw_target.parent.resolve()
-            if not (parent_resolved == resolved_root or is_path_within(parent_resolved, resolved_root, strict_child=True)):
-                return False, 0
-            raw_target.unlink()
-            return True, 0
-        except OSError as exc:
-            logger.debug("删除 STRM 符号链接失败 path=%s err=%s", raw_target, exc)
-            return False, 0
-
-    target = raw_target.resolve()
-    if not is_path_within(target, resolved_root, strict_child=True):
-        return False, 0
-    try:
-        if target.exists():
-            target.unlink()
-            deleted = True
-        else:
-            deleted = False
-    except OSError as exc:
-        logger.debug("删除 STRM 文件失败 path=%s err=%s", target, exc)
-        return False, 0
-
-    removed_sidecars = 0
-    # 同目录联动清理同名 <stem>-mediainfo.json / <stem>.nfo / 图片 / 多语言字幕（<stem>.srt / <stem>.chs.ass 等）
-    stem = target.stem
-    if stem and target.parent.is_dir():
-        stem_low = stem.lower()
-        dir_entries: list[Path] = []
-        try:
-            dir_entries = list(target.parent.iterdir())
-        except OSError as exc:
-            logger.debug("列举同目录伴随文件失败 dir=%s err=%s", target.parent, exc)
-        other_strm_stems = {
-            ent.stem.lower()
-            for ent in dir_entries
-            if ent.is_file()
-            and not ent.is_symlink()
-            and ent.suffix.lower() == ".strm"
-            and ent.stem.lower() != stem_low
-            and len(ent.stem) > len(stem_low)
-        }
-        has_shared_version_sibling = any(
-            os_stem.startswith(f"{stem_low}.") or os_stem.startswith(f"{stem_low}-") or os_stem.startswith(f"{stem_low} ")
-            for os_stem in other_strm_stems
-        )
-        same_stem_candidates: list[Path] = [
-            target.with_name(f"{stem}-mediainfo.json"),
-            target.with_name(f"{stem}.nfo"),
-        ]
-        # M-01: 若同目录存在共享片名前缀的其他版本（如 终结者.1080p.strm），保留共享 <stem>-poster/-fanart 等海报图不被误清
-        if not has_shared_version_sibling:
-            for suffix in ("-thumb", "-poster", "-fanart", "-backdrop", "-banner", "-landscape", "-clearlogo", "-clearart", "-logo", "-disc", "-cover", ""):
-                for ext in _SIDECAR_IMAGE_EXTS:
-                    same_stem_candidates.append(target.with_name(f"{stem}{suffix}{ext}"))
-        # 枚举同目录匹配 <stem>.<sub_ext> 与 <stem>.<lang>.<sub_ext> 的外挂字幕（保护同目录更长兄弟 .strm 字幕不被误清）
-        for sib in dir_entries:
-            if not sib.is_file() or sib.is_symlink():
-                continue
-            sib_low = sib.name.lower()
-            if sib_low.endswith(_SIDECAR_SUBTITLE_EXTS) and sib_low.startswith(f"{stem_low}."):
-                sib_stem_low = sib.stem.lower()
-                if any(
-                    sib_stem_low == os_stem or sib_stem_low.startswith(f"{os_stem}.")
-                    for os_stem in other_strm_stems
-                ):
-                    continue
-                same_stem_candidates.append(sib)
-        seen_sidecars: set[Path] = set()
-        for sidecar in same_stem_candidates:
-            if sidecar in seen_sidecars:
-                continue
-            seen_sidecars.add(sidecar)
-            try:
-                if sidecar.exists() and sidecar.is_file() and not sidecar.is_symlink():
-                    if is_path_within(sidecar.resolve(), resolved_root, strict_child=True):
-                        sidecar.unlink()
-                        removed_sidecars += 1
-            except OSError as exc:
-                logger.debug("清理 STRM 同名 sidecar 失败 path=%s err=%s", sidecar, exc)
-
-    current = target.parent
-    while current != resolved_root and current.exists() and is_path_within(current, resolved_root, strict_child=True):
-        try:
-            children = list(current.iterdir())
-        except OSError as exc:
-            logger.debug("列举 STRM 目录失败 path=%s err=%s", current, exc)
-            break
-        # 若目录内无子目录、无 .strm，且仅剩 tvshow.nfo / season.nfo / poster.jpg / fanart.jpg / *-thumb.jpg 等 sidecar，则一并清理
-        if children and all(_is_orphan_strm_sidecar_file(ch) for ch in children):
-            for ch in children:
-                try:
-                    ch.unlink()
-                    removed_sidecars += 1
-                except OSError as exc:
-                    logger.debug("清理孤立 STRM sidecar 失败 path=%s err=%s", ch, exc)
-        try:
-            current.rmdir()
-        except OSError as exc:
-            logger.debug("清理空 STRM 目录跳过 path=%s err=%s", current, exc)
-            break
-        current = current.parent
-    return deleted, removed_sidecars
+    status, sidecars = delete_managed(root, relative_strm_path)
+    return status == "deleted", sidecars
 
 
 def _delete_managed_file(root: Path, relative_strm_path: str) -> bool:
@@ -2344,11 +2231,11 @@ def _delete_managed_file(root: Path, relative_strm_path: str) -> bool:
 
 def _inspect_reconcile_unsafe_accounts(db: Session, config: dict[str, Any]) -> list[dict[str, Any]]:
     """P0-2 (B-05) / B-09: 检查全部已启用支持 STRM 的账号，识别失活、缺 Cookie、0 缓存、扫盘中或扫描未完成的账号。"""
-    from app.services.drive_account_lsdir_scan import is_account_scan_running, scan_is_complete
+    from .dl302_strm_parts.prune_safety import cache_risks
 
     enabled_accounts = list(
         db.execute(
-            select(DriveAccount).where(DriveAccount.enabled.is_(True)).order_by(DriveAccount.id.asc())
+            select(DriveAccount).where(DriveAccount.enabled.is_(True), DriveAccount.drive_type.in_(_strm_active_drive_types(db))).order_by(DriveAccount.id.asc())
         ).scalars().all()
     )
     cookie_missing_ids = {
@@ -2373,23 +2260,7 @@ def _inspect_reconcile_unsafe_accounts(db: Session, config: dict[str, Any]) -> l
             reasons.append(f"runtime_status={getattr(acc, 'runtime_status', None) or 'unknown'}")
         if acc_id in cookie_missing_ids:
             reasons.append("cookie_missing")
-        has_any_cache = (
-            db.execute(
-                select(DriveAccountLsdirCache.id)
-                .where(
-                    DriveAccountLsdirCache.account_id == acc_id,
-                    DriveAccountLsdirCache.is_dir.is_(False),
-                )
-                .limit(1)
-            ).first()
-            is not None
-        )
-        if not has_any_cache:
-            reasons.append("empty_cache")
-        if is_account_scan_running(acc_id):
-            reasons.append("scan_running")
-        if not scan_is_complete(account_id=acc_id, drive_type=drive_type):
-            reasons.append("scan_incomplete")
+        reasons.extend(cache_risks(db, acc, sources, require_recent=True))
         if reasons:
             unsafe.append(
                 {
@@ -2409,74 +2280,52 @@ def reconcile_orphan_strm_files(
     trigger: str = "manual",
 ) -> dict[str, Any]:
     """R2-52 / P0-2 (B-05): 轻量孤儿 .strm 对账——跨账号完整度护栏 + 写锁互斥 + 孤儿与 sidecar 统一移入 .trash/ 可恢复。"""
-    import shutil
+    if not dry_run:
+        from app.services.backup_restore_parts.generational_state import assert_external_writes_enabled
 
+        assert_external_writes_enabled("STRM 孤儿清理")
+    import shutil
     from app.core.net_safety import is_path_within, validate_strm_root_path
     from app.services.write_gate import write_gate
+    def skipped(reason, message):
+        return dict(ok=False, dry_run=bool(dry_run), reason=reason, expected_count=0, disk_count=0,
+                    orphan_count=0, trashed_count=0, orphans=[], message=message)
 
     config = load_effective_strm_config(db)
+    from .strm_v2.publisher import is_strm_v2_enabled
+    if is_strm_v2_enabled(db):
+        return skipped("strm_v2_verify_required", "STRM v2 仅隔离完整扫描后逐项确认不存在的文件")
     if not bool(config.get("strm_enabled")):
-        return {
-            "ok": False,
-            "dry_run": bool(dry_run),
-            "reason": "strm_disabled",
-            "expected_count": 0,
-            "disk_count": 0,
-            "orphan_count": 0,
-            "trashed_count": 0,
-            "orphans": [],
-            "message": "STRM 未启用，跳过对账",
-        }
+        return skipped("strm_disabled", "STRM 未启用，跳过对账")
 
-    # B-03: strm_enabled 默认常开后，访问前缀 URL 为空表示用户尚未激活 STRM；必须 Fail-Closed 跳过对账，绝不把存量 /strm 移入 .trash/
     raw_prefix_url = str(config.get("strm_prefix_url") or "").strip()
     if not raw_prefix_url:
-        return {
-            "ok": False,
-            "dry_run": bool(dry_run),
-            "reason": "no_prefix_url",
-            "expected_count": 0,
-            "disk_count": 0,
-            "orphan_count": 0,
-            "trashed_count": 0,
-            "orphans": [],
-            "message": "STRM 尚未激活（访问前缀 URL 为空），已跳过孤儿对账以保护存量目录",
-        }
+        return skipped("no_prefix_url", "STRM 尚未激活（访问前缀 URL 为空），已跳过孤儿对账以保护存量目录")
+
+    from app.services._parts_b7_fix3 import budgets
+    from app.models.strm_manifest_entry import StrmManifestEntry
+    why = budgets.library_guard(db, StrmManifestEntry.id)
+    if why:
+        return skipped("memory_guard", why + "，已跳过全库对账，未移动任何文件。")
 
     root_dir = str(config.get("strm_root_dir") or "/strm")
     validate_strm_root_path(root_dir)
-    root = Path(root_dir).resolve()
-    if not root.exists() or not root.is_dir():
-        return {
-            "ok": True,
-            "dry_run": bool(dry_run),
-            "expected_count": 0,
-            "disk_count": 0,
-            "orphan_count": 0,
-            "trashed_count": 0,
-            "orphans": [],
-            "message": "STRM 目录不存在，无需对账",
-        }
+    raw_root = Path(root_dir)
+    if any(p.is_symlink() or getattr(p, "is_junction", lambda: False)() for p in (raw_root, *raw_root.parents)):
+        from .dl302_strm_parts.prune_safety import unsafe_result
+        return unsafe_result(dry_run, "unsafe_root")
+    root = raw_root.resolve()
+    if not root.is_dir():
+        return dict(skipped("missing_root", "STRM 目录不存在，无需对账"), ok=True)
 
     # P0-2: 存在失活/缺 Cookie/0 缓存/未完整扫描账号时，dry_run=False 必须拒绝搬空存量 STRM
     unsafe_accounts = _inspect_reconcile_unsafe_accounts(db, config)
-    if unsafe_accounts and not dry_run:
-        names = "、".join(f"{u['name']}({','.join(u['reasons'])})" for u in unsafe_accounts[:5])
-        msg = f"检测到异常或缓存不完整账号（{names}），已中止孤儿 STRM 清理以防误删整库"
-        logger.warning("reconcile_orphan_strm_files aborted: %s", msg)
-        return {
-            "ok": False,
-            "dry_run": False,
-            "reason": "unsafe_partial_cache",
-            "unsafe_accounts": unsafe_accounts,
-            "expected_count": 0,
-            "disk_count": 0,
-            "orphan_count": 0,
-            "trashed_count": 0,
-            "orphans": [],
-            "message": msg,
-        }
-
+    from .dl302_strm_parts.prune_safety import unsafe_result, plan_orphans, cliff, canonical
+    from .dl302_strm_parts.shared_write import output_path
+    if unsafe_accounts:
+        return unsafe_result(dry_run, "unsafe_partial_cache", unsafe_accounts)
+    if not output_path(root, ".trash", trash_destination=True):
+        return unsafe_result(dry_run, "unsafe_trash")
     root_lock_key = _strm_root_lock_key(root_dir)
     acquired_sync_guard = False
     if not dry_run:
@@ -2495,7 +2344,23 @@ def reconcile_orphan_strm_files(
         acquired_sync_guard = True
 
     try:
+        if acquired_sync_guard:
+            with Session(bind=db.get_bind()) as check:
+                unsafe_accounts = _inspect_reconcile_unsafe_accounts(check, config)
+            if unsafe_accounts:
+                return unsafe_result(dry_run, "unsafe_partial_cache", unsafe_accounts)
         effective_mode = str(config.get("strm_mode") or "auto")
+        from .dl302_strm_parts.manifest_store import finalize_orphan_reconcile_manifest, load_effective_manifest_rel_paths
+        from .dl302_strm_parts.manifest_paths import legacy_prefixes
+        norm_mode = _normalize_strm_mode(effective_mode)
+        if not budgets.check_manifest(root / f"{_MANIFEST_PREFIX}{norm_mode}.json"):
+            return skipped("memory_guard", "旧清单超出读取预算或无法访问，已跳过对账")
+        has_valid_manifest, manifest_files = load_effective_manifest_rel_paths(root, norm_mode, db=db)
+        if not has_valid_manifest:
+            return unsafe_result(dry_run, "no_manifest")
+        if len(manifest_files) > budgets.MAX_ROWS:
+            return skipped("memory_guard", "STRM 清单超过 50,000 条，已跳过对账")
+        quarantined = legacy_prefixes(db, root, norm_mode)
         prefix_url = raw_prefix_url
         accounts = list_strm_source_accounts(db)
         configured_accounts = [acc for acc in accounts if list_account_strm_sources(config, acc)]
@@ -2511,7 +2376,7 @@ def reconcile_orphan_strm_files(
                 continue
             safe_parts = _safe_strm_path_parts(raw_parts)
             if safe_parts:
-                expected_set.add("/".join(safe_parts))
+                expected_set.add(canonical("/".join(safe_parts)))
 
         # R-B1: 必须按「存在已配置 STRM 扫描路径的账号」判定，防老库留存 StrmPrefixURL 且仅有未配路径追剧账号时误清 /strm
         if not configured_accounts and not expected_set:
@@ -2527,55 +2392,29 @@ def reconcile_orphan_strm_files(
                 "message": "未检测到已配置 STRM 扫描路径的启用网盘账号，已跳过孤儿回收以保护存量目录",
             }
 
-        from app.services.dl302_strm_parts.manifest_store import finalize_orphan_reconcile_manifest, load_effective_manifest_rel_paths
-        norm_mode = _normalize_strm_mode(effective_mode)
-        has_valid_manifest, manifest_files = load_effective_manifest_rel_paths(root, norm_mode, db=db)
-        # STAGING-B2: 首次尚未建立本系统 manifest 时，正式回收（dry_run=False，含 04:17 定时巡检）必须 Fail-Closed 跳过，
-        # 绝不把外部挂载目录中的存量 .strm 移入 .trash/。
-        if not has_valid_manifest and not dry_run:
-            return {
-                "ok": False,
-                "dry_run": False,
-                "reason": "no_manifest",
-                "expected_count": len(expected_set),
-                "disk_count": 0,
-                "orphan_count": 0,
-                "trashed_count": 0,
-                "orphans": [],
-                "message": "尚未建立本系统 STRM 清单（未完成首次 STRM 同步），已跳过孤儿回收以保护存量/外部目录",
-            }
-
-        disk_count = 0
-        orphan_count = 0
-        skipped_unmanaged_external = 0
-        orphans: list[str] = []; trashed_rel_paths: list[str] = []
-        trashed_count = 0
-        trashed_sidecars = 0
-        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        if db.info.get("reconcile_scope"):
+            db.close()  # Private route snapshot, reused only for final ledger writes.
+        disk_count, skipped_unmanaged_external, candidates = plan_orphans(
+            root, expected_set, manifest_files, quarantined, prefix_url)
+        orphan_count = len(candidates)
+        managed = disk_count - skipped_unmanaged_external
+        if (not expected_set and managed) or cliff(managed, managed - orphan_count):
+            return unsafe_result(dry_run, "output_cliff")
+        orphans, trashed_rel_paths = [], []
+        trashed_count = trashed_sidecars = 0
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         trash_base = root / ".trash" / ts
 
         def _do_reconcile_walk() -> None:
-            nonlocal disk_count, orphan_count, skipped_unmanaged_external, trashed_count, trashed_sidecars
-            # 流式遍历磁盘 .strm 并即时对账，避免 PB 级大库将几十万路径全部积攒在内存 list 中
-            for abs_path, rel_posix in _iter_safe_strm_files(root):
-                if rel_posix.startswith(".trash/") or "/.trash/" in rel_posix:
-                    continue
-                disk_count += 1
-                if rel_posix in expected_set:
-                    continue
-                # STAGING-B2: 未纳入历史 manifest 的磁盘 .strm 必须校验本系统 /dl2/ 归属；外部第三方 .strm 一律保护跳过
-                if rel_posix not in manifest_files:
-                    if not _is_owned_unmanaged_strm_file(root, rel_posix, prefix_url=prefix_url):
-                        skipped_unmanaged_external += 1
-                        continue
-                orphan_count += 1
+            nonlocal trashed_count, trashed_sidecars
+            for abs_path, rel_posix in candidates:
                 if len(orphans) < 100:
                     orphans.append(rel_posix)
                 if not dry_run:
-                    dst = (trash_base / Path(rel_posix)).resolve()
-                    if is_path_within(dst, trash_base.resolve(), strict_child=True):
+                    dst = output_path(root, f".trash/{ts}/{rel_posix}", trash_destination=True)
+                    if dst and not dst.exists() and output_path(root, rel_posix):
                         try:
-                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            ensure_world_readable_dir(dst.parent, stop_at=root)
                             shutil.move(str(abs_path), str(dst))
                             trashed_count += 1
                             trashed_rel_paths.append(rel_posix)
@@ -2586,35 +2425,20 @@ def reconcile_orphan_strm_files(
                                 try:
                                     if sc_path.is_file() and not sc_path.is_symlink():
                                         rel_sc = sc_path.resolve().relative_to(root).as_posix()
-                                        sc_dst = (trash_base / Path(rel_sc)).resolve()
-                                        if is_path_within(sc_dst, trash_base.resolve(), strict_child=True):
-                                            sc_dst.parent.mkdir(parents=True, exist_ok=True)
+                                        sc_dst = output_path(root, f".trash/{ts}/{rel_sc}", trash_destination=True)
+                                        if sc_dst and not sc_dst.exists() and output_path(root, rel_sc):
+                                            ensure_world_readable_dir(sc_dst.parent, stop_at=root)
                                             shutil.move(str(sc_path), str(sc_dst))
                                             trashed_sidecars += 1
                                 except OSError as exc_sc:
                                     logger.debug("移入回收区同 stem 孤儿 sidecar 跳过 path=%s err=%s", sc_path, exc_sc)
-                            cur = abs_path.parent
-                            while cur != root and cur.exists():
-                                try:
-                                    children = list(cur.iterdir())
-                                    if children and all(_is_orphan_strm_sidecar_file(ch) for ch in children):
-                                        for ch in children:
-                                            try:
-                                                rel_sc = ch.resolve().relative_to(root).as_posix()
-                                                sc_dst = (trash_base / Path(rel_sc)).resolve()
-                                                if is_path_within(sc_dst, trash_base.resolve(), strict_child=True):
-                                                    sc_dst.parent.mkdir(parents=True, exist_ok=True)
-                                                    shutil.move(str(ch), str(sc_dst))
-                                                    trashed_sidecars += 1
-                                            except OSError as exc_sc:
-                                                logger.debug("移入回收区孤儿 sidecar 跳过 path=%s err=%s", ch, exc_sc)
-                                    cur.rmdir()
-                                except OSError as exc:
-                                    logger.debug("移除孤儿 STRM 空父目录跳过 path=%s err=%s", cur, exc)
-                                    break
-                                cur = cur.parent
                         except OSError:
                             logger.warning("移动孤儿 STRM 至回收区失败：%s", rel_posix, exc_info=True)
+
+            if trashed_rel_paths:
+                from app.services.dl302_strm_parts.orphan_cleanup import clean_parents
+
+                clean_parents(((root / rel).parent for rel in trashed_rel_paths), root)
 
         if dry_run:
             _do_reconcile_walk()
@@ -2637,7 +2461,7 @@ def reconcile_orphan_strm_files(
                 db,
                 module="strm_reconcile",
                 action="dry_run" if dry_run else "reconcile",
-                status="success",
+                status="success" if dry_run or trashed_count == orphan_count else "partial",
                 trigger=trigger,
                 target_type="strm",
                 target_name=str(root),
@@ -2655,7 +2479,7 @@ def reconcile_orphan_strm_files(
             logger.warning("写入 strm_reconcile 运行日志失败", exc_info=True)
 
         return {
-            "ok": True,
+            "ok": dry_run or trashed_count == orphan_count,
             "dry_run": bool(dry_run),
             "unsafe_accounts": unsafe_accounts,
             "expected_count": len(expected_set),
@@ -2677,16 +2501,11 @@ def reconcile_orphan_strm_files(
 
 # ---------------------------------------------------------------- 子模块聚合 re-export（保持 100% 向后兼容）
 from app.services.dl302_strm_parts.audit import (
-    _AUDIT_CACHE_TTL_SEC,
-    _AUDIT_MAX_FILES,
-    _AUDIT_ROUTE_MAX_FILES,
-    _PREFIX_AUDIT_JOB_NAMESPACE,
-    _STRM_BASE_RE,
-    _audit_cache,
-    _audit_cache_lock,
-    _audit_strm_prefixes_impl,
-    _iter_safe_strm_files,
-    _normalize_strm_base,
+    _AUDIT_CACHE_TTL_SEC, _AUDIT_MAX_FILES,
+    _AUDIT_ROUTE_MAX_FILES, _PREFIX_AUDIT_JOB_NAMESPACE,
+    _STRM_BASE_RE, _audit_cache,
+    _audit_cache_lock, _audit_strm_prefixes_impl,
+    _iter_safe_strm_files, _normalize_strm_base,
     _run_full_strm_prefix_audit_job,
     audit_strm_prefixes,
     audit_strm_prefixes_cached,

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Index, Integer, String, UniqueConstraint, func
+from sqlalchemy import BigInteger, Boolean, DateTime, Index, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -31,6 +31,9 @@ class DriveAccountLsdirCache(Base):
     size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     updated_at_remote: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     children_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+    seen_gen: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+    full_path_overflow: Mapped[str | None] = mapped_column(Text, nullable=True)
     scanned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)

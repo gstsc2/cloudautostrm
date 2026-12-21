@@ -11,6 +11,7 @@ from app.services.media_parser.normalizers import parse_cn_number
 logger = logging.getLogger(__name__)
 
 RES_NUMBERS = frozenset({480, 576, 720, 1080, 2160, 4320})
+RE_NUMERIC_TITLE = re.compile(r"^\d{1,2}-\d{1,2}-\d{1,2}(?=$|[\s._])")
 
 # 小数版本号反向排除（流浪地球2.5.1 / EVA 3.0+1.01 / NieR Ver1.1a；每段限 1–2 位数字，绝不误吞 1917.2019.2160p）
 RE_VERSION_DECIMAL = re.compile(
@@ -29,23 +30,28 @@ RE_MULTI_SE = re.compile(
 RE_MULTI_EP_ONLY = re.compile(
     r"(?<![A-Za-z0-9])(?:[Ee][Pp]?|EP)(\d{1,4})(?:[\s._\-]*[Ee][Pp]?|[\s]*[-~～–][\s]*[Ee]?[Pp]?)(\d{1,4})(?![\d])"
 )
-RE_MULTI_EP_CN = re.compile(r"第\s*(\d{1,4})\s*[-~～–至到]\s*(\d{1,4})\s*[集话話]")
+RE_MULTI_EP_CN = re.compile(r"(?:第\s*|(?<!\d))(\d{1,4})\s*[-~～–至到]\s*(\d{1,4})\s*[集话話]")
 RE_SE = re.compile(r"(?<![A-Za-z0-9])[Ss](\d{1,2})[\s._\-]*[Ee][Pp]?(\d{1,6})(?![\d])")
 RE_SE_ALT = re.compile(r"(?<![\d])(\d{1,2})x(\d{1,6})(?![\d])")
 RE_COMPACT_S_DASH_E = re.compile(r"(?<![A-Za-z0-9])[Ss](\d{1,2})[\-_](\d{1,4})(?!\d)")
 RE_COMPACT_CN_S_E = re.compile(r"第\s*([0-9一二两三四五六七八九十百]{1,4})\s*季[\s._\-]*0*(\d{1,4})(?=$|[\s._\-])")
 RE_COMPACT_NUM_DASH_E = re.compile(r"^\s*(\d{1,2})[\-_](\d{1,3})(?=$|[\s._\-])")
 RE_SEASON_ONLY = re.compile(r"(?<![A-Za-z0-9])[Ss](\d{1,2})(?![Ee\d])")
+_RE_CJK = re.compile(r"[\u4e00-\u9fff]")
 RE_EP_ONLY = re.compile(r"(?<![A-Za-z0-9])(?:[Ee][Pp][\s._\-]?|[Ee])(\d{1,4})(?![\d])")
 RE_SEASON_CN = re.compile(r"第\s*([0-9]{1,2}|[一二两三四五六七八九十百]{1,4})\s*季")
 RE_EP_CN = re.compile(r"第\s*([0-9]{1,4}|[一二两三四五六七八九十百千零〇]{1,7})\s*[集话話]")
 RE_ANIME_DASH_EP = re.compile(r"(?<!\d)\s+[-–—]\s+(\d{1,4})(?![A-Za-z0-9])")
+_RE_LONG_CN_EP = re.compile(r"(?<=[\u4e00-\u9fff])\s+([1-9]\d{3})\s*$")
 
 RE_VARIETY_PERIOD_DATE = re.compile(r"第?\s*(\d{8})\s*期")
 RE_VARIETY_PERIOD_MMDD = re.compile(r"(?<!\d)(?:第\s*)?(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\s*期(?!\d)")
-RE_VARIETY_PERIOD = re.compile(r"第\s*([0-9]{1,4}|[一二两三四五六七八九十百千零〇]{1,6})\s*期")
+RE_VARIETY_EXTRA = re.compile(
+    r"陪看记|名侦探俱乐部|超前营业|看片会|(?:陪看|后采)(?=第|版|篇|$|[^\u4e00-\u9fff])"
+)
+RE_VARIETY_PERIOD = re.compile(r"第\s*([0-9]{1,4}|[一二两三四五六七八九十百千零〇]{1,6})\s*(?:期|[案回](?=$|[上中下]|[^\u4e00-\u9fff]))")
 RE_FULL_DATE = re.compile(r"(?<!\d)(20\d{2})[-._年](\d{1,2})[-._月](\d{1,2})日?(?!\d)")
-RE_COMPACT_DATE8 = re.compile(r"(?<!\d)(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)")
+RE_COMPACT_DATE8 = re.compile(r"(?<!\d)(?:第\s*)?(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)(?:\s*期)?")
 RE_CN_MONTH_DAY = re.compile(r"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*日")
 RE_COMPACT_MMDD4 = re.compile(r"(?<!\d)(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)")
 RE_UPDATE_DATE_ISO = re.compile(r"(?<!\d)\d{4}[-.]\d{1,2}[-.]\d{1,2}(?!\d)")
@@ -116,6 +122,8 @@ def extract_dates_and_strip(
                 date_period = mm * 100 + dd
 
     ver_spans = [m.span() for m in RE_VERSION_DECIMAL.finditer(work)]
+    if numeric_title := RE_NUMERIC_TITLE.match(work):
+        ver_spans.append(numeric_title.span())  # 9-1-1 的前两段不是月日
     for m_ac in _RE_AUDIO_CHANNEL_AFTER_CODEC.finditer(work):
         ver_spans.append(m_ac.span(1))
     for m_as in _RE_AUDIO_CHANNEL_SUFFIX.finditer(work):
@@ -277,8 +285,11 @@ def collect_episode_markers(
         if not any(x[2] == "se" and x[3][1] == 0 for x in markers):
             is_variety, period_no = True, 0
 
-    for m in RE_SEASON_ONLY.finditer(work):
-        markers.append((m.start(), m.end(), "season", (int(m.group(1)),)))
+    if not any(x[2] == "se" for x in markers):
+        for m in RE_SEASON_ONLY.finditer(work):
+            if _RE_CJK.match(work, m.end()) and not work[:m.start()].strip():
+                continue  # S1特警队
+            markers.append((m.start(), m.end(), "season", (int(m.group(1)),)))
     for m in RE_EP_ONLY.finditer(work):
         explicit_long_ep = True
         markers.append((m.start(), m.end(), "episode", (int(m.group(1)),)))
@@ -293,8 +304,13 @@ def collect_episode_markers(
             break
 
     if not any(x[2] in ("se", "episode", "variety") for x in markers) and not is_extra and not is_special:
-        m_pure = re.match(r"^\s*0*(\d{1,4})\s*$", work)
-        if m_pure:
+        long_ep = _RE_LONG_CN_EP.search(work) if date_period is None else None
+        if long_ep:
+            ev = int(long_ep[1])
+            if not 1900 <= ev <= 2099 and ev not in RES_NUMBERS:
+                explicit_long_ep = True
+                markers.append((long_ep.start(), long_ep.end(), "episode", (ev,)))
+        elif m_pure := re.match(r"^\s*0*(\d{1,4})\s*$", work):
             ev = int(m_pure.group(1))
             if 1 <= ev <= 9999 and ev not in RES_NUMBERS and not (1900 <= ev <= 2099):
                 markers.append((m_pure.start(), m_pure.end(), "episode", (ev,)))
@@ -314,8 +330,8 @@ def collect_episode_markers(
                 # 守卫：无父目录上下文且形如 `007.No.Time.to.Die.2021` / `500.Days.of.Summer.2009` / `12.Angry.Men.1957` 的英文数字开头电影名
                 is_en_movie_title = (
                     not has_parent_context
-                    and bool(re.search(r"(?:^|[\s._\-])(?:19|20)\d{2}(?:$|[\s._\-])", tail))
-                    and bool(re.match(r"^[A-Za-z][A-Za-z'\-]+(?:[\s._\-]+[A-Za-z][A-Za-z'\-]+)+", tail))
+                    and bool(re.match(r"^[A-Za-z][A-Za-z'\-]+(?=[\s._\-])", tail))
+                    and bool(re.search(r"[\s._\-](?:19|20)\d{2}(?=$|[\s._\-])", tail))
                 )
                 if yi_ok and not is_en_movie_title and 1 <= ev <= 999 and ev not in RES_NUMBERS and not is_unit and not is_yr:
                     if not re.match(r"^\d", tail) or (

@@ -30,6 +30,7 @@ from app.thirdparty.douban_client import DoubanClient
 router = APIRouter()
 logger = logging.getLogger(__name__)
 _douban = DoubanClient()
+_TMDB_DISCOVER_MAX_PAGE = 500
 
 
 @router.get("/douban/categories", response_model=DoubanCategoryListOut, dependencies=[Depends(require_permissions(TASK_READ))])
@@ -85,7 +86,7 @@ def get_tmdb_search(
 def get_tmdb_discover(
     type: str = Query("movie", max_length=16),
     kind: str = Query("popular", max_length=32),
-    page: int = Query(1, ge=1, le=500),
+    page: int = Query(1, ge=1, le=_TMDB_DISCOVER_MAX_PAGE),
     year_from: int | None = Query(default=None, ge=1900, le=2100),
     year_to: int | None = Query(default=None, ge=1900, le=2100),
     language: str | None = Query(default=None, max_length=16),
@@ -129,24 +130,22 @@ def get_tmdb_discover(
     return TMDBSearchListOut(
         configured=configured,
         page=page_no,
-        total_pages=total_pages,
+        total_pages=min(int(total_pages or 0), _TMDB_DISCOVER_MAX_PAGE),
         total_results=total_results,
         items=items,
         applied_filters=applied_filters,
     )
 
 
-@router.get("/{media_type}/{tmdb_id}", response_model=TMDBDetailOut, dependencies=[Depends(require_permissions(TASK_READ))])
+@router.get("/{media_type}/{tmdb_id}", response_model=TMDBDetailOut, dependencies=[Depends(require_permissions_scoped(TASK_READ))])
 def get_tmdb_detail(
     media_type: str,
     tmdb_id: int,
-    db: Session = Depends(get_db),
 ) -> TMDBDetailOut:
     mt = str(media_type or "").strip().lower()
     if mt not in ("movie", "tv"):
         raise bad_request("INVALID_MEDIA_TYPE", "media_type 仅支持 movie 或 tv")
-    configured, data, update_weekdays, episode_weekdays = tmdb_detail(db, media_type=mt, tmdb_id=tmdb_id)  # type: ignore[arg-type]
-    db.commit()
+    _configured, data, update_weekdays, episode_weekdays = tmdb_detail(None, media_type=mt, tmdb_id=tmdb_id)  # type: ignore[arg-type]
     return TMDBDetailOut(
         media_type=mt,
         data=data or {},

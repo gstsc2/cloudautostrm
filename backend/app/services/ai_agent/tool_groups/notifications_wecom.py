@@ -248,7 +248,7 @@ def build_tool_specs() -> list[AgentToolSpec]:
                     category_label="通知与 IM 渠道",
                     label="测试通知渠道推送",
                     description="向指定或全部已配置通知渠道发送一条测试消息并验证连通性（支持 channels 如 [\"wecom_bot\"] / [\"wecom_app\"] / [\"feishu\"] / [\"telegram\"] / [\"bark\"]）。",
-                    default_risk="read",
+                    default_risk="medium",
                     required_permission=NOTIFY_WRITE,
                     parameters={
                         "type": "object",
@@ -312,8 +312,8 @@ def build_tool_specs() -> list[AgentToolSpec]:
                     category_label="通知与 IM 渠道",
                     label="测试企业微信智能体发送",
                     description="使用当前已保存的企业微信双向智能体配置向指定 UserID（或默认接收人）发送一条连通性测试消息。",
-                    default_risk="read",
-                    required_permission=TASK_WRITE,
+                    default_risk="medium",
+                    required_permission=NOTIFY_WRITE,
                     parameters={
                         "type": "object",
                         "properties": {

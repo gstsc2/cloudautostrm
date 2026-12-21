@@ -7,6 +7,7 @@ import * as realVue from 'vue'
 import { createSSRApp, defineComponent, h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { TASK_WRITE } from '@/constants/permissions'
+import * as identifyWordsCodec from '../identifyWordsCodec'
 
 const SFC_PATH = path.resolve(__dirname, '../IdentifyWordsSection.vue')
 
@@ -54,6 +55,7 @@ function loadIdentifyWordsSection(mocks: Record<string, unknown>, lifecycle: { m
     if (id === '@/components/ui/button') return { Button: stubComp('Button') }
     if (id === '@/components/ui/input') return { Input: stubComp('Input') }
     if (id === '@/constants/permissions') return { TASK_WRITE }
+    if (id === './identifyWordsCodec') return identifyWordsCodec
     if (id in mocks) return mocks[id]
     throw new Error(`Unmocked import in IdentifyWordsSection test: ${id}`)
   }
@@ -97,6 +99,8 @@ describe('IdentifyWordsSection v3.1.0 learned aliases card', () => {
         '@/api/monitorOrganize': {
           fetchGlobalIdentifyWords: vi.fn().mockResolvedValue({ rules: [] }),
           updateGlobalIdentifyWords: vi.fn().mockResolvedValue({ rules: [] }),
+          exportGlobalIdentifyWords: vi.fn().mockResolvedValue({ text: '', items: [], count: 0 }),
+          importGlobalIdentifyWords: vi.fn().mockResolvedValue({ added: 0, skipped: 0, total: 0, items: [] }),
           fetchTmdbTvEpisodeGroups: vi.fn().mockResolvedValue({ tmdb_id: 1, groups: [] }),
           testIdentify: vi.fn(),
           fetchLearnedAliases,
@@ -106,9 +110,11 @@ describe('IdentifyWordsSection v3.1.0 learned aliases card', () => {
           unblockLearnedAliasKey: vi.fn(),
           clearLearnedAliases: vi.fn(),
         },
+        '@/composables/useSettingsDirtyGuard': { registerSettingsDirtyChecker: vi.fn() },
         '@/api/media': { searchTMDB: vi.fn().mockResolvedValue({ items: [] }) },
         '@/composables/useToast': { useToast: () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() } }) },
         '@/lib/driveAuth': { extractErrorMessage: (_e: unknown, fb: string) => fb },
+        '@/lib/clipboard': { copyToClipboard: vi.fn().mockResolvedValue(true) },
         '@/stores/auth': { useAuthStore: () => ({ permissions: [TASK_WRITE] }) },
       },
       lifecycle,

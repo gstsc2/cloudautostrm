@@ -91,7 +91,7 @@ const steps: TourStep[] = [
     key: 'monitor-organize',
     icon: FolderCog,
     badge: '整理',
-    title: '整理：整理记录 · 文件管理 · 监控与整理目录',
+    title: '整理：整理记录 · 文件管理 · 监控整理',
     desc: '一站查看整理总账、跨 10 大网盘与本地目录管理文件，并按网盘协议自适应配置自动监控整理与人工校对看板。',
     target: 'nav-organize-records',
     navGroup: 'group-organize',
@@ -115,7 +115,8 @@ const steps: TourStep[] = [
     badge: '播放与 302',
     title: '302 播放策略、一键链路探针与 CAS 灾备',
     desc: '在「系统设置 → 播放与 302」管理 302 路由策略、WebDAV (/dav/)、CAS 多盘秒传灾备，并可使用「一键 302 播放链路探针」逐段排查起播问题。',
-    target: 'nav-drives-strm',
+    target: 'nav-settings',
+    navGroup: 'group-system',
     to: '/settings?section=dl302',
   },
   {
@@ -344,7 +345,7 @@ watch([isOpen, stepIndex], ([open]) => {
 <template>
   <Teleport to="body">
     <Transition name="onboarding-fade">
-      <div v-if="isOpen" class="pointer-events-none fixed inset-0 z-[100]" role="dialog" aria-modal="true">
+      <div v-if="isOpen" class="pointer-events-none fixed inset-0 z-[95]" role="dialog" aria-modal="true">
         <!-- Dark backdrop panels around the highlighted target -->
         <div
           v-for="(p, i) in panelStyles"
@@ -369,7 +370,7 @@ watch([isOpen, stepIndex], ([open]) => {
         <!-- Glass tooltip card -->
         <div
           ref="tooltipEl"
-          class="modal-surface pointer-events-auto fixed z-[102] w-[min(368px,calc(100vw-24px))] overflow-hidden"
+          class="modal-surface pointer-events-auto fixed z-[90] w-[min(368px,calc(100vw-24px))] overflow-hidden"
           style="transition: top .22s ease, left .22s ease"
           :style="tooltipStyle"
         >

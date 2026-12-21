@@ -18,7 +18,9 @@ import os
 import re
 from typing import Any, Callable, Sequence
 
-from app.services.monitor_organize import applier, classify, episode_seq, identify, naming, tmdb_season_matcher
+from app.services.monitor_organize import applier, classify, episode_groups, episode_seq, identify, naming, tmdb_season_matcher
+
+from .group_normalization import normalize_prepared_groups
 
 logger = logging.getLogger(__name__)
 _TMDB_INDEX_MISS = object()
@@ -119,6 +121,11 @@ class OrganizePlanConfig:
     restore_disguised_iso: bool = False
     exclude_keywords: tuple[str, ...] = ()
     tmdb_season_skip_unmatched: bool = False
+    episode_order_mode: str = "aired"
+    tmdb_episode_group_id: str | None = None
+    work_episode_groups_json: str | None = None
+    global_words: tuple = ()
+    prepare_group_source: Callable | None = None
 
 
 @dataclass
@@ -164,178 +171,6 @@ class PlanStageResult:
     decisions: list[PlannedFileDecision]
     stopped: bool = False
     logs: list[str] = field(default_factory=list)
-
-
-def normalize_prepared_groups(prepared: list[dict[str, Any]], *, log: list[str] | None = None) -> None:
-    """R2-27 + R2-29 + v2.39.10: 同作品/同目录组级标题、年份与 TMDB ID 归一及同目录多数继承。
-
-    防止 AI 兜底逐文件独立返回不同标题导致同一部剧的同一季被拆成多个目录；
-    同时当同一非结构目录下 ≥50%（且至少 2 个）文件高置信度命中同一个剧集/综艺 TMDB ID 时，
-    同目录下因无片名而未命中或类型为 None 的衍生文件（如 `加更版.mp4`、`纯享_03.mkv`）自动继承该作品。
-    """
-    # v2.39.10 防线 3 + v2.39.11 合集免疫 & ≥70% 高置信投票门槛
-    from app.services.monitor_organize.identify_normalizers import is_no_vote_collection_dir
-
-    dir_buckets: dict[str, list[dict[str, Any]]] = {}
-    for entry in prepared:
-        ov = entry.get("override")
-        if ov is not None and (getattr(ov, "skip", False) or getattr(ov, "title", None)):
-            continue
-        record = entry.get("record")
-        parent_rel = str(getattr(record, "parent_rel", "") or "").strip().replace("\\", "/")
-        if not parent_rel:
-            continue
-        parent_leaf = parent_rel.rsplit("/", 1)[-1]
-        if (
-            not parent_leaf
-            or identify.is_structural_or_library_dir(parent_leaf)
-            or is_no_vote_collection_dir(parent_leaf)
-        ):
-            continue
-        dir_buckets.setdefault(parent_rel.lower(), []).append(entry)
-
-    for _dkey, d_members in dir_buckets.items():
-        if len(d_members) < 2:
-            continue
-        votes: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        for e in d_members:
-            st = e.get("state") or {}
-            tid = str(st.get("tmdb_id") or "").strip()
-            mt = str(e.get("media_type") or st.get("media_type") or "").strip().lower()
-            if tid and mt == "tv" and not st.get("needs_confirm"):
-                votes.setdefault((mt, tid), []).append(e)
-        if not votes:
-            continue
-        (win_mt, win_tid), win_entries = max(votes.items(), key=lambda kv: len(kv[1]))
-        # 严格 ≥2/3 高置信投票门槛（且至少 2 个文件；拦截 50% 杂盘目录如 2/4，放行 2/3 或 3/4 同剧衍生文件）
-        if len(win_entries) < 2 or (len(win_entries) * 3 < len(d_members) * 2):
-            continue
-        donor = win_entries[0]
-        d_state = donor.get("state") or {}
-        d_title = str(d_state.get("title") or "").strip()
-        if not d_title or identify._is_residue_title(d_title):
-            continue
-        d_year = d_state.get("year")
-        d_cat = donor.get("category")
-        d_cat_dir = donor.get("category_dir")
-        d_details = donor.get("details")
-        from app.services.monitor_organize.dir_consensus import _has_conflicting_foreign_title, normalize_title_key
-        d_title_keys = {k for k in (normalize_title_key(d_title), normalize_title_key(str(d_state.get("alt_title") or ""))) if k}
-        inherited_cnt = 0
-        for m in d_members:
-            m_st = m.get("state") or {}
-            if m_st.get("is_extra"):
-                continue
-            if str(m_st.get("tmdb_id") or "").strip():
-                continue
-            m_rec_name = str(getattr(m.get("record"), "name", "") or "").strip()
-            if m_rec_name and _has_conflicting_foreign_title(m_rec_name, d_title_keys):
-                continue
-            m_st["title"] = d_title
-            m_st["tmdb_id"] = win_tid
-            m_st["media_type"] = win_mt
-            m["media_type"] = win_mt
-            if d_year and not m_st.get("year"):
-                m_st["year"] = d_year
-            if d_details and not m.get("details"):
-                m["details"] = d_details
-            if d_cat and d_cat != "未分类" and (not m.get("category") or m.get("category") == "未分类"):
-                m["category"] = d_cat
-                m["category_dir"] = d_cat_dir or d_cat
-            if m_st.get("season") is None and d_state.get("season") is not None:
-                m_st["season"] = d_state.get("season")
-            if m_st.get("needs_confirm") and (m_st.get("episode") is not None or m_st.get("period_no") is not None):
-                m_st["needs_confirm"] = False
-            m_st["reason"] = "；".join(filter(None, (m_st.get("reason"), f"同目录上下文继承→{d_title}(TMDB:{win_tid})")))
-            m["work_key"] = f"{win_mt}|{d_title}"
-            inherited_cnt += 1
-        if inherited_cnt and log is not None:
-            log.append(f"同目录上下文继承：为 {inherited_cnt} 个同目录衍生文件继承「{d_title}」(TMDB:{win_tid})")
-
-    clusters: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for entry in prepared:
-        ov = entry.get("override")
-        if ov is not None and (getattr(ov, "skip", False) or getattr(ov, "title", None)):
-            continue
-        state = entry.get("state") or {}
-        media_type = str(entry.get("media_type") or state.get("media_type") or "").strip().lower()
-        if media_type not in ("tv", "movie"):
-            continue
-        record = entry.get("record")
-        parent_rel = str(getattr(record, "parent_rel", "") or "").strip().replace("\\", "/")
-        parent_leaf = parent_rel.rsplit("/", 1)[-1] if parent_rel else ""
-        parent_is_structural = (not parent_leaf) or identify.is_structural_or_library_dir(parent_leaf)
-        parent_work = str(entry.get("parent_work_title") or "").strip()
-        if parent_work:
-            ckey = f"work:{identify._normalize_for_compare(parent_work)}"
-        elif parent_rel and not parent_is_structural and media_type == "tv":
-            ckey = f"dir:{parent_rel.lower()}"
-        elif state.get("tmdb_id"):
-            ckey = f"tmdb:{state.get('tmdb_id')}"
-        else:
-            norm_t = identify._normalize_for_compare(str(state.get("title") or ""))
-            if not norm_t:
-                continue
-            ckey = f"title:{norm_t}"
-        clusters.setdefault((media_type, ckey), []).append(entry)
-
-    for (_mt, _ckey), members in clusters.items():
-        if len(members) < 2:
-            continue
-
-        def _anchor_rank(e: dict[str, Any]) -> tuple[Any, ...]:
-            st = e.get("state") or {}
-            title = str(st.get("title") or "").strip()
-            valid_title = bool(title) and not identify._is_residue_title(title)
-            has_tmdb = 1 if st.get("tmdb_id") else 0
-            stage = str(st.get("stage") or "")
-            stage_score = 3 if stage == "tmdb" else (2 if stage == "ai" else (1 if stage == "rule" else 0))
-            conf = float(st.get("confidence") or 0.0)
-            has_cjk = 1 if any("\u4e00" <= ch <= "\u9fff" for ch in title) else 0
-            has_year = 1 if st.get("year") else 0
-            return (1 if valid_title else 0, has_tmdb, stage_score, round(conf, 3), has_cjk, has_year, len(title))
-
-        anchor = max(members, key=_anchor_rank)
-        a_state = anchor.get("state") or {}
-        a_title = str(a_state.get("title") or "").strip()
-        if not a_title or identify._is_residue_title(a_title):
-            continue
-        a_year = a_state.get("year")
-        a_tmdb_id = a_state.get("tmdb_id")
-        a_cat = anchor.get("category")
-        a_cat_dir = anchor.get("category_dir")
-        unified_count = 0
-
-        for member in members:
-            m_state = member.get("state") or {}
-            m_title = str(m_state.get("title") or "").strip()
-            changed = False
-            if m_title != a_title:
-                m_state["title"] = a_title
-                changed = True
-            if a_year and not m_state.get("year"):
-                m_state["year"] = a_year
-                changed = True
-            if a_tmdb_id and not m_state.get("tmdb_id"):
-                m_state["tmdb_id"] = a_tmdb_id
-                changed = True
-            if a_cat and a_cat != "未分类" and (not member.get("category") or member.get("category") == "未分类"):
-                member["category"] = a_cat
-                member["category_dir"] = a_cat_dir or a_cat
-                changed = True
-            if changed and m_state.get("needs_confirm") and not a_state.get("needs_confirm"):
-                if member.get("media_type") == "tv" and m_state.get("has_explicit_episode") and "冲突" not in str(m_state.get("reason") or ""):
-                    m_state["needs_confirm"] = False
-            if changed:
-                unified_count += 1
-                m_state["reason"] = (
-                    (str(m_state.get("reason") or "") + "；" if m_state.get("reason") else "")
-                    + f"组级归一→{a_title}"
-                )
-            member["work_key"] = f"{member.get('media_type') or 'unknown'}|{a_title}"
-
-        if unified_count and log is not None:
-            log.append(f"组级归一：将 {unified_count}/{len(members)} 个同组文件标题统一为「{a_title}」")
 
 
 def resolve_variety_extra_decision(
@@ -650,13 +485,15 @@ def _resolve_tmdb_season_for_entry(
     season_value: int | None,
     episode_value: int | None,
     config: OrganizePlanConfig,
-    tmdb_index_cache: dict[int, Any] | None,
+    tmdb_index_cache: dict[tuple[int, str | None], Any] | None,
     fetch_override_details: Callable[..., Any] | None,
 ) -> tuple[bool, int | None, int | None, str | None, str, bool, str]:
     """在 `tmdb_season` 模式下为单条待整理文件执行 TMDB 全季（含 Season 0）匹配。
 
     返回 `(handled, season_value, episode_value, file_override, excluded_reason, needs_confirm, confirm_reason)`。
     """
+    if state.get("episode_order_error") or entry.get("order_mapped"):
+        return True, season_value, episode_value, None, "", False, ""
     is_tmdb_season_candidate = (
         config.variety_episode_mode == episode_seq.VARIETY_EPISODE_MODE_TMDB_SEASON
         and media_type == "tv"
@@ -673,10 +510,11 @@ def _resolve_tmdb_season_for_entry(
         return False, season_value, episode_value, None, "", False, ""
 
     tid_key = to_int(state.get("tmdb_id")) or 0
+    cache_key = tid_key, state.get("episode_group_id")
     show_title = str(state.get("title") or "").strip()
     idx_obj: Any = None
-    if tmdb_index_cache is not None and tid_key > 0 and tid_key in tmdb_index_cache:
-        cached_idx = tmdb_index_cache[tid_key]
+    if tmdb_index_cache is not None and tid_key > 0 and cache_key in tmdb_index_cache:
+        cached_idx = tmdb_index_cache[cache_key]
         if cached_idx is _TMDB_INDEX_MISS:
             return False, season_value, episode_value, None, "", False, ""
         idx_obj = cached_idx
@@ -702,14 +540,14 @@ def _resolve_tmdb_season_for_entry(
             idx_obj = tmdb_season_matcher.TmdbEpisodeIndex(seasons_full, show_title=show_title)
             if idx_obj.all_episodes:
                 if tmdb_index_cache is not None and tid_key > 0:
-                    tmdb_index_cache[tid_key] = idx_obj
+                    tmdb_index_cache[cache_key] = idx_obj
             else:
                 if tmdb_index_cache is not None and tid_key > 0:
-                    tmdb_index_cache[tid_key] = _TMDB_INDEX_MISS
+                    tmdb_index_cache[cache_key] = _TMDB_INDEX_MISS
                 return False, season_value, episode_value, None, "", False, ""
         else:
             if tmdb_index_cache is not None and tid_key > 0:
-                tmdb_index_cache[tid_key] = _TMDB_INDEX_MISS
+                tmdb_index_cache[cache_key] = _TMDB_INDEX_MISS
             return False, season_value, episode_value, None, "", False, ""
 
     if not getattr(idx_obj, "all_episodes", None):
@@ -741,6 +579,7 @@ def _resolve_tmdb_season_for_entry(
             ext=ext_of(rec_name) or ".mp4",
             min_ep_width=min_w,
         )
+        file_override = naming.add_variety_template_id(file_override, getattr(config.templates, "tv_file", None), tid_key)
         hit_note = (
             f"TMDB 全季精准命中 S{sv:02d}E{ev:0{min_w}d}"
             + (f"《{mres.tmdb_title}》" if mres.tmdb_title else "")
@@ -773,30 +612,9 @@ def _resolve_tmdb_season_for_entry(
     return True, sv_out, ev_out, None, "", True, "TMDB 全季匹配置信度不足或存在相近候选，需人工确认"
 
 
-def _build_single_decision(
-    entry: dict[str, Any],
-    *,
-    config: OrganizePlanConfig,
-    seq_map: dict[Any, tuple[int | None, str]],
-    used_slots: dict[tuple[str, int], set[int]],
-    tmdb_index_cache: dict[int, Any] | None = None,
-    fetch_override_details: Callable[..., Any] | None = None,
-) -> PlannedFileDecision:
-    record = entry["record"]
-    payload = entry["payload"]
-    state = entry["state"]
-    media_type = entry["media_type"]
-    rule_reason = entry["rule_reason"]
-    category = entry["category"]
-    category_dir = entry["category_dir"]
-    locked_ov = entry.get("override")
-
-    origin_path = applier.norm_join(config.source_dir_path, getattr(record, "rel_path", "") or "")
-    rec_id = getattr(record, "id", None)
-    rec_fid = str(getattr(record, "fid", "") or "")
-    rec_name = str(getattr(record, "name", "") or "")
-    parent_rel = str(getattr(record, "parent_rel", "") or "")
-
+def _skip_decision(record, state, locked_ov, origin_path, media_type, category, category_dir, entry):
+    rec_id, rec_fid = getattr(record, "id", None), str(getattr(record, "fid", "") or "")
+    rec_name, parent_rel = str(record.name), str(getattr(record, "parent_rel", "") or "")
     if locked_ov is not None and getattr(locked_ov, "skip", False):
         return _build_manual_skip_decision(
             record=record,
@@ -852,13 +670,13 @@ def _build_single_decision(
             state=state,
         )
 
-    ep_seq, ep_key = seq_map.get(rec_id, (None, entry["episode_key"]))
-    season_value = to_int(state.get("season"))
-    episode_value = to_int(state.get("episode"))
-    period_no = to_int(state.get("period_no"))
-    part_value = str(state.get("part") or "").strip()
-    version_tag_value = str(state.get("version_tag") or "").strip()
+    return None
 
+
+def _plan_episode_slot(
+    entry, state, media_type, category, category_dir, locked_ov, rec_name, parent_rel, season_value,
+    episode_value, config, tmdb_index_cache, fetch_override_details, ep_seq, used_slots,
+):
     (
         tmdb_season_handled,
         season_value,
@@ -929,6 +747,50 @@ def _build_single_decision(
             used_slots=used_slots,
         )
 
+    return (season_value, episode_value, ep_seq, is_slot_episode, tmdb_season_file_override,
+            variety_extra_excluded_reason, tmdb_season_needs_confirm, tmdb_season_confirm_reason)
+
+
+def _build_single_decision(
+    entry: dict[str, Any],
+    *,
+    config: OrganizePlanConfig,
+    seq_map: dict[Any, tuple[int | None, str]],
+    used_slots: dict[tuple[str, int], set[int]],
+    tmdb_index_cache: dict[tuple[int, str | None], Any] | None = None,
+    fetch_override_details: Callable[..., Any] | None = None,
+) -> PlannedFileDecision:
+    record = entry["record"]
+    payload = entry["payload"]
+    state = entry["state"]
+    media_type = entry["media_type"]
+    rule_reason = entry["rule_reason"]
+    category = entry["category"]
+    category_dir = entry["category_dir"]
+    locked_ov = entry.get("override")
+
+    origin_path = applier.norm_join(config.source_dir_path, getattr(record, "rel_path", "") or "")
+    rec_id = getattr(record, "id", None)
+    rec_fid = str(getattr(record, "fid", "") or "")
+    rec_name = str(getattr(record, "name", "") or "")
+    parent_rel = str(getattr(record, "parent_rel", "") or "")
+
+    skipped = _skip_decision(record, state, locked_ov, origin_path, media_type, category, category_dir, entry)
+    if skipped:
+        return skipped
+
+    ep_seq, ep_key = seq_map.get(rec_id, (None, entry["episode_key"]))
+    season_value = to_int(state.get("season"))
+    episode_value = to_int(state.get("episode"))
+    period_no = to_int(state.get("period_no"))
+    part_value = str(state.get("part") or "").strip()
+    version_tag_value = str(state.get("version_tag") or "").strip()
+
+    (season_value, episode_value, ep_seq, is_slot_episode, tmdb_season_file_override, variety_extra_excluded_reason,
+     tmdb_season_needs_confirm, tmdb_season_confirm_reason) = _plan_episode_slot(
+        entry, state, media_type, category, category_dir, locked_ov, rec_name, parent_rel, season_value,
+        episode_value, config, tmdb_index_cache, fetch_override_details, ep_seq, used_slots,
+    )
     plan = _build_name_plan_for_entry(
         state=state,
         media_type=media_type,
@@ -962,6 +824,8 @@ def _build_single_decision(
         if tmdb_season_needs_confirm:
             needs_confirm_flag = True
             confirm_reason = confirm_reason or tmdb_season_confirm_reason or "TMDB 全季匹配置信度不足或存在相近候选，需人工确认"
+    if state.get("episode_order_error"):
+        plan, confirm_reason = None, state["episode_order_error"]
     if plan is None:
         needs_confirm_flag = True
         confirm_reason = confirm_reason or "无法生成目标路径"
@@ -1028,6 +892,58 @@ def _build_single_decision(
     )
 
 
+def _apply_episode_orders(prepared, config, log):
+    pending = []
+    for entry in prepared:
+        if entry.get("media_type") != "tv" or not entry.get("payload"):
+            continue
+        state, record = entry["state"], entry["record"]
+        ov = entry.get("override")
+        tid = to_int(state.get("tmdb_id")) or 0
+        path = "/".join((config.source_dir_path, str(getattr(record, "parent_rel", "") or ""), record.name))
+        choice = episode_groups.choose_episode_order(
+            task=config, override=ov, tmdb_id=tid, path=path,
+            global_group_id=state.get("episode_group_id"), words=config.global_words,
+        )
+        if choice[0] == "aired":
+            state["episode_group_id"] = None
+            continue
+        pinned = bool(ov and getattr(ov, "episode", None) is not None)
+        pending.append((entry, tid, choice, pinned, record.name))
+    if not pending:
+        return
+    source = config.prepare_group_source() if config.prepare_group_source else None
+    resolved = {}
+    for entry, tid, (mode, gid, origin), pinned, name in pending:
+        state, details = entry["state"], entry.get("details") or {}
+        key = (tid, mode, gid)
+        if key not in resolved:
+            resolved[key] = episode_groups.resolve_episode_order(
+                tmdb_id=tid, mode=mode, group_id=gid, source=source,
+                seasons=details.get("seasons_full") or details.get("seasons"),
+            )
+        order = resolved[key]
+        state.update(episode_order_mode=order.mode, episode_group_id=order.group_id, episode_order_source=origin)
+        if order.notice and log is not None and order.notice not in log:
+            log.append(order.notice)
+        if order.error:
+            state.update(episode_order_error=order.error, needs_confirm=True)
+            continue
+        if order.mode == "aired":
+            continue
+        entry["details"] = order.details(details)
+        ep = to_int(state.get("episode"))
+        if not pinned and order.mode == "absolute":
+            ep = identify.parse_media_name(name).episode or ep
+        slot = order.slot(to_int(state.get("season")), ep, pinned=pinned)
+        if slot:
+            state["season"], state["episode"] = slot
+            entry["order_mapped"] = True
+            state["reason"] = "；".join(filter(None, (state.get("reason"), f"TMDB {order.group_id or order.mode}")))
+        elif not state.get("is_variety") or pinned:
+            state.update(episode_order_error="needs_confirm: unmatched group episode", needs_confirm=True)
+
+
 def plan_prepared_entries(
     prepared: list[dict[str, Any]],
     *,
@@ -1040,6 +956,7 @@ def plan_prepared_entries(
 
     apply_prepared_directory_consensus(prepared, source_root=config.source_dir_path, log=log)
     normalize_prepared_groups(prepared, log=log)
+    _apply_episode_orders(prepared, config, log)
 
     seq_map = episode_seq.assign_sequences(
         [
@@ -1065,7 +982,7 @@ def plan_prepared_entries(
                 sn0 = to_int((e0.get("state") or {}).get("season")) or 1
                 used_slots.setdefault((str(e0.get("work_key") or ""), sn0), set()).add(persisted_s)
 
-    tmdb_index_cache: dict[int, Any] = {}
+    tmdb_index_cache: dict[tuple[int, str | None], Any] = {}
     return [
         _build_single_decision(
             entry,
@@ -1144,46 +1061,20 @@ def _prepare_single_record(
     if config.is_local_source and config.source_dir_path:
         local_nfo_dir = os.path.join(config.source_dir_path, parent_rel) if parent_rel else config.source_dir_path
     rec_source_id = getattr(record, "source_id", None)
+    kwargs = dict(
+        file_name=rec_name, parent_dir=parent_rel, fallback_title=effective_fallback,
+        directory_title=parent_work_title, path_hint=config.source_dir_path,
+        media_type_hint=(ov_media_type if ov_media_type in ("movie", "tv") else config.task_media_type),
+        use_tmdb=bool(config.use_tmdb), ai_enabled=bool(config.ai_enabled),
+    )
+    context = dict(sibling_names=sibling_names, local_nfo_dir=local_nfo_dir)
     try:
-        payload = identify_fn(
-            file_name=rec_name,
-            parent_dir=parent_rel,
-            fallback_title=effective_fallback,
-            directory_title=parent_work_title,
-            path_hint=config.source_dir_path,
-            media_type_hint=(ov_media_type if ov_media_type in ("movie", "tv") else config.task_media_type),
-            use_tmdb=bool(config.use_tmdb),
-            ai_enabled=bool(config.ai_enabled),
-            sibling_names=sibling_names,
-            local_nfo_dir=local_nfo_dir,
-            source_id=rec_source_id,
-            current_fid=rec_fid,
-        )
+        payload = identify_fn(**kwargs, **context, source_id=rec_source_id, current_fid=rec_fid)
     except TypeError:
         try:
-            payload = identify_fn(
-                file_name=rec_name,
-                parent_dir=parent_rel,
-                fallback_title=effective_fallback,
-                directory_title=parent_work_title,
-                path_hint=config.source_dir_path,
-                media_type_hint=(ov_media_type if ov_media_type in ("movie", "tv") else config.task_media_type),
-                use_tmdb=bool(config.use_tmdb),
-                ai_enabled=bool(config.ai_enabled),
-                sibling_names=sibling_names,
-                local_nfo_dir=local_nfo_dir,
-            )
+            payload = identify_fn(**kwargs, **context)
         except TypeError:
-            payload = identify_fn(
-                file_name=rec_name,
-                parent_dir=parent_rel,
-                fallback_title=effective_fallback,
-                directory_title=parent_work_title,
-                path_hint=config.source_dir_path,
-                media_type_hint=(ov_media_type if ov_media_type in ("movie", "tv") else config.task_media_type),
-                use_tmdb=bool(config.use_tmdb),
-                ai_enabled=bool(config.ai_enabled),
-            )
+            payload = identify_fn(**kwargs)
     state = payload.to_payload()
     media_type = decide_media_type(state, config.task_media_type)
     details = payload.details
@@ -1278,6 +1169,8 @@ class _OverrideSnapshot:
     tmdb_id: Any
     category: Any
     note: Any
+    episode_order_mode: str | None = None
+    episode_group_id: str | None = None
 
 
 def _snapshot_record(record: Any) -> _RecordSnapshot:
@@ -1303,6 +1196,8 @@ def _snapshot_override(locked_ov: Any) -> _OverrideSnapshot | None:
         tmdb_id=getattr(locked_ov, "tmdb_id", None),
         category=getattr(locked_ov, "category", None),
         note=getattr(locked_ov, "note", None),
+        episode_order_mode=getattr(locked_ov, "episode_order_mode", None),
+        episode_group_id=getattr(locked_ov, "episode_group_id", None),
     )
 
 

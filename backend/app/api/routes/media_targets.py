@@ -56,6 +56,7 @@ from app.schemas.media_post import (
 from app.services import audit
 from app.services.media_targets import list_external_media_targets, probe_draft_media_target
 from app.services.media_post import refresh as refresh_service
+from app.services.sync_plugin_legacy_migration import RETIRED_LEGACY_SYNC_PLUGINS, migrate_retired_legacy_media_sync_plugins
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -186,6 +187,8 @@ def create_target(
     )
     db.add(target)
     db.flush()
+    if target.kind in RETIRED_LEGACY_SYNC_PLUGINS:
+        migrate_retired_legacy_media_sync_plugins(db, recheck_kind=target.kind)
     _audit(db, current, request, action="media_target.create", target_type="external_media_target", target_id=str(target.id))
     db.commit()
     db.refresh(target)
@@ -305,6 +308,8 @@ def update_target(
             if text and text != MASKED_TOKEN:
                 setattr(target, secret_field, text)
 
+    if target.kind in RETIRED_LEGACY_SYNC_PLUGINS:
+        migrate_retired_legacy_media_sync_plugins(db, recheck_kind=target.kind)
     _audit(db, current, request, action="media_target.update", target_type="external_media_target", target_id=str(target.id))
     db.commit()
     db.refresh(target)

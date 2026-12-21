@@ -17,6 +17,7 @@ import {
 import { useToast } from '@/composables/useToast'
 import {
   CLOUD115_CLIENT_OPTIONS,
+  isVerificationRequiredStatus,
   supportsQrcodeAuth,
   supportsQrcodeClientType,
   supportsSmsLoginAuth,
@@ -26,6 +27,7 @@ import {
   extractErrorMessage,
   normalizeDriveType,
 } from '@/lib/driveAuth'
+import { resolveQrcodeImageSrc } from '@/lib/qrcodeSvg'
 import type { DriveAccountAuthChallenge, DriveAccountAuthMethod } from '@/types/extensions'
 
 interface Props {
@@ -91,6 +93,12 @@ const driveType = computed(() =>
   normalizeDriveType(props.driveType || payload.value.drive_type || ''),
 )
 const canStartQrcode = computed(() => supportsQrcodeAuth(driveType.value))
+const isQrcodeExpired = computed(() =>
+  !sessionId.value ||
+  (remainingSeconds.value !== null && remainingSeconds.value <= 0) ||
+  ['EXPIRED', 'CANCELED'].includes(String(payload.value.status || '').toUpperCase()) ||
+  /已过期|已失效|(?:二维码|会话|扫码登录)(?:已)?(?:过期|失效|无效|不存在)|无效的?会话|invalid session|session (?:is )?(?:expired|invalid)/i.test(payload.value.message || ''),
+)
 const canStartSms = computed(() => supportsSmsLoginAuth(driveType.value))
 const isSmsPhoneEditable = computed(() => Boolean(payload.value.editable_phone))
 const smsBannerText = computed(() => {
@@ -133,9 +141,12 @@ const qrcodeSuccessMessage = computed(() =>
         ? 'TV 凭据已保存（整理/302 仍需补充网页 Cookie）'
         : '扫码成功，账号已登录',
 )
-const qrcodeImageSrc = computed(() => String(payload.value.qrcode_image || payload.value.qrcode_url || '').trim())
+const qrcodeImageSrc = computed(() =>
+  resolveQrcodeImageSrc(String(payload.value.qrcode_image || payload.value.qrcode_url || '').trim()),
+)
 
 function stopCountdown() {
+  remainingSeconds.value = null
   if (countdownTimer) {
     window.clearInterval(countdownTimer)
     countdownTimer = null
@@ -143,7 +154,6 @@ function stopCountdown() {
 }
 
 function startCountdownFromPayload(p: Record<string, any>) {
-  stopCountdown()
   const nowSec = Math.floor(Date.now() / 1000)
   let secs: number | null = null
   if (typeof p.expires_at === 'number' && p.expires_at > nowSec) {
@@ -157,8 +167,8 @@ function startCountdownFromPayload(p: Record<string, any>) {
   countdownTimer = window.setInterval(() => {
     if (remainingSeconds.value === null) return
     if (remainingSeconds.value <= 1) {
-      remainingSeconds.value = 0
       stopCountdown()
+      remainingSeconds.value = 0
       stopPoll()
       payload.value = {
         ...payload.value,
@@ -180,13 +190,14 @@ function clearPollTimer() {
 
 function stopPoll() {
   pollGeneration += 1
+  qrcodePolling.value = false
   clearPollTimer()
   pollRetryDelay.value = 0
 }
 
 function scheduleNextPoll(delayMs: number, gen: number) {
   clearPollTimer()
-  if (gen !== pollGeneration || !sessionId.value || remainingSeconds.value === 0) {
+  if (gen !== pollGeneration || isQrcodeExpired.value) {
     return
   }
   pollTimer = window.setTimeout(() => {
@@ -197,21 +208,27 @@ function scheduleNextPoll(delayMs: number, gen: number) {
 
 function startAutoPoll() {
   stopPoll()
-  const gen = pollGeneration
+  stopCountdown()
+  if (isQrcodeExpired.value || isVerificationRequiredStatus(payload.value.status)) return false
   startCountdownFromPayload(payload.value)
   // D-32: 串行轮询（上一次返回后再排下一次，同源并发恒为 1）
-  scheduleNextPoll(2000, gen)
+  scheduleNextPoll(2000, pollGeneration)
+  return true
 }
 
-function triggerManualPoll() {
+async function triggerManualPoll() {
+  if (isQrcodeExpired.value) {
+    if (!canStartQrcode.value) return startFlow()
+    if (await startQrcodeFlow()) toast.success('已获取新二维码，请使用 App 扫码')
+    return
+  }
   clearPollTimer()
-  void pollQrcodeOnce(pollGeneration)
+  await pollQrcodeOnce(pollGeneration)
 }
 
 function resetState() {
   stopPoll()
   stopCountdown()
-  remainingSeconds.value = null
   method.value = 'captcha'
   sessionId.value = ''
   payload.value = {}
@@ -240,6 +257,7 @@ function handleSuccess() {
 
 async function startFlow() {
   stopPoll()
+  stopCountdown()
   loading.value = true
   try {
     sessionId.value = ''
@@ -278,21 +296,26 @@ async function startFlow() {
 
 async function startQrcodeFlow() {
   stopPoll()
+  stopCountdown()
+  if (method.value === 'qrcode') sessionId.value = ''
+  const gen = pollGeneration
   loading.value = true
   try {
     const resp = await startDriveAccountQrcodeAuth(
       props.accountId,
       showClientTypeSelect.value ? { client_type: clientType.value } : undefined,
     )
+    if (gen !== pollGeneration) return false
     method.value = 'qrcode'
     sessionId.value = String(resp.session_id || '')
     payload.value = { ...(resp.payload || {}), drive_type: String(resp.drive_type || driveType.value || '') }
-    startAutoPoll()
   } catch (e) {
-    toast.error(extractErrorMessage(e, '发起扫码失败'))
+    if (gen === pollGeneration) toast.error(extractErrorMessage(e, '发起扫码失败'))
+    return false
   } finally {
-    loading.value = false
+    if (gen === pollGeneration) loading.value = false
   }
+  return startAutoPoll()
 }
 
 async function startSmsFlow() {
@@ -442,7 +465,7 @@ async function submitSms() {
 }
 
 async function pollQrcodeOnce(gen = pollGeneration) {
-  if (gen !== pollGeneration || !sessionId.value || qrcodePolling.value || remainingSeconds.value === 0) return
+  if (gen !== pollGeneration || qrcodePolling.value || isQrcodeExpired.value) return
   const activeSessionId = sessionId.value
   qrcodePolling.value = true
   let nextDelay: number | null = 2000
@@ -466,8 +489,7 @@ async function pollQrcodeOnce(gen = pollGeneration) {
       message: String(res?.message || res?.payload?.message || payload.value.message || '等待扫码'),
       drive_type: String(res?.drive_type || payload.value.drive_type || ''),
     }
-    const status = String(payload.value.status || '').toUpperCase()
-    if (status === 'EXPIRED' || status === 'CANCELED') {
+    if (isQrcodeExpired.value || isVerificationRequiredStatus(payload.value.status)) {
       stopPoll()
       stopCountdown()
       nextDelay = null
@@ -496,8 +518,7 @@ async function pollQrcodeOnce(gen = pollGeneration) {
     if (challenge) {
       pollRetryDelay.value = 0
       payload.value = { ...payload.value, ...(challenge.payload || {}), drive_type: challenge.drive_type }
-      const status = String(payload.value.status || '').toUpperCase()
-      if (status === 'EXPIRED' || status === 'CANCELED') {
+      if (isQrcodeExpired.value) {
         stopPoll()
         stopCountdown()
         nextDelay = null
@@ -507,6 +528,7 @@ async function pollQrcodeOnce(gen = pollGeneration) {
     if (httpStatus === 401 || httpStatus === 403 || httpStatus === 404 || errCode === 'DRIVE_ACCOUNT_AUTH_METHOD_MISMATCH') {
       stopPoll()
       stopCountdown()
+      sessionId.value = ''
       payload.value = {
         ...payload.value,
         message: extractErrorMessage(e, '扫码会话已失效，请重新生成二维码'),
@@ -522,9 +544,9 @@ async function pollQrcodeOnce(gen = pollGeneration) {
     }
     nextDelay = pollRetryDelay.value
   } finally {
-    qrcodePolling.value = false
-    if (nextDelay !== null && gen === pollGeneration && sessionId.value && remainingSeconds.value !== 0) {
-      scheduleNextPoll(nextDelay, gen)
+    if (gen === pollGeneration) {
+      qrcodePolling.value = false
+      if (nextDelay !== null) scheduleNextPoll(nextDelay, gen)
     }
   }
 }
@@ -728,9 +750,9 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
                 <div class="flex w-full gap-2">
-                  <Button variant="outline" class="flex-1" :disabled="qrcodePolling" @click="triggerManualPoll">
+                  <Button variant="outline" class="flex-1" :disabled="loading || qrcodePolling" @click="triggerManualPoll">
                     <RefreshCw class="mr-1 h-4 w-4" :class="{ 'animate-spin': qrcodePolling }" />
-                    刷新状态
+                    {{ isQrcodeExpired ? '刷新二维码' : '刷新状态' }}
                   </Button>
                   <Button v-if="canStartQrcode" class="flex-1" @click="startQrcodeFlow">
                     <QrCode class="mr-1 h-4 w-4" />

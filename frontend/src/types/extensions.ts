@@ -84,7 +84,7 @@ export type DriveAccountLsdirCacheStatus = {
 
 export type DriveAccountRole = 'standalone' | 'master' | 'sub_player' | 'cas_backup'
 export type MasterPlaybackPolicy = 'master_fallback_only' | 'master_storage_only' | 'master_active'
-export type OffloadMode = 'auto' | 'post_ingest_mirror' | 'jit' | 'mirror_only'
+export type OffloadMode = 'auto' | 'post_ingest_mirror' | 'jit' | 'existing_only' | 'mirror_only'
 export type Cloud189StorageSpace = 'personal' | 'family'
 
 export type DriveAccountItem = {
@@ -132,8 +132,24 @@ export type DriveAccountItem = {
   dl2_cooldown_remaining_s?: number
   dl2_daily_redirects?: number
   dl2_quota_exhausted?: boolean
+  dl2_last_error?: string
+  dl2_vip_limited?: boolean
+  share_recently_restricted?: boolean
+  share_restricted_until_unix?: number
+  dl2_throttled?: boolean
+  dl2_throttle_detail?: string
+  dl2_daily_streamed_bytes?: number
+  capacity_unknown?: boolean
+  share_restricted?: boolean
+  share_restricted_reason?: string
+  share_cooldown_remaining_sec?: number
+  active_strict_leases?: number
+  cooldown_leases_count?: number
+  risk_frozen?: boolean
+  risk_freeze_remaining_sec?: number
   account_role?: DriveAccountRole
   master_account_id?: number | null
+  master_account_ids?: number[]
   master_playback_policy?: MasterPlaybackPolicy
   offload_mode?: OffloadMode
   replica_cache_dir?: string
@@ -161,6 +177,8 @@ export type BulkDriveProbeStatus = {
 export type DriveAccountBatchActionPayload = {
   account_ids: number[]
   action: 'enable' | 'disable' | 'probe' | 'update_routing' | 'delete'
+  expected_revision?: string
+  expected_policy_revision?: number
   priority?: number | null
   dl2_weight?: number | null
   dl2_max_qps?: number | null

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+
+RouteStrategy = Literal["priority", "weighted_rr", "smart", "sticky_ip", "least_used", "auto"]
 
 
 class DL302SupportedDriverOut(BaseModel):
@@ -111,6 +114,9 @@ class DL302StrmSummaryOut(BaseModel):
 
 
 class ProxyTargetOut(BaseModel):
+    ws_insecure_skip_verify: bool = False
+    media_account_id: int = Field(0, ge=0)
+    media_drive_type: str = Field("", max_length=32)
     id: str
     name: str
     type: Literal["fnos", "emby", "jellyfin", "generic"]
@@ -126,6 +132,9 @@ class ProxyTargetOut(BaseModel):
 
 
 class ProxyTargetIn(BaseModel):
+    ws_insecure_skip_verify: bool = False
+    media_account_id: int = Field(0, ge=0)
+    media_drive_type: str = Field("", max_length=32)
     id: str | None = None
     name: str
     type: Literal["fnos", "emby", "jellyfin", "generic"]
@@ -153,6 +162,7 @@ class DL302ConfigOut(BaseModel):
     strm_prefix_url: str | None = None
     strm_include_cas_root_dir: bool = False
     strm_embed_fid_anchor: bool = True
+    strm_sidecar_mode: Literal["off", "incremental_subtitle", "manual_full"] = "incremental_subtitle"
     strm_mirror_sidecars: bool = False
     strm_sidecar_categories: list[Literal["subtitle", "nfo", "artwork"]] = Field(
         default_factory=lambda: ["subtitle", "nfo", "artwork"]
@@ -164,12 +174,12 @@ class DL302ConfigOut(BaseModel):
     cas_root_dir: str | None = None
     cas_workers: int = 4
     dl2_strm_drives: list[str] = Field(default_factory=lambda: ["cloud189"])
-    dl2_route_strategy: Literal["priority", "weighted_rr", "smart", "sticky_ip"] = "priority"
+    dl2_route_strategy: RouteStrategy = "priority"
     dl2_prefer_cached_account: bool = True
     quark_download_api: Literal["auto", "tv", "web"] = "auto"
     quark_intranet_transport: Literal["auto", "redirect", "proxy"] = "auto"
-    pan123_transport: Literal["redirect", "proxy", "wan_proxy"] = "wan_proxy"
-    pan123_ephemeral_play_mode: Literal["auto_on_50006", "always", "off"] = "auto_on_50006"
+    pan123_transport: Literal["redirect", "proxy", "wan_proxy"] = "redirect"
+    pan123_ephemeral_play_mode: Literal["auto_on_50006", "always", "off"] = "off"
     guangya_transport: Literal["auto", "redirect", "proxy"] = "auto"
     quark_play_mode: Literal["all_streaming", "wan_streaming", "download"] = "download"
     quark_wan_streaming_enabled: bool = False
@@ -199,6 +209,7 @@ class DL302ConfigUpdateIn(BaseModel):
     strm_prefix_url: str | None = Field(default=None)
     strm_include_cas_root_dir: bool | None = Field(default=None)
     strm_embed_fid_anchor: bool | None = Field(default=None)
+    strm_sidecar_mode: Literal["off", "incremental_subtitle", "manual_full"] | None = None
     strm_mirror_sidecars: bool | None = Field(default=None)
     strm_sidecar_categories: list[Literal["subtitle", "nfo", "artwork"]] | None = Field(default=None)
     strm_sidecar_max_files: int | None = Field(default=None, ge=10, le=2000)
@@ -208,7 +219,7 @@ class DL302ConfigUpdateIn(BaseModel):
     cas_root_dir: str | None = Field(default=None)
     cas_workers: int | None = Field(default=None)
     dl2_strm_drives: list[str] | None = Field(default=None)
-    dl2_route_strategy: Literal["priority", "weighted_rr", "smart", "sticky_ip"] | None = Field(default=None)
+    dl2_route_strategy: RouteStrategy | None = Field(default=None)
     dl2_prefer_cached_account: bool | None = Field(default=None)
     quark_download_api: Literal["auto", "tv", "web"] | None = Field(default=None)
     quark_intranet_transport: Literal["auto", "redirect", "proxy"] | None = Field(default=None)
@@ -226,6 +237,12 @@ class DL302ConfigUpdateIn(BaseModel):
     dl2_sticky_scope: Literal["auto", "client_ip", "client_ip_path", "device_id"] | None = Field(default=None)
     dl2_jit_timeout_sec: int | None = Field(default=None, ge=3, le=30)
     proxy_targets: list[ProxyTargetIn] | None = Field(default=None)
+
+    @field_validator("dl2_route_strategy", mode="before")
+    @classmethod
+    def normalize_weighted_strategy(cls, value):
+        """Accept weighted as an input alias and persist the canonical weighted_rr."""
+        return "weighted_rr" if value == "weighted" else value
 
 
 class DL302StrmGenerateIn(BaseModel):

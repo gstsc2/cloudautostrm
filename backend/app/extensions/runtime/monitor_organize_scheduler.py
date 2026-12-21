@@ -4,7 +4,7 @@
 - 不新建 crontab 配置表，直接按每个监控源的 `poll_seconds` 用 IntervalTrigger 注册；
 - job id 固定为 `monitor_source_{id}`，由 TaskSchedulerManager.reload() 每次全量重算，
   已删除/已停用/间隔为 0 的源对应 job 会被移除；
-- 到点后的动作：先扫描指纹，再按该源下所有启用的整理任务各自以 `apply` 真实执行
+- 到点后仅按该源下启用的整理任务各自以 `apply` 真实执行
   （v3.2.0 去运行模式：手动试运行走 `POST /tasks/{id}/plan`，启用态自动调度统一真实落盘，防存量 `mode='dry_run'` 变死任务）。
 """
 
@@ -37,23 +37,18 @@ def run_monitor_source(
 ) -> None:
     """到点或事件唤醒执行：按源下启用的整理任务执行（避免先全扫一次再由 run_task 二扫击穿 settle_scans）。"""
     from app.services import quota_scheduler
-    from app.services.monitor_organize import runner, scanner
+    from app.services.monitor_organize import runner
+    from app.services.monitor_organize.execution_boundary import source_scope
 
     with SessionLocal() as db:
         if quota_scheduler.is_scheduler_paused(db):
             logger.info("全局调度已暂停，跳过监控源触发 source_id=%s trigger=%s", source_id, trigger)
             return
         source = db.get(MonitorSource, source_id)
-        if source is None or not source.enabled:
-            logger.info("监控源已删除或停用，跳过 source_id=%s", source_id)
+        if source is None or not source.enabled or source.poll_seconds <= 0:
+            logger.info("监控源已删除、停用或仅手动，跳过 source_id=%s", source_id)
             return
         try:
-            adapter = runner.get_source_adapter(db, source)
-            if adapter is None:
-                source.last_error = f"取不到适配器（源类型 {getattr(source, 'source_type', 'account')}）：{source.dir_path}"
-                db.commit()
-                return
-
             tasks = list(
                 db.scalars(
                     select(MonitorOrganizeTask).where(
@@ -63,37 +58,20 @@ def run_monitor_source(
                 ).all()
             )
             if not tasks:
-                # 仅在没有启用整理任务时做一次纯目录指纹扫描
-                root_fid = None
-                if not scanner.is_local_source(source):
-                    root_fid = scanner.extract_dir_fid(adapter, source.dir_path)
-                    if not root_fid:
-                        source.last_error = f"无法访问监控目录：{source.dir_path}"
-                        db.commit()
-                        return
-                outcome = scanner.scan_source(
-                    db,
-                    source,
-                    adapter,
-                    root_fid=root_fid,
-                    trigger=trigger,
-                    dirty_rel_dirs=dirty_rel_dirs,
-                )
+                return
+            scope = source_scope(source)
+            adapter = runner.get_source_adapter(db, source)
+            if adapter is None:
+                source.last_error = f"取不到适配器（源类型 {source.source_type}）：{source.dir_path}"
                 db.commit()
-                logger.info(
-                    "监控源纯扫描完成 source_id=%s trigger=%s strategy=%s 文件=%s 新增=%s 变化=%s 剪枝=%s",
-                    source_id,
-                    trigger,
-                    outcome.strategy_used,
-                    outcome.scanned_files,
-                    len(outcome.new_files),
-                    len(outcome.changed_files),
-                    outcome.pruned_dirs,
-                )
                 return
 
             for task in tasks:
-                if runner.is_task_running(task.id):
+                if not source.enabled or source.poll_seconds <= 0 or source_scope(source) != scope:
+                    return
+                if not task.enabled or task.source_id != source_id:
+                    continue
+                if runner.is_task_running(task.id, db=db):
                     logger.info("整理任务正在运行中，跳过本次触发 task_id=%s trigger=%s", task.id, trigger)
                     continue
                 # v3.2.0: 启用态监控整理任务定时/事件触发统一按 apply 执行（兼容存量 mode='dry_run' 记录不失效）
@@ -165,7 +143,7 @@ def apply_monitor_organize_jobs(scheduler: Any) -> None:
         from app.services.monitor_organize.internal_hook import invalidate_monitor_source_index
         from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
 
-        invalidate_monitor_source_index()
+        invalidate_monitor_source_index(cancel_pending=False)
         local_monitor_watch_manager.sync_watches()
     except Exception as exc:
         logger.debug("监控整理监听器同步跳过: %s", exc)

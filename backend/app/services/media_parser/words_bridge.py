@@ -8,8 +8,6 @@ import logging
 import re
 from typing import Iterable
 
-from app.core.net_safety import validate_safe_regex
-
 logger = logging.getLogger(__name__)
 
 # MPv2 内嵌元数据标签：{[tmdbid=12345;type=tv;g=abc123;s=2;e=5]}
@@ -210,6 +208,8 @@ def safe_eval_ep_expr(expr: str | None, ep: int) -> int | None:
 
 
 def _is_safe_pattern(pattern: str) -> bool:
+    from app.core.net_safety import validate_safe_regex
+
     if not pattern or len(pattern) > 256:
         return False
     try:
@@ -228,7 +228,7 @@ def _build_mpv2_locator_pattern(front_pat: str, back_pat: str) -> str:
 
 
 def _parse_mpv2_expr_part(expr_raw: str) -> tuple[int | None, str]:
-    m_se_expr = re.fullmatch(r"[Ss](\d{1,2})[\s:]*[Ee]?\{?\s*([^}]+?)\s*\}?", expr_raw)
+    m_se_expr = re.fullmatch(r"[Ss](\d{1,2})[\s:]*(?:[Ee](?![Pp]))?\{?\s*([^}]+?)\s*\}?", expr_raw)
     if m_se_expr:
         return int(m_se_expr.group(1)), m_se_expr.group(2).strip()
     return None, expr_raw.strip("{} ")

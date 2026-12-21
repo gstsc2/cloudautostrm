@@ -7,7 +7,7 @@ import posixpath
 import re
 import time
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, TypeVar
 from zoneinfo import ZoneInfo
 
@@ -73,21 +73,14 @@ def evaluate_drama_schedule_skip_reason(task_data: dict[str, Any], *, line: Call
             line(text)
 
     extra = task_data.get("extra") or {}
-    allow_once = bool(extra.get("allow_once")) or bool(task_data.get("force_bypass_quality_wait"))
+    allow_once = bool(task_data.get("allow_once") or extra.get("allow_once") or task_data.get("force_bypass_quality_wait"))
+    if task_data.get("startfid"):
+        task_data.setdefault("_anchor_primary", task_data.get("shareurl"))
     bypass_runweek = bool(task_data.get("bypass_runweek"))
     runweek_mode = str(extra.get("runweek_mode") or "manual").strip().lower()
     runweek = extra.get("runweek") or []
     enddate = _parse_enddate(task_data.get("enddate"))
-    # P2-2 (M-24): 追剧截止日期与星期判断统一采用东八区 Asia/Shanghai，避免 UTC 凌晨跨日误判
-    try:
-        from zoneinfo import ZoneInfo
-
-        sh_tz = ZoneInfo("Asia/Shanghai")
-    except Exception:
-        from datetime import timedelta
-
-        sh_tz = timezone(timedelta(hours=8))
-    now = datetime.now(sh_tz)
+    now = now_shanghai()
     _emit(f"执行时间: {now.strftime('%Y-%m-%d %H:%M:%S')}")
     if enddate and now.date() > enddate:
         _emit(f"跳过: 已超过截止日期 {enddate.isoformat()}")
@@ -98,15 +91,25 @@ def evaluate_drama_schedule_skip_reason(task_data: dict[str, Any], *, line: Call
     if bypass_runweek:
         _emit("手动单次运行: 忽略按星期运行限制")
         return None
+    if runweek_mode == "auto" or not runweek:
+        from app.services.drama_share_queue_policy import airs_today, auto_runweek_bypass, finished_and_idle
+        from app.services.drama_search_batch import schedule_context
+        from sqlalchemy.exc import SQLAlchemyError
+
+        if not task_data.get("tmdb_details") and not task_data.get("tmdb_detail"):
+            try:
+                task_data = schedule_context(task_data)
+            except (SQLAlchemyError, TypeError, ValueError) as exc:
+                logger.warning("追剧调度缓存不可用 %s", type(exc).__name__)
+        bypass = auto_runweek_bypass(task_data, now)
+        if finished_and_idle(task_data, now) and bypass != "换链后首次转存":
+            reason = "已完结并追平，没有待补集或画质升级，跳过本次定时检查"
+            _emit(reason)
+            return reason
     if runweek_mode == "auto":
-        tmdb_id = int(task_data.get("tmdb_id") or 0)
-        tmdb_media_type = str(task_data.get("tmdb_media_type") or "").strip().lower()
-        if tmdb_id <= 0 or tmdb_media_type != "tv":
-            _emit("跳过: 自动识别运行星期需要绑定 TMDB TV")
-            return "未绑定 TMDB TV"
-        if not bool(task_data.get("tmdb_configured")):
-            _emit("跳过: TMDB 未配置，无法自动识别运行星期")
-            return "TMDB 未配置"
+        if airs_today(task_data, now):
+            _emit("今天有新集播出，本次忽略历史更新星期")
+            return None
         days = task_data.get("tmdb_episode_weekdays") or task_data.get("tmdb_update_weekdays") or []
         try:
             week = set(int(x) for x in (days or []))
@@ -114,9 +117,12 @@ def evaluate_drama_schedule_skip_reason(task_data: dict[str, Any], *, line: Call
             week = set()
         week = {int(x) for x in week if 1 <= int(x) <= 7}
         if not week:
-            _emit("跳过: 无法自动识别运行星期")
-            return "无法自动识别运行星期"
+            _emit("无法自动识别运行星期，本次放行")
+            return None
         if now.isoweekday() not in week:
+            if bypass:
+                _emit(f"{bypass}放行: 本次忽略自动星期限制 {sorted(week)}")
+                return None
             _emit(f"跳过: 星期 {now.isoweekday()} 不在 {sorted(list(week))}")
             return "不在允许运行的星期范围内"
         return None
@@ -231,12 +237,17 @@ class DramaPlanItem:
     replace_target: Any = None
     quality_label: str = ""
     file_size: int = 0
+    target_season_dir: str = ""
+    fingerprints: dict[str, str] | None = None
 
 
 
 def now_shanghai() -> datetime:
     """v2.66.0 统一时钟源：播出日与排班按 Asia/Shanghai。"""
-    return datetime.now(ZoneInfo("Asia/Shanghai"))
+    try:
+        return datetime.now(ZoneInfo("Asia/Shanghai"))
+    except KeyError:
+        return datetime.now(timezone(timedelta(hours=8)))
 
 
 def now_utc_iso_z() -> str:
@@ -252,19 +263,43 @@ def _extract_canonical_se(name: str, *, full_path: str = "") -> tuple[int | None
         ep = sig.get("episode")
         sn = sig.get("season")
         if ep is not None and int(ep) > 0:
-            return int(sn or 1), int(ep)
+            return int(sn if sn is not None else 1), int(ep)
     except Exception as exc:
         logger.debug("extract canonical (season, ep) skipped name=%s err=%s", name, exc)
     return None, None
 
 
 class DramaExecutorCoreMixin:
+    def _plan_transfer(self, *, share_files, dest_file_list):
+        """Apply the logical boundary before the legacy planner considers timestamps."""
+        from .share_plan import apply_start_anchor
+
+        share_files = apply_start_anchor(self, share_files)
+        return super()._plan_transfer(share_files=share_files, dest_file_list=dest_file_list)
+
+    def _sync_share_dir_stage_items(self, *, sorted_items, **kwargs):
+        from app.services.drama_start_anchor import anchor_candidates
+
+        if anchor := getattr(self, "_start_anchor", None):
+            directories = [item for item in sorted_items if is_dir(item)]
+            files = anchor_candidates([item for item in sorted_items if not is_dir(item)], anchor,
+                                      self.task_data.get("extra") or {})
+            sorted_items = directories + files
+        return super()._sync_share_dir_stage_items(sorted_items=sorted_items, **kwargs)
+
     def __init__(self, *, adapter: Any, task_data: dict[str, Any], log: ExecutionLog | None = None):
         from app.services.drama_quality_policy import EffectiveQualityPolicy, normalize_quality_state
 
+        from .multi_version import drama_destination_options
+
         self.adapter = adapter
+        extra = task_data.get("extra") if isinstance(task_data.get("extra"), dict) else {}
+        options = drama_destination_options({**extra, **task_data})
+        self.coexist = options["allow_multi_version_coexist"]
+        task_data.update(options)
         self.task_data = task_data
         self.log = log
+        self.destinations = None
         self.transfer_count = 0
         self.changed_relative_dirs: set[str] = set()
         self.saved_history_entries: list[dict[str, str | None]] = []
@@ -396,51 +431,39 @@ class DramaExecutorCoreMixin:
                     "target_name": target_name,
                     "saved_fid": saved_fid,
                     "saved_at": saved_at,
+                    "relative_dir": str(item.get("relative_dir") or "").strip("/"),
                 }
             )
         return result
 
-    def _history_name_key(self, name: str | None) -> str:
+    def _history_name_key(self, name: str | None, relative: str | None = "") -> str:
         text = str(name or "").strip()
         if not text:
             return ""
+        if self.task_data.get("auto_season_subdir") and relative:
+            text = self._join_relative_dir(relative, text)
         return _normalize_name(text, bool(self.task_data.get("ignore_extension")))
 
     def _build_history_name_set(self, entries: list[dict[str, str | None]]) -> set[str]:
         names: set[str] = set()
         for item in entries:
             for key in ("origin_name", "target_name"):
-                normalized = self._history_name_key(item.get(key))
+                normalized = self._history_name_key(item.get(key), item.get("relative_dir"))
                 if normalized:
                     names.add(normalized)
         return names
 
-    def _is_history_transferred(self, *, origin_name: str, target_name: str) -> bool:
+    def _is_history_transferred(self, *, origin_name: str, target_name: str, relative_dir: str = "") -> bool:
         if not bool(self.task_data.get("skip_transferred_history_enabled")):
             return False
         candidates = {
-            self._history_name_key(origin_name),
-            self._history_name_key(target_name),
+            self._history_name_key(origin_name, relative_dir),
+            self._history_name_key(target_name, relative_dir),
         }
         candidates.discard("")
         if not candidates:
             return False
         return any(item in self.history_name_set for item in candidates)
-
-    def _remember_saved_history(self, *, saved_fids: list[str], plan: list[DramaPlanItem]) -> None:
-        if not saved_fids or not plan:
-            return
-        limit = min(len(saved_fids), len(plan))
-        for idx in range(limit):
-            saved_fid = str(saved_fids[idx] or "").strip() or None
-            item = plan[idx]
-            self._record_final_history_entry(
-                origin_name=str(item.origin_name or "").strip(),
-                final_name=str(item.target_name or "").strip(),
-                fid=saved_fid or "",
-            )
-            if item.ep_key:
-                self._record_quality_saved_episode(item.ep_key, was_fallback=bool(item.quality_fallback))
 
     def _record_final_history_entry(
         self,
@@ -449,6 +472,7 @@ class DramaExecutorCoreMixin:
         final_name: str,
         fid: str = "",
         relative_dir: str = "",
+        file_size: int | None = None,
     ) -> None:
         """v2.66.0: 重命名落地后写入最终文件名、规范 (season, ep) 与 UTC+Z 时间戳。"""
         origin = str(origin_name or "").strip() or None
@@ -460,22 +484,35 @@ class DramaExecutorCoreMixin:
             "origin_name": origin,
             "target_name": target,
             "saved_fid": str(fid or "").strip() or None,
+            "file_size": file_size,
             "saved_at": now_utc_iso_z(),
         }
+        if relative_dir:
+            entry["relative_dir"] = relative_dir
+        if self.task_data.get("auto_season_subdir"):
+            from .season_subdir import explicit_season, season_dir_number
+
+            if ep is None and origin:
+                _, ep = _extract_canonical_se(origin, full_path=relative_dir)
+            season = explicit_season(target or "", origin or "")
+            if season is None:
+                season = season_dir_number(relative_dir or self.task_data.get("savepath"), self.task_data["season_folder_template"])
+            if season is not None:
+                sn = season
         if sn is not None and ep is not None:
             entry["season"] = int(sn)
             entry["episode"] = int(ep)
             entry["ep_key"] = f"S{int(sn):02d}E{int(ep):02d}"
         replaced = False
         for i, prev in enumerate(self.saved_history_entries):
-            if origin and str(prev.get("origin_name") or "") == origin:
+            if origin and prev.get("origin_name") == origin and prev.get("relative_dir", "") == relative_dir:
                 self.saved_history_entries[i] = entry
                 replaced = True
                 break
         if not replaced:
             self.saved_history_entries.append(entry)
         for value in (origin, target):
-            normalized = self._history_name_key(value)
+            normalized = self._history_name_key(value, relative_dir)
             if normalized:
                 self.history_name_set.add(normalized)
 
@@ -498,6 +535,7 @@ class DramaExecutorCoreMixin:
                 self.quality_state["high_quality_unavailable_hint"] = True
             self.quality_state_dirty = True
         elif self.quality_policy is not None and self.quality_policy.enabled:
-            if int(self.quality_state.get("miss_high_streak") or 0) != 0:
+            if self.quality_state.get("miss_high_streak") or self.quality_state.get("high_quality_unavailable_hint"):
                 self.quality_state["miss_high_streak"] = 0
+                self.quality_state["high_quality_unavailable_hint"] = False
                 self.quality_state_dirty = True

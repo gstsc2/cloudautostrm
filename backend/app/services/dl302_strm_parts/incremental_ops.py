@@ -7,12 +7,13 @@
    无需全表重扫 `DriveAccountLsdirCache`（百万文件大库从数十秒降至 <50ms）；
 3. 严守路径安全护栏：全部磁盘读写/删除前必须校验 `Path.resolve()` + `is_path_within(..., strict_child=True)`；
    目录移动/改名时重写新路径 URL（绝不遗留旧路径死链）；
-4. 若尚未配置 `independent` 模式或发生不支持的边界情况，Fail-Closed 返回 `needs_full_rebuild=True` 交回异步全量 Diff。
+4. 若发生不支持的边界情况，Fail-Closed 返回 `needs_full_rebuild=True` 交回异步全量 Diff。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import json
 import logging
 import os
@@ -28,8 +29,11 @@ from sqlalchemy.orm import Session
 from app.core.net_safety import is_path_within, validate_strm_root_path
 from app.core.path_utils import ensure_world_readable_dir, ensure_world_readable_file
 from app.models.drive_account import DriveAccount
+from app.services.dl302_settings import extract_strm_preserve_scan_root
+from app.services.dl302_strm_parts.streaming_writer import scope_scan_output
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
-from app.services.drive_account_lsdir_cache import _escape_like, _normalize_parent_path
+from app.services.lsdir_engine.cache_versions import match_paths, real_path
+from app.services.drive_account_lsdir_cache import _escape_like, _normalize_parent_path, compact_lsdir_cache_fid
 
 logger = logging.getLogger(__name__)
 
@@ -47,9 +51,89 @@ class IncrementalStrmOp:
     fid: str = ""
     pick_code: str = ""
     file_size: int = 0
+    retiring: tuple[int, str, str] | None = None  # 显式迁移只排除正在回收的 (账号, 路径, FID)
+    recheck_cache: bool = False  # 定向扫描差集，区别于用户主动删除的事件
+    cache_generation: tuple[int, datetime] | None = None
+
+    @classmethod
+    def from_cache(cls, row):
+        return cls("upsert", row.full_path, fid=row.fid, pick_code=row.pick_code or "", file_size=row.size or 0,
+                   recheck_cache=True, cache_generation=(row.id, row.scanned_at))
+
+    def matches_cache(self, row, drive_type=None, *, path=None):
+        if row is None:
+            # 直达事件可能先于缓存落库，定向快照中已存在的目标则不能消失。
+            return not self.recheck_cache or (not self.fid and self.cache_generation is None)
+        if row.is_dir or row.full_path != (path or self.full_path):
+            return False
+        if row.fid != self.fid and row.fid != compact_lsdir_cache_fid(self.fid, drive_type):
+            return False
+        if self.cache_generation and self.cache_generation != (row.id, row.scanned_at):
+            return False
+        return not self.recheck_cache or (self.pick_code, self.file_size) == (row.pick_code or "", row.size or 0)
 
 
-def _atomic_write_text(path: Path, text: str, *, stop_at: Path | None = None) -> None:
+def _cache_reader(db):
+    bind = db.get_bind().engine
+    # SQLite WAL 的旧读快照也会标记 in_transaction，不能据此复用差集连接。
+    if bind.dialect.name == "sqlite" and bind.url.database in (None, "", ":memory:"):
+        bind = db.connection()
+    return Session(bind=bind, autoflush=False)
+
+
+def _local_cache_delete(db, owner, aid, old_path, item):
+    """SQLite 独立连接仍可见本事务尚未提交的删除，旧 WAL 读快照则不能证明删除。"""
+    from sqlalchemy.exc import OperationalError
+
+    if (not owner or (owner.aid, owner.path) != (aid, old_path) or item.recheck_cache
+            or (item.fid and owner.fid != item.fid) or db.get_bind().dialect.name != "sqlite"):
+        return False
+    conn = db.connection()
+    if not conn.connection.driver_connection.in_transaction:
+        return False
+    try:
+        # 零行更新只验证写事务。若有其他连接已提交恢复，SQLite 拒绝升级过期快照。
+        conn.exec_driver_sql("UPDATE drive_account_lsdir_cache SET id=id WHERE 0")
+    except OperationalError as exc:
+        logger.debug("无法确认当前事务已删除旧来源 (%s)", type(exc).__name__)
+        return False
+    cache = DriveAccountLsdirCache
+    return db.scalar(select(cache.id).where(cache.account_id == aid, cache.full_path == old_path)) is None
+
+
+def _current_target(db, account, item):
+    from app.services import dl302_strm as strm
+
+    cache = DriveAccountLsdirCache
+    path = strm._normalize_relative_media_path(item.full_path)
+    with _cache_reader(db) as fresh:
+        row = fresh.execute(select(real_path().label("full_path"), cache.fid, cache.is_dir, cache.id, cache.scanned_at,
+                                   cache.pick_code, cache.size).where(
+            cache.account_id == account.id, match_paths(fresh, [path]),
+        )).one_or_none()
+        if (row and not row.is_dir and row.full_path == path and item.op == "upsert"
+                and not item.fid and not item.recheck_cache and not item.retiring):
+            # 仅有路径的补写事件采用当前锚点，不能用空 FID 覆盖新文件。
+            return IncrementalStrmOp.from_cache(row)
+        return item if item.matches_cache(row, account.drive_type, path=path) else None
+
+
+def _restored_since_scan(db, aid, item, installed):
+    """写锁内用新事务读两个索引，避免复用生成差集时的可重复读快照。"""
+    cache = DriveAccountLsdirCache
+    with _cache_reader(db) as fresh:
+        live = select(cache.id).where(cache.account_id == aid, cache.is_dir.is_(False))
+        query = live.where(match_paths(fresh, [item.full_path]))
+        if item.fid:
+            same_fid = live.where(cache.fid == item.fid)
+            # 同批成功落盘的改名目标不属于后续扫描恢复的文件。
+            if item.fid in installed:
+                same_fid = same_fid.where(~match_paths(fresh, [installed[item.fid]]))
+            query = query.union_all(same_fid)
+        return fresh.scalar(query.limit(1)) is not None
+
+
+def _atomic_write_text(path: Path, text: str, *, stop_at: Path | None = None, expected_identity=...) -> None:
     """P1-R3 (M-15): 短隐藏随机临时文件 + O_NOFOLLOW/O_EXCL + fchmod(0o644) + os.replace 原子写入，杜绝 ENAMETOOLONG 与 umask 077 权限阻断。"""
     ensure_world_readable_dir(path.parent, stop_at=stop_at)
     tmp = path.with_name(f".strmtmp.{uuid.uuid4().hex[:12]}")
@@ -67,6 +151,10 @@ def _atomic_write_text(path: Path, text: str, *, stop_at: Path | None = None) ->
             raise
         with fh:
             fh.write(text)
+        if expected_identity is not ...:
+            from app.services.dl302_strm_parts.shared_write import target_identity
+            if target_identity(path) != expected_identity:
+                raise FileExistsError("STRM ownership changed while writing")
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -77,17 +165,31 @@ def _atomic_write_text(path: Path, text: str, *, stop_at: Path | None = None) ->
         raise
 
 
-def _prune_empty_parents(start_dir: Path, stop_root: Path) -> None:
-    cur = start_dir
-    while cur != stop_root and is_path_within(cur, stop_root, strict_child=True):
-        try:
-            if any(cur.iterdir()):
-                break
-            cur.rmdir()
-        except OSError as exc:
-            logger.debug("prune empty parent skipped dir=%s err=%s", cur, exc)
-            break
-        cur = cur.parent
+def _persist_incremental(db, root, mode, upserts, deletes, *, own_transaction):
+    """专用会话在互斥区内提交；外部存储变更事务仍由其调用方决定提交或回滚。"""
+    from app.db.session import with_db_retry
+    from app.services.dl302_strm_parts import manifest_store as store
+
+    def persist(chunk, deleting):
+        if deleting:
+            store.delete_manifest_entries(db, root_dir=root, mode=mode, rel_paths=chunk)
+        else:
+            store.upsert_manifest_entries_batch(db, root_dir=root, mode=mode, entries=chunk)
+        if own_transaction:
+            db.commit()
+
+    for items, deleting in ((upserts, False), (deletes, True)):
+        for offset in range(0, len(items), 300):
+            chunk = items[offset:offset + 300]
+            if own_transaction:
+                try:
+                    with_db_retry(db, lambda: persist(chunk, deleting), attempts=5, base_delay=0.05,
+                                  module="dl302_strm", action="incremental_manifest")
+                except Exception:
+                    db.rollback()
+                    raise
+            else:
+                persist(chunk, deleting)
 
 
 def _ext_allowed(full_path: str, allowed_exts: set[str] | None) -> bool:
@@ -105,6 +207,7 @@ def apply_incremental_strm_ops(
     ops: Sequence[IncrementalStrmOp],
     allow_delete: bool = True,
     trigger: str = "115_life_delta",
+    own_transaction: bool = False,
 ) -> dict[str, Any]:
     """对单账号的增量变更执行 O(Δ) 直写/改名/删除 `.strm` 并原子更新 Manifest + 局部刷新 Emby。"""
     from app.services import dl302_strm as strm
@@ -133,11 +236,6 @@ def apply_incremental_strm_ops(
         return base_res
 
     mode = strm._normalize_strm_mode(config.get("strm_mode"))
-    if mode != "independent":
-        base_res["needs_full_rebuild"] = True
-        base_res["reason"] = "auto_mode_uses_rebuild"
-        return base_res
-
     root_dir = str(config.get("strm_root_dir") or "").strip()
     prefix_url = str(config.get("strm_prefix_url") or "").strip()
     if not root_dir or not prefix_url:
@@ -145,6 +243,8 @@ def apply_incremental_strm_ops(
         return base_res
 
     try:
+        if Path(root_dir).is_symlink() or getattr(Path(root_dir), "is_junction", lambda: False)():
+            raise ValueError("symlinked root")
         validate_strm_root_path(root_dir)
     except Exception as exc:
         base_res["ok"] = False
@@ -153,7 +253,7 @@ def apply_incremental_strm_ops(
 
     dl2_drives = config.get("dl2_strm_drives")
     drive_route = strm._drive_route_for(str(account.drive_type or ""), dl2_drives=dl2_drives)
-    if not drive_route:
+    if mode != "auto" and not drive_route:
         base_res["reason"] = "drive_route_unconfigured"
         return base_res
 
@@ -163,40 +263,30 @@ def apply_incremental_strm_ops(
         return base_res
 
     layout = str(config.get("strm_layout") or "account").strip().lower()
+    if mode == "auto":
+        layout = "flat"
     if layout not in {"account", "flat"}:
         layout = "account"
-    url_token = str(config.get("dl2_url_token") or "").strip() or None
-    embed_fid_anchor = bool(config.get("strm_embed_fid_anchor", True))
     output_subdir = strm.extract_dl302_strm_output_subdir(account)
     account_dir = strm._sanitize_path_segment(str(account.name or "").strip() or f"account-{account.id}")
     root = Path(root_dir).resolve()
-    # M-3 / P1-R4: 双向互斥——若同 STRM 根目录正在执行全量同步/重建/对账/清理则 Fail-Closed，否则登记增量占位阻止全量竞写
+    # 重建期间允许直写并登记变更，对账、清理仍独占根目录。
     root_lock_key = strm._strm_root_lock_key(str(root))
     if not strm._try_enter_incremental_strm_root(root_lock_key):
         base_res["needs_full_rebuild"] = True
         base_res["reason"] = "full_sync_in_progress"
         return base_res
     try:
+        from app.services.strm_v2 import entrypoints, publisher
+        if publisher.is_strm_v2_enabled(db):
+            if strm.is_full_strm_rebuild_active(root_lock_key):
+                return dict(base_res, needs_full_rebuild=True, reason="full_sync_in_progress")
+            with _INCREMENTAL_MANIFEST_LOCK:
+                return entrypoints.incremental(db, config, account, ops, base_res, own_transaction=own_transaction)
         return _apply_incremental_strm_ops_body(
-            db,
-            account=account,
-            ops=ops,
-            allow_delete=allow_delete,
-            trigger=trigger,
-            base_res=base_res,
-            config=config,
-            mode=mode,
-            root=root,
-            prefix_url=prefix_url,
-            dl2_drives=dl2_drives,
-            drive_route=drive_route,
-            sources=sources,
-            layout=layout,
-            url_token=url_token,
-            embed_fid_anchor=embed_fid_anchor,
-            output_subdir=output_subdir,
-            account_dir=account_dir,
-        )
+            db, account=account, ops=ops, allow_delete=allow_delete, own_transaction=own_transaction,
+            trigger=trigger, base_res=base_res, config=config, mode=mode, root=root,
+            sources=sources, layout=layout, output_subdir=output_subdir, account_dir=account_dir)
     finally:
         strm._exit_incremental_strm_root(root_lock_key)
 
@@ -207,18 +297,14 @@ def _apply_incremental_strm_ops_body(
     account: DriveAccount,
     ops: Sequence[IncrementalStrmOp],
     allow_delete: bool,
+    own_transaction: bool,
     trigger: str,
     base_res: dict[str, Any],
     config: dict[str, Any],
     mode: str,
     root: Path,
-    prefix_url: str,
-    dl2_drives: Any,
-    drive_route: str,
     sources: list[Any],
     layout: str,
-    url_token: str | None,
-    embed_fid_anchor: bool,
     output_subdir: str,
     account_dir: str,
 ) -> dict[str, Any]:
@@ -229,9 +315,8 @@ def _apply_incremental_strm_ops_body(
     hashes_path = root / f"{strm._HASHES_PREFIX}{mode}.json"
     from app.services.dl302_strm_parts import manifest_store as mstore
 
-    legacy_pending = mstore.is_legacy_manifest_pending_migration(root, mode)
-
     # 解析当前账号自定义排除/软删隔离路径（除显式配置为 STRM 扫描根的路径外）
+    preserve = extract_strm_preserve_scan_root(account)
     explicit_scan_bases = {str(s.scan_base_path or "").strip() for s in sources}
     extra_excluded: list[str] = ["/_回收"]
     try:
@@ -257,59 +342,12 @@ def _apply_incremental_strm_ops_body(
             return None
         return str(PurePosixPath(*strm._safe_strm_path_parts(clean_parts)))
 
-    def _resolve_file_entry(
-        raw_full_path: str,
-        *,
-        fid: str = "",
-        pick_code: str = "",
-        file_size: int = 0,
-    ) -> tuple[str, str] | None:
-        if (
-            not raw_full_path
-            or strm._is_internal_legacy_casx_path(raw_full_path)
-            or strm.is_staging_path(raw_full_path)
-            or _is_excluded_media(raw_full_path)
-        ):
-            return None
-        norm_full = strm._normalize_relative_media_path(raw_full_path)
-        for src in sources:
-            if not _ext_allowed(norm_full, src.allowed_exts):
-                continue
-            rel_media = strm._to_relative_media_path(norm_full, src.scan_base_path)
-            out_rel = strm._normalize_strm_output_relative_path(rel_media)
-            if not rel_media or not out_rel:
-                continue
-            if norm_full.lower().endswith(".cas"):
-                continue
-            strm_rel = strm._media_path_to_strm_relative_path(out_rel)
-            scoped_rel = strm._join_relative_output(output_subdir, strm_rel) if output_subdir else strm_rel
-            output_key = scoped_rel if layout == "flat" else strm._join_relative_output(account_dir, scoped_rel)
-            safe_rel = _safe_rel_key(output_key)
-            if not safe_rel:
-                continue
-            url_path = norm_full if src.use_full_path_for_url else rel_media
-            strm_url = strm._append_dl2_url_token(
-                strm.render_account_strm_url(
-                    prefix_url,
-                    str(account.drive_type),
-                    str(account.name),
-                    url_path,
-                    dl2_drives=dl2_drives,
-                ),
-                url_token,
-            )
-            if embed_fid_anchor:
-                strm_url = strm._append_strm_anchor_params(
-                    strm_url,
-                    drive_type=str(account.drive_type),
-                    fid=fid or None,
-                    pick_code=pick_code or None,
-                    account_id=int(account.id),
-                    file_size=int(file_size or 0),
-                    url_token=url_token,
-                )
-            return safe_rel, strm_url
-        return None
+    from app.services.dl302_strm_parts.ownership import Ownership
+
+    owners = Ownership(db, config, account)
+
+    def _resolve_file_entry(path, **kwargs):
+        return owners.project(account, path, **kwargs)
 
     def _resolve_sidecar_rel_path(raw_full_path: str) -> str | None:
         """v2.57.4 (M-01): 映射非视频伴随字幕/NFO/海报在本地 STRM 根下的安全相对路径。"""
@@ -331,7 +369,7 @@ def _apply_incremental_strm_ops_body(
             out_rel = strm._normalize_strm_output_relative_path(rel_media)
             if not rel_media or not out_rel:
                 continue
-            scoped_rel = strm._join_relative_output(output_subdir, out_rel) if output_subdir else out_rel
+            scoped_rel = scope_scan_output(output_subdir, src.scan_base_path, out_rel, preserve)
             output_key = scoped_rel if layout == "flat" else strm._join_relative_output(account_dir, scoped_rel)
             safe_rel = _safe_rel_key(output_key)
             if safe_rel:
@@ -353,33 +391,29 @@ def _apply_incremental_strm_ops_body(
             rel_dir = strm._to_relative_media_path(norm_dir, src.scan_base_path)
             if not rel_dir:
                 continue
-            scoped = strm._join_relative_output(output_subdir, rel_dir) if output_subdir else rel_dir
+            scoped = scope_scan_output(output_subdir, src.scan_base_path, rel_dir, preserve)
             output_key = scoped if layout == "flat" else strm._join_relative_output(account_dir, scoped)
             safe_dir = _safe_rel_key(output_key)
             if safe_dir:
                 return safe_dir
         return None
 
-    def _iter_cached_files_under_dir(dir_path: str) -> list[tuple[str, str, str, int]]:
+    def _iter_cached_files_under_dir(dir_path: str) -> list[IncrementalStrmOp]:
         norm_d = _normalize_parent_path(dir_path)
         like_prefix = f"{_escape_like(norm_d)}/%" if norm_d != "/" else "/%"
         rows = db.execute(
             select(
-                DriveAccountLsdirCache.full_path,
-                DriveAccountLsdirCache.fid,
-                DriveAccountLsdirCache.pick_code,
+                real_path().label("full_path"), DriveAccountLsdirCache.fid, DriveAccountLsdirCache.pick_code,
                 DriveAccountLsdirCache.size,
+                DriveAccountLsdirCache.id,
+                DriveAccountLsdirCache.scanned_at,
             ).where(
                 DriveAccountLsdirCache.account_id == int(account.id),
                 DriveAccountLsdirCache.is_dir.is_(False),
-                DriveAccountLsdirCache.full_path.like(like_prefix, escape="\\"),
+                real_path().like(like_prefix, escape="\\"),
             )
         ).all()
-        return [
-            (str(fp or ""), str(fid or ""), str(pc or ""), max(0, int(sz or 0)))
-            for fp, fid, pc, sz in rows
-            if str(fp or "").strip()
-        ]
+        return [IncrementalStrmOp.from_cache(row) for row in rows if row.full_path.strip()]
 
     changed_dirs: set[str] = set()
     removed_dirs: set[str] = set()
@@ -397,64 +431,117 @@ def _apply_incremental_strm_ops_body(
     with _INCREMENTAL_MANIFEST_LOCK:
         # v2.66.0: 废除 60-150MB 全文件 JSON 重写，增量事件按 O(Δ) 读写 `strm_manifest_entries`；
         # 若 Wave 2 旧清单迁移尚未完成（GAP-09），仅只读回退旧 JSON 哈希做去重参考，绝不重刷全文件 JSON。
-        legacy_hashes_ro: dict[str, str] = strm._load_hashes_manifest(hashes_path) if legacy_pending else {}
-        legacy_manifest_ro: set[str] = set(strm._load_manifest(manifest_path)) if legacy_pending else set()
-        pending_db_upserts: list[tuple[str, str, int | None]] = []
+        legacy_manifest_ro, legacy_hashes_ro = set(), {}
+        if mstore.is_legacy_manifest_pending_migration(root, mode):
+            _, legacy_manifest_ro, legacy_hashes_ro = mstore.load_manifest_for_writer(
+                root=root, norm_mode=mode, manifest_path=manifest_path, hashes_path=hashes_path)
+        root_key = root.as_posix()
+        pending_db_upserts: dict[str, tuple[str, str, int | None]] = {}
         pending_db_deletes: list[str] = []
 
-        def _write_one(safe_rel: str, strm_url: str) -> None:
-            nonlocal added, updated, unchanged, skipped
-            target = (root / Path(*PurePosixPath(safe_rel).parts)).resolve()
-            if not is_path_within(target, root, strict_child=True):
-                return
-            if layout == "flat" and target.is_file():
-                from app.services.dl302_strm_parts.flat_guard import should_skip_flat_overwrite_by_priority
+        switches = {}
+        incoming = {}
+        installed = {}
+        sidecar_moves = []
+        moved = {}
+        removals = {}
+        delete_keys = set()
+        delete_prefixes = set()
 
-                if should_skip_flat_overwrite_by_priority(
-                    db,
-                    account=account,
-                    target=target,
-                    root=root,
-                    mode=mode,
-                    safe_rel=safe_rel,
-                    config=config,
-                    output_subdir=output_subdir,
-                    ext_allowed_fn=_ext_allowed,
-                ):
+        def _stage(entry, source):
+            # 多个来源投影到同一输出时沿用全量优先级；若新事件将前序路径改名/替换为新路径，后者按事件时序胜出。
+            previous = incoming.get(entry.rel)
+            if previous is None or entry.rank <= previous[1].rank or (
+                source.old_path and getattr(previous[1], "path", None) == source.old_path
+            ):
+                incoming[entry.rel] = (source, entry)
+
+        def _write_one(item, entry, *, selected=False, old_path=None):
+            nonlocal added, updated, unchanged, skipped, needs_full_rebuild
+            from app.services.dl302_strm_parts.shared_write import install
+
+            winner = entry if selected else owners.winner(entry.rel, entry, excluded=item.retiring)
+            if not winner:
+                skipped += 1
+                base_res.update(ok=False, reason="strm_write_failed")
+                return False
+            safe_rel = winner.rel
+            with strm.rebuild_journal.path_lock(safe_rel):
+                # 共享输出可能由其他来源胜出。锁内用新快照复核投影（含未嵌入 URL 的 FID）及删除接替者。
+                if owners.shared:
+                    with _cache_reader(db) as fresh:
+                        # 删除接替者只是预选。重新加载有效账号与优先级，原路径若已恢复也参与仲裁。
+                        if selected:
+                            live = Ownership(fresh, config, account)
+                            latest = live.winner(safe_rel)
+                            if _local_cache_delete(db, latest, account.id, old_path, item):
+                                latest = live.winner(safe_rel, excluded=(latest.aid, latest.path, latest.fid))
+                        else:
+                            latest = owners.winner(safe_rel, entry, excluded=item.retiring, reader=fresh)
+                    if latest != winner:
+                        skipped += 1
+                        needs_full_rebuild = True
+                        base_res.update(ok=False, reason="stale_cache")
+                        return False
+                # 其他账号胜出的普通补写不安装本账号的目标。涉及改名或删除时仍须验证原批。
+                if not selected and (winner is entry or item.recheck_cache or removals or moved or delete_prefixes):
+                    current = _current_target(db, account, item)
+                    if current is not None and current is not item and winner is entry:
+                        winner = _resolve_file_entry(current.full_path, fid=current.fid, pick_code=current.pick_code,
+                                                     file_size=current.file_size)
+                    if current is None or not winner or winner.rel != safe_rel:
+                        skipped += 1
+                        base_res.update(ok=False, reason="stale_cache")
+                        return False
+                result = install(db, root, mode, winner, legacy_hashes_ro, pending_db_upserts,
+                                 switches, _atomic_write_text, force=bool(item.retiring and winner.aid == entry.aid),
+                                 prefix_url=config["strm_prefix_url"],
+                                 old_path=old_path or (item.retiring[1] if item.retiring else None))
+            if result == "conflict":
+                skipped += 1
+                base_res.update(ok=False, reason="strm_ownership_conflict")
+                return False
+            if result == "failed":
+                base_res.update(ok=False, reason="strm_write_failed")
+                return False
+            if item.fid and winner.aid == account.id and winner.path == item.full_path:
+                installed[item.fid] = winner.path
+            if result == "unchanged":
+                if winner.aid == entry.aid:
+                    unchanged += 1
+                else:
                     skipped += 1
-                    return
-            desired_hash = strm._hash_strm_url(strm_url)
-            db_hashes = mstore.get_manifest_url_hashes(db, root_dir=root, mode=mode, rel_paths=[safe_rel])
-            prev_hash = db_hashes.get(safe_rel) if safe_rel in db_hashes else legacy_hashes_ro.get(safe_rel)
-            if prev_hash == desired_hash and target.is_file():
-                unchanged += 1
-                if safe_rel not in db_hashes:
-                    pending_db_upserts.append((safe_rel, desired_hash, int(account.id)))
-                return
-            existed = target.is_file()
-            try:
-                _atomic_write_text(target, strm_url, stop_at=root)
-            except OSError as exc:
-                logger.warning("O(1) 增量写入 STRM 失败 path=%s err=%s", safe_rel[:180], exc)
-                return
-            pending_db_upserts.append((safe_rel, desired_hash, int(account.id)))
-            if existed:
+                return True
+            if result == "updated":
                 updated += 1
             else:
                 added += 1
             if len(changed_strm_paths) < 64:
                 changed_strm_paths.append(safe_rel)
             if len(prewarm_urls) < 2048:
-                prewarm_urls.append(strm_url)
-            pdir = posixpath.dirname(safe_rel).strip("/")
-            changed_dirs.add(pdir or ".")
+                prewarm_urls.append(winner.url)
+            changed_dirs.add(posixpath.dirname(safe_rel).strip("/") or ".")
+            return True
 
-        def _delete_one(safe_rel: str) -> None:
-            nonlocal removed, removed_sidecars
-            # v2.50.0 (M-06) / v2.55.0: 复用 _delete_managed_file_with_stats 联动清理同名外挂字幕/NFO/海报与单版本空作品文件夹
-            deleted, rem_sc = strm._delete_managed_file_with_stats(root, safe_rel)
+        def _delete_one(safe_rel: str, index) -> None:
+            nonlocal removed, removed_sidecars, skipped
+            from app.services.dl302_strm_parts.orphan_cleanup import delete_managed
+
+            with strm.rebuild_journal.path_lock(safe_rel):
+                if safe_rel in removals:
+                    item, entry = removals[safe_rel]
+                    if item.recheck_cache and _restored_since_scan(db, entry.aid, item, installed):
+                        skipped += 1
+                        return
+                status, rem_sc = delete_managed(root, safe_rel, index)
+                if status in ("delete_failed", "protected_skip"):
+                    base_res["ok"] = False
+                    return
+                if strm.is_full_strm_rebuild_active(root_key):
+                    strm.record_strm_deleted_during_full_rebuild(safe_rel, root_key=root_key)
+            pending_db_upserts.pop(safe_rel, None)
             pending_db_deletes.append(safe_rel)
-            if deleted:
+            if status == "deleted":
                 removed += 1
                 removed_sidecars += int(rem_sc or 0)
                 removed_rels.append(safe_rel)
@@ -462,54 +549,60 @@ def _apply_incremental_strm_ops_body(
                 removed_dirs.add(pdir or ".")
 
         def _delete_dir_prefix(dir_prefix: str) -> None:
-            pref = f"{dir_prefix.strip('/')}/"
-            db_matched = mstore.pop_manifest_entries_by_prefix(db, root_dir=root, mode=mode, dir_prefix=dir_prefix)
-            legacy_matched = [k for k in legacy_manifest_ro if k.startswith(pref)] if legacy_manifest_ro else []
-            for rel_key in dict.fromkeys([*db_matched, *legacy_matched]):
-                _delete_one(rel_key)
-            # 也兼容磁盘上尚未进 manifest 但位于受控子树下的 .strm
-            dir_target = (root / Path(*PurePosixPath(dir_prefix).parts)).resolve()
-            if dir_target.is_dir() and is_path_within(dir_target, root, strict_child=True):
-                for fp in list(dir_target.rglob("*.strm")):
-                    if is_path_within(fp.resolve(), root, strict_child=True):
-                        rel_disk = fp.resolve().relative_to(root).as_posix()
-                        _delete_one(rel_disk)
+            from app.services.dl302_strm_parts.shared_write import output_path, directory_entry_matches
+            from app.services.dl302_strm_parts.manifest_paths import legacy_prefixes
 
-        def _flat_other_replica_exists(rel_strm_path: str) -> bool:
-            """v3.2.1: flat 跨网盘融合副本保护（委托 flat_guard.py，不限 drive_type）。"""
-            if layout != "flat":
-                return False
-            from app.services.dl302_strm_parts.flat_guard import flat_other_replica_exists
+            target = output_path(root, dir_prefix)
+            if not target or ".trash" in target.parts:
+                return
+            pref = dir_prefix.strip("/") + "/"
+            strm.rebuild_journal.record_directory_delete(root_key, pref)
+            quarantine = legacy_prefixes(db, root, mode)
+            hashes = {}
+            mstore.pop_manifest_entries_by_prefix(
+                db, root_dir=root, mode=mode, dir_prefix=dir_prefix, account_id=account.id, pop=False, hashes=hashes)
+            for rel in hashes.keys() | legacy_manifest_ro:
+                if rel.startswith(pref) and rel[:750] not in quarantine and directory_entry_matches(
+                        root, rel, hashes.get(rel), account.id, config):
+                    delete_keys.add(rel)
 
-            return flat_other_replica_exists(
-                db,
-                account=account,
-                config=config,
-                output_subdir=output_subdir,
-                rel_strm_path=rel_strm_path,
-                ext_allowed_fn=_ext_allowed,
-            )
+        def _remove_entry(item, entry):
+            nonlocal skipped, needs_full_rebuild
+            from app.services.dl302_strm_parts.shared_write import can_remove
 
-        def _flat_file_owned_by_account(target: Path, expected_url: str, rel_strm_path: str = "") -> tuple[bool, bool]:
-            """B-1 / v2.54.0 / M-22: 返回 (can_delete, has_other_replica)，有其他副本时标记 needs_full_rebuild 刷新锚点。"""
-            if not target.is_file():
-                return False, False
-            try:
-                disk_url = target.read_text(encoding="utf-8", errors="replace").strip()
-            except OSError as exc:
-                logger.debug("flat ownership check read failed path=%s err=%s", target, exc)
-                return False, False
-            expected_base = expected_url.split("?", 1)[0].strip()
-            disk_base = disk_url.split("?", 1)[0].strip()
-            if not (expected_base and disk_base == expected_base):
-                return False, False
-            if rel_strm_path and _flat_other_replica_exists(rel_strm_path):
-                return False, True
-            return True, False
+            owner = can_remove(db, root, mode, entry, token=config.get("dl2_url_token"), fid=item.fid)
+            if owner is False or (owner is None and owners.shared and len(owners.accounts) > 1):
+                needs_full_rebuild = True
+                skipped += 1
+                return
+            if not owners.shared:
+                delete_keys.add(entry.rel)
+                return
+            successor = owners.winner(entry.rel, excluded=(entry.aid, entry.path, item.fid))
+            if successor:
+                skipped += 1
+                if item.recheck_cache and _restored_since_scan(db, entry.aid, item, installed):
+                    return
+                if mode != "auto" and (owner is None or db.scalar(select(DriveAccountLsdirCache.id).where(
+                        DriveAccountLsdirCache.account_id == entry.aid, match_paths(db, [entry.path])))):
+                    # Unattributed legacy URL or out-of-order delete. Keep the file until reconciliation.
+                    needs_full_rebuild = True
+                    return
+                _write_one(item, successor, selected=True, old_path=entry.path)
+                return
+            from app.services.dl302_strm_parts.prune_safety import uncertain_replica
+            if uncertain_replica(owners, entry.aid, entry.rel):
+                needs_full_rebuild = True
+                skipped += 1
+                return
+            if owners.protection_only and owners.winner(entry.rel, skip_account=entry.aid, protection_only=True):
+                skipped += 1
+                return
+            delete_keys.add(entry.rel)
 
         def _safe_non_symlink_path(rel_posix: str) -> Path | None:
             rel_parts = [p for p in PurePosixPath(rel_posix).parts if p not in ("", "/", ".")]
-            if not rel_parts or ".." in rel_parts:
+            if not rel_parts or ".." in rel_parts or any(p.casefold() == ".trash" for p in rel_parts):
                 return None
             cur = root
             for seg in rel_parts[:-1]:
@@ -555,6 +648,7 @@ def _apply_incremental_strm_ops_body(
                     elif new_p is None and layout != "flat":
                         old_p.unlink()
                 except OSError as exc:
+                    base_res.update(ok=False, reason="strm_write_failed")
                     logger.warning("O(1) 增量搬迁本地伴随文件失败 old=%s new=%s err=%s", old_sc_rel, new_sc_rel, exc)
 
         needs_full_rebuild = False
@@ -566,19 +660,20 @@ def _apply_incremental_strm_ops_body(
                     sub_files = _iter_cached_files_under_dir(item.full_path)
                     if not sub_files:
                         skipped += 1
-                    for fp, cfid, cpc, csz in sub_files:
-                        entry = _resolve_file_entry(fp, fid=cfid, pick_code=cpc, file_size=csz)
+                    for child in sub_files:
+                        entry = _resolve_file_entry(child.full_path, fid=child.fid, pick_code=child.pick_code,
+                                                    file_size=child.file_size)
                         if entry:
-                            _write_one(*entry)
+                            _stage(entry, child)
                         else:
-                            sc_dir = _resolve_sidecar_parent_dir(fp)
+                            sc_dir = _resolve_sidecar_parent_dir(child.full_path)
                             if sc_dir:
                                 sidecar_dirty_dirs.add(sc_dir)
                 else:
                     row_sz = int(getattr(item, "file_size", 0) or 0)
                     entry = _resolve_file_entry(item.full_path, fid=item.fid, pick_code=item.pick_code, file_size=row_sz)
                     if entry:
-                        _write_one(*entry)
+                        _stage(entry, item)
                     else:
                         sc_dir = _resolve_sidecar_parent_dir(item.full_path)
                         if sc_dir:
@@ -597,22 +692,13 @@ def _apply_incremental_strm_ops_body(
                         continue
                     dpref = _resolve_dir_prefix(item.full_path)
                     if dpref:
-                        _delete_dir_prefix(dpref)
+                        delete_prefixes.add(dpref)
                     else:
                         skipped += 1
                 else:
-                    entry = _resolve_file_entry(item.full_path)
+                    entry = _resolve_file_entry(item.full_path, deleting=True)
                     if entry:
-                        if layout == "flat":
-                            target_f = (root / Path(*PurePosixPath(entry[0]).parts)).resolve()
-                            can_del, has_replica = _flat_file_owned_by_account(target_f, entry[1], entry[0])
-                            if not can_del:
-                                # M-22 (4): 若仍有其他账号副本，需标记 needs_full_rebuild 刷新 .strm 内嵌 ?fid=&aid= 锚点指向存活副本
-                                if has_replica:
-                                    needs_full_rebuild = True
-                                skipped += 1
-                                continue
-                        _delete_one(entry[0])
+                        removals[entry.rel] = (item, entry)
                     else:
                         skipped += 1
             elif op_kind == "move":
@@ -621,7 +707,7 @@ def _apply_incremental_strm_ops_body(
                 new_entry_video = None
                 if not item.is_dir:
                     if item.old_path:
-                        old_entry_video = _resolve_file_entry(item.old_path)
+                        old_entry_video = _resolve_file_entry(item.old_path, deleting=True)
                     if item.full_path:
                         row_sz = int(getattr(item, "file_size", 0) or 0)
                         new_entry_video = _resolve_file_entry(
@@ -634,7 +720,7 @@ def _apply_incremental_strm_ops_body(
                         old_sc_rel = _resolve_sidecar_rel_path(item.old_path) if item.old_path else None
                         new_sc_rel = _resolve_sidecar_rel_path(item.full_path) if item.full_path else None
                         if old_sc_rel or new_sc_rel:
-                            _relocate_local_sidecar(old_sc_rel, new_sc_rel)
+                            sidecar_moves.append((item, old_sc_rel, new_sc_rel))
                             if new_sc_rel:
                                 sc_dir = posixpath.dirname(new_sc_rel).strip("/") or "."
                                 sidecar_dirty_dirs.add(sc_dir)
@@ -642,51 +728,70 @@ def _apply_incremental_strm_ops_body(
                         else:
                             skipped += 1
                         continue
-                # 先清理旧位置（无论 allow_delete，移动/改名必须移除旧路径防止重复双份）
-                if item.old_path:
-                    if item.is_dir:
-                        if layout == "flat":
+                    if new_entry_video:
+                        if old_entry_video and old_entry_video.rel != new_entry_video.rel:
+                            prev_old = incoming.get(old_entry_video.rel)
+                            if prev_old is not None and getattr(prev_old[1], "path", None) == item.old_path:
+                                incoming.pop(old_entry_video.rel, None)
+                            moved.setdefault(new_entry_video.rel, []).append((item, old_entry_video))
+                        _stage(new_entry_video, item)
+                    elif old_entry_video and not new_entry_video:
+                        if allow_delete:
+                            removals[old_entry_video.rel] = (item, old_entry_video)
+                        else:
                             needs_full_rebuild = True
-                        else:
-                            old_pref = _resolve_dir_prefix(item.old_path)
-                            if old_pref:
-                                _delete_dir_prefix(old_pref)
-                    else:
-                        old_entry = old_entry_video
-                        if old_entry:
-                            if layout == "flat":
-                                target_f = (root / Path(*PurePosixPath(old_entry[0]).parts)).resolve()
-                                can_del, _has_replica = _flat_file_owned_by_account(target_f, old_entry[1], old_entry[0])
-                                if can_del:
-                                    _delete_one(old_entry[0])
-                                else:
-                                    needs_full_rebuild = True
-                            else:
-                                _delete_one(old_entry[0])
-                # 再写入新位置（确保 .strm 内容 URL 同步更新为新路径）
-                if item.full_path:
-                    if item.is_dir:
-                        for fp, cfid, cpc, csz in _iter_cached_files_under_dir(item.full_path):
-                            entry = _resolve_file_entry(fp, fid=cfid, pick_code=cpc, file_size=csz)
-                            if entry:
-                                _write_one(*entry)
-                            else:
-                                sc_dir = _resolve_sidecar_parent_dir(fp)
-                                if sc_dir:
-                                    sidecar_dirty_dirs.add(sc_dir)
-                    else:
-                        new_entry = new_entry_video
-                        if new_entry:
-                            _write_one(*new_entry)
-                        else:
-                            sc_dir = _resolve_sidecar_parent_dir(item.full_path)
-                            if sc_dir:
-                                sidecar_dirty_dirs.add(sc_dir)
+                            skipped += 1
+                    continue
+                if layout == "flat":
+                    needs_full_rebuild = True
+                    continue
+                files = _iter_cached_files_under_dir(item.full_path)
+                if not files:
+                    needs_full_rebuild = True
+                    continue
+                for child in files:
+                    entry = _resolve_file_entry(child.full_path, fid=child.fid, pick_code=child.pick_code,
+                                                file_size=child.file_size)
+                    if entry:
+                        _stage(entry, child)
+                if allow_delete and files and base_res["ok"] and item.old_path:
+                    old_pref, new_pref = _resolve_dir_prefix(item.old_path), _resolve_dir_prefix(item.full_path)
+                    if old_pref and new_pref and not (new_pref + "/").startswith(old_pref + "/"):
+                        delete_prefixes.add(old_pref)
 
-        if pending_db_deletes:
-            mstore.delete_manifest_entries(db, root_dir=root, mode=mode, rel_paths=pending_db_deletes)
-        if pending_db_upserts:
-            mstore.upsert_manifest_entries_batch(db, root_dir=root, mode=mode, entries=pending_db_upserts)
+        # 所有目标（含目录展开与移动）已投影。只有没有新来源的输出键才允许进入删除流程。
+        from app.services.dl302_strm_parts.orphan_cleanup import clean_parents, grouped_paths
+
+        for rel, (item, entry) in incoming.items():
+            if _write_one(item, entry):
+                for old_item, old_entry in moved.get(rel, ()):
+                    removals[old_entry.rel] = (old_item, old_entry)
+        # 改名也可能拆成独立的 upsert/delete。所有目标和接替来源安装成功后才可动旧文件。
+        for rel, (item, entry) in removals.items():
+            if not base_res["ok"]:
+                break
+            if rel not in incoming:
+                _remove_entry(item, entry)
+        for item, old_sc_rel, new_sc_rel in sidecar_moves:
+            if not base_res["ok"]:
+                break
+            if new_sc_rel and _current_target(db, account, item) is None:
+                base_res.update(ok=False, reason="stale_cache")
+                break
+            _relocate_local_sidecar(old_sc_rel, new_sc_rel)
+        if base_res["ok"]:
+            for prefix in delete_prefixes:
+                _delete_dir_prefix(prefix)
+        else:
+            delete_keys.clear()
+        parents = set()
+        for index, group in grouped_paths(delete_keys - incoming.keys()):
+            for rel in group:
+                _delete_one(rel, index)
+            parents.add(index.parent)
+        clean_parents(parents, root)
+        _persist_incremental(db, root, mode, list(pending_db_upserts.values()), pending_db_deletes,
+                             own_transaction=own_transaction)
 
     # v2.55.0: O(Δ) 同步清理已删 .strm 对应的 StrmScrapeItem 索引，保持 NFO 刮削列表零幽灵残条
     if removed_rels:
@@ -697,12 +802,25 @@ def _apply_incremental_strm_ops_body(
             for start_idx in range(0, len(removed_rels), 300):
                 chunk = removed_rels[start_idx : start_idx + 300]
                 db.execute(sa_delete(StrmScrapeItem).where(StrmScrapeItem.rel_path.in_(chunk)))
+                if own_transaction:
+                    db.commit()
             db.flush()
         except Exception as scrape_exc:
+            if own_transaction:
+                db.rollback()
             logger.debug("O(1) 增量删 STRM 同步清理 StrmScrapeItem 跳过 err=%s", scrape_exc)
 
     # v2.50.0 P0 / v2.60.0 (M-10) / Issue #15: 统一汇入 PostIngestPipeline，并透传 changed_strm_paths 与 removed_strm_paths 供 Emby 精准删条目
-    post_hooks = strm._dispatch_strm_phase3_post_hooks(
+    # The envelope already invalidates the two transfer endpoints. A third owner
+    # needs its own notification after the manifest transaction commits.
+    for op in ops:
+        if op.retiring:
+            switches.pop(account.id, None)
+            switches.pop(op.retiring[0], None)
+    if switches:
+        from app.services.storage_mutation_cache import schedule_owner_invalidation
+        schedule_owner_invalidation(db, switches)
+    post_hooks = {} if any(op.retiring for op in ops) else strm._dispatch_strm_phase3_post_hooks(
         config=config,
         root_dir=str(root),
         stats={
@@ -715,7 +833,7 @@ def _apply_incremental_strm_ops_body(
             "updated_files": updated,
             "prewarm_urls": prewarm_urls,
         },
-        trigger=trigger,
+        trigger=trigger, sync_safe=bool(base_res["ok"] and not needs_full_rebuild),
         account_id=int(account.id),
     )
     media_refreshed = bool(post_hooks.get("media_refresh_triggered"))
@@ -723,7 +841,7 @@ def _apply_incremental_strm_ops_body(
 
     base_res.update(
         {
-            "applied": True,
+            "applied": bool(base_res["ok"]),
             "needs_full_rebuild": bool(needs_full_rebuild),
             "added": added,
             "updated": updated,
@@ -761,11 +879,11 @@ def preview_strm_hits_for_cloud_targets(
     account = db.get(DriveAccount, int(account_id))
     if account is None:
         return empty
-    config = strm.load_effective_strm_config(db)
+    config = strm.load_effective_strm_config(db, create_if_missing=False)
     if not bool(config.get("strm_enabled", True)):
         return empty
     root_dir = str(config.get("strm_root_dir") or "").strip()
-    if not root_dir:
+    if not root_dir or Path(root_dir).is_symlink() or getattr(Path(root_dir), "is_junction", lambda: False)():
         return empty
     sources = strm.list_account_strm_sources(config, account, include_staging=False)
     if not sources:
@@ -773,6 +891,8 @@ def preview_strm_hits_for_cloud_targets(
 
     mode = strm._normalize_strm_mode(config.get("strm_mode"))
     layout = str(config.get("strm_layout") or "account").strip().lower()
+    if mode == "auto":
+        layout = "flat"
     if layout not in {"account", "flat"}:
         layout = "account"
     output_subdir = strm.extract_dl302_strm_output_subdir(account)
@@ -786,6 +906,7 @@ def preview_strm_hits_for_cloud_targets(
         parts = [p for p in PurePosixPath(str(raw_key).replace("\\", "/")).parts if p not in ("", "/", ".", "..")]
         return str(PurePosixPath(*strm._safe_strm_path_parts(parts))) if parts else None
 
+    preserve = extract_strm_preserve_scan_root(account)
     file_hash_to_rel: dict[str, str] = {}
     dir_prefixes: list[str] = []
     seen_dirs: set[str] = set()
@@ -799,7 +920,7 @@ def preview_strm_hits_for_cloud_targets(
                 rel_dir = strm._to_relative_media_path(norm_full, src.scan_base_path)
                 if not rel_dir:
                     continue
-                scoped = strm._join_relative_output(output_subdir, rel_dir) if output_subdir else rel_dir
+                scoped = scope_scan_output(output_subdir, src.scan_base_path, rel_dir, preserve)
                 out_key = scoped if layout == "flat" else strm._join_relative_output(account_dir, scoped)
                 sdir = _safe_rel(out_key)
                 if sdir and sdir not in seen_dirs:
@@ -814,7 +935,7 @@ def preview_strm_hits_for_cloud_targets(
             if not rel_media or not out_rel:
                 continue
             strm_rel = strm._media_path_to_strm_relative_path(out_rel)
-            scoped = strm._join_relative_output(output_subdir, strm_rel) if output_subdir else strm_rel
+            scoped = scope_scan_output(output_subdir, src.scan_base_path, strm_rel, preserve)
             out_key = scoped if layout == "flat" else strm._join_relative_output(account_dir, scoped)
             srel = _safe_rel(out_key)
             if srel:
@@ -837,7 +958,7 @@ def preview_strm_hits_for_cloud_targets(
         found_hashes: set[str] = set()
         for idx in range(0, len(hashes), 500):
             rows = db.execute(
-                select(StrmManifestEntry.rel_path_hash, StrmManifestEntry.rel_path).where(
+                select(StrmManifestEntry.rel_path_hash, mstore.effective_manifest_rel_path(StrmManifestEntry)).where(
                     StrmManifestEntry.root_key == root_key,
                     StrmManifestEntry.mode == mode,
                     StrmManifestEntry.rel_path_hash.in_(hashes[idx : idx + 500]),
@@ -865,11 +986,11 @@ def preview_strm_hits_for_cloud_targets(
             StrmManifestEntry.root_key == root_key,
             StrmManifestEntry.mode == mode,
             acc_cond,
-            StrmManifestEntry.rel_path.like(like_pat, escape="\\"),
+            mstore.effective_manifest_rel_path(StrmManifestEntry).like(like_pat, escape="\\"),
         )
         cnt = int(db.execute(select(func.count(StrmManifestEntry.id)).where(*base_where)).scalar() or 0)
         sample_limit = 500 if layout == "flat" else max(0, 50 - len(matched_rels))
-        rows = db.execute(select(StrmManifestEntry.rel_path).where(*base_where).limit(sample_limit)).scalars().all() if sample_limit > 0 else []
+        rows = db.execute(select(mstore.effective_manifest_rel_path(StrmManifestEntry)).where(*base_where).limit(sample_limit)).scalars().all() if sample_limit > 0 else []
         if layout == "flat":
             kept = [str(r) for r in rows if str(r) and str(r) not in matched_set and _keep_rel(str(r))]
             for r in kept:

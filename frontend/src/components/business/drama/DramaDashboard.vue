@@ -17,6 +17,7 @@ import { useHomeDashboardData } from '@/composables/useHomeDashboardData'
 import { useToast } from '@/composables/useToast'
 import { formatBytes, formatPercent } from '@/lib/capacity'
 import { parseServerDate } from '@/lib/datetime'
+import { STAGE_LABELS } from '@/lib/operationLogLabels'
 import type { HomeWidgetSize } from '@/composables/useHomeLayout'
 
 const props = withDefaults(
@@ -35,7 +36,7 @@ const { toast } = useToast()
 const dash = useHomeDashboardData()
 
 const recentOrganizeItems = ref<OrganizeRecordItem[]>([])
-const organizeCounts = ref({ all: 0, needs_confirm: 0, failed: 0, today: 0 })
+const todaySuccess = ref(0)
 const quickOrganizeOpen = ref(false)
 const quickOrganizeCtx = ref<ManualOrganizeContext | null>(null)
 
@@ -43,12 +44,7 @@ async function loadRecentOrganize() {
   try {
     const res = await fetchOrganizeRecords({ page: 1, page_size: 16, group_by: 'item' })
     recentOrganizeItems.value = res.items || []
-    organizeCounts.value = {
-      all: res.counts?.all || 0,
-      needs_confirm: res.counts?.needs_confirm || 0,
-      failed: res.counts?.failed || 0,
-      today: res.counts?.today || 0,
-    }
+    todaySuccess.value = res.counts?.today_success ?? 0
   } catch {
     // 非阻断
   }
@@ -83,23 +79,6 @@ function openQuickOrganize(rec: OrganizeRecordItem) {
   quickOrganizeOpen.value = true
 }
 
-const pinnedOrganizeAlerts = computed(() =>
-  recentOrganizeItems.value
-    .filter((r) => r.status === 'failed' || r.status === 'needs_confirm')
-    .slice(0, 2),
-)
-
-const visibleRecentOrganize = computed(() => {
-  const limit = props.size === 'S' ? 3 : props.size === 'L' ? 8 : 5
-  const pinnedIds = new Set(pinnedOrganizeAlerts.value.map((x) => x.record_id))
-  const list = recentOrganizeItems.value.filter((r) => {
-    if (actFilter.value === 'ok') return r.status === 'success'
-    if (actFilter.value === 'fail') return r.status === 'failed' || r.status === 'needs_confirm'
-    return !pinnedIds.has(r.record_id)
-  })
-  return list.slice(0, limit)
-})
-
 onMounted(() => {
   dash.ensureLoaded()
   if (props.section === 'activity' || props.section === 'both') {
@@ -107,8 +86,70 @@ onMounted(() => {
   }
 })
 
-// ── Activity Timeline (Real Task Executions + Recent Failures) ──
-const actFilter = ref<'all' | 'ok' | 'fail'>('all')
+const activityTabs = [
+  { key: 'all', label: '全部' },
+  { key: 'success', label: '成功' },
+  { key: 'error', label: '异常' },
+] as const
+const actFilter = ref<(typeof activityTabs)[number]['key']>('all')
+
+const stageLabels: Record<string, string> = {
+  ...STAGE_LABELS,
+  start: '开始执行',
+  validate_schedule: '检查执行时间',
+  select_account: '选择网盘账号',
+  validate_account: '检查网盘账号',
+  dynamic_search_gate: '动态搜源检查',
+  auto_search_backfill: '自动搜源补齐',
+  share_parse: '解析分享链接',
+  get_stoken: '验证分享链接',
+  fetch_share_items: '读取分享文件',
+  shareurl_ban: '检查失效链接',
+  shareurl_autoupdate_after: '更新分享链接',
+  execute_drama: '追剧转存',
+  execute_generic: '执行转存',
+  ensure_dest_dir: '检查目标目录',
+  plan_transfer: '规划转存',
+  save_file: '转存文件',
+  move_files: '移动文件',
+  rename: '重命名文件',
+  subdir_sync: '同步子目录',
+  cross_drive_backup: '跨盘备份',
+  auto_unarchive: '自动解压',
+  scan: '扫描文件',
+  rescan: '重新扫描',
+  diff: '比对文件',
+  copying: '复制文件',
+  apply: '应用变更',
+  refresh: '刷新目录',
+  linked_sync_prepare: '准备联动同步',
+  linked_pre_refresh_lsdir: '刷新联动目录',
+  linked_strm_delta: '更新播放链接',
+  linked_cas_delta: '更新加密播放文件',
+  load_plugins: '加载插件',
+  plugin_task_before: '执行任务前插件',
+  plugin_run: '运行插件',
+  plugin_task_after: '执行任务后插件',
+  sync_plugin_task_before: '执行同步前插件',
+  sync_plugin_run: '运行同步插件',
+  sync_plugin_task_after: '执行同步后插件',
+  sync_plugin_error: '同步插件异常',
+  error: '执行异常',
+  end: '执行结束',
+}
+
+function stageLabel(stage: string | null | undefined, fallback: string) {
+  const raw = stage?.trim() || ''
+  const code = raw.toLowerCase()
+  if (Object.hasOwn(stageLabels, code)) return stageLabels[code]
+  return /[\u4e00-\u9fff]/.test(raw) ? raw : fallback
+}
+
+function failurePreview(message: string) {
+  return message.replace(/^\s*阶段\s*=\s*([\w.-]+)\s*[:：]\s*/i, (_, stage: string) =>
+    `${stageLabel(stage, '执行异常')}：`,
+  )
+}
 
 const ART_GRADIENTS = [
   'linear-gradient(155deg,#274f68,#101d28)',
@@ -130,31 +171,71 @@ function relativeTimeText(iso?: string | null): string {
   return `${Math.floor(diffSec / 86400)}天前`
 }
 
+const activityStyles = {
+  success: { pill: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400', dot: 'bg-emerald-500' },
+  error: { pill: 'bg-rose-500/12 text-rose-600 dark:text-rose-400', dot: 'bg-rose-500' },
+  skipped: { pill: 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]', dot: 'bg-slate-400' },
+  other: { pill: 'bg-amber-500/12 text-amber-700 dark:text-amber-300', dot: 'bg-amber-500' },
+}
+
 type TimelineRow = {
   key: string
-  kind: 'ok' | 'fail'
+  kind: keyof typeof activityStyles
   title: string
   badge: string
   path: string
   statusText: string
-  pillClass: string
-  dotClass: string
   timeText: string
-  posterUrl: string
-  gradient: string
+  posterUrl?: string
+  gradient?: string
   timestamp: number
+  record?: OrganizeRecordItem
+}
+
+function activityStatus(status: string, source: 'organize' | 'transfer'): Pick<TimelineRow, 'kind' | 'statusText'> {
+  const organize = source === 'organize'
+  switch (status.trim().toLowerCase()) {
+    case 'success': return { kind: 'success', statusText: organize ? '已入库' : '自动转存完成' }
+    case 'failed':
+    case 'error': return { kind: 'error', statusText: organize ? '整理失败' : '执行失败' }
+    case 'skipped': return { kind: 'skipped', statusText: organize ? '已跳过' : '无新增' }
+    case 'needs_confirm': return { kind: 'other', statusText: '待确认' }
+    case 'pending':
+    case 'queued': return { kind: 'other', statusText: '等待执行' }
+    case 'running': return { kind: 'other', statusText: '执行中' }
+    case 'cancelled': return { kind: 'other', statusText: '已取消' }
+    default: return { kind: 'other', statusText: '状态未知' }
+  }
+}
+
+function episodeTag(season?: number | null, episode?: number | null) {
+  return season != null && episode != null
+    ? `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`
+    : ''
 }
 
 const allActivityRows = computed<TimelineRow[]>(() => {
   const rows: TimelineRow[] = []
   const taskById = new Map(dash.dramaTasks.value.map((t) => [t.id, t]))
 
-  // 1. Recent executions from drama tasks
+  for (const record of recentOrganizeItems.value) {
+    rows.push({
+      key: `organize-${record.record_id}`,
+      ...activityStatus(record.status, 'organize'),
+      record,
+      title: record.title,
+      badge: record.storage_label,
+      path: record.target_path || record.origin_path || record.origin_name,
+      timeText: relativeTimeText(record.created_at),
+      timestamp: parseServerDate(record.created_at)?.getTime() ?? 0,
+    })
+  }
+
+  const failureKeys = new Set<string>()
   for (const task of dash.dramaTasks.value) {
-    const execs = Array.isArray(task.executions) ? task.executions : []
-    for (const ex of execs.slice(0, 2)) {
-      const st = String(ex.status || '').toLowerCase()
-      const isFail = st === 'failed' || st === 'error'
+    for (const ex of task.executions || []) {
+      const status = activityStatus(ex.status, 'transfer')
+      const isFail = status.kind === 'error'
       const startedDt = parseServerDate(ex.started_at)
       const finishedDt = parseServerDate(ex.finished_at)
       const startedMs = startedDt ? startedDt.getTime() : 0
@@ -163,58 +244,41 @@ const allActivityRows = computed<TimelineRow[]>(() => {
           ? `${Math.max(0.1, (finishedDt.getTime() - startedDt.getTime()) / 1000).toFixed(1)}s`
           : ''
       const prog = task.drama_update_progress
-      const epTag =
-        prog?.saved_season && prog?.saved_episode
-          ? `S${String(prog.saved_season).padStart(2, '0')}E${String(prog.saved_episode).padStart(2, '0')}`
-          : String(ex.stage || (isFail ? '异常' : '转存'))
+      if (isFail) failureKeys.add(`${task.id}:${startedMs}`)
       rows.push({
         key: `ex-${task.id}-${ex.id}`,
-        kind: isFail ? 'fail' : 'ok',
+        ...status,
         title: task.taskname || `任务 #${task.id}`,
-        badge: epTag,
+        badge: episodeTag(prog?.saved_season, prog?.saved_episode) || stageLabel(ex.stage, isFail ? '异常' : '转存'),
         path: isFail
-          ? String(ex.message || task.savepath || '执行异常，请查看日志')
+          ? failurePreview(ex.message || task.savepath || '执行异常，请查看日志')
           : `${task.account_name ? `${task.account_name} · ` : ''}${task.savepath || '/'}`,
-        statusText: isFail ? '执行失败' : st === 'skipped' ? '无新增' : '自动转存完成',
-        pillClass: isFail
-          ? 'bg-rose-500/12 text-rose-600 dark:text-rose-400'
-          : st === 'skipped'
-            ? 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
-            : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400',
-        dotClass: isFail
-          ? 'bg-rose-500 shadow-[0_0_0_3px_rgba(244,63,94,0.18)]'
-          : st === 'skipped'
-            ? 'bg-amber-500 shadow-[0_0_0_3px_rgba(245,158,11,0.18)]'
-            : 'bg-emerald-500 shadow-[0_0_0_3px_rgba(16,185,129,0.18)]',
         timeText: durText ? `${relativeTimeText(ex.started_at)} · ${durText}` : relativeTimeText(ex.started_at),
         posterUrl: dash.posterUrlForTask(task),
         gradient: ART_GRADIENTS[task.id % ART_GRADIENTS.length],
-        timestamp: Number.isFinite(startedMs) ? startedMs : 0,
+        timestamp: startedMs,
       })
     }
   }
 
-  // 2. Recent failures from dramaOverview (dedup by task + time)
-  const existingKeys = new Set(rows.map((r) => `${r.title}:${r.kind}`))
+  // 概览可能重复列出同一次失败，以任务和开始时间匹配，优先保留执行详情。
   for (const f of dash.dramaOverview.value?.recent_failures || []) {
-    const k = `${f.taskname}:fail`
-    if (existingKeys.has(k)) continue
-    existingKeys.add(k)
-    const task = taskById.get(f.task_id)
+    const status = activityStatus(f.status, 'transfer')
+    if (status.kind !== 'error') continue
     const ms = parseServerDate(f.started_at)?.getTime() ?? 0
+    const key = `${f.task_id}:${ms}`
+    if (failureKeys.has(key)) continue
+    failureKeys.add(key)
     rows.push({
-      key: `fail-${f.task_id}-${f.started_at}`,
-      kind: 'fail',
+      key: `fail-${key}`,
+      ...status,
       title: f.taskname || `任务 #${f.task_id}`,
-      badge: f.stage || '异常',
-      path: f.message || '执行异常，点击查看运行日志',
-      statusText: '执行失败',
-      pillClass: 'bg-rose-500/12 text-rose-600 dark:text-rose-400',
-      dotClass: 'bg-rose-500 shadow-[0_0_0_3px_rgba(244,63,94,0.18)]',
+      badge: stageLabel(f.stage, '异常'),
+      path: failurePreview(f.message || '执行异常，点击查看运行日志'),
       timeText: relativeTimeText(f.started_at),
-      posterUrl: dash.posterUrlForTask(task),
+      posterUrl: dash.posterUrlForTask(taskById.get(f.task_id)),
       gradient: ART_GRADIENTS[(f.task_id || 1) % ART_GRADIENTS.length],
-      timestamp: Number.isFinite(ms) ? ms : 0,
+      timestamp: ms,
     })
   }
 
@@ -222,15 +286,29 @@ const allActivityRows = computed<TimelineRow[]>(() => {
   return rows
 })
 
-const failCount = computed(() => allActivityRows.value.filter((r) => r.kind === 'fail').length)
+const activityGroups = computed(() => {
+  const all = allActivityRows.value
+  return {
+    all,
+    success: all.filter((row) => row.kind === 'success'),
+    error: all.filter((row) => row.kind === 'error'),
+    skipped: all.filter((row) => row.kind === 'skipped'),
+  }
+})
+
+const pinnedOrganizeAlerts = computed(() => {
+  if (actFilter.value !== 'all') return []
+  return activityGroups.value.all
+    .flatMap(({ record, kind }) => record && (kind === 'error' || record.status === 'needs_confirm') ? [record] : [])
+    .slice(0, 2)
+})
 
 const visibleActivityRows = computed(() => {
-  const limit = props.size === 'S' ? 2 : props.size === 'L' ? 6 : 3
-  const base =
-    actFilter.value === 'all'
-      ? allActivityRows.value
-      : allActivityRows.value.filter((r) => r.kind === actFilter.value)
-  return base.slice(0, limit)
+  const limit = props.size === 'S' ? 3 : props.size === 'L' ? 8 : 5
+  const pinned = new Set(pinnedOrganizeAlerts.value)
+  return activityGroups.value[actFilter.value]
+    .filter((row) => !row.record || !pinned.has(row.record))
+    .slice(0, limit)
 })
 
 // ── Storage Distribution (macOS Segmented Bar + 2x2 Per-Drive Cards) ──
@@ -362,44 +440,31 @@ async function handleRefreshStorage() {
           <div>
             <div class="text-[15px] font-semibold tracking-[-0.02em] text-[hsl(var(--foreground))]">近期整理与入库</div>
             <div class="text-[11px] text-[hsl(var(--muted-foreground))]">
-              追剧转存与监控整理合并流
-              <template v-if="organizeCounts.today > 0"> · 今日入库 {{ organizeCounts.today }} 条</template>
-              <template v-else-if="organizeCounts.all > 0"> · 累计 {{ organizeCounts.all }} 条</template>
+              追剧转存与监控整理合并流 · 今日入库 {{ todaySuccess }} 条
             </div>
           </div>
         </div>
 
         <div class="inline-flex items-center gap-0.5 rounded-full bg-[var(--apple-recessed)] p-[2.5px]">
           <button
+            v-for="tab in activityTabs"
+            :key="tab.key"
             type="button"
             class="rounded-full px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer"
-            :class="actFilter === 'all' ? 'bg-[var(--apple-pill-active)] text-[hsl(var(--foreground))] font-semibold shadow-sm' : 'text-[hsl(var(--muted-foreground))]'"
-            @click="actFilter = 'all'"
+            :aria-pressed="actFilter === tab.key"
+            :class="actFilter === tab.key ? 'bg-[var(--apple-pill-active)] text-[hsl(var(--foreground))] font-semibold shadow-sm' : 'text-[hsl(var(--muted-foreground))]'"
+            @click="actFilter = tab.key"
           >
-            全部
-          </button>
-          <button
-            type="button"
-            class="rounded-full px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer"
-            :class="actFilter === 'ok' ? 'bg-[var(--apple-pill-active)] text-[hsl(var(--foreground))] font-semibold shadow-sm' : 'text-[hsl(var(--muted-foreground))]'"
-            @click="actFilter = 'ok'"
-          >
-            成功
-          </button>
-          <button
-            type="button"
-            class="rounded-full px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer"
-            :class="actFilter === 'fail' ? 'bg-[var(--apple-pill-active)] text-[hsl(var(--foreground))] font-semibold shadow-sm' : 'text-[hsl(var(--muted-foreground))]'"
-            @click="actFilter = 'fail'"
-          >
-            异常
-            <span v-if="failCount > 0" class="ml-0.5 font-bold text-rose-500">{{ failCount }}</span>
+            {{ tab.label }}
+            <span class="ml-0.5 font-bold tabular-nums" :class="{ 'text-rose-500': tab.key === 'error' && activityGroups.error.length }">
+              {{ activityGroups[tab.key].length }}
+            </span>
           </button>
         </div>
       </div>
 
       <!-- v2.39.13: 失败 / 待确认自动置顶提醒（最多 2 条 + 一键去处理） -->
-      <div v-if="actFilter === 'all' && pinnedOrganizeAlerts.length" class="mt-2.5 space-y-1.5">
+      <div v-if="pinnedOrganizeAlerts.length" class="mt-2.5 space-y-1.5">
         <div
           v-for="alert in pinnedOrganizeAlerts"
           :key="`pin-${alert.record_id}`"
@@ -429,87 +494,21 @@ async function handleRefreshStorage() {
         </div>
       </div>
 
-      <!-- 统一整理与入库流（有整理记录时优先展示，点击单条直接弹窗重整） -->
-      <div v-if="visibleRecentOrganize.length" class="relative my-2 flex flex-col gap-0.5">
-        <div class="pointer-events-none absolute top-4 bottom-4 left-[10px] w-[1.5px] bg-[var(--apple-hairline)]" />
-        <div
-          v-for="rec in visibleRecentOrganize"
-          :key="rec.record_id"
-          class="relative flex items-center justify-between gap-2.5 rounded-[13px] py-1.5 pr-2 pl-6 transition hover:bg-[var(--apple-recessed)] cursor-pointer"
-          @click="openQuickOrganize(rec)"
-        >
-          <span
-            class="absolute top-1/2 left-[6.5px] h-2 w-2 -translate-y-1/2 rounded-full border border-[hsl(var(--card))]"
-            :class="
-              rec.status === 'success'
-                ? 'bg-emerald-500'
-                : rec.status === 'skipped'
-                  ? 'bg-slate-400'
-                  : rec.status === 'needs_confirm'
-                    ? 'bg-rose-500'
-                    : 'bg-amber-500'
-            "
-          />
-          <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-1.5">
-              <span class="truncate text-[13px] font-semibold text-[hsl(var(--foreground))]">{{ rec.title }}</span>
-              <span
-                v-if="rec.season != null && rec.episode != null"
-                class="shrink-0 rounded-full bg-[var(--apple-recessed)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[hsl(var(--primary))]"
-              >
-                S{{ String(rec.season).padStart(2, '0') }}E{{ String(rec.episode).padStart(2, '0') }}
-              </span>
-              <span class="shrink-0 rounded-full bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
-                {{ rec.storage_label }}
-              </span>
-            </div>
-            <div class="mt-0.5 truncate text-[11px] text-[hsl(var(--muted-foreground))]">
-              {{ rec.target_path || rec.origin_path || rec.origin_name }}
-            </div>
-          </div>
-          <div class="flex shrink-0 flex-col items-end gap-0.5 text-right">
-            <span
-              class="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
-              :class="
-                rec.status === 'success'
-                  ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
-                  : rec.status === 'skipped'
-                    ? 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
-                    : rec.status === 'needs_confirm'
-                      ? 'bg-rose-500/12 text-rose-600 dark:text-rose-400'
-                      : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-              "
-            >
-              {{
-                rec.status === 'success'
-                  ? '已入库'
-                  : rec.status === 'skipped'
-                    ? '已跳过'
-                    : rec.status === 'needs_confirm'
-                      ? '待确认'
-                      : '失败'
-              }}
-            </span>
-            <span class="text-[11px] tabular-nums text-[hsl(var(--muted-foreground)/0.75)]">{{ relativeTimeText(rec.created_at) }}</span>
-          </div>
-        </div>
-      </div>
-
-      <!-- Fallback: Vertical Apple Timeline -->
-      <div v-else-if="visibleActivityRows.length" class="relative my-2 flex flex-col gap-0.5">
+      <div v-if="visibleActivityRows.length" class="relative my-2 flex flex-col gap-0.5">
         <div class="pointer-events-none absolute top-4 bottom-4 left-[10px] w-[1.5px] bg-[var(--apple-hairline)]" />
         <div
           v-for="row in visibleActivityRows"
           :key="row.key"
           class="relative flex items-center justify-between gap-2.5 rounded-[13px] py-1.5 pr-2 pl-6 transition hover:bg-[var(--apple-recessed)] cursor-pointer"
-          @click="router.push(row.kind === 'fail' ? '/logs' : '/tasks')"
+          @click="row.record ? openQuickOrganize(row.record) : router.push(row.kind === 'error' ? '/logs' : '/tasks')"
         >
           <span
             class="absolute top-1/2 left-[6.5px] h-2 w-2 -translate-y-1/2 rounded-full border border-[hsl(var(--card))]"
-            :class="row.dotClass"
+            :class="activityStyles[row.kind].dot"
           />
           <div class="flex min-w-0 flex-1 items-center gap-2.5">
             <div
+              v-if="!row.record"
               class="flex h-[38px] w-[28px] shrink-0 items-center justify-center overflow-hidden rounded-[7px] text-[9px] font-bold text-white shadow-sm"
               :style="!row.posterUrl ? { background: row.gradient } : undefined"
             >
@@ -519,7 +518,13 @@ async function handleRefreshStorage() {
             <div class="min-w-0 flex-1">
               <div class="flex items-center gap-1.5">
                 <span class="truncate text-[13px] font-semibold text-[hsl(var(--foreground))]">{{ row.title }}</span>
-                <span class="shrink-0 rounded-full bg-[var(--apple-recessed)] px-1.5 py-0.5 text-[10px] font-medium text-[hsl(var(--muted-foreground))]">
+                <span
+                  v-if="row.record?.season != null && row.record.episode != null"
+                  class="shrink-0 rounded-full bg-[var(--apple-recessed)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[hsl(var(--primary))]"
+                >
+                  {{ episodeTag(row.record.season, row.record.episode) }}
+                </span>
+                <span v-if="row.badge" class="shrink-0 rounded-full bg-[var(--apple-recessed)] px-1.5 py-0.5 text-[10px] font-medium text-[hsl(var(--muted-foreground))]">
                   {{ row.badge }}
                 </span>
               </div>
@@ -527,7 +532,7 @@ async function handleRefreshStorage() {
             </div>
           </div>
           <div class="flex shrink-0 flex-col items-end gap-0.5 text-right">
-            <span class="rounded-full px-2 py-0.5 text-[10.5px] font-semibold" :class="row.pillClass">
+            <span class="rounded-full px-2 py-0.5 text-[10.5px] font-semibold" :class="activityStyles[row.kind].pill">
               {{ row.statusText }}
             </span>
             <span class="text-[11px] tabular-nums text-[hsl(var(--muted-foreground)/0.75)]">{{ row.timeText }}</span>
@@ -535,14 +540,16 @@ async function handleRefreshStorage() {
         </div>
       </div>
 
-      <div v-else-if="dash.dramaLoading.value" class="my-2 space-y-2">
+      <div v-else-if="!pinnedOrganizeAlerts.length && dash.dramaLoading.value" class="my-2 space-y-2">
         <div v-for="i in 3" :key="i" class="h-12 animate-pulse rounded-[13px] bg-[hsl(var(--muted)/0.65)]" />
       </div>
 
-      <div v-else class="flex flex-col items-center justify-center gap-2 py-7 text-center text-xs text-[hsl(var(--muted-foreground))]">
-        <span>{{ actFilter === 'fail' ? '近 30 天无异常记录' : '暂无转存与整理动态，创建追剧任务或配置目录监控后自动展示' }}</span>
+      <div v-else-if="!pinnedOrganizeAlerts.length" class="flex flex-col items-center justify-center gap-2 py-7 text-center text-xs text-[hsl(var(--muted-foreground))]">
+        <span v-if="actFilter === 'error'">近期暂无异常记录</span>
+        <span v-else-if="actFilter === 'success'">近期暂无成功记录</span>
+        <span v-else>暂无转存与整理动态，创建追剧任务或配置目录监控后自动展示</span>
         <button
-          v-if="actFilter !== 'fail'"
+          v-if="actFilter === 'all'"
           type="button"
           class="rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3.5 py-1 text-[11.5px] font-medium text-[hsl(var(--foreground))] transition hover:bg-[hsl(var(--accent))] cursor-pointer"
           @click="router.push('/discover')"
@@ -555,9 +562,9 @@ async function handleRefreshStorage() {
     <!-- Footer Summary -->
     <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--apple-hairline)] pt-2.5 text-[11.5px] text-[hsl(var(--muted-foreground))]">
       <div class="flex items-center gap-3 tabular-nums">
-        <span>成功 <strong class="text-emerald-600 dark:text-emerald-400">{{ dash.dramaOverview.value?.summary?.execution_success ?? 0 }}</strong></span>
-        <span>跳过 <strong class="text-[hsl(var(--foreground))]">{{ dash.dramaOverview.value?.summary?.execution_skipped ?? 0 }}</strong></span>
-        <span>失败 <strong class="text-rose-500">{{ dash.dramaOverview.value?.summary?.execution_failed ?? 0 }}</strong></span>
+        <span>成功 <strong class="text-emerald-600 dark:text-emerald-400">{{ activityGroups.success.length }}</strong></span>
+        <span>跳过 <strong class="text-[hsl(var(--foreground))]">{{ activityGroups.skipped.length }}</strong></span>
+        <span>异常 <strong class="text-rose-500">{{ activityGroups.error.length }}</strong></span>
       </div>
       <div class="flex items-center gap-3">
         <button type="button" class="inline-flex items-center gap-0.5 text-[12px] font-medium text-[var(--apple-gold)] hover:opacity-80 cursor-pointer" @click="router.push('/organize/records')">

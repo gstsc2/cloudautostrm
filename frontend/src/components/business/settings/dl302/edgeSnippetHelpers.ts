@@ -4,6 +4,8 @@
 
 export type StrmEdgeSnippetKind = 'compose' | 'docker' | 'binary'
 
+const ADMIN_TOKEN_PLACEHOLDER = '请改成你自己的16位强密码'
+
 export interface StrmEdgeSnippetOptions {
   kind: StrmEdgeSnippetKind
   pairingToken: string
@@ -138,9 +140,7 @@ export function buildStrmEdgeBootstrapSnippet(opts: StrmEdgeSnippetOptions): str
   const webhookUrl = webhookInfo.error ? '' : webhookInfo.webhookUrl
   const adminUrl = webhookInfo.error ? '' : webhookInfo.adminUrl
 
-  const customProxy = proxyPort !== 8097
-  const customAdmin = adminPort !== 8098
-
+  // 容器内默认只允许本机访问管理页，即使用 8098 也要明确指定地址和密码。
   if (opts.kind === 'compose') {
     const lines = [
       'services:',
@@ -154,16 +154,14 @@ export function buildStrmEdgeBootstrapSnippet(opts: StrmEdgeSnippetOptions): str
       '    volumes:',
       '      - ./strmedge-data:/data',
       '    environment:',
+      '      TZ: "Asia/Shanghai"',
       '      STRMEDGE_DB: "/data/strmedge.db"',
+      `      STRMEDGE_PROXY_ADDR: ":${proxyPort}"`,
+      `      STRMEDGE_ADMIN_ADDR: ":${adminPort}"`,
+      `      STRMEDGE_ADMIN_TOKEN: ${yamlDoubleQuote(ADMIN_TOKEN_PLACEHOLDER)}`,
       `      STRMEDGE_NODE_NAME: ${yamlDoubleQuote(nodeName)}`,
       `      STRMEDGE_PAIR_TOKEN: ${yamlDoubleQuote(token)}`,
     ]
-    if (customProxy) {
-      lines.push(`      STRMEDGE_PROXY_ADDR: ${yamlDoubleQuote(`:${proxyPort}`)}`)
-    }
-    if (customAdmin) {
-      lines.push(`      STRMEDGE_ADMIN_ADDR: ${yamlDoubleQuote(`:${adminPort}`)}`)
-    }
     if (webhookUrl) {
       lines.push(`      STRMEDGE_WEBHOOK_URL: ${yamlDoubleQuote(webhookUrl)}`)
       lines.push(`      STRMEDGE_ADMIN_URL: ${yamlDoubleQuote(adminUrl)}`)
@@ -176,16 +174,14 @@ export function buildStrmEdgeBootstrapSnippet(opts: StrmEdgeSnippetOptions): str
       'docker run -d --name strmedge --restart unless-stopped \\',
       `  -p ${proxyPort}:${proxyPort} -p ${adminPort}:${adminPort} \\`,
       '  -v ./strmedge-data:/data \\',
+      '  -e TZ=Asia/Shanghai \\',
       '  -e STRMEDGE_DB=/data/strmedge.db \\',
+      `  -e STRMEDGE_PROXY_ADDR=:${proxyPort} \\`,
+      `  -e STRMEDGE_ADMIN_ADDR=:${adminPort} \\`,
+      `  -e STRMEDGE_ADMIN_TOKEN=${shellQuote(ADMIN_TOKEN_PLACEHOLDER)} \\`,
       `  -e STRMEDGE_NODE_NAME=${shellQuote(nodeName)} \\`,
       `  -e STRMEDGE_PAIR_TOKEN=${shellQuote(token)} \\`,
     ]
-    if (customProxy) {
-      lines.push(`  -e STRMEDGE_PROXY_ADDR=${shellQuote(`:${proxyPort}`)} \\`)
-    }
-    if (customAdmin) {
-      lines.push(`  -e STRMEDGE_ADMIN_ADDR=${shellQuote(`:${adminPort}`)} \\`)
-    }
     if (webhookUrl) {
       lines.push(`  -e STRMEDGE_WEBHOOK_URL=${shellQuote(webhookUrl)} \\`)
       lines.push(`  -e STRMEDGE_ADMIN_URL=${shellQuote(adminUrl)} \\`)
@@ -199,10 +195,10 @@ export function buildStrmEdgeBootstrapSnippet(opts: StrmEdgeSnippetOptions): str
     `STRMEDGE_NODE_NAME=${shellQuote(nodeName)}`,
     `STRMEDGE_PAIR_TOKEN=${shellQuote(token)}`,
   ]
-  if (customProxy) {
+  if (proxyPort !== 8097) {
     envParts.push(`STRMEDGE_PROXY_ADDR=${shellQuote(`:${proxyPort}`)}`)
   }
-  if (customAdmin) {
+  if (adminPort !== 8098) {
     envParts.push(`STRMEDGE_ADMIN_ADDR=${shellQuote(`:${adminPort}`)}`)
   }
   if (webhookUrl) {

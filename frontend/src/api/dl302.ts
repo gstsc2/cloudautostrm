@@ -1,4 +1,5 @@
 import { http } from '@/api/http'
+import type { PolicyPatch, RoutingAuthoritySource, RoutingOffloadMode, RoutingPolicyV2, RoutingWorkbenchV2, SavedOffloadMode } from '@/types/dl302'
 import type { DL302CASTask, DL302CASTaskItem, DL302CASTaskListResult, DL302CasGenerateResult, DL302Config, DL302StrmGenerateResult, DL302SupportedDriver, ProxyTarget, ReverseProxyStatus } from '@/types/dl302'
 
 export async function fetchDL302SupportedDrivers() {
@@ -25,6 +26,7 @@ export async function patchDL302Config(payload: {
   strm_prefix_url?: string | null
   strm_include_cas_root_dir?: boolean | null
   strm_embed_fid_anchor?: boolean | null
+  strm_sidecar_mode?: 'off' | 'incremental_subtitle' | 'manual_full' | null
   strm_mirror_sidecars?: boolean | null
   strm_sidecar_categories?: ('subtitle' | 'nfo' | 'artwork')[] | null
   strm_sidecar_max_files?: number | null
@@ -33,7 +35,7 @@ export async function patchDL302Config(payload: {
   strm_source_priority?: 'video_first' | 'cas_first' | null
   cas_workers?: number | null
   dl2_strm_drives?: string[] | null
-  dl2_route_strategy?: 'priority' | 'weighted_rr' | 'smart' | 'sticky_ip' | null
+  dl2_route_strategy?: 'priority' | 'weighted_rr' | 'smart' | 'sticky_ip' | 'least_used' | null
   dl2_prefer_cached_account?: boolean | null
   dl2_default_master_policy?: 'master_fallback_only' | 'master_storage_only' | 'master_active' | null
   dl2_sticky_scope?: 'auto' | 'client_ip' | 'client_ip_path' | 'device_id' | null
@@ -73,6 +75,7 @@ export type Dl2RoutingAccountItem = {
   drive_key: string
   weight: number
   selected_count: number
+  daily_streamed_bytes?: number
   success_count: number
   error_count: number
   failover_in_count: number
@@ -81,6 +84,7 @@ export type Dl2RoutingAccountItem = {
   health_score: number
   in_cooldown: boolean
   cooldown_remaining_s: number
+  quota_exhausted?: boolean
   vip_limited: boolean
   vip_limited_remaining_s: number
   last_error: string | null
@@ -117,7 +121,7 @@ export type Dl2StatsResult = {
   p95_ms: number | null
   by_drive: Record<string, { hits: number; misses: number; errors: number }>
   routing?: {
-    strategy: 'priority' | 'weighted_rr' | 'smart' | 'sticky_ip' | string
+    strategy: 'priority' | 'weighted_rr' | 'smart' | 'sticky_ip' | 'least_used' | string
     prefer_cached_account: boolean
     accounts: Dl2RoutingAccountItem[]
   }
@@ -424,7 +428,7 @@ export interface StrmPreviewAccountCacheItem {
     duration_ms: number
     last_error: string | null
   }
-  status: 'ready' | 'empty_cache' | 'no_scan_path' | 'unsupported_cookie' | 'refreshing' | 'refresh_failed' | string
+  status: 'ready' | 'empty_cache' | 'empty_scan_dir' | 'no_scan_path' | 'unsupported_cookie' | 'refreshing' | 'refresh_failed' | string
   status_message: string
 }
 
@@ -874,5 +878,667 @@ export async function quickEnableStrmDeleteSync(payload: StrmDeleteSyncQuickEnab
     message: string
     status: StrmDeleteSyncStatus
   }>('/dl302/strm/delete-sync/quick-enable', payload)
+  return data
+}
+
+// ---------------- v3.3.0 Stage 2: 一站式「多账号分流与防风控」工作台 ----------------
+
+export interface RoutingWorkbenchGlobalPolicy {
+  route_strategy: 'priority' | 'weighted_rr' | 'smart' | 'sticky_ip' | 'least_used'
+  prefer_cached_account: boolean
+  sticky_scope: 'auto' | 'device_id' | 'client_ip' | 'client_ip_path'
+  default_master_policy: 'master_active' | 'master_fallback_only' | 'master_storage_only'
+  trusted_proxy_cidrs: string[]
+  entry_rate_limit_mode: 'off' | 'observe' | 'enforce'
+  entry_cold_rpm: number
+  entry_hot_rpm: number
+  entry_proxy_concurrency: number
+  entry_metadata_rpm: number
+  strict_lease_max_ips: number
+  strict_lease_hold_sec: number
+  playback_write_max_per_min: number
+  playback_write_max_per_hour: number
+  dl2_jit_timeout_sec?: number
+  cross_drive_offload_mode?: 'off' | 'wan_only' | 'always'
+  replica_disk_trigger_pct?: number
+  replica_hot_play_threshold?: number
+  strict_lease_proxy_fallback?: boolean
+  peer_sub_relay_enabled?: boolean
+  cloud115_daily_share_limit?: number
+}
+
+export interface RoutingActiveLeaseItem {
+  client_ip: string
+  viewer_key?: string
+  drive_key: string
+  state: string
+  lease_hold_until: string
+  expires_in_sec: number
+}
+
+export interface RoutingCooldownLeaseItem {
+  client_ip: string
+  subnet: string
+  drive_key: string
+  state: string
+  cooldown_until: string
+  cooldown_remaining_sec: number
+}
+
+export interface RoutingWorkbenchAccountRow {
+  runtime_source?: RoutingAuthoritySource | 'legacy'
+  share_recently_restricted?: boolean
+  share_restricted_until_unix?: number
+  dl2_throttled?: boolean
+  dl2_throttle_detail?: string
+  dl2_daily_streamed_bytes?: number
+  capacity_unknown?: boolean
+  dl2_in_cooldown?: boolean
+  dl2_cooldown_remaining_s?: number
+  dl2_quota_exhausted?: boolean
+  dl2_vip_limited?: boolean
+  dl2_last_error?: string
+  dl2_daily_redirects?: number
+  share_restricted?: boolean
+  share_restricted_reason?: string
+  share_cooldown_remaining_sec?: number
+  risk_frozen?: boolean
+  risk_freeze_remaining_sec?: number
+  ip_history_count?: number
+  ip_history_remaining_sec?: number
+  id: number
+  name: string
+  drive_type: string
+  enabled: boolean
+  priority: number
+  account_role: 'standalone' | 'master' | 'sub_player' | 'cas_backup'
+  master_account_id: number | null
+  master_account_ids?: number[]
+  master_playback_policy: 'inherit' | 'master_active' | 'master_fallback_only' | 'master_storage_only'
+  effective_master_policy: 'master_active' | 'master_fallback_only' | 'master_storage_only'
+  dl2_weight: number
+  dl2_max_qps: number | null
+  dl2_daily_redirect_limit: number | null
+  active_strict_leases: number
+  active_leases?: RoutingActiveLeaseItem[]
+  recent_viewer_ips?: Array<{ client_ip: string; request_count: number; last_seen_at: string; seconds_ago: number }>
+  recent_viewer_ip_count?: number
+  cooldown_leases_count?: number
+  cooldown_leases?: RoutingCooldownLeaseItem[]
+  can_master_storage_only?: boolean
+  supports_cas_backup?: boolean
+  supports_multi_role?: boolean
+  has_same_drive_peers: boolean
+  capacity_warning_threshold?: number
+  strict_lease_max_ips?: number | null
+  ip_switch_cooldown_sec?: number
+  account_group?: string
+  proxy_url_masked?: string
+  scan_rps?: number | null
+  scan_concurrency?: number | null
+  offload_mode?: SavedOffloadMode
+  replica_cache_dir?: string
+  replica_quota_gb?: number
+  seed_max_file_size_gb?: number | null
+  seed_min_free_gb?: number | null
+  daily_share_limit?: number | null
+  daily_share_used?: number | null
+  effective_daily_share_limit?: number | null
+  always_proxy?: boolean
+}
+
+export interface RoutingWorkbenchState extends RoutingWorkbenchV2 {
+  routing_revision: string
+  global_policy: RoutingWorkbenchGlobalPolicy
+  accounts: RoutingWorkbenchAccountRow[]
+  has_multi_account_drive: boolean
+  has_custom_routing: boolean
+  strict_lease_total: number
+  write_budget_snapshot: {
+    max_per_minute: number
+    max_per_hour: number
+    accounts: Record<
+      string,
+      {
+        account_name?: string
+        drive_type?: string
+        last_minute_attempts?: number | null
+        last_hour_attempts?: number | null
+        write_attempts_total: number
+        replicas_created_total?: number | null
+        rejected_total?: number | null
+      }
+    >
+  }
+}
+
+export interface RoutingAccountPatchPayload {
+  account_id: number
+  priority?: number
+  capacity_warning_threshold?: number
+  dl2_weight?: number
+  dl2_max_qps?: number | null
+  dl2_daily_redirect_limit?: number | null
+  master_playback_policy?: 'inherit' | 'master_active' | 'master_fallback_only' | 'master_storage_only'
+  strict_lease_max_ips?: number | null
+  ip_switch_cooldown_sec?: number
+  account_group?: string
+  proxy_url?: string
+  clear_proxy?: boolean
+  scan_rps?: number | null
+  scan_concurrency?: number | null
+  offload_mode?: RoutingOffloadMode
+  replica_cache_dir?: string
+  replica_quota_gb?: number
+  seed_max_file_size_gb?: number | null
+  seed_min_free_gb?: number | null
+  daily_share_limit?: number | null
+  always_proxy?: boolean
+}
+
+export async function fetchRoutingWorkbench({ reconcileSync = false, signal }: { reconcileSync?: boolean, signal?: AbortSignal } = {}) {
+  const { data } = await http.get<RoutingWorkbenchState>('/dl302/routing-workbench', {
+    signal,
+    params: reconcileSync ? { reconcile_sync: 1 } : undefined,
+  })
+  return data
+}
+
+export async function patchRoutingWorkbenchPolicyV2(payload: PolicyPatch) {
+  const { data } = await http.patch<RoutingWorkbenchState>('/dl302/routing-workbench', payload)
+  return data
+}
+
+export async function saveRoutingWorkbench(payload: {
+  expected_revision: string
+  expected_policy_revision: number
+  policy_v2?: RoutingPolicyV2
+  global_policy?: Partial<RoutingWorkbenchGlobalPolicy>
+  account_updates?: RoutingAccountPatchPayload[]
+}) {
+  const { data } = await http.put<RoutingWorkbenchState & { updated_account_ids?: number[] }>(
+    '/dl302/routing-workbench',
+    payload,
+    // The workbench explains conflicts and keeps the draft available for review.
+    { headers: { 'X-Silent-Toast': '1' } },
+  )
+  return data
+}
+
+export async function updateRoutingAccountRole(payload: {
+  account_id: number
+  account_role: 'standalone' | 'master' | 'sub_player' | 'cas_backup'
+  master_account_id?: number | null
+  master_account_ids?: number[]
+  master_playback_policy?: 'inherit' | 'master_active' | 'master_fallback_only' | 'master_storage_only'
+  expected_revision: string
+  expected_policy_revision: number
+}) {
+  const { data } = await http.post<
+    RoutingWorkbenchState & {
+      updated_account_id?: number
+      auto_promoted_master_id?: number
+      auto_promoted_master_name?: string
+      auto_promoted_master_ids?: number[]
+      auto_promoted_master_names?: string[]
+      auto_demoted_master_ids?: number[]
+      auto_demoted_master_names?: string[]
+    }
+  >('/dl302/routing-workbench/account-role', payload)
+  return data
+}
+
+export interface RoutingAutoAssignResponse extends RoutingWorkbenchState {
+  assigned_groups: Array<{
+    drive_type: string
+    master_id: number
+    master_name: string
+    sub_ids: number[]
+    sub_names: string[]
+  }>
+  assigned_sub_count: number
+}
+
+export async function autoAssignRoutingRoles(expectedRevision: string, expectedPolicyRevision: number) {
+  const { data } = await http.post<RoutingAutoAssignResponse>('/dl302/routing-workbench/auto-assign-roles', {
+    expected_revision: expectedRevision,
+    expected_policy_revision: expectedPolicyRevision,
+  })
+  return data
+}
+
+interface CleanupAccount {
+  drive_type: string
+  account_id: number
+  account_name: string
+  freed_bytes: number
+}
+
+export interface ReplicaCleanupItem extends CleanupAccount {
+  ts: string
+  title: string
+  path: string
+  reason: string
+  trigger_pct: number
+}
+
+export interface ReplicaCleanupHistory {
+  items: ReplicaCleanupItem[]
+  runs: Array<{ ts: string; evicted_count: number; freed_bytes: number; trigger_pct?: number }>
+  by_account: Array<CleanupAccount & { evicted_count: number }>
+  total_items: number
+  total_freed_bytes: number
+}
+
+export async function fetchRoutingReplicaCleanupHistory(
+  params: { limit?: number; drive_type?: string; account_id?: number } = {}, signal?: AbortSignal,
+) {
+  const { data } = await http.get<ReplicaCleanupHistory>('/dl302/routing-workbench/replica-cleanup/history', {
+    params, signal, headers: { 'X-Silent-Toast': '1' },
+  })
+  return data
+}
+
+export interface RoutingReplicaCleanupResult extends Pick<ReplicaCleanupHistory, 'items' | 'by_account'> {
+  skipped?: string
+  ok: boolean
+  evicted_count: number
+  freed_bytes: number
+  skipped_protected: number
+  skipped_hot: number
+  skipped_blocked: number
+  disk_triggered_accounts: number
+  trigger_pct?: number
+  hot_play_threshold?: number
+}
+
+export async function triggerRoutingReplicaCleanup() {
+  const { data } = await http.post<RoutingReplicaCleanupResult>('/dl302/routing-workbench/replica-cleanup')
+  return data
+}
+
+export interface RoutingReleaseLeasesResult {
+  ok: boolean
+  account_id: number
+  account_name: string
+  active_strict_leases: number
+  cleared_active: number
+  cleared_cooldown: number
+  cleared_total: number
+}
+
+export async function releaseRoutingAccountLeases(accountId: number) {
+  const { data } = await http.post<RoutingReleaseLeasesResult>(
+    `/dl302/routing-workbench/accounts/${accountId}/release-leases`,
+  )
+  return data
+}
+
+export interface RoutingSimulateItemResult {
+  client_ip: string
+  network_zone: 'intranet' | 'wan' | string
+  decision: 'redirect_302' | 'cross_drive_offload' | 'proxy_always' | 'proxy_fallback' | 'blocked_503' | string
+  selected_account_id: number | null
+  selected_account_name: string | null
+  selected_drive_type: string | null
+  selected_role: string | null
+  pool_tier: string
+  reason_steps: string[]
+}
+
+export interface RoutingSimulateResult {
+  ok: boolean
+  drive_type: string
+  route_strategy: string
+  cross_drive_offload_mode: string
+  strict_lease_max_ips: number
+  strict_lease_proxy_fallback: boolean
+  sample_path: string
+  sample_path_lsdir_matches: number
+  sample_path_replica_matches: number
+  simulated_at: string
+  results: RoutingSimulateItemResult[]
+}
+
+export async function simulateRoutingWorkbench(payload: {
+  drive_type: string
+  client_ips: string[]
+  is_intranet?: boolean | null
+  sample_path?: string
+  policy_v2?: RoutingPolicyV2
+  draft_global_policy?: Partial<RoutingWorkbenchGlobalPolicy>
+  draft_accounts?: RoutingAccountPatchPayload[]
+}) {
+  const { data } = await http.post<RoutingSimulateResult>('/dl302/routing-workbench/simulate', payload, {
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return data
+}
+
+export interface ReplicaJob {
+  last_error?: string | null
+  reason?: string | null
+  id: number
+  priority: string
+  job_type: string
+  state: string
+  attempts: number
+  drive_type: string
+  source_account_name: string
+  target_account_name: string
+  file_name: string
+  rel_path: string
+  source_fid: string
+  updated_at: string
+}
+
+export interface ReplicaJobsPage {
+  items: ReplicaJob[]
+  summary: Record<string, number>
+  page: number
+  page_size: number
+  total: number
+}
+
+export interface DriveSuggestion {
+  id: string
+  title: string
+  reason: string
+  can_apply: boolean
+  severity: 'high' | 'medium' | 'info'
+}
+
+export interface DriveTuningReport {
+  revision: number
+  routing_revision?: string
+  hours: number
+  truncated: boolean
+  drives: Array<{
+    drive_type: string
+    total_requests: number
+    sample_sufficient: boolean
+    link_delivery_rate: number | null
+    confirmed_playback_rate: number | null
+    unknown_rate: number | null
+    policy_reject_rate: number | null
+    upstream_error_rate: number | null
+    timeout_rate: number | null
+    avg_resolve_ms: number | null
+    p95_resolve_ms: number | null
+    suggestions: DriveSuggestion[]
+  }>
+}
+
+const jobsPath = '/dl302/routing-workbench/replica-jobs'
+const tuningPath = '/dl302/routing-workbench/drive-tuning'
+
+export async function fetchReplicaJobs(params: { page: number, priority?: string, state?: string }, signal: AbortSignal) {
+  return (await http.get<ReplicaJobsPage>(jobsPath, { params, signal })).data
+}
+
+export async function changeReplicaJob(action: 'retry' | 'cancel' | 'run-once', signal: AbortSignal, id?: number) {
+  const path = id == null ? jobsPath : jobsPath + '/' + id
+  return (await http.post(path + '/' + action, null, { signal })).data
+}
+
+export async function fetchDriveTuning(hours: number, signal: AbortSignal) {
+  const { data } = await http.get<DriveTuningReport>(tuningPath, { params: { hours }, signal })
+  if (data.routing_revision || !data.drives.some(drive => drive.suggestions.some(item => item.can_apply))) return data
+  const snapshot = await fetchRoutingWorkbench({ signal })
+  if (snapshot.saved_revision !== data.revision || !snapshot.routing_revision) throw new Error('配置已更新，请刷新分析')
+  return { ...data, routing_revision: snapshot.routing_revision }
+}
+
+export async function applyDriveTuningSuggestion(
+  suggestion_id: string, expected_revision: number, signal: AbortSignal, expected_routing_revision?: string,
+) {
+  return (await http.post<{ tuning: DriveTuningReport, workbench: RoutingWorkbenchState }>(
+    tuningPath + '/apply', { suggestion_id, expected_revision, expected_routing_revision }, { signal },
+  )).data
+}
+
+// ---------------- v3.5.0-beta.4: CAS 2.0 容灾拓扑与定时/自定义副本瘦身 ----------------
+export interface CasReplicaGcAccountPolicy {
+  enabled?: boolean
+  cold_unplayed_days?: number
+  max_cas_space_gb?: number
+  max_drive_usage_pct?: number
+  protect_recent_play_hours?: number
+  protect_hot_play_7d_min_count?: number
+}
+
+export interface CasReplicaGcConfig {
+  enabled: boolean
+  schedule_interval_hours: number
+  cold_unplayed_days: number
+  max_cas_space_gb: number
+  max_drive_usage_pct: number
+  protect_recent_play_hours: number
+  protect_hot_play_7d_min_count: number
+  per_account_policies: Record<string, CasReplicaGcAccountPolicy>
+}
+
+export interface CasTopologySummary {
+  total_manifests: number
+  active_multi_source_count: number
+  single_source_count: number
+  dormant_resurrectable_count: number
+  total_managed_replicas: number
+  total_managed_bytes: number
+  legacy_casx_replicas: number
+  legacy_casx_bytes: number
+}
+
+export interface CasTopologyNode {
+  account_id: number
+  account_name: string
+  drive_type: string
+  enabled: boolean
+  account_role: string
+  supports_rapid_upload: boolean
+  safe_trash_supported: boolean
+  blocked_delete_reason: string
+  cas_replica_count: number
+  cas_bytes: number
+  legacy_casx_count: number
+  legacy_casx_bytes: number
+  drive_used_bytes: number | null
+  drive_total_bytes: number | null
+  drive_usage_pct: number | null
+  cold_reclaimable_count: number
+  cold_reclaimable_bytes: number
+  pending_release_bytes?: number
+  effective_gc_policy: {
+    enabled: boolean
+    cold_unplayed_days: number
+    max_cas_space_gb: number
+    max_drive_usage_pct: number
+    protect_recent_play_hours: number
+    protect_hot_play_7d_min_count: number
+  }
+}
+
+export interface CasTopologyResult {
+  summary: CasTopologySummary
+  nodes: CasTopologyNode[]
+}
+
+export interface CasReplicaGcAccountRunRow {
+  account_id: number
+  candidate_count: number
+  reclaimable_bytes: number
+  deleted_count: number
+  freed_bytes: number
+  used: number | null
+  total: number | null
+}
+
+export interface CasReplicaGcRunResult {
+  ok: boolean
+  ts: string
+  trigger: string
+  dry_run: boolean
+  candidate_count: number
+  reclaimable_bytes: number
+  deleted_count: number
+  freed_bytes: number
+  dormant_count: number
+  failed_count: number
+  skipped_protected: number
+  skipped_hot: number
+  blocked_unsafe_drives: number
+  skipped_unresurrectable: number
+  skipped_unmanaged: number
+  skipped_disabled: number
+  skipped_lease: number
+  by_account: CasReplicaGcAccountRunRow[]
+  items?: Array<Record<string, unknown>>
+  errors?: string[]
+}
+
+export interface CasReplicaGcHistoryResult {
+  items: CasReplicaGcRunResult[]
+  total: number
+}
+
+export async function fetchCasTopology(signal?: AbortSignal) {
+  const { data } = await http.get<CasTopologyResult>('/dl302/cas/topology', {
+    signal,
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return data
+}
+
+export async function fetchCasReplicaGcConfig(signal?: AbortSignal) {
+  const { data } = await http.get<CasReplicaGcConfig>('/dl302/cas/replica-gc/config', {
+    signal,
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return data
+}
+
+export async function saveCasReplicaGcConfig(payload: Partial<CasReplicaGcConfig>) {
+  const { data } = await http.put<CasReplicaGcConfig>('/dl302/cas/replica-gc/config', payload)
+  return data
+}
+
+export async function runCasReplicaGc(payload: {
+  dry_run: boolean
+  target_account_ids?: number[] | null
+  override_cold_days?: number | null
+  limit?: number
+}) {
+  const { data } = await http.post<CasReplicaGcRunResult>('/dl302/cas/replica-gc/run', payload, {
+    timeout: 120000,
+  })
+  return data
+}
+
+export async function fetchCasReplicaGcHistory(limit = 20, signal?: AbortSignal) {
+  const { data } = await http.get<CasReplicaGcHistoryResult>('/dl302/cas/replica-gc/history', {
+    params: { limit },
+    signal,
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return data
+}
+
+// ---------------- v3.5.0-beta.4: STRM 疑似幽灵死链复核与安全清理 ----------------
+export interface StrmGhostDeadlinkEntry {
+  entry_key: string
+  drive_key: string
+  rel_path: string
+  status: 'confirmed_dead' | 'observing' | string
+  strike_count: number
+  first_404_at: number
+  last_404_at: number
+  last_seen_at: number
+  strm_rel_path?: string | null
+  owned_by_cloudautostrm?: boolean
+  review_status?: string
+}
+
+export interface StrmGhostDeadlinksResult {
+  confirmed_count: number
+  observing_count: number
+  cleanable_owned_count: number
+  entries: StrmGhostDeadlinkEntry[]
+}
+
+export interface StrmGhostDeadlinkCleanupResult {
+  ok?: boolean
+  reason?: string
+  dry_run: boolean
+  deleted_count: number
+  cleanable_count: number
+  blocked_count: number
+  entries: Array<{ entry_key: string; status: string }>
+}
+
+export async function fetchStrmGhostDeadlinks(includeObserving = false, signal?: AbortSignal) {
+  const { data } = await http.get<StrmGhostDeadlinksResult>('/dl302/strm/ghost-deadlinks', {
+    params: { include_observing: includeObserving },
+    signal,
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return data
+}
+
+export async function cleanupStrmGhostDeadlinks(payload: {
+  dry_run: boolean
+  entry_keys?: string[] | null
+}) {
+  const { data } = await http.post<StrmGhostDeadlinkCleanupResult>('/dl302/strm/ghost-deadlinks/cleanup', payload)
+  return data
+}
+
+export async function dismissStrmGhostDeadlinks(entryKeys: string[]) {
+  const { data } = await http.post<{ dismissed_count: number }>('/dl302/strm/ghost-deadlinks/dismiss', {
+    entry_keys: entryKeys,
+  })
+  return data
+}
+
+// ---------------- 个人基础运行环境与可信反代（标准版 / Pro 共用） ----------------
+export interface BasicDeploymentState {
+  environment: 'home_nas' | 'cloud_vps' | 'cloud_vps_proxy'
+  verified_home_egress: boolean
+  trusted_proxy_cidrs: string[]
+  proxy: {
+    enabled_drives: string[]
+    max_streams: number
+    max_mbps: number
+  }
+  saved_revision: number
+  applied_go_revision: number
+  go_snapshot_synced: boolean
+  proxy_detection: {
+    egress_trust: string
+    suggested_cidr: string
+    requires_confirmation: boolean
+    source?: string
+    playback_suggested_cidrs?: string[]
+  }
+}
+
+export interface BasicDeploymentUpdatePayload {
+  environment: 'home_nas' | 'cloud_vps' | 'cloud_vps_proxy'
+  verified_home_egress?: boolean
+  trusted_proxy_cidrs?: string[]
+  proxy_enabled_drives?: string[]
+  proxy_max_streams?: number
+  proxy_max_mbps?: number
+}
+
+export async function getBasicDeployment(signal?: AbortSignal) {
+  const { data } = await http.get<BasicDeploymentState>('/dl302/basic-deployment', {
+    signal,
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return data
+}
+
+export async function updateBasicDeployment(payload: BasicDeploymentUpdatePayload) {
+  const { data } = await http.put<BasicDeploymentState>('/dl302/basic-deployment', payload)
   return data
 }

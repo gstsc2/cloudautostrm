@@ -30,6 +30,7 @@ from app.services.monitor_organize import identify
 
 logger = logging.getLogger(__name__)
 
+from app.services.media_parser._video_markers import RE_VARIETY_EXTRA, RE_VARIETY_PERIOD
 from app.services.media_parser.types import VIDEO_EXTS as _MP_VIDEO_EXTS
 
 _VIDEO_EXTS = _MP_VIDEO_EXTS | frozenset({".strm"})
@@ -192,8 +193,8 @@ _VERSION_TAGS = (
 )
 
 _PART_RE = re.compile(
-    r"(?:(?<=[\s._\-第集期话（(\[【])|[0-9一二两三四五六七八九十百零〇])([上中下])"
-    r"(?=$|[\s._\-\(\[（【）)\]】]|版|期|集|篇|部|\.[a-zA-Z0-9]{2,5}$)"
+    r"(?:(?<=[\s._\-：:第集期话（(\[【])|[0-9一二两三四五六七八九十百零〇][案回]?)([上中下])"
+    r"(?=$|[\s._\-：:\(\[（【）)\]】]|(?i:[248]k|\d{3,4}[pi]|uhd|hdr)|沉浸版|版|期|集|篇|部|\.[a-zA-Z0-9]{2,5}$)"
 )
 _DATE_FULL_RE = re.compile(r"(?<!\d)(20\d{2})[.\-_年/]?([01]\d)[.\-_月/]?([0-3]\d)(?!\d)")
 _DATE_SHORT_RE = re.compile(
@@ -243,7 +244,7 @@ def _extract_short_date_period(stem: str, *, media_type: str = "") -> str | None
     return None
 _SE_RE = re.compile(r"[Ss](\d{1,2})\s*[.\-_ ]?\s*[Ee][Pp]?(\d{1,4})(?!\d)")
 _SE_SLOT_DATE_RE = re.compile(r"[Ss](\d{1,2})\s*[.\-_ ]?\s*[Ee][Pp]?(\d{5,6})(?!\d)")
-_CN_PERIOD_RE = re.compile(r"第\s*([0-9一二两三四五六七八九十百零〇]{1,6})\s*期")
+_CN_PERIOD_RE = RE_VARIETY_PERIOD
 _EP_ONLY_RE = re.compile(
     r"(?:(?<![A-Za-z0-9])[Ee][Pp]?(\d{1,4})(?!\d)|第\s*([0-9一二两三四五六七八九十百零〇]{1,6})\s*[集期话話部篇])"
 )
@@ -287,13 +288,22 @@ def _strip_video_ext(name: str) -> str:
     return base
 
 
+def extract_content_version(filename: str) -> str:
+    """Read only the version tag used by extract_episode_signature."""
+    return _extract_version_and_part(_strip_video_ext(filename))[0]
+
+
 def _extract_version_and_part(name: str) -> tuple[str, str]:
     stem = _strip_video_ext(name)
-    version = ""
-    for tag in _VERSION_TAGS:
-        if tag in stem:
-            version = tag
-            break
+    extra = RE_VARIETY_EXTRA.search(stem)
+    version = extra[0] if extra else ""
+    if not version:
+        for tag in _VERSION_TAGS:
+            if tag == "幕后" and re.match(r"^幕后(?!制作|采访|花絮|纪录|特辑)[\u4e00-\u9fff]{2,}(?:[. _-]|$)", stem):
+                continue
+            if tag in stem:
+                version = tag
+                break
     part = ""
     pm = _PART_RE.search(stem)
     if pm:
@@ -532,6 +542,10 @@ def extract_episode_signature(
             if cn_period_num is not None:
                 season = slot_s
                 episode = cn_period_num
+        elif cn_period_num is not None:
+            explicit_season = re.search(r"(?i)(?<![a-z])S(\d{1,3})(?!\d)|第\s*(\d{1,3})\s*季", stem)
+            season = int(explicit_season[1] or explicit_season[2]) if explicit_season else 1
+            episode = cn_period_num
         else:
             m_ep = _EP_ONLY_RE.search(stem)
             if m_ep:
@@ -566,7 +580,7 @@ def extract_episode_signature(
                 media_type=media_type,
             )
             if slot.media_type != "movie" and slot.ep_span and "-" not in slot.ep_span and slot.ep_span.isdigit():
-                season = 0 if slot.season == 0 else int(slot.season or 1)
+                season = int(slot.season) if slot.season is not None else 1
                 episode = int(slot.ep_span)
         except Exception as exc:
             logger.debug("resolve_unified_episode_slot 解析集号失败 raw=%r err=%s", raw, exc)
@@ -574,7 +588,7 @@ def extract_episode_signature(
         try:
             parsed = identify.parse_media_name(raw)
             if parsed.episode is not None:
-                season = 0 if parsed.season == 0 else int(parsed.season or 1)
+                season = int(parsed.season) if parsed.season is not None else 1
                 episode = int(parsed.episode)
             else:
                 p_attr = getattr(parsed, "period", None)

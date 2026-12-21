@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import fnmatch
 import json
 import logging
+import unicodedata
 import os
 from pathlib import Path
 import threading
@@ -17,7 +18,8 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import ApiError, bad_request, not_found
 from app.core.net_safety import validate_local_organize_path
-from app.core.path_utils import escape_like as _escape_like
+from app.services.monitor_organize.local_adapter import check_parents
+from app.core.path_utils import ensure_world_readable_dir, ensure_world_readable_file, escape_like as _escape_like
 from app.extensions.runtime.drive_op import (
     DriveErrorKind,
     PRIORITY_INTERACTIVE,
@@ -38,10 +40,10 @@ from app.services.account_write_coordinator import (
     paths_overlap,
 )
 from app.services.dl302_strm import load_effective_strm_config
-from app.services.drive_account_lsdir_cache import _parse_remote_datetime
+from app.services.drive_account_lsdir_cache import _parse_remote_datetime, compact_lsdir_cache_fid, _set_relocated_path
 from app.services.drive_accounts import utc_naive_now
 from app.services.lsdir_engine.profiles import get_drive_scan_profile, normalize_drive_type_key
-from app.services.media_sync_hooks import resolve_strm_root_dir, sync_after_storage_mutation
+from app.services.media_sync_hooks import preview_cloud_strm_paths, resolve_strm_root_dir, sync_after_storage_mutation
 from app.services.drive_browse import (
     _bool_is_dir,
     _pick_children_count,
@@ -154,7 +156,7 @@ def _extract_entry_remote_dt(entry: dict[str, Any]) -> datetime | None:
         entry.get("updated_at")
         or entry.get("update_time")
         or entry.get("mtime")
-        or entry.get("modified_at")
+        or entry.get("modified_at") or entry.get("last_modified") or entry.get("server_mtime")
     )
     dt = _parse_remote_datetime(raw)
     if dt is None:
@@ -443,7 +445,7 @@ def _build_direct_cache_entries(
             latest_ts = scanned_at
         direct.append(
             {
-                "fid": str(fid or ""),
+                "fid": fp if str(fid).startswith(("olp:", "/")) else str(fid or ""),
                 "name": str(name or rel),
                 "path": fp,
                 "is_dir": bool(is_dir),
@@ -488,7 +490,7 @@ def _cache_rows_for_dir(
             if cand not in parent_candidates:
                 parent_candidates.append(cand)
     elif prof.dir_id_mode == "path":
-        parent_candidates.append(norm)
+        parent_candidates.append(compact_lsdir_cache_fid(norm, drive_type))
     else:
         cached_fid = _lookup_cached_dir_fid(db, acc_id, norm, drive_type)
         if cached_fid:
@@ -556,6 +558,30 @@ def _extract_ls_dir_error(raw_resp: Any) -> str | None:
     return f"code={code} {msg}".strip()
 
 
+def _unknown_browse_type(row):
+    return not isinstance(row, dict) or row.get("type_unknown") or row.get("dir", False) is None
+
+
+def _browse_page(response, cap):
+    from app.services.lsdir_engine.completeness import require_complete
+
+    if not isinstance(response, dict) or not isinstance(response.get("data"), dict):
+        return [], True
+    rows = response["data"].get("list")
+    if not isinstance(rows, list):
+        return [], True
+    # PageEvidence echoes the requested cap even on terminal pages. Keep all
+    # provider pagination evidence and the stricter full-scan contract intact.
+    if response.get("max_items") == cap and len(rows) < cap:
+        response = response.copy()
+        response.pop("max_items")
+    try:
+        require_complete(response)  # Includes upstream truncated/incomplete, nested cursors and totals.
+    except RuntimeError:
+        return rows, True
+    return rows, len(rows) >= cap or any(_unknown_browse_type(row) for row in rows)
+
+
 def _sync_live_dir_rows_to_cache(
     db: Session,
     *,
@@ -604,7 +630,8 @@ def _sync_live_dir_rows_to_cache(
     items: list[dict[str, Any]] = []
     live_paths: set[str] = set()
     for entry in raw_list:
-        if not isinstance(entry, dict):
+        if _unknown_browse_type(entry):
+            truncated = True  # No reliable path for this FID. Keep missing siblings and descendants.
             continue
         name = _pick_name(entry).strip()
         if not name:
@@ -632,8 +659,8 @@ def _sync_live_dir_rows_to_cache(
                 row = DriveAccountLsdirCache(
                     account_id=acc_id,
                     drive_type=acc_drive_type,
-                    parent_fid=str(dir_fid),
-                    fid=fid,
+                    parent_fid=compact_lsdir_cache_fid(dir_fid, acc_drive_type),
+                    fid=compact_lsdir_cache_fid(fid, acc_drive_type),
                     full_path=full_p,
                     name=name,
                     is_dir=is_dir,
@@ -645,8 +672,8 @@ def _sync_live_dir_rows_to_cache(
                 db.add(row)
                 direct_by_path[full_p] = row
             else:
-                existing_row.fid = fid
-                existing_row.parent_fid = str(dir_fid)
+                existing_row.fid = compact_lsdir_cache_fid(fid, acc_drive_type)
+                existing_row.parent_fid = compact_lsdir_cache_fid(dir_fid, acc_drive_type)
                 existing_row.is_dir = is_dir
                 existing_row.size = size
                 existing_row.children_count = child_cnt
@@ -707,9 +734,7 @@ def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> 
     used_cached_fid = bool(cached_fid and norm != "/" and prof.dir_id_mode != "path")
     dir_fid = cached_fid or (str(prof.root_fid or "0") if norm == "/" else applier.resolve_fid_with_fallback(adapter, norm))
     if not dir_fid:
-        invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=[norm])
-        db.commit()
-        raise not_found("FILE_MANAGER_PATH_NOT_FOUND", f"云端目录已不存在（已自动清理过期缓存）：{norm}")
+        raise not_found("FILE_MANAGER_PATH_NOT_FOUND", "暂时无法确认云端目录，已保留缓存")
 
     acc_write_key = normalize_account_key(acc_name)
     epoch_before = get_write_epoch(acc_write_key, norm)
@@ -728,9 +753,7 @@ def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> 
             if classified_first.kind not in (DriveErrorKind.RATE_LIMIT, DriveErrorKind.RISK_CONTROL, DriveErrorKind.AUTH):
                 fresh_fid = applier.resolve_fid_with_fallback(adapter, norm)
                 if not fresh_fid:
-                    invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=[norm])
-                    db.commit()
-                    raise not_found("FILE_MANAGER_PATH_NOT_FOUND", f"云端目录已不存在（已自动清理过期缓存）：{norm}")
+                    raise not_found("FILE_MANAGER_PATH_NOT_FOUND", "暂时无法确认云端目录，已保留缓存")
                 if fresh_fid != dir_fid:
                     dir_fid = fresh_fid
                     raw_resp = _call_ls_dir(dir_fid)
@@ -761,13 +784,9 @@ def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> 
         _raise_drive_browse_error(exc, drive_type=acc_drive_type)
 
     account_health_gatekeeper.record_success(health_key)
-    raw_list = ((raw_resp.get("data") or {}).get("list") or []) if isinstance(raw_resp, dict) else []
-    truncated = len(raw_list) >= browse_cap
+    raw_list, truncated = _browse_page(raw_resp, browse_cap)
     # 115 `**` 风控目录检测：遇风控锁定孤儿清理并触发健康冷却
-    has_risk_dir = any(
-        isinstance(e, dict) and is_115_risk_dir_name(_pick_name(e))
-        for e in raw_list
-    )
+    has_risk_dir = any(isinstance(e, dict) and is_115_risk_dir_name(_pick_name(e)) for e in raw_list)
     if has_risk_dir:
         account_health_gatekeeper.record_risk_control(
             health_key,
@@ -782,17 +801,9 @@ def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> 
     skip_cache_write = (get_write_epoch(acc_write_key, norm) != epoch_before) or bool(active_writes)
 
     items = _sync_live_dir_rows_to_cache(
-        db,
-        acc_id=acc_id,
-        acc_drive_type=acc_drive_type,
-        dir_fid=str(dir_fid),
-        norm=norm,
-        prefix=prefix,
-        raw_list=raw_list,
-        now=now,
-        skip_write=skip_cache_write,
-        truncated=truncated,
-        has_risk_dir=has_risk_dir,
+        db, acc_id=acc_id, acc_drive_type=acc_drive_type, dir_fid=str(dir_fid),
+        norm=norm, prefix=prefix, raw_list=raw_list, now=now,
+        skip_write=skip_cache_write, truncated=truncated, has_risk_dir=has_risk_dir,
     )
     if not skip_cache_write:
         db.flush()
@@ -1062,10 +1073,7 @@ def browse_storage_dir_short_session(
         used_cached = bool(cached_fid and norm != "/" and prof.dir_id_mode != "path")
         dir_fid = cached_fid or (str(prof.root_fid or "0") if norm == "/" else applier.resolve_fid_with_fallback(adapter, norm))
         if not dir_fid:
-            with SessionLocal() as wdb:
-                invalidate_lsdir_cache_for_paths(wdb, account_id=acc_id, paths=[norm])
-                wdb.commit()
-            raise not_found("FILE_MANAGER_PATH_NOT_FOUND", f"云端目录已不存在（已自动清理过期缓存）：{norm}")
+            raise not_found("FILE_MANAGER_PATH_NOT_FOUND", "暂时无法确认云端目录，已保留缓存")
 
         acc_write_key = normalize_account_key(acc_name)
         epoch_before = get_write_epoch(acc_write_key, norm)
@@ -1083,10 +1091,7 @@ def browse_storage_dir_short_session(
                 if c1.kind not in (DriveErrorKind.RATE_LIMIT, DriveErrorKind.RISK_CONTROL, DriveErrorKind.AUTH):
                     fresh_fid = applier.resolve_fid_with_fallback(adapter, norm)
                     if not fresh_fid:
-                        with SessionLocal() as wdb:
-                            invalidate_lsdir_cache_for_paths(wdb, account_id=acc_id, paths=[norm])
-                            wdb.commit()
-                        raise not_found("FILE_MANAGER_PATH_NOT_FOUND", f"云端目录已不存在（已自动清理过期缓存）：{norm}")
+                        raise not_found("FILE_MANAGER_PATH_NOT_FOUND", "暂时无法确认云端目录，已保留缓存")
                     if fresh_fid != dir_fid:
                         dir_fid = fresh_fid
                         raw_resp = _call_ls(dir_fid)
@@ -1109,8 +1114,7 @@ def browse_storage_dir_short_session(
             _raise_drive_browse_error(exc, drive_type=acc_drive_type)
 
         account_health_gatekeeper.record_success(health_k)
-        raw_list = ((raw_resp.get("data") or {}).get("list") or []) if isinstance(raw_resp, dict) else []
-        truncated = len(raw_list) >= browse_cap
+        raw_list, truncated = _browse_page(raw_resp, browse_cap)
         has_risk_dir = any(isinstance(e, dict) and is_115_risk_dir_name(_pick_name(e)) for e in raw_list)
         if has_risk_dir:
             account_health_gatekeeper.record_risk_control(health_k, cooldown_sec=prof.risk_cooldown_sec, reason=f"115_risk_dir:{norm}")
@@ -1121,17 +1125,9 @@ def browse_storage_dir_short_session(
         skip_write = (get_write_epoch(acc_write_key, norm) != epoch_before) or bool(cur_writes)
         with SessionLocal() as wdb:
             items_out = _sync_live_dir_rows_to_cache(
-                wdb,
-                acc_id=acc_id,
-                acc_drive_type=acc_drive_type,
-                dir_fid=str(dir_fid),
-                norm=norm,
-                prefix=prefix,
-                raw_list=raw_list,
-                now=now,
-                skip_write=skip_write,
-                truncated=truncated,
-                has_risk_dir=has_risk_dir,
+                wdb, acc_id=acc_id, acc_drive_type=acc_drive_type, dir_fid=str(dir_fid),
+                norm=norm, prefix=prefix, raw_list=raw_list, now=now,
+                skip_write=skip_write, truncated=truncated, has_risk_dir=has_risk_dir,
             )
             if not skip_write:
                 wdb.commit()
@@ -1198,6 +1194,19 @@ def browse_storage_dir_short_session(
             "items": cached_items,
         }
     return _sync_refresh_detached()
+
+
+def reserve_cloud_search(account_id, profile, cooldown, now):
+    """Both routes share the same per-account window, including monotonic time zero."""
+    with _CLOUD_SEARCH_LOCK:
+        previous = _LAST_CLOUD_SEARCH_AT.get(account_id)
+        if previous is not None and now - previous < cooldown:
+            wait = int(cooldown - (now - previous)) + 1
+            raise bad_request("FILE_MANAGER_SEARCH_COOLDOWN",
+                              f"{profile.display_name}云端搜索冷却中，请 {wait} 秒后再试（本地缓存搜索无冷却）")
+        _LAST_CLOUD_SEARCH_AT[account_id] = now
+        while len(_LAST_CLOUD_SEARCH_AT) > _MAX_CLOUD_SEARCH_ENTRIES:
+            _LAST_CLOUD_SEARCH_AT.pop(min(_LAST_CLOUD_SEARCH_AT, key=_LAST_CLOUD_SEARCH_AT.get))
 
 
 def search_storage_files(
@@ -1269,25 +1278,7 @@ def search_storage_files(
     if cloud_live:
         if len(query.replace("*", "").replace("?", "")) < 2:
             raise bad_request("VALIDATION_ERROR", "云端实时搜索至少需要输入 2 个有效字符，避免触发网盘风控")
-        now_mono = time.monotonic()
-        with _CLOUD_SEARCH_LOCK:
-            last_t = _LAST_CLOUD_SEARCH_AT.get(int(acc.id), 0.0)
-            if now_mono - last_t < search_cooldown_sec:
-                wait_s = int(search_cooldown_sec - (now_mono - last_t)) + 1
-                raise bad_request(
-                    "FILE_MANAGER_SEARCH_COOLDOWN",
-                    f"{prof.display_name}云端搜索冷却中，请 {wait_s} 秒后再试（本地缓存搜索无冷却）",
-                )
-            _LAST_CLOUD_SEARCH_AT[int(acc.id)] = now_mono
-            if len(_LAST_CLOUD_SEARCH_AT) > _MAX_CLOUD_SEARCH_ENTRIES:
-                cutoff = now_mono - max(search_cooldown_sec * 12, 300.0)
-                for k, ts in list(_LAST_CLOUD_SEARCH_AT.items()):
-                    if ts < cutoff:
-                        _LAST_CLOUD_SEARCH_AT.pop(k, None)
-                while len(_LAST_CLOUD_SEARCH_AT) > _MAX_CLOUD_SEARCH_ENTRIES:
-                    oldest_k = min(_LAST_CLOUD_SEARCH_AT, key=_LAST_CLOUD_SEARCH_AT.get)  # type: ignore[arg-type]
-                    _LAST_CLOUD_SEARCH_AT.pop(oldest_k, None)
-
+        reserve_cloud_search(int(acc.id), prof, search_cooldown_sec, time.monotonic())
         adapter, _ = resolve_write_adapter(db, str(acc.name or ""), prefer_drive_type=str(acc.drive_type or ""))
         search_fn = getattr(adapter, "search_files", None) or getattr(adapter, "search", None)
         if callable(search_fn):
@@ -1361,7 +1352,7 @@ def search_storage_files(
         if _matches(str(name or "")) or _matches(str(full_path or "")):
             cache_hits.append(
                 {
-                    "fid": str(fid or ""),
+                    "fid": str(full_path) if str(fid).startswith(("olp:", "/")) else str(fid or ""),
                     "name": str(name or ""),
                     "path": str(full_path or ""),
                     "is_dir": bool(is_dir),
@@ -1425,7 +1416,7 @@ def _write_through_mkdir_cache(
                 account_id=int(account_id),
                 drive_type=str(drive_type or ""),
                 parent_fid=parent_fid or None,
-                fid=str(dir_fid),
+                fid=compact_lsdir_cache_fid(dir_fid, drive_type),
                 full_path=new_path,
                 name=clean_name,
                 is_dir=True,
@@ -1434,7 +1425,7 @@ def _write_through_mkdir_cache(
             )
         )
     else:
-        existing.fid = str(dir_fid)
+        existing.fid = compact_lsdir_cache_fid(dir_fid, drive_type)
         existing.name = clean_name
         existing.is_dir = True
         existing.scanned_at = now
@@ -1452,59 +1443,104 @@ def _write_through_rename_cache(
 ) -> None:
     """Write-Through：重命名文件或目录后原地迁移该节点及其全部子孙路径缓存（含路径型网盘子孙 fid/parent_fid 写穿）。"""
     now = utc_naive_now()
-    old_prefix = old_path.rstrip("/") + "/"
-    new_prefix = new_path.rstrip("/") + "/"
-    is_path_mode = get_drive_scan_profile(drive_type).dir_id_mode == "path"
-    escaped_old = _escape_like(old_prefix)
-    escaped_new = _escape_like(new_prefix)
-    db.execute(
-        delete(DriveAccountLsdirCache).where(
-            DriveAccountLsdirCache.account_id == int(account_id),
-            (DriveAccountLsdirCache.full_path == new_path)
-            | DriveAccountLsdirCache.full_path.like(escaped_new + "%", escape="\\"),
-        )
-    )
-    rows = (
-        db.execute(
-            select(DriveAccountLsdirCache).where(
-                DriveAccountLsdirCache.account_id == int(account_id),
-                (DriveAccountLsdirCache.full_path == old_path)
-                | DriveAccountLsdirCache.full_path.like(escaped_old + "%", escape="\\"),
-            )
-        )
-        .scalars()
-        .all()
-    )
-    for r in rows:
-        fp = str(r.full_path or "")
-        if fp == old_path:
-            r.full_path = new_path
+    rows = _rename_rows(db, account_id, old_path, new_path)
+    for r, suffix in rows:
+        updated = "/".join([new_path.rstrip("/"), *suffix])
+        if not suffix:
             r.name = new_name
             if new_fid:
-                r.fid = new_fid
-            elif is_path_mode:
-                r.fid = new_path
-            r.scanned_at = now
-        elif fp.startswith(old_prefix):
-            updated_fp = new_prefix + fp[len(old_prefix) :]
-            r.full_path = updated_fp
-            if is_path_mode:
-                cur_fid = str(r.fid or "")
-                if cur_fid == old_path:
-                    r.fid = new_path
-                elif cur_fid.startswith(old_prefix):
-                    r.fid = new_prefix + cur_fid[len(old_prefix) :]
-                else:
-                    r.fid = updated_fp
-                cur_pfid = str(r.parent_fid or "")
-                if cur_pfid == old_path:
-                    r.parent_fid = new_path
-                elif cur_pfid.startswith(old_prefix):
-                    r.parent_fid = new_prefix + cur_pfid[len(old_prefix) :]
-            r.scanned_at = now
+                r.fid = compact_lsdir_cache_fid(new_fid, drive_type)
+        if drive_type in ("baidu", "openlist"):
+            r.drive_type = drive_type
+        _set_relocated_path(r, updated)
+        r.scanned_at = now
+
+
+def _segments(path):
+    return [unicodedata.normalize("NFKD", p).casefold() for p in path.strip("/").split("/")]
+
+
+def _rename_rows(db, account_id, old, new=None):
+    table = DriveAccountLsdirCache
+    def match(path):
+        return ((table.full_path == path) |
+                table.full_path.like(_escape_like(path.rstrip("/") + "/") + "%", escape="\\"))
+    expr = match(old)
+    if new:
+        expr |= match(new)
+    src = _segments(old)
+    def can_expand(part):
+        return ("ss" in part.casefold() or unicodedata.normalize("NFKD", part) != part
+                or any(unicodedata.combining(ch) for ch in part))
+    if any(can_expand(part) for part in old.strip("/").split("/")):
+        # SQLite LIKE 不认识 Unicode 折叠。仅扩展到首个非 ASCII 段之前的父树。
+        prefix = []
+        for part in old.strip("/").split("/"):
+            if can_expand(part):
+                break
+            prefix.append(part)
+        if prefix:
+            expr |= match("/" + "/".join(prefix))
+        else:
+            expr |= match("/" + "/".join(src))
+    rows = db.scalars(select(table).where(table.account_id == account_id, expr)).all()
+    moving = []
+    stale = []
+    for row in rows:
+        parts = _segments(row.full_path)
+        if parts[:len(src)] == src:
+            moving.append((row, row.full_path.strip("/").split("/")[len(src):]))
+        elif new and parts[:len(src)] == _segments(new):
+            stale.append(row)
+    if moving and stale:
+        for row in stale:
+            db.delete(row)
+        db.flush()
+    return moving
+
+
+def prepare_rename(db, aid, old, new):
+    from app.services import delete_protection as protection
+    if any(p.casefold().startswith("/_回收/") or p.casefold() == "/_回收" or ".." in p.split("/")
+           for p in (old, new)):
+        raise bad_request("DRIVE_TRASH_PROTECTED_PATH", "禁止重命名回收区及其内容")
+    protection.assert_no_protected_delete_conflicts(db, account_id=aid, paths=[old, new])
+    paths = [{"path": old}]
+    for row, suffix in _rename_rows(db, aid, old):
+        if suffix and not row.is_dir:
+            paths.append({"path": row.full_path})
+    return protection.snapshot_sources(db, aid, paths)
+
+
+def finish_rename(db, aid, old, new, fid, new_fid, snapshot):
+    from app.services import delete_protection
+    from app.services.media_lineage.store import relocate_lineage
+    account = db.get(DriveAccount, aid)
+    affected = [{"path": old, "fid": fid}]
+    relocate_lineage(db, account, fid, old, new_fid, new)
+    for path, identity in snapshot.items():
+        if identity and _segments(path) != _segments(old):
+            child = identity[0]
+            suffix = path.strip("/").split("/")[len(_segments(old)):]
+            updated = "/".join([new, *suffix])
+            relocate_lineage(db, account, child, path, updated if child.startswith("/") else child, updated)
+            affected.append({"path": path, "fid": child})
+    return delete_protection.retire_sources(db, aid, affected, snapshot, preserve_cache=True)
+
+
+def resolve_rename_fid(adapter, path, supplied):
+    if get_drive_scan_profile(getattr(adapter, "DRIVE_TYPE", "")).dir_id_mode == "path":
+        return path
+    actual = applier.resolve_fid_with_fallback(adapter, path)
+    if not actual or (supplied and not str(supplied).startswith(("olp:", "/")) and str(supplied) != actual):
+        raise not_found("FILE_MANAGER_PATH_NOT_FOUND", "无法确认待改名的云盘文件，已保留缓存")
+    return actual
 
 
 def mkdir_in_storage(db: Session, *, source_key: str, parent_path: str, name: str) -> dict[str, Any]:
+    from app.services.backup_restore_parts.generational_state import assert_external_writes_enabled
+
+    assert_external_writes_enabled("文件管理新建目录")
     clean_name = str(name or "").strip().strip("/\\")
     if not clean_name or "/" in clean_name or "\\" in clean_name or clean_name in (".", ".."):
         raise bad_request("VALIDATION_ERROR", "文件夹名称不合法")
@@ -1518,7 +1554,7 @@ def mkdir_in_storage(db: Session, *, source_key: str, parent_path: str, name: st
             raise bad_request("FILE_MANAGER_PATH_FORBIDDEN", "路径超出授权本地媒体目录") from exc
         new_dir = parent / clean_name
         with acquire_account_write("local", paths=[str(parent), str(new_dir)], owner="file_manager:mkdir", wait_seconds=5.0):
-            new_dir.mkdir(parents=True, exist_ok=True)
+            ensure_world_readable_dir(new_dir, stop_at=root)
         return {"ok": True, "path": str(new_dir)}
 
     acc = db.get(DriveAccount, int(src["account_id"]))
@@ -1578,6 +1614,9 @@ def rename_in_storage(
     new_name: str,
     defer_media_sync: bool = False,
 ) -> dict[str, Any]:
+    from app.services.backup_restore_parts.generational_state import assert_external_writes_enabled
+
+    assert_external_writes_enabled("文件管理重命名")
     clean_name = str(new_name or "").strip().strip("/\\")
     if not clean_name or "/" in clean_name or "\\" in clean_name or clean_name in (".", ".."):
         raise bad_request("VALIDATION_ERROR", "新名称不合法")
@@ -1601,7 +1640,13 @@ def rename_in_storage(
         if dst.exists() or dst.is_symlink():
             raise bad_request("VALIDATION_ERROR", f"目标名称已存在，禁止覆盖：{clean_name}")
         with acquire_account_write("local", paths=[str(raw_target), str(dst)], owner="file_manager:rename", wait_seconds=5.0):
-            raw_target.rename(dst)
+            from app.services import delete_protection
+            from app.services.monitor_organize.local_adapter import move_no_replace
+            delete_protection.assert_no_protected_delete_conflicts(db, storage_kind="local", paths=[str(raw_target), str(dst)])
+            move_no_replace(raw_target, dst)
+            if not dst.is_symlink():
+                ensure_world_readable_dir(dst if dst.is_dir() else dst.parent, stop_at=root)
+                ensure_world_readable_file(dst)
         from app.services.storage_mutation_bus import emit_simple_mutation
         emit_simple_mutation(source="file_manager:local_rename", ops=["rename"], paths=[str(raw_target), str(dst)], storage_kind="local", rebuild_strm=False, refresh_media=True)
         return {"ok": True, "path": str(dst)}
@@ -1622,16 +1667,10 @@ def rename_in_storage(
         wait_seconds=5.0,
     ):
         adapter, _ = resolve_write_adapter(db, acc_name, prefer_drive_type=acc_drive_type)
-        eff_fid = fid or applier.resolve_fid_with_fallback(adapter, norm)
-        if not eff_fid:
-            invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=[norm])
-            db.commit()
-            from app.services.cache_freshness_coordinator import report_cache_miss_and_heal
-
-            report_cache_miss_and_heal(db, acc, parent)
-            raise not_found("FILE_MANAGER_PATH_NOT_FOUND", "云端文件已不存在，已自动清理过期缓存")
+        old_source = prepare_rename(db, acc_id, norm, new_path)
+        eff_fid = resolve_rename_fid(adapter, norm, fid)
         rename_resp = adapter.rename(eff_fid, clean_name)
-        new_fid = _assert_cloud_rename_ok(rename_resp)
+        new_fid = _assert_cloud_rename_ok(rename_resp) or applier._derive_renamed_fid(eff_fid, clean_name, None)
         _write_through_rename_cache(
             db,
             account_id=acc_id,
@@ -1643,11 +1682,14 @@ def rename_in_storage(
         )
         from app.services import core_client
 
-        core_client.mark_media_replicas_orphaned(db, account_id=acc_id, rel_paths=[norm])
+        mutation = finish_rename(db, acc_id, norm, new_path, eff_fid, new_fid, old_source)
+        # STRM 预刷会扫描 touched_paths，旧路径只用于清理和生命周期通知。
+        refresh_paths = [parent, new_path]
         pending_sync = {
             "storage_kind": "cloud",
             "account_id": acc_id,
-            "touched_paths": [norm, new_path],
+            "touched_paths": refresh_paths,
+            "removed_paths": [norm],
             "trigger": "file_manager.rename",
             "rebuild_strm": True,
             "refresh_media": True,
@@ -1656,7 +1698,11 @@ def rename_in_storage(
             sync_after_storage_mutation(db, **pending_sync)
         db.flush()
     from app.services.storage_mutation_bus import emit_simple_mutation
-    emit_simple_mutation(source="file_manager:cloud_rename", ops=["rename"], paths=[parent, norm, new_path], account_id=acc_id, account_name=acc_name, drive_type=acc_drive_type, write_through_done=True, rebuild_strm=False, refresh_media=False)
+    emit_simple_mutation(
+        source="file_manager:cloud_rename", ops=["rename"], paths=refresh_paths, metadata=mutation,
+        account_id=acc_id, account_name=acc_name, drive_type=acc_drive_type,
+        write_through_done=True, rebuild_strm=False, refresh_media=False,
+    )
     core_client.run_after_commit(
         db,
         lambda aid=acc_id, old_p=norm, new_p=new_path: core_client.notify_cas_source_lifecycle_change(
@@ -1688,6 +1734,7 @@ def preview_storage_delete(
     source_key: str,
     items: list[dict[str, Any]],
     mode: str = "record_and_media",
+    verify_links: bool = False,
 ) -> dict[str, Any]:
     """文件管理多选删除影响面预览（含受保护目录/10 盘能力矩阵/递归体积/O(1) STRM 预览）。"""
     from app.services import delete_protection
@@ -1745,13 +1792,16 @@ def preview_storage_delete(
         if (src["storage_kind"] == "cloud" and mode != "record_only")
         else delete_protection.resolve_delete_safety_meta([])
     )
-    strm_preview = (
-        delete_protection.preview_strm_impact(
+    strm_preview = {"strm_files": [], "strm_file_count": 0}
+    if verify_links and src["storage_kind"] == "cloud" and mode != "record_only":
+        from app.services._parts_b7_fix1.links import preview_cloud
+        strm_preview = preview_cloud(db, src["account_id"], items, mode)
+    elif mode in ("record_and_media", "thorough"):
+        impact = delete_protection.preview_strm_impact(
             db, storage_kind=str(src["storage_kind"]), account_id=src.get("account_id"), items=items
         )
-        if mode in ("record_and_media", "thorough")
-        else {"strm_files": [], "strm_file_count": 0}
-    )
+        strm_preview = dict(strm_files=list(impact.get("strm_files") or [])[:50],
+                            strm_file_count=int(impact.get("strm_file_count") or 0))
     related_tasks = find_related_drama_tasks(db, pseudo_rows) if mode == "thorough" else []
     exceeds_batch = (mode != "record_only") and (len(items) > delete_protection.MAX_DELETE_BATCH)
     warnings: list[str] = []
@@ -1761,6 +1811,8 @@ def preview_storage_delete(
         warnings.append("彻底清理防复活：将同步删除所选媒体文件、对应本地 .strm/.nfo，并可一键暂停关联追剧任务。")
     if safety["will_soft_delete"]:
         warnings.append("当前网盘删除将自动移入云盘 /_回收 目录保留 30 天（可随时还原）。")
+    if strm_preview.get("truncated"):
+        warnings.append("目录项目过多，预览已截断，请缩小范围重新预览")
     return {
         "mode": mode,
         "record_count": len(items),
@@ -1768,8 +1820,7 @@ def preview_storage_delete(
         "cloud_file_count": len(cloud_targets),
         "local_files": local_targets[:50],
         "local_file_count": len(local_targets),
-        "strm_files": list(strm_preview.get("strm_files") or [])[:50],
-        "strm_file_count": int(strm_preview.get("strm_file_count") or 0),
+        **strm_preview,
         "related_tasks": [
             {"id": int(t.id), "taskname": str(t.taskname), "enabled": bool(t.enabled), "savepath": str(t.savepath or "")}
             for t in related_tasks
@@ -1794,14 +1845,19 @@ def execute_storage_delete(
     allow_permanent_delete: bool = False,
     deleted_by: str = "",
     defer_media_sync: bool = False,
+    preview_token: str | None = None, truncated: bool = False,
 ) -> dict[str, Any]:
     """执行文件管理多选删除（支持受保护目录拦截、10 盘安全确认、云盘/本地删除 + 0 秒 STRM 同步）。"""
-    import shutil
+    from app.services._parts_b7_fix1 import manifest
     from app.services import delete_protection, operation_logs
     from app.services.organize_records import cleanup_owned_strm_for_local_rows, find_related_drama_tasks
 
     if mode not in ("record_only", "record_and_media", "thorough"):
         raise bad_request("VALIDATION_ERROR", f"不支持的删除档位：{mode}")
+    if mode != "record_only":
+        from app.services.backup_restore_parts.generational_state import assert_external_writes_enabled
+
+        assert_external_writes_enabled("文件管理删除")
     src = _resolve_source(db, source_key)
     if not items:
         raise bad_request("VALIDATION_ERROR", "请至少选择 1 个文件或目录")
@@ -1822,6 +1878,8 @@ def execute_storage_delete(
     paused_tasks: list[str] = []
     errors: list[str] = []
     succeeded_local_rows: list[dict[str, Any]] = []
+    removed_paths: list[str] = []
+    removed_strm_paths: list[str] = []
     pseudo_rows = [
         {"title": Path(str(it.get("name") or "")).stem, "target_name": str(it.get("name") or ""), "origin_name": str(it.get("name") or ""), "target_path": str(it.get("path") or ""), "origin_path": str(it.get("path") or ""), "is_dir": bool(it.get("is_dir")), "account_id": src.get("account_id"), "tmdb_id": None, "source_kind": "file", "task_id": None}
         for it in items
@@ -1833,33 +1891,19 @@ def execute_storage_delete(
         with acquire_account_write(lock_acc_key, paths=lock_paths, owner=f"file_manager:delete_{mode}", wait_seconds=5.0):
             if src["storage_kind"] == "local":
                 root = Path(src["root_path"]).resolve()
+                before = manifest.check_local_batch(items, root, preview_token, truncated)
                 for idx_it, it in enumerate(items):
-                    p_raw = str(it.get("path") or "").strip()
-                    if not p_raw:
-                        continue
                     try:
-                        raw_target = Path(p_raw)
-                        raw_target.parent.resolve().relative_to(root)
-                        if raw_target.is_symlink():
-                            raw_target.unlink()
-                            deleted_local += 1
-                            succeeded_local_rows.append(pseudo_rows[idx_it])
-                            continue
-                        target = raw_target.resolve()
-                        target.relative_to(root)
-                        if target == root:
-                            raise ValueError("禁止删除授权根目录本身")
-                        if target.is_dir():
-                            shutil.rmtree(target)
-                            deleted_local += 1
-                            succeeded_local_rows.append(pseudo_rows[idx_it])
-                        elif target.exists():
-                            target.unlink()
-                            deleted_local += 1
-                            succeeded_local_rows.append(pseudo_rows[idx_it])
-                    except Exception as exc:
-                        errors.append(f"删除本地项失败 {p_raw}: {exc}")
+                        manifest.remove_local_item(it, root, before)
+                        deleted_local += 1
+                        succeeded_local_rows.append(pseudo_rows[idx_it])
+                    except OSError as exc:
+                        errors.append(f"删除本地项失败 {it['path']}: {exc}")
             else:
+                # Instant deletion also retires the manifest entries needed by a later media-only retry.
+                candidates = preview_cloud_strm_paths(db, int(src["account_id"]), items)
+                strm_root = resolve_strm_root_dir(db)
+                present = [rel for rel in candidates if (strm_root / rel).is_file()]
                 cres = delete_protection.execute_cloud_delete_and_sync(
                     db,
                     account_id=int(src["account_id"]),
@@ -1878,11 +1922,22 @@ def execute_storage_delete(
                 instant_strm_applied = bool(cres["instant_strm_applied"])
                 instant_needs_full_rebuild = bool(cres["instant_needs_full_rebuild"])
                 media_refresh_triggered = media_refresh_triggered or bool(cres["media_refresh_triggered"])
+                removed_paths = list(cres.get("succeeded_paths") or (cres.get("mutation") or {}).get("removed_paths") or [])
+                if not removed_paths and deleted_cloud == len(items):
+                    removed_paths = [delete_protection.norm_cloud_path(it.get("path")) for it in items]
+                removed_strm_paths = list(cres.get("removed_strm_paths") or [])
+                if not removed_strm_paths and deleted_strm and not media_refresh_triggered:
+                    missing = [rel for rel in present if not (strm_root / rel).exists()]
+                    if len(missing) == deleted_strm:
+                        removed_strm_paths = missing
                 errors.extend(cres["errors"])
     elif src["storage_kind"] == "cloud" and src.get("account_id"):
         paths = [_norm_cloud_path(str(it.get("path") or "")) for it in items if str(it.get("path") or "").strip()]
         cache_evicted += invalidate_lsdir_cache_for_paths(db, account_id=int(src["account_id"]), paths=paths)
 
+    successful = succeeded_local_rows or [r for r in pseudo_rows if delete_protection.norm_cloud_path(r["target_path"]) in removed_paths]
+    if mode != "record_only" and len(successful) < len(items) and not errors:
+        errors.append("部分文件未确认删除，已保留相关记录")
     if mode == "thorough":
         # 云盘目标已由 execute_cloud_delete_and_sync 按成功子集执行 O(1) apply_instant_cloud_delete_strm_sync
         # （含侧车、account_id 隔离与 flat 跨盘共存保活），严禁二次 rglob 误删他盘 .strm；仅本地成功项做受保护同源清理。
@@ -1891,13 +1946,13 @@ def execute_storage_delete(
             deleted_strm += loc_strm_cnt
             errors.extend(loc_strm_errs)
         if pause_related_tasks:
-            for task in find_related_drama_tasks(db, pseudo_rows):
+            for task in find_related_drama_tasks(db, successful):
                 if task.enabled:
                     task.enabled = False
                     paused_tasks.append(str(task.taskname))
 
     operation_logs.write_operation_log(
-        db, module="file_manager", action=f"delete_{mode}", status="partial" if errors else "success",
+        db, module="file_manager", action=f"delete_{mode}", status=("partial" if successful else "failed") if errors else "success",
         trigger="manual", target_type=src["storage_kind"], target_id=str(source_key), target_name=f"{len(items)} 项",
         summary=f"文件管理删除({mode})：云盘 {deleted_cloud}、本地 {deleted_local}、STRM {deleted_strm}、清缓存 {cache_evicted}、暂停追剧 {len(paused_tasks)}",
         detail={"errors": errors, "paused_tasks": paused_tasks},
@@ -1906,14 +1961,15 @@ def execute_storage_delete(
     pending_sync: dict[str, Any] | None = None
     if deleted_cloud > 0 or deleted_local > 0 or deleted_strm > 0:
         from app.services.storage_mutation_bus import emit_simple_mutation
-        emit_simple_mutation(source="file_manager:delete", ops=["delete"], paths=[str(it.get("path") or "") for it in items[:64]], account_id=int(src["account_id"]) if src.get("account_id") else 0, storage_kind=str(src.get("storage_kind") or "local"), write_through_done=True, rebuild_strm=False, refresh_media=False)
+        emit_simple_mutation(source="file_manager:delete", ops=["delete"], paths=[r["target_path"] for r in successful], metadata=cres.get("mutation") if deleted_cloud else {}, account_id=int(src["account_id"]) if src.get("account_id") else 0, storage_kind=str(src.get("storage_kind") or "local"), write_through_done=True, rebuild_strm=False, refresh_media=False)
         need_rebuild_hook = (src.get("storage_kind") == "cloud") and (not instant_strm_applied or instant_needs_full_rebuild)
         need_media_hook = not media_refresh_triggered
         if need_rebuild_hook or need_media_hook:
             pending_sync = {
                 "storage_kind": str(src.get("storage_kind") or "local"),
                 "account_id": int(src["account_id"]) if src.get("account_id") else None,
-                "touched_paths": [str(it.get("path") or "") for it in items],
+                "removed_paths": removed_paths or [row["target_path"] for row in succeeded_local_rows],
+                "removed_strm_paths": removed_strm_paths,
                 "trigger": f"file_manager.delete_{mode}",
                 "rebuild_strm": need_rebuild_hook,
                 "refresh_media": need_media_hook,
@@ -1923,6 +1979,7 @@ def execute_storage_delete(
     out: dict[str, Any] = {
         "ok": len(errors) == 0, "mode": mode, "deleted_records": 0,
         "deleted_cloud": deleted_cloud, "deleted_local": deleted_local, "deleted_strm": deleted_strm,
+        "deleted_fids": cres.get("deleted_fids", []) if deleted_cloud else [],
         "removed_sidecars": removed_sidecars, "removed_dirs": removed_dirs,
         "media_refresh_triggered": media_refresh_triggered, "cache_evicted": cache_evicted,
         "paused_tasks": paused_tasks, "errors": errors,

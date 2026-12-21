@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from pathlib import Path
 import posixpath
 from typing import Any, Sequence
@@ -115,7 +114,17 @@ def collect_protected_roots(
                 for extra_r in _parse_extra_roots(cfg.get("extra_library_roots")):
                     _add(extra_r, f"账号「{acc.name}」额外媒体库根目录")
         except (ValueError, TypeError) as exc:
-            logger.debug("delete_protection parse account config_json skipped acc=%s err=%s", acc.id, exc)
+            logger.warning("delete_protection invalid config acc=%s err=%s", acc.id, type(exc).__name__)
+
+        from app.services.dl302_settings import extract_dl302_strm_scan_base_paths, extract_dl302_static_cache_base_path
+        for extract in (extract_dl302_strm_scan_base_paths, extract_dl302_static_cache_base_path):
+            try:
+                value = extract(acc)
+                for root in value if isinstance(value, (list, tuple)) else [value]:
+                    if root:
+                        _add(root, f"账号「{acc.name}」扫描根目录")
+            except (ValueError, TypeError) as exc:
+                logger.warning("delete_protection invalid %s acc=%s err=%s", extract.__name__, acc.id, type(exc).__name__)
 
     from app.services.monitor_organize.redundant import get_effective_custom_redundant_root_for_account
 
@@ -239,7 +248,7 @@ def validate_trash_targets_protected(
         assert_no_protected_delete_conflicts(db, storage_kind="cloud", account_id=account_id, paths=resolved_paths)
     if unresolved_fids:
         roots = collect_protected_roots(db, storage_kind="cloud", account_id=account_id)
-        if any(r.get("dynamic") == "1" for r in roots):
+        if roots:
             raise bad_request(
                 "DRIVE_TRASH_PROTECTED_PATH",
                 f"安全限制：无法反解待删对象路径（fid={unresolved_fids[0]}），且当前账号存在受保护目录，已保守拦截",
@@ -299,42 +308,8 @@ def summarize_recursive_delete_impact(
             file_items.append(it)
 
     if storage_kind == "local":
-        rec_bytes, dir_sub_files = 0, 0
-        for it in file_items:
-            try:
-                fp = Path(str(it.get("path") or ""))
-                if fp.is_file() and not fp.is_symlink():
-                    rec_bytes += int(fp.stat().st_size or 0)
-            except OSError as exc:
-                logger.debug("delete_protection stat local file skipped err=%s", exc)
-                continue
-        for d in dir_items:
-            try:
-                dp = Path(d).resolve()
-                if not dp.is_dir():
-                    continue
-                scanned = 0
-                for _root, _dirs, files in os.walk(dp):
-                    for fn in files:
-                        dir_sub_files += 1
-                        scanned += 1
-                        try:
-                            rec_bytes += int((Path(_root) / fn).stat().st_size or 0)
-                        except OSError as exc:
-                            logger.debug("delete_protection stat walked file skipped fn=%s err=%s", fn, exc)
-                        if scanned >= 5000:
-                            break
-                    if scanned >= 5000:
-                        break
-            except OSError as exc:
-                logger.debug("delete_protection walk local dir skipped dir=%s err=%s", d, exc)
-                continue
-        return {
-            "dir_count": len(dir_items),
-            "recursive_file_count": len(file_items) + dir_sub_files,
-            "recursive_total_bytes": rec_bytes,
-            "has_non_empty_dir": dir_sub_files > 0,
-        }
+        from app.services._parts_b7_fix1.manifest import local_snapshot
+        return local_snapshot(items)[0]
 
     top_dirs: list[str] = []
     for d in sorted(set(dir_items), key=lambda x: (len(x), x)):
@@ -409,6 +384,100 @@ def preview_strm_impact(
     return {"ok": True, "strm_files": hits[:50], "strm_file_count": len(hits), "strm_rel_paths": []}
 
 
+def capture_organize_sources(db, aid, origin, expected):
+    if not aid:
+        return {}
+    return snapshot_sources(db, aid, [{"path": origin}, {"path": expected}])
+
+
+def retire_organize_sources(db, aid, item, result, original, conflict_policy):
+    if result.status not in ("applied", "redundant"):
+        return
+    removed = []
+    if item.origin_path and item.origin_path != result.dest_path:
+        removed.append(dict(path=item.origin_path, fid=live_cache_fid(item.fid, item.origin_path, "")))
+    if result.status == "applied" and (conflict_policy == "replace" or result.old_redundant_path):
+        removed.append(dict(path=getattr(result, "old_dest_path", "") or result.dest_path,
+                            fid=getattr(result, "replaced_old_fid", "")))
+    metadata = retire_sources(db, aid, removed, original)
+    batch = db.info.setdefault("organize_removed", {"removed_paths": [], "removed_sources": {}})
+    batch["removed_paths"].extend(metadata["removed_paths"])
+    batch["removed_sources"].update(metadata["removed_sources"])
+
+
+def live_cache_fid(fid, path, drive_type):
+    from app.services.drive_account_lsdir_cache import compact_lsdir_cache_fid
+    value = str(fid or "")
+    if value.startswith("olp:"):
+        if not path or compact_lsdir_cache_fid(path, drive_type) != value:
+            raise bad_request("DRIVE_TRASH_PROTECTED_PATH", "无法确认缓存摘要对应的完整路径")
+        return path
+    if value.startswith("/") and path:
+        return path
+    return value
+
+
+def snapshot_sources(db, account_id, items):
+    """Snapshot identities before mutation, including descendants of selected directories."""
+    from app.services._parts_b7_fix1.manifest import MAX_PREVIEW_PROOF_ITEMS, ProofLimitExceeded
+
+    table = DriveAccountLsdirCache
+    paths = {norm_cloud_path(i["path"]) for i in items if i.get("path")}
+    parents = {norm_cloud_path(i["path"]).rstrip("/") + "/" for i in items if i.get("is_dir") and i.get("path")}
+    parents.discard("/")
+    match = table.full_path.in_(paths)
+    for prefix in parents:
+        match |= table.full_path.startswith(prefix, autoescape=True)
+    query = select(table.full_path, table.fid, table.drive_type, table.updated_at_remote, table.is_dir).where(
+        table.account_id == account_id, match)
+    rows = db.execute(query.limit(MAX_PREVIEW_PROOF_ITEMS + 1) if parents else query).all()
+    if parents and len(rows) > MAX_PREVIEW_PROOF_ITEMS:
+        raise ProofLimitExceeded()
+    return {r.full_path: (live_cache_fid(r.fid, r.full_path, r.drive_type),
+                          r.updated_at_remote.isoformat() if r.updated_at_remote else "")
+            if not r.is_dir else None for r in rows if r.fid and (
+                r.full_path in paths or any(r.full_path.startswith(parent) for parent in parents))}
+
+
+def retire_sources(db, account_id, items, snapshot, *, preserve_cache=False):
+    from app.services import core_client
+    from app.services.drama_progress_index import evict_drama_episode_progress_by_targets
+
+    identities = {}
+    unknown = []
+    fids = []
+    retired = {}
+    selected = {norm_cloud_path(i["path"]) for i in items if i.get("path")}
+    parents = {norm_cloud_path(i["path"]).rstrip("/") + "/" for i in items if i.get("is_dir") and i.get("path")}
+    parents.discard("/")
+    descendants = [dict(path=p, fid=v[0]) for p, v in snapshot.items()
+                   if v and p not in selected and any(p.startswith(prefix) for prefix in parents)]
+    for item in [*items, *descendants]:
+        if item.get("fid"):
+            fids.append(item["fid"])
+        if not item.get("path"):
+            continue
+        path = norm_cloud_path(item["path"])
+        old, version = snapshot.get(path) or ("", "")
+        if old and not item.get("fid"):
+            fids.append(old)
+        fid = str(item.get("fid") or old).strip()
+        retired[path] = "" if item.get("is_dir") or (path in snapshot and snapshot[path] is None and not item.get("fid")) else fid
+        if not retired[path] or (path in snapshot and snapshot[path] is None):
+            unknown.append(path)
+            continue
+        identity = {"source_fid": fid, "source_version": str(item.get("source_version") or (version if old == fid else ""))}
+        if not identity["source_version"]:
+            unknown.append(path)
+            continue
+        identities[path] = identity
+        core_client.mark_media_replicas_orphaned(db, account_id=account_id, rel_paths=[path], **identity)
+    paths = [*identities, *unknown]
+    evict_drama_episode_progress_by_targets(db, account_id=account_id, fids=fids, paths=retired,
+                                             preserve_cache=preserve_cache)
+    return {"removed_paths": paths, "removed_sources": identities}
+
+
 def execute_cloud_delete_and_sync(
     db: Session,
     *,
@@ -422,8 +491,9 @@ def execute_cloud_delete_and_sync(
 ) -> dict[str, Any]:
     """执行单账号云盘删除 + 仅按成功子集清缓存/标孤儿副本/0 秒 O(1) 删 STRM/通知 CAS 与刷新。"""
     from app.services import core_client, drive_trash
+    from app.services.trash_verification import PartialTrashError
     from app.services.cache_freshness_coordinator import notify_mutation
-    from app.services.dl302_strm_parts.delete_sync import apply_instant_cloud_delete_strm_sync
+    from app.services._parts_b7_fix1.links import apply_links, cloud_links
     from app.services.organize_records import invalidate_lsdir_cache_for_paths
 
     acc_row = db.get(DriveAccount, int(account_id))
@@ -435,20 +505,16 @@ def execute_cloud_delete_and_sync(
     paths = [norm_cloud_path(str(it.get("path") or "")) for it in items if str(it.get("path") or "").strip()]
     errors: list[str] = []
     trashed_now = 0
+    original = snapshot_sources(db, account_id, items)
+    links = cloud_links(db, account_id, items, sources=original)
+    from app.services.drama_writer_scope import admit_delete
+    admit_delete(dict(writer_bind=db.get_bind(), account_id=account_id, account_name=acc_row.name), items, db)
     trash_res: dict[str, Any] = {}
     try:
         trash_res = drive_trash.trash_drive_files(
-            db,
-            account_id=int(account_id),
-            fids=fids or None,
-            paths=paths or None,
-            dry_run=False,
-            confirm=True,
-            permanent=False,
-            deleted_by=deleted_by,
-            reason=reason,
-            sync_strm_delete=False,
-            require_safe_trash=require_safe,
+            db, account_id=int(account_id), fids=fids or None, paths=paths or None,
+            dry_run=False, confirm=True, permanent=False, deleted_by=deleted_by, reason=reason,
+            sync_strm_delete=False, require_safe_trash=require_safe, selected_items=items,
         ) or {}
         trashed_now = int(trash_res.get("trashed_count") or 0)
         if not bool(trash_res.get("ok", True)) or (paths and trashed_now == 0):
@@ -458,6 +524,9 @@ def execute_cloud_delete_and_sync(
     except ApiError as app_exc:
         if str(getattr(app_exc, "code", "") or "") in _HARD_PROPAGATE_CODES:
             raise
+        if isinstance(app_exc, PartialTrashError):
+            trash_res = {"targets": list(app_exc.confirmed)}
+            trashed_now = len(app_exc.confirmed)
         errors.append(f"删除云盘项失败(账号#{account_id})：{app_exc}")
     except Exception as exc:
         errors.append(f"删除云盘项失败(账号#{account_id})：{exc}")
@@ -465,7 +534,9 @@ def execute_cloud_delete_and_sync(
     raw_targets = trash_res.get("targets") if isinstance(trash_res, dict) else None
     succeeded_items: list[dict[str, Any]] = []
     if trashed_now > 0:
-        if isinstance(raw_targets, list) and raw_targets:
+        if isinstance(raw_targets, list) and len(raw_targets) > trashed_now:
+            errors.append("网盘返回的目标数超过成功数，无法核实删除子集")
+        elif isinstance(raw_targets, list) and raw_targets:
             ok_fids = {str(t.get("fid") or "").strip() for t in raw_targets if isinstance(t, dict) and str(t.get("fid") or "").strip()}
             ok_paths = {norm_cloud_path(str(t.get("path") or "")) for t in raw_targets if isinstance(t, dict) and str(t.get("path") or "").strip()}
             succeeded_items = [
@@ -488,18 +559,12 @@ def execute_cloud_delete_and_sync(
     removed_dirs: list[str] = []
     instant_strm_applied, instant_needs_full_rebuild, media_refresh_triggered = False, False, False
 
+    mutation = retire_sources(db, account_id, succeeded_items, original, preserve_cache=bool(succeeded_paths))
     if succeeded_paths:
         cache_evicted += invalidate_lsdir_cache_for_paths(db, account_id=int(account_id), paths=succeeded_paths)
-        core_client.mark_media_replicas_orphaned(db, account_id=int(account_id), rel_paths=succeeded_paths)
     if succeeded_paths and acc_row is not None:
-        inc_items = [
-            {"path": norm_cloud_path(str(it.get("path") or "")), "is_dir": bool(it.get("is_dir")), "fid": str(it.get("fid") or "")}
-            for it in succeeded_items
-            if str(it.get("path") or "").strip()
-        ]
-        inc_res = apply_instant_cloud_delete_strm_sync(
-            db, account=acc_row, deleted_items=inc_items, trigger=f"{trigger_prefix}.delete_{mode}"
-        )
+        inc_res = apply_links(db, acc_row, succeeded_items, links)
+        errors.extend(inc_res["errors"])
         instant_strm_applied = bool(inc_res.get("applied"))
         instant_needs_full_rebuild = bool(inc_res.get("needs_full_rebuild"))
         deleted_strm += int(inc_res.get("removed") or 0)
@@ -521,7 +586,9 @@ def execute_cloud_delete_and_sync(
             ),
         )
     return {
-        "trashed_count": trashed_now,
+        "trashed_count": trashed_now, "succeeded_paths": succeeded_paths,
+        "deleted_fids": [it["fid"] for it in succeeded_items if it.get("fid")],
+        "mutation": mutation,
         "cache_evicted": cache_evicted,
         "deleted_strm": deleted_strm,
         "removed_sidecars": removed_sidecars,
@@ -555,6 +622,7 @@ def _load_account_and_lazy_adapter(db: Session, account_id: int) -> tuple[DriveA
         cookie=account.cookie or "",
         config=cfg,
         account_name=str(account.name or ""),
+        generation=(account.id, account.credential_epoch),
     )
     if adapter is None:
         raise bad_request("DRIVE_ADAPTER_UNSUPPORTED", f"不支持的网盘类型：{account.drive_type}")
@@ -572,6 +640,7 @@ def prepare_cloud_delete_account(
     from app.services import drive_trash
     from app.services.lsdir_engine.profiles import get_drive_scan_profile
 
+    from app.services._parts_b7_fix1.links import cloud_links
     account, adapter = _load_account_and_lazy_adapter(db, int(account_id))
     acc_id = int(account.id)
     acc_name = str(account.name or "")
@@ -579,34 +648,16 @@ def prepare_cloud_delete_account(
     semantics = drive_trash.get_adapter_delete_semantics(adapter, acc_dt)
     soft_avail = drive_trash._is_soft_delete_enabled(adapter, semantics)
     use_soft_delete = bool(soft_avail and semantics == "permanent")
-    safety = resolve_delete_safety_meta([acc_dt] if acc_dt else [])
-    require_safe = bool(safety["requires_permanent_confirm"]) and (not bool(allow_permanent_delete))
-    if require_safe and not use_soft_delete and semantics in ("permanent", "unknown"):
+    if not allow_permanent_delete and not use_soft_delete and semantics in ("permanent", "unknown"):
         raise bad_request(
             "DRIVE_TRASH_UNSUPPORTED",
-            f"当前网盘（{acc_dt}）开放接口无回收站且不支持软删除，需显式开启 allow_permanent_delete 确认永久删除",
+            f"当前网盘（{acc_dt}）开放接口无回收站且不支持软删除，需显式开启 allow_permanent_delete 确认不可恢复的删除操作",
         )
     keep_days = drive_trash.get_soft_delete_keep_days(account)
-    raw_paths: list[str] = []
-    raw_fids: list[str] = []
-    hint_by_path: dict[str, dict[str, Any]] = {}
-    hint_by_fid: dict[str, dict[str, Any]] = {}
-    for it in items:
-        raw_p = str(it.get("path") or "").strip()
-        norm_p = drive_trash._validate_trash_path(raw_p) if raw_p else ""
-        fid_v = str(it.get("fid") or "").strip()
-        hint_entry = {
-            "path": norm_p,
-            "name": str(it.get("name") or "").strip(),
-            "is_dir": bool(it.get("is_dir")),
-            "size": int(it.get("size") or 0),
-        }
-        if norm_p:
-            raw_paths.append(norm_p)
-            hint_by_path[norm_p] = hint_entry
-        if fid_v:
-            raw_fids.append(fid_v)
-            hint_by_fid[fid_v] = hint_entry
+    raw_paths = [drive_trash._validate_trash_path(it["path"]) for it in items if it.get("path")]
+    raw_fids = [str(it["fid"]).strip() for it in items if it.get("fid")]
+    from app.services.organize_records_query import _to_utc_iso
+    original = snapshot_sources(db, acc_id, items)
     cache_by_path: dict[str, dict[str, Any]] = {}
     if raw_paths:
         for r in db.scalars(
@@ -616,7 +667,9 @@ def prepare_cloud_delete_account(
             )
         ).all():
             cache_by_path[str(r.full_path)] = {
-                "fid": str(r.fid or ""), "name": str(r.name or ""), "is_dir": bool(r.is_dir), "size": int(r.size or 0),
+                "parent_fid": r.parent_fid,
+                "expected_size": r.size, "expected_modified": r.updated_at_remote, "display_modified": _to_utc_iso(r.updated_at_remote),
+                "fid": live_cache_fid(r.fid, r.full_path, acc_dt), "name": str(r.name or ""), "is_dir": bool(r.is_dir), "size": int(r.size or 0),
             }
     cache_by_fid: dict[str, dict[str, Any]] = {}
     if raw_fids:
@@ -626,23 +679,19 @@ def prepare_cloud_delete_account(
                 DriveAccountLsdirCache.fid.in_(raw_fids),
             )
         ).all():
+            if not r.is_dir and not raw_paths:
+                original[r.full_path] = (live_cache_fid(r.fid, r.full_path, acc_dt), r.updated_at_remote.isoformat() if r.updated_at_remote else "")
             cache_by_fid[str(r.fid)] = {
-                "path": str(r.full_path or ""), "name": str(r.name or ""), "is_dir": bool(r.is_dir), "size": int(r.size or 0),
+                "path": str(r.full_path or ""), "parent_fid": r.parent_fid,
+                "name": str(r.name or ""), "is_dir": bool(r.is_dir), "size": int(r.size or 0),
             }
     return {
-        "account_id": acc_id,
-        "account_name": acc_name,
-        "drive_type": acc_dt,
-        "adapter": adapter,
-        "semantics": semantics,
-        "use_soft_delete": use_soft_delete,
-        "keep_days": keep_days,
-        "items": [dict(it) for it in items],
-        "raw_paths": raw_paths,
-        "raw_fids": raw_fids,
-        "hint_by_path": hint_by_path,
-        "hint_by_fid": hint_by_fid,
+        "account_id": acc_id, "account_name": acc_name, "drive_type": acc_dt,
+        "adapter": adapter, "semantics": semantics, "use_soft_delete": use_soft_delete, "keep_days": keep_days,
+        "items": [dict(it) for it in items], "links": cloud_links(db, acc_id, items, sources=original),
+        "permanent": semantics in ("permanent", "unknown") and not use_soft_delete and allow_permanent_delete,
         "cache_by_path": cache_by_path,
+        "original_sources": original, "writer_bind": db.get_bind(),
         "cache_by_fid": cache_by_fid,
         "protected_roots": collect_protected_roots(db, storage_kind="cloud", account_id=acc_id),
         "root_fid": str(get_drive_scan_profile(acc_dt).root_fid or "0"),
@@ -651,7 +700,6 @@ def prepare_cloud_delete_account(
 
 def _check_detached_protected_targets(ctx: dict[str, Any], targets: list[dict[str, Any]]) -> None:
     prot_pairs = [(norm_cloud_path(r["path"]), r["reason"]) for r in ctx["protected_roots"]]
-    has_dynamic = any(r.get("dynamic") == "1" for r in ctx["protected_roots"])
     adapter = ctx["adapter"]
     unresolved_fids: list[str] = []
     for t in targets:
@@ -674,14 +722,14 @@ def _check_detached_protected_targets(ctx: dict[str, Any], targets: list[dict[st
         for prot_p, reason in prot_pairs:
             if prot_p != "/" and (del_cf == prot_p.casefold() or prot_p.casefold().startswith(del_cf + "/")):
                 raise bad_request("DRIVE_TRASH_PROTECTED_PATH", f"安全限制：禁止删除受保护目录或其上级目录 {del_p}（{prot_p} · {reason}）")
-    if unresolved_fids and has_dynamic:
+    if unresolved_fids and prot_pairs:
         raise bad_request("DRIVE_TRASH_PROTECTED_PATH", f"安全限制：无法反解待删 fid 路径（{unresolved_fids[0]}），已保守拦截")
 
 
 def run_cloud_delete_detached(ctx: dict[str, Any], *, deleted_by: str, reason: str) -> dict[str, Any]:
     """Phase 1.5 零 DB 连接执行云盘删除（adapter.get_fids / move_files / rename / delete 期间 active_conns == 0）。"""
     from datetime import timedelta
-    from app.core.net_safety import humanize_adapter_error
+    from app.core.net_safety import humanize_adapter_error, scrub_sensitive_text
     from app.db.session import SessionLocal
     from app.models.soft_delete_item import SoftDeleteItem
     from app.services import drive_trash
@@ -696,60 +744,29 @@ def run_cloud_delete_detached(ctx: dict[str, Any], *, deleted_by: str, reason: s
                 if init_fn() is False:
                     raise RuntimeError(getattr(adapter, "last_init_error", None) or "账号认证初始化失败")
             except Exception as exc:
-                raise bad_request("DRIVE_ACCOUNT_INIT_FAILED", f"网盘账号初始化失败：{humanize_adapter_error(exc)}")
-    hint_by_path: dict[str, dict[str, Any]] = ctx.get("hint_by_path") or {}
-    hint_by_fid: dict[str, dict[str, Any]] = ctx.get("hint_by_fid") or {}
-    targets: list[dict[str, Any]] = []
-    seen_fids: set[str] = set()
-    missing_paths: list[str] = []
-    for p in ctx["raw_paths"]:
-        row = ctx["cache_by_path"].get(p)
-        if row and row["fid"] and row["fid"] not in seen_fids:
-            seen_fids.add(row["fid"])
-            targets.append({"fid": row["fid"], "path": p, "name": row["name"] or posixpath.basename(p), "is_dir": row["is_dir"], "size": row["size"]})
-        elif not row:
-            missing_paths.append(p)
-    if missing_paths and hasattr(adapter, "get_fids"):
-        try:
-            for item in adapter.get_fids(missing_paths) or []:
-                if isinstance(item, dict):
-                    fp = drive_trash._norm_path(item.get("file_path") or item.get("path") or "")
-                    fv = str(item.get("fid") or item.get("fs_id") or item.get("file_id") or item.get("id") or "").strip()
-                    if fp and fv and fv not in seen_fids:
-                        seen_fids.add(fv)
-                        hint_item = hint_by_path.get(fp) or hint_by_fid.get(fv) or {}
-                        is_dir_val = bool(item.get("dir") or item.get("is_dir") or hint_item.get("is_dir"))
-                        targets.append({"fid": fv, "path": fp, "name": posixpath.basename(fp), "is_dir": is_dir_val, "size": int(hint_item.get("size") or 0)})
-        except Exception as exc:
-            logger.warning("detached cloud delete get_fids failed acc=%s err=%s", acc_name, exc)
-    for fid_s in ctx["raw_fids"]:
-        if fid_s in ("0", "root", "/", ctx["root_fid"]):
-            raise bad_request("DRIVE_TRASH_PROTECTED_PATH", "安全限制：禁止删除网盘根目录")
-        if fid_s in seen_fids:
-            continue
-        row = ctx["cache_by_fid"].get(fid_s)
-        hint_item = hint_by_fid.get(fid_s) or {}
-        hint_p = str(hint_item.get("path") or "").strip() or next((str(it.get("path") or "").strip() for it in ctx["items"] if str(it.get("fid") or "").strip() == fid_s and str(it.get("path") or "").strip()), "")
-        eff_p = (row["path"] if row else "") or (norm_cloud_path(hint_p) if hint_p else "")
-        if not hint_item and eff_p:
-            hint_item = hint_by_path.get(eff_p) or {}
-        is_dir_val = bool(row["is_dir"]) if row else bool(hint_item.get("is_dir"))
-        seen_fids.add(fid_s)
-        targets.append({"fid": fid_s, "path": eff_p, "name": (row["name"] if row else "") or str(hint_item.get("name") or "") or (posixpath.basename(eff_p) if eff_p else fid_s), "is_dir": is_dir_val, "size": int(row["size"]) if row else int(hint_item.get("size") or 0)})
-
+                raise bad_request("DRIVE_ACCOUNT_INIT_FAILED", f"网盘账号初始化失败：{scrub_sensitive_text(humanize_adapter_error(exc))}")
+    from app.services._parts_b7_fix1.cloud import selected_targets
+    targets = selected_targets(ctx)
     _check_detached_protected_targets(ctx, targets)
     if len(targets) > drive_trash.MAX_TRASH_BATCH:
         raise bad_request("DRIVE_TRASH_LIMIT_EXCEEDED", f"单次最多允许删除 {drive_trash.MAX_TRASH_BATCH} 项（当前 {len(targets)} 项）")
     if not targets:
         return {"trashed_count": 0, "succeeded_items": [], "errors": [f"删除云盘项未成功(账号#{acc_id})：未解析到可删除目标"], "targets": [], "soft_deleted": False}
 
-    fid_list = [t["fid"] for t in targets]
     errors: list[str] = []
     succeeded_targets: list[dict[str, Any]] = []
     with acquire_account_write(normalize_account_key(acc_name), paths=drive_trash._lock_paths_from_targets(targets, include_soft_root=ctx["use_soft_delete"]), owner="drive_trash", wait_seconds=15.0):
+        from app.services import trash_verification as verify
+        from app.services.drama_writer_scope import admit_delete, validate_remote_write
+        if not ctx["use_soft_delete"] and not hasattr(adapter, "delete"):
+            raise bad_request("DRIVE_TRASH_UNSUPPORTED", f"当前网盘类型（{acc_dt}）暂不支持删除接口")
+        verify.verify_targets(adapter, targets, permanent=ctx.get("permanent", False))
+        if ctx.get("records"):
+            from app.services._parts_b7_fix1.manifest import recheck_records
+            recheck_records(ctx["writer_bind"], ctx["records"])
+        admit_delete(ctx, targets)
         if ctx["use_soft_delete"]:
             now_utc = drive_trash._utcnow()
-            date_str = now_utc.strftime("%Y-%m-%d")
             purge_after = now_utc + timedelta(days=int(ctx["keep_days"]))
             dir_cache: dict[str, str] = {}
             try:
@@ -757,43 +774,38 @@ def run_cloud_delete_detached(ctx: dict[str, Any], *, deleted_by: str, reason: s
                     src_path = norm_cloud_path(t.get("path") or f"/{t['name']}")
                     p_dir = posixpath.dirname(src_path)
                     p_leaf = posixpath.basename(p_dir.rstrip("/")) if p_dir and p_dir != "/" else ""
-                    dst_dir = f"{drive_trash.SOFT_DELETE_ROOT}/{date_str}/{p_leaf}" if p_leaf else f"{drive_trash.SOFT_DELETE_ROOT}/{date_str}"
+                    dst_dir = f"{drive_trash.SOFT_DELETE_ROOT}/{now_utc:%Y-%m-%d}/{p_leaf}".rstrip("/")
+                    validate_remote_write(ctx.get("pending_writers"))
                     dst_dir_fid = drive_trash._ensure_remote_dir_fid(adapter, dst_dir, dir_cache)
                     existing_names = drive_trash._list_dir_names(adapter, dst_dir_fid)
                     orig_name = str(t.get("name") or posixpath.basename(src_path) or t["fid"])
                     final_name = drive_trash._dedup_name(orig_name, t["fid"], existing_names, is_dir=bool(t.get("is_dir")))
-                    if final_name != orig_name and hasattr(adapter, "rename"):
-                        try:
-                            adapter.rename(t["fid"], final_name)
-                        except Exception as ren_exc:
-                            logger.warning("detached soft_delete rename skipped fid=%s err=%s", t["fid"], ren_exc)
-                    mresp = adapter.move_files([t["fid"]], dst_dir_fid)
-                    if isinstance(mresp, dict) and mresp.get("code") not in (None, 0, "0"):
-                        raise RuntimeError(str(mresp.get("message") or mresp.get("msg") or f"move code={mresp.get('code')}"))
+                    validate_remote_write(ctx.get("pending_writers"))
+                    moved_fid = verify.move_to_trash(adapter, t, final_name, dst_dir, dst_dir_fid)
                     with SessionLocal() as sdb:
-                        sdb.add(SoftDeleteItem(account_id=acc_id, account_name=acc_name[:128], drive_type=acc_dt[:32], src_path=src_path[:512], dst_path=f"{dst_dir}/{final_name}"[:512], fid=str(t["fid"])[:128], size=int(t.get("size") or 0), is_dir=bool(t.get("is_dir")), deleted_at=now_utc, deleted_by=str(deleted_by or "manual")[:128], reason=str(reason or "")[:255] or None, purge_after=purge_after))
+                        sdb.add(SoftDeleteItem(account_id=acc_id, account_name=acc_name[:128], drive_type=acc_dt[:32], src_path=src_path[:512], dst_path=f"{dst_dir}/{final_name}"[:512], fid=moved_fid, size=int(t.get("size") or 0), is_dir=bool(t.get("is_dir")), deleted_at=now_utc, deleted_by=str(deleted_by or "manual")[:128], reason=str(reason or "")[:255] or None, purge_after=purge_after))
                         sdb.commit()
                     succeeded_targets.append(t)
             except Exception as exc:
-                errors.append(f"删除云盘项失败(账号#{acc_id})：{humanize_adapter_error(exc)}")
+                errors.append(f"删除云盘项失败(账号#{acc_id})：{scrub_sensitive_text(humanize_adapter_error(exc))}")
         else:
-            if not hasattr(adapter, "delete"):
-                raise bad_request("DRIVE_TRASH_UNSUPPORTED", f"当前网盘类型（{acc_dt}）暂不支持删除接口")
             try:
-                resp = adapter.delete(fid_list)
-                if resp is False or (isinstance(resp, dict) and (resp.get("ok") is False or resp.get("code") not in (None, 0, "0"))):
+                validate_remote_write(ctx.get("pending_writers"))
+                resp = verify.delete_verified(adapter, targets, permanent=ctx.get("permanent", False))
+                if not verify.accepted(resp):
                     msg = str((resp or {}).get("message") or (resp or {}).get("msg") or f"code={(resp or {}).get('code')}") if isinstance(resp, dict) else "返回 False"
-                    errors.append(f"删除云盘项未成功(账号#{acc_id})：{msg}")
+                    errors.append(f"删除云盘项未成功(账号#{acc_id})：{scrub_sensitive_text(msg)}")
                 else:
                     succeeded_targets = list(targets)
+            except verify.PartialTrashError as exc:
+                succeeded_targets = list(exc.confirmed)
+                errors.append(str(exc))
             except Exception as exc:
-                errors.append(f"删除云盘项失败(账号#{acc_id})：{humanize_adapter_error(exc)}")
+                errors.append(f"删除云盘项失败(账号#{acc_id})：{scrub_sensitive_text(humanize_adapter_error(exc))}")
 
     return {
-        "trashed_count": len(succeeded_targets),
-        "succeeded_items": succeeded_targets,
-        "errors": errors,
-        "targets": targets,
+        "trashed_count": len(succeeded_targets), "deleted_fids": [t["fid"] for t in succeeded_targets],
+        "succeeded_items": succeeded_targets, "errors": errors, "targets": targets,
         "soft_deleted": bool(ctx["use_soft_delete"]),
     }
 
@@ -808,9 +820,12 @@ def finalize_cloud_delete_db(
 ) -> dict[str, Any]:
     """Phase 2 短写：清缓存、标孤儿副本、O(1) 删 STRM。"""
     from types import SimpleNamespace
-    from app.services import core_client, organize_records
-    from app.services.dl302_strm_parts.delete_sync import apply_instant_cloud_delete_strm_sync
+    from app.services import organize_records
+    from app.services._parts_b7_fix1.links import apply_links
 
+    from app.services.drama_writer_scope import finish_with_transaction
+    if writers := ctx.pop("pending_writers", None):
+        finish_with_transaction(db, writers)
     acc_id = int(ctx["account_id"])
     acc_row = db.get(DriveAccount, acc_id)
     succeeded_items = list(io_res["succeeded_items"])
@@ -820,24 +835,20 @@ def finalize_cloud_delete_db(
     instant_applied, instant_rebuild, media_refreshed = False, False, False
     succeeded_fids = [str(it.get("fid") or "").strip() for it in succeeded_items if str(it.get("fid") or "").strip()]
     extra_cascade_items: list[dict[str, Any]] = []
+    mutation = retire_sources(db, acc_id, succeeded_items, ctx.get("original_sources", {}), preserve_cache=True)
     if succeeded_paths or succeeded_fids:
         extra_cascade_items = organize_records.collect_lsdir_cache_cascade_items(
             db, account_id=acc_id, paths=succeeded_paths, fids=succeeded_fids,
         )
+        extras = [i for i in extra_cascade_items if i.get("path") not in mutation["removed_paths"]]
+        if extras:
+            retire_sources(db, acc_id, extras, ctx.get("original_sources", {}), preserve_cache=True)
         cache_evicted += organize_records.invalidate_lsdir_cache_for_paths(
             db, account_id=acc_id, paths=succeeded_paths, fids=succeeded_fids,
         )
-        orphan_paths = list(dict.fromkeys([*succeeded_paths, *(str(x.get("path") or "") for x in extra_cascade_items if x.get("path"))]))
-        if orphan_paths:
-            core_client.mark_media_replicas_orphaned(db, account_id=acc_id, rel_paths=orphan_paths)
     if (succeeded_paths or extra_cascade_items) and acc_row is not None:
-        inc_items = [
-            {"path": norm_cloud_path(str(it.get("path") or "")), "is_dir": bool(it.get("is_dir")), "fid": str(it.get("fid") or "")}
-            for it in succeeded_items
-            if str(it.get("path") or "").strip()
-        ]
-        inc_items.extend(extra_cascade_items)
-        inc_res = apply_instant_cloud_delete_strm_sync(db, account=acc_row, deleted_items=inc_items, trigger=f"{trigger_prefix}.delete_{mode}")
+        inc_res = apply_links(db, acc_row, succeeded_items, ctx.get("links", []))
+        io_res["errors"].extend(inc_res["errors"])
         instant_applied = bool(inc_res.get("applied"))
         instant_rebuild = bool(inc_res.get("needs_full_rebuild"))
         deleted_strm += int(inc_res.get("removed") or 0)
@@ -854,6 +865,7 @@ def finalize_cloud_delete_db(
         "instant_needs_full_rebuild": instant_rebuild,
         "media_refresh_triggered": media_refreshed,
         "errors": list(io_res["errors"]),
-        "succeeded_paths": succeeded_paths,
+        "succeeded_paths": succeeded_paths, "deleted_fids": succeeded_fids,
+        "mutation": mutation,
         "acc_snap": SimpleNamespace(id=acc_id, name=ctx["account_name"], drive_type=ctx["drive_type"]),
     }

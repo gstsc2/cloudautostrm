@@ -17,6 +17,8 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.errors import ApiError
+from app.core.net_safety import scrub_sensitive_text
 from app.core.settings import settings
 from app.db.session import SessionLocal, session_scope
 from app.extensions.adapters.adapter_factory import AdapterFactory
@@ -25,6 +27,7 @@ from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.media_post import MediaRefreshLog
 from app.services import dl302_strm, operation_logs, task_heartbeat
+from app.services._parts_b7_fix3 import budgets
 from app.services.drive_account_lsdir_cache import (
     _bool_is_dir,
     _join_full_path,
@@ -33,11 +36,8 @@ from app.services.drive_account_lsdir_cache import (
     _pick_name,
     _pick_size,
 )
-from app.services.drive_account_lsdir_scan import (
-    _extract_listing_items,
-    _resolve_dir_fid,
-    _wait_for_account_rate_limit,
-)
+from app.services.drive_account_lsdir_scan import _resolve_dir_fid, _wait_for_account_rate_limit
+from app.services.lsdir_engine.cliff_guard import extract_listing_items_strict
 from app.services.media_post import refresh as media_refresh
 
 logger = logging.getLogger(__name__)
@@ -50,7 +50,7 @@ _LATEST_DRIVE_SCAN_REPORT: dict[str, Any] | None = None
 # F-M12: 外部未纳管 .strm 归属校验有界 LRU 缓存，按 (root, rel_posix, prefix_url, mtime_ns, size) 缓存避免每次对账重读 3w+ 外部文件
 _OWNED_EXT_CACHE_LOCK = threading.Lock()
 _OWNED_EXT_CACHE: OrderedDict[tuple[str, str, str, int, int], bool] = OrderedDict()
-_OWNED_EXT_CACHE_MAX = 100_000
+_OWNED_EXT_CACHE_MAX = budgets.MAX_ROWS
 
 
 def clear_external_strm_ownership_cache() -> None:
@@ -107,27 +107,100 @@ def _empty_drive_scan() -> dict[str, Any]:
     }
 
 
-def _snapshot_reconcile_db_inputs(db: Session) -> dict[str, Any]:
+def _resolve_account_exclusive_subdir(
+    all_accounts: list[DriveAccount],
+    target_account_id: int,
+    config: dict[str, Any],
+    *,
+    mode: str,
+) -> str | None:
+    """判定指定账号是否独占某个顶层 STRM 子目录（避免共享/平铺布局误把其他账号的 .strm 当成孤儿）。"""
+    from app.services.dl302_strm_parts.streaming_writer import _snapshot_account_plans
+
+    eff_mode = "independent" if str(mode or "").strip().lower() == "independent" else "auto"
+    layout = str(config.get("strm_layout") or "account").strip().lower()
+    if layout not in {"account", "flat"}:
+        layout = "account"
+    plans = _snapshot_account_plans(all_accounts, config, mode=eff_mode, include_staging=False)
+    owners_by_top: dict[str, set[int]] = {}
+    target_top: str | None = None
+    for plan in plans:
+        raw_dir = plan.account_dir if (eff_mode == "independent" and layout != "flat") else plan.output_subdir
+        parts = [p for p in PurePosixPath(str(raw_dir or "").replace("\\", "/")).parts if p not in ("", "/", ".", "..")]
+        top = parts[0] if parts else ""
+        if top:
+            owners_by_top.setdefault(top, set()).add(int(plan.account_id))
+            if int(plan.account_id) == int(target_account_id):
+                target_top = top
+    if target_top and owners_by_top.get(target_top) == {int(target_account_id)}:
+        return target_top
+    return None
+
+
+def _load_scoped_manifest_files(db: Session, root_dir: str, mode: str, subdir: str) -> set[str]:
+    from app.core.path_utils import escape_like
+    from app.models.strm_manifest_entry import StrmManifestEntry
+    from app.services.dl302_strm_parts.manifest_store import compute_strm_root_key
+
+    root_key = compute_strm_root_key(root_dir)
+    prefix_like = f"{escape_like(subdir)}/%"
+    rows = db.scalars(
+        select(StrmManifestEntry.rel_path)
+        .where(
+            StrmManifestEntry.root_key == root_key,
+            StrmManifestEntry.mode == mode,
+            StrmManifestEntry.rel_path.like(prefix_like, escape="\\"),
+        )
+        .limit(budgets.MAX_ROWS + 1)
+    ).all()
+    budgets.check_rows(len(rows))
+    return {unicodedata.normalize("NFC", str(p)) for p in rows if p}
+
+
+def _snapshot_reconcile_db_inputs(db: Session, *, account_id: int | None = None) -> dict[str, Any]:
     """短会话一次性读取配置、流式预期路径键（零 URL/HMAC 构造）与媒体库目标水位，随后立即释放 DB 连接。"""
+    from app.db import memory_profile
+    from app.services.dl302_strm_parts.manifest_store import load_effective_manifest_rel_paths
     from app.services.dl302_strm_parts.streaming_writer import collect_strm_safe_keys
 
     config = dl302_strm.load_effective_strm_config(db)
     strm_enabled = bool(config.get("strm_enabled"))
     root_dir = str(config.get("strm_root_dir") or "/strm")
-    accounts = dl302_strm.list_strm_source_accounts(db)
+    all_accounts = dl302_strm.list_strm_source_accounts(db)
     effective_mode = str(config.get("strm_mode") or "auto")
     raw_prefix_url = str(config.get("strm_prefix_url") or "").strip()
+    mode = dl302_strm._normalize_strm_mode(effective_mode)
 
-    expected_set: set[str] = set()
-    if strm_enabled and raw_prefix_url:
-        raw_keys = collect_strm_safe_keys(
-            db,
-            accounts,
-            config,
-            mode=effective_mode,
-            include_staging=False,
-        )
-        expected_set = {unicodedata.normalize("NFC", k) for k in raw_keys if k}
+    exclusive_subdir: str | None = None
+    scoped_account_name: str | None = None
+    if account_id is not None:
+        if memory_profile._current()[1]["resolved_tier"] == "eco":
+            budgets.refuse("当前使用 eco 低内存档")
+        if db.scalar(
+            select(DriveAccountLsdirCache.id)
+            .where(DriveAccountLsdirCache.account_id == int(account_id), DriveAccountLsdirCache.is_dir.is_(False))
+            .offset(budgets.MAX_ROWS)
+            .limit(1)
+        ) is not None:
+            budgets.refuse(f"该账号文件缓存超过 {budgets.MAX_ROWS:,} 条")
+        accounts = [a for a in all_accounts if int(a.id) == int(account_id)]
+        if accounts:
+            scoped_account_name = str(accounts[0].name or f"account-{account_id}")
+        exclusive_subdir = _resolve_account_exclusive_subdir(all_accounts, int(account_id), config, mode=mode)
+        manifest_files = _load_scoped_manifest_files(db, root_dir, mode, exclusive_subdir) if exclusive_subdir else set()
+    else:
+        if reason := budgets.strm_guard(db, config):
+            budgets.refuse(reason)
+        accounts = all_accounts
+        _, manifest = load_effective_manifest_rel_paths(root_dir, mode, db=db)
+        budgets.check_rows(len(manifest))
+        manifest_files = {unicodedata.normalize("NFC", p) for p in manifest}
+
+    expected_set = set()
+    if strm_enabled and raw_prefix_url and (account_id is None or accounts):
+        keys = collect_strm_safe_keys(db, accounts, config, mode=mode, include_staging=False, check_count=budgets.check_rows)
+        budgets.check_rows(len(keys))
+        expected_set = {unicodedata.normalize("NFC", k) for k in keys if k}
 
     targets = list(media_refresh.iter_enabled_targets(db))
     target_snapshots: list[dict[str, Any]] = []
@@ -160,12 +233,76 @@ def _snapshot_reconcile_db_inputs(db: Session) -> dict[str, Any]:
         "effective_mode": effective_mode,
         "prefix_url": raw_prefix_url,
         "expected_set": expected_set,
+        "manifest_files": manifest_files,
         "source_accounts_count": len(accounts),
         "target_snapshots": target_snapshots,
+        "scoped_account_id": int(account_id) if account_id is not None else None,
+        "scoped_account_name": scoped_account_name,
+        "exclusive_subdir": exclusive_subdir,
     }
 
 
-def build_three_way_reconcile(db: Session | None = None, *, sample_limit: int = 80) -> dict[str, Any]:
+def _scan_scoped_account_disk(
+    root: Path,
+    *,
+    expected_set: set[str],
+    manifest_files: set[str],
+    prefix_url: str,
+    exclusive_subdir: str | None,
+) -> tuple[dict[str, float], int, bool]:
+    """按单账号范围检查磁盘实有 .strm：独占子目录走有界子树扫描（含孤儿判定），共享布局仅直接 stat 预期文件（零误判跨账号孤儿）。"""
+    from app.core.net_safety import is_path_within
+
+    disk_map: dict[str, float] = {}
+    skipped_unmanaged_external = 0
+    if not (root.exists() and root.is_dir()):
+        return disk_map, skipped_unmanaged_external, bool(exclusive_subdir)
+
+    if exclusive_subdir:
+        sub_root = (root / exclusive_subdir).resolve()
+        if sub_root.exists() and sub_root.is_dir() and is_path_within(sub_root, root, strict_child=True):
+            for count, (abs_path, sub_rel) in enumerate(budgets.iter_strm_files(sub_root), 1):
+                budgets.check_rows(count)
+                rel_posix = f"{exclusive_subdir}/{sub_rel}"
+                norm_rel = _norm_rel(rel_posix)
+                rel_nfc = unicodedata.normalize("NFC", rel_posix)
+                try:
+                    st_info = abs_path.stat()
+                    mtime, mtime_ns, fsize = st_info.st_mtime, st_info.st_mtime_ns, st_info.st_size
+                except OSError:
+                    mtime, mtime_ns, fsize = 0.0, 0, -1
+                if norm_rel not in expected_set and rel_nfc not in manifest_files:
+                    if not _is_owned_unmanaged_strm_cached(
+                        root, rel_posix, prefix_url=prefix_url, mtime_ns=mtime_ns, size=fsize
+                    ):
+                        skipped_unmanaged_external += 1
+                        continue
+                disk_map[norm_rel] = mtime
+        return disk_map, skipped_unmanaged_external, True
+
+    for rel in expected_set:
+        candidate = root / rel
+        try:
+            if candidate.is_symlink():
+                continue
+            resolved = candidate.resolve()
+            if not is_path_within(resolved, root, strict_child=True):
+                continue
+            st_info = resolved.stat()
+            if resolved.is_file():
+                disk_map[rel] = st_info.st_mtime
+        except OSError as exc:
+            logger.debug("scoped reconcile stat skipped rel=%s err=%s", rel, exc)
+            continue
+    return disk_map, skipped_unmanaged_external, False
+
+
+def build_three_way_reconcile(
+    db: Session | None = None,
+    *,
+    sample_limit: int = 80,
+    account_id: int | None = None,
+) -> dict[str, Any]:
     """只读三方差集对账（默认同步快速模式，零长 DB 会话、跳过冗余 URL/HMAC 签名、缓存外部文件归属判定）：
     - A 侧：当前网盘目录缓存（drive_account_lsdir_cache）推导出的应有 .strm 集合；
     - B 侧：本地 STRM 根目录实际存在的 .strm 文件集合（排除 .trash/）；
@@ -175,33 +312,39 @@ def build_three_way_reconcile(db: Session | None = None, *, sample_limit: int = 
 
     # --- Phase A & C (DB 短会话快照，磁盘遍历前释放连接) ---
     if db is not None:
-        snap = _snapshot_reconcile_db_inputs(db)
+        snap = _snapshot_reconcile_db_inputs(db, account_id=account_id)
     else:
         with session_scope(auto_commit=False) as rdb:
-            snap = _snapshot_reconcile_db_inputs(rdb)
+            snap = _snapshot_reconcile_db_inputs(rdb, account_id=account_id)
 
     strm_enabled: bool = bool(snap["strm_enabled"])
     root_dir: str = str(snap["root_dir"])
     root = Path(root_dir).resolve()
-    effective_mode: str = str(snap["effective_mode"])
     prefix_url: str = str(snap["prefix_url"])
     expected_set: set[str] = snap["expected_set"]
     source_accounts_count: int = int(snap["source_accounts_count"])
     target_snapshots: list[dict[str, Any]] = snap["target_snapshots"]
+    scoped_account_id: int | None = snap["scoped_account_id"]
+    scoped_account_name: str | None = snap["scoped_account_name"]
+    exclusive_subdir: str | None = snap["exclusive_subdir"]
 
     # --- B 侧：本地磁盘实有 STRM（含 mtime，并对齐 STAGING-B2 排除外部非 /dl2/ 归属文件 + 按 mtime_ns/size 缓存） ---
-    from app.services.dl302_strm_parts.manifest_store import load_effective_manifest_rel_paths
-
-    norm_mode = dl302_strm._normalize_strm_mode(effective_mode)
-    _has_manifest, loaded_manifest = load_effective_manifest_rel_paths(root, norm_mode, db=db)
-    manifest_files = {unicodedata.normalize("NFC", p) for p in loaded_manifest}
+    manifest_files = snap["manifest_files"]
 
     disk_map: dict[str, float] = {}
     skipped_unmanaged_external = 0
-    if root.exists() and root.is_dir():
-        for abs_path, rel_posix in dl302_strm._iter_safe_strm_files(root):
-            if rel_posix.startswith(".trash/") or "/.trash/" in rel_posix:
-                continue
+    can_detect_orphans = True
+    if scoped_account_id is not None:
+        disk_map, skipped_unmanaged_external, can_detect_orphans = _scan_scoped_account_disk(
+            root,
+            expected_set=expected_set,
+            manifest_files=manifest_files,
+            prefix_url=prefix_url,
+            exclusive_subdir=exclusive_subdir,
+        )
+    elif root.exists() and root.is_dir():
+        for count, (abs_path, rel_posix) in enumerate(budgets.iter_strm_files(root), 1):
+            budgets.check_rows(count)
             norm_rel = _norm_rel(rel_posix)
             rel_nfc = unicodedata.normalize("NFC", rel_posix)
             try:
@@ -228,7 +371,7 @@ def build_three_way_reconcile(db: Session | None = None, *, sample_limit: int = 
     disk_set = set(disk_map.keys())
     synced_set = expected_set & disk_set
     missing_strm = sorted(expected_set - disk_set)
-    orphan_strm = sorted(disk_set - expected_set)
+    orphan_strm = sorted(disk_set - expected_set) if (strm_enabled and prefix_url and can_detect_orphans) else []
 
     # --- C 侧：纯内存比对外部媒体库目标刷新滞后（无需持 DB 会话） ---
     target_rows: list[dict[str, Any]] = []
@@ -259,6 +402,9 @@ def build_three_way_reconcile(db: Session | None = None, *, sample_limit: int = 
         "ok": True,
         "strm_enabled": strm_enabled,
         "strm_root_dir": str(root),
+        "scoped_account_id": scoped_account_id,
+        "scoped_account_name": scoped_account_name,
+        "scoped_orphan_checked": bool(can_detect_orphans),
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "drive_scan": _empty_drive_scan(),
         "drive_missing": [],
@@ -290,13 +436,10 @@ def _collect_scan_inputs(db: Session) -> tuple[list[dict[str, Any]], list[dict[s
     eligible_specs: list[dict[str, Any]] = []
     skipped_accounts: list[dict[str, Any]] = []
 
-    all_enabled = list(
-        db.scalars(
-            select(DriveAccount)
-            .where(DriveAccount.enabled.is_(True))
-            .order_by(DriveAccount.id.asc())
-        ).all()
-    )
+    if reason := budgets.strm_guard(db):
+        budgets.refuse(reason)
+    all_enabled = db.scalars(select(DriveAccount).where(DriveAccount.enabled.is_(True)).order_by(DriveAccount.id))
+    cached_count = 0
     active_ids = {int(a.id) for a in dl302_strm.list_strm_source_accounts(db)}
 
     for acc in all_enabled:
@@ -307,8 +450,7 @@ def _collect_scan_inputs(db: Session) -> tuple[list[dict[str, Any]], list[dict[s
             continue
         if acc_id not in active_ids:
             supported, reason = dl302_strm.account_supports_strm_302(acc)
-            if not supported:
-                skipped_accounts.append({"account_name": acc_name, "reason": reason or "token_missing"})
+            skipped_accounts.append({"account_name": acc_name, "reason": "inactive_source" if supported else reason or "token_missing"})
             continue
         base_paths = dl302_strm.extract_account_media_base_paths(acc)
         if not base_paths:
@@ -324,11 +466,7 @@ def _collect_scan_inputs(db: Session) -> tuple[list[dict[str, Any]], list[dict[s
         batch_size = 5000
         while True:
             batch = db.execute(
-                select(
-                    DriveAccountLsdirCache.id,
-                    DriveAccountLsdirCache.full_path,
-                    DriveAccountLsdirCache.size,
-                )
+                select(DriveAccountLsdirCache.id, DriveAccountLsdirCache.full_path, DriveAccountLsdirCache.size)
                 .where(
                     DriveAccountLsdirCache.account_id == acc_id,
                     DriveAccountLsdirCache.is_dir.is_(False),
@@ -342,6 +480,8 @@ def _collect_scan_inputs(db: Session) -> tuple[list[dict[str, Any]], list[dict[s
             for _rid, raw_fp, raw_sz in batch:
                 fp = _normalize_parent_path(str(raw_fp or ""))
                 if any(bp == "/" or fp == bp or fp.startswith(f"{bp}/") for bp in norm_bases):
+                    cached_count += 1
+                    budgets.check_rows(cached_count)
                     db_files[fp] = int(raw_sz) if raw_sz is not None else None
             last_id = int(batch[-1][0])
             if len(batch) < batch_size:
@@ -361,9 +501,19 @@ def _collect_scan_inputs(db: Session) -> tuple[list[dict[str, Any]], list[dict[s
     return eligible_specs, skipped_accounts
 
 
+class ScanCancelled(Exception):
+    """Cooperative stop between remote requests."""
+
+
+def _check_cancel(event):
+    if event is not None and event.is_set():
+        raise ScanCancelled()
+
+
 def _scan_account_live_readonly(
     spec: dict[str, Any],
     *,
+    cancel_event: threading.Event | None = None,
     adapter_factory: Callable[[str, str, str], Any] | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> tuple[dict[str, int | None], int, int]:
@@ -379,11 +529,7 @@ def _scan_account_live_readonly(
         adapter = adapter_factory(drive_type, runtime_cookie, acc_name)
     else:
         adapter = AdapterFactory.create_adapter(
-            drive_type,
-            runtime_cookie,
-            config=spec.get("runtime_config"),
-            account_name=acc_name,
-        )
+            drive_type, runtime_cookie, config=spec.get("runtime_config"), account_name=acc_name)
     if adapter is None:
         raise RuntimeError("adapter_create_failed")
     if not getattr(adapter, "is_active", False):
@@ -392,15 +538,28 @@ def _scan_account_live_readonly(
             raise RuntimeError("adapter_init_failed")
 
     live_files: dict[str, int | None] = {}
-    scanned_dirs = 0
-    scanned_files = 0
+    scanned_dirs = scanned_files = 0
     visited: set[tuple[str, str]] = set()
     queue: deque[tuple[str, str]] = deque()
 
+    def list_children(parent, retained=0):
+        _check_cancel(cancel_event)
+        _wait_for_account_rate_limit(acc_id, rate_limit)
+        _check_cancel(cancel_event)
+        cap = budgets.MAX_ROWS + 1
+        listing = adapter.ls_dir(parent, max_items=cap) or {}
+        data = listing.get("data") if isinstance(listing, dict) else None
+        if isinstance(data, dict) and isinstance(data.get("list"), list):
+            budgets.check_rows(retained + len(data["list"]))
+            if listing.get("max_items") == cap and (listing.get("metadata") or {}).get("_total") == len(data["list"]):
+                listing = {k: v for k, v in listing.items() if k != "max_items"}
+        return extract_listing_items_strict("ls_dir", listing, drive_type=drive_type)
+
     for bp in base_paths:
-        fid = _resolve_dir_fid(adapter, bp)
+        _check_cancel(cancel_event)
+        fid = _resolve_dir_fid(adapter, bp, list_children=list_children, drive_type=drive_type)
         if not fid:
-            continue
+            raise RuntimeError(f"unresolved_scan_root:{bp}")
         queue.append((str(fid), bp))
 
     while queue:
@@ -409,9 +568,7 @@ def _scan_account_live_readonly(
         if visit_key in visited:
             continue
         visited.add(visit_key)
-        _wait_for_account_rate_limit(acc_id, rate_limit)
-        listing = adapter.ls_dir(dir_fid, max_items=0) or {}
-        raw_items = _extract_listing_items("ls_dir", listing)
+        raw_items = list_children(dir_fid, len(queue) + len(visited) + len(live_files))
         scanned_dirs += 1
         for item in raw_items:
             name = _pick_name(item)
@@ -437,6 +594,7 @@ def run_three_way_drive_scan_sync(
     limit: int = 500,
     job_id: str | None = None,
     hb: Any = None,
+    cancel_event: threading.Event | None = None,
     adapter_factory: Callable[[str, str, str], Any] | None = None,
 ) -> dict[str, Any]:
     """执行含网盘实时扫描的完整三方差集对账（事务外做网络 I/O，只读不删）。"""
@@ -447,10 +605,6 @@ def run_three_way_drive_scan_sync(
     # 阶段 1：短只读事务读取账号配置与 DB 缓存快照，随后立刻释放会话
     if db is not None:
         eligible_specs, skipped_accounts = _collect_scan_inputs(db)
-        try:
-            db.commit()
-        except Exception as _exc:
-            logger.warning("handled exception at services/three_way_reconcile.py:328: %s", _exc)
     else:
         with SessionLocal() as rdb:
             eligible_specs, skipped_accounts = _collect_scan_inputs(rdb)
@@ -476,16 +630,16 @@ def run_three_way_drive_scan_sync(
                     )
 
             live_files, d_cnt, f_cnt = _scan_account_live_readonly(
-                spec,
-                adapter_factory=adapter_factory,
-                progress_cb=_on_prog,
-            )
+                spec, adapter_factory=adapter_factory, progress_cb=_on_prog, cancel_event=cancel_event)
             scanned_accounts += 1
             total_dirs += d_cnt
             total_files += f_cnt
+            budgets.check_rows(total_files)
+        except (ScanCancelled, ApiError):
+            raise
         except Exception as exc:
-            logger.warning("F-070 网盘实时扫描跳过账号 account=%s err=%s", acc_name, exc)
-            skipped_accounts.append({"account_name": acc_name, "reason": str(exc)[:160]})
+            logger.warning("F-070 网盘实时扫描跳过账号 account=%s err=%s", acc_name, scrub_sensitive_text(str(exc)))
+            skipped_accounts.append({"account_name": acc_name, "reason": scrub_sensitive_text(str(exc))[:160]})
             continue
 
         db_files: dict[str, int | None] = spec["db_files"]
@@ -516,6 +670,8 @@ def run_three_way_drive_scan_sync(
     if hb is not None:
         hb.beat("merge_report", progress=f"汇总差异：缺 {len(drive_missing)} / 多 {len(drive_extra)}")
 
+    _check_cancel(cancel_event)
+
     def _finalize_with_session(sess: Session) -> dict[str, Any]:
         base_report = build_three_way_reconcile(sess, sample_limit=lim)
         base_report["drive_scan"] = {
@@ -544,6 +700,7 @@ def run_three_way_drive_scan_sync(
             op_status = "partial"
             skipped_names = "、".join(str(x.get("account_name") or "") for x in skipped_accounts[:5] if x.get("account_name"))
             warnings.append(f"网盘实时扫描跳过 {len(skipped_accounts)} 个账号（{skipped_names}），第三边差集不完整")
+        base_report["op_status"] = op_status
         base_report["warnings"] = warnings
         # 完整明细供导出使用（不在 API 截断）
         full_copy = dict(base_report)
@@ -573,7 +730,7 @@ def run_three_way_drive_scan_sync(
             error_message=("；".join(warnings) if op_status == "failed" else None),
             duration_ms=duration_ms,
         )
-        sess.commit()
+        sess.flush()
         # F-042: 三方对账存在跳过账号或未覆盖任何账号时，按 reconcile_partial 模板异步发告警
         if op_status in ("partial", "failed") and warnings:
             try:
@@ -602,6 +759,7 @@ def run_three_way_drive_scan_sync(
     else:
         with SessionLocal() as wdb:
             report, full_report = _finalize_with_session(wdb)
+            wdb.commit()
 
     with _JOB_LOCK:
         _LATEST_DRIVE_SCAN_REPORT = full_report
@@ -615,7 +773,7 @@ def _update_job(job_id: str, **patch: Any) -> None:
             cur.update(patch)
 
 
-def _drive_scan_worker(job_id: str, limit: int) -> None:
+def _drive_scan_worker(job_id: str, limit: int, cancel_event=None) -> None:
     _update_job(job_id, status="running", started_at=datetime.now(timezone.utc).isoformat())
     try:
         with task_heartbeat.start_task(
@@ -628,7 +786,7 @@ def _drive_scan_worker(job_id: str, limit: int) -> None:
             progress="准备扫描账号",
             timeout_seconds=1800.0,
         ) as hb:
-            report = run_three_way_drive_scan_sync(None, limit=limit, job_id=job_id, hb=hb)
+            report = run_three_way_drive_scan_sync(None, limit=limit, job_id=job_id, hb=hb, cancel_event=cancel_event)
         ds = report.get("drive_scan") if isinstance(report, dict) else {}
         ds_acc_cnt = int((ds or {}).get("account_count") or 0)
         ds_skipped = list((ds or {}).get("skipped_accounts") or [])
@@ -650,8 +808,10 @@ def _drive_scan_worker(job_id: str, limit: int) -> None:
             report=report,
             error=job_error,
         )
+    except ScanCancelled:
+        _update_job(job_id, status="cancelled", finished_at=datetime.now(timezone.utc).isoformat())
     except Exception as exc:
-        logger.warning("F-070 后台三方对账任务失败 job_id=%s err=%s", job_id, exc, exc_info=True)
+        logger.warning("F-070 后台三方对账任务失败 job_id=%s err=%s", job_id, scrub_sensitive_text(str(exc)))
         try:
             with SessionLocal() as edb:
                 operation_logs.write_operation_log(
@@ -663,8 +823,8 @@ def _drive_scan_worker(job_id: str, limit: int) -> None:
                     target_type="reconcile",
                     target_id=job_id,
                     target_name="三方对账（含网盘实时扫描）",
-                    summary=f"三方对账失败：{exc}",
-                    error_message=str(exc),
+                    summary=f"三方对账失败：{scrub_sensitive_text(str(exc))}",
+                    error_message=scrub_sensitive_text(str(exc)),
                 )
                 edb.commit()
         except Exception as _exc:
@@ -673,7 +833,7 @@ def _drive_scan_worker(job_id: str, limit: int) -> None:
             job_id,
             status="failed",
             finished_at=datetime.now(timezone.utc).isoformat(),
-            error=str(exc),
+            error=scrub_sensitive_text(str(exc)),
         )
 
 
@@ -701,9 +861,16 @@ def start_three_way_drive_scan_job(*, limit: int = 500) -> dict[str, Any]:
 
     from app.services.background_jobs import background_job_manager
 
+    stop = threading.Event()
+
+    def cancel():
+        stop.set()
+        _update_job(job_id, status="cancelled", finished_at=datetime.now(timezone.utc).isoformat())
+
     background_job_manager.submit(
         "three_way_reconcile",
-        lambda _ctx: _drive_scan_worker(job_id, lim),
+        lambda _ctx: _drive_scan_worker(job_id, lim, stop),
+        cancel_event=stop, on_cancel=cancel,
         name=f"三方对账网盘扫描(limit={lim})",
         max_concurrency=1,
         job_id=job_id,
@@ -797,11 +964,12 @@ def repair_three_way_reconcile(
             res = dl302_strm.reconcile_orphan_strm_files(db, dry_run=False, trigger="three_way_repair")
             return {"ok": bool(res.get("ok", True)), "action": act, "message": res.get("message") or "孤儿 STRM 已移入 .trash/", "detail": res}
         if act == "refresh_targets":
-            targets = list(media_refresh.iter_enabled_targets(db))
+            from app.db.session import session_from_db
+            with session_from_db(db, auto_commit=False) as read:
+                targets = list(media_refresh.iter_enabled_targets(read))
             if not targets:
                 return {"ok": False, "action": act, "message": "当前未配置已启用的外部媒体库目标（Emby / Plex / 飞牛）", "detail": {"success": 0, "failed": 0}}
             res = media_refresh.refresh_all_enabled(db, paths=None, trigger="manual")
-            db.commit()
             msg = f"外部媒体库刷新完成：成功 {res.get('success', 0)} / 失败 {res.get('failed', 0)}"
             return {"ok": bool(res.get("ok")), "action": act, "message": msg, "detail": res}
         raise ValueError(f"不支持的修复动作: {action}")

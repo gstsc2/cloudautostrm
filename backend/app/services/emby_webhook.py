@@ -33,10 +33,10 @@ from sqlalchemy.orm import Session
 
 from app.core.path_utils import escape_like as _escape_like
 
-from app.models.drive_account import DriveAccount
-from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
+from app.services.coordinate_broker import (
+    CoordState, _map_local_strm_path, _norm_slash, read_strm_anchor, resolve_cloud_target, safe_reason,
+)
 from app.models.monitor_file_record import MonitorFileRecord
-from app.models.strm_scrape import StrmScrapeItem
 from app.services import operation_logs
 from app.services.dl302_strm import load_effective_strm_config
 from app.services.emby_webhook_deep_delete import (
@@ -46,7 +46,7 @@ from app.services.emby_webhook_deep_delete import (
     try_acquire_delete_debounce,
     validate_emby_webhook_config_dict,
 )
-from app.services.library_delete import delete_work
+from app.services.library_delete import delete_work, detect_scope
 from app.services.media_sync_hooks import prune_dead_strm_scrape_items
 from app.services.system_settings import get_or_create_system_config
 
@@ -85,7 +85,7 @@ def get_emby_webhook_config(db: Session) -> dict[str, Any]:
 
         payload = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
     except Exception as exc:
-        logger.debug("emby_webhook config parse failed: %s", exc)
+        logger.debug("emby_webhook config parse failed: %s", safe_reason(exc))
         payload = {}
     cfg = _defaults()
     cfg.update({k: payload.get(k, cfg[k]) for k in cfg})
@@ -148,13 +148,6 @@ _GENERIC_SEASON_DIR_RE = re.compile(
 )
 
 
-def _norm_slash(raw: str) -> str:
-    text = str(raw or "").strip().replace("\\", "/")
-    while "//" in text:
-        text = text.replace("//", "/")
-    return text
-
-
 def _required_rel_suffix_no_ext(raw_path: str) -> str | None:
     """提取至少 2 段（若父目录是 Season xx 等泛化目录则至少 3 段）的无后缀相对路径（小写）。"""
     norm = _norm_slash(raw_path).strip("/")
@@ -183,7 +176,7 @@ def _find_strm_for_name(root: Path, name: str) -> Path | None:
                 if len(hits) > 1:
                     return None
     except OSError as exc:  # pragma: no cover
-        logger.warning("按文件名查 .strm 失败 name=%s err=%s", name, exc)
+        logger.warning("按文件名查 .strm 失败 name=%s err=%s", safe_reason(name), safe_reason(exc))
         return None
     return hits[0] if len(hits) == 1 else None
 
@@ -200,24 +193,12 @@ def _find_strm_for_event(
 
     # 1) 优先尝试显式路径映射（emby_prefix -> local_prefix）
     norm_raw = _norm_slash(raw_path)
-    if norm_raw and isinstance(path_mappings, list):
-        for m in path_mappings:
-            if not isinstance(m, dict):
-                continue
-            emby_pre = _norm_slash(str(m.get("emby_prefix") or "")).rstrip("/")
-            local_pre = _norm_slash(str(m.get("local_prefix") or "")).rstrip("/")
-            if not emby_pre or not local_pre:
-                continue
-            if norm_raw.startswith(emby_pre + "/") or norm_raw == emby_pre:
-                rel_tail = norm_raw[len(emby_pre) :].lstrip("/")
-                cand = (Path(local_pre) / rel_tail).resolve()
-                try:
-                    cand.relative_to(resolved_root)
-                except ValueError as exc:
-                    logger.debug("emby_webhook path mapping outside strm root %s: %s", cand, exc)
-                    continue
-                if cand.is_file() and cand.suffix.lower() == ".strm":
-                    return cand, None
+    if ".." in norm_raw.split("/") or "\x00" in norm_raw:
+        return None, safe_reason("outside_strm_root")
+    if norm_raw:
+        cand = _map_local_strm_path(raw_path, strm_root=resolved_root, path_mappings=path_mappings or [])
+        if cand and cand.suffix.lower() == ".strm":
+            return (cand, None) if cand.is_file() else (None, None)
 
     # 2) 按 Item.Path 多级相对路径后缀匹配（作品目录/季/文件名.strm）
     segs = [s for s in norm_raw.strip("/").split("/") if s] if norm_raw else []
@@ -228,23 +209,23 @@ def _find_strm_for_event(
             hits: list[Path] = []
             try:
                 for p in root.rglob("*.strm"):
-                    if not p.is_file():
+                    if p.is_symlink() or not p.is_file():
                         continue
                     try:
                         rel_str = "/".join(p.relative_to(root).parts).lower()
                     except ValueError as exc:
-                        logger.debug("emby_webhook relative_to skipped %s: %s", p, exc)
+                        logger.debug("emby_webhook relative_to skipped %s: %s", safe_reason(p), safe_reason(exc))
                         continue
                     if rel_str == target_suffix or rel_str.endswith("/" + target_suffix):
                         hits.append(p)
                         if len(hits) > 2:
                             break
             except OSError as exc:  # pragma: no cover
-                logger.warning("按多级路径查 .strm 失败 path=%s err=%s", raw_path, exc)
+                logger.warning("按多级路径查 .strm 失败 path=%s err=%s", safe_reason(raw_path), safe_reason(exc))
             if len(hits) == 1:
                 return hits[0], None
             if len(hits) > 1:
-                return None, f"路径后缀 {target_suffix} 命中多条 .strm（>{len(hits) - 1}），触发歧义保护已安全跳过"
+                return None, safe_reason(f"路径后缀 {target_suffix} 命中多条 .strm（>{len(hits) - 1}），触发歧义保护已安全跳过")
             return None, None
 
     # 3) 仅当事件完全无父目录信息时才按裸名兜底，且命中 >1 条强制跳过
@@ -252,12 +233,12 @@ def _find_strm_for_event(
         hits = []
         try:
             for p in root.rglob("*.strm"):
-                if p.is_file() and p.name == name:
+                if not p.is_symlink() and p.is_file() and p.name == name:
                     hits.append(p)
                     if len(hits) > 1:
-                        return None, f"全库命中多条同名 .strm（{name}），存在跨作品歧义，已安全跳过"
+                        return None, safe_reason(f"全库命中多条同名 .strm（{name}），存在跨作品歧义，已安全跳过")
         except OSError as exc:  # pragma: no cover
-            logger.warning("按文件名查 .strm 失败 name=%s err=%s", name, exc)
+            logger.warning("按文件名查 .strm 失败 name=%s err=%s", safe_reason(name), safe_reason(exc))
             return None, None
         return (hits[0], None) if len(hits) == 1 else (None, None)
 
@@ -291,7 +272,7 @@ def _cleanup_matching_monitor_records(
             if suf:
                 suffixes.add(suf)
         except ValueError as exc:
-            logger.debug("emby_webhook strm relative_to failed %s: %s", strm_path, exc)
+            logger.debug("emby_webhook strm relative_to failed %s: %s", safe_reason(strm_path), safe_reason(exc))
     if raw_path:
         suf_raw = _required_rel_suffix_no_ext(raw_path)
         if suf_raw:
@@ -349,38 +330,28 @@ def _resolve_drive_path_checked(
     db: Session,
     work_rel_parts: tuple[str, ...],
 ) -> tuple[str | None, str | None, str | None]:
-    """用 lsdir 缓存把「分类/子类/作品」翻译成唯一网盘绝对路径 + 账号名；跨账号/多路径命中 >1 条触发歧义保护。"""
-    if not work_rel_parts:
-        return None, None, None
-    suffix = "/" + "/".join(work_rel_parts)
-    escaped_suffix = _escape_like(suffix)
-    rows = db.execute(
-        select(DriveAccountLsdirCache)
-        .where(
-            DriveAccountLsdirCache.is_dir.is_(True),
-            DriveAccountLsdirCache.full_path.like("%" + escaped_suffix, escape="\\"),
-        )
-        .limit(20)
-    ).scalars().all()
+    """Resolve the actual file only. Refuse legacy directory-only requests."""
+    rel = "/".join(work_rel_parts)
+    if not rel.lower().endswith(".strm"):
+        return None, None, safe_reason("ambiguous_skip：目录坐标存在歧义，拒绝删除")
+    cfg = load_effective_strm_config(db, create_if_missing=False)
+    root = Path(cfg.get("strm_root_dir") or "/strm")
+    anchor = read_strm_anchor(root / rel, strm_root=root, url_token=cfg.get("dl2_url_token"))
+    target, reason = resolve_cloud_target(db, strm_rel_path=rel, anchor=anchor, strm_cfg=cfg)
+    if target is None:
+        return None, None, reason
+    if detect_scope(target.full_path) != "episode":
+        return None, None, safe_reason("unmapped")
+    return target.full_path, target.account_name, None
 
-    exact: dict[tuple[int, str], DriveAccountLsdirCache] = {}
-    for r in rows:
-        fp = str(r.full_path or "")
-        if fp == suffix or fp.endswith(suffix):
-            exact[(int(r.account_id), fp)] = r
-    if not exact:
-        return None, None, None
-    if len(exact) > 1:
-        return (
-            None,
-            None,
-            f"跨账号或多目录命中 {len(exact)} 条同名路径（{suffix}），触发歧义保护已安全跳过网盘删除",
-        )
-    row = next(iter(exact.values()))
-    account = db.execute(select(DriveAccount).where(DriveAccount.id == int(row.account_id))).scalars().first()
-    if account is None:
-        return None, None, None
-    return str(row.full_path), str(account.name), None
+
+def _resolve_event_file(db: Session, root: Path, path: Path) -> tuple[str | None, str | None, str | None]:
+    try:
+        parts = path.resolve().relative_to(root.resolve()).parts
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.debug("STRM outside root: %s", safe_reason(exc))
+        return None, None, safe_reason("outside_strm_root")
+    return _resolve_drive_path_checked(db, parts)
 
 
 def _resolve_drive_path(db: Session, work_rel_parts: tuple[str, ...]) -> tuple[str, str] | None:
@@ -412,6 +383,52 @@ def _check_library_id_filter(cfg: dict[str, Any], payload: dict[str, Any]) -> bo
     return bool(event_lib_ids & allowed)
 
 
+_TEST_WEBHOOK_EVENTS = frozenset({
+    "system.webhooktest",
+    "system.notificationtest",
+    "webhook.test",
+    "notification.test",
+    "test",
+})
+
+
+def _is_test_webhook_event(event: str, payload: dict[str, Any]) -> bool:
+    ev = str(event or "").strip().lower()
+    if ev in _TEST_WEBHOOK_EVENTS or ev.endswith(".webhooktest") or ev.endswith(".notificationtest"):
+        return True
+    if not ev:
+        title = str((payload or {}).get("Title") or (payload or {}).get("Description") or "").lower()
+        if "test" in title or "测试" in title:
+            return True
+    return False
+
+
+def _extract_emby_server_name(payload: dict[str, Any]) -> str:
+    srv = (payload or {}).get("Server")
+    if isinstance(srv, dict):
+        name = str(srv.get("Name") or "").strip()
+        if name:
+            return safe_reason(name, 80)
+    return ""
+
+
+def _record_non_delete_probe(event: str, payload: dict[str, Any], *, disabled: bool = False) -> dict[str, Any]:
+    ev_label = event or "system.webhooktest"
+    srv_name = _extract_emby_server_name(payload)
+    srv_suffix = f"（来源：{srv_name}）" if srv_name else ""
+    if disabled:
+        detail = f"已收到 Emby 回调（事件：{ev_label}）{srv_suffix}，但「启用监听」开关未打开，请勾选右上角「启用监听」并保存。"
+        _record_last_event(event=ev_label, action="ignored_disabled", detail=detail)
+        return {"ok": True, "action": "ignored", "reason": "功能未启用（设置页 → Emby webhook）"}
+    if _is_test_webhook_event(event, payload):
+        detail = f"已收到 Emby 测试通知{srv_suffix}，回调地址与安全 Token 验证通过，删剧监听已就绪！"
+        _record_last_event(event=ev_label, action="test_ok", detail=detail)
+        return {"ok": True, "action": "test_ok", "reason": detail}
+    detail = f"已收到 Emby 事件「{event or '空'}」{srv_suffix}（非删除事件，已忽略；回调链路连通正常）"
+    _record_last_event(event=event or "(空)", action="ignored", detail=detail)
+    return {"ok": True, "action": "ignored", "reason": safe_reason(f"非删除事件：{event or '(空)'}")}
+
+
 def handle_emby_event_scoped(payload: dict[str, Any], *, token: str) -> dict[str, Any]:
     """零长持 get_db 异步入口（供 /api/inbound/emby/{token} 调用）：读配置后立刻释放连接。"""
     from app.db.session import session_scope
@@ -419,12 +436,15 @@ def handle_emby_event_scoped(payload: dict[str, Any], *, token: str) -> dict[str
     with session_scope() as db:
         cfg = get_emby_webhook_config(db)
         cfg_strm = load_effective_strm_config(db)
-    if not cfg["enabled"]:
-        return {"ok": True, "action": "ignored", "reason": "功能未启用（设置页 → Emby webhook）"}
     expected = str(cfg.get("token") or "")
-    if not expected or not hmac.compare_digest(str(token or ""), expected):
-        return {"ok": False, "action": "rejected", "reason": "token 不匹配"}
+    token_ok = bool(expected) and hmac.compare_digest(str(token or ""), expected)
     event = str((payload or {}).get("Event") or (payload or {}).get("event") or "").strip().lower()
+    if not cfg["enabled"]:
+        if token_ok:
+            return _record_non_delete_probe(event, payload or {}, disabled=True)
+        return {"ok": True, "action": "ignored", "reason": "功能未启用（设置页 → Emby webhook）"}
+    if not token_ok:
+        return {"ok": False, "action": "rejected", "reason": "token 不匹配"}
     if event == "deep.delete":
         if not _check_library_id_filter(cfg, payload or {}):
             return {"ok": True, "action": "ignored", "reason": "事件不属于允许的 library_ids 白名单，已跳过"}
@@ -442,15 +462,18 @@ def handle_emby_event(db: Session | None = None, payload: dict[str, Any] | None 
         return handle_emby_event_scoped(payload or {}, token=token)
     payload = payload or {}
     cfg = get_emby_webhook_config(db)
-    if not cfg["enabled"]:
-        return {"ok": True, "action": "ignored", "reason": "功能未启用（设置页 → Emby webhook）"}
     expected = str(cfg.get("token") or "")
-    if not expected or not hmac.compare_digest(str(token or ""), expected):
+    token_ok = bool(expected) and hmac.compare_digest(str(token or ""), expected)
+    event = str(payload.get("Event") or payload.get("event") or "").strip().lower()
+    if not cfg["enabled"]:
+        if token_ok:
+            return _record_non_delete_probe(event, payload, disabled=True)
+        return {"ok": True, "action": "ignored", "reason": "功能未启用（设置页 → Emby webhook）"}
+    if not token_ok:
         return {"ok": False, "action": "rejected", "reason": "token 不匹配"}
 
-    event = str(payload.get("Event") or payload.get("event") or "").strip().lower()
     if event not in {"library.deleted", "item.deleted", "deep.delete"}:
-        return {"ok": True, "action": "ignored", "reason": f"非删除事件：{event or '(空)'}"}
+        return _record_non_delete_probe(event, payload, disabled=False)
     if not _check_library_id_filter(cfg, payload):
         return {"ok": True, "action": "ignored", "reason": "事件不属于允许的 library_ids 白名单，已跳过"}
 
@@ -500,8 +523,8 @@ def handle_emby_event(db: Session | None = None, payload: dict[str, Any] | None 
                 if cleaned_scrape or cleaned_records:
                     db.commit()
             except Exception as exc:
-                logger.debug("emby_webhook cleanup missing strm records failed: %s", exc)
-        reason = f"本地已无 {name or '(缺少文件名)'} 对应 .strm（安全跳过网盘删除；清理失效索引 {cleaned_scrape} / 台账 {cleaned_records}）"
+                logger.debug("emby_webhook cleanup missing strm records failed: %s", safe_reason(exc))
+        reason = safe_reason(f"本地已无 {name or '(缺少文件名)'} 对应 .strm（安全跳过网盘删除；清理失效索引 {cleaned_scrape} / 台账 {cleaned_records}）")
         _record_last_event(event=event, action="skipped", detail=reason)
         return {
             "ok": True,
@@ -513,19 +536,20 @@ def handle_emby_event(db: Session | None = None, payload: dict[str, Any] | None 
         }
 
     work_dir = _work_dir_of(root, strm_path)
-    try:
-        work_rel_parts = work_dir.relative_to(root).parts
-    except ValueError:
-        work_rel_parts = ()
-    if len(work_rel_parts) < 2:
-        reason = f"作品目录层级过浅，跳过：{work_dir}"
-        _record_last_event(event=event, action="skipped", detail=reason)
-        return {"ok": True, "action": "skipped", "reason": reason}
+    drive_path = account_name = resolution = None
+    if mode != "clean_cache_only":
+        drive_path, account_name, resolution = _resolve_event_file(db, root, strm_path)
+        if resolution == CoordState.CONFIRMED_NOT_FOUND:
+            mode = "clean_cache_only"
+        elif not drive_path or not account_name:
+            reason = safe_reason(resolution or "unmapped")
+            _record_last_event(event=event, action="skipped", detail=reason)
+            return {"ok": True, "action": "skipped", "mode": mode, "reason": reason}
 
     # 模式 1（安全推荐）：clean_cache_only — 仅清理本地 .strm/刮削索引/历史整理台账，不动网盘原文件
     if mode == "clean_cache_only":
-        if _debounced(f"cache:{work_dir}", int(cfg.get("debounce_seconds") or 0)):
-            return {"ok": True, "action": "debounced", "reason": f"{work_dir.name} 在去抖窗口内已处理过"}
+        if _debounced(f"cache:{strm_path}", int(cfg.get("debounce_seconds") or 0)):
+            return {"ok": True, "action": "debounced", "reason": safe_reason(f"{work_dir.name} 在去抖窗口内已处理过")}
         removed_strm = 0
         cleaned_scrape = 0
         cleaned_records = 0
@@ -539,7 +563,7 @@ def handle_emby_event(db: Session | None = None, payload: dict[str, Any] | None 
                     if side.is_file():
                         side.unlink()
             except OSError as exc:
-                logger.debug("emby_webhook remove local strm failed: %s", exc)
+                logger.debug("emby_webhook remove local strm failed: %s", safe_reason(exc))
             cleaned_scrape = prune_dead_strm_scrape_items(db, strm_root=root)
             cleaned_records = _cleanup_matching_monitor_records(
                 db,
@@ -555,7 +579,7 @@ def handle_emby_event(db: Session | None = None, payload: dict[str, Any] | None 
         _record_last_event(event=event, action="cleaned_local", detail=msg, work_path=str(work_dir))
         return {
             "ok": True,
-            "action": "cleaned_local",
+            "action": "cleaned_local", "reason": resolution,
             "mode": mode,
             "dry_run": dry_run,
             "removed_strm": removed_strm,
@@ -564,26 +588,8 @@ def handle_emby_event(db: Session | None = None, payload: dict[str, Any] | None 
             "message": msg,
         }
 
-    drive_path, account_name, ambig_reason = _resolve_drive_path_checked(db, work_rel_parts)
-    if ambig_reason:
-        _record_last_event(event=event, action="skipped", detail=ambig_reason)
-        return {
-            "ok": True,
-            "action": "skipped",
-            "mode": mode,
-            "reason": ambig_reason,
-        }
-    if not drive_path or not account_name:
-        reason = f"缓存里找不到网盘路径（{'/'.join(work_rel_parts)}），请先刷新 lsdir 缓存"
-        _record_last_event(event=event, action="skipped", detail=reason)
-        return {
-            "ok": True,
-            "action": "skipped",
-            "reason": reason,
-        }
-
-    if _debounced(drive_path, int(cfg.get("debounce_seconds") or 0)):
-        return {"ok": True, "action": "debounced", "reason": f"{drive_path} 在去抖窗口内已处理过", "work_path": drive_path}
+    if _debounced(f"file:{account_name}:{drive_path}", int(cfg.get("debounce_seconds") or 0)):
+        return {"ok": True, "action": "debounced", "reason": safe_reason(f"{drive_path} 在去抖窗口内已处理过"), "work_path": drive_path}
 
     try:
         result = delete_work(
@@ -591,13 +597,13 @@ def handle_emby_event(db: Session | None = None, payload: dict[str, Any] | None 
             work_path=drive_path,
             account_name=account_name,
             dry_run=dry_run,
-            permanent=False,  # 硬性红线：webhook 永不做永久删除
+            permanent=False,  # 硬性红线：webhook 永不做物理删除
             refresh_emby=True,
             deleted_by="emby_webhook",
             trigger="emby_webhook",
         )
     except Exception as exc:
-        logger.warning("Emby webhook 删除失败 work=%s err=%s", drive_path, exc)
+        logger.warning("Emby webhook 删除失败 work=%s err=%s", safe_reason(drive_path), safe_reason(exc))
         operation_logs.write_operation_log(
             db,
             module="emby_webhook",
@@ -605,15 +611,15 @@ def handle_emby_event(db: Session | None = None, payload: dict[str, Any] | None 
             status="failed",
             trigger="emby_webhook",
             target_type="drive_path",
-            target_id=drive_path,
-            target_name=work_dir.name,
-            summary=f"Emby 删除联动失败：{work_dir.name}",
-            detail={"account": account_name, "error": str(exc)[:400]},
-            error_message=str(exc)[:1000],
+            target_id=safe_reason(drive_path),
+            target_name=safe_reason(work_dir.name),
+            summary=safe_reason(f"Emby 删除联动失败：{work_dir.name}"),
+            detail={"account": safe_reason(account_name), "error": safe_reason(exc)},
+            error_message=safe_reason(exc, 1000),
         )
         db.commit()
-        _record_last_event(event=event, action="failed", detail=str(exc)[:200], work_path=drive_path)
-        return {"ok": False, "action": "failed", "reason": str(exc)[:300], "work_path": drive_path}
+        _record_last_event(event=event, action="failed", detail=safe_reason(exc, 200), work_path=drive_path)
+        return {"ok": False, "action": "failed", "reason": safe_reason(exc, 300), "work_path": drive_path}
 
     _record_last_event(
         event=event,

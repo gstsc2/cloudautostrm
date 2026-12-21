@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { driveTypeLabel } from '@/utils/driveType'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { copyToClipboard } from '@/lib/clipboard'
 import {
@@ -35,6 +36,7 @@ import { Input } from '@/components/ui/input'
 import { SettingCard } from '@/components/ui/setting-card'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
+import { registerSettingsDirtyChecker } from '@/composables/useSettingsDirtyGuard'
 import { useToast } from '@/composables/useToast'
 import { DRIVE_ACCOUNT_READ, SUBREQ_WRITE } from '@/constants/permissions'
 import { parseServerDate } from '@/lib/datetime'
@@ -52,14 +54,20 @@ type DriveAccountBrief = {
   name: string
   drive_type: string
   enabled?: boolean
+  account_role?: string
+  role?: string
 }
 
-type ChannelDraft = {
-  channel: string
+type ChannelFields = {
   enabled: boolean
   auto_approve: boolean
   default_account: string
   webhook_secret: string
+}
+
+type ChannelDraft = ChannelFields & {
+  channel: string
+  saved: ChannelFields
   last_active_at: string | null
   saving: boolean
 }
@@ -94,6 +102,9 @@ const savingGlobal = ref(false)
 const globalEnabled = ref(true)
 
 const accounts = ref<DriveAccountBrief[]>([])
+const enabledAccounts = computed(() => accounts.value.filter((account) => !accountRestriction(account)))
+const noEnabledAccounts = computed(() => canReadDriveAccounts.value && !enabledAccounts.value.length)
+const noAccountsHint = '没有可用的网盘账号，请先添加或启用主号或独立账号。'
 const channelDrafts = ref<ChannelDraft[]>([])
 
 const statusFilter = ref<'all' | 'pending' | 'approved' | 'rejected'>('all')
@@ -105,7 +116,7 @@ const busyRequestId = ref<number | null>(null)
 
 const showCreateBox = ref(false)
 const creating = ref(false)
-const createForm = reactive({
+const requestDefaults = reactive({
   title: '',
   media_type: 'tv' as 'movie' | 'tv',
   year: '' as string,
@@ -114,10 +125,51 @@ const createForm = reactive({
   requested_account: '',
   shareurl: '',
 })
+const createForm = reactive({ ...requestDefaults })
+
+function changedFields<T extends object>(draft: T, saved: T) {
+  const changes: Partial<T> = {}
+  for (const key in saved) {
+    if (draft[key] !== saved[key]) changes[key] = draft[key]
+  }
+  return changes
+}
+
+const hasRequestDraft = computed(() => Object.keys(changedFields(createForm, requestDefaults)).length > 0)
+
+function isChannelDirty(draft: ChannelDraft) {
+  return Object.keys(changedFields(draft, draft.saved)).length > 0
+}
+
+registerSettingsDirtyChecker(() => hasRequestDraft.value || channelDrafts.value.some(isChannelDirty))
 
 const pendingCount = computed(() => requests.value.filter((r) => r.status === 'pending').length)
 const approvedCount = computed(() => requests.value.filter((r) => r.status === 'approved').length)
 const rejectedCount = computed(() => requests.value.filter((r) => r.status === 'rejected').length)
+
+function accountRestriction(account: DriveAccountBrief) {
+  const role = String(account.account_role || account.role || '').trim().toLowerCase()
+  if (role === 'sub_player' || role === 'playback_only') return '仅用于播放子号，不可用于求片转存，请改选'
+  if (role === 'cas_backup') return '仅用于备份，不可用于求片转存，请改选'
+  if (role && role !== 'standalone' && role !== 'master') return '不可用于求片转存，请改选'
+  return account.enabled === false ? '已禁用，请改选其他账号' : ''
+}
+
+function accountWarning(name: string) {
+  if (!name.trim() || !canReadDriveAccounts.value) return ''
+  const account = accounts.value.find((item) => item.name === name.trim())
+  if (!account) return '不可用，请改选其他账号'
+  return accountRestriction(account)
+}
+
+const requestAccountWarning = computed(() => {
+  if (noEnabledAccounts.value) return noAccountsHint
+  const requested = createForm.requested_account.trim()
+  // 留空时服务端继承已保存的通道配置，未保存的改动尚未生效。
+  const channel = channelDrafts.value.find((draft) => draft.channel === (createForm.channel || 'web'))
+  const warning = accountWarning(requested || channel?.saved.default_account || '')
+  return warning ? `${requested ? '所选账号' : '通道默认账号'}${warning}。` : ''
+})
 
 function formatTime(raw?: string | null): string {
   const dt = parseServerDate(raw)
@@ -176,27 +228,48 @@ async function copyWebhookUrl(channel: string) {
   }
 }
 
-function hydrateChannels(rows: SubreqChannel[]) {
-  const byName = new Map(rows.map((r) => [r.channel, r]))
-  const orderedNames = [...CHANNEL_ORDER, ...rows.map((r) => r.channel).filter((c) => !CHANNEL_ORDER.includes(c))]
-  channelDrafts.value = orderedNames
-    .filter((c) => byName.has(c))
-    .map((c) => {
-      const r = byName.get(c)!
-      return {
-        channel: r.channel,
-        enabled: Boolean(r.enabled),
-        auto_approve: Boolean(r.auto_approve),
-        default_account: r.default_account || '',
-        webhook_secret: parseWebhookSecret(r.config_json),
-        last_active_at: r.last_active_at || null,
-        saving: false,
-      }
-    })
+function channelFields(row: SubreqChannel): ChannelFields {
+  return {
+    enabled: Boolean(row.enabled),
+    auto_approve: Boolean(row.auto_approve),
+    default_account: row.default_account || '',
+    webhook_secret: parseWebhookSecret(row.config_json),
+  }
 }
 
-async function loadAll() {
+function hydrateChannels(rows: SubreqChannel[], beforeRefresh: Set<ChannelFields>) {
+  const byName = new Map(rows.map((r) => [r.channel, r]))
+  const previous = new Map(channelDrafts.value.map(draft => [draft.channel, draft]))
+  const next: ChannelDraft[] = []
+  for (const channel of new Set([...CHANNEL_ORDER, ...byName.keys(), ...previous.keys()])) {
+    const row = byName.get(channel)
+    const draft = previous.get(channel)
+    // 保存会替换 saved，刷新前取到的旧配置不能覆盖刚保存的结果。
+    if (draft && (draft.saving || !beforeRefresh.has(draft.saved))) {
+      next.push(draft)
+      continue
+    }
+    if (!row) {
+      if (draft && isChannelDirty(draft)) next.push(draft)
+      continue
+    }
+    const saved = channelFields(row)
+    const last_active_at = row.last_active_at || null
+    if (draft) {
+      const edits = changedFields(draft, draft.saved)
+      Object.assign(draft, saved, edits, { saved, last_active_at })
+      next.push(draft)
+    } else {
+      next.push({ channel, ...saved, saved, last_active_at, saving: false })
+    }
+  }
+  channelDrafts.value = next
+}
+
+async function loadAll(manual = false) {
+  if (loading.value) return
   loading.value = true
+  const beforeRefresh = new Set(channelDrafts.value.map(draft => draft.saved))
   try {
     const [cfg, channels, driveList] = await Promise.all([
       fetchSubreqSettings(),
@@ -204,9 +277,9 @@ async function loadAll() {
       canReadDriveAccounts.value ? fetchDriveAccounts().catch(() => []) : Promise.resolve([]),
     ])
     globalEnabled.value = Boolean(cfg.enabled)
-    hydrateChannels(channels)
+    hydrateChannels(channels, beforeRefresh)
     accounts.value = Array.isArray(driveList) ? (driveList as DriveAccountBrief[]) : []
-    await loadRequests()
+    await loadRequests(manual)
   } catch (e) {
     toast.error(extractErrorMessage(e, '加载订阅请求配置失败'))
   } finally {
@@ -214,7 +287,7 @@ async function loadAll() {
   }
 }
 
-async function loadRequests() {
+async function loadRequests(manual = false) {
   loadingRequests.value = true
   try {
     const st = statusFilter.value === 'all' ? undefined : statusFilter.value
@@ -222,6 +295,7 @@ async function loadRequests() {
     const data = await fetchSubreqRequests(st, ch, 1, 100)
     requests.value = data.items || []
     totalRequests.value = Number(data.total || 0)
+    if (manual) toast.success('已刷新')
   } catch (e) {
     toast.error(extractErrorMessage(e, '加载订阅请求列表失败'))
   } finally {
@@ -248,6 +322,11 @@ async function handleToggleGlobal(nextVal: boolean) {
 
 async function saveChannel(draft: ChannelDraft) {
   if (!canWrite.value || draft.saving) return
+  const warning = accountWarning(draft.default_account)
+  if (warning) {
+    toast.info(`默认网盘账号${warning}。`)
+    return
+  }
   draft.saving = true
   try {
     const payload: {
@@ -264,10 +343,8 @@ async function saveChannel(draft: ChannelDraft) {
       payload.config = { webhook_secret: draft.webhook_secret.trim() }
     }
     const updated = await updateSubreqChannel(draft.channel, payload)
-    draft.enabled = Boolean(updated.enabled)
-    draft.auto_approve = Boolean(updated.auto_approve)
-    draft.default_account = updated.default_account || ''
-    draft.webhook_secret = parseWebhookSecret(updated.config_json)
+    draft.saved = channelFields(updated)
+    Object.assign(draft, draft.saved)
     draft.last_active_at = updated.last_active_at || null
     toast.success(`已保存「${channelMeta(draft.channel).label}」配置`)
   } catch (e) {
@@ -277,8 +354,24 @@ async function saveChannel(draft: ChannelDraft) {
   }
 }
 
+async function cancelRequest() {
+  if (hasRequestDraft.value && !await confirmDialog({
+    title: '放弃这次求片？',
+    description: '已填写的求片内容将被清空。',
+    confirmText: '放弃求片',
+    cancelText: '继续填写',
+    variant: 'destructive',
+  })) return
+  Object.assign(createForm, requestDefaults)
+  showCreateBox.value = false
+}
+
 async function handleCreateSubmit() {
   if (!canWrite.value || creating.value) return
+  if (requestAccountWarning.value) {
+    toast.info(requestAccountWarning.value)
+    return
+  }
   const title = createForm.title.trim()
   if (!title) {
     toast.info('请输入片名 / 剧名')
@@ -288,12 +381,16 @@ async function handleCreateSubmit() {
   try {
     const yearNum = createForm.year.trim() ? Number(createForm.year.trim()) : null
     const seasonNum = createForm.season.trim() ? Number(createForm.season.trim()) : null
+    if (seasonNum !== null && (!Number.isSafeInteger(seasonNum) || seasonNum < 0 || seasonNum > 99)) {
+      toast.info('季号请填写 0 到 99 之间的整数，特别篇填 0')
+      return
+    }
     const created = await createSubreq({
       channel: createForm.channel || 'web',
       title,
       media_type: createForm.media_type,
       year: yearNum && Number.isFinite(yearNum) ? yearNum : null,
-      season: seasonNum && Number.isFinite(seasonNum) ? seasonNum : null,
+      season: seasonNum,
       requested_account: createForm.requested_account.trim() || null,
       shareurl: createForm.shareurl.trim() || null,
     })
@@ -302,10 +399,9 @@ async function handleCreateSubmit() {
         ? `已提交并自动通过：${created.title}${created.linked_task_id ? `（已建任务 #${created.linked_task_id}）` : ''}`
         : `已提交订阅请求：${created.title}`,
     )
-    createForm.title = ''
-    createForm.year = ''
-    createForm.season = ''
-    createForm.shareurl = ''
+    requestDefaults.media_type = createForm.media_type
+    requestDefaults.requested_account = createForm.requested_account
+    Object.assign(createForm, requestDefaults)
     showCreateBox.value = false
     await loadRequests()
   } catch (e) {
@@ -320,11 +416,13 @@ async function handleApprove(item: SubreqItem) {
   busyRequestId.value = item.id
   try {
     const updated = await approveSubreq(item.id, { create_task: true })
-    toast.success(
-      updated.linked_task_id
-        ? `已通过「${item.title}」，并自动关联追剧任务 #${updated.linked_task_id}`
-        : `已通过「${item.title}」`,
-    )
+    if (updated.status === 'approved') {
+      toast.success(updated.linked_task_id ? `已通过「${item.title}」，并关联了追剧任务` : `已通过「${item.title}」`)
+    } else if (updated.status === 'pending') {
+      toast.info(`「${item.title}」仍待审批。${updated.reject_reason?.trim() || '请检查网盘账号和分享链接后重试。'}`)
+    } else {
+      toast.error(updated.reject_reason?.trim() || `「${item.title}」未通过审批，请查看最新状态。`)
+    }
     await loadRequests()
   } catch (e) {
     toast.error(extractErrorMessage(e, '审批通过失败'))
@@ -377,6 +475,7 @@ async function handleDelete(item: SubreqItem) {
   }
 }
 
+defineExpose({ refresh: () => loadAll() })
 onMounted(loadAll)
 </script>
 
@@ -419,7 +518,7 @@ onMounted(loadAll)
           <span class="rounded-full border border-red-500/30 bg-red-500/10 px-2.5 py-1 text-red-500">
             已拒绝 {{ rejectedCount }}
           </span>
-          <Button variant="outline" size="sm" :disabled="loading" @click="loadAll">
+          <Button variant="outline" size="sm" :disabled="loading" @click="loadAll(true)">
             <RefreshCw class="mr-1 h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
             刷新
           </Button>
@@ -478,10 +577,16 @@ onMounted(loadAll)
                 class="h-9 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))] focus:outline-none focus:ring-1 focus:ring-[hsl(var(--ring))]"
               >
                 <option value="">不指定（使用系统默认账号）</option>
-                <option v-for="acc in accounts" :key="acc.id" :value="acc.name">
-                  {{ acc.name }}（{{ acc.drive_type }}）
+                <option v-if="accountWarning(draft.default_account)" :value="draft.default_account" disabled>
+                  {{ draft.default_account }}（{{ accountWarning(draft.default_account) }}）
+                </option>
+                <option v-for="acc in enabledAccounts" :key="acc.id" :value="acc.name">
+                  {{ acc.name }}（{{ driveTypeLabel(acc.drive_type) }}）
                 </option>
               </select>
+              <p v-if="accountWarning(draft.default_account)" class="text-xs text-amber-600 dark:text-amber-400">
+                默认网盘账号{{ accountWarning(draft.default_account) }}。
+              </p>
             </div>
 
             <div v-if="channelMeta(draft.channel).supportsWebhook" class="space-y-1">
@@ -509,9 +614,9 @@ onMounted(loadAll)
 
           <div class="flex items-center justify-between pt-1">
             <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
-              最近活跃：{{ formatTime(draft.last_active_at) }}
+              {{ isChannelDirty(draft) ? '有修改未保存' : '最近活跃：' + formatTime(draft.last_active_at) }}
             </span>
-            <Button size="sm" :disabled="!canWrite || draft.saving" @click="saveChannel(draft)">
+            <Button size="sm" :disabled="!canWrite || draft.saving || !!accountWarning(draft.default_account)" @click="saveChannel(draft)">
               <Loader2 v-if="draft.saving" class="mr-1 h-3.5 w-3.5 animate-spin" />
               <Save v-else class="mr-1 h-3.5 w-3.5" />
               保存通道
@@ -553,7 +658,7 @@ onMounted(loadAll)
           <select
             v-model="channelFilter"
             class="h-8 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))]"
-            @change="loadRequests"
+            @change="loadRequests()"
           >
             <option value="all">全部通道</option>
             <option v-for="c in CHANNEL_ORDER" :key="c" :value="c">{{ channelMeta(c).label }}</option>
@@ -565,13 +670,14 @@ onMounted(loadAll)
             <Plus class="mr-1 h-3.5 w-3.5" />
             新建求片
           </Button>
-          <Button size="sm" variant="outline" :disabled="loadingRequests" @click="loadRequests">
+          <Button size="sm" variant="outline" :disabled="loadingRequests" @click="loadRequests(true)">
             <RefreshCw class="mr-1 h-3.5 w-3.5" :class="{ 'animate-spin': loadingRequests }" />
             刷新列表
           </Button>
         </div>
 
         <!-- Quick Create Form -->
+        <p v-if="!loading && noEnabledAccounts" class="text-xs text-amber-600 dark:text-amber-400">{{ noAccountsHint }}</p>
         <div
           v-if="showCreateBox"
           class="rounded-xl border border-[hsl(var(--primary)/0.3)] bg-[hsl(var(--primary)/0.04)] p-4 space-y-3"
@@ -588,23 +694,27 @@ onMounted(loadAll)
               v-model="createForm.media_type"
               class="h-9 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))]"
             >
-              <option value="tv">剧集 / 综艺（tv）</option>
-              <option value="movie">电影（movie）</option>
+              <option value="tv">剧集 / 综艺</option>
+              <option value="movie">电影</option>
             </select>
             <select
               v-model="createForm.requested_account"
+              :disabled="noEnabledAccounts"
               class="h-9 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))]"
             >
               <option value="">默认账号</option>
-              <option v-for="acc in accounts" :key="acc.id" :value="acc.name">{{ acc.name }}</option>
+              <option v-for="acc in enabledAccounts" :key="acc.id" :value="acc.name">{{ acc.name }}（{{ driveTypeLabel(acc.drive_type) }}）</option>
             </select>
             <Input v-model="createForm.year" placeholder="年份（可选，如 2025）" class="h-9 text-xs" />
-            <Input v-model="createForm.season" placeholder="季号（可选，如 1）" class="h-9 text-xs" />
+            <Input v-model="createForm.season" placeholder="季号（可选，特别篇填 0）" class="h-9 text-xs" />
             <Input v-model="createForm.shareurl" placeholder="网盘分享链接（可选，留空自动搜源）" class="h-9 text-xs" />
           </div>
+          <div v-if="!noEnabledAccounts && requestAccountWarning" class="text-xs text-amber-600 dark:text-amber-400">
+            {{ requestAccountWarning }}
+          </div>
           <div class="flex justify-end gap-2">
-            <Button size="sm" variant="outline" @click="showCreateBox = false">取消</Button>
-            <Button size="sm" :disabled="creating" @click="handleCreateSubmit">
+            <Button size="sm" variant="outline" :disabled="creating" @click="cancelRequest">取消</Button>
+            <Button size="sm" :disabled="creating || loading || !!requestAccountWarning" @click="handleCreateSubmit">
               <Loader2 v-if="creating" class="mr-1 h-3.5 w-3.5 animate-spin" />
               提交请求
             </Button>
@@ -646,7 +756,7 @@ onMounted(loadAll)
                   <div class="font-medium text-[hsl(var(--foreground))]">
                     {{ item.title }}
                     <span v-if="item.year" class="ml-1 text-[11px] text-[hsl(var(--muted-foreground))]">({{ item.year }})</span>
-                    <span v-if="item.season" class="ml-1 rounded bg-[hsl(var(--muted))] px-1 py-0.5 text-[10px]">S{{ String(item.season).padStart(2, '0') }}</span>
+                    <span v-if="item.season != null" class="ml-1 rounded bg-[hsl(var(--muted))] px-1 py-0.5 text-[10px]">S{{ String(item.season).padStart(2, '0') }}</span>
                   </div>
                   <div class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
                     #{{ item.id }} · {{ item.media_type === 'movie' ? '电影' : '剧集' }}

@@ -2,6 +2,7 @@ export type OpenListConfig = {
   url?: string | null
   has_token: boolean
   fallback_mappings?: Record<string, string>
+  fallback_pro_licensed?: boolean
 }
 
 export type OpenListEscapeHatchTestIn = {

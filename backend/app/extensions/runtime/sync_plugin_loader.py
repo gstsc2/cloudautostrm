@@ -22,8 +22,14 @@ from app.services.custom_plugins import (
     resolve_plugin_class,
 )
 from app.services.plugin_triggers import extract_plugin_class_metadata
+from app.services.sync_plugin_legacy_migration import (
+    RETIRED_LEGACY_SYNC_PLUGINS as _RETIRED_LEGACY_SYNC_PLUGINS,
+    legacy_sync_migration_deferred,
+    migrate_retired_legacy_media_sync_plugins,
+)
 
 logger = logging.getLogger(__name__)
+_RESERVED_SYNC_NAMES = _RETIRED_LEGACY_SYNC_PLUGINS | {"openlist"}
 
 
 @dataclass(slots=True)
@@ -63,7 +69,7 @@ class SyncPluginLoader:
         if not self.plugins_dir.exists():
             return []
         for path in self.plugins_dir.iterdir():
-            if path.name.startswith("_"):
+            if path.name.startswith("_") or path.stem.strip().lower() in _RETIRED_LEGACY_SYNC_PLUGINS:
                 continue
             if path.suffix == ".py":
                 pairs.append((path.stem, "py"))
@@ -80,8 +86,9 @@ class SyncPluginLoader:
         return ordered
 
     def builtin_inventory(self) -> tuple[set[str], set[str]]:
-        modules: set[str] = set()
-        keys: set[str] = set()
+        # 预览、市场安装与直接上传共用同一份保留名清单。
+        modules = set(_RESERVED_SYNC_NAMES)
+        keys = set(_RESERVED_SYNC_NAMES)
         for module_name, _ in self._discover_module_names():
             modules.add(module_name)
             try:
@@ -113,6 +120,8 @@ class SyncPluginLoader:
             config_comments = self._extract_dict_comments(getattr(module, "__file__", None), "default_config")
             task_comments = self._extract_dict_comments(getattr(module, "__file__", None), "default_task_config")
             plugin_key = str(getattr(plugin_class, "plugin_name", None) or module_name)
+            if plugin_key.strip().lower() in _RETIRED_LEGACY_SYNC_PLUGINS:
+                continue
             seen_keys.add(plugin_key)
             version = getattr(plugin_class, "plugin_version", None)
             _trig, category, _dc = extract_plugin_class_metadata(
@@ -141,7 +150,8 @@ class SyncPluginLoader:
                 if path.name.startswith("_") or path.name.startswith("."):
                     continue
                 module_name = path.stem
-                if module_name in seen_modules:
+                # 保留旧名称，防止自定义文件接管原行及其凭据。
+                if module_name in seen_modules or module_name.strip().lower() in _RESERVED_SYNC_NAMES:
                     continue
                 try:
                     module = load_custom_plugin_module("sync", module_name, path)
@@ -151,8 +161,8 @@ class SyncPluginLoader:
                 plugin_class = resolve_plugin_class(module, module_name)
                 if plugin_class is None:
                     continue
-                plugin_key = str(getattr(plugin_class, "plugin_name", None) or module_name)
-                if plugin_key in seen_keys:
+                plugin_key = str(getattr(plugin_class, "plugin_name", None) or module_name).strip()
+                if plugin_key in seen_keys or plugin_key.lower() in _RESERVED_SYNC_NAMES:
                     continue
                 seen_modules.add(module_name)
                 seen_keys.add(plugin_key)
@@ -245,8 +255,13 @@ class SyncPluginLoader:
 
 
 def sync_sync_plugin_definitions(db: Session) -> list[SyncPluginDefinition]:
+    if legacy_sync_migration_deferred():
+        return []
     loader = SyncPluginLoader()
     descriptors = loader.discover()
+    migrate_retired_legacy_media_sync_plugins(db)
+    if legacy_sync_migration_deferred():
+        return []
     existing = {
         item.plugin_key: item
         for item in db.execute(select(SyncPluginDefinition)).scalars().all()
@@ -291,6 +306,8 @@ def sync_sync_plugin_definitions(db: Session) -> list[SyncPluginDefinition]:
                 definition.config.priority = order
 
     for key, definition in existing.items():
+        if key.strip().lower() in _RETIRED_LEGACY_SYNC_PLUGINS:
+            continue
         if key not in seen:
             if definition.source_type != CUSTOM_SOURCE_TYPE:
                 # D-5: 仓内已移除的内置旧同步插件自动清理残留数据库行

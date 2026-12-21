@@ -57,6 +57,80 @@ export interface SavepathCandidate {
   driveType: string | null
 }
 
+export type SavepathModeSource = 'manual' | 'user_pref' | 'smart_default'
+
+export interface EffectiveSavepathModeResult {
+  mode: SavepathRecommendMode
+  source: SavepathModeSource
+}
+
+/**
+ * Phase 5-2 追剧保存路径双策略优先级：本次手选 > 后端用户偏好 > 智能初值。
+ * 智能初值（未设过偏好时：开监控整理→默认转存、未开→默认直达）绝不写入持久化偏好。
+ */
+export function resolveEffectiveSavepathMode(params: {
+  manualChoice?: SavepathRecommendMode | null
+  userPref?: SavepathRecommendMode | null
+  hasActiveMonitorOrganize: boolean
+}): EffectiveSavepathModeResult {
+  if (params.manualChoice === 'transfer' || params.manualChoice === 'library') {
+    return { mode: params.manualChoice, source: 'manual' }
+  }
+  if (params.userPref === 'transfer' || params.userPref === 'library') {
+    return { mode: params.userPref, source: 'user_pref' }
+  }
+  return {
+    mode: params.hasActiveMonitorOrganize ? 'transfer' : 'library',
+    source: 'smart_default',
+  }
+}
+
+export interface DirectLibraryGateResult {
+  allowed: boolean
+  fallbackReason: string
+}
+
+/**
+ * 直达媒体库二次把关：TMDB 已匹配 + 分类规则命中 + 目标目录合法且落在受管媒体库根内。
+ */
+export function validateDirectLibraryCandidate(params: {
+  tmdbId?: number | string | null
+  tmdbDetail: any
+  categoryRuleTarget: string
+  libraryCandidate: SavepathCandidate | null
+}): DirectLibraryGateResult {
+  const numTmdb = Number(params.tmdbId ?? params.tmdbDetail?.id ?? 0)
+  const hasTmdb = Number.isFinite(numTmdb) && numTmdb > 0
+  if (!hasTmdb) {
+    return {
+      allowed: false,
+      fallbackReason: '当前链接尚未匹配 TMDB 影片信息，已自动回退到转存目录（您的「直达媒体库」偏好保持不变）',
+    }
+  }
+  if (!String(params.categoryRuleTarget || '').trim()) {
+    return {
+      allowed: false,
+      fallbackReason: '当前作品未命中分类规则，已自动回退到转存目录等待整理（您的「直达媒体库」偏好保持不变）',
+    }
+  }
+  const cand = params.libraryCandidate
+  const validDir = Boolean(
+    cand
+    && cand.path
+    && cand.managedRoot
+    && cand.managedRoot !== '/'
+    && !cand.path.includes('..')
+    && isPathWithinRoot(cand.path, cand.managedRoot),
+  )
+  if (!validDir) {
+    return {
+      allowed: false,
+      fallbackReason: '目标媒体库目录尚未就绪，已自动回退到转存目录（您的「直达媒体库」偏好保持不变）',
+    }
+  }
+  return { allowed: true, fallbackReason: '' }
+}
+
 export interface RecommendSavepathsInput {
   accounts: RecommendAccountLike[]
   accountChoice: string
@@ -64,11 +138,14 @@ export interface RecommendSavepathsInput {
   driveType: string | null
   mediaType: string
   taskname: string
+  tmdbId?: number | string | null
   tmdbDetail: any
+  appendFolderTmdbId?: boolean
   categoryRules: RecommendCategoryRules | null
   monitorSources: RecommendMonitorSourceLike[]
   organizeTasks: RecommendOrganizeTaskLike[]
   modePref: SavepathRecommendMode
+  enforceDirectGate?: boolean
 }
 
 export interface RecommendSavepathsResult {
@@ -77,6 +154,8 @@ export interface RecommendSavepathsResult {
   chosen: SavepathCandidate | null
   targetAccount: RecommendAccountLike | null
   nameSeg: string
+  directEligible?: boolean
+  directFallbackReason?: string
 }
 
 export function normalizeSavepath(value: string | null | undefined): string {
@@ -194,6 +273,15 @@ export function appendYearSuffix(name: string, year: number | null): string {
   if (!year || !Number.isFinite(year) || year < 1900 || year > 2100) return n
   if (/\(\d{4}\)\s*$/.test(n)) return n
   return `${n}(${year})`
+}
+
+export function appendTmdbIdSuffix(name: string, tmdbId?: number | string | null): string {
+  const n = String(name || '').trim()
+  if (!n) return ''
+  const rawId = String(tmdbId ?? '').trim()
+  if (!/^[1-9]\d*$/.test(rawId)) return n
+  if (/tmdb(?:_?id|-)/i.test(n)) return n
+  return `${n} [tmdbid=${rawId}]`
 }
 
 export function matchCategoryRuleTarget(
@@ -418,7 +506,9 @@ export function recommendDramaSavepaths(input: RecommendSavepathsInput): Recomme
   const titleFromTmdb = String(input.tmdbDetail?.name || input.tmdbDetail?.title || '').trim()
   const baseNameSeg = String(input.taskname || '').trim() || titleFromTmdb
   const year = yearFromTmdbDetail(mt, input.tmdbDetail)
-  const nameSeg = appendYearSuffix(baseNameSeg, year)
+  const baseWithYear = appendYearSuffix(baseNameSeg, year)
+  const effectiveTmdbId = input.tmdbId ?? input.tmdbDetail?.id
+  const nameSeg = input.appendFolderTmdbId ? appendTmdbIdSuffix(baseWithYear, effectiveTmdbId) : baseWithYear
 
   const targetAcc = resolveTargetAccountForRecommend({
     accounts: input.accounts,
@@ -429,7 +519,15 @@ export function recommendDramaSavepaths(input: RecommendSavepathsInput): Recomme
   const effectiveDt = String(input.driveType || targetAcc?.drive_type || '').trim().toLowerCase() || null
 
   if (!nameSeg) {
-    return { transfer: null, library: null, chosen: null, targetAccount: targetAcc, nameSeg: '' }
+    return {
+      transfer: null,
+      library: null,
+      chosen: null,
+      targetAccount: targetAcc,
+      nameSeg: '',
+      directEligible: false,
+      directFallbackReason: '',
+    }
   }
 
   const transferInfo = findDriveTransferRoot({
@@ -470,10 +568,25 @@ export function recommendDramaSavepaths(input: RecommendSavepathsInput): Recomme
       }
     : null
 
-  const chosen =
-    input.modePref === 'library'
-      ? (libraryCandidate || transferCandidate)
-      : (transferCandidate || libraryCandidate)
+  const directGate = validateDirectLibraryCandidate({
+    tmdbId: input.tmdbId,
+    tmdbDetail: input.tmdbDetail,
+    categoryRuleTarget: ruleTarget,
+    libraryCandidate,
+  })
+
+  let chosen: SavepathCandidate | null
+  let directFallbackReason = ''
+  if (input.modePref === 'library') {
+    if (input.enforceDirectGate && !directGate.allowed) {
+      chosen = transferCandidate || libraryCandidate
+      directFallbackReason = transferCandidate ? directGate.fallbackReason : ''
+    } else {
+      chosen = libraryCandidate || transferCandidate
+    }
+  } else {
+    chosen = transferCandidate || libraryCandidate
+  }
 
   return {
     transfer: transferCandidate,
@@ -481,13 +594,20 @@ export function recommendDramaSavepaths(input: RecommendSavepathsInput): Recomme
     chosen,
     targetAccount: targetAcc,
     nameSeg,
+    directEligible: directGate.allowed,
+    directFallbackReason,
   }
 }
 
-export function buildSavepathAutoMeta(candidate: SavepathCandidate | null, userCustomized = false): SavepathAutoMeta | null {
+export function buildSavepathAutoMeta(
+  candidate: SavepathCandidate | null,
+  userCustomized = false,
+  preferredMode?: SavepathRecommendMode,
+): (SavepathAutoMeta & { preferred_mode?: SavepathRecommendMode }) | null {
   if (!candidate) return null
   return {
     mode: candidate.mode,
+    preferred_mode: preferredMode || candidate.mode,
     drive_type: candidate.driveType,
     managed_root: candidate.managedRoot,
     relative_subpath: candidate.relativeSubpath,

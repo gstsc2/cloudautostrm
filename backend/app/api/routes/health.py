@@ -10,7 +10,7 @@ from typing import Any
 from urllib.parse import unquote
 import xml.etree.ElementTree as ET
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 import requests
 from sqlalchemy.orm import Session
 
@@ -61,6 +61,7 @@ def health(db: Session = Depends(get_db)):
     return {
         "status": "ok" if db_connected else "degraded",
         "db_connected": db_connected,
+        **health_probes_service.dataplane_readiness(db, db_connected=db_connected),
         "time": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "app": APP_BRAND,
         "version": APP_VERSION,
@@ -71,6 +72,16 @@ def health(db: Session = Depends(get_db)):
         "telegram_group_url": get_telegram_group_url(),
         "telegram_group_handle": get_telegram_group_handle(),
     }
+
+
+@router.get("/health/ready")
+def readiness(response: Response, db: Session = Depends(get_db)):
+    state = health(db)
+    ready = state["db_connected"] and state["dataplane_ready"] is not False
+    if not ready:
+        response.status_code = 503
+        state["status"] = "unavailable"
+    return {**state, "ready": ready}
 
 
 @router.get("/health/probes", dependencies=[Depends(require_permissions(TASK_READ))])

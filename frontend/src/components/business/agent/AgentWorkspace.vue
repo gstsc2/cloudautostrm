@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { renderAgentMarkdown } from './agentMarkdown'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
@@ -63,9 +64,10 @@ const { toast } = useToast()
 const { activeSessionId, consumePendingPrompt } = useAgentDrawer()
 
 const settings = ref<AgentSettings | null>(null)
-const tools = ref<AgentToolItem[]>([])
+const tools = ref<AgentToolItem[] | null>(null)
+const toolCount = computed(() => tools.value?.length ?? 35)
 const sessions = ref<AgentSessionSummary[]>([])
-const currentSessionId = ref<number | null>(activeSessionId.value)
+const currentSessionId = ref<number | null>(props.mode === 'drawer' ? activeSessionId.value : null)
 const messages = ref<AgentMessageItem[]>([])
 const approvals = ref<AgentApprovalItem[]>([])
 
@@ -75,6 +77,7 @@ const sending = ref(false)
 const decidingApprovalId = ref<number | null>(null)
 const inputText = ref('')
 const sidePanel = ref<'none' | 'settings' | 'tools'>('none')
+const settingsOpened = ref(false)
 
 // v2.41.3: 多模态图片上传 / 粘贴 / 拖拽 + 灯箱预览（最多 3 张，客户端适度压缩）
 const MAX_PENDING_IMAGES = 3
@@ -330,9 +333,9 @@ const turnMarkers = ref<Array<{ id: number; ratio: number; label: string; turnIn
 let scrollRafId: number | null = null
 
 function messageSnippet(msg: AgentMessageItem): string {
-  const roleLabel = msg.role === 'user' ? '我' : msg.role === 'tool' ? `工具(${msg.tool_name || 'tool'})` : 'AI'
+  const roleLabel = msg.role === 'user' ? '我' : msg.role === 'tool' ? toolLabel(msg.tool_name) : 'AI'
   const raw = String(msg.content || '').replace(/\s+/g, ' ').trim()
-  const preview = raw ? (raw.length > 34 ? `${raw.slice(0, 34)}…` : raw) : (msg.tool_calls?.length ? `调用 ${msg.tool_calls.map(t => t.function.name).join(', ')}` : '空消息')
+  const preview = raw ? (raw.length > 34 ? `${raw.slice(0, 34)}…` : raw) : (msg.tool_calls?.length ? `调用 ${msg.tool_calls.map(t => toolLabel(t.function.name)).join('、')}` : '空消息')
   return `${roleLabel}：${preview}`
 }
 
@@ -505,7 +508,7 @@ const decidedApprovals = computed(() => approvals.value.filter((a) => a.status !
 
 const groupedTools = computed(() => {
   const map = new Map<string, { category: string; label: string; items: AgentToolItem[] }>()
-  for (const t of tools.value) {
+  for (const t of tools.value ?? []) {
     if (!map.has(t.category)) {
       map.set(t.category, { category: t.category, label: t.category_label, items: [] })
     }
@@ -567,6 +570,34 @@ async function restoreSessionScroll(sessionId: number | null) {
   window.requestAnimationFrame(() => apply())
 }
 
+const toolLabels = new Map([
+  ['get_system_overview', '查看系统概览'],
+  ['run_system_selfcheck', '执行系统自检'],
+  ['check_strm_and_emby_health', '检查 STRM 与媒体库健康'],
+  ['query_operation_logs', '查询运行日志'],
+  ['scrape_strm_nfo', '刮削 NFO 元数据'],
+  ['list_migrate_jobs', '查看迁移任务'],
+  ['list_drive_accounts', '查看网盘账号'],
+  ['list_tasks', '查看任务'],
+  ['run_task', '运行任务'],
+  ['search_resources', '搜索资源'],
+])
+
+function toolLabel(name?: string | null) {
+  const known = toolLabels.get(name || '')
+  if (known) return known
+  const label = tools.value?.find(tool => tool.name === name)?.label
+  return label && /\p{Script=Han}/u.test(label) ? label : '助手操作'
+}
+
+function sessionTime(session: AgentSessionSummary) {
+  return parseServerDate(session.updated_at)?.getTime() ?? parseServerDate(session.created_at)?.getTime() ?? 0
+}
+
+function putSessionFirst(session: AgentSessionSummary) {
+  sessions.value = [session, ...sessions.value.filter(item => item.id !== session.id)]
+}
+
 async function loadBootstrap() {
   loadingSessions.value = true
   try {
@@ -576,8 +607,8 @@ async function loadBootstrap() {
       fetchAgentSessions(40),
     ])
     settings.value = cfg
-    tools.value = toolResp.items || []
-    sessions.value = sessResp.items || []
+    tools.value = toolResp.items ?? null
+    sessions.value = [...(sessResp.items || [])].sort((a, b) => sessionTime(b) - sessionTime(a) || b.id - a.id)
     if (!cfg.available) {
       sidePanel.value = 'settings'
     }
@@ -704,17 +735,40 @@ async function handleSend(overrideText?: string) {
     messages.value = resp.messages || []
     approvals.value = resp.approvals || []
     // 更新左侧会话标题与待审批计数
-    const idx = sessions.value.findIndex((s) => s.id === resp.session.id)
-    if (idx >= 0) sessions.value.splice(idx, 1, resp.session)
-    else sessions.value = [resp.session, ...sessions.value]
+    putSessionFirst(resp.session)
     await scrollToBottom()
   } catch (err) {
-    toast.error(extractErrorMessage(err, '发送消息失败'))
+    const isNetworkDrop = !(err as { response?: unknown })?.response
+    if (isNetworkDrop) {
+      // http.ts 拦截器已弹出带排障摘要的网络异常提示，不再重复弹第二个红框；
+      // iOS Safari 切屏/锁屏常会中断长 POST，后台往往已保存回复，延迟自动同步一次。
+      const sidToSync = currentSessionId.value
+      clearNetworkSyncTimer()
+      if (sidToSync) {
+        networkSyncTimer = window.setTimeout(() => {
+          networkSyncTimer = null
+          if (currentSessionId.value === sidToSync && !sending.value) {
+            void selectSession(sidToSync)
+          }
+        }, 4000)
+      }
+    } else {
+      toast.error(extractErrorMessage(err, '发送消息失败'))
+    }
     if (currentSessionId.value) {
       await selectSession(currentSessionId.value)
     }
   } finally {
     sending.value = false
+  }
+}
+
+let networkSyncTimer: number | null = null
+
+function clearNetworkSyncTimer() {
+  if (networkSyncTimer !== null) {
+    window.clearTimeout(networkSyncTimer)
+    networkSyncTimer = null
   }
 }
 
@@ -725,8 +779,7 @@ async function handleApprove(ap: AgentApprovalItem) {
     const resp = await approveAgentAction(ap.id)
     messages.value = resp.messages || []
     approvals.value = resp.approvals || []
-    const idx = sessions.value.findIndex((s) => s.id === resp.session.id)
-    if (idx >= 0) sessions.value.splice(idx, 1, resp.session)
+    putSessionFirst(resp.session)
     toast.success(`已执行：${ap.title}`)
     await scrollToBottom()
   } catch (err) {
@@ -743,8 +796,7 @@ async function handleReject(ap: AgentApprovalItem) {
     const resp = await rejectAgentAction(ap.id, '用户手动拒绝执行')
     messages.value = resp.messages || []
     approvals.value = resp.approvals || []
-    const idx = sessions.value.findIndex((s) => s.id === resp.session.id)
-    if (idx >= 0) sessions.value.splice(idx, 1, resp.session)
+    putSessionFirst(resp.session)
     toast.success(`已取消：${ap.title}`)
     await scrollToBottom()
   } catch (err) {
@@ -776,6 +828,7 @@ watch(
 )
 
 watch(sidePanel, (nextVal, prevVal) => {
+  if (nextVal === 'settings') settingsOpened.value = true
   if (prevVal === 'none' && nextVal !== 'none') {
     saveScrollPosition(currentSessionId.value)
   } else if (prevVal !== 'none' && nextVal === 'none') {
@@ -801,6 +854,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  clearNetworkSyncTimer()
   window.removeEventListener('resize', onWindowResize)
   if (scrollRafId !== null) {
     window.cancelAnimationFrame(scrollRafId)
@@ -933,7 +987,7 @@ onBeforeUnmount(() => {
             @click="sidePanel = sidePanel === 'tools' ? 'none' : 'tools'"
           >
             <Wrench :size="13" class="mr-1" />
-            能力 ({{ tools.length }})
+            能力 ({{ toolCount }})
           </Button>
           <Button
             size="sm"
@@ -968,22 +1022,22 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- 切换面板：API 设置 -->
-      <div v-if="sidePanel === 'settings'" class="flex-1 overflow-y-auto p-4">
+      <div v-if="settingsOpened" v-show="sidePanel === 'settings'" class="flex-1 overflow-y-auto p-4">
         <div class="mx-auto max-w-2xl">
           <div class="mb-3 flex items-center justify-between">
             <h3 class="text-sm font-semibold">AI 智能体 API 与安全分级配置</h3>
             <Button size="sm" variant="ghost" @click="sidePanel = 'none'">返回对话</Button>
           </div>
-          <AgentSettingsPanel @saved="handleSettingsSaved" />
+          <AgentSettingsPanel :tool-count="toolCount" :guard-page-leave="props.mode === 'page'" @saved="handleSettingsSaved" />
         </div>
       </div>
 
-      <!-- 切换面板：24 项能力清单 -->
-      <div v-else-if="sidePanel === 'tools'" class="flex-1 overflow-y-auto p-4">
+      <!-- 能力清单 -->
+      <div v-if="sidePanel === 'tools'" class="flex-1 overflow-y-auto p-4">
         <div class="mx-auto max-w-3xl space-y-4">
           <div class="flex items-center justify-between">
             <div>
-              <h3 class="text-sm font-semibold">已挂载项目工具能力（{{ tools.length }} 项）</h3>
+              <h3 class="text-sm font-semibold">可用操作（{{ toolCount }} 项）</h3>
               <p class="text-xs text-[hsl(var(--muted-foreground))]">对话中直接用自然语言描述需求，智能体会自动组合调用以下真实系统能力。</p>
             </div>
             <Button size="sm" variant="ghost" @click="sidePanel = 'none'">返回对话</Button>
@@ -997,13 +1051,12 @@ onBeforeUnmount(() => {
                 class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background)/0.65)] p-3"
               >
                 <div class="flex items-center justify-between gap-2">
-                  <span class="text-xs font-semibold text-[hsl(var(--foreground))]">{{ tool.label }}</span>
+                  <span class="text-xs font-semibold text-[hsl(var(--foreground))]">{{ toolLabel(tool.name) }}</span>
                   <span class="rounded-full border px-1.5 py-0.5 text-[10px]" :class="riskBadgeClass(tool.default_risk)">
                     {{ riskBadgeText(tool.default_risk) }}
                   </span>
                 </div>
                 <p class="mt-1 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">{{ tool.description }}</p>
-                <div class="mt-1.5 font-mono text-[10px] text-[hsl(var(--muted-foreground)/0.75)]">{{ tool.name }}</div>
               </div>
             </div>
           </div>
@@ -1011,7 +1064,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- 对话内容流 + 右侧可上下拖动快速定位导航条 -->
-      <template v-else>
+      <template v-else-if="sidePanel === 'none'">
         <div class="relative flex min-h-0 flex-1 overflow-hidden">
           <div
             ref="chatScrollRef"
@@ -1101,7 +1154,7 @@ onBeforeUnmount(() => {
                       <ChevronDown v-if="expandedTools[msg.id]" :size="13" class="shrink-0" />
                       <ChevronRight v-else :size="13" class="shrink-0" />
                       <Wrench :size="13" class="shrink-0 text-[var(--apple-gold)]" />
-                      <span class="truncate font-mono font-medium">{{ msg.tool_name || 'tool' }}</span>
+                      <span class="truncate font-mono font-medium">{{ toolLabel(msg.tool_name) }}</span>
                       <CheckCircle2 v-if="msg.meta?.ok !== false" :size="13" class="shrink-0 text-emerald-500" />
                       <XCircle v-else :size="13" class="shrink-0 text-rose-500" />
                     </div>
@@ -1118,8 +1171,16 @@ onBeforeUnmount(() => {
 
               <!-- 助手消息 -->
               <div v-else class="flex justify-start">
-                <div class="max-w-[90%] space-y-1.5 rounded-2xl rounded-tl-sm border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background)/0.85)] px-3.5 py-2.5 text-xs leading-relaxed text-[hsl(var(--foreground))] shadow-xs">
-                  <div v-if="msg.content" class="whitespace-pre-wrap break-words">{{ msg.content }}</div>
+                <div class="min-w-0 max-w-[90%] space-y-1.5 rounded-2xl rounded-tl-sm border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background)/0.85)] px-3.5 py-2.5 text-xs leading-relaxed text-[hsl(var(--foreground))] shadow-xs">
+                  <div
+                    v-if="msg.content"
+                    class="space-y-2 break-words leading-6 [&_h1]:text-lg [&_h2]:text-base [&_h3]:text-sm
+                      [&_h1]:font-semibold [&_h2]:font-semibold [&_h3]:font-semibold [&_hr]:border-border
+                      [&_ul]:list-disc [&_ol]:list-decimal [&_ul]:pl-5 [&_ol]:pl-5
+                      [&_code]:rounded [&_code]:bg-muted [&_code]:px-1 [&_pre]:overflow-x-auto [&_pre]:rounded-lg [&_pre]:bg-muted [&_pre]:p-3 [&_pre_code]:p-0
+                      [&_table]:w-full [&_table]:text-left [&_th]:bg-muted [&_th]:border [&_td]:border [&_th]:border-border [&_td]:border-border [&_th]:px-2 [&_td]:px-2"
+                    v-html="renderAgentMarkdown(msg.content)"
+                  />
                   <div v-if="msg.tool_calls && msg.tool_calls.length" class="flex flex-wrap gap-1.5 pt-0.5">
                     <span
                       v-for="tc in msg.tool_calls"
@@ -1127,7 +1188,7 @@ onBeforeUnmount(() => {
                       class="inline-flex items-center gap-1 rounded-md bg-[var(--apple-gold-soft)] px-2 py-0.5 font-mono text-[10px] text-[var(--apple-gold)]"
                     >
                       <Wrench :size="10" />
-                      调用 {{ tc.function.name }}
+                      调用 {{ toolLabel(tc.function.name) }}
                     </span>
                   </div>
                   <div v-if="msg.meta?.model || msg.created_at" class="flex items-center gap-2 pt-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
@@ -1278,7 +1339,7 @@ onBeforeUnmount(() => {
                 </div>
                 <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">{{ ap.summary }}</p>
                 <div class="mt-1.5 rounded-lg bg-[hsl(var(--muted)/0.5)] px-2 py-1 font-mono text-[10px] text-[hsl(var(--muted-foreground))] break-all">
-                  {{ ap.tool_name }}({{ JSON.stringify(ap.arguments) }})
+                  {{ toolLabel(ap.tool_name) }}({{ JSON.stringify(ap.arguments) }})
                 </div>
               </div>
               <div class="flex shrink-0 items-center gap-1.5">

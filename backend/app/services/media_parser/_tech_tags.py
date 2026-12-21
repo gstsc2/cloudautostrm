@@ -6,9 +6,9 @@ from dataclasses import dataclass
 import re
 
 _RE_RES_8K = re.compile(r"(?<![A-Za-z0-9])(?:4320p|8k)(?![A-Za-z0-9])", re.I)
-_RE_RES_4K = re.compile(r"(?<![A-Za-z0-9])(?:2160p|4k|uhd)(?![A-Za-z0-9])", re.I)
-_RE_RES_1080 = re.compile(r"(?<![A-Za-z0-9])1080[pi](?![A-Za-z0-9])", re.I)
-_RE_RES_720 = re.compile(r"(?<![A-Za-z0-9])720[pi](?![A-Za-z0-9])", re.I)
+_RE_RES_4K = re.compile(r"(?<![A-Za-z0-9])(?:2160p|4k|uhd|3840\s*[x×]\s*2160)(?![A-Za-z0-9])", re.I)
+_RE_RES_1080 = re.compile(r"(?<![A-Za-z0-9])(?:1080[pi]|1920\s*[x×]\s*1080)(?![A-Za-z0-9])", re.I)
+_RE_RES_720 = re.compile(r"(?<![A-Za-z0-9])(?:720[pi]|1280\s*[x×]\s*720)(?![A-Za-z0-9])", re.I)
 _RE_RES_576 = re.compile(r"(?<![A-Za-z0-9])576[pi](?![A-Za-z0-9])", re.I)
 _RE_RES_480 = re.compile(r"(?<![A-Za-z0-9])480[pi](?![A-Za-z0-9])", re.I)
 

@@ -132,6 +132,10 @@ def post_admin(request: Request, response: Response, payload: SetupAdminIn, db: 
     )
     db.commit()
     _cleanup_auto_setup_token()
+    from app.services import core_client
+
+    core_client.invalidate_local_routing_policy_cache()
+    core_client.push_runtime_snapshot_best_effort(db=db)
 
     return LoginOut(
         access_token=access_token,

@@ -44,6 +44,7 @@ def load_tmdb_config(item: TMDBSetting) -> dict[str, Any]:
     movie_tpl = str(raw.get("guessit_tmdb_movie_rename_template") or "").strip() or DEFAULT_GUESSIT_TMDB_MOVIE_RENAME_TEMPLATE
     return {
         "has_api_key": bool(api_key),
+        "append_folder_tmdb_id": raw.get("append_folder_tmdb_id") is True,
         "language": str(raw.get("language") or "zh-CN"),
         "poster_language": str(raw.get("poster_language") or "zh-CN"),
         "disable_guessit_tmdb_fallback_rename": disable_guessit,
@@ -60,6 +61,7 @@ def get_tmdb_runtime_config(item: TMDBSetting) -> dict[str, Any]:
     movie_tpl = str(raw.get("guessit_tmdb_movie_rename_template") or "").strip() or DEFAULT_GUESSIT_TMDB_MOVIE_RENAME_TEMPLATE
     return {
         "api_key": api_key,
+        "append_folder_tmdb_id": raw.get("append_folder_tmdb_id") is True,
         "language": str(raw.get("language") or "zh-CN"),
         "poster_language": str(raw.get("poster_language") or "zh-CN"),
         "disable_guessit_tmdb_fallback_rename": disable_guessit,
@@ -74,6 +76,9 @@ def update_tmdb_setting(db: Session, *, payload: dict[str, Any] | None = None) -
         return item
 
     raw = _load_json(item.config_json)
+
+    if isinstance(payload.get("append_folder_tmdb_id"), bool):
+        raw["append_folder_tmdb_id"] = payload["append_folder_tmdb_id"]
 
     if "language" in payload and payload.get("language") is not None:
         raw["language"] = str(payload.get("language") or "").strip() or "zh-CN"
@@ -105,6 +110,9 @@ def update_tmdb_setting(db: Session, *, payload: dict[str, Any] | None = None) -
 
     item.config_json = json.dumps(raw, ensure_ascii=False)
     db.flush()
+    from app.services.outbound_probe_coordinator import outbound_probe_coordinator
+
+    outbound_probe_coordinator.reset_source("tmdb")
     return item
 
 
@@ -143,6 +151,10 @@ def test_tmdb_connectivity(*, api_key: str | None = None, timeout: float | None 
 
     client = TMDBClient(api_key=effective_key)
     ok, latency_ms, msg = client.probe_connectivity(timeout=timeout)
+    if ok and source == "saved":
+        from app.services.outbound_probe_coordinator import outbound_probe_coordinator
+
+        outbound_probe_coordinator.reset_source("tmdb")
     return {
         "ok": bool(ok),
         "latency_ms": max(0, int(latency_ms or 0)),

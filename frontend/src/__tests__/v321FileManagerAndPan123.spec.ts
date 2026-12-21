@@ -21,13 +21,13 @@ describe('v3.2.1 FileManager source switch & 123pan ephemeral play guardrails', 
     expect(body).toContain('activeWrites.value = []')
   })
 
-  it('exposes pan123_ephemeral_play_mode selector cleanly in Dl302QuarkPanel', () => {
+  it('keeps 123pan 50006 self-heal automatic without exposing technical jargon cards in Dl302QuarkPanel', () => {
     const panelSrc = fs.readFileSync(
       path.join(ROOT, 'components', 'business', 'settings', 'dl302', 'Dl302QuarkPanel.vue'),
       'utf-8',
     )
-    expect(panelSrc).toContain('pan123_ephemeral_play_mode')
-    expect(panelSrc).toContain('auto_on_50006')
-    expect(panelSrc).toContain('always')
+    expect(panelSrc).toContain('PAN123_TRANSPORT_OPTIONS')
+    expect(panelSrc).not.toContain('123 播放防 50006 临时副本策略')
+    expect(panelSrc).not.toContain('始终使用临时副本')
   })
 })

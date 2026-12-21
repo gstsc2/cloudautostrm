@@ -1,10 +1,14 @@
 <script setup lang="ts">
+import { useModalLeaveGuard } from '@/lib/useModalLeaveGuard'
+import { getDriveBuiltinPolicyInfo } from './dl302/dl302Guides'
 import BaseModal from '@/components/ui/BaseModal.vue'
+import SubPlayerBindingHint from './SubPlayerBindingHint.vue'
 import OpenListDriveForm from '@/components/business/settings/OpenListDriveForm.vue'
 import { computed, watch, reactive, ref, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import { Eye, EyeOff, X, BookOpen, RefreshCw, QrCode, CheckCircle2, Search, ArrowLeft, Smartphone, FolderOpen, Folder, FolderPlus, ChevronRight, ChevronDown, Loader2, Sparkles } from 'lucide-vue-next'
 import { browseStorageDir, fetchStorageSources, mkdirInStorage } from '@/api/organizeHub'
 import type { StorageEntryItem } from '@/types/organizeHub'
@@ -26,11 +30,14 @@ import SecondDriveIntentWizard, {
   type SecondDriveIntentChoice,
   type SecondDriveIntentKind,
 } from './SecondDriveIntentWizard.vue'
+import { useLicensePolicy } from '@/composables/useLicensePolicy'
 import { useToast } from '@/composables/useToast'
 import {
   buildNewDriveAccountConfig,
   CLOUD115_CLIENT_OPTIONS,
   extractErrorMessage,
+  isCompliantManualAuthDrive,
+  isVerificationRequiredStatus,
   parseAuthChallenge,
   qrcodeGuideText,
   supportsDualWebTvQrcode,
@@ -39,6 +46,7 @@ import {
   supportsSmsLoginAuth,
   supportsTvQrcodeAuth,
 } from '@/lib/driveAuth'
+import { resolveQrcodeImageSrc } from '@/lib/qrcodeSvg'
 import type {
   Cloud189FamilyItem,
   Cloud189StorageSpace,
@@ -110,11 +118,40 @@ function clearBusinessAndScanPathsForCasBackup(): boolean {
   return hadAny
 }
 
-function selectAccountRole(nextRole: DriveAccountRole) {
+type UiAccountRole = 'primary' | 'sub_player' | 'cas_backup'
+
+function normalizeMasterIdList(rawIds: unknown, rawSingle?: unknown): number[] {
+  const out: number[] = []
+  const seen = new Set<number>()
+  const push = (v: unknown) => {
+    const n = Math.round(Number(v))
+    if (Number.isFinite(n) && n > 0 && !seen.has(n)) {
+      seen.add(n)
+      out.push(n)
+    }
+  }
+  if (Array.isArray(rawIds)) {
+    for (const item of rawIds) push(item)
+  }
+  push(rawSingle)
+  return out
+}
+
+function selectAccountRole(nextRole: DriveAccountRole | UiAccountRole) {
   const prevRole = state.account_role
-  state.account_role = nextRole
-  if (nextRole === 'cas_backup') {
+  const origRole = String(props.editAccount?.account_role || props.editAccount?.config?.account_role || 'standalone')
+    .trim()
+    .toLowerCase()
+  const resolvedRole: DriveAccountRole =
+    nextRole === 'primary'
+      ? isEditing.value && origRole === 'master'
+        ? 'master'
+        : 'standalone'
+      : nextRole
+  state.account_role = resolvedRole
+  if (resolvedRole === 'cas_backup') {
     state.master_account_id = ''
+    state.master_account_ids = []
     promoteMasterAccountId.value = null
     switchedFromCasBackup.value = false
     const cleared = clearBusinessAndScanPathsForCasBackup()
@@ -125,15 +162,37 @@ function selectAccountRole(nextRole: DriveAccountRole) {
     return
   }
   casAutoClearedDirs.value = false
-  if (prevRole === 'cas_backup' && (nextRole === 'standalone' || nextRole === 'master')) {
+  if (resolvedRole === 'sub_player') {
+    if (state.master_account_ids.length === 0) {
+      const enabledCands = sameDriveMasterCandidates.value.filter((a) => Boolean(a.enabled))
+      if (enabledCands.length === 1) {
+        state.master_account_ids = [enabledCands[0].id]
+        state.master_account_id = String(enabledCands[0].id)
+      }
+    }
+    return
+  }
+  if (prevRole === 'cas_backup' && (resolvedRole === 'standalone' || resolvedRole === 'master')) {
     switchedFromCasBackup.value = true
   }
+}
+
+function toggleSubMasterBinding(masterId: number) {
+  const idx = state.master_account_ids.indexOf(masterId)
+  if (idx >= 0) {
+    state.master_account_ids.splice(idx, 1)
+  } else {
+    state.master_account_ids.push(masterId)
+  }
+  state.master_account_id = state.master_account_ids[0] ? String(state.master_account_ids[0]) : ''
+  promoteMasterAccountId.value = null
 }
 
 function handleSelectSecondDriveIntent(choice: SecondDriveIntentChoice) {
   secondDriveIntent.value = choice.kind
   if (choice.kind === 'same_sub_player' && choice.promoteMasterAccountId) {
     selectAccountRole('sub_player')
+    state.master_account_ids = [choice.promoteMasterAccountId]
     state.master_account_id = String(choice.promoteMasterAccountId)
     promoteMasterAccountId.value = choice.promoteMasterAccountId
     if (String(state.drive_type || '').toLowerCase() === 'cloud189') {
@@ -147,8 +206,9 @@ function handleSelectSecondDriveIntent(choice: SecondDriveIntentChoice) {
   } else if (choice.kind === 'cross_cas_backup') {
     selectAccountRole('cas_backup')
   } else {
-    selectAccountRole('standalone')
+    selectAccountRole('primary')
     state.master_account_id = ''
+    state.master_account_ids = []
     promoteMasterAccountId.value = null
   }
 }
@@ -166,6 +226,7 @@ const state = reactive({
   account_group: '',
   account_role: 'standalone' as DriveAccountRole,
   master_account_id: '' as string | number,
+  master_account_ids: [] as number[],
   master_playback_policy: 'master_fallback_only' as MasterPlaybackPolicy,
   offload_mode: 'auto' as OffloadMode,
   replica_cache_dir: '/_cloudautostrm_play_cache',
@@ -191,10 +252,7 @@ watch(
 )
 const renameRefsHint = ref('')
 const driveScanProfiles = ref<Record<string, DriveScanProfileItem>>({})
-const activeDriveScanProfile = computed<DriveScanProfileItem | null>(() => {
-  const key = String(state.drive_type || '').trim().toLowerCase()
-  return driveScanProfiles.value[key] || null
-})
+const builtinPolicy = computed(() => getDriveBuiltinPolicyInfo(state.drive_type, undefined, driveScanProfiles.value[state.drive_type]))
 let scanProfilesLoaded = false
 async function ensureScanProfilesLoaded() {
   if (scanProfilesLoaded) return
@@ -278,6 +336,7 @@ const NON_CONNECTION_CONFIG_KEYS = new Set([
   'static_lsdir_cache_path',
   'strm_scan_path',
   'strm_output_subdir',
+  'strm_preserve_scan_root',
   '302_path',
   'dl2_weight',
   'dl2_max_qps',
@@ -571,13 +630,13 @@ function pickDrive(code: string) {
     state.name = generated
     autoGeneratedAccountName.value = generated
   }
-  manualCredentialsOpen.value = !supportsQrcodeAuth(code) && !supportsSmsLoginAuth(code)
+  manualCredentialsOpen.value = (!supportsQrcodeAuth(code) && !supportsSmsLoginAuth(code)) || isCompliantManualAuthDrive(code)
   advancedOptionsOpen.value = false
   weightGuideOpen.value = false
   geekTuningOpen.value = false
   state.step = 'config'
   initialFormSnapshot.value = buildFormSnapshot()
-  if (supportsQrcodeAuth(code)) {
+  if (supportsQrcodeAuth(code) && !isCompliantManualAuthDrive(code)) {
     void startInlineQr()
   }
 }
@@ -609,22 +668,29 @@ async function checkRenameRefs() {
 const revealedSecretFields = ref<Record<string, boolean>>({})
 
 const isEditing = computed(() => Boolean(props.editAccount?.id))
+const { status: licenseStatus, isPro } = useLicensePolicy()
+const existingDriveTypes = computed(() =>
+  new Set((props.accounts || []).map((a) => String(a.drive_type || '').trim().toLowerCase())),
+)
+function isStandardDuplicateDrive(code: string): boolean {
+  const drive = String(code || '').trim().toLowerCase()
+  return !isEditing.value && licenseStatus.value !== null && !isPro.value &&
+    Boolean(drive) && drive !== 'openlist' && existingDriveTypes.value.has(drive)
+}
+const standardDriveLimitBlocked = computed(() => isStandardDuplicateDrive(state.drive_type))
 const currentDriveType = computed(() => props.driveTypes.find((item) => item.code === state.drive_type) || null)
 const currentDriveFields = computed<ConfigFieldItem[]>(() => currentDriveType.value?.config_fields || [])
 const isTvCredentialDrive = computed(() => supportsTvQrcodeAuth(state.drive_type))
 const isDualWebTvQrDrive = computed(() => supportsDualWebTvQrcode(state.drive_type))
+const isCompliantGuideDrive = computed(() => isCompliantManualAuthDrive(state.drive_type))
 const canInlineQrcode = computed(() => supportsQrcodeAuth(state.drive_type))
 const canInlineSms = computed(() => supportsSmsLoginAuth(state.drive_type))
 const hasClientTypeSelect = computed(() => supportsQrcodeClientType(state.drive_type))
 const qrChannel = ref<'web' | 'tv'>('web')
 const credentialsSectionOpen = ref(true)
-const isMasterStorageOnly = computed(
-  () => state.account_role === 'master' && state.master_playback_policy === 'master_storage_only',
-)
 const { toast } = useToast()
 const router = useRouter()
 function goStrmOrphanReconcile() {
-  emit('close')
   router?.push({ path: '/settings', query: { section: 'dl302' } })
 }
 
@@ -916,13 +982,26 @@ async function pollInlineQrOnce(gen = qrPollGeneration) {
           ? 'TV 扫码成功！已自动回填 TV 刷新令牌并保留原有网页 Cookie'
           : state.drive_type === 'quark'
             ? '已获取夸克网页 Cookie，保存后即可直接开始整理与 302/STRM'
-            : isTvCredentialDrive.value
-              ? 'TV 扫码成功，凭据已填入表单（如需目录整理/302 请补充网页 Cookie）'
-              : '扫码成功，登录凭据已自动填入表单',
+            : state.drive_type === 'baidu'
+              ? '百度网盘扫码成功，已自动填入完整 Cookie（BDUSS 与 STOKEN）'
+              : state.drive_type === 'xunlei'
+                ? '迅雷扫码登录成功，已自动填入刷新令牌与设备信息'
+                : isTvCredentialDrive.value
+                  ? 'TV 扫码成功，凭据已填入表单（如需目录整理/302 请补充网页 Cookie）'
+                  : '扫码成功，登录凭据已自动填入表单',
       )
       return
     }
     const upperStatus = String(res.status || '').toUpperCase()
+    if (isVerificationRequiredStatus(upperStatus)) {
+      stopInlineQrPoll()
+      qrState.imageSrc = ''
+      qrState.remainingSeconds = null
+      qrState.status = 'VERIFICATION_REQUIRED'
+      manualCredentialsOpen.value = true
+      nextDelay = null
+      return
+    }
     if (upperStatus === 'EXPIRED' || upperStatus === 'CANCELED') {
       stopInlineQrPoll()
       nextDelay = null
@@ -981,11 +1060,20 @@ async function startInlineQr(overrideChannel?: 'web' | 'tv') {
       config: cloneConfig(state.configData),
     })
     if (gen !== qrPollGeneration) return
+    const nextStatus = String(res.payload?.status || 'NEW')
     qrState.sessionId = String(res.session_id || '')
-    qrState.imageSrc = String(res.payload?.qrcode_image || res.payload?.qrcode_url || '')
-    qrState.status = String(res.payload?.status || 'NEW')
+    qrState.status = nextStatus
     qrState.message = String(res.payload?.message || '等待扫码')
     qrState.retryDelay = 0
+    if (isVerificationRequiredStatus(nextStatus)) {
+      stopInlineQrPoll()
+      qrState.imageSrc = ''
+      qrState.remainingSeconds = null
+      manualCredentialsOpen.value = true
+      return
+    }
+    const rawQr = String(res.payload?.qrcode_image || res.payload?.qrcode_url || '')
+    qrState.imageSrc = resolveQrcodeImageSrc(rawQr)
     startInlineQrCountdown(res.payload)
     // D-32: 串行轮询（上一次返回后再排 2s 后的下一次，同源并发恒为 1）
     scheduleInlineQrPoll(2000, gen)
@@ -1010,6 +1098,17 @@ const PATH_FIELD_KEYS = new Set([
   '302_path',
 ])
 const MULTI_ROOT_PATH_KEYS = new Set(['lsdir_cache_path', 'strm_scan_path'])
+const CREDENTIAL_FIELD_KEYS = new Set([
+  'cookie',
+  'ssoncookie',
+  'refresh_token',
+  'access_token',
+  'open_access_token',
+  'open_refresh_token',
+  'authorization',
+  'token',
+  'password',
+])
 function isPathField(key: string): boolean {
   return PATH_FIELD_KEYS.has(String(key || '').trim())
 }
@@ -1046,6 +1145,19 @@ const weightGuideOpen = ref(false)
 const geekTuningOpen = ref(false)
 const dirtyConfirmOpen = ref(false)
 const initialFormSnapshot = ref('')
+let savedOffloadMode: OffloadMode | undefined
+
+function displayOffloadMode(mode?: OffloadMode): OffloadMode {
+  return mode === 'mirror_only' ? 'existing_only' : mode ?? 'auto'
+}
+
+function readOffloadMode(configValue: unknown, summary?: OffloadMode): OffloadMode | undefined {
+  const raw = String(configValue ?? '').trim().toLowerCase()
+  if (raw === 'mirror_only' || raw === 'existing_only') return raw
+  if (summary === 'existing_only' || summary === 'mirror_only') return summary
+  if (raw === 'post_ingest_mirror' || raw === 'jit' || raw === 'auto') return raw
+  return summary
+}
 
 function buildFormSnapshot(): string {
   return JSON.stringify({
@@ -1061,6 +1173,7 @@ function buildFormSnapshot(): string {
     account_group: String(state.account_group || '').trim(),
     account_role: state.account_role,
     master_account_id: String(state.master_account_id ?? '').trim(),
+    master_account_ids: [...state.master_account_ids].sort((a, b) => a - b),
     master_playback_policy: state.master_playback_policy,
     offload_mode: state.offload_mode,
     replica_cache_dir: String(state.replica_cache_dir || '').trim(),
@@ -1081,29 +1194,6 @@ const isDirty = computed(() => {
   if (!isEditing.value && state.step === 'pick') return false
   return Boolean(initialFormSnapshot.value) && buildFormSnapshot() !== initialFormSnapshot.value
 })
-
-const hasCustomGeekTuning = computed(
-  () =>
-    String(state.dl2_max_qps ?? '').trim() !== '' ||
-    String(state.dl2_daily_redirect_limit ?? '').trim() !== '' ||
-    String(state.account_group || '').trim() !== '' ||
-    String(state.proxy_url || '').trim() !== '' ||
-    Boolean(state.existing_proxy_masked) ||
-    String(state.scan_rps ?? '').trim() !== '' ||
-    String(state.scan_concurrency ?? '').trim() !== '',
-)
-
-const hasCustomAdvancedOptions = computed(
-  () =>
-    Number(state.priority) !== 100 ||
-    Number(state.dl2_weight) !== 100 ||
-    hasCustomGeekTuning.value ||
-    state.account_role !== 'standalone' ||
-    state.storage_space === 'family' ||
-    Number(state.capacity_warning_threshold) !== 85 ||
-    state.enabled === false ||
-    state.is_default === true,
-)
 
 const CLOUD115_ACCEL_FIELD_KEYS = new Set([
   'life_delta_enabled',
@@ -1269,7 +1359,8 @@ const hasCustomAdvancedPaths = computed(() =>
       normalizeDisplayPath(state.configData['302_path']) ||
       normalizeDisplayPath(state.configData.static_lsdir_cache_path) ||
       normalizeDisplayPath(state.configData.strm_scan_path) ||
-      String(state.configData.strm_output_subdir || '').trim(),
+      String(state.configData.strm_output_subdir || '').trim() ||
+      Boolean(state.configData.strm_preserve_scan_root),
   ),
 )
 
@@ -1579,15 +1670,18 @@ function syncState() {
     missingDirsConfirmOpen.value = false
     overlapDirsConfirmOpen.value = false
     const rawMasterId = props.editAccount.master_account_id ?? loadedConfig.master_account_id
-    state.master_account_id = rawMasterId !== undefined && rawMasterId !== null && Number(rawMasterId) > 0 ? String(rawMasterId) : ''
+    const parsedMasterIds = normalizeMasterIdList(
+      props.editAccount.master_account_ids ?? loadedConfig.master_account_ids,
+      rawMasterId,
+    )
+    state.master_account_ids = parsedMasterIds
+    state.master_account_id = parsedMasterIds[0] ? String(parsedMasterIds[0]) : ''
     const rawPolicy = String(props.editAccount.master_playback_policy || loadedConfig.master_playback_policy || 'master_fallback_only').trim().toLowerCase()
     state.master_playback_policy = (
       rawPolicy === 'master_storage_only' || rawPolicy === 'master_active' ? rawPolicy : 'master_fallback_only'
     ) as MasterPlaybackPolicy
-    const rawOffload = String(props.editAccount.offload_mode || loadedConfig.offload_mode || 'auto').trim().toLowerCase()
-    state.offload_mode = (
-      rawOffload === 'post_ingest_mirror' || rawOffload === 'jit' || rawOffload === 'mirror_only' ? rawOffload : 'auto'
-    ) as OffloadMode
+    savedOffloadMode = readOffloadMode(loadedConfig.offload_mode, props.editAccount.offload_mode)
+    state.offload_mode = displayOffloadMode(savedOffloadMode)
     state.replica_cache_dir = String(props.editAccount.replica_cache_dir || loadedConfig.replica_cache_dir || '/_cloudautostrm_play_cache').trim() || '/_cloudautostrm_play_cache'
     const rawQuota = props.editAccount.replica_quota_gb ?? loadedConfig.replica_quota_gb
     const parsedQuota = rawQuota === undefined || rawQuota === null || String(rawQuota).trim() === '' ? 200 : Number(rawQuota)
@@ -1625,11 +1719,13 @@ function syncState() {
   state.account_group = ''
   state.account_role = 'standalone'
   state.master_account_id = ''
+  state.master_account_ids = []
   casAutoClearedDirs.value = false
   switchedFromCasBackup.value = false
   missingDirsConfirmOpen.value = false
   overlapDirsConfirmOpen.value = false
   state.master_playback_policy = 'master_fallback_only'
+  savedOffloadMode = undefined
   state.offload_mode = 'auto'
   state.replica_cache_dir = '/_cloudautostrm_play_cache'
   state.replica_quota_gb = 200
@@ -1697,23 +1793,14 @@ watch(
       resetInlineSms()
       const target = props.driveTypes.find((item) => item.code === value)
       userEdited115LifeMode.value = false
+      state.account_role = 'standalone'
+      state.master_account_id = ''
+      state.master_account_ids = []
       state.configData = buildNewDriveAccountConfig(value, target?.default_config, { accountRole: state.account_role })
       initialFormSnapshot.value = buildFormSnapshot()
     }
   },
 )
-
-const CREDENTIAL_FIELD_KEYS = new Set([
-  'cookie',
-  'ssoncookie',
-  'refresh_token',
-  'access_token',
-  'open_access_token',
-  'open_refresh_token',
-  'authorization',
-  'token',
-  'password',
-])
 
 function hasFilledLoginCredentials(config: Record<string, any>): boolean {
   for (const field of currentDriveFields.value) {
@@ -1735,17 +1822,55 @@ const supportsCasBackupRole = computed(() =>
   CAS_BACKUP_ROLE_DRIVES.has(String(state.drive_type || '').trim().toLowerCase()),
 )
 
+const supportsSubPlayerRole = computed(
+  () => String(state.drive_type || '').trim().toLowerCase() !== 'openlist',
+)
+
+const uiAccountRole = computed<UiAccountRole>(() => {
+  if (state.account_role === 'sub_player') return 'sub_player'
+  if (state.account_role === 'cas_backup') return 'cas_backup'
+  return 'primary'
+})
+
+const sameDriveMasterCandidates = computed(() => {
+  const dt = String(state.drive_type || '').trim().toLowerCase()
+  const editId = props.editAccount?.id
+  return (props.accounts || [])
+    .filter((a) => {
+      if (a.id === editId) return false
+      if (String(a.drive_type || '').trim().toLowerCase() !== dt) return false
+      const r = String(a.account_role || 'standalone').trim().toLowerCase()
+      return r !== 'sub_player' && r !== 'cas_backup'
+    })
+    .sort((a, b) => {
+      if (Boolean(a.enabled) !== Boolean(b.enabled)) return a.enabled ? -1 : 1
+      const am = String(a.account_role || '').toLowerCase() === 'master' ? 0 : 1
+      const bm = String(b.account_role || '').toLowerCase() === 'master' ? 0 : 1
+      if (am !== bm) return am - bm
+      return a.id - b.id
+    })
+})
+
 const accountRoleOptions = computed(() => {
-  const base = [
-    { value: 'standalone', label: '独立账号', desc: '常规转存 + 刮削 + 播放' },
-    { value: 'master', label: '主库号 (Master)', desc: '存片、扫库与生成唯一 STRM' },
-    { value: 'sub_player', label: '播放子号 (Sub)', desc: '同盘纯播放分流，不入库不建 STRM' },
+  const base: Array<{ value: UiAccountRole; label: string; desc: string }> = [
+    {
+      value: 'primary',
+      label: '常规 / 主存号',
+      desc: '存片、追剧整理与生成 STRM；未挂子号独立播，有子号绑定即自动启用分流保护',
+    },
   ]
+  if (supportsSubPlayerRole.value || state.account_role === 'sub_player') {
+    base.push({
+      value: 'sub_player',
+      label: '播放子号',
+      desc: '专职替同盘主存号扛 302 播放分流，不参与订阅追剧、离线下载与监控整理，也不生成 STRM',
+    })
+  }
   if (supportsCasBackupRole.value || state.account_role === 'cas_backup') {
     base.push({
       value: 'cas_backup',
-      label: '纯秒传灾备盘 (CAS)',
-      desc: '接收跨盘秒传与 302 灾备播放，禁被追剧选中、不建 STRM',
+      label: '跨盘备份号',
+      desc: '仅存其他盘的秒传灾备副本并自动顶班播放，不参与订阅追剧、监控整理，也不生成 STRM',
     })
   }
   return base
@@ -1776,6 +1901,8 @@ function forceClose() {
   emit('close')
 }
 
+useModalLeaveGuard(isDirty, forceClose)
+
 function handleClose() {
   if (props.submitting) return
   if (isDirty.value) {
@@ -1786,6 +1913,10 @@ function handleClose() {
 }
 
 function handleSubmit(skipGuardCheck: boolean | Event = false) {
+  if (standardDriveLimitBlocked.value) {
+    toast.info('标准版每个网盘最多添加 1 个账号，如需多账号请先激活 Pro 授权。')
+    return
+  }
   const skipCheck = skipGuardCheck === true
   if (!skipCheck && businessDirOverlapIssue.value) {
     overlapDirsConfirmOpen.value = true
@@ -1827,10 +1958,16 @@ function handleSubmit(skipGuardCheck: boolean | Event = false) {
     delete submitConfig.account_group
   }
   submitConfig.account_role = state.account_role
+  // 账号页只改名称或凭据时保留原始存储值，包括早期版本的 mirror_only。
+  if (savedOffloadMode && state.offload_mode === displayOffloadMode(savedOffloadMode)) {
+    submitConfig.offload_mode = savedOffloadMode
+  } else if (state.account_role === 'sub_player') {
+    submitConfig.offload_mode = state.offload_mode
+  }
   if (state.account_role === 'sub_player') {
-    const mid = Math.round(Number(state.master_account_id))
-    if (!Number.isFinite(mid) || mid <= 0) {
-      toast.error('播放子号必须绑定一个同网盘的主库号（master）')
+    const mids = normalizeMasterIdList(state.master_account_ids, state.master_account_id)
+    if (!mids.length) {
+      toast.error('播放子号必须至少绑定一个同网盘常规 / 主存号')
       return
     }
     const cacheDir = String(state.replica_cache_dir || '').trim() || '/_cloudautostrm_play_cache'
@@ -1838,8 +1975,8 @@ function handleSubmit(skipGuardCheck: boolean | Event = false) {
       toast.error('子号副本隔离目录必须为非根目录路径（例如 /_cloudautostrm_play_cache）')
       return
     }
-    submitConfig.master_account_id = mid
-    submitConfig.offload_mode = state.offload_mode
+    submitConfig.master_account_ids = mids
+    submitConfig.master_account_id = mids[0]
     submitConfig.replica_cache_dir = cacheDir
     const rawQ = String(state.replica_quota_gb ?? '').trim()
     const parsedQ = rawQ === '' ? 200 : Math.round(Number(rawQ))
@@ -1848,8 +1985,10 @@ function handleSubmit(skipGuardCheck: boolean | Event = false) {
   } else if (state.account_role === 'master') {
     submitConfig.master_playback_policy = state.master_playback_policy
     delete submitConfig.master_account_id
+    delete submitConfig.master_account_ids
   } else {
     delete submitConfig.master_account_id
+    delete submitConfig.master_account_ids
     delete submitConfig.master_playback_policy
   }
   if (String(state.drive_type || '').toLowerCase() === 'cloud189') {
@@ -1906,9 +2045,11 @@ function handleSubmit(skipGuardCheck: boolean | Event = false) {
   } else {
     delete submitConfig.scan_concurrency
   }
-  submitConfig.default_transfer_dir = state.account_role === 'cas_backup' ? '' : String(state.default_transfer_dir || '').trim()
-  submitConfig.default_library_root = state.account_role === 'cas_backup' ? '' : String(state.default_library_root || '').trim()
-  if (state.account_role === 'cas_backup') {
+  const isNonIngestRole = state.account_role === 'cas_backup' || state.account_role === 'sub_player'
+  submitConfig.default_transfer_dir = isNonIngestRole ? '' : String(state.default_transfer_dir || '').trim()
+  submitConfig.default_library_root = isNonIngestRole ? '' : String(state.default_library_root || '').trim()
+  submitConfig.strm_preserve_scan_root = isNonIngestRole ? false : Boolean(state.configData.strm_preserve_scan_root)
+  if (isNonIngestRole) {
     for (const pkey of ['lsdir_cache_path', 'static_lsdir_cache_path', 'strm_scan_path', '302_path']) {
       if (pkey in submitConfig) {
         submitConfig[pkey] = ''
@@ -2049,6 +2190,10 @@ function handleSubmit(skipGuardCheck: boolean | Event = false) {
                 </div>
                 <div class="flex flex-wrap gap-1">
                   <span
+                    v-if="isStandardDuplicateDrive(item.code)"
+                    class="rounded-full border border-[#E5B869]/65 bg-[#E5B869]/18 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-[#E5B869]"
+                  >已有账号 · 多号需 Pro</span>
+                  <span
                     v-for="cap in driveCaps(item.code)"
                     :key="cap"
                     class="rounded-md bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px] font-medium text-[hsl(var(--muted-foreground))]"
@@ -2060,6 +2205,13 @@ function handleSubmit(skipGuardCheck: boolean | Event = false) {
 
           <!-- Step 2: Config Body -->
           <div v-else class="flex-1 overflow-y-auto px-5 py-5 space-y-6">
+            <div v-if="state.step === 'config' && state.drive_type" data-testid="drive-sheet-builtin-policy"
+              class="flex flex-wrap items-center gap-1.5 rounded-lg bg-sky-500/10 p-3 text-xs">
+              <strong class="font-medium">网盘内置默认（留空继承）</strong>
+              <span v-for="chip in builtinPolicy.chips" :key="chip"
+                class="rounded bg-background/75 px-2 py-1 text-muted-foreground">{{ chip }}</span>
+              <p class="mt-1 w-full leading-relaxed text-muted-foreground">{{ builtinPolicy.summary }}</p>
+            </div>
             <!-- 基本信息 -->
             <div class="grid gap-4 sm:grid-cols-2">
               <div class="space-y-2">
@@ -2087,6 +2239,15 @@ function handleSubmit(skipGuardCheck: boolean | Event = false) {
                   </button>
                 </div>
               </div>
+            </div>
+
+            <div
+              v-if="standardDriveLimitBlocked"
+              data-testid="drive-account-standard-limit-banner"
+              role="status"
+              class="rounded-xl border border-[#E5B869]/65 bg-[#E5B869]/15 px-4 py-3 text-sm text-amber-800 dark:text-[#E5B869]"
+            >
+              标准版每个网盘最多添加 1 个账号，当前「{{ currentDriveType?.drive_name || state.drive_type }}」已有账号；如需同一网盘多账号（主/子号分流、多号并发），请先前往「设置 → 授权与版本」激活 Pro 授权。
             </div>
 
             <!-- v3.3.0 WP-7: 统一三块有序排布（编辑态默认业务目录+高级路径置顶、凭据默认折叠；新建态凭据置顶） -->
@@ -2170,9 +2331,13 @@ function handleSubmit(skipGuardCheck: boolean | Event = false) {
                       {{
                         isDualWebTvQrDrive
                           ? (qrChannel === 'tv' ? 'TV 扫码（获取 TV 令牌 · 真 302 与 4K 转码必选）' : '网页扫码（获取 Cookie · 扫盘/整理必选）')
-                          : isTvCredentialDrive
-                            ? 'TV 扫码填入凭据'
-                            : '扫码获取登录凭据'
+                          : isCompliantGuideDrive
+                            ? '迅雷官方合规认证 / 扫码登录'
+                            : state.drive_type === 'baidu'
+                              ? '百度 App 扫码登录'
+                              : isTvCredentialDrive
+                                ? 'TV 扫码填入凭据'
+                                : '扫码获取登录凭据'
                       }}
                     </span>
                   </div>
@@ -2180,7 +2345,9 @@ function handleSubmit(skipGuardCheck: boolean | Event = false) {
                     <select
                       v-if="hasClientTypeSelect"
                       v-model="qrState.clientType"
+                      :disabled="qrState.loading"
                       class="h-7 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
+                      @change="startInlineQr()"
                     >
                       <option v-for="opt in CLOUD115_CLIENT_OPTIONS" :key="opt.value" :value="opt.value">
                         {{ opt.label }}
@@ -2247,6 +2414,36 @@ function handleSubmit(skipGuardCheck: boolean | Event = false) {
                       @click="openDirPicker('default_library_root')"
                     >
                       选媒体库目录
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  v-else-if="isVerificationRequiredStatus(qrState.status) || (isCompliantGuideDrive && !qrState.imageSrc)"
+                  data-testid="xunlei-compliant-auth-guide"
+                  class="space-y-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-800 dark:text-amber-200"
+                >
+                  <div class="font-medium">
+                    {{
+                      qrState.message ||
+                        '迅雷官方认证引导：可点击上方「生成二维码」尝试官方设备授权；若提示需要安全验证或暂不可用，请打开官方网页完成登录后，将 refresh_token 填入下方手动登录表单。'
+                    }}
+                  </div>
+                  <div class="flex flex-wrap items-center gap-2 pt-0.5">
+                    <a
+                      href="https://pan.xunlei.com"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="inline-flex items-center gap-1 rounded-md border border-amber-500/45 bg-[hsl(var(--background)/0.85)] px-2.5 py-1 text-[11px] font-medium text-[hsl(var(--foreground))] hover:bg-[hsl(var(--background))]"
+                    >
+                      打开迅雷云盘官方登录页
+                    </a>
+                    <button
+                      type="button"
+                      class="inline-flex items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium hover:bg-amber-500/25 cursor-pointer"
+                      @click="manualCredentialsOpen = true"
+                    >
+                      展开下方手动填入 refresh_token
                     </button>
                   </div>
                 </div>
@@ -2847,7 +3044,7 @@ function handleSubmit(skipGuardCheck: boolean | Event = false) {
               <div class="flex items-center gap-2 min-w-0">
                 <CheckCircle2 class="h-4 w-4 shrink-0 text-emerald-500" />
                 <span v-if="state.account_role === 'cas_backup'">
-                  <b class="text-[hsl(var(--foreground))]">纯秒传灾备盘无需配置业务目录与 STRM 路径</b>：该账号仅接收 CAS 跨盘秒传副本与提供 302 灾备播放，<b>禁止被追剧任务选中</b>、不扫盘不生成重复 .strm，完成登录认证后即可直接保存。
+                  <b class="text-[hsl(var(--foreground))]">纯秒传灾备盘无需配置业务目录与 STRM 路径</b>：该账号仅接收跨盘秒传副本与提供 302 灾备播放，<b>禁止被追剧任务选中</b>、不扫盘不生成重复 .strm，完成登录认证后即可直接保存。
                   <template v-if="casAutoClearedDirs">
                     <span class="ml-1 font-medium text-emerald-700 dark:text-emerald-300">（已自动清空原业务目录与自定义扫盘路径，保存后生效）</span>
                   </template>
@@ -3022,7 +3219,7 @@ function handleSubmit(skipGuardCheck: boolean | Event = false) {
                     v-if="customAdvancedPathSync.hasPathOverride && !customAdvancedPathSync.hasMismatch"
                     type="button"
                     class="inline-flex shrink-0 items-center gap-1 rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 py-0.5 text-xs text-[hsl(var(--foreground))] transition-colors hover:bg-[hsl(var(--muted))] cursor-pointer"
-                    title="清空下方手动硬编码的自定义路径，改为自动跟随上方两个默认目录"
+                    title="清空下方手动填写的路径，自动沿用上方两个默认目录"
                     @click="syncDefaultDirsToAdvancedPaths"
                   >
                     <Sparkles class="h-3 w-3 text-[hsl(var(--primary))]" />
@@ -3097,8 +3294,8 @@ function handleSubmit(skipGuardCheck: boolean | Event = false) {
                   <div>• <b class="text-[hsl(var(--foreground))]">缓存路径（动态）</b>：定时扫盘的云盘变动目录（如 <code>/转存目录</code>），留空自动沿用上方「默认转存目录」；不要把几十 T 大库放这里。</div>
                   <div>• <b class="text-[hsl(var(--foreground))]">静态缓存路径</b>：已整理归档的云盘大库（如 <code>/媒体库</code>），仅首扫一次并支持断点续扫，留空自动沿用上方「默认媒体库根目录」。</div>
                   <div>• <b class="text-[hsl(var(--foreground))]">STRM 扫描路径</b>：需要扫描生成 <code>.strm</code> 的云盘目录（如 <code>/媒体库</code> 或 <code>/video</code>）；留空按「默认媒体库根目录 → 静态缓存路径 → 动态缓存路径」自动推导。</div>
-                  <div>• <b class="text-[hsl(var(--foreground))]">STRM 输出子目录（可选）</b>：仅影响本地 NAS 落盘位置（相对 <code>StrmRootDir</code>，如填 <code>video</code> 或 <code>123/video</code>）；当云盘只扫 <code>/video</code> 又不想让内容直接平铺到 <code>/strm</code> 根目录时填写，不影响网盘直链路径。</div>
-                  <div>• <b class="text-[hsl(var(--foreground))]">本地根目录说明</b>：生成的 <code>.strm</code> 默认写入 NAS 容器 <code>/strm</code>（在「设置 → 播放与 302」的 <code>StrmRootDir</code> 修改）。</div>
+                  <div>• <b class="text-[hsl(var(--foreground))]">STRM 输出子目录（可选）</b> 建议留空。全盘合并时，或想给这个账号多加一层文件夹时再填。例如按账号分目录时，填 <code>剧集专区</code> 会生成到 <code>/strm/账号/剧集专区/...</code>，不影响网盘播放路径。</div>
+                  <div>• <b class="text-[hsl(var(--foreground))]">本地 STRM 根目录</b> 默认为 <code>/strm</code>，可在「网盘 → STRM 与文件」修改。</div>
                 </div>
 
                 <div v-for="field in advancedPathDriveFields" :key="field.key" class="space-y-1.5">
@@ -3143,168 +3340,88 @@ function handleSubmit(skipGuardCheck: boolean | Event = false) {
                       一键复用扫描目录名：{{ suggestedOutputSubdir }}
                     </button>
                     <span class="text-xs text-[hsl(var(--muted-foreground))]">
-                      落盘示例：<code class="rounded bg-[hsl(var(--muted))] px-1">/strm/{{ state.configData.strm_output_subdir || suggestedOutputSubdir }}/电影/...</code>
+                      全盘合并时的本地路径示例 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm/{{ state.configData.strm_output_subdir || suggestedOutputSubdir }}/电影/...</code>
                     </span>
                   </div>
                   <p v-if="field.description" class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
                     {{ field.description }}
                   </p>
                 </div>
+
+                <!-- v3.5.0-beta.4: 多扫描目录保留顶层目录名（分库隔离） -->
+                <div
+                  data-testid="strm-preserve-scan-root-card"
+                  class="flex items-start justify-between gap-4 rounded-lg border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background)/0.6)] p-3"
+                >
+                  <div class="min-w-0 space-y-1">
+                    <div class="text-xs font-medium text-[hsl(var(--foreground))]">
+                      多扫描目录保留顶层目录名（分库隔离）
+                    </div>
+                    <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                      开启后，若该账号配置了多个 STRM 扫描目录（如 <code>/更新中</code> 与 <code>/影视</code>），本地将自动分存为 <code>/strm/账号/更新中</code> 与 <code>/strm/账号/影视</code>，彼此独立不合并；默认关闭。
+                    </p>
+                  </div>
+                  <ToggleSwitch
+                    aria-label="多扫描目录保留顶层目录名（分库隔离）"
+                    :model-value="Boolean(state.configData.strm_preserve_scan_root)"
+                    @update:model-value="state.configData.strm_preserve_scan_root = Boolean($event)"
+                  />
+                </div>
               </div>
             </div>
             </template>
             </div>
 
-            <!-- Batch UX-3: 进阶选项（优先级 · 302 权重 · 容量预警 · 启用状态，默认折叠） -->
+            <!-- v3.3.0-beta.2: 账号页专注「登录认证 + 使用方向与状态」，分流比例、限流、代理与扫盘调优移至分流与风控 -->
             <div class="order-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/.15)] overflow-hidden">
-              <button
-                type="button"
-                data-testid="advanced-options-toggle"
-                class="flex w-full items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-[hsl(var(--muted)/.3)] cursor-pointer"
-                @click="advancedOptionsOpen = !advancedOptionsOpen"
-              >
-                <div class="flex min-w-0 items-center gap-2">
-                  <ChevronDown v-if="advancedOptionsOpen" class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]" />
-                  <ChevronRight v-else class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]" />
-                  <div class="min-w-0">
-                    <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-[hsl(var(--foreground))]">
-                      <span>③ 角色与高级选项（主/子号分流 · 优先级 · 播放权重 · 状态开关）</span>
-                      <span
-                        v-if="state.account_role === 'sub_player'"
-                        class="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
-                      >
-                        已选：播放分流子号
-                      </span>
-                      <span
-                        v-else-if="state.account_role === 'cas_backup'"
-                        class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
-                      >
-                        已选：纯秒传灾备盘
-                      </span>
-                      <span
-                        v-else-if="hasCustomAdvancedOptions"
-                        class="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300"
-                      >
-                        已自定义
-                      </span>
-                      <span
-                        v-else
-                        class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
-                      >
-                        默认推荐
-                      </span>
-                    </div>
-                    <p class="mt-0.5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-                      需要调整主/子号分流、播放权重、限流或独立出口代理时再展开。
-                    </p>
-                  </div>
-                </div>
-              </button>
-
-              <div v-if="advancedOptionsOpen" class="space-y-4 border-t border-[hsl(var(--border)/0.7)] px-4 py-4">
-                <div class="grid gap-4 sm:grid-cols-3">
-                  <div class="space-y-1.5">
-                    <label class="text-xs font-medium text-[hsl(var(--foreground))]">转存与主备顺序（越小越先，10 &gt; 100）</label>
-                    <Input
-                      v-model="state.priority"
-                      type="number"
-                      min="1"
-                      max="999"
-                      placeholder="100"
-                      class="h-9 text-sm"
-                    />
-                    <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-                      管追剧选号与固定主备顺序，默认账号恒排最前。
-                    </p>
-                  </div>
-
-                  <div class="space-y-1.5">
-                    <label class="text-xs font-medium text-[hsl(var(--foreground))]">302 播放分流权重（越大越多，填 0 = 不主动播）</label>
-                    <Input
-                      v-model="state.dl2_weight"
-                      type="number"
-                      min="0"
-                      max="100"
-                      placeholder="100"
-                      :disabled="isMasterStorageOnly"
-                      class="h-9 text-sm"
-                    />
-                    <p
-                      class="text-[11px] leading-relaxed"
-                      :class="isMasterStorageOnly ? 'text-amber-600 dark:text-amber-300 font-medium' : 'text-[hsl(var(--muted-foreground))]'"
-                    >
-                      {{
-                        isMasterStorageOnly
-                          ? '已硬锁主号零播放，无需调权重'
-                          : '管加权/智能分流占比；填 0 仅在其余号故障时兜底。'
-                      }}
-                    </p>
-                  </div>
-
-                  <div class="space-y-1.5">
-                    <label class="text-xs font-medium text-[hsl(var(--foreground))]">容量预警阈值 (%)</label>
-                    <Input
-                      v-model="state.capacity_warning_threshold"
-                      type="number"
-                      min="1"
-                      max="100"
-                      placeholder="85"
-                      class="h-9 text-sm"
-                    />
-                  </div>
-                </div>
-
-                <!-- 怎么填？两项区别与 3 个典型配法案例（默认折叠，按需展开，不占常规视图空间） -->
-                <div class="rounded-lg border border-amber-500/30 bg-amber-500/5 text-xs overflow-hidden">
-                  <button
-                    type="button"
-                    data-testid="weight-guide-toggle"
-                    class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left font-medium text-[hsl(var(--foreground))] hover:bg-amber-500/10 transition-colors cursor-pointer"
-                    @click="weightGuideOpen = !weightGuideOpen"
+              <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[hsl(var(--border)/0.7)]">
+                <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-[hsl(var(--foreground))]">
+                  <span>③ 账号使用方向与状态</span>
+                  <span
+                    v-if="state.account_role === 'sub_player'"
+                    class="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
                   >
-                    <span class="flex items-center gap-1.5">
-                      <ChevronDown v-if="weightGuideOpen" class="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-                      <ChevronRight v-else class="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-                      怎么填？两项区别与 3 个典型配法案例
-                    </span>
-                    <span class="text-[11px] font-normal text-[hsl(var(--muted-foreground))]">
-                      {{ weightGuideOpen ? '收起示例' : '展开示例' }}
-                    </span>
-                  </button>
-                  <div
-                    v-if="weightGuideOpen"
-                    class="border-t border-amber-500/20 px-3.5 py-2.5 leading-relaxed text-[hsl(var(--muted-foreground))] space-y-2"
+                    播放子号
+                  </span>
+                  <span
+                    v-else-if="state.account_role === 'cas_backup'"
+                    class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
                   >
-                    <p>
-                      <b class="text-[hsl(var(--foreground))]">一句话速记：</b>左框「越小越优先」管存片/排队顺序；右框「越大越吃流量」管播放分流占比，两者方向相反！
-                    </p>
-                    <ul class="space-y-1.5 list-disc pl-4">
-                      <li>
-                        <b class="text-[hsl(var(--foreground))]">案例 1 · 主号只存片、子号扛播放（123 / 115 防风控推荐）</b>：主号选「主库号 + 仅存片、禁播主号」（或右框填 <code>0</code>）、左框填 <code>10</code>（优先存片）；两个子号选「播放子号」、右框都填 <code>100</code>（五五分流播放，主号 0 播放流量）。
-                      </li>
-                      <li>
-                        <b class="text-[hsl(var(--foreground))]">案例 2 · 两个独立盘按比例分担播放（大号流量多、小号流量少）</b>：主力号左框填 <code>10</code>（优先转存）、右框填 <code>100</code>；辅助号左框填 <code>50</code>、右框填 <code>50</code> → 播放时按 <code>2:1</code> 自动分流。
-                      </li>
-                      <li>
-                        <b class="text-[hsl(var(--foreground))]">案例 3 · 单盘用户或平时不折腾</b>：两框保持默认 <code>100 / 100</code> 即可，无需改动；多盘若想让某账号<b>平时完全不播、仅在主盘限速/故障时顶上</b>，把该账号右框填 <code>0</code> 即可。
-                      </li>
-                    </ul>
-                  </div>
+                    跨盘备份号
+                  </span>
+                  <span
+                    v-else-if="state.account_role === 'master'"
+                    class="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300"
+                  >
+                    主存号（已启用分流）
+                  </span>
+                  <span
+                    v-else
+                    class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                  >
+                    常规 / 主存号
+                  </span>
                 </div>
+                <span class="text-[11px] text-[hsl(var(--muted-foreground))]">确定该账号在本系统的定位</span>
+              </div>
 
+              <div class="space-y-4 px-4 py-4">
                 <div
                   v-if="!isFirstAccountCreate"
                   class="rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.45)] p-3 space-y-3"
                 >
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <div class="text-xs font-medium text-[hsl(var(--foreground))]">
-                      账号角色定位（主力存片 / 播放子号 / 纯秒传灾备盘）
+                      账号角色定位（常规 / 主存号 · 播放子号 · 跨盘备份号）
                     </div>
                     <span class="rounded-full bg-[hsl(var(--primary)/0.12)] px-2 py-0.5 text-[10px] font-medium text-[hsl(var(--primary))]">
                       子号与灾备盘均不建 STRM、禁被追剧选中
                     </span>
                   </div>
-                  <div class="grid gap-2 sm:grid-cols-2">
+                  <div
+                    class="grid gap-2"
+                    :class="accountRoleOptions.length >= 3 ? 'sm:grid-cols-3' : accountRoleOptions.length === 2 ? 'sm:grid-cols-2' : 'grid-cols-1'"
+                  >
                     <button
                       v-for="roleOpt in accountRoleOptions"
                       :key="roleOpt.value"
@@ -3312,14 +3429,14 @@ function handleSubmit(skipGuardCheck: boolean | Event = false) {
                       :data-testid="`role-opt-${roleOpt.value}`"
                       class="rounded-lg border px-2.5 py-2 text-left transition-colors cursor-pointer"
                       :class="
-                        state.account_role === roleOpt.value
+                        uiAccountRole === roleOpt.value
                           ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.1)]'
                           : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] hover:bg-[hsl(var(--muted)/0.4)]'
                       "
-                      @click="selectAccountRole(roleOpt.value as DriveAccountRole)"
+                      @click="selectAccountRole(roleOpt.value)"
                     >
                       <div class="text-xs font-semibold text-[hsl(var(--foreground))]">{{ roleOpt.label }}</div>
-                      <div class="mt-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">{{ roleOpt.desc }}</div>
+                      <div class="mt-0.5 text-[10px] leading-relaxed text-[hsl(var(--muted-foreground))]">{{ roleOpt.desc }}</div>
                     </button>
                   </div>
 
@@ -3332,9 +3449,9 @@ function handleSubmit(skipGuardCheck: boolean | Event = false) {
                     class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
                   >
                     <span v-if="state.account_role === 'cas_backup'">
-                      将既有账号切换为「纯秒传灾备盘」后，系统已自动清空业务目录与自定义扫盘路径，并退出追剧选号与 STRM 生成。保存后建议执行一次<strong>孤儿 STRM 对账清理</strong>，避免旧 STRM 残留。
+                      将既有账号切换为「跨盘备份号」后，系统已自动清空业务目录与自定义扫盘路径，并退出追剧选号与 STRM 生成。保存后建议执行一次<strong>孤儿 STRM 对账清理</strong>，避免旧 STRM 残留。
                     </span>
-                    <span v-else>将既有账号切换为「播放子号」后，该号将退出 STRM 生成与默认转存池。保存后建议执行一次<strong>孤儿 STRM 对账清理</strong>，避免旧 STRM 残留。</span>
+                    <span v-else>将既有账号切换为「播放子号」后，系统会自动清空原业务与扫盘目录，并退出订阅追剧选号、离线下载、监控整理与 STRM 生成。保存后建议执行一次<strong>孤儿 STRM 对账清理</strong>，避免旧 STRM 残留。</span>
                     <button
                       type="button"
                       class="shrink-0 rounded-md border border-amber-500/50 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium hover:bg-amber-500/25 cursor-pointer"
@@ -3344,83 +3461,58 @@ function handleSubmit(skipGuardCheck: boolean | Event = false) {
                     </button>
                   </div>
 
-                  <div v-if="state.account_role === 'master'" class="space-y-1.5">
-                    <label class="text-xs font-medium text-[hsl(var(--foreground))]">主号播放保护策略</label>
-                    <div class="grid gap-2 sm:grid-cols-3">
-                      <button
-                        v-for="polOpt in [
-                          { value: 'master_fallback_only', label: '子号优先、主号兜底', desc: '默认推荐：子号全挂时才回退主号' },
-                          { value: 'master_storage_only', label: '仅存片、禁播主号', desc: '严格零播放流量，子号全挂返 503' },
-                          { value: 'master_active', label: '主子并行分流', desc: '主号按权重参与分流池' },
-                        ]"
-                        :key="polOpt.value"
-                        type="button"
-                        class="rounded-lg border px-2.5 py-2 text-left transition-colors cursor-pointer"
-                        :class="
-                          state.master_playback_policy === polOpt.value
-                            ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.1)]'
-                            : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] hover:bg-[hsl(var(--muted)/0.4)]'
-                        "
-                        @click="state.master_playback_policy = polOpt.value as MasterPlaybackPolicy"
+                  <div v-if="state.account_role === 'sub_player'" class="space-y-1.5">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <label class="text-xs font-medium text-[hsl(var(--foreground))]">绑定同网盘主存号（可多选，勾选常规号保存即自动启用分流）</label>
+                      <span
+                        v-if="state.master_account_ids.length > 1"
+                        class="rounded-full bg-indigo-500/15 px-2 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300"
                       >
-                        <div class="text-[11px] font-semibold text-[hsl(var(--foreground))]">{{ polOpt.label }}</div>
-                        <div class="mt-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">{{ polOpt.desc }}</div>
-                      </button>
+                        共享 {{ state.master_account_ids.length }} 个主存号
+                      </span>
                     </div>
-                  </div>
-
-                  <div v-if="state.account_role === 'sub_player'" class="grid gap-3 sm:grid-cols-2">
-                    <div class="space-y-1">
-                      <label class="text-xs text-[hsl(var(--muted-foreground))]">绑定同网盘主库号</label>
-                      <select
-                        v-model="state.master_account_id"
-                        class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
+                    <SubPlayerBindingHint />
+                    <div
+                      v-if="sameDriveMasterCandidates.length"
+                      data-testid="sub-player-master-picker"
+                      class="max-h-36 overflow-y-auto rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] divide-y divide-[hsl(var(--border)/0.4)]"
+                    >
+                      <label
+                        v-for="cand in sameDriveMasterCandidates"
+                        :key="cand.id"
+                        class="flex items-center justify-between gap-2 px-2.5 py-2 text-xs transition"
+                        :class="cand.enabled ? 'cursor-pointer hover:bg-[hsl(var(--muted)/0.35)]' : 'opacity-55 cursor-not-allowed'"
                       >
-                        <option value="">请选择同网盘主库号 (Master)...</option>
-                        <option
-                          v-for="cand in (props.accounts || []).filter(
-                            (a) =>
-                              String(a.drive_type || '').toLowerCase() === String(state.drive_type || '').toLowerCase() &&
-                              String(a.account_role || 'standalone') === 'master' &&
-                              a.id !== props.editAccount?.id,
-                          )"
-                          :key="cand.id"
-                          :value="String(cand.id)"
+                        <span class="flex items-center gap-2 min-w-0">
+                          <input
+                            type="checkbox"
+                            class="h-3.5 w-3.5 rounded accent-[hsl(var(--primary))]"
+                            :disabled="!cand.enabled && !state.master_account_ids.includes(cand.id)"
+                            :checked="state.master_account_ids.includes(cand.id)"
+                            @change="toggleSubMasterBinding(cand.id)"
+                          />
+                          <span class="truncate font-medium text-[hsl(var(--foreground))]">{{ cand.name }}</span>
+                          <span class="text-[10px] text-[hsl(var(--muted-foreground))]">#{{ cand.id }}</span>
+                        </span>
+                        <span
+                          class="shrink-0 rounded-full px-2 py-0.5 text-[10px]"
+                          :class="
+                            !cand.enabled
+                              ? 'bg-rose-500/12 text-rose-600 dark:text-rose-300'
+                              : String(cand.account_role || '').toLowerCase() === 'master'
+                                ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                                : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
+                          "
                         >
-                          {{ cand.name }} (#{{ cand.id }})
-                        </option>
-                      </select>
+                          {{ !cand.enabled ? '已停用 · 需先启用' : String(cand.account_role || '').toLowerCase() === 'master' ? '主存号' : '常规号 · 绑定即启用分流' }}
+                        </span>
+                      </label>
                     </div>
-                    <div class="space-y-1">
-                      <label class="text-xs text-[hsl(var(--muted-foreground))]">副本物化策略</label>
-                      <select
-                        v-model="state.offload_mode"
-                        class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
-                      >
-                        <option value="auto">自动按盘最优（推荐）</option>
-                        <option value="post_ingest_mirror">入库后低频分批镜像（115 推荐）</option>
-                        <option value="jit">播放时按需单文件 JIT 物化</option>
-                        <option value="mirror_only">仅复用已有副本（阿里云盘推荐）</option>
-                      </select>
-                    </div>
-                    <div class="space-y-1">
-                      <label class="text-xs text-[hsl(var(--muted-foreground))]">副本隔离目录（不可为 /）</label>
-                      <Input
-                        v-model="state.replica_cache_dir"
-                        placeholder="/_cloudautostrm_play_cache"
-                        class="h-8 font-mono text-xs"
-                      />
-                    </div>
-                    <div class="space-y-1">
-                      <label class="text-xs text-[hsl(var(--muted-foreground))]">副本空间上限 (GB，0=不限，超限安全 LRU 自净)</label>
-                      <Input
-                        v-model="state.replica_quota_gb"
-                        type="number"
-                        min="0"
-                        max="1000000"
-                        placeholder="200（0=不限）"
-                        class="h-8 text-xs"
-                      />
+                    <div
+                      v-else
+                      class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+                    >
+                      当前同网盘尚无其他常规 / 主存号，请先保留一个同盘主存号后再为新号勾选「播放子号」。
                     </div>
                   </div>
 
@@ -3463,160 +3555,16 @@ function handleSubmit(skipGuardCheck: boolean | Event = false) {
                   </label>
                 </div>
 
-                <!-- 极客调优二级折叠（限流 · 独立出口代理 · 大库扫盘速率，默认折叠，常规用户零干扰） -->
-                <div class="rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.45)] overflow-hidden">
-                  <button
-                    type="button"
-                    data-testid="geek-tuning-toggle"
-                    class="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left transition-colors hover:bg-[hsl(var(--muted)/0.3)] cursor-pointer"
-                    @click="geekTuningOpen = !geekTuningOpen"
+                <p class="rounded-lg border border-dashed border-[hsl(var(--border))] bg-[hsl(var(--background)/0.45)] px-3 py-2 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                  主号保护、子号缓存、分流比例、115 防风控、代理与扫描速度请前往
+                  <a
+                    href="/drives/routing"
+                    class="mx-1 font-medium text-amber-600 underline underline-offset-2 hover:text-amber-500 dark:text-amber-400"
                   >
-                    <div class="flex min-w-0 items-center gap-1.5">
-                      <ChevronDown v-if="geekTuningOpen" class="h-3.5 w-3.5 shrink-0 text-[hsl(var(--muted-foreground))]" />
-                      <ChevronRight v-else class="h-3.5 w-3.5 shrink-0 text-[hsl(var(--muted-foreground))]" />
-                      <span class="text-xs font-medium text-[hsl(var(--foreground))]">
-                        极客调优（QPS 限流 · 独立出口代理 · 扫盘速率与并发）
-                      </span>
-                    </div>
-                    <span
-                      class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium"
-                      :class="
-                        hasCustomGeekTuning
-                          ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                          : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
-                      "
-                    >
-                      {{ hasCustomGeekTuning ? '已自定义' : '默认自动' }}
-                    </span>
-                  </button>
-
-                  <div v-if="geekTuningOpen" class="space-y-3 border-t border-[hsl(var(--border)/0.6)] p-3">
-                    <div class="space-y-2.5">
-                      <div class="flex flex-wrap items-center justify-between gap-2">
-                        <div class="text-xs font-medium text-[hsl(var(--foreground))]">
-                          302 并发池、配额与独立出口代理
-                        </div>
-                        <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
-                          留空均按默认放行 / 直连
-                        </span>
-                      </div>
-                      <div class="grid gap-3 sm:grid-cols-3">
-                        <div class="space-y-1">
-                          <label class="text-xs text-[hsl(var(--muted-foreground))]">账号分组标签</label>
-                          <Input
-                            v-model="state.account_group"
-                            placeholder="如：115主力池 / 123电影库"
-                            maxlength="48"
-                            class="h-8 text-xs"
-                          />
-                        </div>
-                        <div class="space-y-1">
-                          <label class="text-xs text-[hsl(var(--muted-foreground))]">播放 QPS 软上限（0/空=不限）</label>
-                          <Input
-                            v-model="state.dl2_max_qps"
-                            type="number"
-                            step="0.5"
-                            min="0"
-                            max="50"
-                            placeholder="如：3（超限优先分流备号）"
-                            class="h-8 text-xs"
-                          />
-                        </div>
-                        <div class="space-y-1">
-                          <label class="text-xs text-[hsl(var(--muted-foreground))]">每日 302 取链上限（0/空=不限）</label>
-                          <Input
-                            v-model="state.dl2_daily_redirect_limit"
-                            type="number"
-                            step="10"
-                            min="0"
-                            max="1000000"
-                            placeholder="如：200（123防超流量）"
-                            class="h-8 text-xs"
-                          />
-                        </div>
-                      </div>
-                      <div class="space-y-1">
-                        <div class="flex items-center justify-between gap-2">
-                          <label class="text-xs text-[hsl(var(--muted-foreground))]">
-                            单账号独立出口代理（多号分 IP 防连坐，留空直连）
-                          </label>
-                          <button
-                            v-if="state.existing_proxy_masked && !state.clear_proxy"
-                            type="button"
-                            class="text-[11px] text-rose-500 hover:underline cursor-pointer"
-                            @click="state.clear_proxy = true; state.proxy_url = ''"
-                          >
-                            清除已绑代理
-                          </button>
-                        </div>
-                        <Input
-                          v-model="state.proxy_url"
-                          :disabled="state.clear_proxy"
-                          placeholder="socks5h://user:pass@ip:port 或 http://ip:port（留空保留原值/直连）"
-                          class="h-8 font-mono text-xs"
-                        />
-                        <p v-if="state.clear_proxy" class="text-[11px] text-amber-600 dark:text-amber-300">
-                          保存后将清除该账号独立代理并恢复直连（
-                          <button type="button" class="underline cursor-pointer" @click="state.clear_proxy = false">撤销</button>
-                          ）
-                        </p>
-                        <p v-else-if="state.existing_proxy_masked" class="text-[11px] text-emerald-600 dark:text-emerald-400">
-                          当前已绑定代理：<span class="font-mono">{{ state.existing_proxy_masked }}</span>（留空不改）
-                        </p>
-                      </div>
-                    </div>
-
-                    <div class="space-y-2.5 border-t border-[hsl(var(--border)/0.6)] pt-3">
-                      <div class="flex flex-wrap items-center justify-between gap-2">
-                        <div class="text-xs font-medium text-[hsl(var(--foreground))]">
-                          大库扫盘速率与并发（按网盘独立适配）
-                        </div>
-                        <button
-                          v-if="String(state.scan_rps ?? '').trim() || String(state.scan_concurrency ?? '').trim()"
-                          type="button"
-                          class="text-[11px] text-amber-600 dark:text-amber-300 hover:underline cursor-pointer"
-                          @click="state.scan_rps = ''; state.scan_concurrency = ''"
-                        >
-                          恢复本盘推荐
-                        </button>
-                      </div>
-                      <p v-if="activeDriveScanProfile" class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                        {{ activeDriveScanProfile.display_name }}默认推荐：<b>{{ activeDriveScanProfile.default_rps }} req/s</b> ·
-                        <b>{{ activeDriveScanProfile.default_concurrency }} 并发</b>（{{ activeDriveScanProfile.strategy_note }}）
-                      </p>
-                      <div class="grid gap-3 sm:grid-cols-2">
-                        <div class="space-y-1">
-                          <label class="text-xs text-[hsl(var(--muted-foreground))]">
-                            扫盘速率 req/s（留空用本盘推荐{{ activeDriveScanProfile ? ` ${activeDriveScanProfile.default_rps}` : '' }}）
-                          </label>
-                          <Input
-                            v-model="state.scan_rps"
-                            type="number"
-                            step="0.1"
-                            :min="activeDriveScanProfile?.min_rps ?? 0.1"
-                            :max="activeDriveScanProfile?.max_rps ?? 6"
-                            :placeholder="activeDriveScanProfile ? `推荐 ${activeDriveScanProfile.default_rps}（${activeDriveScanProfile.min_rps}–${activeDriveScanProfile.max_rps}）` : '留空自动'"
-                            class="h-8 text-xs"
-                          />
-                        </div>
-                        <div class="space-y-1">
-                          <label class="text-xs text-[hsl(var(--muted-foreground))]">
-                            单账号扫盘并发数（留空用本盘推荐{{ activeDriveScanProfile ? ` ${activeDriveScanProfile.default_concurrency}` : '' }}）
-                          </label>
-                          <Input
-                            v-model="state.scan_concurrency"
-                            type="number"
-                            step="1"
-                            min="1"
-                            :max="activeDriveScanProfile?.max_concurrency ?? 4"
-                            :placeholder="activeDriveScanProfile ? `推荐 ${activeDriveScanProfile.default_concurrency}（1–${activeDriveScanProfile.max_concurrency}）` : '留空自动'"
-                            class="h-8 text-xs"
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </div>
+                    网盘 → 分流与风控
+                  </a>
+                  调整。保存本页不会清空这些设置。
+                </p>
               </div>
             </div>
             </div>
@@ -3629,7 +3577,7 @@ function handleSubmit(skipGuardCheck: boolean | Event = false) {
             <Button
               v-if="isEditing || state.step === 'config'"
               size="sm"
-              :disabled="submitting || !state.name.trim() || !state.drive_type"
+              :disabled="submitting || standardDriveLimitBlocked || !state.name.trim() || !state.drive_type"
               @click="handleSubmit"
             >
               {{ submitting ? '保存中...' : '保存' }}

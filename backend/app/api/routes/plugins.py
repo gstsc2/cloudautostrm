@@ -46,6 +46,26 @@ from app.services.plugins import (
 
 router = APIRouter()
 
+# 早期上游遗留的 OpenList 转存后刷新目录脚本（已由内建扩展「OpenList 海外与边缘网盘 / 跨盘同步连接」替代）
+# 默认停用态在插件列表中隐藏避免撞脸，仍保留底层模块符号与内置键保护（禁止被同名自定义插件覆盖/删除）。
+_RETIRED_LEGACY_BUILTIN_PLUGINS = frozenset({"openlist"})
+
+
+def _is_visible_in_plugin_list(item) -> bool:
+    if str(getattr(item, "plugin_key", "") or "").strip().lower() in _RETIRED_LEGACY_BUILTIN_PLUGINS:
+        cfg = getattr(item, "config", None)
+        if not (cfg and getattr(cfg, "enabled", False)):
+            return False
+        try:
+            raw = json.loads(cfg.config_json) if getattr(cfg, "config_json", None) else {}
+        except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).debug("legacy openlist config json parse failed: %s", exc)
+            return False
+        return isinstance(raw, dict) and bool(str(raw.get("url") or "").strip()) and bool(str(raw.get("storage_id") or "").strip())
+    return True
+
 
 def _reload_scheduled_plugins_safely() -> None:
     try:
@@ -103,7 +123,7 @@ def _out(item, descriptors: dict[str, object] | None = None) -> PluginOut:
 @router.get('', response_model=list[PluginOut], dependencies=[Depends(require_permissions(PLUGIN_READ))])
 def get_plugins(db: Session = Depends(get_db)):
     descriptors = _descriptor_map()
-    return [_out(item, descriptors) for item in list_plugins(db)]
+    return [_out(item, descriptors) for item in list_plugins(db) if _is_visible_in_plugin_list(item)]
 
 
 @router.post('/refresh', response_model=list[PluginOut], dependencies=[Depends(require_permissions(PLUGIN_WRITE))])
@@ -112,7 +132,7 @@ def post_refresh_plugins(request: Request, current: CurrentUser = Depends(get_cu
     audit.write_audit_log(db, actor_user_id=current.user.id, action='plugin.refresh', target_type='plugin', target_id='*', ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     descriptors = _descriptor_map()
-    return [_out(item, descriptors) for item in items]
+    return [_out(item, descriptors) for item in items if _is_visible_in_plugin_list(item)]
 
 
 @router.get('/upload-policy', dependencies=[Depends(require_permissions(PLUGIN_READ))])

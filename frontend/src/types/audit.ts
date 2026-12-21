@@ -1,3 +1,5 @@
+export type AuditOutcome = 'success' | 'skipped' | 'failed'
+
 export type AuditLogItem = {
   id: number
   created_at: string
@@ -20,6 +22,7 @@ export type AuditLogItem = {
   summary: string
   ip?: string | null
   success: boolean
+  outcome?: AuditOutcome
   error_message?: string | null
   has_detail: boolean
 }

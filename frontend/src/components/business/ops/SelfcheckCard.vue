@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { progressLabel, selfcheckText } from '@/lib/operationLogLabels'
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { CheckCircle2, Download, Loader2, PlayCircle, ShieldAlert, Stethoscope, XCircle } from 'lucide-vue-next'
@@ -107,14 +108,14 @@ onMounted(async () => {
 <template>
   <SettingCard
     title="系统一键全量自检"
-    description="只读执行四组体检（静态门禁 / 300+ GET 路由冒烟 / 账号与 STRM 与三方对账 / 数据库完整性与备份），180s 自动防挂死并产出 Markdown 报告"
+    description="检查服务、网盘账号、播放链接、媒体库和备份。只检查，不修改文件。最多等待 3 分钟，可下载体检报告。"
     :icon="Stethoscope"
   >
     <div class="space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <label class="inline-flex items-center gap-2 text-xs text-muted-foreground cursor-pointer">
           <input v-model="includeDriveScan" type="checkbox" class="rounded border-border" />
-          <span>合并最近一次网盘三方对账缓存（不触发实时网盘列举）</span>
+          <span>使用上一次网盘核对结果，不重新扫描</span>
         </label>
         <div class="flex items-center gap-2">
           <Button
@@ -134,7 +135,7 @@ onMounted(async () => {
             @click="handleDownload"
           >
             <Download class="mr-1.5 h-3.5 w-3.5" />
-            下载 .md 报告
+            下载体检报告
           </Button>
         </div>
       </div>
@@ -157,11 +158,10 @@ onMounted(async () => {
       <div v-if="latestJob" class="space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/70 bg-muted/30 px-3.5 py-2 text-xs">
           <div class="flex flex-wrap items-center gap-3">
-            <span class="font-mono text-[11px] text-muted-foreground">#{{ latestJob.job_id }}</span>
-            <span class="font-medium text-emerald-500">PASS {{ latestJob.summary.pass }}</span>
-            <span class="font-medium text-amber-500">WARN {{ latestJob.summary.warn }}</span>
-            <span class="font-medium text-rose-500">FAIL {{ latestJob.summary.fail }}</span>
-            <span class="text-muted-foreground">耗时 {{ (latestJob.duration_ms / 1000).toFixed(1) }}s</span>
+            <span class="font-medium text-emerald-500">通过 {{ latestJob.summary.pass }}</span>
+            <span class="font-medium text-amber-500">告警 {{ latestJob.summary.warn }}</span>
+            <span class="font-medium text-rose-500">失败 {{ latestJob.summary.fail }}</span>
+            <span class="text-muted-foreground">耗时 {{ (latestJob.duration_ms / 1000).toFixed(1) }} 秒</span>
           </div>
           <span class="text-[11px] text-muted-foreground">
             {{ formatTime(latestJob.finished_at || latestJob.started_at) }}
@@ -180,10 +180,10 @@ onMounted(async () => {
             <Stethoscope v-else class="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
             <div class="min-w-0 flex-1 space-y-0.5">
               <div class="flex items-center justify-between gap-2">
-                <span class="truncate font-medium text-foreground">{{ item.title }}</span>
-                <span class="shrink-0 font-mono text-[10px] text-muted-foreground">{{ item.duration_ms }}ms</span>
+                <span class="truncate font-medium text-foreground">{{ progressLabel(item.name) || item.title }}</span>
+                <span class="shrink-0 font-mono text-[10px] text-muted-foreground">{{ item.duration_ms }} 毫秒</span>
               </div>
-              <p class="text-[11px] text-muted-foreground">{{ item.message }}</p>
+              <p class="text-[11px] text-muted-foreground">{{ selfcheckText(item.message) }}</p>
             </div>
           </div>
         </div>
@@ -195,7 +195,7 @@ onMounted(async () => {
           <div class="font-semibold text-amber-600 dark:text-amber-400">建议修复项</div>
           <ul class="space-y-1.5 text-[11px] text-foreground/90">
             <li v-for="(rec, idx) in latestJob.recommendations" :key="idx" class="flex flex-wrap items-center justify-between gap-2">
-              <span>▶ P{{ rec.priority }} [{{ rec.title }}] {{ rec.action }}</span>
+              <span>{{ selfcheckText(rec.action) }}</span>
               <button
                 v-if="rec.fix_route"
                 type="button"

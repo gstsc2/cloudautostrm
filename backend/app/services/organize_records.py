@@ -1,12 +1,18 @@
 """v2.39.12: 全站统一「整理记录」总账 + 三档防复活彻底删除 + 全站复用「手动整理」引擎（零 DB 迁移）。
 
 复用存量表：
-- `monitor_organize_plan_items` + `monitor_organize_runs` + `monitor_organize_tasks` + `monitor_sources`（监控整理）
-- `task_execution_files` + `tasks`（追剧转存明细）
+- 监控整理的计划、批次、任务、来源和追剧转存明细
 - `drive_account_lsdir_cache`（删/改/移后立即定向清理缓存防幽灵复活）
 """
 
 from __future__ import annotations
+
+from app.services.monitor_organize import episode_groups
+from app.services.organize_records_query import (
+    _format_storage_label, _join_path, _norm_path, _to_utc_iso, derive_identify_source,
+)
+from app.services.delete_protection import norm_cloud_path
+from app.services._parts_b7_fix1 import manifest, links
 
 from datetime import datetime, timezone
 import fnmatch
@@ -14,16 +20,16 @@ import logging
 import os
 from pathlib import Path
 import re
-import shutil
+from app.services.monitor_organize.local_adapter import check_parents
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-from sqlalchemy import delete, select
+from sqlalchemy import String, cast, delete, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request, not_found
 from app.core.net_safety import validate_local_organize_path
-from app.core.path_utils import escape_like as _escape_like
+from app.core.path_utils import matches_media_identity, escape_like as _escape_like
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.execution_logs_v2 import TaskExecutionFile
@@ -41,65 +47,6 @@ from app.services.monitor_organize import applier, identify, identify_words, nam
 logger = logging.getLogger(__name__)
 
 _LOCAL_SOURCE_TYPES = {"local"}
-
-_DRIVE_TYPE_LABELS: dict[str, str] = {
-    "quark": "夸克网盘",
-    "115": "115网盘",
-    "cloud189": "天翼云盘",
-    "cloud139": "移动云盘",
-    "baidu": "百度网盘",
-    "aliyun": "阿里云盘",
-    "uc": "UC网盘",
-    "123pan": "123云盘",
-    "xunlei": "迅雷云盘",
-    "guangya": "光鸭云盘",
-    "local": "本地目录",
-}
-
-
-def _format_storage_label(is_local: bool, account_name: str, drive_type: str) -> str:
-    if is_local:
-        return "本地目录"
-    if account_name.strip():
-        return account_name.strip()
-    dt = str(drive_type or "").strip().lower()
-    if dt in _DRIVE_TYPE_LABELS:
-        return _DRIVE_TYPE_LABELS[dt]
-    if dt and dt != "cloud":
-        return dt
-    return "云盘"
-
-
-def _to_utc_iso(dt: datetime | None) -> str | None:
-    if dt is None:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    else:
-        dt = dt.astimezone(timezone.utc)
-    return dt.isoformat(timespec="seconds").replace("+00:00", "Z")
-
-
-def _norm_path(path: str | None) -> str:
-    text = str(path or "").strip().replace("\\", "/")
-    while "//" in text:
-        text = text.replace("//", "/")
-    if not text:
-        return ""
-    if not text.startswith("/") and not re.match(r"^[A-Za-z]:/", text):
-        text = "/" + text
-    return text.rstrip("/") or "/"
-
-
-def _join_path(*parts: str | None) -> str:
-    cleaned = [str(p or "").strip().replace("\\", "/").strip("/") for p in parts if str(p or "").strip()]
-    if not cleaned:
-        return ""
-    raw = str(parts[0] or "").strip().replace("\\", "/")
-    if re.match(r"^[A-Za-z]:/", raw):
-        return "/".join(cleaned)
-    return "/" + "/".join(cleaned)
-
 
 def _wildcard_match(query: str, *fields: str | None) -> bool:
     q = str(query or "").strip().lower()
@@ -130,28 +77,6 @@ def _normalize_status_bucket(raw_status: str) -> str:
     return "skipped"
 
 
-def derive_identify_source(
-    identify_stage: str | None,
-    reason: str | None,
-    *,
-    is_override: bool = False,
-    tmdb_id: int | None = None,
-    error: str | None = None,
-) -> str:
-    """将整理记录归一为前端可展示的识别来源标签：ai_hit | ai_miss | manual | tmdb | rule。"""
-    stage = str(identify_stage or "").strip().lower()
-    rsn = "\n".join(part for part in (str(reason or "").strip(), str(error or "").strip()) if part)
-    if is_override:
-        return "manual"
-    if stage == "ai" or "AI 命中" in rsn or "AI 兜底识别" in rsn:
-        return "ai_hit"
-    if "AI 未给出可信结果" in rsn or "AI 置信度不足" in rsn:
-        return "ai_miss"
-    if stage == "tmdb" or (tmdb_id is not None and int(tmdb_id) > 0 and stage in ("", "none")):
-        return "tmdb"
-    return "rule"
-
-
 def _collect_unified_records(db: Session, *, limit_per_table: int = 1200) -> list[dict[str, Any]]:
     """聚合 `monitor_organize_plan_items` 与 `task_execution_files` 为统一时间倒序记录流。"""
     accounts_by_name = {
@@ -163,16 +88,14 @@ def _collect_unified_records(db: Session, *, limit_per_table: int = 1200) -> lis
 
     records: list[dict[str, Any]] = []
 
-    # 1) 监控整理明细
-    plan_items = (
-        db.execute(
-            select(MonitorOrganizePlanItem)
+    from app.services.organize_records_query import monitor_identity
+    rows = db.execute(
+            select(MonitorOrganizePlanItem, MonitorFileRecord.dest_path)
+            .outerjoin(MonitorFileRecord, MonitorFileRecord.id == MonitorOrganizePlanItem.file_record_id)
             .order_by(MonitorOrganizePlanItem.id.desc())
             .limit(limit_per_table)
-        )
-        .scalars()
-        .all()
-    )
+        ).all()
+    plan_items = [item for item, _ in rows]
     needed_run_ids = list({int(item.run_id) for item in plan_items if item.run_id is not None})
     runs_by_id: dict[int, MonitorOrganizeRun] = {}
     for offset in range(0, len(needed_run_ids), 500):
@@ -180,7 +103,8 @@ def _collect_unified_records(db: Session, *, limit_per_table: int = 1200) -> lis
         for r in db.execute(select(MonitorOrganizeRun).where(MonitorOrganizeRun.id.in_(chunk))).scalars().all():
             runs_by_id[int(r.id)] = r
 
-    for item in plan_items:
+    bindings = episode_groups.record_order_fields(db, plan_items, runs_by_id, mo_tasks_by_id)
+    for item, recorded_dest in rows:
         run = runs_by_id.get(int(item.run_id))
         task = mo_tasks_by_id.get(int(run.task_id)) if run is not None else None
         src_id = int(task.source_id) if (task is not None and task.source_id) else (int(run.source_id) if (run is not None and run.source_id) else None)
@@ -193,12 +117,11 @@ def _collect_unified_records(db: Session, *, limit_per_table: int = 1200) -> lis
         storage_label = _format_storage_label(is_local, acc_name, drive_type)
 
         target_root = str(getattr(task, "target_root", "") or getattr(src, "dir_path", "") or "").strip()
-        target_dir_full = (
-            _join_path(target_root, item.target_dir)
+        target_dir_full = (_join_path(target_root, item.target_dir)
             if (item.target_dir and target_root and not re.match(r"^(?:/|[A-Za-z]:[\\/])", str(item.target_dir)))
-            else _norm_path(item.target_dir or target_root)
-        )
+            else _norm_path(item.target_dir or target_root))
         target_full_path = _join_path(target_dir_full, item.target_name) if item.target_name else target_dir_full
+        fid, target_full_path = monitor_identity(item, drive_type, target_full_path, recorded_dest)
         created_dt = getattr(item, "created_at", None) or (getattr(run, "finished_at", None) if run else None) or (getattr(run, "started_at", None) if run else None)
 
         records.append(
@@ -216,7 +139,7 @@ def _collect_unified_records(db: Session, *, limit_per_table: int = 1200) -> lis
                 "account_id": int(acc.id) if acc is not None else None,
                 "account_name": acc_name,
                 "drive_type": drive_type,
-                "fid": str(item.fid or ""),
+                "fid": fid,
                 "origin_name": str(item.origin_name or ""),
                 "origin_path": _norm_path(item.origin_path),
                 "target_dir": target_dir_full,
@@ -231,6 +154,7 @@ def _collect_unified_records(db: Session, *, limit_per_table: int = 1200) -> lis
                 "season": item.season,
                 "episode": item.episode,
                 "tmdb_id": item.tmdb_id,
+                **bindings.get(item.id, {}),
                 "category": str(item.category or ""),
                 "file_size": 0,
                 "identify_stage": str(getattr(item, "identify_stage", "") or ""),
@@ -302,6 +226,8 @@ def _collect_unified_records(db: Session, *, limit_per_table: int = 1200) -> lis
                 "season": parsed.season,
                 "episode": parsed.episode,
                 "tmdb_id": int(tmdb_id_val) if tmdb_id_val else None,
+                "episode_order_mode": getattr(task, "episode_order_mode", "aired"),
+                "episode_group_id": getattr(task, "tmdb_episode_group_id", None),
                 "category": "追剧转存",
                 "file_size": int(row.file_size or 0),
                 "identify_stage": "tmdb" if tmdb_id_val else "rule",
@@ -322,21 +248,12 @@ def _collect_unified_records(db: Session, *, limit_per_table: int = 1200) -> lis
 
 
 def list_organize_records(
-    db: Session,
-    *,
-    q: str = "",
-    storage: str = "all",
-    account_name: str = "",
-    source: str = "all",
-    status: str = "all",
-    identify_source: str = "all",
-    group_by: str = "item",
-    page: int = 1,
-    page_size: int = 30,
+    db: Session, *, q: str = "", storage: str = "all", account_name: str = "",
+    source: str = "all", status: str = "all", identify_source: str = "all",
+    group_by: str = "item", page: int = 1, page_size: int = 30,
 ) -> dict[str, Any]:
     """查询全站统一整理记录（委派至纯只读 SQL 模块 `organize_records_query`）。"""
     from app.services import organize_records_query
-
     return organize_records_query.list_organize_records_sql(
         db, q=q, storage=storage, account_name=account_name, source=source,
         status=status, identify_source=identify_source, group_by=group_by, page=page, page_size=page_size,
@@ -345,8 +262,12 @@ def list_organize_records(
 
 def list_work_record_items(db: Session, *, work_key: str, limit: int = 500) -> dict[str, Any]:
     from app.services import organize_records_query
-
     return organize_records_query.list_work_record_items(db, work_key=work_key, limit=limit)
+
+
+def ignore_organize_records(db: Session, *, record_ids: list[str]) -> dict[str, Any]:
+    from app.services import organize_records_query
+    return organize_records_query.ignore_organize_records(db, record_ids=record_ids)
 
 
 def _resolve_records_by_ids(db: Session, record_ids: list[str]) -> list[dict[str, Any]]:
@@ -377,8 +298,16 @@ def _resolve_records_by_ids(db: Session, record_ids: list[str]) -> list[dict[str
         for a in db.execute(select(DriveAccount)).scalars().all()
         if getattr(a, "name", None)
     }
-    mon_map = organize_records_query._hydrate_monitor_rows(db, mon_ids, accounts_by_name) if mon_ids else {}
+    mon_map = organize_records_query._hydrate_monitor_rows(db, mon_ids, accounts_by_name, for_delete=True) if mon_ids else {}
+    if dr_ids:
+        db.scalars(select(TaskExecutionFile).where(TaskExecutionFile.id.in_(dr_ids))
+                   .execution_options(populate_existing=True)).all()
     dr_map = organize_records_query._hydrate_drama_rows(db, dr_ids, accounts_by_name, parse_media=True) if dr_ids else {}
+    for records, model in ((mon_map, MonitorOrganizePlanItem), (dr_map, TaskExecutionFile)):
+        if records:
+            fid = model.fid if model is MonitorOrganizePlanItem else model.saved_fid
+            for pk, created, raw_fid in db.execute(select(model.id, cast(model.created_at, String), fid).where(model.id.in_(records))):
+                records[pk].update(_created_at=created, _db_fid=raw_fid)
     out: list[dict[str, Any]] = []
     for kind, pk in ordered_keys:
         row = mon_map.get(pk) if kind == "monitor" else dr_map.get(pk)
@@ -388,36 +317,8 @@ def _resolve_records_by_ids(db: Session, record_ids: list[str]) -> list[dict[str
 
 
 def cleanup_owned_strm_for_local_rows(db: Session, local_rows: list[dict[str, Any]]) -> tuple[int, list[str]]:
-    """仅对实际删除成功的本地目标清理经 is_cloudautostrm_owned_strm_url 保护的同源 .strm 与侧车。"""
-    if not local_rows:
-        return 0, []
-    from app.services import dl302_settings, dl302_strm
-
-    prefix_url = ""
-    try:
-        setting = dl302_settings.get_or_create_dl302_setting(db)
-        kv = dl302_settings.parse_dl302_config_kv(setting.config_kv)
-        prefix_url = str(kv.get(dl302_settings.DL302_STRM_PREFIX_URL_KEY) or "")
-    except Exception as exc:
-        logger.debug("cleanup_owned_strm_for_local_rows prefix lookup skipped: %s", exc)
-    deleted_strm = 0
-    errors: list[str] = []
-    for sp in _find_matching_strm_files(db, local_rows):
-        try:
-            if not sp.is_file() or sp.is_symlink():
-                continue
-            raw_text = sp.read_text(encoding="utf-8", errors="ignore")
-            if not dl302_strm.is_cloudautostrm_owned_strm_url(raw_text, prefix_url=prefix_url):
-                continue
-            sp.unlink()
-            deleted_strm += 1
-            for suf in (".nfo", "-thumb.jpg", "-mediainfo.json"):
-                side = sp.with_name(sp.stem + suf)
-                if side.is_file() and not side.is_symlink():
-                    side.unlink()
-        except OSError as exc:
-            errors.append(f"清理 STRM 失败 {sp}: {exc}")
-    return deleted_strm, errors
+    """本地记录没有云端生成凭据。显式选择的 .strm 已随源文件处理。"""
+    return 0, []
 
 
 def _find_related_drama_tasks(db: Session, records: list[dict[str, Any]]) -> list[Task]:
@@ -491,7 +392,7 @@ def _build_required_suffix(segs: list[str]) -> str | None:
 
 
 def _find_matching_strm_files(db: Session, records: list[dict[str, Any]]) -> list[Path]:
-    """按多级相对路径后缀（作品目录/季/文件名）或 .strm 解码目标 URL 精确匹配，严禁仅凭裸 stem 全库删。"""
+    """只供手动刮削查找候选，不能用作删除凭据。"""
     strm_root = resolve_strm_root_dir(db)
     if not str(strm_root) or not strm_root.exists():
         return []
@@ -702,6 +603,123 @@ def invalidate_lsdir_cache_for_paths(
     return deleted_total
 
 
+def _media_refusal(row):
+    """预览、执行和锁内复核必须依据相同的落盘记录。计划路径不能证明归属。"""
+    path = row.get("target_path")
+    if row.get("status") != "success" or not path or not row.get("target_name"):
+        return "这条记录没有成功整理文件，只能删除记录"
+    if row.get("storage_kind") == "local":
+        saved = row.get("target_identity")
+        if row.get("raw_status") != "applied" or not isinstance(saved, dict) or not saved.get("st_ino"):
+            return "无法确认这份本地正片由本次整理写入，只能删除记录"
+        try:
+            check_parents(path)
+            validate_local_organize_path(path, field_name="target_path")
+        except (OSError, ValueError, RuntimeError):
+            return "无法确认文件位置安全，已保留本地正片"
+        if not matches_media_identity(path, saved):
+            return "目标文件已改变或找不到，已保留本地正片"
+    else:
+        fid = str(row.get("fid") or "").strip()
+        if (not row.get("account_id") or not fid or applier._is_path_fid(fid)
+                or fid.startswith("olp:") or (row.get("source_kind") == "monitor"
+                    and row.get("target_identity") != {"path": path, "fid": fid})):
+            return "无法确认网盘文件由本次整理写入，只能删除记录"
+    return ""
+
+
+def _media_rows(rows, errors):
+    eligible = []
+    for row in rows:
+        reason = _media_refusal(row)
+        if reason:
+            errors.append(f"{row.get('target_name') or row.get('origin_name') or '所选文件'}：{reason}")
+        else:
+            eligible.append(row)
+    return eligible
+
+
+def _local_protection_paths(rows):
+    return [r["target_path"] for r in rows if r.get("storage_kind") == "local"
+            and r.get("raw_status") == "applied" and r.get("target_path")]
+
+
+def prepare_media_delete(db, rows, errors, allow_permanent_delete, *, mode, preview_token):
+    from app.services import delete_protection
+
+    if len(rows) > delete_protection.MAX_DELETE_BATCH:
+        raise bad_request("DRIVE_TRASH_LIMIT_EXCEEDED", f"单次最多删除 {delete_protection.MAX_DELETE_BATCH} 项，请分批操作")
+    local, grouped, contexts = [], {}, {}
+    eligible = _media_rows(rows, errors)
+    for row in eligible:
+        if row["storage_kind"] == "local":
+            local.append(row)
+        else:
+            grouped.setdefault(row["account_id"], []).append(
+                {"path": row["target_path"], "fid": row["fid"], "is_dir": False})
+    delete_protection.assert_no_protected_delete_conflicts(
+        db, storage_kind="local", paths=_local_protection_paths(rows))
+    for aid, items in grouped.items():
+        delete_protection.assert_no_protected_delete_conflicts(
+            db, storage_kind="cloud", account_id=aid, paths=[it["path"] for it in items])
+        ctx = delete_protection.prepare_cloud_delete_account(
+            db, account_id=aid, items=items, allow_permanent_delete=allow_permanent_delete)
+        ctx["records"] = [row for row in eligible if row["account_id"] == aid]
+        contexts[aid] = ctx
+    if eligible or preview_token:
+        planned = {aid: ctx["links"] for aid, ctx in contexts.items()}
+        manifest.check_records(db, mode, eligible, planned, preview_token)
+    return eligible, local, contexts
+
+
+def delete_local_media(local, errors, acquire_write, bind):
+    succeeded = []
+    for row in local:
+        path = row["target_path"]
+        try:
+            with acquire_write("local", paths=[path], owner="organize_records:delete", wait_seconds=5.0):
+                manifest.recheck_records(bind, [row])
+                reason = _media_refusal(row)
+                if reason:
+                    errors.append(f"{path}：{reason}")
+                    continue
+                Path(path).unlink()
+                succeeded.append(row)
+        except Exception as exc:
+            errors.append(f"删除本地文件失败 {path}：{exc}")
+    return succeeded
+
+
+def delete_history_rows(db, rows, mode):
+    # 仅删记录时保留监控文件索引。不得按计划路径清掉另一批次的文件记录。
+    deleted = 0
+    for kind, model in (("monitor", MonitorOrganizePlanItem), ("drama", TaskExecutionFile)):
+        selected = [r for r in rows if r["source_kind"] == kind]
+        if not selected:
+            continue
+        if mode == "record_only":
+            deleted += int(db.execute(delete(model).where(model.id.in_([r["raw_id"] for r in selected]))).rowcount or 0)
+            continue
+        run = model.run_id if kind == "monitor" else model.execution_id
+        fid = model.fid if kind == "monitor" else model.saved_fid
+        for row in selected:
+            result = db.execute(delete(model).where(model.id == row["raw_id"], run == row["run_id"],
+                                                    fid == row["_db_fid"], model.status == row["raw_status"],
+                                                    cast(model.created_at, String) == row["_created_at"]))
+            if result.rowcount != 1:
+                raise bad_request("VALIDATION_ERROR", "整理记录已变化，请重新预览")
+            deleted += 1
+    if mode != "record_only":
+        from app.services.drive_account_lsdir_cache import compact_lsdir_cache_fid
+        for row in rows:
+            if row.get("file_record_id") and row.get("source_id"):
+                db.execute(delete(MonitorFileRecord).where(
+                    MonitorFileRecord.id == row["file_record_id"], MonitorFileRecord.source_id == row["source_id"],
+                    MonitorFileRecord.fid == compact_lsdir_cache_fid(row["fid"], row["drive_type"]),
+                    MonitorFileRecord.dest_path == row["target_path"]))
+    return deleted
+
+
 def preview_thorough_delete(
     db: Session,
     *,
@@ -719,8 +737,10 @@ def preview_thorough_delete(
     local_targets: list[str] = []
     grouped: dict[tuple[str, int | None, str], list[dict[str, Any]]] = {}
     cloud_dts: list[str] = []
-    for r in rows:
-        tp = str(r.get("target_path") or r.get("origin_path") or "").strip()
+    refused = []
+    media_rows = _media_rows(rows, refused) if mode != "record_only" else []
+    for r in media_rows:
+        tp = r["target_path"]
         sk = str(r.get("storage_kind") or "cloud")
         aid = int(r["account_id"]) if r.get("account_id") else None
         aname = str(r.get("account_name") or "")
@@ -733,38 +753,40 @@ def preview_thorough_delete(
         if tp:
             grouped.setdefault((sk, aid, aname), []).append({"path": tp, "fid": str(r.get("fid") or ""), "is_dir": False})
 
-    protected_conflicts: list[dict[str, str]] = []
+    protected_conflicts = delete_protection.find_protected_delete_conflicts(
+        db, storage_kind="local", paths=_local_protection_paths(rows)) if mode != "record_only" else []
+    planned = {}
     strm_files: list[str] = []
     strm_file_count = 0
     rec_files, rec_bytes = 0, 0
     for (sk, aid, aname), grp_items in grouped.items():
-        if mode != "record_only":
-            protected_conflicts.extend(
-                delete_protection.find_protected_delete_conflicts(
-                    db, storage_kind=sk, account_id=aid, account_name=aname, paths=[x["path"] for x in grp_items]
-                )
-            )
+        if sk == "cloud":
+            protected_conflicts.extend(delete_protection.find_protected_delete_conflicts(
+                db, storage_kind=sk, account_id=aid, account_name=aname, paths=[x["path"] for x in grp_items]))
+            planned[aid] = links.cloud_links(db, aid, grp_items)
+            sp = links.preview(planned[aid])
+        else:
             sp = delete_protection.preview_strm_impact(db, storage_kind=sk, account_id=aid, items=grp_items)
-            strm_file_count += int(sp.get("strm_file_count") or 0)
-            if len(strm_files) < 50:
-                strm_files.extend(list(sp.get("strm_files") or [])[: 50 - len(strm_files)])
+        strm_file_count += sp["strm_file_count"]
+        strm_files.extend(sp["strm_files"][:50 - len(strm_files)])
         rec = delete_protection.summarize_recursive_delete_impact(db, storage_kind=sk, account_id=aid, items=grp_items)
         rec_files += int(rec["recursive_file_count"])
         rec_bytes += int(rec["recursive_total_bytes"])
 
     safety = delete_protection.resolve_delete_safety_meta(cloud_dts if mode != "record_only" else [])
-    related_tasks = _find_related_drama_tasks(db, rows) if mode == "thorough" else []
+    related_tasks = _find_related_drama_tasks(db, media_rows) if mode == "thorough" and media_rows else []
     exceeds_batch = (mode != "record_only") and (len(rows) > delete_protection.MAX_DELETE_BATCH)
     warnings: list[str] = []
-    if mode == "record_and_media":
-        warnings.append("将删除网盘/本地对应媒体文件、同步清理对应本地 STRM 并立即刷新缓存。")
-    elif mode == "thorough":
-        warnings.append("高危连根清理：将同步删除记录、云盘/本地媒体文件与对应本地 .strm/.nfo；若勾选暂停关联追剧任务，可彻底防止定时任务重新拉回。")
+    if refused:
+        warnings.append(f"有 {len(refused)} 条记录和对应文件会保留。如需清理这些记录，请选择“只删记录”。")
+        warnings.extend(refused[:5])
     if safety["will_soft_delete"]:
         warnings.append("所含天翼等网盘将自动移入云盘 /_回收 目录保留 30 天（可随时还原）。")
     return {
         "mode": mode, "record_count": len(rows), "cloud_files": cloud_targets[:50], "cloud_file_count": len(cloud_targets),
         "local_files": local_targets[:50], "local_file_count": len(local_targets),
+        "preview_token": manifest.record_preview(db, mode, media_rows, planned), "truncated": False,
+        "eligible_record_ids": [r["record_id"] for r in (rows if mode == "record_only" else media_rows)],
         "strm_files": strm_files[:50], "strm_file_count": strm_file_count,
         "related_tasks": [{"id": int(t.id), "taskname": str(t.taskname), "enabled": bool(t.enabled), "savepath": str(t.savepath or "")} for t in related_tasks],
         "blocked_by_protection": bool(protected_conflicts), "protected_conflicts": protected_conflicts,
@@ -774,11 +796,19 @@ def preview_thorough_delete(
     }
 
 
+def successful_rows(rows, local, cloud, errors):
+    selected = [r for r in rows if r in local or (r.get("storage_kind") == "cloud"
+        and norm_cloud_path(r["target_path"]) in cloud.get(r.get("account_id"), set()))]
+    if len(selected) < len(rows) and not errors:
+        errors.append("部分文件未确认删除，已保留相关记录")
+    return selected
+
+
 def execute_thorough_delete(
     db: Session,
     *,
     record_ids: list[str],
-    mode: str = "record_only",
+    mode: str = "record_only", preview_token: str | None = None,
     pause_related_tasks: bool = True,
     allow_permanent_delete: bool = False,
     deleted_by: str = "",
@@ -789,9 +819,12 @@ def execute_thorough_delete(
 
     if mode not in ("record_only", "record_and_media", "thorough"):
         raise bad_request("VALIDATION_ERROR", f"不支持的删除档位：{mode}")
+    loaded = manifest.loaded_plans(db) if preview_token is None and mode != "record_only" else {}
     rows = _resolve_records_by_ids(db, record_ids)
     if not rows:
         raise not_found("ORGANIZE_RECORD_NOT_FOUND", "未找到选中的整理记录")
+    if loaded and manifest.matches_loaded_cloud_plans(db, loaded, rows):
+        preview_token = manifest.record_digest(mode, rows, {row["account_id"]: [] for row in rows})
 
     deleted_records, deleted_cloud, deleted_local, deleted_strm, cache_evicted = 0, 0, 0, 0, 0
     instant_strm_applied, instant_needs_full_rebuild, media_refresh_triggered = False, False, False
@@ -800,35 +833,22 @@ def execute_thorough_delete(
     succeeded_local_rows: list[dict[str, Any]] = []
 
     if mode in ("record_and_media", "thorough"):
-        if len(rows) > delete_protection.MAX_DELETE_BATCH:
-            raise bad_request("DRIVE_TRASH_LIMIT_EXCEEDED", f"单次最多允许删除 {delete_protection.MAX_DELETE_BATCH} 项（当前 {len(rows)} 项），请分批操作")
-        by_account: dict[int, list[dict[str, Any]]] = {}
-        local_row_targets: list[tuple[str, dict[str, Any]]] = []
-        for r in rows:
-            tp = str(r.get("target_path") or r.get("origin_path") or "").strip()
-            if r["storage_kind"] == "cloud" and r.get("account_id"):
-                by_account.setdefault(int(r["account_id"]), []).append({"path": tp, "fid": str(r.get("fid") or ""), "is_dir": False})
-            elif r["storage_kind"] == "local" and tp:
-                local_row_targets.append((tp, r))
-        if local_row_targets:
-            delete_protection.assert_no_protected_delete_conflicts(db, storage_kind="local", paths=[p for p, _ in local_row_targets])
-        for acc_id, acc_items in by_account.items():
-            delete_protection.assert_no_protected_delete_conflicts(db, storage_kind="cloud", account_id=acc_id, paths=[x["path"] for x in acc_items if x["path"]])
-        for target_p, local_r in local_row_targets:
-            try:
-                validate_local_organize_path(target_p, field_name="target_path")
-                p_obj = Path(target_p)
-                if p_obj.is_symlink() or p_obj.is_file():
-                    p_obj.unlink()
-                    deleted_local += 1
-                    succeeded_local_rows.append(local_r)
-            except Exception as exc:
-                errors.append(f"删除本地文件失败 {target_p}: {exc}")
-        for acc_id, acc_items in by_account.items():
-            cres = delete_protection.execute_cloud_delete_and_sync(
-                db, account_id=acc_id, items=acc_items, mode=mode, deleted_by=deleted_by,
-                reason=f"整理记录删除({mode})", allow_permanent_delete=allow_permanent_delete, trigger_prefix="organize_records",
-            )
+        from app.services.account_write_coordinator import acquire_account_write
+        rows, local, contexts = prepare_media_delete(db, rows, errors, allow_permanent_delete, mode=mode, preview_token=preview_token)
+        succeeded_local_rows = delete_local_media(local, errors, acquire_account_write, db.get_bind())
+        deleted_local = len(succeeded_local_rows)
+        confirmed = {}
+        for acc_id, ctx in contexts.items():
+            io = delete_protection.run_cloud_delete_detached(ctx, deleted_by=deleted_by, reason="清理整理记录")
+            cres = delete_protection.finalize_cloud_delete_db(
+                db, ctx=ctx, io_res=io, mode=mode, trigger_prefix="organize_records")
+            if cres["succeeded_paths"]:
+                from app.services import core_client
+                from app.services.cache_freshness_coordinator import notify_mutation
+                notify_mutation(cres["acc_snap"], [p.rsplit("/", 1)[0] or "/" for p in cres["succeeded_paths"]],
+                                write_through_done=not cres["errors"], invalidate_adapter_cache=True,
+                                source=f"organize_records:delete_{mode}")
+                core_client.notify_cas_source_lifecycle_change(event="delete", account_id=acc_id, rel_paths=cres["succeeded_paths"])
             deleted_cloud += int(cres["trashed_count"])
             cache_evicted += int(cres["cache_evicted"])
             deleted_strm += int(cres["deleted_strm"])
@@ -836,44 +856,20 @@ def execute_thorough_delete(
             instant_needs_full_rebuild = instant_needs_full_rebuild or bool(cres["instant_needs_full_rebuild"])
             media_refresh_triggered = media_refresh_triggered or bool(cres["media_refresh_triggered"])
             errors.extend(cres["errors"])
+            confirmed[acc_id] = set(cres.get("succeeded_paths") or (cres.get("mutation") or {}).get("removed_paths", []))
+        rows = successful_rows(rows, succeeded_local_rows, confirmed, errors)
 
     if mode == "thorough":
-        # 云盘目标已由 execute_cloud_delete_and_sync 按成功子集执行 O(1) apply_instant_cloud_delete_strm_sync，严禁二次 rglob。
-        if succeeded_local_rows:
-            loc_strm_cnt, loc_strm_errs = cleanup_owned_strm_for_local_rows(db, succeeded_local_rows)
-            deleted_strm += loc_strm_cnt
-            errors.extend(loc_strm_errs)
         if pause_related_tasks:
             for task in _find_related_drama_tasks(db, rows):
                 if task.enabled:
                     task.enabled = False
                     paused_tasks.append(str(task.taskname))
 
-    plan_ids = [int(r["raw_id"]) for r in rows if r["source_kind"] == "monitor"]
-    drama_file_ids = [int(r["raw_id"]) for r in rows if r["source_kind"] == "drama"]
-    if plan_ids:
-        deleted_records += int(db.execute(delete(MonitorOrganizePlanItem).where(MonitorOrganizePlanItem.id.in_(plan_ids))).rowcount or 0)
-        by_src: dict[int | None, tuple[list[str], list[str]]] = {}
-        for r in rows:
-            if r["source_kind"] != "monitor":
-                continue
-            sid = int(r["source_id"]) if r.get("source_id") is not None else None
-            bucket = by_src.setdefault(sid, ([], []))
-            if r.get("fid"):
-                bucket[0].append(str(r["fid"]))
-            if r.get("target_path"):
-                bucket[1].append(str(r["target_path"]))
-        for sid, (fids_s, dests_s) in by_src.items():
-            if fids_s:
-                conds = [MonitorFileRecord.fid.in_(fids_s)] + ([MonitorFileRecord.source_id == sid] if sid is not None else [])
-                db.execute(delete(MonitorFileRecord).where(*conds))
-            if dests_s and sid is not None:
-                db.execute(delete(MonitorFileRecord).where(MonitorFileRecord.source_id == sid, MonitorFileRecord.dest_path.in_(dests_s)))
-    if drama_file_ids:
-        deleted_records += int(db.execute(delete(TaskExecutionFile).where(TaskExecutionFile.id.in_(drama_file_ids))).rowcount or 0)
+    deleted_records = delete_history_rows(db, rows, mode)
 
     operation_logs.write_operation_log(
-        db, module="organize_records", action=f"delete_{mode}", status="partial" if errors else "success",
+        db, module="organize_records", action=f"delete_{mode}", status=("partial" if rows else "failed") if errors else "success",
         trigger="manual", target_type="organize_records", target_id=",".join(record_ids[:5]), target_name=f"{len(rows)} 条记录",
         summary=f"三档删除({mode})：清记录 {deleted_records}、云盘 {deleted_cloud}、本地 {deleted_local}、STRM {deleted_strm}、暂停追剧 {len(paused_tasks)}",
         detail={"mode": mode, "deleted_records": deleted_records, "deleted_cloud": deleted_cloud, "deleted_local": deleted_local, "deleted_strm": deleted_strm, "cache_evicted": cache_evicted, "paused_tasks": paused_tasks, "errors": errors},
@@ -881,14 +877,20 @@ def execute_thorough_delete(
     db.flush()
     pending_sync: dict[str, Any] | None = None
     if mode in ("record_and_media", "thorough") and (deleted_cloud > 0 or deleted_local > 0 or deleted_strm > 0):
-        touched = [str(r.get("target_path") or r.get("origin_path") or "") for r in rows]
-        cloud_acc_ids = {int(r["account_id"]) for r in rows if r.get("storage_kind") == "cloud" and r.get("account_id")}
-        need_rebuild = bool(cloud_acc_ids) and (not instant_strm_applied or instant_needs_full_rebuild)
-        need_refresh = not media_refresh_triggered
-        if need_rebuild or need_refresh:
-            pending_sync = {"storage_kind": "cloud" if cloud_acc_ids else "local", "account_id": next(iter(cloud_acc_ids), None), "touched_paths": touched, "trigger": f"organize_records.delete_{mode}", "rebuild_strm": need_rebuild, "refresh_media": need_refresh}
-            if not defer_media_sync:
+        from app.services.storage_mutation_bus import emit_simple_mutation
+        groups = {**confirmed, None: [r["target_path"] for r in succeeded_local_rows]}
+        for aid, paths in groups.items():
+            if not paths:
+                continue
+            pending_sync = dict(storage_kind="cloud" if aid else "local", account_id=aid,
+                                removed_paths=list(paths), trigger=f"organize_records.delete_{mode}",
+                                rebuild_strm=False, refresh_media=True)
+            emit_simple_mutation(source=pending_sync["trigger"], ops=["delete"], paths=list(paths),
+                                 storage_kind=pending_sync["storage_kind"], account_id=aid or 0,
+                                 rebuild_strm=False, refresh_media=False)
+            if not defer_media_sync or len([v for v in groups.values() if v]) > 1:
                 sync_after_storage_mutation(db, **pending_sync)
+                pending_sync = None
     out: dict[str, Any] = {
         "ok": len(errors) == 0, "mode": mode, "deleted_records": deleted_records, "deleted_cloud": deleted_cloud,
         "deleted_local": deleted_local, "deleted_strm": deleted_strm, "cache_evicted": cache_evicted,
@@ -918,31 +920,40 @@ def _apply_episode_offset_expr(episode: int | None, expr: str | None) -> int | N
     return episode
 
 
-def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
-    """全站共用「手动整理」纯规划计算（支持单条、批量、文件夹递归展开、模板/综艺覆写、自动识别云端 vs 本地）。"""
+def _manual_pins(payload):
+    # 人工逐条确认/微调季集覆写映射（按规范化 origin_path 索引，支持手动整理预览中一键采纳或手填 S/E）
+    item_overrides_map: dict[str, dict[str, Any]] = {}
+    for raw_ov in list(payload.get("item_overrides") or []):
+        if not isinstance(raw_ov, dict):
+            continue
+        ov_path = _norm_path(raw_ov.get("origin_path") or "")
+        if not ov_path:
+            continue
+        ov_s_raw = raw_ov.get("season")
+        ov_e_raw = raw_ov.get("episode")
+        try:
+            ov_s = int(ov_s_raw) if ov_s_raw not in (None, "") else None
+            ov_e = int(ov_e_raw) if ov_e_raw not in (None, "") else None
+        except (TypeError, ValueError) as exc:
+            logger.debug("skip invalid manual item_override for %s: %s", ov_path, exc)
+            continue
+        if ov_s is not None and not (0 <= ov_s <= 99):
+            continue
+        if ov_e is not None and not (1 <= ov_e <= 9999):
+            continue
+        item_overrides_map[ov_path] = {
+            "confirm": bool(raw_ov.get("confirm", True)),
+            "season": ov_s,
+            "episode": ov_e,
+        }
+
+    return item_overrides_map
+
+
+def _manual_rows(db, payload, items_in, action, target_root, plan_warnings, templates, magic_regex_map,
+                 orders, item_overrides_map):
     from app.services import manual_organize_ops
 
-    raw_items_in = list(payload.get("items") or [])
-    if not raw_items_in:
-        raise bad_request("VALIDATION_ERROR", "至少需要 1 个待整理文件或文件夹")
-
-    storage_kind = str(payload.get("storage_kind") or "cloud").strip().lower()
-    if storage_kind not in ("cloud", "local"):
-        storage_kind = "cloud"
-    action = str(payload.get("action") or "auto").strip().lower()
-    raw_target_root = str(payload.get("target_root") or "").strip()
-    if storage_kind == "cloud" and re.match(r"^[A-Za-z]:[\\/]", raw_target_root):
-        raise bad_request("VALIDATION_ERROR", "云盘整理的目的路径不能填写本地磁盘盘符路径，请选择当前云盘内目录")
-    target_root = _norm_path(raw_target_root)
-    plan_warnings: list[str] = []
-    if storage_kind == "cloud" and target_root and re.match(
-        r"^/(?:vol\d+|mnt|media/strm|home|Users|app|var|etc|tmp|opt|srv|root)(?:/|$)",
-        target_root,
-        re.I,
-    ):
-        plan_warnings.append(
-            f"目的路径「{target_root}」疑似宿主机/本地路径：当前仅在云盘账号内移动，执行后会在云盘内创建同名目录而不会写入本地磁盘。"
-        )
     media_type_override = str(payload.get("media_type") or "").strip().lower()
     title_override = str(payload.get("title") or "").strip()
     year_override = payload.get("year")
@@ -953,46 +964,11 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
     version_override = str(payload.get("version_tag") or "").strip()
     tmdb_id_override = payload.get("tmdb_id")
     category_override = str(payload.get("category") or "").strip()
-    naming_preset = str(payload.get("naming_preset") or "global").strip().lower()
-    custom_tv_template = str(payload.get("custom_tv_template") or "").strip()
-    custom_movie_template = str(payload.get("custom_movie_template") or "").strip()
-    magic_regex_key = str(payload.get("magic_regex_key") or "").strip()
-    variety_mode = str(payload.get("variety_mode") or "global").strip().lower()
-    variety_extra_policy = str(payload.get("variety_extra_policy") or "").strip().lower()
     from app.services.monitor_organize import episode_seq as _ep_seq
 
     exclude_keywords = _ep_seq.normalize_exclude_keywords(payload.get("exclude_keywords"))
-    raw_skip_unmatched = payload.get("tmdb_season_skip_unmatched", False)
-    if not isinstance(raw_skip_unmatched, bool):
-        raise bad_request("VALIDATION_ERROR", "tmdb_season_skip_unmatched 必须为布尔值")
-    tmdb_season_skip_unmatched = raw_skip_unmatched
     classify_by_type = bool(payload.get("classify_by_type", False))
     classify_by_category = bool(payload.get("classify_by_category", False))
-    min_file_size_mb = float(payload.get("min_file_size_mb") or 0.0)
-
-    items_in, expand_meta = manual_organize_ops.expand_manual_items(
-        db,
-        storage_kind=storage_kind,
-        account_id=payload.get("account_id"),
-        account_name=str(payload.get("account_name") or ""),
-        items=raw_items_in,
-        min_file_size_mb=min_file_size_mb,
-    )
-    if not items_in:
-        hint = (
-            f"目录展开后无满足体积要求（≥{min_file_size_mb:g} MB）的视频文件"
-            if expand_meta.get("filtered_small_count")
-            else "选中的文件夹或条目下未找到可整理的视频文件"
-        )
-        raise bad_request("VALIDATION_ERROR", hint)
-
-    templates, magic_regex_map = manual_organize_ops.resolve_manual_templates(
-        db,
-        naming_preset=naming_preset,
-        custom_tv_template=custom_tv_template,
-        custom_movie_template=custom_movie_template,
-        magic_regex_key=magic_regex_key,
-    )
     planned: list[dict[str, Any]] = []
     folder_name_map: dict[int, str] = {}
     eff_category_by_idx: dict[int, str] = {}
@@ -1032,6 +1008,18 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
         else:
             eff_ep = None
 
+        order = orders[idx] if eff_mt == "tv" else episode_groups.EpisodeOrder()
+        order_error = order.error
+        if order.notice and order.notice not in plan_warnings:
+            plan_warnings.append(order.notice)
+        if order.mode != "aired" and not order_error:
+            pin = item_overrides_map.get(origin_path) or {}
+            mapped = order.slot(pin.get("season") or eff_season, pin.get("episode") or eff_ep,
+                                pinned=bool(pin.get("episode") or episode_override))
+            if mapped:
+                eff_season, eff_ep = mapped
+            else:
+                order_error = "needs_confirm: unmatched group episode"
         tags: list[str] = []
         eff_part = part_override or parsed.part
         eff_ver = version_override or parsed.version_tag
@@ -1108,7 +1096,9 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
                 "title": eff_title,
                 "year": eff_year,
                 "season": eff_season,
-                "orig_episode": orig_ep,
+                "orig_episode": orig_ep, "tmdb_id": tmdb_id_override,
+                "episode_order_mode": order.mode, "episode_group_id": order.group_id,
+                "needs_confirm": bool(order_error), "match_reason": order_error, "episode_order_error": order_error,
                 "episode": eff_ep,
                 "category": eff_cat,
                 "excluded": row_excluded,
@@ -1118,32 +1108,74 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
             }
         )
 
-    # 人工逐条确认/微调季集覆写映射（按规范化 origin_path 索引，支持手动整理预览中一键采纳或手填 S/E）
-    item_overrides_map: dict[str, dict[str, Any]] = {}
-    for raw_ov in list(payload.get("item_overrides") or []):
-        if not isinstance(raw_ov, dict):
-            continue
-        ov_path = _norm_path(raw_ov.get("origin_path") or "")
-        if not ov_path:
-            continue
-        ov_s_raw = raw_ov.get("season")
-        ov_e_raw = raw_ov.get("episode")
-        try:
-            ov_s = int(ov_s_raw) if ov_s_raw not in (None, "") else None
-            ov_e = int(ov_e_raw) if ov_e_raw not in (None, "") else None
-        except (TypeError, ValueError) as exc:
-            logger.debug("skip invalid manual item_override for %s: %s", ov_path, exc)
-            continue
-        if ov_s is not None and not (0 <= ov_s <= 99):
-            continue
-        if ov_e is not None and not (1 <= ov_e <= 9999):
-            continue
-        item_overrides_map[ov_path] = {
-            "confirm": bool(raw_ov.get("confirm", True)),
-            "season": ov_s,
-            "episode": ov_e,
-        }
+    return planned, folder_name_map, eff_category_by_idx
 
+
+def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+    """全站共用「手动整理」纯规划计算（支持单条、批量、文件夹递归展开、模板/综艺覆写、自动识别云端 vs 本地）。"""
+    from app.services import manual_organize_ops
+
+    raw_items_in = list(payload.get("items") or [])
+    if not raw_items_in:
+        raise bad_request("VALIDATION_ERROR", "至少需要 1 个待整理文件或文件夹")
+
+    storage_kind = str(payload.get("storage_kind") or "cloud").strip().lower()
+    if storage_kind not in ("cloud", "local"):
+        storage_kind = "cloud"
+    action = str(payload.get("action") or "auto").strip().lower()
+    raw_target_root = str(payload.get("target_root") or "").strip()
+    if storage_kind == "cloud" and re.match(r"^[A-Za-z]:[\\/]", raw_target_root):
+        raise bad_request("VALIDATION_ERROR", "云盘整理的目的路径不能填写本地磁盘盘符路径，请选择当前云盘内目录")
+    target_root = _norm_path(raw_target_root)
+    plan_warnings: list[str] = []
+    if storage_kind == "cloud" and target_root and re.match(
+        r"^/(?:vol\d+|mnt|media/strm|home|Users|app|var|etc|tmp|opt|srv|root)(?:/|$)",
+        target_root,
+        re.I,
+    ):
+        plan_warnings.append(
+            f"目的路径「{target_root}」疑似宿主机/本地路径：当前仅在云盘账号内移动，执行后会在云盘内创建同名目录而不会写入本地磁盘。"
+        )
+    tmdb_id_override = payload.get("tmdb_id")
+    naming_preset = str(payload.get("naming_preset") or "global").strip().lower()
+    custom_tv_template = str(payload.get("custom_tv_template") or "").strip()
+    custom_movie_template = str(payload.get("custom_movie_template") or "").strip()
+    magic_regex_key = str(payload.get("magic_regex_key") or "").strip()
+    variety_mode = str(payload.get("variety_mode") or "global").strip().lower()
+    variety_extra_policy = str(payload.get("variety_extra_policy") or "").strip().lower()
+    raw_skip_unmatched = payload.get("tmdb_season_skip_unmatched", False)
+    if not isinstance(raw_skip_unmatched, bool):
+        raise bad_request("VALIDATION_ERROR", "tmdb_season_skip_unmatched 必须为布尔值")
+    tmdb_season_skip_unmatched = raw_skip_unmatched
+    min_file_size_mb = float(payload.get("min_file_size_mb") or 0.0)
+
+    items_in, expand_meta = manual_organize_ops.expand_manual_items(
+        db,
+        storage_kind=storage_kind,
+        account_id=payload.get("account_id"),
+        account_name=str(payload.get("account_name") or ""),
+        items=raw_items_in,
+        min_file_size_mb=min_file_size_mb,
+    )
+    if not items_in:
+        hint = (
+            f"目录展开后无满足体积要求（≥{min_file_size_mb:g} MB）的视频文件"
+            if expand_meta.get("filtered_small_count")
+            else "选中的文件夹或条目下未找到可整理的视频文件"
+        )
+        raise bad_request("VALIDATION_ERROR", hint)
+
+    templates, magic_regex_map = manual_organize_ops.resolve_manual_templates(
+        db,
+        naming_preset=naming_preset,
+        custom_tv_template=custom_tv_template,
+        custom_movie_template=custom_movie_template,
+        magic_regex_key=magic_regex_key,
+    )
+    orders = episode_groups.manual_orders(db, payload, items_in)
+    item_overrides_map = _manual_pins(payload)
+    planned, folder_name_map, eff_category_by_idx = _manual_rows(
+        db, payload, items_in, action, target_root, plan_warnings, templates, magic_regex_map, orders, item_overrides_map)
     # 综艺/TMDB全季整组编集覆写（date_seq / slot / tmdb_season / keep_name + 加更/先导去向）
     if variety_mode in ("date_seq", "slot", "tmdb_season", "keep_name") and planned:
         first_cat = eff_category_by_idx.get(0, "")
@@ -1156,12 +1188,16 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
             action=action,
             category_str=first_cat,
             folder_name_map=folder_name_map,
+            tv_template=templates.tv_file,
             tmdb_id_override=int(tmdb_id_override) if tmdb_id_override not in (None, "") else None,
             plan_warnings=plan_warnings,
             item_overrides_map=item_overrides_map,
             tmdb_season_skip_unmatched=tmdb_season_skip_unmatched,
         )
 
+    for row in planned:
+        if row.get("episode_order_error"):
+            row.update(target_name="", target_dir="", target_path="")
     # 最终统一碰撞检测（确保综艺/TMDB全季覆写后的路径也做撞名校验）
     seen_targets: set[str] = set()
     for row in planned:
@@ -1177,9 +1213,10 @@ def _compute_manual_organize_plan(db: Session, payload: dict[str, Any]) -> dict[
         elif storage_kind == "local" and dst_path != origin_path:
             try:
                 validate_local_organize_path(dst_path, field_name="target_path")
-                dst_exists = os.path.exists(dst_path)
-            except Exception as exc:
-                logger.debug("preview local path guard skipped exists probe for %s: %s", dst_path, exc)
+                dst_exists = os.path.lexists(dst_path)
+            except (ValueError, OSError, RuntimeError):
+                conflict = True
+                conflict_reason = "目标目录不在允许范围内，已跳过"
                 dst_exists = False
             if dst_exists:
                 conflict = True
@@ -1403,33 +1440,41 @@ def _cleanup_manual_organize_empty_dirs(
                 source_root=root_bound,
                 dir_paths=dirs,
                 local=is_local,
-                clean_sidecar_only=(not is_local),
+                clean_sidecar_only=False,
             )
         )
     return cleaned
 
 
-def _apply_manual_organize_locked(
-    db: Session,
-    payload: dict[str, Any],
-    *,
-    plan_res: dict[str, Any],
-    actor: str = "",
-    defer_media_sync: bool = False,
-    progress_cb: Any = None,
-    cancel_event: Any = None,
-) -> dict[str, Any]:
-    storage_kind = plan_res["storage_kind"]
-    action = str(payload.get("action") or "auto").strip().lower()
-    account_id = payload.get("account_id")
-    account_name = str(payload.get("account_name") or "").strip()
-    target_root = _norm_path(payload.get("target_root") or "")
+def move_manual_file(adapter, item, action, cache):
+    from app.services.trash_verification import checked
+    origin, target = item["origin_path"], item["target_dir"]
+    fid = str(item.get("fid") or "")
+    if not fid or fid.startswith("olp:"):
+        fid = applier.resolve_fid_with_fallback(adapter, origin)
+    if not fid:
+        raise ValueError("未确认云盘源文件")
+    origin_dir = origin.rsplit("/", 1)[0] or "/"
+    need_move = action != "rename" and target != origin_dir
+    current = fid
+    if need_move:
+        if getattr(adapter, "supports_move", True) is False:
+            raise ValueError("该网盘不支持移动，请改用仅重命名或转存直落")
+        dest = applier.ensure_dir_path(adapter, target, cache)
+        if not dest:
+            raise ValueError("无法创建目标目录")
+        names = {applier._entry_name(e) for e in applier._list_entries(adapter, dest, strict=True)}
+        if names.intersection((item["origin_name"], item["target_name"])):
+            raise ValueError("目标目录已有同名文件")
+        response = checked(adapter.move_files([fid], dest))
+        current = applier.derive_moved_fid(fid, applier.norm_join(target, item["origin_name"]), response)
+    if item["target_name"] != item["origin_name"]:
+        response = checked(adapter.rename(current, item["target_name"]))
+        current = applier._derive_renamed_fid(current, item["target_name"], response.get("data"))
+    return fid, current, origin_dir, need_move
 
-    # 可选同步保存为全局片名纠正规则并联动纠偏本地学习别名与 identify_cache
-    from app.services.monitor_organize.learned_aliases import persist_manual_organize_word_and_reconcile
 
-    persist_manual_organize_word_and_reconcile(db, payload, plan_res)
-
+def _apply_manual_files(plan_res, action, adapter, storage_kind, progress_cb, cancel_event, target_root=None):
     succeeded = 0
     skipped = 0
     failed = 0
@@ -1437,26 +1482,11 @@ def _apply_manual_organize_locked(
     results: list[dict[str, Any]] = []
     moves_log: list[dict[str, Any]] = []
 
-    adapter = None
-    resolved_acc_id: int | None = int(account_id) if account_id else None
-    resolved_acc_name: str = account_name
-    if storage_kind == "cloud":
-        acc = db.get(DriveAccount, resolved_acc_id) if resolved_acc_id else None
-        if acc is None and account_name:
-            acc = db.execute(select(DriveAccount).where(DriveAccount.name == account_name)).scalars().first()
-        if acc is None:
-            raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "未找到对应的云盘账号，无法执行云端手动整理")
-        resolved_acc_id = int(acc.id)
-        resolved_acc_name = str(acc.name or "")
-        adapter, _ = resolve_write_adapter(db, resolved_acc_name, prefer_drive_type=str(acc.drive_type or ""))
-
-    touched_cloud_paths: list[str] = []
-    touched_local_paths: list[str] = []
+    touched_cloud_paths, touched_local_paths = [], []
     cloud_dir_cache: dict[str, str] = {}
     sidecar_source_entries_cache: dict[str, list[dict[str, Any]]] = {}
     moved_src_dirs: list[str] = []
-    sidecars_moved = 0
-    total_items = len(plan_res["items"])
+    sidecars_moved, total_items = 0, len(plan_res["items"])
 
     for idx, item in enumerate(plan_res["items"]):
         if cancel_event is not None and cancel_event.is_set():
@@ -1487,70 +1517,36 @@ def _apply_manual_organize_locked(
 
         if storage_kind == "local":
             try:
-                validate_local_organize_path(item["origin_path"], field_name="origin_path")
-                validate_local_organize_path(item["target_path"], field_name="target_path")
-                src_p = Path(item["origin_path"])
-                dst_p = Path(item["target_path"])
-                if not src_p.exists():
-                    raise FileNotFoundError(f"源文件不存在：{src_p}")
-                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                src_p, dst_p = Path(item["origin_path"]), Path(item["target_path"])
                 eff_act = "move" if action in ("auto", "move", "rename") else action
-                if eff_act == "hardlink":
-                    os.link(src_p, dst_p)
-                elif eff_act == "symlink":
-                    os.symlink(src_p, dst_p)
-                elif eff_act == "copy":
-                    shutil.copy2(src_p, dst_p)
-                else:
-                    shutil.move(str(src_p), str(dst_p))
-                # v2.42.0: 联动搬移/复制同目录伴随字幕
-                sub_outcomes = applier.move_companion_sidecars_local(
-                    source_dir=str(src_p.parent),
-                    target_dir=str(dst_p.parent),
-                    video_origin_name=item["origin_name"],
-                    video_target_name=item["target_name"],
-                    eff_action=eff_act,
-                )
-                sidecars_moved += sum(1 for o in sub_outcomes if o.status == "applied")
-                if eff_act == "move" and str(src_p.parent) != str(dst_p.parent):
+                root = target_root if target_root and action != "rename" else None
+                original, identity = applier.apply_local_file(src_p, dst_p, eff_act, root=root)
+                moves_log.append({
+                    "fid": "", "origin_path": item["origin_path"], "origin_name": item["origin_name"],
+                    "target_path": item["target_path"], "target_name": item["target_name"], "eff_action": eff_act,
+                    "target_identity": identity, "origin_identity": original,
+                })
+                if eff_act == "move" and src_p.parent != dst_p.parent:
                     moved_src_dirs.append(str(src_p.parent))
                 touched_local_paths.extend([item["origin_path"], item["target_path"]])
                 succeeded += 1
-                moves_log.append(
-                    {
-                        "fid": "",
-                        "origin_path": item["origin_path"],
-                        "origin_name": item["origin_name"],
-                        "target_path": item["target_path"],
-                        "target_name": item["target_name"],
-                        "eff_action": eff_act,
-                    }
-                )
-                results.append({**item, "status": "success", "message": f"本地整理成功（{eff_act}）"})
+                results.append({**item, "status": "success", "message": "本地整理完成"})
+                try:
+                    subtitles = applier.move_companion_sidecars_local(
+                        source_dir=str(src_p.parent), target_dir=str(dst_p.parent), video_origin_name=item["origin_name"],
+                        video_target_name=item["target_name"], eff_action=eff_act)
+                    sidecars_moved += sum(o.status == "applied" for o in subtitles)
+                except Exception as exc:
+                    logger.warning("视频已整理，字幕整理失败 %s：%s", src_p, exc)
+            except FileExistsError:
+                skipped += 1
+                results.append({**item, "status": "skipped", "message": "目标位置已有同名文件，已跳过"})
             except Exception as exc:
                 failed += 1
                 results.append({**item, "status": "failed", "message": str(exc)})
         else:
             try:
-                fid = item["fid"] or applier.resolve_fid_with_fallback(adapter, item["origin_path"])
-                if not fid:
-                    raise ValueError(f"云盘找不到源文件：{item['origin_path']}")
-                origin_dir = item["origin_path"].rsplit("/", 1)[0] or "/"
-                need_move = action != "rename" and item["target_dir"] != origin_dir
-                if need_move and getattr(adapter, "supports_move", True) is False:
-                    raise ValueError("该网盘不支持移动，请改用仅重命名或转存直落")
-                if need_move:
-                    dst_dir_fid = applier.ensure_dir_path(adapter, item["target_dir"], cloud_dir_cache)
-                    if not dst_dir_fid:
-                        raise ValueError(f"云盘创建目标目录失败：{item['target_dir']}")
-                    mresp = adapter.move_files([fid], dst_dir_fid)
-                    if isinstance(mresp, dict) and mresp.get("code") not in (None, 0):
-                        raise ValueError(f"云盘移动失败：code={mresp.get('code')} {mresp.get('message') or ''}")
-                if item["target_name"] != item["origin_name"]:
-                    rresp = adapter.rename(fid, item["target_name"])
-                    if isinstance(rresp, dict) and rresp.get("code") not in (None, 0):
-                        raise ValueError(f"云盘重命名失败：code={rresp.get('code')} {rresp.get('message') or ''}")
-                # v2.42.0: 云盘伴随字幕同步移动/改名
+                fid, final_fid, origin_dir, need_move = move_manual_file(adapter, item, action, cloud_dir_cache)
                 try:
                     sub_outcomes = applier.move_companion_sidecars(
                         adapter,
@@ -1573,7 +1569,7 @@ def _apply_manual_organize_locked(
                 succeeded += 1
                 moves_log.append(
                     {
-                        "fid": str(fid),
+                        "fid": str(final_fid), "previous_fid": str(fid),
                         "origin_path": item["origin_path"],
                         "origin_name": item["origin_name"],
                         "target_path": item["target_path"],
@@ -1581,23 +1577,71 @@ def _apply_manual_organize_locked(
                         "eff_action": "rename" if action == "rename" else "move",
                     }
                 )
-                results.append({**item, "status": "success", "message": "云端整理完成"})
+                results.append({**item, "fid": final_fid, "previous_fid": fid, "status": "success", "message": "云端整理完成"})
             except Exception as exc:
                 failed += 1
                 results.append({**item, "status": "failed", "message": str(exc)})
 
+    return (results, moves_log, touched_cloud_paths, touched_local_paths, moved_src_dirs, sidecars_moved,
+            succeeded, skipped, failed, stopped)
+
+
+def _manual_mutation_paths(storage_kind: str, touched: list[str]) -> list[str]:
+    if storage_kind != "cloud":
+        return touched[:64]
+    # 云盘这里只失效了旧行，源目录和目标目录都需要重新列举。
+    return list(dict.fromkeys(p.rsplit("/", 1)[0] or "/" for p in touched if p))
+
+
+def _apply_manual_organize_locked(
+    db: Session,
+    payload: dict[str, Any],
+    *,
+    plan_res: dict[str, Any],
+    actor: str = "",
+    defer_media_sync: bool = False,
+    progress_cb: Any = None,
+    cancel_event: Any = None,
+) -> dict[str, Any]:
+    storage_kind = plan_res["storage_kind"]
+    action = str(payload.get("action") or "auto").strip().lower()
+    account_id = payload.get("account_id")
+    account_name = str(payload.get("account_name") or "").strip()
+    target_root = _norm_path(payload.get("target_root") or "")
+
+    # 可选同步保存为全局片名纠正规则并联动纠偏本地学习别名与 identify_cache
+    from app.services.monitor_organize.learned_aliases import persist_manual_organize_word_and_reconcile
+
+    adapter = None
+    resolved_acc_id: int | None = int(account_id) if account_id else None
+    resolved_acc_name: str = account_name
+    acc_dt = ""
+    if storage_kind == "cloud":
+        acc = db.get(DriveAccount, resolved_acc_id) if resolved_acc_id else None
+        if acc is None and account_name:
+            acc = db.execute(select(DriveAccount).where(DriveAccount.name == account_name)).scalars().first()
+        if acc is None:
+            raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "未找到对应的云盘账号，无法执行云端手动整理")
+        resolved_acc_id, resolved_acc_name = int(acc.id), str(acc.name or "")
+        acc_dt = str(acc.drive_type or "")
+        adapter, _ = resolve_write_adapter(db, resolved_acc_name, prefer_drive_type=acc_dt)
+
+        from app.services.storage_mutation_bus import capture_moves, retire_moves
+        original = capture_moves(db, resolved_acc_id, plan_res["items"])
+    # Reject stale TV plans before touching files. The writer checks again in its own transaction.
+    episode_groups.checked_manual_orders(db, payload, plan_res["items"])
+    persist_manual_organize_word_and_reconcile(db, {**payload, "account_id": resolved_acc_id}, plan_res)
+    (results, moves_log, touched_cloud_paths, touched_local_paths, moved_src_dirs, sidecars_moved,
+     succeeded, skipped, failed, stopped) = _apply_manual_files(
+        plan_res, action, adapter, storage_kind, progress_cb, cancel_event, target_root)
+    total_items = len(plan_res["items"])
     cleaned_dirs: list[str] = []
     if moved_src_dirs and bool(payload.get("cleanup_empty_dirs", True)):
         try:
             cleaned_dirs = _cleanup_manual_organize_empty_dirs(
-                db,
-                adapter=adapter,
-                storage_kind=storage_kind,
-                account_id=resolved_acc_id,
-                account_name=resolved_acc_name,
-                explicit_source_root=str(payload.get("source_root") or "").strip(),
-                target_root=target_root,
-                moved_src_dirs=moved_src_dirs,
+                db, adapter=adapter, storage_kind=storage_kind, account_id=resolved_acc_id,
+                account_name=resolved_acc_name, explicit_source_root=str(payload.get("source_root") or "").strip(),
+                target_root=target_root, moved_src_dirs=moved_src_dirs,
             )
         except Exception as clean_exc:
             logger.warning("manual_organize cleanup_empty_dirs warning: %s", clean_exc)
@@ -1608,7 +1652,18 @@ def _apply_manual_organize_locked(
         except Exception as cb_exc:
             logger.debug("manual_organize final progress_cb warning: %s", cb_exc)
 
+    episode_groups.persist_manual_orders(db, payload, results)
+    if succeeded > 0:
+        try:
+            from app.services.organize_records_query import resolve_superseded_failed_from_manual_results
+            resolve_superseded_failed_from_manual_results(db, results)
+        except Exception as res_exc:
+            logger.debug("manual_organize resolve_superseded_failed_items skipped: %s", res_exc)
+    mutation = {}
     if storage_kind == "cloud" and resolved_acc_id and touched_cloud_paths:
+        from app.services.media_lineage.store import record_manual_moves
+        record_manual_moves(db, resolved_acc_id, results)
+        mutation = retire_moves(db, resolved_acc_id, moves_log, original)
         invalidate_lsdir_cache_for_paths(db, account_id=resolved_acc_id, paths=touched_cloud_paths)
         # v2.41.3: 清理目录缓存后提交，避免后续刮削/STRM/Emby 刷库等外部网络 I/O 期间持有写锁
         db.commit()
@@ -1624,7 +1679,7 @@ def _apply_manual_organize_locked(
                 scrape_summary = manual_organize_ops.run_manual_scrape(
                     db,
                     storage_kind="local",
-                    paths=new_paths,
+                    paths=new_paths, episode_orders={r["target_path"]: r for r in results if r.get("episode_group_id")},
                     media_type=str(payload.get("media_type") or "auto") or "auto",
                     tmdb_id=int(payload["tmdb_id"]) if payload.get("tmdb_id") not in (None, "") else None,
                     title=str(payload.get("title") or ""),
@@ -1643,10 +1698,17 @@ def _apply_manual_organize_locked(
             else (touched_local_paths or [str(it.get("target_path") or it.get("origin_path") or "") for it in results if it.get("status") == "success"])
         )
         pending_sync = {"storage_kind": storage_kind, "account_id": resolved_acc_id, "touched_paths": all_touched, "trigger": "organize_records.manual_organize", "rebuild_strm": (storage_kind == "cloud") and bool(payload.get("sync_strm", True)), "refresh_media": True}
+        from app.services.storage_mutation_bus import emit_simple_mutation
+        emit_simple_mutation(
+            source=f"manual_organize:{storage_kind}", ops=["move", "rename"],
+            paths=_manual_mutation_paths(storage_kind, all_touched), metadata=mutation,
+            account_id=int(resolved_acc_id or 0), account_name=str(resolved_acc_name or ""),
+            drive_type=acc_dt,
+            storage_kind=storage_kind, write_through_done=storage_kind != "cloud",
+            rebuild_strm=False, refresh_media=False,
+        )
         if not defer_media_sync:
             sync_after_storage_mutation(db, **pending_sync)
-        from app.services.storage_mutation_bus import emit_simple_mutation
-        emit_simple_mutation(source="manual_organize:cloud" if storage_kind == "cloud" else "manual_organize:local", ops=["move", "rename"], paths=list(all_touched or [])[:64], account_id=int(resolved_acc_id or 0), account_name=str(resolved_acc_name or ""), storage_kind=storage_kind, write_through_done=True, rebuild_strm=False, refresh_media=False)
     batch_id = operation_logs.write_operation_log(
         db, module="organize_records", action="manual_organize",
         status="stopped" if stopped else ("success" if failed == 0 else ("partial" if succeeded > 0 else "failed")),
@@ -1696,10 +1758,8 @@ def _apply_manual_organize_locked(
             plug_res = dispatch_organize_plugins(
                 {
                     "event": "manual_organize_done",
-                    "batch_id": batch_id,
-                    "storage_kind": storage_kind,
-                    "account_name": resolved_acc_name or "",
-                    "target_root": target_root,
+                    "batch_id": batch_id, "storage_kind": storage_kind,
+                    "account_name": resolved_acc_name or "", "target_root": target_root,
                     "applied_count": succeeded,
                     "failed_count": failed,
                     "items": plug_items[:100],

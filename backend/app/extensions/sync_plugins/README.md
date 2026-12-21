@@ -1,12 +1,18 @@
 # 同步任务插件开发指南
 
-本目录下的插件用于在“同步任务”执行完成后扩展能力（例如：生成 strm、刷新 Emby/Plex、通知等）。
+本目录下的插件用于在“同步任务”执行完成后扩展能力（例如生成 STRM、发送通知）。
+
+内置 Emby 和 Plex 同步插件已退役。自定义同步插件不能使用 Emby、Plex 或 OpenList 作为文件名或插件名，无论大小写。
+
+自动刷库由「媒体库与刮削补全 → 媒体库目标」统一管理。旧配置行保留并停用，空模板不会触发提醒。已启用且有效的配置按类型和服务器来源复用或创建目标。若旧令牌缺失，保存同类型、同源且令牌有效的目标后会解除提醒。跨实例整库恢复更换密钥后，重启服务再迁移。
+
+旧任务的 `emby.media_id = "0"` 和 `plex.enable = false` 仍分别关闭对应服务的刷新。多个任务写入同一个 STRM 目录时，只跳过所有任务都禁用的服务。重建遇忙最多回队 3 次。
 
 转存/追剧任务插件请看 `../plugins/README.md`。
 
 ## 目录与命名
 
-- **插件位置**：`backend/app/extensions/sync_plugins/`
+- **插件位置**：内置插件位于 `backend/app/extensions/sync_plugins/`，用户插件位于应用数据目录的 `custom_plugins/sync/`。
 - **命名规范**
   - 文件名：小写（如 `smartstrm.py`, `alist_strm_gen.py`）
   - 类名：使用 `module_name.capitalize()` 规则（如 `smartstrm.py` → `Smartstrm`；`alist_strm_gen.py` → `Alist_strm_gen`）
@@ -73,7 +79,7 @@ class YourPlugin:
 
 注意：
 - 同步任务插件当前不会传入网盘账号实例，`account` 固定为 `None`。
-- 只有当插件实例 `is_active=True` 才会进入执行流程；若插件做了连通性校验（如 Emby/Plex/SmartStrm），校验失败会导致 `is_active=False`，从而被跳过。
+- 只有当插件实例 `is_active=True` 才会进入执行流程。
 
 ## task / tree 入参形状（参考）
 

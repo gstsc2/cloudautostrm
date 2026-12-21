@@ -1,21 +1,10 @@
-"""v3.2.1 (P0-6): 123 网盘 403 download err: 50006 零流量秒传临时副本绕过与延迟安全 GC。
-
-核心机制（100% 对照生产实测验证）：
-1. 在账号根目录下懒建独立隐藏目录 `/_cloudautostrm_play_tmp`（已从 lsdir_cache 与 STRM 扫盘默认排除）；
-2. 凭源文件 `(etag, size)` 复用 `Pan123Adapter._reuse_file` 零流量秒传出全新文件记录 `play-<24hex>-<原文件名>`，
-   改变 123 边缘签链参数 (`bzs/p0`)，再沿 `auto_redirect=0` HTTP 210 解出 `cjjd19.com` 边缘直链；
-3. 同一 `(account_id, etag, size)` 在 TTL 窗口（15 min）内复用同一临时副本，防止 Seek 狂建文件；
-4. 延迟 GC（2 小时无访问才回收）严格执行双白名单校验：仅限 `_cloudautostrm_play_tmp` 目录内且文件名匹配 `^play-[0-9a-f]{24}-.+`。
-"""
-
 from __future__ import annotations
 
+from app.services import pro_engine_bridge as _pro
+
+from contextvars import ContextVar
 import logging
-import os
 import re
-import secrets
-import threading
-import time
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -23,36 +12,20 @@ logger = logging.getLogger(__name__)
 PAN123_EPHEMERAL_DIR_NAME = "_cloudautostrm_play_tmp"
 PAN123_EPHEMERAL_EXCLUDED_DIR_NAMES = frozenset({"_cloudautostrm_play_tmp", ".cloudautostrm_play_tmp"})
 PAN123_EPHEMERAL_PLAY_MODES = ("auto_on_50006", "always", "off")
-DEFAULT_PAN123_EPHEMERAL_PLAY_MODE = "auto_on_50006"
+DEFAULT_PAN123_EPHEMERAL_PLAY_MODE = "off"
 PAN123_EPHEMERAL_NAME_RE = re.compile(r"^play-[0-9a-f]{24}-.+$")
 
 EPHEMERAL_REUSE_TTL_SEC = 900.0
-EPHEMERAL_GC_RETENTION_SEC = 7200.0
+EPHEMERAL_GC_RETENTION_SEC = 21600.0
 EPHEMERAL_GC_MIN_INTERVAL_SEC = 600.0
 RISK_50006_HINT_TTL_SEC = 1800.0
-_MAX_CACHE_ENTRIES = 1024
-
-_LOCK = threading.Lock()
-# (account_id, fid_str) -> expires_at_monotonic
-_RISK_50006_HINTS: dict[tuple[int, str], float] = {}
-# account_id -> tmp_dir_fid (int)
-_TMP_DIR_FID_CACHE: dict[int, int] = {}
-# (account_id, etag, size) -> {"fid": int, "name": str, "s3_key_flag": str, "expires_at": float, "last_used_at": float}
-_REUSE_CACHE: dict[tuple[int, str, int], dict[str, Any]] = {}
-# (account_id, temp_fid) -> {"name": str, "last_used_at": float}
-_GC_TRACKED: dict[tuple[int, int], dict[str, Any]] = {}
-# account_id -> last_gc_monotonic
-_LAST_GC_AT: dict[int, float] = {}
 
 
-def reset_ephemeral_play_state() -> None:
-    """仅供单元测试重置进程内缓存状态。"""
-    with _LOCK:
-        _RISK_50006_HINTS.clear()
-        _TMP_DIR_FID_CACHE.clear()
-        _REUSE_CACHE.clear()
-        _GC_TRACKED.clear()
-        _LAST_GC_AT.clear()
+def get_ephemeral_gc_retention_sec() -> float:
+    from app.services.community_rules_bundle import get_drive_risk_hint
+
+    seconds = get_drive_risk_hint("123pan", "min_ephemeral_protect_sec", int(EPHEMERAL_GC_RETENTION_SEC))
+    return float(max(1800, min(86400, seconds)))
 
 
 def is_50006_risk_error_text(text: Any) -> bool:
@@ -60,287 +33,201 @@ def is_50006_risk_error_text(text: Any) -> bool:
     return "50006" in low or ("1010" in low and "download err" in low)
 
 
-def mark_50006_detected(account_id: int, fid: str, *, ttl_sec: float = RISK_50006_HINT_TTL_SEC) -> None:
-    aid = int(account_id or 0)
-    fstr = str(fid or "").strip()
-    if aid <= 0 or not fstr:
-        return
-    now = time.monotonic()
-    with _LOCK:
-        if len(_RISK_50006_HINTS) >= _MAX_CACHE_ENTRIES:
-            expired = [k for k, exp in _RISK_50006_HINTS.items() if exp <= now]
-            for k in expired:
-                _RISK_50006_HINTS.pop(k, None)
-        _RISK_50006_HINTS[(aid, fstr)] = now + max(60.0, float(ttl_sec))
+
+# A playback flight can try other authorized accounts before allocating a new replica.
+defer_replica_write = ContextVar("pan123_defer_replica_write", default=False)
 
 
-def has_recent_50006(account_id: int, fid: str) -> bool:
-    aid = int(account_id or 0)
-    fstr = str(fid or "").strip()
-    if aid <= 0 or not fstr:
-        return False
-    now = time.monotonic()
-    with _LOCK:
-        exp = _RISK_50006_HINTS.get((aid, fstr), 0.0)
-        if exp > now:
-            return True
-        if exp > 0.0:
-            _RISK_50006_HINTS.pop((aid, fstr), None)
-        return False
+# Bound only while resolving a single candidate. Always reset in finally.
+risk_observer = ContextVar("pan123_risk_observer", default=None)
 
 
-def _sanitize_ephemeral_filename(origin_name: str) -> str:
-    base = os.path.basename(str(origin_name or "video.mkv").replace("\\", "/")).strip()
-    if not base or base in (".", ".."):
-        base = "video.mkv"
-    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", base).strip(" .") or "video.mkv"
-    stem, ext = os.path.splitext(cleaned)
-    ext = ext[:16]
-    max_stem = max(8, 160 - len(ext))
-    return f"play-{secrets.token_hex(12)}-{stem[:max_stem]}{ext}"
+def observe_50006(fid=""):
+    callback = risk_observer.get()
+    if callback:
+        callback(fid)
 
 
-def _ensure_ephemeral_dir_fid(adapter: Any, account_id: int) -> int:
-    aid = int(account_id or 0)
-    with _LOCK:
-        cached = _TMP_DIR_FID_CACHE.get(aid)
-        if cached and cached > 0:
-            return cached
-
-    ls_res = adapter.ls_dir("0", max_items=1000)
-    if isinstance(ls_res, dict) and ls_res.get("code") == 0:
-        for it in (ls_res.get("data") or {}).get("list") or []:
-            if it.get("dir") and str(it.get("file_name") or "") == PAN123_EPHEMERAL_DIR_NAME:
-                found_id = int(it.get("fid") or 0)
-                if found_id > 0:
-                    with _LOCK:
-                        _TMP_DIR_FID_CACHE[aid] = found_id
-                    return found_id
-
-    mk_res = adapter._mkdir_under(0, PAN123_EPHEMERAL_DIR_NAME)
-    if isinstance(mk_res, dict) and mk_res.get("code") == 0:
-        data_obj = mk_res.get("data") if isinstance(mk_res.get("data"), dict) else {}
-        info = data_obj.get("Info") if isinstance(data_obj.get("Info"), dict) else {}
-        dir_id = int(info.get("FileId") or data_obj.get("dirID") or 0)
-        if dir_id > 0:
-            with _LOCK:
-                _TMP_DIR_FID_CACHE[aid] = dir_id
-            return dir_id
-
-    # 二次核查（防并发建同名目录）
-    ls_retry = adapter.ls_dir("0", max_items=1000)
-    if isinstance(ls_retry, dict) and ls_retry.get("code") == 0:
-        for it in (ls_retry.get("data") or {}).get("list") or []:
-            if it.get("dir") and str(it.get("file_name") or "") == PAN123_EPHEMERAL_DIR_NAME:
-                found_id = int(it.get("fid") or 0)
-                if found_id > 0:
-                    with _LOCK:
-                        _TMP_DIR_FID_CACHE[aid] = found_id
-                    return found_id
-    raise RuntimeError(f"123 创建临时播放目录 {PAN123_EPHEMERAL_DIR_NAME} 失败")
+class ReplicaDeferred(RuntimeError):
+    """An existing replica was unavailable. Try the remaining candidates first."""
 
 
-def _sign_ephemeral_edge_url(
-    adapter: Any,
-    *,
-    temp_fid: int,
-    etag: str,
-    temp_name: str,
-    s3_key_flag: str,
-    size: int,
-    user_agent: str,
-    allow_dispatcher_redirect: bool = False,
-) -> str:
-    """对秒传临时副本调用 Web download_info 签链。
-
-    - 302 直连模式 (`allow_dispatcher_redirect=True`)：对 `vip-download-cdn.123295.com` 等调度链改写
-      `auto_redirect=0 -> auto_redirect=1` 直接下发，由观众播放器用自身 IP 就近调度 `cjjd19.com`
-      边缘节点，彻底避免 VPS 解 HTTP 210 签出跨 IP 边缘链引发的 Range/Seek 403 断播；
-    - 服务端中转模式 (`allow_dispatcher_redirect=False`)：保持 `auto_redirect=0` 走 HTTP 210 JSON
-      解出与服务端同源 IP 的 `cjjd19.com` 边缘直链。
-    """
-    download_url = adapter._request_web_download_info(
-        temp_fid,
-        etag=etag,
-        file_name=temp_name,
-        s3_key_flag=s3_key_flag,
-        size=size,
-    )
-    candidate_url = adapter._decode_123_download_params(download_url)
-    if allow_dispatcher_redirect and adapter._is_123_dispatcher_url(candidate_url):
-        return adapter._assert_safe_public_123_url(
-            adapter._rewrite_123_dispatcher_auto_redirect(candidate_url), "临时副本调度直链"
-        )
-    if adapter._is_123_final_edge_url(candidate_url):
-        return adapter._assert_safe_public_123_url(candidate_url, "边缘直链")
-    return adapter._probe_123_download_url(candidate_url, user_agent=user_agent)
-
-
-def resolve_ephemeral_download_url(
-    adapter: Any,
-    *,
-    account_id: int,
-    file_meta: dict[str, Any],
-    user_agent: str = "",
-    allow_dispatcher_redirect: bool = False,
-) -> tuple[str, str]:
-    """为 123 文件零流量秒传临时副本并签出可播边缘直链（同文件 TTL 复用 + 异步延迟 GC）。"""
-    etag = str(file_meta.get("etag") or file_meta.get("Etag") or "").strip()
-    size = int(file_meta.get("size") or file_meta.get("Size") or 0)
-    origin_name = str(file_meta.get("file_name") or file_meta.get("FileName") or "video.mkv").strip()
-    if not etag or size <= 0:
-        raise RuntimeError("123 临时秒传副本缺少有效 etag 或 size")
-
-    aid = int(account_id or 0)
-    reuse_key = (aid, etag, size)
-    now = time.monotonic()
-
-    cached_entry: dict[str, Any] | None = None
-    with _LOCK:
-        ent = _REUSE_CACHE.get(reuse_key)
-        if ent is not None and float(ent.get("expires_at") or 0.0) > now:
-            ent["last_used_at"] = now
-            cached_entry = dict(ent)
-            tk = (aid, int(ent["fid"]))
-            if tk in _GC_TRACKED:
-                _GC_TRACKED[tk]["last_used_at"] = now
-
-    if cached_entry is not None:
-        try:
-            edge_url = _sign_ephemeral_edge_url(
-                adapter,
-                temp_fid=int(cached_entry["fid"]),
-                etag=etag,
-                temp_name=str(cached_entry["name"]),
-                s3_key_flag=str(cached_entry.get("s3_key_flag") or ""),
-                size=size,
-                user_agent=user_agent,
-                allow_dispatcher_redirect=bool(allow_dispatcher_redirect),
-            )
-            return edge_url, str(cached_entry["fid"])
-        except Exception as exc:
-            logger.debug("[123pan] cached ephemeral replica sign failed fid=%s, recreating: %s", cached_entry["fid"], exc)
-            with _LOCK:
-                _REUSE_CACHE.pop(reuse_key, None)
-
-    tmp_dir_fid = _ensure_ephemeral_dir_fid(adapter, aid)
-    temp_name = _sanitize_ephemeral_filename(origin_name)
-    reuse_res = adapter._reuse_file(tmp_dir_fid, temp_name, etag, size)
-    if not isinstance(reuse_res, dict) or reuse_res.get("code") != 0:
-        msg = (reuse_res or {}).get("message") if isinstance(reuse_res, dict) else "unknown"
-        raise RuntimeError(f"123 临时秒传副本创建失败: {msg}")
-
-    data_obj = reuse_res.get("data") if isinstance(reuse_res.get("data"), dict) else {}
-    info = data_obj.get("Info") if isinstance(data_obj.get("Info"), dict) else {}
-    temp_fid = int(info.get("FileId") or data_obj.get("FileId") or 0)
-    temp_s3_key_flag = str(info.get("S3KeyFlag") or info.get("s3KeyFlag") or file_meta.get("s3_key_flag") or "").strip()
-
-    if temp_fid <= 0:
-        # 兜底从临时目录按精确文件名对齐新 FileId
-        ls_tmp = adapter.ls_dir(str(tmp_dir_fid), max_items=1000)
-        if isinstance(ls_tmp, dict) and ls_tmp.get("code") == 0:
-            for it in (ls_tmp.get("data") or {}).get("list") or []:
-                if not it.get("dir") and str(it.get("file_name") or "") == temp_name:
-                    temp_fid = int(it.get("fid") or 0)
-                    temp_s3_key_flag = str(it.get("s3_key_flag") or temp_s3_key_flag)
-                    break
-    if temp_fid <= 0:
-        raise RuntimeError("123 临时秒传副本未返回有效 FileId")
-
-    edge_url = _sign_ephemeral_edge_url(
-        adapter,
-        temp_fid=temp_fid,
-        etag=etag,
-        temp_name=temp_name,
-        s3_key_flag=temp_s3_key_flag,
-        size=size,
-        user_agent=user_agent,
-        allow_dispatcher_redirect=bool(allow_dispatcher_redirect),
-    )
-
-    now_done = time.monotonic()
-    with _LOCK:
-        if len(_REUSE_CACHE) >= _MAX_CACHE_ENTRIES:
-            expired = [k for k, v in _REUSE_CACHE.items() if float(v.get("expires_at") or 0.0) <= now_done]
-            for k in expired:
-                _REUSE_CACHE.pop(k, None)
-        _REUSE_CACHE[reuse_key] = {
-            "fid": temp_fid,
-            "name": temp_name,
-            "s3_key_flag": temp_s3_key_flag,
-            "expires_at": now_done + EPHEMERAL_REUSE_TTL_SEC,
-            "last_used_at": now_done,
-        }
-        _GC_TRACKED[(aid, temp_fid)] = {"name": temp_name, "last_used_at": now_done}
-
-    _maybe_schedule_gc(adapter, aid, now_done)
-    return edge_url, str(temp_fid)
+class ReplicaRecoveryFailed(RuntimeError):
+    """The single controlled recovery failed or the write budget refused it."""
 
 
 def is_non_fallback_123_err(err_text: str, code_val: Any = None) -> bool:
     low = str(err_text or "").lower()
-    if str(code_val or "") in ("401", "403", "429"):
+    if str(code_val or "") in ("401", "403", "429", "5113"):
         return True
     return any(
         kw in low
         for kw in (
-            "429", "今日流量", "流量已达上限", "流量不足", "日流量", "今日下载", "配额",
-            "超出每日", "quota", "traffic", "限流", "频控", "频繁", "风控", "rate limit", "too many requests",
+            "429", "5113", "今日流量", "流量已达上限", "流量不足", "自用下载流量不足", "日流量", "今日下载", "配额",
+            "超出每日", "quota", "traffic", "bandwidth limit", "限流", "频控", "频繁", "风控",
+            "risk control", "risk_control", "rate limit", "too many requests",
         )
     )
 
 
-def maybe_resolve_ephemeral_before_direct(
-    adapter: Any,
-    *,
-    account_id: int,
-    fid_str: str,
-    file_meta: dict[str, Any],
-    user_agent: str,
-    prefer_ephemeral_replica: bool,
-    ephemeral_play_mode: str,
-    allow_dispatcher_redirect: bool = False,
-) -> str | None:
-    eff_mode = str(ephemeral_play_mode or "auto_on_50006").strip().lower()
-    if prefer_ephemeral_replica and account_id > 0:
-        mark_50006_detected(account_id, fid_str)
-    has_meta = bool(str(file_meta.get("etag") or file_meta.get("Etag") or "").strip() and int(file_meta.get("size") or file_meta.get("Size") or 0) > 0)
-    if eff_mode != "off" and has_meta and (prefer_ephemeral_replica or eff_mode == "always" or has_recent_50006(account_id, fid_str)):
-        eph_url, _ = resolve_ephemeral_download_url(
-            adapter,
-            account_id=account_id,
-            file_meta=file_meta,
-            user_agent=user_agent,
-            allow_dispatcher_redirect=bool(allow_dispatcher_redirect),
-        )
-        return eph_url
-    return None
+# Directory scans outside playback retain the regular pagination/retry policy.
+playback_listing = ContextVar("pan123_playback_listing", default=False)
 
 
-def try_ephemeral_on_50006_error(
+def download_response(resp):
+    from app.extensions.adapters.base_adapter import AdapterProtocolError, safe_parse_json
+    from app.services.routing_v2.playback_errors import RateLimited, explicit_provider_code
+
+    status = getattr(resp, "status_code", 200)
+    headers = getattr(resp, "headers", None) or {}
+    retry = headers.get("Retry-After") or headers.get("retry-after")
+    if status == 429:
+        raise RateLimited(retry)
+    try:
+        result = safe_parse_json(resp, "123 云盘")
+    except AdapterProtocolError:
+        if status in (403, 503) and retry:
+            raise RateLimited(retry)
+        if status not in (401, 403):
+            raise
+        result = {"code": status}
+    code = explicit_provider_code(result)
+    if code == "429" or (status in (403, 503) and retry and code is None):
+        raise RateLimited(retry or result.get("retry_after"))
+    return dict(result, http_status=status, retry_after=retry or result.get("retry_after"))
+
+
+class DownloadError(RuntimeError):
+    """Keep provider fields independent of the human-readable diagnostic."""
+
+    def __init__(self, result):
+        self.errno = result.get("errno")
+        self.code = result.get("code")
+        self.http_status = result.get("http_status") or result.get("status_code")
+        self.retry_after = (result.get("retry_after") or result.get("Retry-After")
+                            or (result.get("headers") or {}).get("Retry-After"))
+        message = str(result.get("message") or result.get("msg") or "获取下载信息失败")
+        code = self.code if self.code not in (None, 0, 200, "0", "200") else self.errno
+        codes = {str(self.code), str(self.errno), str(self.http_status)}
+        self.server_error = any(re.fullmatch(r"5[0-9]{2}", value) for value in codes)
+        risk_50006 = "50006" in codes or is_50006_risk_error_text(message)
+        blocked = risk_50006 or bool(codes & {"403", "429", "5113"}) or is_non_fallback_123_err(message)
+        self.auth_expired = (str(self.code) == "401" or self.http_status == 401) and not (blocked or self.server_error)
+        self.terminal = blocked or "401" in codes
+        if risk_50006:
+            message = "download err: 50006"
+        elif str(code) == "401" or self.http_status == 401:
+            message = "登录已失效"
+        super().__init__(f"123 {message} (code={code})")
+
+
+def check_download(result):
+    if not isinstance(result, dict):
+        raise ValueError("123 下载响应格式异常")
+    # Legacy adapter mocks and local results omit transport status entirely.
+    status = result.get("http_status", result.get("status_code", 200))
+    raw_code = result.get("code", result.get("errno"))
+    raw_errno = result.get("errno")
+    if (isinstance(raw_code, bool) or isinstance(raw_errno, bool) or isinstance(status, bool)
+            or raw_code not in (0, 200, "0", "200")
+            or raw_errno not in (None, 0, "0", 200, "200")
+            or not re.fullmatch(r"2[0-9]{2}", str(status))):
+        error = DownloadError(result)
+        if "429" in {str(error.code), str(error.errno), str(error.http_status)}:
+            from app.services.routing_v2.playback_errors import RateLimited
+            raise RateLimited(error.retry_after) from error
+        raise error
+
+
+def check_listing(result):
+    """Stop before a second endpoint only for terminal playback errors."""
+    if not playback_listing.get():
+        return
+    try:
+        check_download(result)
+    except DownloadError as exc:
+        if exc.terminal or result.get("code") == 0:
+            raise
+
+
+def download_body(fid_int, etag, file_name, s3_key_flag, size, raw_type):
+    return {
+        "driveId": 0,
+        "etag": str(etag or ""),
+        "fileId": int(fid_int),
+        "fileName": str(file_name or ""),
+        "s3keyFlag": str(s3_key_flag or ""),
+        "size": int(size or 0),
+        "type": int(raw_type or 0),
+    }
+
+
+def _download_info(adapter, url, body, headers=None, **sign_options):
+    for replay in (False, True):
+        signed_url = adapter._sign_path_123(url, **sign_options)
+        used_auth = getattr(adapter, "_authorization", "")
+        request_headers = {**(headers or {}), "Authorization": used_auth}
+        result = adapter._request("POST", signed_url, json_data=body, headers=request_headers, timeout=25)
+        try:
+            check_download(result)
+            return result
+        except DownloadError as exc:
+            if replay or exc.server_error:
+                # Neither the alternate Web host nor Android fallback may extend this attempt.
+                exc.terminal = True
+                raise
+            if not exc.auth_expired or not adapter._refresh_web_authorization_once(used_auth):
+                raise
+
+
+def web_download_url(adapter, body):
+    for base in ("https://yun.123pan.com", adapter._api_base):
+        try:
+            result = _download_info(adapter, f"{base}/b/api/file/download_info", body)
+        except DownloadError as exc:
+            if exc.terminal or base == adapter._api_base:
+                raise
+            continue
+        url = str((result.get("data") or {}).get("DownloadUrl") or "").strip()
+        if url:
+            return url
+        break
+    raise RuntimeError("123 云盘未返回 DownloadUrl")
+
+
+def request_android_download_info(
     adapter: Any,
-    exc: BaseException,
+    fid_int: int,
     *,
-    account_id: int,
-    fid_str: str,
-    file_meta: dict[str, Any],
-    user_agent: str,
-    ephemeral_play_mode: str,
-    allow_dispatcher_redirect: bool = False,
-) -> str | None:
-    eff_mode = str(ephemeral_play_mode or "auto_on_50006").strip().lower()
-    has_meta = bool(str(file_meta.get("etag") or file_meta.get("Etag") or "").strip() and int(file_meta.get("size") or file_meta.get("Size") or 0) > 0)
-    if eff_mode != "off" and has_meta and is_50006_risk_error_text(exc):
-        mark_50006_detected(account_id, fid_str)
-        eph_url, _ = resolve_ephemeral_download_url(
-            adapter,
-            account_id=account_id,
-            file_meta=file_meta,
-            user_agent=user_agent,
-            allow_dispatcher_redirect=bool(allow_dispatcher_redirect),
-        )
-        return eph_url
-    return None
+    etag: str = "",
+    file_name: str = "",
+    s3_key_flag: str = "",
+    size: int = 0,
+    raw_type: int = 0,
+) -> str:
+    """v3.3.0: 复用同一 Web Bearer Token 调用 123 Android `/a/api/file/download_info`（直出 `123773.com` 原生 302 调度链）。"""
+    if not adapter._ensure_login():
+        raise RuntimeError("123 云盘未登录或 Authorization 已失效")
+    body = download_body(fid_int, etag, file_name, s3_key_flag, size, raw_type)
+    android_headers = {
+        "content-type": "application/json",
+        "platform": "android",
+        "app-version": adapter.ANDROID_APP_VERSION,
+        "x-app-version": adapter.ANDROID_X_APP_VERSION,
+        "osversion": adapter._os_version,
+        "devicetype": adapter._device_type,
+        "devicename": adapter.ANDROID_DEVICE_BRAND,
+        "user-agent": f"123pan/v{adapter.ANDROID_X_APP_VERSION}({adapter._os_version};{adapter.ANDROID_DEVICE_BRAND})",
+    }
+    res = _download_info(
+        adapter, f"{adapter._api_base}/a/api/file/download_info", body, android_headers,
+        os_name="android",
+        version=adapter.ANDROID_APP_VERSION,
+    )
+    download_url = str(((res.get("data") or {}).get("DownloadUrl")) or "").strip()
+    if not download_url:
+        raise RuntimeError("123 Android 未返回 DownloadUrl")
+    return download_url
 
 
 def resolve_123_download_by_path(
@@ -350,7 +237,7 @@ def resolve_123_download_by_path(
     *,
     known_parent_fid: str = "",
     prefer_ephemeral_replica: bool = False,
-    ephemeral_play_mode: str = "auto_on_50006",
+    ephemeral_play_mode: str = "off",
     account_id: int = 0,
     allow_dispatcher_redirect: bool = False,
 ) -> dict[str, Any]:
@@ -375,8 +262,13 @@ def resolve_123_download_by_path(
             if matched is not None:
                 target_item = matched
         except Exception as exc:
+            from app.services.routing_v2.playback_errors import stop_unsafe_retry
+            stop_unsafe_retry(exc)
+            if getattr(exc, "terminal", False):
+                raise
             low_err = str(exc or "").lower()
-            if any(tok in low_err for tok in ("401", "403", "429", "频繁", "限流", "风控", "token", "登录")):
+            if is_non_fallback_123_err(low_err, getattr(exc, "code", None)) or any(
+                    tok in low_err for tok in ("401", "403", "token", "登录")):
                 raise
             logger.debug("[123pan] known_parent_fid=%s fast resolve miss for %s, falling back: %s", known_pid, normalized, exc)
 
@@ -432,25 +324,10 @@ def resolve_123_download_by_path(
         "url": url,
         "file_name": str(target_item.get("file_name") or ""),
         "size": int(target_item.get("size") or 0),
-        "headers": {"Referer": f"{adapter._api_base}/", "User-Agent": str(user_agent or adapter.WEB_USER_AGENT)},
+        # Dispatcher redirects are explicitly resolved without private headers.
+        "headers": {} if allow_dispatcher_redirect else {
+            "Referer": f"{adapter._api_base}/", "User-Agent": str(user_agent or adapter.WEB_USER_AGENT)},
     }
-
-
-def pan123_needs_ephemeral_path(
-    drive_key: str,
-    account_id: int,
-    cached_fid: str | None,
-    prefer_ephemeral_replica: bool,
-    pan123_ephemeral_play_mode: str,
-) -> bool:
-    if drive_key != "123":
-        return False
-    mode = str(pan123_ephemeral_play_mode or "auto_on_50006").strip().lower()
-    if mode == "off":
-        return False
-    if prefer_ephemeral_replica or mode == "always":
-        return True
-    return bool(cached_fid and has_recent_50006(account_id, str(cached_fid)))
 
 
 def resolve_pan123_by_path(
@@ -467,7 +344,7 @@ def resolve_pan123_by_path(
     p123_kw: dict[str, Any] = {
         "user_agent": user_agent,
         "prefer_ephemeral_replica": bool(prefer_ephemeral_replica),
-        "ephemeral_play_mode": str(pan123_ephemeral_play_mode or "auto_on_50006"),
+        "ephemeral_play_mode": str(pan123_ephemeral_play_mode or "off"),
         "account_id": account_id,
         "allow_dispatcher_redirect": bool(allow_dispatcher_redirect),
     }
@@ -488,91 +365,84 @@ def resolve_pan123_by_path(
             return adapter.resolve_download_by_path(cand, user_agent=user_agent)
 
 
-def gc_expired_ephemeral_files(
-    adapter: Any,
-    *,
-    account_id: int,
-    retention_sec: float = EPHEMERAL_GC_RETENTION_SEC,
-    now: float | None = None,
-) -> int:
-    """安全延迟清理 `/_cloudautostrm_play_tmp` 内超时未访问的 `play-<24hex>-*` 临时副本（双白名单防误删）。"""
-    aid = int(account_id or 0)
-    now_mono = time.monotonic() if now is None else float(now)
-    with _LOCK:
-        tmp_dir_fid = _TMP_DIR_FID_CACHE.get(aid, 0)
-        tracked_snapshot = {
-            fid: dict(meta) for (a_key, fid), meta in _GC_TRACKED.items() if a_key == aid
-        }
-        active_reuse_fids = {
-            int(v["fid"])
-            for (a_key, _, _), v in _REUSE_CACHE.items()
-            if a_key == aid and float(v.get("expires_at") or 0.0) > now_mono
-        }
 
-    if tmp_dir_fid <= 0:
-        return 0
 
-    ls_res = adapter.ls_dir(str(tmp_dir_fid), max_items=1000)
-    if not isinstance(ls_res, dict) or ls_res.get("code") != 0:
-        return 0
+def resolve_ephemeral_download_url(*args, **kwargs):
+    return _pro.call("pan123", "orchestrate_123_ephemeral_recovery", ("", ""), *args, **kwargs)
 
-    now_wall = time.time()
-    to_delete: list[str] = []
-    for it in (ls_res.get("data") or {}).get("list") or []:
-        if it.get("dir"):
-            continue
-        name = str(it.get("file_name") or "").strip()
-        if not PAN123_EPHEMERAL_NAME_RE.match(name):
-            continue
-        fid_int = int(it.get("fid") or 0)
-        if fid_int <= 0 or fid_int in active_reuse_fids:
-            continue
-        tracked = tracked_snapshot.get(fid_int)
-        if tracked is not None:
-            if (now_mono - float(tracked.get("last_used_at") or 0.0)) < retention_sec:
+
+def maybe_heal_123_dispatcher_50006(adapter, dispatcher_url, **kwargs):
+    return _pro.call("pan123", "maybe_heal_123_dispatcher_50006", dispatcher_url, adapter, dispatcher_url, **kwargs)
+
+
+def maybe_resolve_ephemeral_before_direct(*args, **kwargs):
+    return _pro.call("pan123", "maybe_resolve_ephemeral_before_direct", None, *args, **kwargs)
+
+
+def try_ephemeral_on_50006_error(*args, **kwargs):
+    return _pro.call("pan123", "try_ephemeral_on_50006_error", None, *args, **kwargs)
+
+
+def pan123_needs_ephemeral_path(*args, **kwargs):
+    return _pro.call("pan123", "pan123_needs_ephemeral_path", False, *args, **kwargs)
+
+
+def gc_expired_ephemeral_files(*args, **kwargs):
+    return _pro.call("pan123", "gc_expired_ephemeral_files", 0, *args, **kwargs)
+
+
+def has_recent_50006(*args, **kwargs):
+    return _pro.call("pan123", "has_recent_50006", False, *args, **kwargs)
+
+
+def has_android_preferred(*args, **kwargs):
+    return _pro.call("pan123", "has_android_preferred", False, *args, **kwargs)
+
+
+def mark_50006_detected(*args, **kwargs):
+    return _pro.call("pan123", "mark_50006_detected", None, *args, **kwargs)
+
+
+def mark_android_preferred(*args, **kwargs):
+    return _pro.call("pan123", "mark_android_preferred", None, *args, **kwargs)
+
+
+def clear_android_preferred(*args, **kwargs):
+    return _pro.call("pan123", "clear_android_preferred", None, *args, **kwargs)
+
+
+def reset_ephemeral_play_state(*args, **kwargs):
+    return _pro.call("pan123", "reset_ephemeral_play_state", None, *args, **kwargs)
+
+
+def probe_123_dispatcher_for_50006(*args, **kwargs):
+    return _pro.call("pan123", "probe_123_dispatcher_for_50006", False, *args, **kwargs)
+
+
+def probe_123_dispatcher_status(*args, **kwargs):
+    return _pro.call("pan123", "probe_123_dispatcher_status", "inconclusive", *args, **kwargs)
+
+
+def _read_bounded_bytes(resp_obj: Any, limit: int) -> bytes:
+    iter_fn = getattr(resp_obj, "iter_content", None)
+    if callable(iter_fn):
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in iter_fn(chunk_size=min(4096, limit)):
+            if not chunk:
                 continue
-            to_delete.append(str(fid_int))
-        else:
-            # 历史重启遗留的 play-<24hex>-* 孤儿副本：仅当远端更新时间早于保留期才回收
-            raw_mtime = it.get("updated_at") or it.get("update_time") or it.get("create_time")
-            try:
-                ts_val = float(raw_mtime) if isinstance(raw_mtime, (int, float)) else 0.0
-                if ts_val > 1e12:
-                    ts_val /= 1000.0
-            except (TypeError, ValueError):
-                ts_val = 0.0
-            if ts_val > 0.0 and (now_wall - ts_val) >= retention_sec:
-                to_delete.append(str(fid_int))
-
-    if not to_delete:
-        return 0
-    del_res = adapter.delete(to_delete)
-    if isinstance(del_res, dict) and del_res.get("code") == 0:
-        with _LOCK:
-            for fid_s in to_delete:
-                _GC_TRACKED.pop((aid, int(fid_s)), None)
-        logger.info("[123pan] ephemeral play GC cleaned %d expired replicas account_id=%s", len(to_delete), aid)
-        return len(to_delete)
-    return 0
-
-
-def _maybe_schedule_gc(adapter: Any, account_id: int, now_mono: float) -> None:
-    aid = int(account_id or 0)
-    with _LOCK:
-        last_gc = _LAST_GC_AT.get(aid, 0.0)
-        if (now_mono - last_gc) < EPHEMERAL_GC_MIN_INTERVAL_SEC:
-            return
-        _LAST_GC_AT[aid] = now_mono
-
-    try:
-        from app.services.background_jobs import background_job_manager
-
-        background_job_manager.submit(
-            "pan123_ephemeral_gc",
-            lambda _ctx: gc_expired_ephemeral_files(adapter, account_id=aid),
-            name=f"123 临时播放副本清理 (account={aid})",
-            dedup_key=f"pan123_ephemeral_gc:{aid}",
-            priority="low",
-        )
-    except Exception as exc:
-        logger.debug("[123pan] schedule ephemeral GC skipped account_id=%s err=%s", aid, exc)
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8", errors="ignore")
+            take = limit - total
+            if take <= 0:
+                break
+            chunks.append(chunk[:take])
+            total += min(len(chunk), take)
+            if total >= limit:
+                break
+        return b"".join(chunks)
+    raw_content = getattr(resp_obj, "content", b"")
+    if isinstance(raw_content, bytes):
+        return raw_content[:limit]
+    raw_text = getattr(resp_obj, "text", "")
+    return str(raw_text or "").encode("utf-8", errors="ignore")[:limit]

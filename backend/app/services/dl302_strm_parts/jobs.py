@@ -447,7 +447,6 @@ def submit_strm_sync_job(
 ) -> dict[str, Any]:
     """提交后台异步 STRM 全量/增量同步任务（彻底避免大库 HTTP 超时，支持实时进度条与安全暂停续扫）。"""
     from app.db.session import SessionLocal
-
     sync_mode = "full" if str(mode or "").strip().lower() == "full" else "incremental"
     config = _facade().load_effective_strm_config(db)
     if not bool(config.get("strm_enabled")):
@@ -457,7 +456,6 @@ def submit_strm_sync_job(
             "reason": "strm_disabled",
             "message": "STRM 已被环境变量 STRM_ENABLED=0 应急关闭",
         }
-
     root_dir = str(config.get("strm_root_dir") or "/strm")
     root_lock_key = _facade()._strm_root_lock_key(root_dir)
     # 已有同 root 同步运行中时优先复用/互斥拦截（只读不写库）
@@ -652,10 +650,11 @@ def submit_strm_sync_job(
             is_paused = bool(res.get("paused"))
             ok = bool(res.get("ok"))
             cliff_frozen_cnt = int(res.get("cliff_frozen_dirs") or 0)
+            partial = cliff_frozen_cnt or res.get("failed_dirs") or res.get("skipped_os_errors")
             final_msg = str(res.get("message") or ("已暂停" if is_paused else ("同步完成" if ok else "同步失败")))
             _update_strm_sync_job(
                 job_id,
-                status="paused" if is_paused else ("failed" if not ok else ("partial" if cliff_frozen_cnt > 0 else "success")),
+                status="paused" if is_paused else ("partial" if partial else ("success" if ok else "failed")),
                 finished=True,
                 paused=is_paused,
                 stage="paused" if is_paused else ("cliff_frozen" if cliff_frozen_cnt > 0 else "done"),
@@ -672,7 +671,7 @@ def submit_strm_sync_job(
             )
             if is_paused:
                 ctx.finish(status="paused", stage="paused", message=final_msg, result=res)
-            elif not ok:
+            elif not ok and not partial:
                 ctx.finish(
                     status="failed",
                     stage="done",
@@ -680,10 +679,10 @@ def submit_strm_sync_job(
                     error=str(res.get("message") or "同步失败")[:500],
                     result=res,
                 )
-            elif cliff_frozen_cnt > 0:
+            elif partial:
                 ctx.finish(
                     status="partial",
-                    stage="cliff_frozen",
+                    stage="cliff_frozen" if cliff_frozen_cnt else "incomplete",
                     message=final_msg,
                     result=res,
                 )

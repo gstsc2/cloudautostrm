@@ -19,8 +19,7 @@ from datetime import datetime, timezone
 import inspect
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
-from urllib.parse import quote
+from typing import Any, Iterator
 
 import requests
 from sqlalchemy import select
@@ -41,10 +40,11 @@ from app.services.account_write_coordinator import (
     normalize_account_key,
 )
 from app.services.dl302_settings import extract_dl302_cache_base_paths
-from app.services.dl302_strm import DRIVE_TYPE_ROUTE_MAP, iter_safe_strm_files, load_effective_strm_config, rebuild_dl302_strm
+from app.services.dl302_strm import iter_safe_strm_files, load_effective_strm_config, rebuild_dl302_strm
 from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
-from app.services.library_delete import detect_scope, delete_work
+from app.services.library_delete import detect_scope
 from app.services.media_post import refresh as media_refresh
+from app.services.transfer_pipeline_common import verify_copy_size
 
 logger = logging.getLogger(__name__)
 
@@ -166,16 +166,34 @@ def _list_entries(adapter: Any, path: str) -> list[dict[str, Any]]:
     return out
 
 
+def verify_native_upload(
+    adapter: Any, directory: str, name: str, expected_size: int, result: dict[str, Any] | None, *, delete_source: bool,
+) -> str | None:
+    """上传回执可能只回显请求大小。删源前必须从目标盘重新读取实际文件。"""
+    if expected_size <= 0:
+        return
+    receipt = result or {}
+    verify_copy_size(expected_size, receipt.get("size", receipt.get("file_size")))
+    if delete_source:
+        matches = [e for e in _list_entries(adapter, directory) if not e["is_dir"] and e["name"] == name]
+        actual = matches[0]["size"] if len(matches) == 1 else None
+        verify_copy_size(expected_size, actual, before_delete=True)
+        return matches[0]["fid"]
+
+
 def _collect(adapter: Any, work_path: str, *, max_depth: int = 4, max_files: int = 5000) -> tuple[list[dict[str, Any]], int]:
     """返回 (files, total_bytes)；files 里 rel 是相对 work_path 的路径（复用公共跨盘遍历骨架）。"""
+    from app.extensions.runtime.sync_target_paths import check_native_files
     from app.services.transfer_pipeline_common import collect_cloud_tree_files
 
-    return collect_cloud_tree_files(
+    files, total = collect_cloud_tree_files(
         lambda p: _list_entries(adapter, p),
         _clean(work_path),
         max_depth=max_depth,
         max_files=max_files,
     )
+    check_native_files(adapter, files)
+    return files, total
 
 
 def _walk_path_fid(adapter: Any, path: str) -> tuple[str | None, bool]:
@@ -371,173 +389,68 @@ def _resolve_local_dl_base_url() -> str:
     return f"http://127.0.0.1:{port}"
 
 
-def _build_source_dl_urls(src_row: DriveAccount, full_path: str) -> list[str]:
-    """按账号 302_path 构造本机 `/dl/<drive>/...` 候选读取地址（优先相对路径，次选完整路径；默认附加 mode=proxy 经 Go 数据面流代）。"""
-    drive_type = str(getattr(src_row, "drive_type", "") or "").strip()
-    route = DRIVE_TYPE_ROUTE_MAP.get(drive_type)
-    if not route:
-        return []
-    base_url = _resolve_local_dl_base_url()
-    clean_full = _clean(full_path)
-    candidates: list[str] = []
-    for base in extract_dl302_cache_base_paths(src_row):
-        clean_base = _clean(base)
-        if clean_base != "/" and clean_full.startswith(clean_base + "/"):
-            rel = clean_full[len(clean_base) :].lstrip("/")
-            if rel:
-                candidates.append(f"{base_url}{route}/{quote(rel, safe='/')}?mode=proxy")
-    full_rel = clean_full.lstrip("/")
-    if full_rel:
-        full_url = f"{base_url}{route}/{quote(full_rel, safe='/')}?mode=proxy"
-        if full_url not in candidates:
-            candidates.append(full_url)
-    return candidates
-
-
 _STREAM_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
 
-def _load_local_dl2_token() -> str:
+def _lookup_cached_pick_code(account_id: int, fid: str) -> str:
+    """路径可能已被其他文件复用，115 提取码只能按源账号与文件标识查询。"""
+    from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
+
     try:
-        from app.db.session import SessionLocal
-        from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
-
-        with SessionLocal() as s:
-            return str((load_dl302_config(get_or_create_dl302_setting(s)) or {}).get("dl2_url_token") or "").strip()
-    except Exception as exc:
-        logger.debug("migrate load local dl2_url_token skipped: %s", exc)
-        return ""
-
-
-def _lookup_cached_pick_code(src_row: Any, fid: str, full_path: str) -> str:
-    """从本地 lsdir_cache 快速反查 115 pick_code，避免适配器直链回退时重复查盘或丢失 pick_code。"""
-    acc_id = int(getattr(src_row, "id", 0) or 0)
-    if acc_id <= 0 or (not fid and not full_path):
-        return ""
-    try:
-        from app.db.session import SessionLocal
-        from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
-
-        with SessionLocal() as s:
-            if fid:
-                pc = s.execute(
-                    select(DriveAccountLsdirCache.pick_code).where(
-                        DriveAccountLsdirCache.account_id == acc_id,
-                        DriveAccountLsdirCache.fid == str(fid),
-                    ).limit(1)
-                ).scalar_one_or_none()
-                if pc and str(pc).strip():
-                    return str(pc).strip()
-            if full_path:
-                pc = s.execute(
-                    select(DriveAccountLsdirCache.pick_code).where(
-                        DriveAccountLsdirCache.account_id == acc_id,
-                        DriveAccountLsdirCache.full_path == _clean(full_path),
-                    ).limit(1)
-                ).scalar_one_or_none()
-                if pc and str(pc).strip():
-                    return str(pc).strip()
+        with SessionLocal() as db:
+            code = db.execute(
+                select(DriveAccountLsdirCache.pick_code).where(
+                    DriveAccountLsdirCache.account_id == account_id,
+                    DriveAccountLsdirCache.fid == fid,
+                )
+            ).scalar_one_or_none()
+            return str(code or "").strip()
     except Exception as exc:
         logger.debug("migrate lookup cached pick_code skipped fid=%s err=%s", fid, exc)
-    return ""
+        return ""
 
 
-def _resolve_adapter_direct_stream_spec(
-    src_row: Any,
-    src_adapter: Any,
-    fid: str,
-    full_path: str = "",
-) -> tuple[str, dict[str, str], str]:
-    """统一解析适配器直链回退（兼容 get_download_info_by_fid 与 get_download_url_by_fid，保留 Cookie/UA/Referer 必需头与 115 pick_code）。"""
-    if not fid:
-        return "", {}, "缺少源文件 fid"
-    merged_headers: dict[str, str] = {"User-Agent": _STREAM_USER_AGENT}
-    errs: list[str] = []
+def _build_source_dl_urls(src_row: Any, src_adapter: Any, *, fid: str) -> Iterator[tuple[str, dict[str, str]]]:
+    """只提供所选账号按文件标识解析的直链。文件路径仅供错误提示使用。"""
+    account_id = int(getattr(src_row, "id", 0) or 0)
+    if account_id <= 0 or getattr(src_adapter, "account_id", None) != account_id:
+        raise RuntimeError("无法确认源网盘账号，已停止读取")
+    if not isinstance(fid, str) or not fid.strip():
+        raise RuntimeError("缺少源文件标识，已停止读取")
 
-    get_info = getattr(src_adapter, "get_download_info_by_fid", None)
-    if callable(get_info):
+    errors = []
+    for method in ("get_download_info_by_fid", "get_download_url_by_fid"):
+        resolve = getattr(src_adapter, method, None)
+        if not callable(resolve):
+            continue
         try:
-            sig = inspect.signature(get_info)
-            kw: dict[str, Any] = {}
-            if "user_agent" in sig.parameters:
-                kw["user_agent"] = _STREAM_USER_AGENT
-            info = get_info(fid, **kw)
-            if isinstance(info, dict):
-                dl_url = str(info.get("url") or info.get("download_url") or "").strip()
-                raw_hdrs = info.get("headers") if isinstance(info.get("headers"), dict) else {}
-                for k, v in raw_hdrs.items():
-                    if k and v is not None and str(v).strip():
-                        merged_headers[str(k)] = str(v).strip()
-                if dl_url:
-                    return dl_url, merged_headers, ""
-                errs.append("get_download_info_by_fid 未返回有效 URL")
+            params = inspect.signature(resolve).parameters
+            kwargs = {"user_agent": _STREAM_USER_AGENT} if "user_agent" in params else {}
+            if "pickcode" in params:
+                code = _lookup_cached_pick_code(account_id, fid)
+                if code:
+                    kwargs["pickcode"] = code
+            result = resolve(fid, **kwargs)
         except Exception as exc:
-            errs.append(f"get_download_info_by_fid: {type(exc).__name__}: {exc}")
-
-    get_dl = getattr(src_adapter, "get_download_url_by_fid", None)
-    if callable(get_dl):
-        try:
-            sig = inspect.signature(get_dl)
-            kw2: dict[str, Any] = {}
-            if "user_agent" in sig.parameters:
-                kw2["user_agent"] = _STREAM_USER_AGENT
-            if "pickcode" in sig.parameters:
-                pc = _lookup_cached_pick_code(src_row, fid, full_path)
-                if pc:
-                    kw2["pickcode"] = pc
-            dl_url = str(get_dl(fid, **kw2) or "").strip()
-            if dl_url:
-                return dl_url, merged_headers, ""
-            errs.append("get_download_url_by_fid 返回空直链")
-        except Exception as exc:
-            errs.append(f"get_download_url_by_fid: {type(exc).__name__}: {exc}")
-    elif not callable(get_info):
-        errs.append("适配器未实现直链下载接口")
-
-    return "", merged_headers, "；".join(errs)
-
-
-def _resolve_adapter_direct_url(src_adapter: Any, fid: str) -> str:
-    url, _, _ = _resolve_adapter_direct_stream_spec(None, src_adapter, fid)
-    return url
-
-
-def _requests_get_stream(
-    url: str,
-    *,
-    headers: dict[str, str],
-    timeout: tuple[int, int],
-    strip_token_on_redirect: bool = False,
-) -> requests.Response:
-    """兼容单测轻量 requests.get stub 的流式请求，并在 302 跳转第三方 CDN 时自动剥离站内 X-DL2-Token。"""
-    kwargs: dict[str, Any] = {}
-    supports_no_redirect = False
-    try:
-        get_sig = inspect.signature(requests.get)
-        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in get_sig.parameters.values())
-        if "headers" in get_sig.parameters or has_var_kw:
-            kwargs["headers"] = dict(headers)
-        if strip_token_on_redirect and ("allow_redirects" in get_sig.parameters or has_var_kw):
-            kwargs["allow_redirects"] = False
-            supports_no_redirect = True
-    except (TypeError, ValueError) as sig_exc:
-        logger.debug("inspect requests.get signature skipped: %s", sig_exc)
-        kwargs["headers"] = dict(headers)
-        if strip_token_on_redirect:
-            kwargs["allow_redirects"] = False
-            supports_no_redirect = True
-
-    resp = requests.get(url, stream=True, timeout=timeout, **kwargs)
-    if supports_no_redirect and resp.status_code in (301, 302, 303, 307, 308):
-        loc = str((getattr(resp, "headers", None) or {}).get("Location") or (getattr(resp, "headers", None) or {}).get("location") or "").strip()
-        if loc:
-            resp.close()
-            cdn_headers = {k: v for k, v in headers.items() if k.lower() != "x-dl2-token"}
-            return requests.get(loc, stream=True, timeout=timeout, headers=cdn_headers)
-    return resp
+            errors.append(f"{method}: {type(exc).__name__}: {exc}")
+            continue
+        headers = {"User-Agent": _STREAM_USER_AGENT}
+        if isinstance(result, dict):
+            if result.get("fid") is not None and str(result["fid"]) != fid:
+                raise RuntimeError("网盘返回的源文件标识与所选文件不一致")
+            if isinstance(result.get("headers"), dict):
+                headers.update({str(k): str(v).strip() for k, v in result["headers"].items()
+                                if k and v is not None and str(v).strip()})
+            result = result.get("url") or result.get("download_url")
+        if isinstance(result, str) and result.strip():
+            yield result.strip(), headers
+        else:
+            errors.append(f"{method} 未返回有效下载地址")
+    if errors:
+        raise RuntimeError("；".join(errors))
 
 
 def _open_source_stream(
@@ -546,65 +459,29 @@ def _open_source_stream(
     *,
     full_path: str,
     fid: str,
+    byte_range: tuple[int, int] | None = None,
 ) -> requests.Response:
-    """打开源文件下载流：优先本机 `/dl/<drive>/?mode=proxy`（零落盘），失败时回退适配器直链并保留双通道脱敏诊断。"""
+    """整文件、重试和分段读取使用同一账号与文件标识校验。"""
     from app.core.net_safety import scrub_sensitive_text
 
-    dl_errs: list[str] = []
+    error = "适配器未提供可用下载地址"
     try:
-        dl_urls = _build_source_dl_urls(src_row, full_path)
+        for url, headers in _build_source_dl_urls(src_row, src_adapter, fid=fid):
+            if byte_range:
+                headers["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
+            resp = requests.get(url, headers=headers, timeout=(15, 30 if byte_range else 180), stream=True)
+            if resp.status_code == 200 and (not byte_range or byte_range[0] == 0):
+                return resp
+            if byte_range and resp.status_code == 206:
+                return resp
+            error = f"HTTP {resp.status_code}"
+            resp.close()
     except DetachedInstanceError as exc:
-        raise ApiError(
-            code="NATIVE_SOURCE_ROW_DETACHED",
-            message="内部状态错误：账号对象已失效，请重试",
-            http_status=500,
-        ) from exc
-
-    stream_headers = {"User-Agent": _STREAM_USER_AGENT}
-    local_dl_headers = dict(stream_headers)
-    dl2_token = _load_local_dl2_token()
-    if dl2_token:
-        local_dl_headers["X-DL2-Token"] = dl2_token
-
-    for url in dl_urls:
-        try:
-            resp = _requests_get_stream(url, headers=local_dl_headers, timeout=(15, 180), strip_token_on_redirect=True)
-            if resp.status_code == 200:
-                return resp
-            body_snippet = ""
-            try:
-                body_snippet = str(getattr(resp, "text", "") or "").strip()[:160]
-            except Exception as read_exc:
-                logger.debug("migrate read error body skipped: %s", read_exc)
-            detail = f"HTTP {resp.status_code}" + (f" {body_snippet}" if body_snippet else "")
-            dl_errs.append(scrub_sensitive_text(f"{detail} ({url})"))
-            resp.close()
-        except Exception as exc:
-            err_text = scrub_sensitive_text(f"{type(exc).__name__}: {exc}")
-            dl_errs.append(err_text)
-            logger.warning("migrate 打开 /dl/ 源流失败 path=%s err=%s", full_path, err_text)
-
-    direct_url, direct_headers, resolve_err = _resolve_adapter_direct_stream_spec(src_row, src_adapter, fid, full_path)
-    adapter_err = ""
-    if direct_url:
-        try:
-            resp = _requests_get_stream(direct_url, headers=direct_headers, timeout=(15, 180), strip_token_on_redirect=False)
-            if resp.status_code == 200:
-                return resp
-            adapter_err = scrub_sensitive_text(f"adapter direct HTTP {resp.status_code}")
-            resp.close()
-        except Exception as exc:
-            adapter_err = scrub_sensitive_text(f"adapter direct {type(exc).__name__}: {exc}")
-    elif resolve_err:
-        adapter_err = scrub_sensitive_text(resolve_err)
-
-    channel_parts: list[str] = []
-    if dl_errs:
-        channel_parts.append(f"/dl/通道: {' | '.join(dl_errs[:2])}")
-    if adapter_err:
-        channel_parts.append(f"适配器直链回退: {adapter_err}")
-    summary = "；".join(channel_parts) or "无可用下载通道"
-    raise RuntimeError(f"无法读取源文件流 {full_path}：{summary}")
+        raise ApiError(code="NATIVE_SOURCE_ROW_DETACHED", message="内部状态错误：账号对象已失效，请重试",
+                       http_status=500) from exc
+    except (RuntimeError, requests.RequestException) as exc:
+        error = scrub_sensitive_text(str(exc))
+    raise RuntimeError(f"无法读取源文件流 {full_path}：{error}")
 
 
 def _read_source_range(
@@ -616,59 +493,19 @@ def _read_source_range(
     start: int,
     end: int,
 ) -> bytes:
-    """按 HTTP Range 读取源文件指定字节区间（用于 115 initupload status=7 二次校验）。"""
-    range_hdr = {"Range": f"bytes={int(start)}-{int(end)}", "User-Agent": _STREAM_USER_AGENT}
-    local_range_hdr = dict(range_hdr)
-    dl2_token = _load_local_dl2_token()
-    if dl2_token:
-        local_range_hdr["X-DL2-Token"] = dl2_token
-    try:
-        dl_urls = _build_source_dl_urls(src_row, full_path)
-    except DetachedInstanceError as exc:
-        raise ApiError(
-            code="NATIVE_SOURCE_ROW_DETACHED",
-            message="内部状态错误：账号对象已失效，请重试",
-            http_status=500,
-        ) from exc
-
-    max_piece_bytes = max(1, int(end) - int(start) + 1)
-
-    def _read_bounded(resp: requests.Response) -> bytes:
-        chunks: list[bytes] = []
-        read_len = 0
+    """115 二次校验。服务端忽略从零开始的 Range 时，仍只读取指定长度。"""
+    start, end = int(start), int(end)
+    if start < 0 or end < start:
+        raise ValueError("源文件读取范围无效")
+    with _open_source_stream(src_row, src_adapter, full_path=full_path, fid=fid, byte_range=(start, end)) as resp:
+        remaining = end - start + 1
+        result = bytearray()
         for chunk in resp.iter_content(chunk_size=16384):
-            if not chunk:
-                continue
-            need = max_piece_bytes - read_len
-            if need <= 0:
-                break
-            chunks.append(chunk[:need])
-            read_len += min(len(chunk), need)
-            if read_len >= max_piece_bytes:
-                break
-        return b"".join(chunks)
-
-    for url in dl_urls:
-        try:
-            with _requests_get_stream(url, headers=local_range_hdr, timeout=(15, 30), strip_token_on_redirect=True) as resp:
-                if resp.status_code == 206 or (resp.status_code == 200 and int(start) == 0):
-                    data = _read_bounded(resp)
-                    if data:
-                        return data
-        except Exception as exc:
-            logger.debug("migrate Range 读取 /dl/ 失败 path=%s err=%s", full_path, exc)
-    direct_url, direct_headers, _ = _resolve_adapter_direct_stream_spec(src_row, src_adapter, fid, full_path)
-    if direct_url:
-        try:
-            merged_range_hdr = {**direct_headers, "Range": f"bytes={int(start)}-{int(end)}"}
-            with _requests_get_stream(direct_url, headers=merged_range_hdr, timeout=(15, 30), strip_token_on_redirect=False) as resp:
-                if resp.status_code == 206 or (resp.status_code == 200 and int(start) == 0):
-                    data = _read_bounded(resp)
-                    if data:
-                        return data
-        except Exception as exc:
-            logger.debug("migrate Range 读取适配器直链失败 path=%s err=%s", full_path, exc)
-    return b""
+            result.extend(chunk[:remaining])
+            remaining -= min(len(chunk), remaining)
+            if not remaining:
+                return bytes(result)
+    raise RuntimeError("源文件分段读取不完整，已停止传输")
 
 
 def _ensure_dst_dir_fid(dst_adapter: Any, dir_path: str, cache: dict[str, str]) -> str:
@@ -691,6 +528,51 @@ def _ensure_cloud189_dir_fid(dst_adapter: Any, dir_path: str, cache: dict[str, s
     return _ensure_dst_dir_fid(dst_adapter, dir_path, cache)
 
 
+def _validate_native_target(drive_type, same_account, src_path, dst_path):
+    from app.extensions.adapters.adapter_factory import AdapterFactory
+
+    drive_type = drive_type.strip().lower()
+    if same_account:
+        src, dst = src_path.rstrip("/"), dst_path.rstrip("/")
+        if (src + "/").startswith(dst + "/") or (dst + "/").startswith(src + "/"):
+            raise bad_request("MIGRATE_SAME_ACCOUNT", "同账号整理的源目录和目标目录不能相同或相互包含")
+        if not AdapterFactory.supports_move(drive_type):
+            raise bad_request("MIGRATE_BACKEND_UNSUPPORTED", "该网盘不支持同账号快速移动")
+    elif drive_type not in NATIVE_SUPPORTED_DST_DRIVES:
+        raise bad_request("MIGRATE_BACKEND_UNSUPPORTED", "跨盘搬运目标仅支持天翼云盘、115 网盘和移动云盘")
+
+
+def _finish_migration(db, job_id, detail, src_row, dst_row, verified, done_items, done_bytes):
+    from app.services.storage_mutation_migrate import retire_migrated_files
+
+    detail.update(stage="hooks", done_items=done_items, done_bytes=done_bytes, progress=100.0)
+    if detail.get("hooks_done"):
+        return
+    hooks = _run_hooks(db, job_id=job_id, detail=detail)
+    if detail.get("delete_src") and detail.get("native_move"):
+        hooks["delete_src"] = {"ok": True, "reason": "native_move"}
+    elif detail.get("delete_src"):
+        if not hooks["lsdir"]["ok"]:
+            raise RuntimeError("目标目录未刷新，已保留源文件")
+        if not detail.get("switch_strm"):
+            from app.services.storage_mutation_target import requires_strm
+            if requires_strm(db, dst_row.id, (dest["path"] for _, dest in verified)):
+                raise RuntimeError("未启用播放链接切换，已保留源文件")
+        hooks["delete_src"] = retire_migrated_files(db, job_id, src_row, dst_row, verified, total=done_items)
+        if not hooks["delete_src"]["ok"]:
+            raise RuntimeError("部分文件未完成核验，源文件未回收")
+        if detail.get("switch_strm"):
+            hooks["emby"] = _refresh_emby(db, paths=[detail["src_path"], detail["dst_path"]])
+    detail.update(hooks=hooks, hooks_done=True)
+
+
+def _job_source_account(db: Session, detail: dict[str, Any]) -> SimpleNamespace:
+    row = _snapshot_account(_account(db, detail.get("src_account")))
+    if detail.get("src_account_id", row.id) != row.id:
+        raise RuntimeError("排队期间源网盘账号已变化，已停止搬迁")
+    return row
+
+
 def _run_native_migrate_job(
     job_id: int,
     *,
@@ -708,12 +590,11 @@ def _run_native_migrate_job(
         dst_account = str(detail.get("dst_account") or "")
         src_path = _clean(str(detail.get("src_path") or ""))
         dst_path = _clean(str(detail.get("dst_path") or ""))
-        conflict_policy = str(detail.get("conflict_policy") or "skip")
-        overwrite = conflict_policy == "overwrite"
+        overwrite = detail.get("conflict_policy") == "overwrite"
 
-        src_row = _snapshot_account(_account(db, src_account))
+        src_row = _job_source_account(db, detail)
         dst_row = _snapshot_account(_account(db, dst_account))
-        dst_drive_type = str(dst_row.drive_type or "").strip()
+        dst_drive_type = str(dst_row.drive_type or "").strip().lower()
         same_account_move = int(src_row.id) == int(dst_row.id)
         src_account_key = normalize_account_key(src_row.name)
         dst_account_key = normalize_account_key(dst_row.name)
@@ -721,10 +602,13 @@ def _run_native_migrate_job(
         dst_adapter = src_adapter if same_account_move else resolve_write_adapter(db, dst_account)[0]
         db.commit()  # 释放读事务再进入长耗时流式搬运
 
+        verified = []
+        _validate_native_target(dst_drive_type, same_account_move, src_path, dst_path)
+        if same_account_move:
+            detail["native_move"] = True
         total_items = len(files)
         total_bytes = sum(int(f.get("size") or 0) for f in files)
-        done_items = 0
-        done_bytes_base = 0
+        done_items = done_bytes_base = 0
         dir_fid_cache: dict[str, str] = {}
         last_flush_ts = time.monotonic()
 
@@ -790,18 +674,22 @@ def _run_native_migrate_job(
                             raise RuntimeError(f"检查目标目录存在性失败（为防误覆盖已中止）dir={dst_dir}：{exc}") from exc
                         if any((not e["is_dir"]) and e["name"] == file_name and (not size or e["size"] == size) for e in existing):
                             already_exists = True
+                    if already_exists and detail.get("delete_src"):
+                        raise RuntimeError("目标已存在，同盘移动已中止，源文件已保留")
                     if not already_exists:
                         mv_res = dst_adapter.move_files([fid], parent_fid)
                         if isinstance(mv_res, dict) and mv_res.get("code") not in (None, 0, "0"):
                             raise RuntimeError(f"同盘移动失败：{mv_res.get('message') or mv_res.get('code')}")
-                        verified, verify_err = applier.verify_move_landed(
+                        landed, verify_err = applier.verify_move_landed(
                             dst_adapter,
                             parent_fid,
                             moved_fid=fid,
                             expected_name=file_name,
                         )
-                        if not verified:
+                        if not landed:
                             raise RuntimeError(verify_err)
+                        if detail.get("delete_src"):
+                            verify_native_upload(dst_adapter, dst_dir, file_name, size, mv_res, delete_source=True)
                 done_items += 1
                 done_bytes_base += size
                 _flush_progress(0, rel, force=True)
@@ -831,7 +719,7 @@ def _run_native_migrate_job(
 
             # v2.32.0 / v2.37.0: 若 CAS 哈希缓存已命中该文件，短锁目标目录零流量尝试秒传；未命中再不持锁流式直传
             cached_hashes = None
-            rapid_done = False
+            upload_result = None
             try:
                 from app.services import core_client
 
@@ -877,12 +765,12 @@ def _run_native_migrate_job(
                         else:
                             r_res = {"matched": False}
                     if r_res.get("matched"):
-                        rapid_done = True
+                        upload_result = r_res
                         logger.info("migrate native 秒传命中，跳过流式传输 dst=%s file=%s size=%s", dst_drive_type, rel, size)
             except Exception as rapid_exc:
                 logger.debug("migrate native 秒传探测失败，自动回退流式上传 dst=%s file=%s err=%s", dst_drive_type, rel, rapid_exc)
 
-            if not rapid_done:
+            if upload_result is None:
                 def _on_progress(uploaded: int, _expected: int) -> None:
                     _flush_progress(uploaded, rel, force=False)
 
@@ -896,7 +784,7 @@ def _run_native_migrate_job(
 
                     try:
                         # D-47: 延迟按需打开源流（stream=None），让 upload_stream 先做预检/已知 SHA1 init_upload，失败不白下源流
-                        cloud115_upload.upload_stream(
+                        upload_result = cloud115_upload.upload_stream(
                             dst_adapter,
                             parent_folder_id=parent_fid,
                             file_name=file_name,
@@ -926,7 +814,7 @@ def _run_native_migrate_job(
                         return r.iter_content(chunk_size=1024 * 1024)
 
                     try:
-                        cloud139_upload.upload_stream(
+                        upload_result = cloud139_upload.upload_stream(
                             dst_adapter,
                             parent_folder_id=parent_fid,
                             file_name=file_name,
@@ -947,9 +835,8 @@ def _run_native_migrate_job(
                 else:
                     resp = _open_source_stream(src_row, src_adapter, full_path=full_src, fid=fid)
                     try:
-                        content_len = int(resp.headers.get("Content-Length") or size or 0)
-                        upload_size = content_len or size
-                        cloud189_upload.upload_stream(
+                        upload_size = int(resp.headers.get("Content-Length") or size) or size
+                        upload_result = cloud189_upload.upload_stream(
                             dst_adapter,
                             parent_folder_id=parent_fid,
                             file_name=file_name,
@@ -962,8 +849,12 @@ def _run_native_migrate_job(
                     finally:
                         resp.close()
 
-            if not rapid_done:
-                mark_account_write_epoch(dst_account_key, paths=[dst_dir])
+            mark_account_write_epoch(dst_account_key, paths=[dst_dir])
+            dst_fid = verify_native_upload(dst_adapter, dst_dir, file_name, size, upload_result,
+                                           delete_source=bool(detail.get("delete_src")))
+            if detail.get("delete_src") and fid and dst_fid and size > 0:
+                verified.append((dict(path=full_src, fid=fid, size=size, recycle=True),
+                                 dict(path=full_dst, fid=dst_fid, size=size)))
             done_items += 1
             done_bytes_base += size
             _flush_progress(0, rel, force=True)
@@ -977,18 +868,7 @@ def _run_native_migrate_job(
         if same_account_move:
             mark_account_write_epoch(src_account_key, paths=[src_path])
 
-        detail.update(
-            {
-                "stage": "hooks",
-                "done_items": done_items,
-                "done_bytes": done_bytes_base,
-                "progress": 100.0,
-            }
-        )
-        if not bool(detail.get("hooks_done")):
-            hooks = _run_hooks(db, job_id=job_id, detail=detail)
-            detail["hooks"] = hooks
-            detail["hooks_done"] = True
+        _finish_migration(db, job_id, detail, src_row, dst_row, verified, done_items, done_bytes_base)
         detail["stage"] = "done"
         summary = f"自研搬运完成：{done_items}/{total_items} 个文件，{done_bytes_base / 1024**3:.2f} GiB"
         _update_job(db, job_id, status="success", detail=detail, summary=summary, finished=True)
@@ -1060,6 +940,7 @@ def submit(
         raise bad_request("MIGRATE_DST_EXISTS", f"目标已存在：{preview['dst_path']}（如需覆盖请显式选择 overwrite）")
 
     src_row = _account(db, preview["src_account"])
+    src_account_id = int(src_row.id)
     dst_row = _account(db, preview["dst_account"])
     dst_drive_type = str(getattr(dst_row, "drive_type", "") or "").strip()
     same_account_move = int(src_row.id) == int(dst_row.id)
@@ -1069,18 +950,13 @@ def submit(
             "内置 Go dl302 已于 v2.33.0 彻底移除，跨盘搬运请改用 transfer_backend=native（支持目标：天翼云盘 cloud189、115 网盘，以及同账号内快速整理）",
         )
     if backend == "native":
-        from app.extensions.adapters.adapter_factory import AdapterFactory
-
-        same_account_can_move = same_account_move and AdapterFactory.supports_move(dst_drive_type)
-        if dst_drive_type not in NATIVE_SUPPORTED_DST_DRIVES and not same_account_can_move:
-            raise bad_request(
-                "MIGRATE_BACKEND_UNSUPPORTED",
-                f"native 自研跨盘搬运当前支持目标为天翼云盘（cloud189）、115 网盘（115）、移动 139（cloud139）或同账号内整理，当前目标为 {dst_drive_type or '未知'}",
-            )
+        _validate_native_target(dst_drive_type, same_account_move, preview["src_path"], preview["dst_path"])
 
     files_for_native: list[dict[str, Any]] = []
     if backend == "native":
         src_adapter, _ = resolve_write_adapter(db, preview["src_account"])
+        if not same_account_move and getattr(src_adapter, "account_id", None) != src_account_id:
+            raise bad_request("DRIVE_ACCOUNT_UNAVAILABLE", "无法确认源网盘账号，已停止搬迁")
         files_for_native, _ = _collect(src_adapter, preview["src_path"])
 
     detail = {
@@ -1088,6 +964,7 @@ def submit(
         "scope": preview["scope"],
         "transfer_backend": backend,
         "src_account": preview["src_account"],
+        "src_account_id": src_account_id,
         "dst_account": preview["dst_account"],
         "src_path": preview["src_path"],
         "dst_path": preview["dst_path"],
@@ -1247,10 +1124,9 @@ def _rewrite_dl2_prefix(
                     updated = updated.replace(old, new)
             if updated == text:
                 continue
-            from app.core.path_utils import ensure_world_readable_file
+            from app.core.path_utils import write_world_readable_text
 
-            fpath.write_text(updated, encoding="utf-8")
-            ensure_world_readable_file(fpath)
+            write_world_readable_text(fpath, updated)
             changed += 1
     return {
         "ok": True,
@@ -1318,7 +1194,8 @@ def _run_hooks(db: Session, *, job_id: int, detail: dict[str, Any]) -> dict[str,
     except Exception as exc:
         logger.warning("migrate 刷新 lsdir 失败 job=%s: %s", job_id, exc)
         hooks["lsdir"] = {"ok": False, "error": str(exc)[:200]}
-    if bool(detail.get("switch_strm")):
+    deferred = detail.get("delete_src") and not detail.get("native_move")
+    if detail.get("switch_strm") and not deferred:
         try:
             # P1-1 (B-02): 外部独立会话刷完 lsdir 缓存后刷新事务快照，避免 MySQL 读旧缓存
             db.rollback()
@@ -1328,6 +1205,7 @@ def _run_hooks(db: Session, *, job_id: int, detail: dict[str, Any]) -> dict[str,
         except Exception as exc:
             logger.warning("migrate 重建 STRM 失败 job=%s: %s", job_id, exc)
             hooks["strm"] = {"ok": False, "error": str(exc)[:200]}
+    if detail.get("switch_strm"):
         try:
             dst_row = _account(db, dst_account)
             src_drive_type = ""
@@ -1347,49 +1225,11 @@ def _run_hooks(db: Session, *, job_id: int, detail: dict[str, Any]) -> dict[str,
             logger.warning("migrate 切换 dl2 前缀失败 job=%s: %s", job_id, exc)
             hooks["dl2"] = {"ok": False, "error": str(exc)[:200]}
         migrate_refresh_paths = [p for p in (dst_path, str(detail.get("src_path") or "")) if str(p or "").strip()]
-        hooks["emby"] = _refresh_emby(db, paths=migrate_refresh_paths)
+        hooks["emby"] = [] if deferred else _refresh_emby(db, paths=migrate_refresh_paths)
     else:
         # D-22: switch_strm=false 时绝不触发全量 STRM 重建或刷库，避免为测试/隔离目录生成死链 .strm
         hooks["strm"] = {"ok": True, "skipped": True, "reason": "switch_strm=false"}
         hooks["emby"] = []
-    if bool(detail.get("delete_src")):
-        src_acc_name = str(detail.get("src_account") or "")
-        src_del_path = str(detail.get("src_path") or "")
-        src_acc_key = normalize_account_key(src_acc_name)
-        try:
-            with acquire_account_write(
-                src_acc_key,
-                paths=[src_del_path or "/"],
-                owner="library_migrate",
-                wait_seconds=60.0,
-            ):
-                hooks["delete_src"] = delete_work(
-                    db,
-                    work_path=src_del_path,
-                    account_name=src_acc_name,
-                    dry_run=False,
-                    permanent=False,
-                    refresh_emby=False,
-                    deleted_by=str(detail.get("actor") or "library_migrate"),
-                    trigger="library_migrate",
-                )
-            mark_account_write_epoch(src_acc_key, paths=[src_del_path or "/"])
-            try:
-                src_row = _account(db, src_acc_name)
-                from app.services.cache_freshness_coordinator import notify_mutation
-
-                notify_mutation(
-                    src_row,
-                    [src_del_path or "/"],
-                    write_through_done=False,
-                    invalidate_adapter_cache=True,
-                    source="library_migrate:delete_src",
-                )
-            except Exception as coord_exc:
-                logger.debug("migrate 删源后通知缓存协调器跳过 account=%s err=%s", src_acc_name, coord_exc)
-        except Exception as exc:
-            logger.warning("migrate 删除源失败 job=%s: %s", job_id, exc)
-            hooks["delete_src"] = {"ok": False, "error": str(exc)[:200]}
     return hooks
 
 

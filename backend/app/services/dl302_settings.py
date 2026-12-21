@@ -18,6 +18,10 @@ from app.core.playback_contract import DEFAULT_GUANGYA_TRANSPORT, DEFAULT_PAN123
 from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.models.dl302_setting import DL302Setting
 from app.models.drive_account import DriveAccount
+from app.services.dl302_strm_parts.sidecar_policy import (
+    DL302_STRM_MIRROR_SIDECARS_KEY, DL302_STRM_SIDECAR_MODE_KEY, DL302_STRM_SIDECAR_CATEGORIES,
+    parse_strm_sidecar_categories, resolve_sidecar_mode, sidecar_scan_view, update_sidecar_mode,
+)
 from app.services.drive_accounts import serialize_drive_account
 
 logger = logging.getLogger(__name__)
@@ -56,12 +60,10 @@ def resolve_effective_strm_embed_fid_anchor() -> bool:
     if raw in {"0", "false", "no", "off"}:
         return False
     return True
-DL302_STRM_MIRROR_SIDECARS_KEY = "StrmMirrorSidecars"
 DL302_STRM_SIDECAR_CATEGORIES_KEY = "StrmSidecarCategories"
 DL302_STRM_SIDECAR_MAX_FILES_KEY = "StrmSidecarMaxFiles"
 DL302_STRM_SIDECAR_OVERWRITE_KEY = "StrmSidecarOverwriteExisting"
 DL302_STRM_AUTO_REFRESH_MEDIA_KEY = "StrmAutoRefreshMedia"
-DL302_STRM_SIDECAR_CATEGORIES = ("subtitle", "nfo", "artwork")
 DL302_STRM_SOURCE_PRIORITY_KEY = "StrmSourcePriority"
 DL302_CAS_ROOT_DIR_KEY = "CASRootDir"
 DL302_CAS_WORKERS_KEY = "CASWorkers"
@@ -83,7 +85,8 @@ DL302_DL2_URL_TOKEN_KEY = "Dl2UrlToken"
 DL302_DL2_DEFAULT_MASTER_POLICY_KEY = "Dl2DefaultMasterPolicy"
 DL302_DL2_STICKY_SCOPE_KEY = "Dl2StickyScope"
 DL302_DL2_JIT_TIMEOUT_SEC_KEY = "Dl2JitTimeoutSec"
-DL2_ROUTE_STRATEGIES = ("priority", "weighted_rr", "smart", "sticky_ip")
+DL302_CROSS_DRIVE_OFFLOAD_MODE_KEY = "Dl2CrossDriveOffloadMode"
+DL2_ROUTE_STRATEGIES = ("priority", "weighted_rr", "smart", "sticky_ip", "least_used", "auto")
 DL2_MASTER_PLAYBACK_POLICIES = ("master_fallback_only", "master_storage_only", "master_active")
 DL2_STICKY_SCOPES = ("auto", "client_ip", "client_ip_path", "device_id")
 QUARK_DOWNLOAD_APIS = ("auto", "tv", "web")
@@ -96,7 +99,8 @@ QUARK_STREAMING_FALLBACKS = ("fallback_raw", "strict")
 QUARK_M3U8_POLICIES = ("auto", "allow", "fallback_raw")
 QUARK_STREAMING_QUALITIES = ("4k", "super", "high", "low")
 _DL2_URL_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~-]{4,128}$")
-DL2_STRM_ALLOWED_DRIVE_TYPES = ("cloud189", "115", "cloud139", "123pan", "aliyun", "quark", "uc", "guangya")
+DL2_STRM_DEFAULT_DRIVE_TYPES = ("cloud189", "115", "cloud139", "123pan", "aliyun", "quark", "uc", "guangya")
+DL2_STRM_ALLOWED_DRIVE_TYPES = DL2_STRM_DEFAULT_DRIVE_TYPES + ("xunlei", "baidu")
 DL302_ACCOUNT_LSDIR_CACHE_PATH_KEY = "lsdir_cache_path"
 DL302_ACCOUNT_STATIC_LSDIR_CACHE_PATH_KEY = "static_lsdir_cache_path"
 DL302_ACCOUNT_STRM_SCAN_PATH_KEY = "strm_scan_path"
@@ -137,8 +141,9 @@ def get_or_create_dl302_setting(db: Session) -> DL302Setting:
             config_kv=serialize_dl302_config_kv(
                 {
                     DL302_INTRANET_CIDRS_KEY: ",".join(DL302_DEFAULT_INTRANET_CIDRS),
-                    DL302_DL2_STRM_DRIVES_KEY: ",".join(DL2_STRM_ALLOWED_DRIVE_TYPES),
+                    DL302_DL2_STRM_DRIVES_KEY: ",".join(DL2_STRM_DEFAULT_DRIVE_TYPES),
                     DL302_DL2_URL_TOKEN_KEY: generate_default_dl2_url_token(),
+                    DL302_STRM_MODE_KEY: "independent",
                 }
             )
         )
@@ -163,7 +168,7 @@ def parse_dl302_config_kv(config_kv: str | None) -> dict[str, str]:
 
 def serialize_dl302_config_kv(payload: dict[str, object]) -> str:
     parts: list[str] = []
-    for key in (
+    ordered_keys = (
         DL302_PROXY_URL_KEY,
         DL302_PROXY_PATH_OFFSET_KEY,
         DL302_INTRANET_CIDRS_KEY,
@@ -176,6 +181,7 @@ def serialize_dl302_config_kv(payload: dict[str, object]) -> str:
         DL302_STRM_PREFIX_URL_KEY,
         DL302_STRM_INCLUDE_CAS_ROOT_KEY,
         DL302_STRM_EMBED_FID_ANCHOR_KEY,
+        DL302_STRM_SIDECAR_MODE_KEY,
         DL302_STRM_MIRROR_SIDECARS_KEY,
         DL302_STRM_SIDECAR_CATEGORIES_KEY,
         DL302_STRM_SIDECAR_MAX_FILES_KEY,
@@ -202,7 +208,13 @@ def serialize_dl302_config_kv(payload: dict[str, object]) -> str:
         DL302_DL2_DEFAULT_MASTER_POLICY_KEY,
         DL302_DL2_STICKY_SCOPE_KEY,
         DL302_DL2_JIT_TIMEOUT_SEC_KEY,
-    ):
+        DL302_CROSS_DRIVE_OFFLOAD_MODE_KEY,
+    )
+    seen: set[str] = set()
+    for key in (*ordered_keys, *sorted(k for k in payload if isinstance(k, str) and k not in ordered_keys)):
+        if key in seen or ";" in key or "=" in key:
+            continue
+        seen.add(key)
         value = payload.get(key)
         if value is None:
             continue
@@ -229,7 +241,7 @@ def load_dl302_config(item: DL302Setting | None) -> dict[str, object]:
     # 后端默认常开 STRM（忽略旧库历史 StrmEnabled=false，仅由 STRM_ENABLED=0 环境变量应急关闭）；
     # 后台自动写盘由「存在扫描路径账号 + 已配置访问前缀 URL」自然门控，避免纯追剧用户静默写盘
     strm_enabled = resolve_effective_strm_enabled()
-    strm_mode = str(payload.get(DL302_STRM_MODE_KEY, "") or "").strip().lower() or "auto"
+    strm_mode = str(payload.get(DL302_STRM_MODE_KEY, "") or "").strip().lower() or ("independent" if item is None else "auto")
     if strm_mode not in DL302_STRM_MODES:
         strm_mode = "auto"
     strm_layout = str(payload.get(DL302_STRM_LAYOUT_KEY, "") or "").strip().lower() or "account"
@@ -241,8 +253,7 @@ def load_dl302_config(item: DL302Setting | None) -> dict[str, object]:
     strm_include_cas_root = strm_include_cas_root_raw in {"1", "true", "yes", "on"}
     # 独立模式默认内建开启防伪文件 ID 秒开锚点（忽略旧版自动落库的 StrmEmbedFidAnchor=false，仅由环境变量 STRM_EMBED_FID_ANCHOR=0 应急关闭）
     strm_embed_fid_anchor = resolve_effective_strm_embed_fid_anchor()
-    strm_mirror_sidecars_raw = str(payload.get(DL302_STRM_MIRROR_SIDECARS_KEY, "") or "").strip().lower()
-    strm_mirror_sidecars = strm_mirror_sidecars_raw in {"1", "true", "yes", "on"}
+    sidecar_mode = resolve_sidecar_mode(payload.get(DL302_STRM_SIDECAR_MODE_KEY), payload.get(DL302_STRM_MIRROR_SIDECARS_KEY))
     strm_sidecar_categories = parse_strm_sidecar_categories(payload.get(DL302_STRM_SIDECAR_CATEGORIES_KEY))
     strm_sidecar_max_files_raw = str(payload.get(DL302_STRM_SIDECAR_MAX_FILES_KEY, "") or "").strip()
     try:
@@ -277,7 +288,7 @@ def load_dl302_config(item: DL302Setting | None) -> dict[str, object]:
     quark_download_api = _enum(DL302_QUARK_DOWNLOAD_API_KEY, QUARK_DOWNLOAD_APIS, "auto")
     quark_intranet_transport = _enum(DL302_QUARK_INTRANET_TRANSPORT_KEY, QUARK_INTRANET_TRANSPORTS, "auto")
     pan123_transport = _enum(DL302_PAN123_TRANSPORT_KEY, PAN123_TRANSPORTS, DEFAULT_PAN123_TRANSPORT)
-    pan123_ephemeral_play_mode = _enum(DL302_PAN123_EPHEMERAL_PLAY_MODE_KEY, PAN123_EPHEMERAL_PLAY_MODES, "auto_on_50006")
+    pan123_ephemeral_play_mode = _enum(DL302_PAN123_EPHEMERAL_PLAY_MODE_KEY, PAN123_EPHEMERAL_PLAY_MODES, "off")
     guangya_transport = _enum(DL302_GUANGYA_TRANSPORT_KEY, GUANGYA_TRANSPORTS, DEFAULT_GUANGYA_TRANSPORT)
     quark_wan_raw = str(payload.get(DL302_QUARK_WAN_STREAMING_KEY, "") or "").strip().lower()
     quark_wan_streaming_enabled = quark_wan_raw in {"1", "true", "yes", "on"}
@@ -315,7 +326,8 @@ def load_dl302_config(item: DL302Setting | None) -> dict[str, object]:
         "strm_prefix_url": strm_prefix_url,
         "strm_include_cas_root_dir": strm_include_cas_root,
         "strm_embed_fid_anchor": strm_embed_fid_anchor,
-        "strm_mirror_sidecars": strm_mirror_sidecars,
+        "strm_sidecar_mode": sidecar_mode,
+        "strm_mirror_sidecars": sidecar_mode != "off",
         "strm_sidecar_categories": strm_sidecar_categories,
         "strm_sidecar_max_files": strm_sidecar_max_files,
         "strm_sidecar_overwrite_existing": strm_sidecar_overwrite_existing,
@@ -346,20 +358,20 @@ def load_dl302_config(item: DL302Setting | None) -> dict[str, object]:
 
 
 def parse_dl2_strm_drives(raw: object) -> list[str]:
-    """解析启用自研 /dl2/ 真 302 生成 STRM 的网盘类型列表；未配置时默认勾选全部 8 大网盘。"""
+    """解析启用 /dl2/ 生成 STRM 的网盘类型，未配置时保留原有 8 盘。"""
     if raw is None:
-        return list(DL2_STRM_ALLOWED_DRIVE_TYPES)
+        return list(DL2_STRM_DEFAULT_DRIVE_TYPES)
     if isinstance(raw, str):
         text = raw.strip()
         if text == "":
-            return list(DL2_STRM_ALLOWED_DRIVE_TYPES)
+            return list(DL2_STRM_DEFAULT_DRIVE_TYPES)
         if text.lower() in {"none", "off", "false", "-"}:
             return []
         items = [part.strip() for part in text.split(",")]
     elif isinstance(raw, (list, tuple, set)):
         items = [str(part or "").strip() for part in raw]
     else:
-        return list(DL2_STRM_ALLOWED_DRIVE_TYPES)
+        return list(DL2_STRM_DEFAULT_DRIVE_TYPES)
     alias_map = {"189": "cloud189", "139": "cloud139", "123": "123pan", "ali": "aliyun"}
     out: list[str] = []
     for item in items:
@@ -425,8 +437,7 @@ def parse_proxy_targets_json(raw: str | None) -> list[dict]:
         if not target_id:
             continue
         target_type = str(item.get("type") or "generic").strip()
-        raw_rewrite = item.get("rewrite_playback_info")
-        rewrite_playback_info = _parse_proxy_bool_lenient(raw_rewrite, default=True)
+        rewrite_playback_info = _parse_proxy_bool_lenient(item.get("rewrite_playback_info"), default=True)
         raw_bypass_intranet = item.get("bypass_intranet")
         bypass_intranet = _parse_proxy_bool_lenient(raw_bypass_intranet, default=False)
         block_download_endpoints = _parse_proxy_bool_lenient(item.get("block_download_endpoints"), default=False)
@@ -442,6 +453,8 @@ def parse_proxy_targets_json(raw: str | None) -> list[dict]:
             ]
         out.append({
             "id": target_id,
+            "ws_insecure_skip_verify": item.get("ws_insecure_skip_verify") is True,
+            "media_account_id": int(item.get("media_account_id") or 0), "media_drive_type": str(item.get("media_drive_type") or ""),
             "name": str(item.get("name") or "").strip(),
             "type": target_type,
             "target_url": str(item.get("target_url") or item.get("url") or "").strip(),
@@ -510,8 +523,7 @@ def validate_proxy_targets(targets: list[dict] | None) -> str | None:
         strm_path_map = str(item.get("strm_path_map") or "").strip()
         if len(strm_path_map) > 2000:
             raise bad_request("VALIDATION_ERROR", "STRM 路径映射长度不能超过 2000 字符")
-        raw_rewrite = item.get("rewrite_playback_info")
-        rewrite_playback_info = _parse_proxy_bool_strict(raw_rewrite, field_name="rewrite_playback_info", default=True)
+        rewrite_playback_info = _parse_proxy_bool_strict(item.get("rewrite_playback_info"), field_name="rewrite_playback_info", default=True)
         raw_bypass_intranet = item.get("bypass_intranet")
         bypass_intranet = _parse_proxy_bool_strict(raw_bypass_intranet, field_name="bypass_intranet", default=False)
         block_download_endpoints = _parse_proxy_bool_strict(
@@ -539,6 +551,8 @@ def validate_proxy_targets(targets: list[dict] | None) -> str | None:
                 bypass_cidrs.append(norm_net)
         out.append({
             "id": target_id,
+            "ws_insecure_skip_verify": item.get("ws_insecure_skip_verify") is True,
+            "media_account_id": int(item.get("media_account_id") or 0), "media_drive_type": str(item.get("media_drive_type") or ""),
             "name": name,
             "type": target_type,
             "target_url": target_url,
@@ -552,22 +566,6 @@ def validate_proxy_targets(targets: list[dict] | None) -> str | None:
             "enabled": enabled,
         })
     return json.dumps(out, ensure_ascii=False)
-
-
-def parse_strm_sidecar_categories(value: object) -> list[str]:
-    if value is None:
-        return list(DL302_STRM_SIDECAR_CATEGORIES)
-    if isinstance(value, (list, tuple, set)):
-        parts = [str(v or "").strip().lower() for v in value]
-    else:
-        text = str(value or "").strip()
-        if not text:
-            return list(DL302_STRM_SIDECAR_CATEGORIES)
-        parts = [chunk.strip().lower() for chunk in text.replace(";", ",").split(",")]
-    picked = {p for p in parts if p in DL302_STRM_SIDECAR_CATEGORIES}
-    if not picked:
-        return list(DL302_STRM_SIDECAR_CATEGORIES)
-    return [c for c in DL302_STRM_SIDECAR_CATEGORIES if c in picked]
 
 
 def validate_strm_sidecar_categories(value: object) -> list[str]:
@@ -594,32 +592,28 @@ def validate_strm_sidecar_max_files(value: object) -> int:
     return parsed
 
 
+def _intranet_network(raw):
+    network = ipaddress.ip_network(raw, strict=False)
+    for block in (*DL302_DEFAULT_INTRANET_CIDRS, "169.254.0.0/16"):
+        allowed = ipaddress.ip_network(block)
+        if allowed.version == network.version and network.subnet_of(allowed):
+            return network
+    raise ValueError("网段不属于私有、回环或链路本地地址")
+
+
 def parse_intranet_cidrs(value: object) -> list[str]:
-    raw = value
-    if raw is None:
-        return list(DL302_DEFAULT_INTRANET_CIDRS)
-    if isinstance(raw, (list, tuple, set)):
-        parts = [str(v).strip() for v in raw]
-    else:
-        text = str(raw or "").strip()
-        if not text:
-            return list(DL302_DEFAULT_INTRANET_CIDRS)
-        parts = [chunk.strip() for chunk in text.replace("\r\n", "\n").replace("\n", ",").split(",")]
-    out: list[str] = []
-    seen: set[str] = set()
+    parts = value if isinstance(value, (list, tuple, set)) else str(value or "").replace("\n", ",").split(",")
+    out = []
     for part in parts:
-        if not part:
+        if not str(part).strip():
             continue
         try:
-            net = ipaddress.ip_network(part, strict=False)
+            cidr = str(_intranet_network(str(part).strip()))
         except ValueError as exc:
             logger.debug("dl302_settings: 忽略非法 CIDR %r: %s", part, exc)
             continue
-        cidr = str(net)
-        if cidr in seen:
-            continue
-        seen.add(cidr)
-        out.append(cidr)
+        if cidr not in out:
+            out.append(cidr)
     return out or list(DL302_DEFAULT_INTRANET_CIDRS)
 
 
@@ -639,7 +633,7 @@ def validate_intranet_cidrs(value: object) -> list[str]:
         if not item:
             continue
         try:
-            net = ipaddress.ip_network(item, strict=False)
+            net = _intranet_network(item)
         except ValueError as exc:
             raise bad_request("DL302_INTRANET_CIDRS_INVALID", f"CIDR 无效：{item}") from exc
         cidr = str(net)
@@ -875,6 +869,8 @@ def build_dl302_static_lsdir_signature(account: DriveAccount) -> str | None:
 
 def extract_dl302_strm_scan_base_paths(account: DriveAccount) -> list[str]:
     """提取 STRM/CAS 扫描根目录：优先复用 AccountPlayMeta 预解析结果，再回退显式 strm_scan_path → default_library_root → static → 动态缓存 → 旧 302_path。"""
+    if view := sidecar_scan_view(account):
+        return [view[1]]
     prebuilt = getattr(account, "strm_scan_base_paths", None)
     if isinstance(prebuilt, (list, tuple)):
         return [str(p) for p in prebuilt if str(p or "").strip()]
@@ -938,8 +934,14 @@ def validate_strm_output_subdir(raw: object) -> str:
     return result
 
 
+def extract_strm_preserve_scan_root(account: DriveAccount) -> bool:
+    return _load_drive_account_config(account).get("strm_preserve_scan_root") is True
+
+
 def extract_dl302_strm_output_subdir(account: DriveAccount) -> str:
     """从网盘账号 config_json 安全提取本地 STRM 输出相对子目录（留空或无效时返回空串）。"""
+    if view := sidecar_scan_view(account):
+        return view[2]
     data = _load_drive_account_config(account)
     raw = data.get(DL302_ACCOUNT_STRM_OUTPUT_SUBDIR_KEY)
     if not raw:
@@ -1119,6 +1121,12 @@ def update_dl302_setting(db: Session, *, payload: dict[str, object]) -> DL302Set
             current.pop(DL302_STRM_ROOT_DIR_KEY, None)
         else:
             current[DL302_STRM_ROOT_DIR_KEY] = validate_strm_root_dir(value)
+        from app.services.music_strm.config_store import check_video_change
+
+        try:
+            check_video_change(db, current.get(DL302_STRM_ROOT_DIR_KEY))
+        except ValueError as exc:
+            raise bad_request("DL302_STRM_ROOT_DIR_INVALID", str(exc)) from exc
 
     if "strm_prefix_url" in payload:
         value = validate_strm_prefix_url(payload.get("strm_prefix_url"))
@@ -1141,12 +1149,7 @@ def update_dl302_setting(db: Session, *, payload: dict[str, object]) -> DL302Set
         else:
             current[DL302_STRM_EMBED_FID_ANCHOR_KEY] = "true" if bool(value) else "false"
 
-    if "strm_mirror_sidecars" in payload:
-        value = payload.get("strm_mirror_sidecars")
-        if value is None:
-            current.pop(DL302_STRM_MIRROR_SIDECARS_KEY, None)
-        else:
-            current[DL302_STRM_MIRROR_SIDECARS_KEY] = "true" if bool(value) else "false"
+    update_sidecar_mode(current, payload)
 
     if "strm_sidecar_categories" in payload:
         value = payload.get("strm_sidecar_categories")
@@ -1256,6 +1259,8 @@ def update_dl302_setting(db: Session, *, payload: dict[str, object]) -> DL302Set
             current[DL302_QUARK_PLAY_MODE_KEY] = norm
             current[DL302_QUARK_WAN_STREAMING_KEY] = "true" if norm in {"all_streaming", "wan_streaming"} else "false"
 
+    from app.services.routing_v2.lifecycle import publish_after_commit
+    publish_after_commit(db)
     if "dl2_url_token" in payload:
         value = payload.get("dl2_url_token")
         tok = str(value or "").strip() if value is not None else ""

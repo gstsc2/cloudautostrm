@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ArrowDown, ArrowUp, FolderTree, Loader2, Plus, RefreshCw, Save, Trash2 } from 'lucide-vue-next'
 
 import { fetchCategoryRules, saveCategoryRules } from '@/api/monitorOrganize'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
+import { confirmSettingsReload, registerSettingsDirtyChecker } from '@/composables/useSettingsDirtyGuard'
 import { useToast } from '@/composables/useToast'
 import { TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
@@ -83,6 +84,17 @@ const rules = reactive({
   tv: [] as EditableRule[],
 })
 
+function snapshotRules() {
+  return JSON.stringify({ movie: rules.movie, tv: rules.tv })
+}
+
+const savedSnapshot = ref(snapshotRules())
+const isDirty = computed(() => snapshotRules() !== savedSnapshot.value)
+registerSettingsDirtyChecker(
+  () => isDirty.value,
+  () => Object.assign(rules, JSON.parse(savedSnapshot.value)),
+)
+
 function ruleToEditable(rule: CategoryRuleItem): EditableRule {
   const match = rule.match || {}
   return {
@@ -108,11 +120,14 @@ function editableToRule(row: EditableRule): CategoryRuleItem {
 }
 
 async function loadRules() {
+  if (rules.loading || rules.saving) return
+  if (isDirty.value && !(await confirmSettingsReload('分类规则', '重新加载'))) return
   rules.loading = true
   try {
     const data = await fetchCategoryRules()
     rules.movie = (data.movie || []).map(ruleToEditable)
     rules.tv = (data.tv || []).map(ruleToEditable)
+    savedSnapshot.value = snapshotRules()
   } catch (error) {
     toast.error(extractErrorMessage(error, '加载分类规则失败'))
   } finally {
@@ -125,11 +140,13 @@ function ruleList(mediaType: CategoryMediaType) {
 }
 
 function addRule(mediaType: CategoryMediaType) {
+  Object.assign(activeRowRef, { group: mediaType, index: ruleList(mediaType).length })
   ruleList(mediaType).push({ name: '', target: '', genreIds: '', languages: '', countries: '' })
 }
 
 function removeRule(mediaType: CategoryMediaType, index: number) {
   ruleList(mediaType).splice(index, 1)
+  if (activeRowRef.group === mediaType) activeRowRef.index = Math.max(0, Math.min(index, ruleList(mediaType).length - 1))
 }
 
 function moveRule(mediaType: CategoryMediaType, index: number, delta: number) {
@@ -138,6 +155,7 @@ function moveRule(mediaType: CategoryMediaType, index: number, delta: number) {
   if (next < 0 || next >= list.length) return
   const [item] = list.splice(index, 1)
   list.splice(next, 0, item)
+  Object.assign(activeRowRef, { group: mediaType, index: next })
 }
 
 async function saveRules() {
@@ -169,6 +187,7 @@ async function saveRules() {
     })
     rules.movie = (data.movie || []).map(ruleToEditable)
     rules.tv = (data.tv || []).map(ruleToEditable)
+    savedSnapshot.value = snapshotRules()
     toast.success('分类规则已保存')
   } catch (error) {
     toast.error(extractErrorMessage(error, '保存分类规则失败'))
@@ -236,6 +255,7 @@ onMounted(() => {
               </tr>
               <tr
                 v-for="(row, index) in ruleList(group.key)"
+                @focusin="activeRowRef.group = group.key; activeRowRef.index = index"
                 :key="`${group.key}-${index}`"
                 class="border-t border-[hsl(var(--border))]"
               >
@@ -252,7 +272,6 @@ onMounted(() => {
                     class="field-input h-8 text-xs"
                     :disabled="!canWrite"
                     :placeholder="group.genrePlaceholder"
-                    @focus="activeRowRef.group = group.key; activeRowRef.index = index"
                   />
                 </td>
                 <td class="px-3 py-1.5">
@@ -261,7 +280,6 @@ onMounted(() => {
                     class="field-input h-8 text-xs"
                     :disabled="!canWrite"
                     :placeholder="group.langPlaceholder"
-                    @focus="activeRowRef.group = group.key; activeRowRef.index = index"
                   />
                 </td>
                 <td class="px-3 py-1.5">
@@ -270,7 +288,6 @@ onMounted(() => {
                     class="field-input h-8 text-xs"
                     :disabled="!canWrite"
                     :placeholder="group.countryPlaceholder"
-                    @focus="activeRowRef.group = group.key; activeRowRef.index = index"
                   />
                 </td>
                 <td class="px-3 py-1.5">
@@ -353,7 +370,7 @@ onMounted(() => {
       </div>
 
       <div class="flex flex-wrap items-center justify-end gap-2">
-        <Button variant="outline" size="sm" :disabled="rules.loading" @click="loadRules">
+        <Button variant="outline" size="sm" :disabled="rules.loading || rules.saving" @click="loadRules">
           <RefreshCw class="mr-1 h-4 w-4" :class="rules.loading ? 'animate-spin' : ''" />
           重新加载
         </Button>

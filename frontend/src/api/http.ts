@@ -1,5 +1,6 @@
 import axios, { type AxiosError, type AxiosInstance, type AxiosRequestConfig } from 'axios'
 
+import { isSearchCanceled } from '@/lib/searchRequest'
 import { useAuthStore } from '@/stores/auth'
 import router from '@/router'
 import { useToast } from '@/composables/useToast'
@@ -47,7 +48,7 @@ const MAX_NETWORK_RETRIES = 2
 
 // 超时与主动取消绝不自动重发：超时说明后端仍在执行，重试只会叠加负载引发连接池雪崩。
 function isRequestCanceled(error: AxiosError): boolean {
-  return axios.isCancel(error) || error.code === 'ERR_CANCELED' || error.name === 'CanceledError'
+  return axios.isCancel(error) || isSearchCanceled(error, error.config?.signal)
 }
 
 function isRequestTimeout(error: AxiosError): boolean {
@@ -87,6 +88,7 @@ export function createHttpClient(): AxiosInstance {
   instance.interceptors.response.use(
     (res) => res,
     async (error: AxiosError<ApiErrorBody>) => {
+      if (isRequestCanceled(error)) return Promise.reject(error)
       const auth = useAuthStore()
       const status = error.response?.status
       const data = error.response?.data
@@ -136,10 +138,12 @@ export function createHttpClient(): AxiosInstance {
 
           const newToken = await refreshPromise
           auth.setAccessToken(newToken)
+          if (originalConfig.signal?.aborted) return Promise.reject(error)
           originalConfig.headers = originalConfig.headers || {}
           ;(originalConfig.headers as any).Authorization = `Bearer ${newToken}`
           return instance.request(originalConfig)
         } catch (e) {
+          if (originalConfig.signal?.aborted) return Promise.reject(error)
           auth.clear()
           notifySessionExpired(silentToast)
           if (router.currentRoute.value.path !== '/login') {
@@ -255,6 +259,7 @@ export function createHttpClient(): AxiosInstance {
         if (originalConfig && shouldRetry(originalConfig) && retried < MAX_NETWORK_RETRIES) {
           originalConfig._retryCount = retried + 1
           await sleep(200 * Math.pow(2, retried))
+          if (originalConfig.signal?.aborted) return Promise.reject(error)
           return instance.request(originalConfig)
         }
         if (!silentToast) toast.error('网络异常', { diagnostic: diagText })

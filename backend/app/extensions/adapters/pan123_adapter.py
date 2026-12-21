@@ -6,6 +6,9 @@
 import base64
 import json
 import logging
+from app.core.drive_content import content_digest
+from ._parts_a1a import pan123 as contract
+from ._parts_a1b.ownership import complete_rows
 import math
 import random
 import re
@@ -21,11 +24,12 @@ from collections import OrderedDict, deque
 
 import requests
 
+from app.extensions.adapters.pan123_ephemeral import check_download, check_listing, download_response, playback_listing
 from app.extensions.adapters.base_adapter import (
     AdapterProtocolError,
     BaseCloudDriveAdapter,
     PaginationLimitError,
-    parse_remote_timestamp_s,
+    safe_parse_json,
 )
 
 _global_config_saver = None
@@ -38,9 +42,11 @@ def set_config_saver(config_path: Any):
         _global_config_saver = config_path
 
 
-_PAN123_DISPATCHER_HOST_SUFFIXES: Tuple[str, ...] = ("123295.com",)
+_PAN123_DISPATCHER_HOST_SUFFIXES: Tuple[str, ...] = ("123295.com", "123773.com")
+_PAN123_WRAPPER_HOST_SUFFIXES: Tuple[str, ...] = ("cjjd18.com", "123pan.cn", "123pan.com")
 _PAN123_FINAL_EDGE_HOST_SUFFIXES: Tuple[str, ...] = (
     "cjjd19.com",
+    "cjjd15.com",
     "123684.com",
     "123865.com",
     "123912.com",
@@ -52,6 +58,7 @@ _PAN123_AUTO_REDIRECT_ZERO_RE = re.compile(r"([?&])auto_redirect=0(?=&|$)")
 
 class Pan123Adapter(BaseCloudDriveAdapter):
     DRIVE_TYPE = "123pan"
+    trash_listing_root = "0"
     DRIVE_NAME = "123 网盘"
     delete_semantics = "recycle"
     CONFIG_FORMAT = "kv"
@@ -252,6 +259,8 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         self._open_token_expires_at = float(self._parse_time_to_ts(self._cookie_kv.get("open_token_expires_at")) or 0)
         self._open_token_lock = threading.Lock()
         self._web_login_lock = threading.Lock()
+        self._web_refresh_lock = threading.Lock()
+        self._expired_web_auth = ""
         self._protocol = (self._cookie_kv.get("protocol") or "web").lower()
 
         self._device_type = self._cookie_kv.get("deviceType") or self._cookie_kv.get("devicetype") or "M2007J20CI"
@@ -309,7 +318,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 "token",
                 "refresh_token",
                 "pwd",
-                "sharepwd",
+                "sharepwd", "verificationcode", "code",
                 "open_client_secret",
                 "open_access_token",
                 "clientsecret",
@@ -317,7 +326,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             ):
                 redacted[k] = "***"
             else:
-                redacted[k] = v
+                redacted[k] = self._safe_kv(v)
         return redacted
 
     def _summarize_response(self, resp: Any) -> Dict[str, Any]:
@@ -346,7 +355,8 @@ class Pan123Adapter(BaseCloudDriveAdapter):
     _CN_TZ = timezone(timedelta(hours=8))
 
     def _parse_time_to_ts(self, v: Any) -> int:
-        return parse_remote_timestamp_s(v, naive_tz=self._CN_TZ)
+        # Public 123 rows and token expirations use seconds.
+        return self.parse_remote_timestamp_ms(v, naive_tz=self._CN_TZ) // 1000
 
     def _build_headers(self) -> Dict[str, str]:
         # M-13: 不在 self._session.headers 中长期挂载 authorization/Authorization，避免污染 _share_request 或 CDN 探活
@@ -399,18 +409,25 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         if include_auth and self._authorization:
             if not any(str(k).lower() == "authorization" for k in req_headers):
                 req_headers["Authorization"] = self._authorization
+        playback = "/download_info" in path or (playback_listing.get() and "/file/list" in path)
         start = time.time()
         try:
             resp = self._request_with_retry(
                 method,
                 url,
-                session=self._session,
+                session=self._session, idempotent=method.upper() in {"GET", "HEAD"},
+                attempts=1 if playback else 3,
                 params=params,
                 json=json_data,
                 headers=req_headers or None,
                 timeout=timeout,
             )
-            data = resp.json()
+            if playback:
+                data = download_response(resp)
+            else:
+                if getattr(resp, "status_code", None) == 429:
+                    return contract.request_failure(resp)
+                data = self._safe_json_dict(resp, context="123pan")
             cost_ms = int((time.time() - start) * 1000)
             if self._debug:
                 logger.debug(
@@ -424,9 +441,14 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 logger.warning(f"[123pan] api nonzero: {method} {path} -> {self._summarize_response(data)}")
             return data
         except Exception as e:
+            if playback:
+                from app.services.routing_v2.playback_errors import stop_unsafe_retry
+                if isinstance(e, requests.HTTPError) and e.response is not None:
+                    return download_response(e.response)
+                stop_unsafe_retry(e)
             cost_ms = int((time.time() - start) * 1000)
-            logger.warning(f"[123pan] api error: {method} {url} cost={cost_ms}ms err={e}")
-            return {"code": 500, "message": f"请求失败: {e}", "data": None}
+            logger.warning("[123pan] %s 请求失败，耗时 %d 毫秒，%s", method, cost_ms, type(e).__name__)
+            return contract.request_failure(getattr(e, "response", None))
 
     def _share_request(self, method: str, path: str, *, params: Optional[Dict[str, Any]] = None) -> Dict:
         url = f"{self._share_base}{path}"
@@ -445,7 +467,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 headers=headers,
                 timeout=30,
             )
-            data = resp.json()
+            data = self._safe_json_dict(resp, context="123pan share")
             cost_ms = int((time.time() - start) * 1000)
             if self._debug:
                 logger.debug(
@@ -457,8 +479,8 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             return data
         except Exception as e:
             cost_ms = int((time.time() - start) * 1000)
-            logger.warning(f"[123pan] share error: {method} {url} cost={cost_ms}ms err={e}")
-            return {"info": {"code": 500, "message": f"请求失败: {e}", "data": None}}
+            logger.warning("[123pan] 分享请求失败，耗时 %d 毫秒，%s", cost_ms, type(e).__name__)
+            return {"info": contract.request_failure(getattr(e, "response", None))}
 
     def _prepare_share_session(self):
         share_url = str(self._last_share_url or "").strip()
@@ -481,9 +503,9 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             )
             self._share_session_ready_key = ready_key
             if self._debug:
-                logger.debug(f"[123pan] share session prepared: base={self._share_base} share_url={share_url}")
+                logger.debug("[123pan] 已建立分享会话")
         except Exception as e:
-            logger.warning(f"[123pan] share session prepare failed: share_url={share_url} err={e}")
+            logger.warning("[123pan] 建立分享会话失败: %s", type(e).__name__)
 
     @property
     def _share_base(self) -> str:
@@ -550,7 +572,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             parts.append(f"name={self._account_name}")
         if self._user_name:
             parts.append(f"username={self._user_name}")
-        if self._password:
+        if self._password and not self._authorization:
             parts.append(f"password={self._password}")
         if self._authorization:
             parts.append(f"authorization={self._authorization}")
@@ -566,6 +588,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
 
     def _set_authorization(self, authorization: str):
         self._authorization = authorization or ""
+        self._expired_web_auth = ""
         # M-13: 仅按请求透传 Authorization，确保 self._session.headers 不持有全局 Authorization 防止并发覆盖与外泄
         if getattr(self, "_session", None) is not None and hasattr(self._session, "headers"):
             self._session.headers.pop("authorization", None)
@@ -605,11 +628,29 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             return s
         return f"{s[:3]}****{s[-4:]}"
 
+    def _refresh_web_authorization_once(self, failed_auth: str) -> bool:
+        if not (getattr(self, "_user_name", None) and getattr(self, "_password", None)):
+            return False
+        with self._web_refresh_lock:
+            if self._authorization and self._authorization != failed_auth:
+                return True
+            self.is_active = False
+            # _login must not mistake the expired token still in the DB for a new one.
+            self._expired_web_auth = failed_auth
+            self._authorization = ""
+            result = self._login()
+            if result.get("code") not in (0, 200) or not self._authorization or self._authorization == failed_auth:
+                self._authorization = ""
+                self._expired_web_auth = failed_auth
+                return False
+            self.is_active = True
+            return True
+
     def _login(self) -> Dict:
         if not self._user_name or not self._password:
             logger.warning(f"[123pan] login skipped: missing username/password account={self._account_name}")
             return {"code": 401, "message": "用户名或密码为空", "data": None}
-        prev_auth = self._authorization
+        prev_auth = self._authorization or self._expired_web_auth
         with self._web_login_lock:
             # 并发双检：等待锁期间若已被其他并发线程登录成功，直接复用新 Authorization 避免重复登录竞态
             if self._authorization and self._authorization != prev_auth:
@@ -870,7 +911,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                         },
                         timeout=(10, 20),
                     )
-                    payload = resp.json()
+                    payload = safe_parse_json(resp, "123 云盘登录")
                 except Exception as exc:
                     self._invalidate_resolve_dir_cache()
                     logger.warning("[123pan] OpenAPI access_token request failed account=%s err=%s", self._account_name, exc)
@@ -908,6 +949,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             return {"code": 401, "message": "123 OpenAPI accessToken 不可用", "data": None}
 
         url = path if path.startswith(("http://", "https://")) else f"{self.OPEN_API_BASE}{path}"
+        playback = "/download_info" in path or (playback_listing.get() and "/file/list" in path)
         refreshed_once = False
         while True:
             headers = {
@@ -919,40 +961,59 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 resp = self._request_with_retry(
                     method,
                     url,
-                    session=self._open_session,
+                    session=self._open_session, idempotent=method.upper() in {"GET", "HEAD"},
+                    attempts=1 if playback else 3,
                     params=params,
                     json=json_data,
                     headers=headers,
                     timeout=timeout,
                 )
                 status_code = int(getattr(resp, "status_code", 200) or 200)
-                data = resp.json()
+                # 身份验证在读取业务响应前就可能被拒绝，401 不一定带 JSON 正文。
+                if playback:
+                    data = download_response(resp)
+                else:
+                    data = ({"code": 401, "message": "123 云盘登录已失效", "data": None}
+                            if status_code == 401 else safe_parse_json(resp, "123 云盘"))
+            except requests.HTTPError as exc:
+                if playback and exc.response is not None:
+                    data = download_response(exc.response)
+                else:
+                    return contract.request_failure(exc.response)
             except Exception as exc:
+                if playback:
+                    from app.services.routing_v2.playback_errors import stop_unsafe_retry
+                    stop_unsafe_retry(exc)
                 logger.warning("[123pan] OpenAPI %s %s error: %s", method, path, exc)
                 return {"code": 500, "message": f"123 OpenAPI 请求失败: {exc}", "data": None}
 
-            is_auth_fail = status_code == 401 or (isinstance(data, dict) and data.get("code") == 401)
-            if is_auth_fail and not refreshed_once and self._open_client_id and self._open_client_secret:
+            # 这里只发送 JSON 或空请求体。流式上传、超时及其他写失败均不重放。
+            replayable = json_data is None or isinstance(json_data, (dict, list, str, int, float))
+            codes = {str(data.get(k)) for k in ("code", "errno", "http_status")}
+            unauthorized = "401" in codes and not codes.intersection({"429", "5113"})
+            if unauthorized and replayable and not refreshed_once and self._open_client_id and self._open_client_secret:
                 refreshed_once = True
                 # v2.54.0: 透传 failed_token=token 触发内存与跨进程 DB 双检，杜绝 50 并发 401 重复刷新令牌风暴
                 new_tok = self._ensure_open_api_token(force_refresh=True, failed_token=token)
                 if new_tok:
                     token = new_tok
                     continue
-            return data if isinstance(data, dict) else {"code": 500, "message": "123 OpenAPI 响应格式异常", "data": None}
+            return data
 
     def _convert_openapi_v2_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
         is_dir = int(item.get("type", 0) or 0) == 1
         updated_at = self._parse_time_to_ts(item.get("updateAt") or item.get("createAt"))
         return {
-            "fid": str(item.get("fileId", "0")),
+            "fid": str(contract.number(item.get("fileId")) or ""),
+            "parent_fid": item.get("parentFileId"),
+            "type_unknown": str(item.get("type")) not in ("0", "1"),
             "file_name": str(item.get("filename") or item.get("fileName") or ""),
             "file_type": 0 if is_dir else 1,
             "dir": is_dir,
             "size": int(item.get("size") or 0),
             "updated_at": updated_at,
             "obj_category": 0,
-            "etag": str(item.get("etag") or ""),
+            "etag": content_digest(item),
             "s3_key_flag": "",
             "raw_type": int(item.get("type", 0) or 0),
         }
@@ -961,16 +1022,19 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         """调用 123 官方 OpenAPI V2 `/api/v2/file/list`（复用 API-4 游标分页器，过滤 trashed==1）。"""
         page_limit = self.get_effective_page_size(100, max_size=100)
         early_box: Dict[str, Any] = {"res": None}
+        received = contract.received_before(self)
 
         def _fetch(cursor: str, page_idx: int) -> tuple[list[Any], Optional[str], Optional[int], Optional[bool]]:
+            nonlocal received
             params: Dict[str, Any] = {"parentFileId": int(parent_id), "limit": page_limit}
             if cursor and cursor.isdigit() and int(cursor) > 0:
                 params["lastFileId"] = int(cursor)
             resp = self._openapi_request("GET", "/api/v2/file/list", params=params, timeout=(10, 25))
+            check_listing(resp)
             if resp.get("code") != 0:
                 err_code = resp.get("code", 500)
                 err_msg = str(resp.get("message") or "")
-                non_fallback = err_code in (429,) or any(tok in err_msg.lower() for tok in ("频繁", "限流", "rate", "too many"))
+                non_fallback = str(err_code) == "429" or any(tok in err_msg.lower() for tok in ("频繁", "限流", "rate", "too many"))
                 if page_idx == 1 and self._has_web_credentials() and not non_fallback:
                     logger.warning("[123pan] OpenAPI V2 ls_dir failed parent=%s code=%s msg=%s, falling back to Web API", parent_id, err_code, err_msg)
                     early_box["res"] = None
@@ -985,16 +1049,13 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     code=1,
                     protocol_drift=True,
                 )
-            raw_last = data_obj.get("lastFileId")
-            try:
-                next_last = int(raw_last) if raw_last is not None else -1
-            except (TypeError, ValueError):
-                next_last = -1
-            next_cursor = str(next_last) if next_last > 0 else "-1"
-            return data_obj["fileList"], next_cursor, None, (next_last > 0)
+            received += len(data_obj["fileList"])
+            return contract.open_page(data_obj, page_limit, received, resp)
 
         def _conv(item: Any) -> Optional[Dict[str, Any]]:
-            if not isinstance(item, dict) or int(item.get("trashed", 0) or 0) == 1:
+            if not isinstance(item, dict) or not contract.number(item.get("fileId")):
+                raise AdapterProtocolError("网盘未返回有效的文件编号", reason="invalid_file_id")
+            if int(item.get("trashed", 0) or 0) == 1:
                 return None
             return self._convert_openapi_v2_item(item)
 
@@ -1011,6 +1072,8 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             )
         except StopIteration:
             return early_box["res"]
+        except PaginationLimitError as exc:
+            return dict(exc.to_error_response(), truncated=True, message="目录不完整，请稍后重试")
         except AdapterProtocolError as exc:
             return exc.to_error_response()
         return {"code": 0, "message": "ok", "data": {"list": converted}, "metadata": {"_total": len(converted), "_api": "openapi_v2"}}
@@ -1018,8 +1081,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
     def _get_downurl_openapi_v2(self, fid_int: int) -> str:
         """通过 123 官方 OpenAPI `/api/v1/file/download_info` 获取直链。"""
         res = self._openapi_request("GET", "/api/v1/file/download_info", params={"fileId": int(fid_int)}, timeout=25)
-        if res.get("code") not in (0, 200):
-            raise RuntimeError(str(res.get("message") or f"123 OpenAPI download_info 失败(code={res.get('code')})"))
+        check_download(res)
         data_obj = res.get("data") if isinstance(res.get("data"), dict) else {}
         dl_url = str(data_obj.get("downloadUrl") or data_obj.get("DownloadUrl") or "").strip()
         if not dl_url:
@@ -1093,7 +1155,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     },
                     timeout=15,
                 )
-                share_key_data = resp.json()
+                share_key_data = safe_parse_json(resp, "123 云盘分享")
                 user_id = ((share_key_data.get("info") or {}).get("data") or {}).get("UserID")
                 if user_id:
                     suffix = f"?{parsed.query}" if parsed.query else ""
@@ -1102,7 +1164,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     raw_url = f"https://{user_id}.share.123pan.cn/123pan/{short_share_key}{suffix}"
                     parsed = urlparse(raw_url)
             except Exception as e:
-                logger.warning(f"[123pan] resolve share uid failed: url={raw_url} err={e}")
+                logger.warning("[123pan] resolve share uid failed: %s", e)
         if parsed.scheme and parsed.netloc:
             self._share_base = f"{parsed.scheme}://{parsed.netloc}" if re.search(r"\.share\.(?:123pan|123865|123864|123684|123685|123952|123912|123592|123565|123242)\.(?:com|cn)$", parsed.netloc.lower()) else "https://www.123pan.cn"
         share_key, passcode, pdir_fid, paths = extract_share_url_for_adapter(
@@ -1115,27 +1177,27 @@ class Pan123Adapter(BaseCloudDriveAdapter):
 
     def get_stoken(self, pwd_id: str, passcode: str = "") -> Dict:
         info = self._share_request("GET", f"/gsb/s/{pwd_id}")
-        if info.get("info", {}).get("code") != 0:
-            return {"status": 404, "message": info.get("info", {}).get("message", "分享不存在"), "data": {}}
-        has_pwd = bool(info.get("info", {}).get("data", {}).get("HasPwd"))
+        result = info.get("info") or {}
+        if result.get("code") != 0:
+            return {"status": result.get("code") or 400, "message": result.get("message") or "获取分享信息失败", "data": {}}
+        data = result.get("data") or {}
+        metadata = {key: data[key] for key in ("Expiration", "expiration", "CreateAt", "createAt", "UserID") if key in data}
+        has_pwd = bool(data.get("HasPwd"))
         if not has_pwd:
-            return {"status": 200, "data": {"stoken": "None"}}
+            return {"status": 200, "data": {"stoken": "None", **metadata}}
         if not passcode:
             return {"status": 400, "message": "提取码不能为空", "data": {}}
         chk = self._share_request("GET", "/gsb/s/pwd-check", params={"shareKey": pwd_id, "pwd": passcode})
         if chk.get("info", {}).get("code") == 0:
-            return {"status": 200, "data": {"stoken": passcode}}
-        return {"status": 403, "message": chk.get("info", {}).get("message", "提取码错误"), "data": {}}
+            return {"status": 200, "data": {"stoken": passcode, **metadata}}
+        failure = chk.get("info") or {}
+        return {"status": failure.get("code") or 403, "message": failure.get("message") or "校验提取码失败", "data": {}}
 
     def _share_list(self, share_key: str, share_pwd: str, parent_file_id: int) -> List[Dict]:
-        list_merge: List[Dict] = []
-        seen_fids: set[str] = set()
-        next_val: Any = 0
-        max_pages = 500
-        for page in range(1, max_pages + 1):
+        def fetch(cursor: str, page: int):
             params = {
                 "limit": 100,
-                "next": next_val if next_val not in ("", None) else 0,
+                "next": cursor or 0,
                 "orderBy": "file_name",
                 "orderDirection": "asc",
                 "shareKey": share_key,
@@ -1148,30 +1210,24 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 params["SharePwd"] = share_pwd
             resp = self._request("GET", "/b/api/share/get", params=params, base_url=self._share_base, timeout=30)
             if resp.get("code") != 0:
-                raise RuntimeError(resp.get("message", "获取分享列表失败"))
-            data = resp.get("data") or {}
-            info_list = data.get("InfoList") or []
-            if not info_list:
-                break
-            added_in_page = 0
-            for it in info_list:
-                fid_key = str(it.get("FileId") or "") if isinstance(it, dict) else ""
-                if fid_key and fid_key in seen_fids:
-                    continue
-                if fid_key:
-                    seen_fids.add(fid_key)
-                list_merge.append(it)
-                added_in_page += 1
-            if added_in_page == 0:
-                break
-            next_val = data.get("Next")
-            if next_val in ("-1", -1, None):
-                break
-            if page >= max_pages:
-                raise RuntimeError(f"123云盘分享目录分页达到上限({max_pages}页)仍有余量，拒绝返回截断列表")
-        if self._debug:
-            logger.debug(f"[123pan] share_list done: share_key={share_key} parent={parent_file_id} count={len(list_merge)}")
-        return list_merge
+                raise contract.TransferError(resp)
+            data = self._safe_json_dict(resp, required_keys=("data.InfoList",), context="123pan share")["data"]
+            rows = data["InfoList"]
+            if not isinstance(rows, list) or any(
+                not isinstance(row, dict) or str(row.get("FileId") or "").strip() in ("", "0") or not row.get("FileName") for row in rows
+            ):
+                raise AdapterProtocolError("123 分享列表格式异常", reason="invalid_share_list", protocol_drift=True)
+            # Zero is a page-number sentinel, not a cursor. Only track real cursors.
+            token = data.get("Next")
+            total, more = contract.page_hints(data)
+            if token in (None, "", "-1", -1) and (more or token in (None, "") and len(rows) >= 100):
+                raise PaginationLimitError("分享目录不完整，请稍后重试", reason="missing_cursor")
+            return rows, ("" if token in ("0", 0) else token), total, token not in ("-1", -1, None, "")
+
+        return self._paginate_by_cursor(
+            fetch, convert_item=dict, fid_getter=lambda row: str(row["FileId"]),
+            max_pages=500, drive_label="123云盘分享",
+        )
 
     def _get_share_full_path(self, share_key: str, share_pwd: str, target_dir_fid: int) -> List[Dict[str, str]]:
         cache_key = f"{self._share_base}|{share_key}|{share_pwd}|{target_dir_fid}"
@@ -1208,12 +1264,8 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 continue
 
             for it in items:
-                try:
-                    fid = int(it.get("FileId", 0))
-                except Exception as exc:
-                    logger.debug("[123pan] parse share FileId failed: %s", exc)
-                    continue
-                if fid <= 0:
+                fid = contract.number(it.get("FileId"))
+                if not fid:
                     continue
                 if fid not in name_map:
                     name_map[fid] = it.get("FileName", "") or ""
@@ -1257,14 +1309,16 @@ class Pan123Adapter(BaseCloudDriveAdapter):
     ) -> Dict:
         if stoken == "None":
             stoken = ''
-        try:
-            parent_id = int(pdir_fid or 0)
-        except Exception:
-            parent_id = 0
+        raw_pdir = "" if pdir_fid is None else str(pdir_fid).strip()
+        parent_id = 0 if raw_pdir in ("", "0") else contract.number(pdir_fid)
+        if parent_id is None:
+            return {"code": 400, "message": "无法确认要读取的目录", "data": {"list": []}}
         try:
             info_list = self._share_list(pwd_id, stoken, parent_id)
-        except Exception as e:
-            return {"code": 500, "message": str(e), "data": {"list": []}}
+        except contract.TransferError as exc:
+            return dict(exc.result, code=exc.result.get("code") or 500, data={"list": []})
+        except Exception:
+            return {"code": 500, "message": "无法完整读取分享目录，请稍后重试", "truncated": True, "data": {"list": []}}
 
         converted = [self._convert_share_item(i) for i in info_list]
         full_path = []
@@ -1285,17 +1339,30 @@ class Pan123Adapter(BaseCloudDriveAdapter):
 
     def _convert_share_item(self, item: Dict) -> Dict:
         is_dir = int(item.get("Type", 0)) == 1
-        fid = str(item.get("FileId", "0"))
+        fid = str(item.get("FileId") or "")
         file_name = item.get("FileName", "")
         updated_at = self._parse_time_to_ts(item.get("UpdateAt") or item.get("CreateAt") or item.get("TrashedAt"))
         token = {
             "file_id": item.get("FileId"),
             "type": item.get("Type", 0),
-            "etag": item.get("Etag", ""),
+            "etag": content_digest(item),
             "size": item.get("Size", 0),
             "file_name": file_name,
         }
+        digests = {}
+        if not is_dir:
+            for algo, length, keys in (("md5", 32, ("md5", "MD5", "Etag", "ETag", "etag")), ("sha1", 40, ("sha1", "sha", "Sha1", "SHA1"))):
+                for key in keys:
+                    value = str(item.get(key) or "").strip().lower()
+                    if value.startswith('"') and value.endswith('"'):
+                        value = value[1:-1]
+                    if len(value) == length and re.fullmatch("[a-f0-9]+", value):
+                        digests[algo] = value
+                        break
+            if re.fullmatch(r'[a-f0-9]{32}', str(token["etag"] or "").lower()):
+                digests["etag"] = token["etag"].lower()
         return {
+            **digests,
             "fid": fid,
             "file_name": file_name,
             "file_type": 0 if is_dir else 1,
@@ -1307,10 +1374,9 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         }
 
     def ls_dir(self, pdir_fid: str, max_items: int = 0, **kwargs) -> Dict:
-        try:
-            parent_id = int(pdir_fid or 0)
-        except Exception:
-            parent_id = 0
+        parent_id = 0 if str(pdir_fid) == "0" else contract.number(pdir_fid)
+        if parent_id is None:
+            return {"code": 400, "message": "无法确认要读取的目录", "data": {"list": []}}
 
         if self._has_openapi_credentials():
             open_res = self._ls_dir_openapi_v2(parent_id, max_items=max_items)
@@ -1320,6 +1386,8 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         if not self._ensure_login():
             return {"code": 401, "message": "未登录或登录失败", "data": {"list": []}}
 
+        from ._parts_a1b.native_pages import PageEvidence
+        hints = PageEvidence()
         endpoint_state: Dict[str, Optional[str]] = {"path": None}
         page_limit = self.get_effective_page_size(100, max_size=100)
 
@@ -1332,15 +1400,14 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 "orderDirection": "desc",
                 "parentFileId": str(parent_id),
                 "trashed": "false",
-                "SearchData": "",
-                "Page": str(page_idx),
+                "SearchData": "", "Page": str(page_idx),
                 "OnlyLookAbnormalFile": "0",
-                "event": "homeListFile",
-                "operateType": "4",
+                "event": "homeListFile", "operateType": "4",
                 "inDirectSpace": "false",
             }
             if endpoint_state["path"] is None:
                 resp = self._request("GET", "/b/api/file/list/new", params=params, timeout=(10, 25))
+                check_listing(resp)
                 if resp.get("code") == 0:
                     endpoint_state["path"] = "/b/api/file/list/new"
                 else:
@@ -1351,10 +1418,12 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     )
                     if not non_fallback:
                         resp = self._request("GET", "/api/file/list/new", params=params, timeout=(10, 25))
+                        check_listing(resp)
                         if resp.get("code") == 0:
                             endpoint_state["path"] = "/api/file/list/new"
             else:
                 resp = self._request("GET", endpoint_state["path"], params=params, timeout=(10, 25))
+                check_listing(resp)
             if resp.get("code") != 0:
                 raise AdapterProtocolError(
                     f"第 {page_idx} 页列出目录失败: {resp.get('message', '')}",
@@ -1370,19 +1439,24 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     protocol_drift=True,
                 )
             info_list = data_obj["InfoList"]
+            if any(not isinstance(row, dict) or not contract.number(row.get("FileId")) for row in info_list):
+                raise AdapterProtocolError("网盘未返回有效的文件编号", reason="invalid_file_id")
             raw_next = data_obj.get("Next") if data_obj.get("Next") is not None else data_obj.get("next")
             next_val = str(raw_next).strip() if raw_next is not None else ""
-            raw_total = data_obj.get("Total") if data_obj.get("Total") is not None else data_obj.get("total")
-            try:
-                total_hint = int(raw_total) if raw_total is not None else 0
-            except (TypeError, ValueError):
-                total_hint = 0
-            if next_val == "-1":
+            hints.observe(resp, data_obj, *(box[k] for box in (resp, data_obj)
+                          for k in ("metadata", "pageInfo", "pagination") if k in box),
+                          *({"total": box["Total"]} for box in (resp, data_obj) if "Total" in box))
+            if (hints.invalid or (hints.more and next_val in ("", "-1"))
+                    or (hints.more is False and next_val not in ("", "-1", "0"))):
+                raise AdapterProtocolError("123 云盘目录分页不完整", reason="pagination_incomplete")
+            total_hint = hints.total or 0
+            hints.terminal_cursor = next_val == "-1" or not next_val and len(info_list) < page_limit
+            if next_val == "-1" or hints.more is False:
                 return info_list, "-1", total_hint, False
             if not next_val:
                 has_more = (total_hint > 0) or (len(info_list) >= page_limit)
                 return info_list, ("0" if has_more else "-1"), total_hint, (None if total_hint > 0 else has_more)
-            return info_list, (next_val if next_val not in ("", "0") else "0"), total_hint, True
+            return info_list, next_val, total_hint, hints.more if next_val == "0" else True
 
         try:
             converted = self._paginate_by_cursor(
@@ -1396,24 +1470,23 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 drive_label="123云盘",
             )
         except AdapterProtocolError as exc:
-            return exc.to_error_response()
-
-        if self._debug:
-            logger.debug("[123pan] ls_dir ok: pdir_fid=%s count=%d", pdir_fid, len(converted))
-        return {"code": 0, "message": "ok", "data": {"list": converted}, "metadata": {"_total": len(converted)}}
+            return hints.failure(dict(exc.to_error_response(), hasMore=hints.more))
+        return hints.finish(converted, max_items, adapter=self)
 
     def _convert_dir_item(self, item: Dict) -> Dict:
         is_dir = int(item.get("Type", 0)) == 1
         updated_at = self._parse_time_to_ts(item.get("UpdateAt") or item.get("CreateAt") or item.get("TrashedAt"))
         return {
-            "fid": str(item.get("FileId", "0")),
+            "fid": str(contract.number(item.get("FileId")) or ""),
+            "parent_fid": item.get("ParentFileId"),
+            "type_unknown": str(item.get("Type")) not in ("0", "1"),
             "file_name": item.get("FileName", ""),
             "file_type": 0 if is_dir else 1,
             "dir": is_dir,
             "size": item.get("Size", 0),
             "updated_at": updated_at,
             "obj_category": 0,
-            "etag": str(item.get("Etag") or ""),
+            "etag": content_digest(item),
             "s3_key_flag": str(item.get("S3KeyFlag") or ""),
             "raw_type": int(item.get("Type", 0) or 0),
         }
@@ -1482,6 +1555,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         return raw_url
 
     _PAN123_DISPATCHER_HOST_SUFFIXES = _PAN123_DISPATCHER_HOST_SUFFIXES
+    _PAN123_WRAPPER_HOST_SUFFIXES = _PAN123_WRAPPER_HOST_SUFFIXES
     _PAN123_FINAL_EDGE_HOST_SUFFIXES = _PAN123_FINAL_EDGE_HOST_SUFFIXES
     _PAN123_AUTO_REDIRECT_ZERO_RE = _PAN123_AUTO_REDIRECT_ZERO_RE
 
@@ -1498,10 +1572,13 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         if not s:
             return False
         p = urlparse(s)
+        host = p.hostname or ""
+        if cls._host_matches_suffix(host, cls._PAN123_DISPATCHER_HOST_SUFFIXES) or cls._host_matches_suffix(host, cls._PAN123_WRAPPER_HOST_SUFFIXES):
+            return False
         qs = parse_qs(p.query)
         if any(str(v).strip() for v in (qs.get("xmfcid") or [])):
             return True
-        return cls._host_matches_suffix(p.hostname or "", cls._PAN123_FINAL_EDGE_HOST_SUFFIXES)
+        return cls._host_matches_suffix(host, cls._PAN123_FINAL_EDGE_HOST_SUFFIXES)
 
     @classmethod
     def _is_123_wrapper_url(cls, url: str) -> bool:
@@ -1570,29 +1647,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
 
         _assert_safe_public_url = self._assert_safe_public_123_url
 
-        def _read_bounded_bytes(resp_obj: Any, limit: int) -> bytes:
-            iter_fn = getattr(resp_obj, "iter_content", None)
-            if callable(iter_fn):
-                chunks: list[bytes] = []
-                total = 0
-                for chunk in iter_fn(chunk_size=min(4096, limit)):
-                    if not chunk:
-                        continue
-                    if isinstance(chunk, str):
-                        chunk = chunk.encode("utf-8", errors="ignore")
-                    take = limit - total
-                    if take <= 0:
-                        break
-                    chunks.append(chunk[:take])
-                    total += min(len(chunk), take)
-                    if total >= limit:
-                        break
-                return b"".join(chunks)
-            raw_content = getattr(resp_obj, "content", b"")
-            if isinstance(raw_content, bytes):
-                return raw_content[:limit]
-            raw_text = getattr(resp_obj, "text", "")
-            return str(raw_text or "").encode("utf-8", errors="ignore")[:limit]
+        from .pan123_ephemeral import _read_bounded_bytes
 
         suppress_headers: Dict[str, Any] = {
             "Authorization": None,
@@ -1614,7 +1669,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         active_headers: Dict[str, str] = {
             "Referer": f"{self._api_base}/",
             "User-Agent": str(user_agent or self.WEB_USER_AGENT),
-            "Range": "bytes=0-0",
+            "Range": "bytes=0-1023",
             "Accept-Encoding": "identity",
         }
         current_url = _assert_safe_public_url(candidate_url, "探测入口")
@@ -1651,6 +1706,9 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     current_url = next_url
                     continue
 
+                if status_code == 429:
+                    from app.services.routing_v2.playback_errors import RateLimited
+                    raise RateLimited(resp_headers.get("Retry-After"))
                 if status_code >= 400:
                     raw_snippet = _read_bounded_bytes(probe_resp, 4096).decode("utf-8", errors="ignore").strip()
                     snippet = mask_secrets(raw_snippet)[:240]
@@ -1700,6 +1758,11 @@ class Pan123Adapter(BaseCloudDriveAdapter):
 
         raise RuntimeError("123 CDN 直链解包跳数超限")
 
+    def _request_android_download_info(self, fid_int: int, **kwargs: Any) -> str:
+        from app.extensions.adapters.pan123_ephemeral import request_android_download_info
+
+        return request_android_download_info(self, fid_int, **kwargs)
+
     def _request_web_download_info(
         self,
         fid_int: int,
@@ -1710,47 +1773,24 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         size: int = 0,
         raw_type: int = 0,
     ) -> str:
-        """调用 123 Web `/b/api/file/download_info` 获取原始 DownloadUrl（供原文件签链与临时副本复用）。"""
+        """调用 123 Web `/b/api/file/download_info` 获取原始 DownloadUrl（protocol=android 时优先走 `/a/api/file/download_info`）。"""
         if not self._ensure_login():
             raise RuntimeError("123 云盘未登录或 Authorization 已失效")
 
-        def _is_non_fallback_err(err_text: str, code_val: Any = None) -> bool:
-            low = str(err_text or "").lower()
-            if str(code_val or "") in ("401", "403", "429"):
-                return True
-            return any(
-                kw in low
-                for kw in (
-                    "429", "今日流量", "流量已达上限", "流量不足", "日流量", "今日下载",
-                    "配额", "超出每日", "quota", "traffic", "限流", "频控", "频繁", "风控",
-                    "rate limit", "too many requests",
-                )
-            )
+        from .pan123_ephemeral import download_body, web_download_url, is_non_fallback_123_err as _is_non_fallback_err
+        from app.services.routing_v2.playback_errors import stop_unsafe_retry
 
-        body = {
-            "driveId": 0,
-            "etag": str(etag or ""),
-            "fileId": int(fid_int),
-            "fileName": str(file_name or ""),
-            "s3keyFlag": str(s3_key_flag or ""),
-            "size": int(size or 0),
-            "type": int(raw_type or 0),
-        }
-        signed_url = self._sign_path_123("https://yun.123pan.com/b/api/file/download_info")
-        res = self._request("POST", signed_url, json_data=body, timeout=25)
-        if not isinstance(res, dict) or res.get("code") not in (0, 200):
-            first_msg = str((res or {}).get("message") or "")
-            first_code = (res or {}).get("code") if isinstance(res, dict) else None
-            if _is_non_fallback_err(first_msg, first_code):
-                raise RuntimeError(f"123 获取下载信息触发限流/流量上限（code={first_code}）: {first_msg}")
-            alt_url = self._sign_path_123(f"{self._api_base}/b/api/file/download_info")
-            res = self._request("POST", alt_url, json_data=body, timeout=25)
-        if not isinstance(res, dict) or res.get("code") not in (0, 200):
-            raise RuntimeError(str((res or {}).get("message") or f"123 获取下载信息失败（code={(res or {}).get('code')}）"))
-        download_url = str(((res.get("data") or {}).get("DownloadUrl")) or "").strip()
-        if not download_url:
-            raise RuntimeError("123 云盘未返回 DownloadUrl")
-        return download_url
+        if getattr(self, "_protocol", "web") == "android":
+            try:
+                return self._request_android_download_info(fid_int, etag=etag, file_name=file_name, s3_key_flag=s3_key_flag, size=size, raw_type=raw_type)
+            except Exception as exc:
+                stop_unsafe_retry(exc)
+                if getattr(exc, "terminal", False) or _is_non_fallback_err(str(exc)) or "50006" in str(exc):
+                    raise
+                logger.debug("[123pan] android download_info failed fid=%s, falling back to web: %s", fid_int, exc)
+
+        body = download_body(fid_int, etag, file_name, s3_key_flag, size, raw_type)
+        return web_download_url(self, body)
 
     def get_download_url_by_fid(
         self,
@@ -1759,13 +1799,14 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         *,
         file_meta: Optional[Dict[str, Any]] = None,
         prefer_ephemeral_replica: bool = False,
-        ephemeral_play_mode: str = "auto_on_50006",
+        ephemeral_play_mode: str = "off",
         account_id: int = 0,
-        allow_dispatcher_redirect: bool = False,
+        allow_dispatcher_redirect: bool = True,
     ) -> str:
         """v2.30.0 / v2.47.0 / v2.61.2 / v3.2.1 / v3.2.4: 获取 123 云盘直链（支持 403/50006 零流量秒传临时副本绕过与 302 调度链直出）。"""
         from app.extensions.adapters.pan123_ephemeral import (
             is_non_fallback_123_err,
+            maybe_heal_123_dispatcher_50006,
             maybe_resolve_ephemeral_before_direct,
             try_ephemeral_on_50006_error,
         )
@@ -1797,33 +1838,57 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 open_url = self._get_downurl_openapi_v2(fid_int)
                 if open_url:
                     unpacked_open = self._decode_123_download_params(open_url)
-                    if self._is_123_dispatcher_url(unpacked_open):
-                        return self._assert_safe_public_123_url(self._rewrite_123_dispatcher_auto_redirect(unpacked_open), "调度直链")
-                    if self._is_123_wrapper_url(unpacked_open):
+                    if self._is_123_dispatcher_url(unpacked_open) or self._is_123_wrapper_url(unpacked_open):
+                        if allow_dispatcher_redirect:
+                            return self._assert_safe_public_123_url(self._rewrite_123_dispatcher_auto_redirect(unpacked_open), "调度直链")
                         return self._probe_123_download_url(unpacked_open, user_agent=user_agent)
                     return unpacked_open
             except Exception as exc:
+                from app.services.routing_v2.playback_errors import stop_unsafe_retry
+                stop_unsafe_retry(exc)
                 if "地址安全校验失败" in str(exc):
                     raise
                 eph_open = try_ephemeral_on_50006_error(self, exc, account_id=account_id, fid_str=fid_str, file_meta=meta, user_agent=user_agent, ephemeral_play_mode=ephemeral_play_mode, allow_dispatcher_redirect=allow_dispatcher_redirect)
                 if eph_open:
                     return eph_open
-                if is_non_fallback_123_err(str(exc)):
-                    raise RuntimeError(f"123 OpenAPI 触发限流或流量配额上限: {exc}") from exc
+                if "50006" in str(exc):
+                    raise
+                if getattr(exc, "terminal", False) or is_non_fallback_123_err(str(exc)):
+                    raise
                 if not self._has_web_credentials():
                     raise RuntimeError(f"123 OpenAPI 获取直链失败: {exc}") from exc
                 logger.warning("[123pan] OpenAPI download_info failed fid=%s, falling back to Web API: %s", fid_int, exc)
 
-        download_url = self._request_web_download_info(
-            fid_int,
-            etag=str(meta.get("etag") or ""),
-            file_name=str(meta.get("file_name") or ""),
-            s3_key_flag=str(meta.get("s3_key_flag") or ""),
-            size=int(meta.get("size") or 0),
-            raw_type=int(meta.get("raw_type") or 0),
-        )
+        try:
+            download_url = self._request_web_download_info(
+                fid_int,
+                etag=content_digest(meta),
+                file_name=str(meta.get("file_name") or ""),
+                s3_key_flag=str(meta.get("s3_key_flag") or ""),
+                size=int(meta.get("size") or 0),
+                raw_type=int(meta.get("raw_type") or 0),
+            )
+        except Exception as exc:
+            from app.services.routing_v2.playback_errors import stop_unsafe_retry
+            stop_unsafe_retry(exc)
+            eph_web = try_ephemeral_on_50006_error(self, exc, account_id=account_id, fid_str=fid_str, file_meta=meta, user_agent=user_agent, ephemeral_play_mode=ephemeral_play_mode, allow_dispatcher_redirect=allow_dispatcher_redirect)
+            if eph_web:
+                return eph_web
+            raise
+
         candidate_url = self._decode_123_download_params(download_url)
-        if self._is_123_dispatcher_url(candidate_url):
+        if allow_dispatcher_redirect and self._is_123_dispatcher_url(candidate_url):
+            disp_url = self._assert_safe_public_123_url(self._rewrite_123_dispatcher_auto_redirect(candidate_url), "调度直链")
+            return maybe_heal_123_dispatcher_50006(
+                self,
+                disp_url,
+                account_id=account_id,
+                fid_str=fid_str,
+                file_meta=meta,
+                user_agent=user_agent,
+                ephemeral_play_mode=ephemeral_play_mode,
+            )
+        if allow_dispatcher_redirect and self._is_123_wrapper_url(candidate_url):
             return self._assert_safe_public_123_url(self._rewrite_123_dispatcher_auto_redirect(candidate_url), "调度直链")
         if self._is_123_final_edge_url(candidate_url):
             return self._assert_safe_public_123_url(candidate_url, "边缘直链")
@@ -1875,9 +1940,12 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                         cache.move_to_end(pid)
                         return [dict(it) for it in items], True
                     cache.pop(pid, None)
-        listing = self.ls_dir(pid, max_items=0)
-        if int((listing or {}).get("code", 1)) != 0:
-            raise RuntimeError(str((listing or {}).get("message") or "123 列目录失败"))
+        token = playback_listing.set(True)
+        try:
+            listing = self.ls_dir(pid, max_items=0)
+            check_download(listing)
+        finally:
+            playback_listing.reset(token)
         raw_items = (((listing or {}).get("data") or {}).get("list") or [])
         snapshot = [dict(it) for it in raw_items if isinstance(it, dict)]
         with lock:
@@ -1898,7 +1966,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         *,
         known_parent_fid: str = "",
         prefer_ephemeral_replica: bool = False,
-        ephemeral_play_mode: str = "auto_on_50006",
+        ephemeral_play_mode: str = "off",
         account_id: int = 0,
         allow_dispatcher_redirect: bool = False,
     ) -> Dict[str, Any]:
@@ -1926,29 +1994,17 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             )
             if resp.get("code") == 0:
                 data_obj = resp.get("data") if isinstance(resp.get("data"), dict) else {}
-                dir_id = (
-                    data_obj.get("dirID")
-                    or data_obj.get("dirId")
-                    or data_obj.get("fileID")
-                    or data_obj.get("fileId")
-                    or 0
-                )
-                return {
-                    "code": 0,
-                    "message": "ok",
-                    "data": {"Info": {"FileId": int(dir_id or 0)}, "dirID": int(dir_id or 0)},
-                }
+                dir_id = contract.number(data_obj.get("dirID") or data_obj.get("dirId") or data_obj.get("fileID") or data_obj.get("fileId"))
+                if not dir_id or resp.get("success") is False:
+                    return {"code": 500, "message": "无法确认新建文件夹，已停止操作"}
+                return {"code": 0, "data": {"Info": {"FileId": dir_id}, "dirID": dir_id}}
             err_code = resp.get("code", 500)
             err_msg = str(resp.get("message") or "")
-            non_fallback = err_code in (429,) or any(
+            non_fallback = str(err_code) == "429" or any(
                 tok in err_msg.lower() for tok in ("频繁", "限流", "rate", "too many")
             )
             if not self._has_web_credentials() or non_fallback:
-                return {
-                    "code": err_code,
-                    "message": err_msg or "123 OpenAPI 创建目录失败",
-                    "data": resp.get("data"),
-                }
+                return dict(resp, code=err_code or 500, message=err_msg or "123 云盘创建目录失败")
             logger.warning(
                 "[123pan] OpenAPI mkdir failed parent=%s name=%s code=%s msg=%s, falling back to Web API",
                 parent_fid,
@@ -1970,9 +2026,17 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             "event": "newCreateFolder",
             "operateType": 1,
         }
-        return self._request("POST", "/a/api/file/upload_request", json_data=payload, timeout=30)
+        result = self._request("POST", "/a/api/file/upload_request", json_data=payload, timeout=30)
+        if result.get("code") == 0:
+            data = result.get("data")
+            info = data.get("Info") if isinstance(data, dict) else None
+            if result.get("success") is False or not isinstance(info, dict) or not contract.number(info.get("FileId")):
+                return {"code": 500, "message": "无法确认新建文件夹，已停止操作"}
+        return result
 
     def mkdir(self, dir_path: str) -> Dict:
+        if not isinstance(dir_path, str) or not dir_path.strip():
+            return {"code": 400, "message": "请填写要创建的目录"}
         dir_path = re.sub(r"/{2,}", "/", f"/{dir_path}".strip())
         if dir_path in ("/", ""):
             return {"code": 0, "data": {"fid": "0"}}
@@ -1982,32 +2046,25 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         for name in parts:
             current_path = f"{current_path}/{name}" if current_path else f"/{name}"
             cached = self.savepath_fid.get(current_path)
-            if cached:
-                try:
-                    current_fid = int(cached)
-                    continue
-                except Exception as exc:
-                    logger.debug("[123pan] parse cached fid failed path=%s err=%s", current_path, exc)
-            children = self.ls_dir(str(current_fid), max_items=2000)
-            found = None
-            if children.get("code") == 0:
-                for it in children.get("data", {}).get("list", []):
-                    if it.get("dir") and it.get("file_name") == name:
-                        found = it
-                        break
-            if found:
-                current_fid = int(found["fid"])
-                self.savepath_fid[current_path] = str(current_fid)
+            if contract.number(cached):
+                current_fid = int(cached)
                 continue
-            created = self._mkdir_under(current_fid, name)
-            if created.get("code") != 0:
-                return {"code": created.get("code", 500), "message": created.get("message", "创建目录失败")}
-            data_obj = created.get("data") if isinstance(created.get("data"), dict) else {}
-            info = data_obj.get("Info") if isinstance(data_obj.get("Info"), dict) else {}
-            raw_new_id = info.get("FileId") or data_obj.get("dirID") or data_obj.get("dirId") or 0
-            current_fid = int(raw_new_id or 0)
-            if current_fid <= 0:
-                return {"code": 500, "message": "创建目录成功但未返回有效目录 ID"}
+            children = self.ls_dir(str(current_fid), max_items=0)
+            if children.get("code") != 0 or children.get("truncated"):
+                return {"code": children.get("code") or 500, "message": "无法确认上级目录，已停止创建"}
+            found = [it for it in children["data"]["list"] if it.get("file_name") == name]
+            if found:
+                if len(found) != 1 or not found[0].get("dir") or not contract.number(found[0].get("fid")):
+                    return {"code": 500, "message": "无法确认同名文件夹，已停止创建"}
+                current_fid = int(found[0]["fid"])
+            else:
+                created = self._mkdir_under(current_fid, name)
+                if created.get("code") != 0:
+                    return created
+                data = created.get("data") or {}
+                current_fid = contract.number((data.get("Info") or {}).get("FileId") or data.get("dirID") or data.get("dirId"))
+                if not current_fid:
+                    return {"code": 500, "message": "网盘未确认文件夹已创建"}
             self.savepath_fid[current_path] = str(current_fid)
             self._invalidate_resolve_dir_cache()
         return {"code": 0, "message": "ok", "data": {"fid": str(current_fid)}}
@@ -2031,7 +2088,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 return {"code": 0, "message": "ok", "data": resp.get("data")}
             err_code = resp.get("code", 500)
             err_msg = str(resp.get("message") or "")
-            non_fallback = err_code in (429,) or any(
+            non_fallback = str(err_code) == "429" or any(
                 tok in err_msg.lower() for tok in ("频繁", "限流", "rate", "too many")
             )
             if not self._has_web_credentials() or non_fallback:
@@ -2094,7 +2151,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     continue
                 err_code = resp.get("code", 500)
                 err_msg = str(resp.get("message") or "")
-                non_fallback = err_code in (429,) or any(
+                non_fallback = str(err_code) == "429" or any(
                     tok in err_msg.lower() for tok in ("频繁", "限流", "rate", "too many")
                 )
                 if idx == 0 and self._has_web_credentials() and not non_fallback:
@@ -2159,15 +2216,11 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         self._invalidate_resolve_dir_cache()
         return {"code": 0, "message": "ok", "data": last_web_data}
 
-    def delete(self, filelist: List[str]) -> Dict:
+    def delete(self, filelist: List[str], *, managed_gc: bool = False) -> Dict:
         """移入回收站（支持 123 OpenAPI `/api/v1/file/trash` 与 Web `/a/api/file/trash` 双通道，每批 100 条）。"""
-        raw_ids = [str(f).strip() for f in (filelist or []) if str(f).strip()]
-        if not raw_ids:
-            return {"code": 400, "message": "待删除文件列表为空", "data": None}
-        try:
-            int_fids = [int(f) for f in raw_ids]
-        except (TypeError, ValueError) as exc:
-            return {"code": 400, "message": f"123网盘文件 ID 格式无效: {exc}", "data": None}
+        int_fids = [contract.number(f) for f in (filelist or [])]
+        if not isinstance(filelist, list) or not int_fids or not all(int_fids):
+            return {"code": 400, "message": "无法确认要回收的文件，已停止删除", "data": None}
 
         batch_size = 100
         # 1) R-M2: 优先尝试官方 OpenAPI /api/v1/file/trash（纯 OpenAPI 账号无需 Web Authorization）
@@ -2189,10 +2242,10 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     continue
                 err_code = resp.get("code", 500)
                 err_msg = str(resp.get("message") or "")
-                non_fallback = err_code in (429,) or any(
+                non_fallback = str(err_code) == "429" or any(
                     tok in err_msg.lower() for tok in ("频繁", "限流", "rate", "too many")
                 )
-                if idx == 0 and self._has_web_credentials() and not non_fallback:
+                if not managed_gc and idx == 0 and self._has_web_credentials() and not non_fallback:
                     logger.warning(
                         "[123pan] OpenAPI delete failed code=%s msg=%s, falling back to Web API",
                         err_code,
@@ -2232,7 +2285,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 is_rate_or_auth = err_code in (401, 403, 429) or any(
                     tok in err_msg.lower() for tok in ("频繁", "限流", "rate", "too many", "token", "登录")
                 )
-                if not is_rate_or_auth:
+                if not managed_gc and not is_rate_or_auth:
                     if self._debug:
                         logger.debug(f"[123pan] delete fallback to /b/api/file/trash, last={self._summarize_response(resp)}")
                     resp = self._request("POST", "/b/api/file/trash", json_data=payload, timeout=30)
@@ -2250,8 +2303,9 @@ class Pan123Adapter(BaseCloudDriveAdapter):
     def _reuse_file(self, parent_fid: int, file_name: str, etag: str, size: int) -> Dict:
         if not self._ensure_login():
             return {"code": 401, "message": "未登录或登录失败", "data": None}
+        etag = content_digest({"etag": etag})
         if not etag:
-            return {"code": 400, "message": "缺少 etag，无法执行秒传复用", "data": None}
+            return {"code": 400, "message": "文件校验信息不完整，无法秒传", "data": None}
         payload = {
             "driveId": 0,
             "etag": etag,
@@ -2263,50 +2317,6 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         }
         return self._request("POST", "/b/api/file/upload_request", json_data=payload, timeout=60)
 
-    def _save_share_tree(
-        self,
-        share_key: str,
-        share_pwd: str,
-        share_file_id: int,
-        share_file_name: str,
-        share_is_dir: bool,
-        share_etag: str,
-        share_size: int,
-        to_parent_fid: int,
-        created_top_fids: List[str],
-    ):
-        if share_is_dir:
-            created = self._mkdir_under(to_parent_fid, share_file_name)
-            if created.get("code") != 0:
-                raise RuntimeError(created.get("message", "创建目录失败"))
-            info = (created.get("data") or {}).get("Info") or {}
-            new_dir_id = int(info.get("FileId", 0))
-            created_top_fids.append(str(new_dir_id))
-
-            children = self._share_list(share_key, share_pwd, share_file_id)
-            for child in children:
-                is_dir = int(child.get("Type", 0)) == 1
-                self._save_share_tree(
-                    share_key=share_key,
-                    share_pwd=share_pwd,
-                    share_file_id=int(child.get("FileId", 0)),
-                    share_file_name=child.get("FileName", ""),
-                    share_is_dir=is_dir,
-                    share_etag=child.get("Etag", ""),
-                    share_size=int(child.get("Size", 0)),
-                    to_parent_fid=new_dir_id,
-                    created_top_fids=created_top_fids,
-                )
-            return
-
-        reuse = self._reuse_file(to_parent_fid, share_file_name, share_etag, share_size)
-        if reuse.get("code") != 0:
-            raise RuntimeError(reuse.get("message", "转存失败"))
-        info = (reuse.get("data") or {}).get("Info") or {}
-        new_file_id = info.get("FileId")
-        if new_file_id is not None:
-            created_top_fids.append(str(new_file_id))
-
     def save_file(
         self,
         fid_list: List[str],
@@ -2316,120 +2326,44 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         stoken: str,
         file_names: List[str] | None = None,
     ) -> Dict:
-        if not self._ensure_login():
-            return {"code": 401, "message": "未登录或登录失败", "data": None}
-        try:
-            to_parent = int(to_pdir_fid or 0)
-        except Exception:
-            to_parent = 0
-
-        before_items = self.snapshot_dest_dir_items(str(to_parent), max_items=1000) if file_names else {}
-        created_top_fids: List[str] = []
-        if self._debug:
-            logger.debug(
-                f"[123pan] save_file start: share_key={pwd_id} items={len(fid_list)} to_pdir_fid={to_pdir_fid}"
-            )
-        for fid, token_str in zip(fid_list, fid_token_list):
-            try:
-                token = json.loads(token_str) if token_str else {}
-            except Exception:
-                token = {}
-            share_file_id = int(token.get("file_id") or fid or 0)
-            share_type = int(token.get("type", 0))
-            share_is_dir = share_type == 1
-            share_file_name = token.get("file_name") or ""
-            share_etag = token.get("etag") or ""
-            share_size = int(token.get("size") or 0)
-            if not share_file_name:
-                continue
-
-            try:
-                self._save_share_tree(
-                    share_key=pwd_id,
-                    share_pwd=stoken,
-                    share_file_id=share_file_id,
-                    share_file_name=share_file_name,
-                    share_is_dir=share_is_dir,
-                    share_etag=share_etag,
-                    share_size=share_size,
-                    to_parent_fid=to_parent,
-                    created_top_fids=created_top_fids,
-                )
-            except Exception as e:
-                if created_top_fids:
-                    self._invalidate_resolve_dir_cache()
-                return {"code": 500, "message": str(e), "data": None}
-
-            time.sleep(random.uniform(0.05, 0.15))
-
-        if file_names:
-            matched_count = sum(1 for fid in created_top_fids if str(fid or "").strip())
-            if len(created_top_fids) != len(file_names) or matched_count < len(file_names):
-                aligned = self.align_saved_fids_from_dir(
-                    str(to_parent),
-                    file_names,
-                    before_items=before_items,
-                    max_items=1000,
-                    timeout_seconds=15,
-                    interval_seconds=0.5,
-                    accept_partial_best=True,
-                )
-                if sum(1 for fid in aligned if str(fid or "").strip()) >= matched_count:
-                    created_top_fids = aligned
-
-        self._invalidate_resolve_dir_cache()
-        if self._debug:
-            logger.debug(f"[123pan] save_file done: created={len(created_top_fids)}")
-        return {"code": 0, "message": "ok", "data": {"_sync": True, "save_as_top_fids": created_top_fids}}
+        return contract.save_files(self, fid_list, fid_token_list, to_pdir_fid, pwd_id, stoken, file_names)
 
     def query_task(self, task_id: str) -> Dict:
         return {"code": 0, "message": "ok", "data": {"save_as": {"save_as_top_fids": []}}}
 
-    def get_fids(self, file_paths: List[str]) -> List[Dict]:
+    def get_fids(self, file_paths: List[str], *, live_dirs_only: bool = False) -> List[Dict]:
         if not self._has_openapi_credentials() and not self._ensure_login():
             return []
         results: List[Dict] = []
-        for p in file_paths:
-            p = re.sub(r"/{2,}", "/", f"/{p}".strip())
-            if p in ("/", ""):
+        for path in file_paths:
+            if not isinstance(path, str) or not path.strip():
+                continue
+            path = re.sub(r"/{2,}", "/", "/" + path.strip().strip("/"))
+            if path == "/":
                 results.append({"file_path": "/", "fid": "0"})
                 continue
-            if p in self.savepath_fid:
-                results.append({"file_path": p, "fid": self.savepath_fid[p]})
-                continue
-            parts = [x for x in p.split("/") if x]
-            current_fid = 0
-            current_path = ""
-            ok = True
-            for part_idx, name in enumerate(parts):
-                is_last = part_idx == len(parts) - 1
-                current_path = f"{current_path}/{name}" if current_path else f"/{name}"
-                cached = self.savepath_fid.get(current_path)
+            parts = path[1:].split("/")
+            parent = "0"
+            for idx, name in enumerate(parts):
+                current = "/" + "/".join(parts[:idx + 1])
+                cached = None if live_dirs_only else contract.number(self.savepath_fid.get(current))
                 if cached:
-                    try:
-                        current_fid = int(cached)
-                        continue
-                    except Exception as exc:
-                        logger.debug("[123pan] parse cached fid failed path=%s err=%s", current_path, exc)
-                children = self.ls_dir(str(current_fid), max_items=2000)
-                if children.get("code") != 0:
-                    ok = False
+                    parent = str(cached)
+                    continue
+                listing = self.ls_dir(parent, max_items=0)
+                children = None if live_dirs_only and listing.get("completeness_unknown") else complete_rows(listing)
+                matches = [it for it in children or () if it.get("file_name") == name]
+                if len(matches) != 1:
                     break
-                found = None
-                for it in children.get("data", {}).get("list", []):
-                    if it.get("file_name") != name:
-                        continue
-                    if it.get("dir"):
-                        found = it
-                        break
-                    if is_last and found is None:
-                        found = it
-                if not found:
-                    ok = False
+                item = matches[0]
+                fid = contract.number(item.get("fid"))
+                if not fid or (item.get("parent_fid") is not None and str(item["parent_fid"]) != parent):
                     break
-                current_fid = int(found["fid"])
-                if found.get("dir"):
-                    self.savepath_fid[current_path] = str(current_fid)
-            if ok:
-                results.append({"file_path": p, "fid": str(current_fid)})
+                parent = str(fid)
+                if item.get("dir") is True and not item.get("type_unknown"):
+                    self.savepath_fid[current] = parent
+                elif live_dirs_only or idx < len(parts) - 1:
+                    break
+            else:
+                results.append({"file_path": path, "fid": parent})
         return results

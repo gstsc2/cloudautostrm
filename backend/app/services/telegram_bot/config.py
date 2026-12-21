@@ -8,7 +8,8 @@ from sqlalchemy.orm import Session
 
 from app.core.net_safety import mask_secrets
 from app.core.outbound import build_telegram_proxy_url, describe_telegram_proxy
-from app.services.notifications.settings import get_runtime_notification_config
+from app.models.notification_setting import NotificationSetting
+from app.services.notifications.settings import DEFAULT_NOTIFICATION_SETTING_ID, load_notification_config
 
 _TG_BOT_TOKEN_PATH_RE = re.compile(r"/bot\d+:[^/\s\"'<>]+")
 
@@ -87,6 +88,40 @@ def is_telegram_api_business_error(raw: str | None) -> bool:
     return any(m in low for m in api_markers)
 
 
+def classify_telegram_poll_error(raw: str | None) -> str:
+    """将 Telegram 轮询异常归为稳定粗粒度类别，供连续失败防抖与长冷却去重。"""
+    safe = sanitize_telegram_error(raw)
+    low = safe.lower()
+    if is_telegram_local_db_error(safe):
+        return "db_busy"
+    if "terminated by other getupdates" in low or "can't use getupdates" in low or "409" in low:
+        return "conflict_409"
+    if "unauthorized" in low or "401" in low:
+        return "auth_error"
+    if (
+        "proxyerror" in low
+        or "unable to connect to proxy" in low
+        or "cannot connect to proxy" in low
+        or "timed out" in low
+        or "timeout" in low
+        or "ssl" in low
+        or "connection aborted" in low
+        or "connectionreseterror" in low
+        or "remote disconnected" in low
+        or "remotedisconnected" in low
+        or "broken pipe" in low
+        or "eof occurred" in low
+        or "network is unreachable" in low
+        or "network unreachable" in low
+        or "errno 101" in low
+        or "failed to establish a new connection" in low
+        or "connection refused" in low
+        or "max retries exceeded" in low
+    ):
+        return "network_proxy"
+    return "other"
+
+
 def humanize_telegram_error(raw: str | None) -> str:
     """将底层 Telegram / requests / 代理错误翻译为可操作的中文诊断说明（先判网络/代理错误再判业务码）。"""
     safe = sanitize_telegram_error(raw)
@@ -97,6 +132,15 @@ def humanize_telegram_error(raw: str | None) -> str:
         return f"本地数据库写入繁忙（常见于后台正在执行全量扫盘或 STRM 同步），与出站代理无关，稍后将自动重试恢复。（详情：{safe[:160]}）"
     if "proxyerror" in low or "unable to connect to proxy" in low or "cannot connect to proxy" in low:
         return f"代理服务器连接失败：请检查代理协议（http / socks5h）、主机 IP、端口及认证是否正确，以及代理软件是否开启「允许局域网连接」。（详情：{safe[:180]}）"
+    if (
+        "connection aborted" in low
+        or "connectionreseterror" in low
+        or "remote disconnected" in low
+        or "remotedisconnected" in low
+        or "broken pipe" in low
+        or "eof occurred" in low
+    ):
+        return "代理或网络中途断开连接：请检查出站代理节点稳定性，后台将自动退避重连。"
     if "network is unreachable" in low or "network unreachable" in low or "errno 101" in low or "failed to establish a new connection" in low or "connection refused" in low:
         return f"无法连接 Telegram 服务器（网络不可达/连接被拒）：如宿主机未配置透明代理，请前往「设置 → 出站代理」开启代理（SOCKS5 推荐 socks5h:// 走远端 DNS 防污染）。（详情：{safe[:180]}）"
     if "timed out" in low or "timeout" in low or "ssl" in low:
@@ -142,7 +186,8 @@ class TelegramBotConfig:
 
 
 def load_telegram_bot_config(db: Session) -> TelegramBotConfig:
-    config = get_runtime_notification_config(db)
+    setting = db.get(NotificationSetting, DEFAULT_NOTIFICATION_SETTING_ID)
+    config = load_notification_config(setting) if setting else {}
     token = str(config.get("TG_BOT_TOKEN") or "").strip()
     user_id_raw = str(config.get("TG_USER_ID") or "").strip()
     api_host = (str(config.get("TG_API_HOST") or "").strip() or "https://api.telegram.org").rstrip("/")

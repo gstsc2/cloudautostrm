@@ -1119,7 +1119,7 @@ onMounted(async () => {
                   />
                   <Input
                     v-model="strmRootDirInput"
-                    placeholder="输出目录 /strm"
+                    placeholder="本地 STRM 根目录 /strm"
                     class="h-9 font-mono text-xs"
                     :disabled="savingLibraryRoot"
                   />

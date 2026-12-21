@@ -1,10 +1,4 @@
-"""监控整理（云盘目录监控 → 识别 → 分类 → 重命名 → 入库 → 刷库）的 API。
-
-路由统一挂在 `/api/monitor-organize` 下（见 app/api/router.py），权限复用任务相关的三档：
-- 读：TASK_READ
-- 改配置（监控源/整理任务/分类规则）：TASK_WRITE
-- 触发执行（扫描/生成计划/执行）：TASK_RUN
-"""
+"""监控整理任务、识别及人工校对。"""
 
 from __future__ import annotations
 
@@ -12,12 +6,12 @@ import json
 import logging
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Body, Depends, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session, noload
 
-from app.core.deps import CurrentUser, get_current_user, require_permissions
-from app.core.errors import bad_request, not_found
+from app.core.deps import CurrentUser, get_current_user, require_permissions, get_current_user_scoped, require_permissions_scoped
+from app.core.errors import ApiError, bad_request, not_found
 from app.core.net_safety import (
     get_client_ip,
     is_same_origin,
@@ -25,7 +19,7 @@ from app.core.net_safety import (
     validate_safe_regex,
 )
 from app.core.permissions import TASK_READ, TASK_RUN, TASK_WRITE
-from app.db.session import get_db
+from app.db.session import get_db, session_scope
 from app.extensions.adapters.adapter_factory import AdapterFactory
 from app.services.drive_account_roles import ensure_account_allows_ingest
 from app.models.category_rule import CategoryRule
@@ -36,56 +30,74 @@ from app.models.monitor_organize_run import MonitorOrganizePlanItem, MonitorOrga
 from app.models.monitor_organize_task import MonitorOrganizeTask
 from app.models.monitor_source import MonitorSource
 from app.schemas.monitor_organize import (
-    AIConfigOut,
-    AIConfigTestIn,
-    AIConfigTestOut,
-    AIConfigUpdateIn,
-    AIModelsFetchIn,
-    AIModelsFetchOut,
-    BatchOverrideIn,
+    AIConfigOut, AIConfigTestIn, AIConfigTestOut, AIConfigUpdateIn, AIModelsFetchIn, AIModelsFetchOut,
+    BatchOverrideIn as BaseBatchOverrideIn,
     BatchOverrideOut,
-    BoardPrecheckOut,
-    BoardSeasonOut,
-    BoardWorkOut,
-    CategoryRuleItem,
-    CategoryRulesIn,
-    CategoryRulesOut,
-    GlobalIdentifyWordItem,
-    GlobalIdentifyWordsOut,
-    GlobalIdentifyWordsUpdateIn,
-    IdentifyCacheMetaOut,
-    IdentifyCachePurgeIn,
-    IdentifyCachePurgeOut,
-    IdentifyCacheStatsOut,
+    BoardPrecheckOut, BoardSeasonOut, BoardWorkOut,
+    CategoryRuleItem, CategoryRulesIn, CategoryRulesOut,
+    GlobalIdentifyWordItem, GlobalIdentifyWordsOut, GlobalIdentifyWordsUpdateIn,
+    IdentifyCacheMetaOut, IdentifyCachePurgeIn, IdentifyCachePurgeOut, IdentifyCacheStatsOut,
     IdentifyTestIn,
-    IdentifyTestOut,
+    IdentifyTestOut as BaseIdentifyTestOut,
     MediaHeaderProbeOut,
-    MonitorOverrideOut,
-    MonitorSourceCreateIn,
-    MonitorSourceOut,
-    MonitorSourceUpdateIn,
+    MonitorOverrideOut as BaseMonitorOverrideOut,
+    MonitorSourceCreateIn, MonitorSourceOut, MonitorSourceUpdateIn,
     NamingCenterAdvancedIn,
     NamingCenterAdvancedOut,
-    OrganizeTaskCreateIn,
-    OrganizeTaskOut,
-    OrganizeTaskUpdateIn,
-    PlanItemIdentifyOverrideIn,
+    OrganizeTaskCreateIn as BaseOrganizeTaskCreateIn,
+    OrganizeTaskOut as BaseOrganizeTaskOut,
+    OrganizeTaskUpdateIn as BaseOrganizeTaskUpdateIn,
+    PlanItemIdentifyOverrideIn as BasePlanItemIdentifyOverrideIn,
     PlanItemOut,
-    PlanItemOverrideIn,
-    RunBoardOut,
-    RunDetailOut,
-    RunOut,
-    ScanPreviewFile,
-    ScanPreviewOut,
-    StopTaskOut,
-    TaskRuntimeStatusOut,
-    VisionIdentifyOut,
+    PlanItemOverrideIn as BasePlanItemOverrideIn,
+    RunBoardOut, RunDetailOut, RunOut,
+    ScanPreviewFile, ScanPreviewOut, StopTaskOut, TaskRuntimeStatusOut, VisionIdentifyOut,
 )
 from app.services import audit, operation_logs, system_settings
-from app.services.monitor_organize import ai_provider, applier, classify, episode_seq, identify, identify_cache, identify_words, media_probe, redundant as redundant_service, route_queries, runner, scanner
+from app.services.monitor_organize import ai_provider, applier, classify, episode_groups, episode_seq, identify, identify_cache, identify_words, media_probe, redundant as redundant_service, route_queries, runner, scanner
+from app.services.monitor_organize.execution_boundary import check_scan_scope, update_source_config
+from app.services.monitor_organize.strategies import delete_source_strategy_state
+
+from app.api.routes.tmdb_episode_groups import MonitorEpisodeFields, OverrideFields
+
+class OrganizeTaskCreateIn(MonitorEpisodeFields, BaseOrganizeTaskCreateIn):
+    pass
+
+class OrganizeTaskUpdateIn(MonitorEpisodeFields, BaseOrganizeTaskUpdateIn):
+    pass
+
+class OrganizeTaskOut(MonitorEpisodeFields, BaseOrganizeTaskOut):
+    pass
+
+class PlanItemOverrideIn(OverrideFields, BasePlanItemOverrideIn):
+    pass
+
+class PlanItemIdentifyOverrideIn(OverrideFields, BasePlanItemIdentifyOverrideIn):
+    pass
+
+class BatchOverrideIn(OverrideFields, BaseBatchOverrideIn):
+    pass
+
+class MonitorOverrideOut(OverrideFields, BaseMonitorOverrideOut):
+    pass
+
+class IdentifyTestOut(BaseIdentifyTestOut):
+    date_period: int | None = None
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+def _validate_words(data):
+    if data.get("words_replace"):
+        from app.services.monitor_organize import naming
+
+        for rule in naming.normalize_identify_rules(data.get("words_replace")):
+            if rule.get("rule_type") != "replace":
+                try:
+                    validate_safe_regex(rule.get("pattern") or "")
+                except ValueError as exc:
+                    raise bad_request("MONITOR_WORDS_REPLACE_INVALID", str(exc)) from exc
 
 
 def _audit(
@@ -195,73 +207,15 @@ def _task_out(task: MonitorOrganizeTask, db: Session | None = None) -> OrganizeT
     return OrganizeTaskOut.model_validate(data)
 
 
-# ---------------------------------------------------------------- 监控源
+_source_out = route_queries.source_out
 
 
-def _source_out(
-    source: MonitorSource,
-    db: Session,
-    drive_type_map: dict[str, str] | None = None,
-    local_watched_ids: set[int] | None = None,
-) -> MonitorSourceOut:
-    from app.services.monitor_organize.strategies import (
-        FULL_RECONCILE_INTERVAL_SECONDS,
-        load_source_strategy_state,
-        resolve_monitor_strategy,
-    )
-
-    stype = str(getattr(source, "source_type", "account") or "account").strip().lower()
-    dtype: str | None = "local" if stype == "local" else None
-    if dtype is None and getattr(source, "account_name", ""):
-        acc_name = str(source.account_name or "").strip()
-        if drive_type_map is not None:
-            dtype = drive_type_map.get(acc_name)
-        else:
-            dtype = route_queries.get_drive_type_by_account_name(db, acc_name)
-    resolved = resolve_monitor_strategy(
-        source_type=stype,
-        drive_type=dtype,
-        requested_mode=getattr(source, "monitor_mode", "auto"),
-        dir_path=source.dir_path,
-    )
-    base = MonitorSourceOut.model_validate(source).model_dump()
-    base["monitor_mode"] = str(getattr(source, "monitor_mode", "auto") or "auto")
-    base["drive_type"] = dtype
-    base["effective_strategy"] = resolved.strategy
-    base["effective_strategy_label"] = resolved.label
-    base["effective_strategy_hint"] = resolved.hint
-
-    # v2.50.0 (UX-06): 注入真实增量策略运行态遥测
-    st = load_source_strategy_state(int(source.id))
-    base["last_strategy_used"] = str(st.get("last_strategy_used") or "") or None
-    base["last_strategy_detail"] = str(st.get("last_strategy_detail") or "") or None
-    base["last_pruned_dirs"] = int(st.get("last_pruned_dirs") or 0)
-    base["last_fast_skipped"] = bool(st.get("last_fast_skipped", False))
-    last_full_ts = int(st.get("last_full_reconcile_ts") or 0)
-    base["next_full_reconcile_at"] = (last_full_ts + FULL_RECONCILE_INTERVAL_SECONDS) if last_full_ts > 0 else None
-    base["life_active_channel"] = str(st.get("life_active_channel") or "") or None
-    if local_watched_ids is not None:
-        base["local_watch_active"] = int(source.id) in local_watched_ids
-    elif stype == "local":
-        try:
-            from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
-
-            lw_st = local_monitor_watch_manager.status()
-            base["local_watch_active"] = int(source.id) in {int(x) for x in (lw_st.get("watched_source_ids") or [])}
-        except Exception as exc:
-            logger.debug("source_out read local_watcher status skipped source_id=%s err=%s", source.id, exc)
-            base["local_watch_active"] = False
-    else:
-        base["local_watch_active"] = False
-    return MonitorSourceOut.model_validate(base)
-
-
-def _sync_monitor_watchers_after_change() -> None:
+def _sync_monitor_watchers_after_change(source_id: int) -> None:
     try:
         from app.services.monitor_organize.internal_hook import invalidate_monitor_source_index
         from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
 
-        invalidate_monitor_source_index()
+        invalidate_monitor_source_index(source_id)
         local_monitor_watch_manager.sync_watches()
     except Exception as exc:
         logger.debug("monitor watcher hot sync skipped: %s", exc)
@@ -289,6 +243,12 @@ def list_sources(db: Session = Depends(get_db), current: CurrentUser = Depends(g
     return [_source_out(row, db, drive_type_map=acc_map, local_watched_ids=watched_ids) for row in rows]
 
 
+def _require_cloud_subdir(path):
+    parts = str(path or "").strip().replace("\\", "/").split("/")
+    if not any(p.strip() for p in parts) or any(p.strip() in (".", "..") for p in parts):
+        raise bad_request("MONITOR_SOURCE_PATH", "请选择账号下的具体目录，不能使用网盘根目录或相对路径")
+
+
 @router.post("/sources", response_model=MonitorSourceOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
 def create_source(
     request: Request,
@@ -297,13 +257,15 @@ def create_source(
     db: Session = Depends(get_db),
 ):
     if (payload.source_type or "account") != "local": ensure_account_allows_ingest(db, account_name=payload.account_name, scene="监控整理源")
+    if payload.source_type != "local":
+        _require_cloud_subdir(payload.dir_path)
     source = MonitorSource(**payload.model_dump())
     db.add(source)
     db.flush()
     _audit(db, current, request, action="monitor_organize.source.create", target_type="monitor_source", target_id=str(source.id))
     db.commit()
     db.refresh(source)
-    _sync_monitor_watchers_after_change()
+    _sync_monitor_watchers_after_change(source.id)
     return _source_out(source, db)
 
 
@@ -333,7 +295,9 @@ def update_source(
         raise not_found("MONITOR_SOURCE_NOT_FOUND", "监控源不存在")
     data = payload.model_dump(exclude_unset=True)
     source_type = data.get("source_type") or source.source_type or "account"
-    if source_type == "local":
+    if source_type != "local":
+        _require_cloud_subdir(data.get("dir_path", source.dir_path))
+    else:
         dir_path = str(data.get("dir_path") or source.dir_path or "")
         if not dir_path.startswith("/"):
             raise bad_request("MONITOR_SOURCE_PATH", "本地源的 dir_path 必须是容器内绝对路径（以 / 开头）")
@@ -342,16 +306,18 @@ def update_source(
         except ValueError as exc:
             raise bad_request("MONITOR_SOURCE_PATH_FORBIDDEN", str(exc)) from exc
         data["account_name"] = ""  # 本地源与网盘账号无关
-    elif source_type in ("account", "offline") and "account_name" in data and not str(data.get("account_name") or "").strip():
-        raise bad_request("MONITOR_SOURCE_ACCOUNT", "网盘/离线源必须填写 account_name")
-    elif source_type in ("account", "offline"):
-        ensure_account_allows_ingest(db, account_name=str(data.get("account_name") or source.account_name or ""), scene="监控整理源")
-    for key, value in data.items():
-        setattr(source, key, value)
+    if source_type in ("account", "offline"):
+        account = str(data.get("account_name", source.account_name) or "").strip()
+        if not account:
+            raise bad_request("MONITOR_SOURCE_ACCOUNT", "网盘/离线源必须填写 account_name")
+        ensure_account_allows_ingest(db, account_name=account, scene="监控整理源")
+    changed_scope = update_source_config(db, source, data)
     _audit(db, current, request, action="monitor_organize.source.update", target_type="monitor_source", target_id=str(source_id))
     db.commit()
+    if changed_scope:
+        delete_source_strategy_state(source_id)
+    _sync_monitor_watchers_after_change(source_id)
     db.refresh(source)
-    _sync_monitor_watchers_after_change()
     return _source_out(source, db)
 
 
@@ -368,72 +334,77 @@ def delete_source(
     db.delete(source)
     _audit(db, current, request, action="monitor_organize.source.delete", target_type="monitor_source", target_id=str(source_id))
     db.commit()
-    from app.services.monitor_organize.strategies import delete_source_strategy_state
-
-    delete_source_strategy_state(int(source_id))
-    _sync_monitor_watchers_after_change()
+    delete_source_strategy_state(source_id)
+    _sync_monitor_watchers_after_change(source_id)
     return {"ok": True}
 
 
 @router.post(
     "/sources/{source_id:int}/scan",
     response_model=ScanPreviewOut,
-    dependencies=[Depends(require_permissions(TASK_RUN))],
+    dependencies=[Depends(require_permissions_scoped(TASK_RUN))],
 )
 def scan_source_endpoint(
     source_id: int,
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ):
     """扫描监控目录，返回新增/变化文件预览（只读网盘，只写本地指纹表）。"""
-    source = db.get(MonitorSource, source_id)
-    if source is None:
-        raise not_found("MONITOR_SOURCE_NOT_FOUND", "监控源不存在")
+    with session_scope(auto_commit=False) as db:
+        db.expire_on_commit = False
+        db.info["short_worker_reads"] = True
+        source = db.get(MonitorSource, source_id)
+        if source is None:
+            raise not_found("MONITOR_SOURCE_NOT_FOUND", "监控源不存在")
 
-    try:
-        adapter = runner.get_source_adapter(db, source)
-    except runner.MonitorOrganizeError as exc:
-        msg = str(exc)
-        code = getattr(exc, "code", None) or ("DRIVE_ACCOUNT_COOKIE_MISSING" if "Cookie" in msg else "MONITOR_ADAPTER_ERROR")
-        raise bad_request(code, msg)
-    except Exception as exc:  # 账号配置问题当成参数错误返回，避免 500
-        raise bad_request("MONITOR_ADAPTER_ERROR", f"取网盘适配器失败：{exc}")
-    if adapter is None:
-        raise bad_request("MONITOR_ADAPTER_ERROR", f"取不到网盘账号：{source.account_name}")
+        try:
+            adapter = runner.get_source_adapter(db, source)
+        except runner.MonitorOrganizeError as exc:
+            msg = str(exc)
+            code = getattr(exc, "code", None) or ("DRIVE_ACCOUNT_COOKIE_MISSING" if "Cookie" in msg else "MONITOR_ADAPTER_ERROR")
+            raise bad_request(code, msg)
+        except Exception as exc:  # 账号配置问题当成参数错误返回，避免 500
+            raise bad_request("MONITOR_ADAPTER_ERROR", f"取网盘适配器失败：{exc}")
+        if adapter is None:
+            raise bad_request("MONITOR_ADAPTER_ERROR", f"取不到网盘账号：{source.account_name}")
 
-    if scanner.is_local_source(source):
-        # 本地源：fid 就是绝对路径，不需要解析目录 fid
-        root_fid = str(source.dir_path or "").strip()
-        if not root_fid:
-            raise bad_request("MONITOR_DIR_NOT_FOUND", "本地监控目录为空")
-    else:
-        root_fid = scanner.extract_dir_fid(adapter, source.dir_path)
-        if not root_fid:
-            raise bad_request("MONITOR_DIR_NOT_FOUND", f"监控目录不存在或无权访问：{source.dir_path}")
+        if scanner.is_local_source(source):
+            # 本地源：fid 就是绝对路径，不需要解析目录 fid
+            root_fid = str(source.dir_path or "").strip()
+            if not root_fid:
+                raise bad_request("MONITOR_DIR_NOT_FOUND", "本地监控目录为空")
+        else:
+            db.commit()
+            root_fid = scanner.extract_dir_fid(adapter, source.dir_path)
+            if not root_fid:
+                raise bad_request("MONITOR_DIR_NOT_FOUND", f"监控目录不存在或无权访问：{source.dir_path}")
 
-    outcome = scanner.scan_source(db, source, adapter, root_fid=root_fid, trigger="manual")
-    db.commit()
-    return ScanPreviewOut(
-        source_id=source.id,
-        scanned_files=outcome.scanned_files,
-        dirs_scanned=outcome.dirs_scanned,
-        strategy_used=outcome.strategy_used,
-        strategy_detail=outcome.strategy_detail,
-        pruned_dirs=outcome.pruned_dirs,
-        fast_skipped=bool(outcome.fast_skipped),
-        truncated=bool(outcome.truncated),
-        max_walk_dirs=int(outcome.max_walk_dirs),
-        new_files=[
-            ScanPreviewFile(fid=r.fid, name=r.name, rel_path=r.rel_path, size=r.size or 0, status=r.status)
-            for r in outcome.new_files
-        ],
-        changed_files=[
-            ScanPreviewFile(fid=r.fid, name=r.name, rel_path=r.rel_path, size=r.size or 0, status=r.status)
-            for r in outcome.changed_files
-        ],
-        unchanged=outcome.unchanged,
-        errors=outcome.errors,
-    )
+        from app.services.account_write_coordinator import acquire_plan_lease, normalize_account_key
+        key = normalize_account_key(source.account_name, is_local=scanner.is_local_source(source))
+        with acquire_plan_lease(key, paths=[source.dir_path], owner="monitor:scan", wait_seconds=30):
+            outcome = scanner.scan_source(db, source, adapter, root_fid=root_fid, trigger="manual")
+            check_scan_scope(db, source)
+            db.commit()
+        return ScanPreviewOut(
+            source_id=source.id,
+            scanned_files=outcome.scanned_files,
+            dirs_scanned=outcome.dirs_scanned,
+            strategy_used=outcome.strategy_used,
+            strategy_detail=outcome.strategy_detail,
+            pruned_dirs=outcome.pruned_dirs,
+            fast_skipped=bool(outcome.fast_skipped),
+            truncated=bool(outcome.truncated),
+            max_walk_dirs=int(outcome.max_walk_dirs),
+            new_files=[
+                ScanPreviewFile(fid=r.fid, name=r.name, rel_path=r.rel_path, size=r.size or 0, status=r.status)
+                for r in outcome.new_files
+            ],
+            changed_files=[
+                ScanPreviewFile(fid=r.fid, name=r.name, rel_path=r.rel_path, size=r.size or 0, status=r.status)
+                for r in outcome.changed_files
+            ],
+            unchanged=outcome.unchanged,
+            errors=outcome.errors,
+        )
 
 
 # ---------------------------------------------------------------- 整理任务
@@ -484,15 +455,10 @@ def create_task(
             validate_local_organize_path(target_root, field_name="target_root")
         except ValueError as exc:
             raise bad_request("MONITOR_TARGET_PATH_FORBIDDEN", str(exc)) from exc
-    if data.get("words_replace"):
-        from app.services.monitor_organize import naming
-
-        for rule in naming.normalize_identify_rules(data.get("words_replace")):
-            if rule.get("rule_type") != "replace":
-                try:
-                    validate_safe_regex(rule.get("pattern") or "")
-                except ValueError as exc:
-                    raise bad_request("MONITOR_WORDS_REPLACE_INVALID", str(exc)) from exc
+    _validate_words(data)
+    if not scanner.is_local_source(source):
+        _require_cloud_subdir(source.dir_path)
+        _require_cloud_subdir(target_root)
     data["target_root"] = target_root
     # F-059 安全红线 1：冗余根不得与源扫描根或目标根重叠/嵌套；v2.51.0 同步持久化 _wash_rules
     from app.services.monitor_organize.wash_rules import normalize_wash_rules
@@ -562,6 +528,8 @@ def clone_task(
     cloned = MonitorOrganizeTask(
         name=f"{orig.name} - 副本",
         source_id=orig.source_id,
+        episode_order_mode=orig.episode_order_mode, tmdb_episode_group_id=orig.tmdb_episode_group_id,
+        work_episode_groups_json=orig.work_episode_groups_json,
         target_root=orig.target_root,
         mode=orig.mode,
         conflict_policy=orig.conflict_policy,
@@ -628,6 +596,8 @@ def update_task(
     if task is None:
         raise not_found("MONITOR_TASK_NOT_FOUND", "整理任务不存在")
     data = payload.model_dump(exclude_unset=True)
+    if "episode_order_mode" in data and data["episode_order_mode"] != "episode_group":
+        data["tmdb_episode_group_id"] = None
     # F-149：任务级集号策略只接受 per_period / per_file / 空（空=继承全局）
     if "variety_episode_mode" in data:
         raw_mode = data.get("variety_episode_mode")
@@ -652,22 +622,17 @@ def update_task(
             validate_local_organize_path(tr, field_name="target_root")
         except ValueError as exc:
             raise bad_request("MONITOR_TARGET_PATH_FORBIDDEN", str(exc)) from exc
-    if "words_replace" in data and data.get("words_replace"):
-        from app.services.monitor_organize import naming
-
-        for rule in naming.normalize_identify_rules(data.get("words_replace")):
-            if rule.get("rule_type") != "replace":
-                try:
-                    validate_safe_regex(rule.get("pattern") or "")
-                except ValueError as exc:
-                    raise bad_request("MONITOR_WORDS_REPLACE_INVALID", str(exc)) from exc
+    _validate_words(data)
     if "post_actions" in data:
         # 显式传 null 或空列表都表示清空后处理；列表则序列化进 post_actions_json
         data["post_actions_json"] = _encode_post_actions(data.pop("post_actions"))
     from app.services.monitor_organize.wash_rules import normalize_wash_rules
 
     eff_policy = str(data.get("conflict_policy") or task.conflict_policy or "skip")
-    eff_target_root = str(data.get("target_root") or task.target_root or (effective_source.dir_path if effective_source else ""))
+    eff_target_root = str(data.get("target_root", task.target_root) or (effective_source.dir_path if effective_source else ""))
+    if effective_source is not None and not scanner.is_local_source(effective_source):
+        _require_cloud_subdir(effective_source.dir_path)
+        _require_cloud_subdir(eff_target_root)
     has_rc_in = "redundant_config" in data
     has_wr_in = "wash_rules" in data
     rc_in = data.pop("redundant_config", None)
@@ -812,34 +777,33 @@ def _latest_successful_dry_run(db: Session, task_id: int) -> MonitorOrganizeRun 
     return route_queries.latest_successful_dry_run(db, task_id)
 
 
+class MonitorApplyIn(BaseModel):
+    preview_run_id: int | None = None
+    rules_generation: int | None = None
+    rules_fingerprint: str | None = Field(default=None, max_length=128)
+
+
 @router.post("/tasks/{task_id:int}/plan", response_model=RunDetailOut, dependencies=[Depends(require_permissions(TASK_RUN))])
-def plan_task(
-    request: Request,
-    task_id: int,
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """dry-run：只出计划表，不动网盘。"""
+def plan_task(request: Request, task_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services.rules_bundle_tuf import stamp_monitor_run_rules_generation
     task = db.get(MonitorOrganizeTask, task_id)
     if task is None:
         raise not_found("MONITOR_TASK_NOT_FOUND", "整理任务不存在")
     run = _execute_task(db, task, mode="dry_run", trigger="manual")
+    stamp_monitor_run_rules_generation(run)
     _audit(db, current, request, action="monitor_organize.task.plan", target_type="monitor_organize_task", target_id=str(task_id))
     db.commit()
     return _run_detail(run)
 
 
 @router.post("/tasks/{task_id:int}/apply", response_model=RunDetailOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
-def apply_task(
-    request: Request,
-    task_id: int,
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """真实执行：重新扫描并生成计划后立即落盘（mkdir / rename / move_files）。"""
+def apply_task(request: Request, task_id: int, payload: MonitorApplyIn | None = Body(default=None), current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services.rules_bundle_tuf import verify_monitor_apply_rules_generation
     task = db.get(MonitorOrganizeTask, task_id)
     if task is None:
         raise not_found("MONITOR_TASK_NOT_FOUND", "整理任务不存在")
+    if isinstance(payload, MonitorApplyIn):
+        verify_monitor_apply_rules_generation(db, task_id, preview_run_id=payload.preview_run_id, rules_generation=payload.rules_generation, rules_fingerprint=payload.rules_fingerprint)
     run = _execute_task(db, task, mode="apply", trigger="manual")
     _audit(db, current, request, action="monitor_organize.task.apply", target_type="monitor_organize_task", target_id=str(task_id))
     db.commit()
@@ -1012,6 +976,7 @@ def override_plan_item(
         skip=data.get("skip"),
         locked=bool(data.get("locked", True)),
         note=data.get("note"),
+        episode_order_mode=data.get("episode_order_mode"), episode_group_id=data.get("episode_group_id"),
         provided_fields=set(data.keys()),
     )
     _audit(db, current, request, action="monitor_organize.item.override", target_type="monitor_organize_plan_item", target_id=str(item_id))
@@ -1023,152 +988,144 @@ def override_plan_item(
 @router.post(
     "/items/{item_id:int}/identify-override",
     response_model=PlanItemOut,
-    dependencies=[Depends(require_permissions(TASK_WRITE))],
+    dependencies=[Depends(require_permissions_scoped(TASK_WRITE))],
 )
 def identify_override_plan_item(
     request: Request,
     item_id: int,
     payload: PlanItemIdentifyOverrideIn,
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ):
     """F-046: 待确认项人工识别纠正（写 identify_stage='manual'、重算目标路径、清 needs_confirm、记运行日志）。"""
-    item = db.get(MonitorOrganizePlanItem, item_id)
-    if item is None:
-        raise not_found("MONITOR_PLAN_ITEM_NOT_FOUND", "计划项不存在")
-    run = db.get(MonitorOrganizeRun, item.run_id)
-    if run is None:
-        raise not_found("MONITOR_RUN_NOT_FOUND", "运行记录不存在")
-    task = db.get(MonitorOrganizeTask, run.task_id)
-    if task is None:
-        raise not_found("MONITOR_TASK_NOT_FOUND", "整理任务不存在")
+    with session_scope(auto_commit=False) as db:
+        db.expire_on_commit = False
+        db.info["short_worker_reads"] = True
+        item = db.get(MonitorOrganizePlanItem, item_id)
+        if item is None:
+            raise not_found("MONITOR_PLAN_ITEM_NOT_FOUND", "计划项不存在")
+        run = db.get(MonitorOrganizeRun, item.run_id)
+        if run is None:
+            raise not_found("MONITOR_RUN_NOT_FOUND", "运行记录不存在")
+        task = db.get(MonitorOrganizeTask, run.task_id)
+        if task is None:
+            raise not_found("MONITOR_TASK_NOT_FOUND", "整理任务不存在")
 
-    data = payload.model_dump(exclude_unset=True)
-    title_val = str(payload.title or "").strip()
-    if not title_val:
-        raise bad_request("VALIDATION_ERROR", "标题不能为空")
+        data = payload.model_dump(exclude_unset=True)
+        title_val = str(payload.title or "").strip()
+        if not title_val:
+            raise bad_request("VALIDATION_ERROR", "标题不能为空")
 
-    eff_media_type = data.get("media_type")
-    if eff_media_type not in ("movie", "tv"):
-        if item.media_type in ("movie", "tv"):
-            eff_media_type = item.media_type
-        elif (
-            data.get("season") is not None
-            or data.get("episode") is not None
-            or item.season is not None
-            or item.episode is not None
-        ):
-            eff_media_type = "tv"
-        else:
-            eff_media_type = "movie"
-
-    eff_season = data.get("season") if "season" in data else item.season
-    eff_episode = data.get("episode") if "episode" in data else item.episode
-    if eff_media_type == "tv" and eff_season is None:
-        eff_season = 1
-
-    provided = set(data.keys()) | {"title", "media_type", "skip"}
-    if eff_season is not None:
-        provided.add("season")
-    if eff_episode is not None:
-        provided.add("episode")
-
-    note_text = "TMDB 未收录原名规范归档" if payload.archive_unindexed_as_is else "人工识别纠正"
-    updated = runner.apply_item_override(
-        db,
-        task,
-        run,
-        item,
-        media_type=eff_media_type,
-        title=title_val,
-        year=data.get("year"),
-        season=eff_season,
-        episode=eff_episode,
-        tmdb_id=None if payload.archive_unindexed_as_is else data.get("tmdb_id"),
-        skip=False,
-        locked=True,
-        note=note_text,
-        provided_fields=provided,
-    )
-    updated.identify_stage = "manual"
-
-    # v2.39.11: 支持「同时保存为全局片名纠正规则（目录名/自定义关键词 → TMDB ID）」
-    if payload.save_as_identify_word and data.get("tmdb_id") and not payload.archive_unindexed_as_is:
-        raw_pat = str(payload.identify_word_pattern or "").strip()
-        if not raw_pat:
-            # 优先取该文件的直接父目录名作为匹配词，其次取原始文件去扩展名
-            origin_p = str(item.origin_path or "").replace("\\", "/").strip("/")
-            parts_p = [p for p in origin_p.split("/") if p]
-            if len(parts_p) >= 2:
-                raw_pat = parts_p[-2]
+        eff_media_type = data.get("media_type")
+        if eff_media_type not in ("movie", "tv"):
+            if item.media_type in ("movie", "tv"):
+                eff_media_type = item.media_type
+            elif (
+                data.get("season") is not None
+                or data.get("episode") is not None
+                or item.season is not None
+                or item.episode is not None
+            ):
+                eff_media_type = "tv"
             else:
-                raw_pat = str(item.origin_name or "").rsplit(".", 1)[0].strip()
-        if raw_pat:
-            import re as _re
+                eff_media_type = "movie"
 
-            escaped_pat = _re.escape(raw_pat)
-            existing_rules = identify_words.get_global_identify_words(db)
-            dup = any(
-                r.get("rule_type") == "tmdb_bind"
-                and str(r.get("pattern") or "") == escaped_pat
-                and int(r.get("tmdb_id") or 0) == int(data["tmdb_id"])
-                for r in existing_rules
+        eff_season = data.get("season") if "season" in data else item.season
+        eff_episode = data.get("episode") if "episode" in data else item.episode
+        if eff_media_type == "tv" and eff_season is None:
+            eff_season = 1
+
+        provided = set(data.keys()) | {"title", "media_type", "skip"}
+        if not provided.intersection({"episode_order_mode", "episode_group_id"}):
+            provided.update(k for k, v in (("season", eff_season), ("episode", eff_episode)) if v is not None)
+
+        note_text = "TMDB 未收录原名规范归档" if payload.archive_unindexed_as_is else "人工识别纠正"
+        db.commit()
+        prefetched = {}
+        if data.get("tmdb_id") and not payload.archive_unindexed_as_is:
+            key = (str(eff_media_type), int(data["tmdb_id"]))
+            prefetched[key] = runner._fetch_override_tmdb_details(db, media_type=eff_media_type, tmdb_id=key[1])
+        updated = runner.apply_item_override(
+            db,
+            task,
+            run,
+            item,
+            prefetched_details=prefetched,
+            media_type=eff_media_type,
+            title=title_val,
+            year=data.get("year"),
+            season=eff_season,
+            episode=eff_episode,
+            tmdb_id=None if payload.archive_unindexed_as_is else data.get("tmdb_id"),
+            skip=False,
+            locked=True,
+            note=note_text,
+            episode_order_mode=data.get("episode_order_mode"), episode_group_id=data.get("episode_group_id"),
+            provided_fields=provided,
+        )
+        updated.identify_stage = "manual"
+
+        # v2.39.11 + v3.5.0 (F-08): 统一安全沉淀全局片名纠正规则（纯 ASCII 包单词边界、留空禁盲取泛化父目录、同 pattern 异 tmdb_id 原地更新）
+        if payload.save_as_identify_word and data.get("tmdb_id") and not payload.archive_unindexed_as_is:
+            from app.services.monitor_organize.learned_aliases import (
+                derive_safe_identify_word_pattern,
+                upsert_global_tmdb_bind_word,
             )
-            if not dup:
-                existing_rules.append(
-                    {
-                        "enabled": True,
-                        "rule_type": "tmdb_bind",
-                        "pattern": escaped_pat,
-                        "replacement": "",
-                        "tmdb_id": int(data["tmdb_id"]),
-                        "media_type": eff_media_type if eff_media_type in ("movie", "tv") else "auto",
-                        "season": eff_season if eff_media_type == "tv" else None,
-                        "episode_offset": 0,
-                        "note": f"待确认抽屉一键沉淀→{title_val}",
-                    }
-                )
-                identify_words.save_global_identify_words(db, existing_rules)
 
-    operation_logs.write_operation_log(
-        db,
-        module="monitor_organize",
-        action="identify_override",
-        status="success",
-        trigger="manual",
-        target_type="monitor_organize_plan_item",
-        target_id=str(updated.id),
-        target_name=updated.origin_name,
-        summary=f"人工纠正识别：{updated.origin_name} -> {updated.title} ({updated.target_dir or ''}/{updated.target_name or ''})",
-        detail={
-            "item_id": updated.id,
-            "run_id": run.id,
-            "task_id": task.id,
-            "origin_name": updated.origin_name,
-            "title": updated.title,
-            "year": updated.year,
-            "tmdb_id": updated.tmdb_id,
-            "media_type": updated.media_type,
-            "season": updated.season,
-            "episode": updated.episode,
-            "target_dir": updated.target_dir,
-            "target_name": updated.target_name,
-            "status": updated.status,
-            "identify_stage": updated.identify_stage,
-        },
-    )
-    _audit(
-        db,
-        current,
-        request,
-        action="monitor_organize.item.identify_override",
-        target_type="monitor_organize_plan_item",
-        target_id=str(item_id),
-        detail=f"title={updated.title} tmdb_id={updated.tmdb_id}",
-    )
-    db.commit()
-    db.refresh(updated)
-    return PlanItemOut.model_validate(updated)
+            raw_pat = derive_safe_identify_word_pattern(
+                payload.identify_word_pattern,
+                file_name=str(item.origin_name or ""),
+                origin_path=str(item.origin_path or ""),
+            )
+            if raw_pat:
+                upsert_global_tmdb_bind_word(
+                    db,
+                    raw_pat=raw_pat,
+                    tmdb_id=int(data["tmdb_id"]),
+                    media_type=eff_media_type if eff_media_type in ("movie", "tv") else "auto",
+                    season=eff_season if eff_media_type == "tv" else None,
+                    episode_group_id=data.get("episode_group_id"),
+                    note=f"待确认抽屉一键沉淀→{title_val}",
+                )
+
+        operation_logs.write_operation_log(
+            db,
+            module="monitor_organize",
+            action="identify_override",
+            status="success",
+            trigger="manual",
+            target_type="monitor_organize_plan_item",
+            target_id=str(updated.id),
+            target_name=updated.origin_name,
+            summary=f"人工纠正识别：{updated.origin_name} -> {updated.title} ({updated.target_dir or ''}/{updated.target_name or ''})",
+            detail={
+                "item_id": updated.id,
+                "run_id": run.id,
+                "task_id": task.id,
+                "origin_name": updated.origin_name,
+                "title": updated.title,
+                "year": updated.year,
+                "tmdb_id": updated.tmdb_id,
+                "media_type": updated.media_type,
+                "season": updated.season,
+                "episode": updated.episode,
+                "target_dir": updated.target_dir,
+                "target_name": updated.target_name,
+                "status": updated.status,
+                "identify_stage": updated.identify_stage,
+            },
+        )
+        _audit(
+            db,
+            current,
+            request,
+            action="monitor_organize.item.identify_override",
+            target_type="monitor_organize_plan_item",
+            target_id=str(item_id),
+            detail=f"title={updated.title} tmdb_id={updated.tmdb_id}",
+        )
+        db.commit()
+        db.refresh(updated)
+        return PlanItemOut.model_validate(updated)
 
 
 @router.post(
@@ -1197,6 +1154,11 @@ def batch_override_plan_items(
     from app.services.magic_regex import get_enabled_magic_regex_map
     from app.services.monitor_organize import classify, naming
 
+    mutable = {item.id: item for item in runner.mutable_plan_items(db, run)}
+    items = [mutable[key] for key in dict.fromkeys(payload.item_ids) if key in mutable]
+    if not items:
+        return BatchOverrideOut(updated=0, items=[])
+    orders = episode_groups.prepare_override_orders(db, task, items, data)
     classify.upgrade_legacy_defaults(db)
     shared_rules_by_type = classify.load_rules(db)
     shared_templates = naming.resolve_templates(
@@ -1211,35 +1173,38 @@ def batch_override_plan_items(
     prefetched_details: dict[tuple[str, int], dict[str, Any] | None] = {}
 
     updated_orm_items: list[MonitorOrganizePlanItem] = []
-    for item_id in payload.item_ids:
-        item = db.get(MonitorOrganizePlanItem, int(item_id))
-        if item is None or item.run_id != run_id:
-            continue
-        updated = runner.apply_item_override(
-            db,
-            task,
-            run,
-            item,
-            media_type=data.get("media_type"),
-            title=data.get("title"),
-            year=data.get("year"),
-            season=data.get("season"),
-            tmdb_id=data.get("tmdb_id"),
-            category=data.get("category"),
-            skip=data.get("skip"),
-            locked=bool(data.get("locked", True)),
-            note=data.get("note"),
-            provided_fields=provided,
-            recalculate_run=False,
-            prefetched_details=prefetched_details,
-            shared_rules_by_type=shared_rules_by_type,
-            shared_templates=shared_templates,
-            shared_magic_regex_map=shared_magic_regex_map,
-        )
+    for item in items:
+        try:
+            updated = runner.apply_item_override(
+                db,
+                task,
+                run,
+                item,
+                media_type=data.get("media_type"),
+                title=data.get("title"),
+                year=data.get("year"),
+                season=data.get("season"),
+                tmdb_id=data.get("tmdb_id"),
+                category=data.get("category"),
+                skip=data.get("skip"),
+                locked=bool(data.get("locked", True)),
+                note=data.get("note"),
+                episode_order_mode=data.get("episode_order_mode"), episode_group_id=data.get("episode_group_id"),
+                provided_fields=provided,
+                recalculate_run=False, prepared_order=orders.get(item.id),
+                prefetched_details=prefetched_details,
+                shared_rules_by_type=shared_rules_by_type,
+                shared_templates=shared_templates,
+                shared_magic_regex_map=shared_magic_regex_map,
+            )
+        except ApiError as exc:
+            if exc.code == "MONITOR_ITEM_ALREADY_APPLIED":
+                continue
+            raise
         updated_orm_items.append(updated)
 
     if updated_orm_items:
-        runner._compute_quality_flags(list(run.items or []), use_tmdb=bool(task.use_tmdb), source_dir_path=task.source.dir_path if task.source else None)
+        runner._compute_quality_flags(runner.mutable_plan_items(db, run), use_tmdb=bool(task.use_tmdb), source_dir_path=task.source.dir_path if task.source else None)
         runner._recalculate_stats(run)
         db.flush()
 
@@ -1343,59 +1308,63 @@ def put_category_rules(
 # ---------------------------------------------------------------- 识别测试
 
 
-@router.post("/identify/test", response_model=IdentifyTestOut, dependencies=[Depends(require_permissions(TASK_READ))])
-def identify_test(payload: IdentifyTestIn, db: Session = Depends(get_db), current: CurrentUser = Depends(get_current_user)):
+@router.post("/identify/test", response_model=IdentifyTestOut, dependencies=[Depends(require_permissions_scoped(TASK_READ))])
+def identify_test(payload: IdentifyTestIn, current: CurrentUser = Depends(get_current_user_scoped)):
     """给一个文件名看识别结果（对齐现网 POST /api/media-organize/rules/test 的字段）。"""
-    import os as _os
+    with session_scope(auto_commit=False) as db:
+        db.expire_on_commit = False
+        db.info["short_worker_reads"] = True
+        import os as _os
 
-    hint = payload.media_type if payload.media_type in ("movie", "tv") else "auto"
-    raw_parent = str(payload.parent_dir or "").strip()
-    result = identify.identify_with_cache(
-        db,
-        file_name=payload.filename,
-        parent_dir=raw_parent,
-        # 传了父目录时按「作品目录优先」识别，保留完整路径以支持防和谐多段谐音目录（如 厚毁/油期-）
-        directory_title=identify.work_title_from_parent(raw_parent),
-        path_hint=raw_parent,
-        media_type_hint=hint,
-        use_tmdb=bool(payload.use_tmdb),
-        ai_enabled=bool(payload.ai_enabled),
-        period_tag=bool(payload.period_tag),
-    )
-    # F-145: 持久化识别缓存写入与命中计数（原只读路由未 commit 导致 flush 在请求结束被回滚）
-    db.commit()
-    data = identify.enrich_payload(result, db=db, file_name=payload.filename)
-    cache_meta = data.get("cache") if isinstance(data.get("cache"), dict) else {}
-    return IdentifyTestOut(
-        filename=payload.filename,
-        cleaned_name=data.get("cleaned_name") or "",
-        title=data.get("title"),
-        title_alt=data.get("alt_title"),
-        type=data.get("type") or "",
-        year=data.get("year"),
-        season=data.get("season"),
-        episode=data.get("episode"),
-        episode_range=data.get("episode_range"),
-        screen_size=data.get("screen_size"),
-        media_type=data.get("media_type"),
-        tmdb_id=data.get("tmdb_id"),
-        stage=data.get("stage"),
-        confidence=float(data.get("confidence") or 0.0),
-        needs_confirm=bool(data.get("needs_confirm")),
-        is_pack=bool(data.get("is_pack")),
-        is_variety=bool(data.get("is_variety")),
-        period_no=data.get("period_no"),
-        version_tag=data.get("version_tag") or "",
-        part=data.get("part") or "",
-        reason=data.get("reason") or "",
-        folder_name=data.get("folder_name") or "",
-        file_name=data.get("file_name") or "",
-        candidates=data.get("candidates") or [], learned_alias_hit=bool(data.get("learned_alias_hit")),
-        cache=IdentifyCacheMetaOut(
-            hit=bool(cache_meta.get("hit", result.cache_hit)),
-            source=cache_meta.get("source", result.cache_source),
-        ),
-    )
+        hint = payload.media_type if payload.media_type in ("movie", "tv") else "auto"
+        raw_parent = str(payload.parent_dir or "").strip()
+        result = identify.identify_with_cache(
+            db,
+            file_name=payload.filename,
+            parent_dir=raw_parent,
+            # 传了父目录时按「作品目录优先」识别，保留完整路径以支持防和谐多段谐音目录（如 厚毁/油期-）
+            directory_title=identify.work_title_from_parent(raw_parent),
+            path_hint=raw_parent,
+            media_type_hint=hint,
+            use_tmdb=bool(payload.use_tmdb),
+            ai_enabled=bool(payload.ai_enabled),
+            period_tag=bool(payload.period_tag),
+        )
+        # F-145: 持久化识别缓存写入与命中计数（原只读路由未 commit 导致 flush 在请求结束被回滚）
+        db.commit()
+        data = identify.enrich_payload(result, db=db, file_name=payload.filename)
+        cache_meta = data.get("cache") if isinstance(data.get("cache"), dict) else {}
+        return IdentifyTestOut(
+            filename=payload.filename,
+            cleaned_name=data.get("cleaned_name") or "",
+            title=data.get("title"),
+            title_alt=data.get("alt_title"),
+            type=data.get("type") or "",
+            year=data.get("year"),
+            season=data.get("season"),
+            episode=data.get("episode"),
+            episode_range=data.get("episode_range"),
+            screen_size=data.get("screen_size"),
+            media_type=data.get("media_type"),
+            tmdb_id=data.get("tmdb_id"),
+            stage=data.get("stage"),
+            confidence=float(data.get("confidence") or 0.0),
+            needs_confirm=bool(data.get("needs_confirm")),
+            is_pack=bool(data.get("is_pack")),
+            is_variety=bool(data.get("is_variety")),
+            period_no=data.get("period_no"),
+            date_period=data.get("date_period"),
+            version_tag=data.get("version_tag") or "",
+            part=data.get("part") or "",
+            reason=data.get("reason") or "",
+            folder_name=data.get("folder_name") or "",
+            file_name=data.get("file_name") or "",
+            candidates=data.get("candidates") or [], learned_alias_hit=bool(data.get("learned_alias_hit")),
+            cache=IdentifyCacheMetaOut(
+                hit=bool(cache_meta.get("hit", result.cache_hit)),
+                source=cache_meta.get("source", result.cache_source),
+            ),
+        )
 
 
 # ---------------------------------------------------------------- AI 兜底识别配置
@@ -1618,45 +1587,49 @@ def list_redundant_items_endpoint(
     return redundant_service.list_redundant_items(db, page=page, page_size=page_size)
 
 
-@router.post("/redundant/{log_id:int}/restore", dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.post("/redundant/{log_id:int}/restore", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
 def restore_redundant_item_endpoint(
     request: Request,
     log_id: int,
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ):
-    res = redundant_service.restore_redundant_item(db, log_id)
-    if not res.get("ok"):
-        status_code = int(res.get("status_code") or 400)
-        if status_code == 404:
-            raise not_found("REDUNDANT_ITEM_NOT_FOUND", str(res.get("error") or "记录不存在"))
-        raise bad_request("REDUNDANT_RESTORE_FAILED", str(res.get("error") or "还原失败"))
-    _audit(db, current, request, action="monitor_organize.redundant.restore", target_type="operation_log", target_id=str(log_id))
-    db.commit()
-    return res
+    with session_scope(auto_commit=False) as db:
+        db.expire_on_commit = False
+        db.info["short_worker_reads"] = True
+        res = redundant_service.restore_redundant_item(db, log_id)
+        if not res.get("ok"):
+            status_code = int(res.get("status_code") or 400)
+            if status_code == 404:
+                raise not_found("REDUNDANT_ITEM_NOT_FOUND", str(res.get("error") or "记录不存在"))
+            raise bad_request("REDUNDANT_RESTORE_FAILED", str(res.get("error") or "还原失败"))
+        _audit(db, current, request, action="monitor_organize.redundant.restore", target_type="operation_log", target_id=str(log_id))
+        db.commit()
+        return res
 
 
-@router.post("/redundant/purge", dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.post("/redundant/purge", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
 def purge_redundant_items_endpoint(
     request: Request,
     payload: RedundantPurgeIn | None = None,
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ):
-    body = payload or RedundantPurgeIn()
-    res = redundant_service.purge_redundant_items(db, keep_days=body.keep_days, dry_run=bool(body.dry_run), item_ids=body.item_ids, allow_permanent_delete=bool(body.allow_permanent_delete), cleanup_missing_ghosts=bool(body.cleanup_missing_ghosts))
-    if not body.dry_run:
-        _audit(
-            db,
-            current,
-            request,
-            action="monitor_organize.redundant.purge",
-            target_type="redundant",
-            target_id="all",
-            detail=f"keep_days={body.keep_days} purged={res.get('purged', 0)}",
-        )
-        db.commit()
-    return res
+    with session_scope(auto_commit=False) as db:
+        db.expire_on_commit = False
+        db.info["short_worker_reads"] = True
+        body = payload or RedundantPurgeIn()
+        res = redundant_service.purge_redundant_items(db, keep_days=body.keep_days, dry_run=bool(body.dry_run), item_ids=body.item_ids, allow_permanent_delete=bool(body.allow_permanent_delete), cleanup_missing_ghosts=bool(body.cleanup_missing_ghosts))
+        if not body.dry_run:
+            _audit(
+                db,
+                current,
+                request,
+                action="monitor_organize.redundant.purge",
+                target_type="redundant",
+                target_id="all",
+                detail=f"keep_days={body.keep_days} purged={res.get('purged', 0)}",
+            )
+            db.commit()
+        return res
 
 
 # ---------------------------------------------------------------- F-046 识别缓存统计与清理
@@ -1943,27 +1916,44 @@ def update_global_identify_words_api(
         data = item.model_dump()
         if data["rule_type"] in ("ignore", "regex_replace", "tmdb_bind", "ep_offset"):
             try:
-                validate_safe_regex(data["pattern"])
+                identify_words.validate_identify_word_regex(data["rule_type"], data["pattern"])
             except ValueError as exc:
                 raise bad_request("INVALID_REGEX", f"第 {idx} 条识别词正则不安全或无效：{exc}") from exc
         if data["rule_type"] == "tmdb_bind" and not data.get("tmdb_id"):
             raise bad_request("VALIDATION_ERROR", f"第 {idx} 条「直绑 TMDB」规则必须填写有效的 TMDB ID")
-        if data["rule_type"] == "ep_offset" and int(data.get("episode_offset") or 0) == 0:
+        if data["rule_type"] == "ep_offset" and int(data.get("episode_offset") or 0) == 0 and ">>" not in data["pattern"]:
             raise bad_request("VALIDATION_ERROR", f"第 {idx} 条「集号偏移」规则偏移量不能为 0")
         raw_rules.append(data)
 
     saved = identify_words.save_global_identify_words(db, raw_rules)
-    _audit(
-        db,
-        current,
-        request,
-        action="monitor_organize.identify_words.update",
-        target_type="monitor_organize",
-        target_id="global_identify_words",
-        detail=f"count={len(saved)}",
-    )
+    _audit(db, current, request, action="monitor_organize.identify_words.update", target_type="monitor_organize", target_id="global_identify_words", detail=f"count={len(saved)}")
     db.commit()
     return GlobalIdentifyWordsOut(rules=[GlobalIdentifyWordItem(**r) for r in saved])
+
+
+class IdentifyWordsImportIn(BaseModel):
+    text: str = Field(default="")
+    mode: Literal["merge", "replace"] = "merge"
+
+
+@router.get("/identify-words/export", dependencies=[Depends(require_permissions(TASK_READ))])
+def export_global_identify_words_api(db: Session = Depends(get_db), current: CurrentUser = Depends(get_current_user)) -> dict[str, Any]:
+    _ = current
+    items = identify_words.get_global_identify_words(db)
+    return {"text": identify_words.export_identify_words_text(items), "items": items, "count": len(items)}
+
+
+@router.post("/identify-words/import", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def import_global_identify_words_api(payload: IdentifyWordsImportIn, request: Request, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    try:
+        res = identify_words.import_global_identify_words(db, text=payload.text, mode=payload.mode)
+    except identify_words.ConfigCorruptedError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), 409) from exc
+    except ValueError as exc:
+        raise bad_request("VALIDATION_ERROR", str(exc)) from exc
+    _audit(db, current, request, action="monitor_organize.identify_words.import", target_type="monitor_organize", target_id="global_identify_words", detail=f"mode={payload.mode} added={res['added']} total={res['total']}")
+    db.commit()
+    return res
 
 
 @router.get(
@@ -2057,59 +2047,65 @@ def _resolve_plan_item_media_location(
 @router.post(
     "/items/{item_id:int}/probe-header",
     response_model=MediaHeaderProbeOut,
-    dependencies=[Depends(require_permissions(TASK_WRITE))],
+    dependencies=[Depends(require_permissions_scoped(TASK_WRITE))],
 )
 def probe_plan_item_header(
     item_id: int,
-    db: Session = Depends(get_db),
-    current: CurrentUser = Depends(get_current_user),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ) -> MediaHeaderProbeOut:
     """v2.39.11 / v2.41.0: 极速探测视频前 512KB 内嵌标题与伪装 .iso 真实格式（不消耗 AI Token、支持本地与全 8 网盘）。"""
-    _ = current
-    item, _source, acc_id, drive_type, local_path, cloud_rel_path = _resolve_plan_item_media_location(db, item_id)
-    res = media_probe.probe_video_header_metadata(
-        db,
-        local_path=local_path,
-        account_id=acc_id,
-        drive_type=drive_type,
-        rel_path=cloud_rel_path,
-        file_name=str(item.origin_name or ""),
-    )
-    return MediaHeaderProbeOut(**res.to_dict())
+    with session_scope(auto_commit=False) as db:
+        db.expire_on_commit = False
+        db.info["short_worker_reads"] = True
+        _ = current
+        item, _source, acc_id, drive_type, local_path, cloud_rel_path = _resolve_plan_item_media_location(db, item_id)
+        db.commit()
+        res = media_probe.probe_video_header_metadata(
+            db,
+            local_path=local_path,
+            account_id=acc_id,
+            drive_type=drive_type,
+            rel_path=cloud_rel_path,
+            file_name=str(item.origin_name or ""),
+        )
+        return MediaHeaderProbeOut(**res.to_dict())
 
 
 @router.post(
     "/items/{item_id:int}/vision-identify",
     response_model=VisionIdentifyOut,
-    dependencies=[Depends(require_permissions(TASK_WRITE))],
+    dependencies=[Depends(require_permissions_scoped(TASK_WRITE))],
 )
 def vision_identify_plan_item(
     item_id: int,
     request: Request,
-    db: Session = Depends(get_db),
-    current: CurrentUser = Depends(get_current_user),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ) -> VisionIdentifyOut:
     """v2.39.11 / v2.41.0: 按需 AI 看图识片（五重防护，仅用户手动点击触发，不自动批跑；支持本地与全 8 网盘）。"""
-    item, _source, acc_id, drive_type, local_path, cloud_rel_path = _resolve_plan_item_media_location(db, item_id)
-    origin_p = str(item.origin_path or "").replace("\\", "/")
-    parent_dir = origin_p.rsplit("/", 1)[0] if "/" in origin_p else ""
-    res = media_probe.vision_identify_media(
-        db,
-        local_path=local_path,
-        account_id=acc_id,
-        drive_type=drive_type,
-        rel_path=cloud_rel_path,
-        file_name=str(item.origin_name or ""),
-        parent_dir=parent_dir,
-    )
-    _audit(
-        db,
-        current,
-        request,
-        action="monitor_organize.item.vision_identify",
-        target_type="monitor_organize_plan_item",
-        target_id=str(item_id),
-        detail=f"model={res.model_used} title={res.title} frames={res.frames_used}",
-    )
-    db.commit()
-    return VisionIdentifyOut(**res.to_dict())
+    with session_scope(auto_commit=False) as db:
+        db.expire_on_commit = False
+        db.info["short_worker_reads"] = True
+        item, _source, acc_id, drive_type, local_path, cloud_rel_path = _resolve_plan_item_media_location(db, item_id)
+        origin_p = str(item.origin_path or "").replace("\\", "/")
+        parent_dir = origin_p.rsplit("/", 1)[0] if "/" in origin_p else ""
+        db.commit()
+        res = media_probe.vision_identify_media(
+            db,
+            local_path=local_path,
+            account_id=acc_id,
+            drive_type=drive_type,
+            rel_path=cloud_rel_path,
+            file_name=str(item.origin_name or ""),
+            parent_dir=parent_dir,
+        )
+        _audit(
+            db,
+            current,
+            request,
+            action="monitor_organize.item.vision_identify",
+            target_type="monitor_organize_plan_item",
+            target_id=str(item_id),
+            detail=f"model={res.model_used} title={res.title} frames={res.frames_used}",
+        )
+        db.commit()
+        return VisionIdentifyOut(**res.to_dict())

@@ -39,6 +39,7 @@ def post_role(
         db,
         actor_user_id=current.user.id,
         action="role.create",
+        target_name=role.name,
         target_type="role",
         target_id=str(role.id),
         ip=get_client_ip(request),
@@ -63,6 +64,7 @@ def patch_role(
         db,
         actor_user_id=current.user.id,
         action="role.update",
+        target_name=role.name,
         target_type="role",
         target_id=str(role_id),
         ip=get_client_ip(request),
@@ -81,11 +83,12 @@ def delete_role_by_id(
     current: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    delete_role(db, role_id=role_id)
+    role_name = delete_role(db, role_id=role_id)
     audit.write_audit_log(
         db,
         actor_user_id=current.user.id,
         action="role.delete",
+        target_name=role_name,
         target_type="role",
         target_id=str(role_id),
         ip=get_client_ip(request),
@@ -115,6 +118,7 @@ def post_role_permissions(
         db,
         actor_user_id=current.user.id,
         action="role.set_permissions",
+        target_name=role.name,
         target_type="role",
         target_id=str(role_id),
         ip=get_client_ip(request),

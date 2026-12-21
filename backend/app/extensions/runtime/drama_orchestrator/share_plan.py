@@ -11,7 +11,7 @@ from typing import Any, Iterable
 from natsort import natsorted
 
 from app.extensions.runtime.drama_orchestrator.common import (
-    DramaPlanItem,
+    DramaPlanItem, SkipTask,
     _get_fid,
     _get_fid_token,
     _get_name,
@@ -29,7 +29,32 @@ from app.services.media_parser import extract_existing_dest_episodes, summarize_
 logger = logging.getLogger(__name__)
 
 
+def apply_start_anchor(self, share_files):
+    from app.services.drama_progress_marks import runtime_anchor
+    from app.services.drama_start_anchor import AnchorDecision, anchor_candidates, resolve_start_anchor
+
+    data = self.task_data
+    prior = data.get("_prior_anchor") or runtime_anchor(data)
+    self._start_anchor = None
+    if data.get("startfid") or data.get("_anchor_primary") or prior:
+        primary = data.get("_anchor_primary") or data.get("shareurl")
+        if not prior and not data.get("startfid"):
+            prior = AnchorDecision("unresolved")
+        decision = resolve_start_anchor(dict(data, share_identity=primary), data.get("shareurl"), share_files, prior)
+        if decision.state != "verified" and not (decision.state == "invalidated" and decision.pair):
+            data["anchor_pending"] = True
+            raise SkipTask(f"{decision.reason} 起始文件待确认，已暂停自动转存")
+        data.pop("anchor_pending", None)
+        if decision.state == "verified":
+            data["_prior_anchor"] = decision
+        self._start_anchor = decision
+        share_files = anchor_candidates(share_files, decision, data.get("extra") or {})
+    return share_files
+
+
 class DramaSharePlanMixin(DramaSharePlanStageMixin):
+    coexist = False
+
     def _allow_archives_for_task(self) -> bool:
         extra = self.task_data.get("extra") if isinstance(self.task_data.get("extra"), dict) else {}
         addition = self.task_data.get("addition") if isinstance(self.task_data.get("addition"), dict) else {}
@@ -39,11 +64,8 @@ class DramaSharePlanMixin(DramaSharePlanStageMixin):
     def _selected_fid_set(self) -> set[str] | None:
         """一次性「按勾选文件转存」白名单（来自预览弹窗 extra.selected_fids，不持久化到任务配置）。"""
         extra = self.task_data.get("extra") if isinstance(self.task_data.get("extra"), dict) else {}
-        raw = extra.get("selected_fids")
-        if not isinstance(raw, (list, tuple, set)):
-            return None
-        fids = {str(x).strip() for x in raw if str(x or "").strip()}
-        return fids or None
+        from app.schemas.task import validate_selection
+        return set(validate_selection(extra)["selected_fids"]) if "selected_fids" in extra else None
 
     def _task_exclude_keywords(self) -> list[str]:
         from app.services.monitor_organize.episode_seq import normalize_exclude_keywords
@@ -143,7 +165,6 @@ class DramaSharePlanMixin(DramaSharePlanStageMixin):
         replace = str(self.task_data.get("replace") or "")
         ignore_extension = bool(self.task_data.get("ignore_extension"))
         update_subdir = str(self.task_data.get("update_subdir") or "").strip()
-        startfid = str(self.task_data.get("startfid") or "").strip()
         try:
             start_index = int(self.task_data.get("sort_index") or 1)
         except (TypeError, ValueError):
@@ -175,30 +196,10 @@ class DramaSharePlanMixin(DramaSharePlanStageMixin):
                 logger.debug("解析文件时间戳失败 %r: %s", v, exc)
                 return None
 
-        start_ts = None
-        fid_keep = None
-        if startfid:
-            start_item = next((f for f in share_files if str(_get_fid(f)).strip() == startfid), None)
-            if start_item:
-                start_ts = _to_ts(_get_updated_at(start_item))
-                if start_ts is None:
-                    sorted_list = sorted(share_files, key=lambda x: _to_ts(_get_updated_at(x)) or 0, reverse=True)
-                    kept: list[str] = []
-                    for f in sorted_list:
-                        fid = str(_get_fid(f)).strip()
-                        if fid == startfid:
-                            break
-                        if fid:
-                            kept.append(fid)
-                    fid_keep = set(kept)
+        from .destinations import DramaDestinations
 
-        dest_filename_list = []
-        for raw in dest_file_list:
-            if _is_dir(raw):
-                continue
-            name = _get_name(raw)
-            if name:
-                dest_filename_list.append(name)
+        self.destinations = DramaDestinations(self.task_data, dest_file_list, self._ls_dir)
+        dest_filename_list = self.destinations.root.names
 
         selected_fids = self._selected_fid_set()
         if selected_fids is not None:
@@ -222,7 +223,6 @@ class DramaSharePlanMixin(DramaSharePlanStageMixin):
         candidates = self._plan_transfer_collect_candidates(
             share_files=share_files,
             dest_filename_list=dest_filename_list,
-            dest_file_list=dest_file_list,
             mr=mr,
             taskname=taskname,
             pattern=pattern,
@@ -238,25 +238,22 @@ class DramaSharePlanMixin(DramaSharePlanStageMixin):
             tmdb_year=tmdb_year,
             tmdb_media_type=tmdb_media_type,
             selected_fids=selected_fids,
-            startfid=startfid,
-            start_ts=start_ts,
-            fid_keep=fid_keep,
             root_parent_ctx=root_parent_ctx,
             root_video_names=root_video_names,
             root_dir_summary=root_dir_summary,
             to_ts=_to_ts,
         )
-        return self._plan_transfer_finalize_plan(
-            candidates=candidates,
-            dest_file_list=dest_file_list,
-            mr=mr,
-            taskname=taskname,
-            replace=replace,
-            ignore_extension=ignore_extension,
-            start_index=start_index,
-            selected_fids=selected_fids,
-            to_ts=_to_ts,
-        )
+        groups: dict[str, list[dict]] = {}
+        for candidate in candidates:
+            groups.setdefault(candidate["target_season_dir"], []).append(candidate)
+        plan = []
+        for relative, group in groups.items():
+            plan.extend(self._plan_transfer_finalize_plan(
+                candidates=group, dest_file_list=self.destinations.folder(relative).items,
+                mr=mr, taskname=taskname, replace=replace, ignore_extension=ignore_extension,
+                start_index=start_index, selected_fids=selected_fids, to_ts=_to_ts,
+            ))
+        return plan
 
     def _should_filter_out_root_file(
         self,
@@ -317,7 +314,6 @@ class DramaSharePlanMixin(DramaSharePlanStageMixin):
         *,
         share_files: list[dict[str, Any]],
         dest_filename_list: list[str],
-        dest_file_list: list[dict[str, Any]] | None = None,
         mr: MagicRename,
         taskname: str,
         pattern: str,
@@ -333,9 +329,6 @@ class DramaSharePlanMixin(DramaSharePlanStageMixin):
         tmdb_year: int | None,
         tmdb_media_type: str,
         selected_fids: set[str] | None,
-        startfid: str,
-        start_ts: float | None,
-        fid_keep: set[str] | None,
         root_parent_ctx: str,
         root_video_names: list[str],
         root_dir_summary: Any,
@@ -354,12 +347,8 @@ class DramaSharePlanMixin(DramaSharePlanStageMixin):
             updated_at = _get_updated_at(raw)
             if not fid or not origin_name:
                 continue
-            if selected_fids is None and startfid:
-                if start_ts is not None:
-                    if (to_ts(updated_at) or 0) <= start_ts:
-                        continue
-                elif fid_keep is not None and fid not in fid_keep:
-                    continue
+            if self.task_data.get("_cross_drive_trial") and not _is_video_name(origin_name):
+                continue
             search_re = compiled_subdir if (compiled_subdir and _is_dir(raw)) else compiled_search
             if selected_fids is None and search_re and not search_re.search(origin_name):
                 continue
@@ -379,39 +368,55 @@ class DramaSharePlanMixin(DramaSharePlanStageMixin):
                     tmdb_series_title=tmdb_series_title,
                 ):
                     continue
-                file_name_re = self._resolve_root_file_target_name(
-                    origin_name=origin_name,
-                    share_files=share_files,
-                    dest_filename_list=dest_filename_list,
-                    mr=mr,
-                    pattern=pattern,
-                    replace=replace,
-                    filter_only_mode=filter_only_mode,
-                    disable_guessit_fallback=disable_guessit_fallback,
-                    tmdb_series_title=tmdb_series_title,
-                    tmdb_tv_seasons=tmdb_tv_seasons,
-                    tmdb_tv_seasons_full=tmdb_tv_seasons_full,
-                    tmdb_year=tmdb_year,
-                    tmdb_media_type=tmdb_media_type,
-                    selected_fids=selected_fids,
-                    allow_archives=allow_archives,
-                    is_archive=_is_archive_name(origin_name),
-                    v_extra_pol=v_extra_pol,
-                    v_extra_kws=v_extra_kws,
-                    root_parent_ctx=root_parent_ctx,
-                    root_video_names=root_video_names,
-                    root_dir_summary=root_dir_summary,
-                )
+                from app.services.monitor_organize.episode_groups import EpisodeOrderUnavailable
+
+                try:
+                    file_name_re = self._resolve_root_file_target_name(
+                        origin_name=origin_name,
+                        share_files=share_files,
+                        dest_filename_list=dest_filename_list,
+                        mr=mr,
+                        pattern=pattern,
+                        replace=replace,
+                        filter_only_mode=filter_only_mode,
+                        disable_guessit_fallback=disable_guessit_fallback,
+                        tmdb_series_title=tmdb_series_title,
+                        tmdb_tv_seasons=tmdb_tv_seasons,
+                        tmdb_tv_seasons_full=tmdb_tv_seasons_full,
+                        tmdb_year=tmdb_year,
+                        tmdb_media_type=tmdb_media_type,
+                        selected_fids=selected_fids,
+                        allow_archives=allow_archives,
+                        is_archive=_is_archive_name(origin_name),
+                        v_extra_pol=v_extra_pol,
+                        v_extra_kws=v_extra_kws,
+                        root_parent_ctx=root_parent_ctx,
+                        root_video_names=root_video_names,
+                        root_dir_summary=root_dir_summary,
+                    )
+                except EpisodeOrderUnavailable as order_exc:
+                    if str(order_exc).startswith("needs_confirm:"):
+                        self._line(f"跳过（未匹配剧集组集号）: {origin_name}")
+                        continue
+                    raise
                 if file_name_re is None:
                     continue
+            dest = self.destinations.resolve(file_name_re, origin_name)
+            file_name_re = self.destinations.target_name(file_name_re)
             cand_full_path = f"{root_parent_ctx}/{origin_name}" if root_parent_ctx else origin_name
+            from app.services.drama_cross_progress import already_covered
+
+            if selected_fids is None and already_covered(
+                self.task_data.get("_cross_drive_pairs"), file_name_re, origin_name, root_parent_ctx,
+            ):
+                continue
             existing_metas = (
                 self._lookup_library_existing_metas(
                     origin_name,
                     target_name=file_name_re,
                     parent_dir=root_parent_ctx,
                     full_path=cand_full_path,
-                    dest_file_list=dest_file_list,
+                    dest_file_list=dest.items, dest_relative_path=dest.relative,
                 )
                 if selected_fids is None and not _is_dir(raw)
                 else []
@@ -421,8 +426,7 @@ class DramaSharePlanMixin(DramaSharePlanStageMixin):
                 file_name_re=file_name_re,
                 raw=raw,
                 existing_metas=existing_metas,
-                dest_filename_list=dest_filename_list,
-                dest_file_list=dest_file_list,
+                dest_filename_list=dest.names, dest_file_list=dest.items, destination=dest,
                 parent_dir=root_parent_ctx,
                 full_path=cand_full_path,
                 mr=mr,
@@ -437,7 +441,7 @@ class DramaSharePlanMixin(DramaSharePlanStageMixin):
                     context_label=origin_name,
                     existing_metas=existing_metas or None,
                     parent_path=flat_parent_hint,
-                    context_hint=taskname,
+                    context_hint=taskname, destination=dest,
                 )
                 if selected_fids is None and not _is_dir(raw)
                 else None
@@ -447,21 +451,24 @@ class DramaSharePlanMixin(DramaSharePlanStageMixin):
                 "skip_already_saved_ep", "skip_existing", "skip_existing_quality_ok",
             ):
                 continue
+            from app.services.drama_cross_progress import fingerprints
             candidates.append(
                 {
                     "fid": fid,
                     "fid_token": fid_token,
                     "file_name": origin_name,
                     "file_name_re": file_name_re,
+                    "target_season_dir": dest.relative,
                     "updated_at": updated_at,
                     "size": raw.get("size"),
+                    "fingerprints": fingerprints(raw),
                     "dir": False,
                     "q_decision": q_decision,
                     "ep_key": q_decision.ep_key if q_decision is not None else None,
                     "quality_fallback": bool(q_decision is not None and q_decision.action == "save_wait_fallback"),
                     "replace_target": (
                         q_decision.replace_target
-                        if (q_decision is not None and q_decision.action == "upgrade_replace")
+                        if (not self.coexist and q_decision is not None and q_decision.action == "upgrade_replace")
                         else None
                     ),
                     "quality_label": (
@@ -480,6 +487,7 @@ class DramaSharePlanMixin(DramaSharePlanStageMixin):
         file_name_re: str,
         raw: dict[str, Any],
         existing_metas: list[Any],
+        destination: Any = None,
         dest_filename_list: list[str],
         dest_file_list: list[dict[str, Any]] | None = None,
         parent_dir: str = "",
@@ -489,9 +497,27 @@ class DramaSharePlanMixin(DramaSharePlanStageMixin):
         selected_fids: set[str] | None,
     ) -> bool:
         ignore_ext = ignore_extension and not _is_dir(raw)
+        if self.coexist:
+            if destination is None:
+                from .destinations import Destination
+
+                destination = Destination("", None, [{"file_name": n} for n in dest_filename_list], None, self.task_data["multi_version_label"])
+            if destination.contains_version(origin_name, file_name_re):
+                self._line(f"跳过: 目标目录已存在相同版本 {file_name_re}")
+                return True
+            if selected_fids is None and self._check_library_episode_dedup(
+                origin_name, file_name_re, file_size=raw.get("size"), full_path=full_path,
+            )[0]:
+                return True
+            return False
+        # A previous save_file may have landed before the rename was issued.
+        if origin_name != file_name_re and mr.is_exists(origin_name, dest_filename_list, ignore_ext):
+            self._line(f"跳过: 目标目录已存在原名文件 {origin_name}")
+            return True
         if selected_fids is None:
+            relative = destination.relative if destination else ""
             if existing_metas:
-                if self._is_history_transferred(origin_name=origin_name, target_name=""):
+                if self._is_history_transferred(origin_name=origin_name, target_name="", relative_dir=relative):
                     self._line(f"跳过: 历史已转存 origin={origin_name}")
                     return True
                 skip_after, after_reason = self._check_library_episode_dedup(
@@ -501,7 +527,7 @@ class DramaSharePlanMixin(DramaSharePlanStageMixin):
                     self._line(f"跳过: {after_reason} origin={origin_name}")
                     return True
                 return bool(mr.is_exists(origin_name, dest_filename_list, ignore_ext))
-            if self._is_history_transferred(origin_name=origin_name, target_name=file_name_re):
+            if self._is_history_transferred(origin_name=origin_name, target_name=file_name_re, relative_dir=relative):
                 self._line(f"跳过: 历史已转存 origin={origin_name} target={file_name_re}")
                 return True
             skip_ep, skip_ep_reason = self._check_library_episode_dedup(
@@ -570,6 +596,7 @@ class DramaSharePlanMixin(DramaSharePlanStageMixin):
 
                 target = guessit_media_target(
                     origin_name, media_type=tmdb_media_type, tmdb_title=tmdb_series_title, tmdb_year=tmdb_year,
+                    tmdb_id=self.task_data.get("tmdb_id"),
                     tv_seasons=tmdb_tv_seasons, tv_seasons_full=tmdb_tv_seasons_full,
                     tv_rename_template=str(self.task_data.get("guessit_tmdb_tv_rename_template") or "").strip() or None,
                     movie_rename_template=str(self.task_data.get("guessit_tmdb_movie_rename_template") or "").strip() or None,
@@ -577,7 +604,9 @@ class DramaSharePlanMixin(DramaSharePlanStageMixin):
                     variety_extra_policy=v_extra_pol or None,
                     variety_extra_keywords=v_extra_kws if isinstance(v_extra_kws, (list, tuple)) else None,
                     global_identify_rules=self.task_data.get("global_identify_rules") if isinstance(self.task_data.get("global_identify_rules"), list) else None,
-                    trace_tag="drama_plan", parent_dir=root_parent_ctx, sibling_names=root_video_names, dir_summary=root_dir_summary, existing_dest_episodes=extract_existing_dest_episodes(dest_filename_list),
+                    trace_tag="drama_plan", parent_dir=root_parent_ctx, sibling_names=root_video_names, dir_summary=root_dir_summary,
+                    existing_dest_episodes=(self.destinations.resolve(origin_name, origin_name).episode_pairs()
+                                            if self.destinations and self.destinations.auto else extract_existing_dest_episodes(dest_filename_list)),
                 )
                 if not target and bool((self.task_data.get("extra") or {}).get("ai_fallback_enabled")):
                     from app.extensions.runtime.guessit_fallback import resolve_drama_ai_fallback_target

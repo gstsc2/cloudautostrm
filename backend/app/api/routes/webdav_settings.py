@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import logging
-
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -22,7 +20,6 @@ from app.services.webdav_accounts import (
 )
 
 router = APIRouter()
-logger = logging.getLogger(__name__)
 
 
 class WebDavGlobalConfigIn(BaseModel):
@@ -49,14 +46,6 @@ class WebDavAccountUpdateIn(BaseModel):
     allow_proxy_fallback: bool | None = None
     clear_proxy_fallback_override: bool = False
     note: str | None = Field(default=None, max_length=200)
-
-
-def _push_webdav_snapshot_best_effort(db: Session) -> None:
-    """v3.2.5 (P1-24): WebDAV 全局配置与子账号变更后经 core_client 主动热推 Go 数据面快照，免等 30 秒轮询。"""
-    try:
-        core_client.push_runtime_snapshot_best_effort(db=db)
-    except Exception as exc:
-        logger.debug("webdav snapshot push skipped: %s", exc)
 
 
 @router.get("/config", dependencies=[Depends(require_permissions(TASK_READ))])
@@ -86,7 +75,6 @@ def put_webdav_config(
         success=True,
     )
     db.commit()
-    _push_webdav_snapshot_best_effort(db)
     data["available_roots"] = core_client.webdav_list_top_dirs(db)
     return data
 
@@ -118,7 +106,6 @@ def post_webdav_account(
         success=True,
     )
     db.commit()
-    _push_webdav_snapshot_best_effort(db)
     return created
 
 
@@ -152,7 +139,6 @@ def put_webdav_account(
         success=True,
     )
     db.commit()
-    _push_webdav_snapshot_best_effort(db)
     return updated
 
 
@@ -175,7 +161,6 @@ def remove_webdav_account(
         success=True,
     )
     db.commit()
-    _push_webdav_snapshot_best_effort(db)
     return deleted
 
 

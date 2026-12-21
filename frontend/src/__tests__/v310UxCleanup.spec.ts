@@ -29,6 +29,7 @@ import {
 } from '@/lib/troubleshootingSnapshot'
 import { useAuthStore } from '@/stores/auth'
 import { resetUiPreferencesForTests } from '@/composables/useUiPreferences'
+import { useRangeSelection } from '@/composables/useRangeSelection'
 
 const SRC_ROOT = path.resolve(__dirname, '..')
 
@@ -161,7 +162,7 @@ describe('UX31-INV-3: troubleshootingSnapshot whitelist skeleton & zero secret l
       maxRecent: 5,
     })
 
-    expect(text).toContain('[cloudautostrm 排障摘要 v3.2.0]')
+    expect(text).toContain('[cloudautostrm 排障摘要 v3.5.0]')
     expect(text).toContain('错误码: DB_BUSY')
     expect(text).toContain('请求 ID (rid): rid_safe_01')
     expect(text).toContain('/api/inbound/emby/<REDACTED>?token')
@@ -272,6 +273,7 @@ describe('UX31-INV-1: cross-device view preference hydration with zero echo PATC
     const Comp = loadSfc(sfcPath, {
       'vue-router': { useRouter: () => ({ push: vi.fn(), replace: vi.fn() }), useRoute: () => ({ query: {} }) },
       '@tanstack/vue-query': { useQueryClient: () => ({ invalidateQueries: vi.fn() }) },
+      './AccountPlaybackStatus.vue': StubBox,
       '@/components/ui/BaseModal.vue': StubBox,
       '@/components/ui/CronPresetInput.vue': StubBox,
       '@/components/ui/button': { Button: StubBox },
@@ -401,6 +403,7 @@ describe('UX31-INV-2: TasksPage hides 115 offline panel and skips offline reques
         AlertDialogCancel: StubBox,
       },
       '@/components/business/drama/TaskCard.vue': StubBox,
+      '@/components/business/drama/DramaProgressSummaryItem.vue': StubBox,
       '@/components/business/drama/TaskListRow.vue': StubBox,
       '@/components/business/drama/TaskExecutionLogDialog.vue': StubBox,
       '@/components/business/drama/ResourceSearchDialog.vue': StubBox,
@@ -450,6 +453,7 @@ describe('UX31-INV-2: TasksPage hides 115 offline panel and skips offline reques
           patchPrefs: patchPrefsSpy,
         }),
       },
+      '@/composables/useRangeSelection': { useRangeSelection },
       '@/composables/useDramaTaskLauncher': {
         useDramaTaskLauncher: () => ({
           openCreate: vi.fn(),
@@ -467,6 +471,16 @@ describe('UX31-INV-2: TasksPage hides 115 offline panel and skips offline reques
 
     return { Comp, fetchOfflineSpy, patchPrefsSpy }
   }
+
+  it.each([
+    { permissions: ['task:read'], count: 0 },
+    { permissions: ['task:read', 'task:write'], count: 2 },
+  ])('FW-005 gates header and empty task actions for $permissions', async ({ permissions, count }) => {
+    const { Comp } = renderTasksPage({ accounts: [], permissions })
+    const html = await renderToString(createSSRApp(Comp))
+    expect(html).toContain('还没有追剧任务')
+    expect(html.match(/新建追剧任务/g) ?? []).toHaveLength(count)
+  })
 
   it('never imports useDriveTopologyMode in TasksPage.vue (L0 [P1-1])', () => {
     const src = fs.readFileSync(tasksSfcPath, 'utf8')

@@ -68,12 +68,15 @@ def _compute_summary(results: list[dict[str, Any]]) -> dict[str, int]:
 
 
 _CHECK_FIX_ROUTES: dict[str, tuple[str, str]] = {
-    "data.accounts_health": ("/drives", "检查网盘账号"),
-    "data.strm_prefix": ("/drives/strm", "修复 STRM 前缀"),
-    "data.naming_conflicts": ("/organize/records", "处理命名冲突"),
-    "data.three_way_reconcile": ("/drives/strm?section=reconcile", "打开三方对账"),
-    "data.library_health": ("/settings?section=media_library&sub=dedup", "前往媒体库维护"),
-    "resource.db_integrity": ("/logs?tab=backup", "数据库维护"),
+    "data.accounts_health": ("/drives?filter=abnormal", "检查异常网盘账号"),
+    "data.strm_prefix": ("/drives/strm?sub=config", "检查 STRM 播放地址"),
+    "data.naming_conflicts": ("/organize/records?status=needs_confirm", "处理命名冲突"),
+    "data.three_way_reconcile": ("/drives/strm?sub=reconcile", "打开三方对账"),
+    "data.library_health": ("/settings?section=plugins&builtin=library_health", "检查媒体库健康状况"),
+    "resources.db_integrity": ("/logs?tab=cache", "数据库维护"),
+    "resources.backups": ("/logs?tab=backup", "配置自动备份"),
+    # 兼容旧的单数检查名。
+    "resource.db_integrity": ("/logs?tab=cache", "数据库维护"),
     "resource.backup": ("/logs?tab=backup", "配置自动备份"),
 }
 
@@ -169,6 +172,35 @@ def render_selfcheck_markdown(job: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _selfcheck_steps(
+    *, include_drive_scan: bool, include_api_smoke: bool, include_static: bool,
+) -> list[tuple[str, str, Any]]:
+    steps: list[tuple[str, str, Any]] = []
+    if include_static:
+        steps.append(("static.f823", "程序运行检查", lambda db, rem: sc_checks.check_static_f823(rem)))
+        steps.append(("static.swallow", "异常处理检查", lambda db, rem: sc_checks.check_static_swallow(rem)))
+    if include_api_smoke:
+        steps.append(("api.openapi_get_smoke", "服务可用性检查", lambda db, rem: sc_checks.check_api_openapi_smoke(db, remaining_s=rem)))
+    steps.extend(
+        [
+            ("data.accounts_health", "网盘账号凭据与状态检查", lambda db, _rem: sc_checks.check_data_accounts(db)),
+            ("data.webdav", "WebDAV", lambda db, _rem: sc_checks.check_data_webdav(db)),
+            ("data.strm_prefix", "播放链接检查", lambda db, _rem: sc_checks.check_data_strm(db)),
+            ("data.naming_conflicts", "命名冲突巡检", lambda db, _rem: sc_checks.check_data_naming_conflicts(db)),
+            (
+                "data.three_way_reconcile",
+                "三方差集对账",
+                lambda db, _rem: sc_checks.check_data_three_way_reconcile(db, include_drive_scan=include_drive_scan),
+            ),
+            ("data.library_health", "媒体库健康巡检", lambda db, _rem: sc_checks.check_data_library_health(db)),
+            ("data.emby_drift", "Emby 反向对账", lambda db, _rem: sc_checks.check_data_emby_drift(db)),
+            ("resources.db_integrity", "数据库完整性检查", lambda db, _rem: sc_checks.check_resources_db_integrity(db)),
+            ("resources.backups", "备份快照清单检查", lambda _db, _rem: sc_checks.check_resources_backups()),
+        ]
+    )
+    return steps
+
+
 def _execute_selfcheck(
     ctx: JobContext,
     *,
@@ -180,30 +212,9 @@ def _execute_selfcheck(
     job_id = ctx.job_id
     t0 = time.monotonic()
     deadline_mono = t0 + max(10.0, float(timeout_seconds or _DEFAULT_TIMEOUT_SECONDS))
-
-    steps: list[tuple[str, str, Any]] = []
-    if include_static:
-        steps.append(("static.f823", "静态检查（F823 + 裸 datetime）", lambda db, rem: sc_checks.check_static_f823(rem)))
-        steps.append(("static.swallow", "静默 except 基线检查", lambda db, rem: sc_checks.check_static_swallow(rem)))
-    if include_api_smoke:
-        steps.append(("api.openapi_get_smoke", "全量接口 GET 冒烟", lambda db, rem: sc_checks.check_api_openapi_smoke(db, remaining_s=rem)))
-    steps.extend(
-        [
-            ("data.accounts_health", "网盘账号凭据与状态检查", lambda db, _rem: sc_checks.check_data_accounts(db)),
-            ("data.strm_prefix", "STRM 巡检与前缀审计", lambda db, _rem: sc_checks.check_data_strm(db)),
-            ("data.naming_conflicts", "命名冲突巡检", lambda db, _rem: sc_checks.check_data_naming_conflicts(db)),
-            (
-                "data.three_way_reconcile",
-                "三方差集对账",
-                lambda db, _rem: sc_checks.check_data_three_way_reconcile(db, include_drive_scan=include_drive_scan),
-            ),
-            ("data.library_health", "媒体库健康巡检", lambda db, _rem: sc_checks.check_data_library_health(db)),
-            ("data.emby_drift", "Emby 反向对账", lambda db, _rem: sc_checks.check_data_emby_drift(db)),
-            ("resources.db_integrity", "数据库完整性与 WAL 检查", lambda db, _rem: sc_checks.check_resources_db_integrity(db)),
-            ("resources.backups", "备份快照清单检查", lambda _db, _rem: sc_checks.check_resources_backups()),
-        ]
+    steps = _selfcheck_steps(
+        include_drive_scan=include_drive_scan, include_api_smoke=include_api_smoke, include_static=include_static,
     )
-
     total = len(steps)
     results: list[dict[str, Any]] = []
     timed_out = False
@@ -232,7 +243,7 @@ def _execute_selfcheck(
                         "title": step_title,
                         "status": "skip",
                         "duration_ms": 0,
-                        "message": f"总耗时超过 {timeout_seconds:g}s 自动中断",
+                        "message": f"总耗时超过 {timeout_seconds:g} 秒，已自动停止",
                         "evidence": {"timeout_seconds": timeout_seconds},
                         "recommendation": "缩小自检范围（如关闭网盘实时扫描）后重试",
                         "priority": 2,
@@ -269,7 +280,7 @@ def _execute_selfcheck(
                         "title": step_title,
                         "status": "fail",
                         "duration_ms": int(rem * 1000),
-                        "message": f"检查项超时（总预算 {timeout_seconds:g}s 已耗尽）",
+                        "message": f"检查超时，已达到 {timeout_seconds:g} 秒的时限",
                         "evidence": {"timeout_seconds": timeout_seconds},
                         "recommendation": f"排查 {step_title} 阻塞原因或单独运行该项诊断",
                         "priority": 1,
@@ -278,7 +289,8 @@ def _execute_selfcheck(
             else:
                 results.append(res)
 
-            done_msg = f"[{idx}/{total}] 完成：{step_title}（{results[-1]['status']}）"
+            status_label = {"pass": "通过", "warn": "需关注", "fail": "失败", "skip": "已跳过"}
+            done_msg = f"[{idx}/{total}] {step_title}（{status_label.get(results[-1]['status'], '已完成')}）"
             ctx.update(
                 stage=step_name,
                 done=idx,
@@ -302,7 +314,7 @@ def _execute_selfcheck(
         else:
             final_status = "timeout" if timed_out else ("failed" if summary["fail"] > 0 else "completed")
             final_stage = "done"
-            final_msg = f"体检完成：PASS {summary['pass']} / WARN {summary['warn']} / FAIL {summary['fail']} / SKIP {summary['skip']}"
+            final_msg = f"体检完成，{summary['pass']} 项通过，{summary['warn']} 项需关注，{summary['fail']} 项失败，{summary['skip']} 项跳过"
         ctx.finish(
             status=final_status,
             stage=final_stage,

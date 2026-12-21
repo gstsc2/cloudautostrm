@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { playbackMessage } from '@/lib/playbackDiagnosis'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { copyToClipboard } from '@/lib/clipboard'
 import { AlertTriangle, Gauge, RefreshCw, Search } from 'lucide-vue-next'
@@ -207,7 +208,7 @@ onBeforeUnmount(() => {
               <td class="px-4 py-2.5">
                 <div class="font-medium text-foreground">{{ item.work_title }}</div>
                 <div v-if="item.last_error" class="truncate max-w-xs text-[10px] text-rose-500">
-                  {{ item.last_error }}
+                  {{ playbackMessage(item.last_error) }}
                 </div>
               </td>
               <td class="px-3 py-2.5 font-mono text-[11px]">

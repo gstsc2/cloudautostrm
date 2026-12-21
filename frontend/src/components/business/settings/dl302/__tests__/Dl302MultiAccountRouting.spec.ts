@@ -76,6 +76,7 @@ describe('v3.1.0 Multi-account offloading UI contracts', () => {
     try {
       const sfcPath = path.resolve(__dirname, '../../DriveBatchRoutingModal.vue')
       const Comp = loadSfc(sfcPath, {
+        './SubPlayerBindingHint.vue': StubBox,
         'vue-router': { useRouter: () => ({ push: vi.fn() }) },
         '@/components/ui/button': { Button: StubBox },
         '@/components/ui/input': { Input: StubBox },
@@ -86,6 +87,7 @@ describe('v3.1.0 Multi-account offloading UI contracts', () => {
           },
         }),
         '@/api/extensions': { batchDriveAccountAction: vi.fn() },
+        '@/api/dl302': { fetchRoutingWorkbench: async () => ({ routing_revision: 'hash-1', saved_revision: 1 }) },
         '@/composables/useToast': { toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() }, useToast: () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() } }) },
         '@/lib/driveAuth': { extractErrorMessage: (e: unknown, fallback: string) => String(e || fallback) },
       })
@@ -127,6 +129,7 @@ describe('v3.1.0 Multi-account offloading UI contracts', () => {
       '@/components/ui/setting-card': { SettingCard: StubBox },
       '@/components/ui/toggle-switch': { ToggleSwitch: StubBox },
       '@/components/business/playback/Dl2PlaybackProbeCard.vue': StubBox,
+      './Dl302BasicDeploymentCard.vue': StubBox,
       '@/composables/useDriveTopologyMode': {
         useDriveTopologyMode: () => ({
           isReady: realVue.ref(true),
@@ -237,26 +240,35 @@ describe('v3.1.0 Multi-account offloading UI contracts', () => {
     })
 
     const html = await renderToString(createSSRApp(Comp))
-    expect(html).toContain('主 / 子号分流策略与会话粘性粒度')
-    expect(html).toContain('按访问 IP 固定子号')
-    expect(html).toContain('按播放器设备固定子号')
-    expect(html).toContain('临时转存等待超时 (3–30 秒)')
+    expect(html).not.toContain('multi-drive-routing-card')
+    expect(html).not.toContain('主 / 子号分流策略与会话粘性粒度')
+    expect(html).not.toContain('去调整账号权重')
     expect(html).not.toContain('123 云盘播放传输策略')
     expect(html).not.toContain('自动均衡（历史兼容开关）')
-    expect(html).toContain('夸克主库')
-    expect(html).toContain('夸克播放子号1')
-    expect(html).toContain('仅存片禁播')
-    expect(html).toContain('JIT 命中 11')
-    expect(html).toContain('分享池 2')
+    const workbenchSrc = ['Dl302MultiAccountWorkbenchPanel.vue', 'Dl302WorkbenchRadarBanner.vue',
+      'Dl302WorkbenchPolicyStrip.vue', 'Dl302WorkbenchDriveCockpit.vue', 'useRoutingWorkbenchState.ts']
+      .map(file => fs.readFileSync(path.resolve(__dirname, '..', file), 'utf8')).join('\n')
+    expect(workbenchSrc).toContain('实时健康 / 延迟')
+    expect(workbenchSrc).toContain('workbench-multi-account-topology')
+    expect(workbenchSrc).toContain('routingStatsById')
+    expect(workbenchSrc).toContain('播放与风控概览')
+    expect(workbenchSrc).toContain('fetchPlaybackStats(24, 1)')
+    expect(workbenchSrc).toContain('fetchSeedingDashboard(24)')
+    expect(workbenchSrc).toContain('fetchEdgeFleetDashboard')
+    expect(workbenchSrc).not.toContain('<Dl302RoutingStatus')
+    expect(workbenchSrc).toMatch(/workbench-radar-banner[\s\S]*workbench-top-cockpit[\s\S]*workbench-save-bar[\s\S]*workbench-multi-account-topology/)
+    expect(workbenchSrc).not.toContain('xl:col-span-7')
   })
 
-  it('allows replica_quota_gb=0 (unlimited) and exposes one-click STRM orphan reconcile CTA in both modals', () => {
+  it('allows replica_quota_gb=0 (unlimited) and exposes one-click STRM orphan reconcile CTA in modals/workbench', () => {
     const batchSrc = fs.readFileSync(path.resolve(__dirname, '../../DriveBatchRoutingModal.vue'), 'utf8')
     const sheetSrc = fs.readFileSync(path.resolve(__dirname, '../../DriveAccountSheet.vue'), 'utf8')
+    const workbenchSrc = fs.readFileSync(path.resolve(__dirname, '../Dl302AccountTuningModal.vue'), 'utf8')
     expect(batchSrc).toContain('Math.max(0, Math.min(1000000')
     expect(batchSrc).toContain('前往孤儿 STRM 对账清理')
-    expect(sheetSrc).toContain('min="0"')
-    expect(sheetSrc).toContain('max="1000000"')
+    expect(workbenchSrc).toContain('replica_quota_gb')
+    expect(workbenchSrc).toContain('min="0"')
+    expect(workbenchSrc).toContain('max="1000000"')
     expect(sheetSrc).toContain('前往孤儿 STRM 对账清理')
     expect(sheetSrc).not.toContain('Number(state.replica_quota_gb) || 200')
   })

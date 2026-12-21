@@ -18,12 +18,14 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Iterable, Iterator
@@ -49,6 +51,84 @@ logger = logging.getLogger(__name__)
 from app.services.dl302_strm_parts.platform_migrate_parts.matching import (_BACKUP_META_MEMBER, _BACKUP_NAME_RE, _CacheMatchIndex, _MAX_PREVIEW_SAMPLES, _MAX_UNMATCHED_PREFIXES, _MAX_UNMATCHED_SAMPLES, _METADATA_IMAGE_EXTS, _METADATA_SUBTITLE_EXTS, _PreviewCancelledError, _SAMPLE_ALIGN_LIMIT, _facade, _join_root_rel, _norm_dir_key, _now_utc_z, _resolve_rel_to_strm_root, _validate_safe_mapped_rel)
 from app.services.dl302_strm_parts.platform_migrate_parts.scanning import (_SEASON_SUBDIR_RE, _TargetStrmSnapshot, _detect_best_strm_alignment, _extract_unmatched_prefix_bucket, _is_allowed_metadata_target_dir, _iter_disk_strm_files, _map_rel_path, _match_single_strm, _resolve_canonical_target_rel, _scan_target_strm_tree, posixpath_dirname)
 
+MAX_STRM_ZIP_ENTRIES = 10_000
+MAX_STRM_ZIP_BYTES = 64 << 20
+MAX_STRM_MEMBER_BYTES = 1 << 20
+
+
+def _strm_limits() -> dict[str, int]:
+    return dict(max_entries=MAX_STRM_ZIP_ENTRIES, max_bytes=MAX_STRM_ZIP_BYTES,
+                max_member_bytes=MAX_STRM_MEMBER_BYTES)
+
+
+def open_strm_backup(path: Path):
+    from app.core.archive_safety import bounded_zip
+
+    return bounded_zip(path, **_strm_limits())
+
+
+def _prepare_strm_backup(target: Path, files: list[tuple[Path, str]], *,
+                         includes_orphans: bool, create_backup: bool) -> str | None:
+    """Validate the entire plan before any rewrite or move. Never append after publication."""
+    from app.core.archive_safety import check_zip_budget, validate_member_path
+
+    meta = json.dumps(dict(created_at=_now_utc_z(), target_dir=target.as_posix(), file_count=len(files),
+                           includes_pruned_orphans=includes_orphans), ensure_ascii=False).encode("utf-8")
+    if len(files) + 1 > MAX_STRM_ZIP_ENTRIES:
+        raise ValueError("安全限制：归档成员数过多，请分批迁移")
+    sizes = [len(meta)]
+    for fp, rel in files:
+        validate_member_path(rel)
+        if fp.is_symlink() or not rel.lower().endswith(".strm"):
+            raise ValueError("STRM 备份文件无效")
+        sizes.append(fp.stat().st_size)
+    check_zip_budget(sizes, **_strm_limits())
+    if not create_backup:
+        return None
+
+    backup_dir = Path(settings.resolved_app_data_dir).resolve() / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)  # media-fs-perm: allowed-private-data
+    name = f"strm-platform-migrate-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:4]}.zip"
+    path = backup_dir / name
+    # Keep incomplete archives out of the rollback list. Reopen with the
+    # rollback reader to check the actual directory, names and sizes.
+    with tempfile.NamedTemporaryFile(dir=backup_dir, delete=False) as tmp:  # media-fs-perm: allowed-private-data
+        stage = Path(tmp.name)
+    try:
+        with zipfile.ZipFile(stage, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(_BACKUP_META_MEMBER, meta)
+            for (fp, rel), size in zip(files, sizes[1:]):
+                with fp.open("rb") as src:
+                    data = src.read(size + 1)
+                if len(data) != size:
+                    raise ValueError("备份期间 STRM 文件大小发生变化，请重试")
+                zf.writestr(rel, data)
+        with open_strm_backup(stage) as archive:
+            read_strm_meta(archive)
+        os.link(stage, path)
+    finally:
+        stage.unlink(missing_ok=True)
+    return name
+
+
+def read_strm_member(zf: zipfile.ZipFile, member: str) -> bytes:
+    info = zf.getinfo(member)
+    with zf.open(info) as stream:
+        data = stream.read(min(info.file_size, MAX_STRM_MEMBER_BYTES) + 1)
+    if len(data) != info.file_size or len(data) > MAX_STRM_MEMBER_BYTES:
+        raise ValueError("STRM 备份成员实际解压体积异常")
+    return data
+
+
+def read_strm_meta(zf: zipfile.ZipFile) -> dict[str, Any]:
+    if _BACKUP_META_MEMBER not in zf.namelist():
+        return {}
+    meta = json.loads(read_strm_member(zf, _BACKUP_META_MEMBER).decode("utf-8"))
+    if not isinstance(meta, dict):
+        raise ValueError("STRM 备份元数据格式无效")
+    return meta
+
+
 def list_platform_migrate_backups(limit: int = 8) -> list[dict[str, Any]]:
     """列出最近可一键回滚的跨平台 STRM 改写 ZIP 备份。"""
     backup_dir = Path(settings.resolved_app_data_dir).resolve() / "backups"
@@ -63,9 +143,8 @@ def list_platform_migrate_backups(limit: int = 8) -> list[dict[str, Any]]:
     for fp in files[: max(1, int(limit))]:
         meta: dict[str, Any] = {}
         try:
-            with zipfile.ZipFile(fp, "r") as zf:
-                if _BACKUP_META_MEMBER in zf.namelist():
-                    meta = json.loads(zf.read(_BACKUP_META_MEMBER).decode("utf-8"))
+            with open_strm_backup(fp) as zf:
+                meta = read_strm_meta(zf)
         except Exception as exc:
             logger.debug("read migrate backup meta skipped file=%s err=%s", fp.name, exc)
         st = fp.stat()
@@ -107,7 +186,7 @@ def _check_orphan_prune_guard(
         cfg = strm.load_effective_strm_config(db)
         enabled_accounts = list(
             db.scalars(
-                select(DriveAccount).where(DriveAccount.enabled.is_(True)).order_by(DriveAccount.id.asc())
+                select(DriveAccount).where(DriveAccount.enabled.is_(True), DriveAccount.drive_type.in_(strm._strm_active_drive_types(db))).order_by(DriveAccount.id.asc())
             ).all()
         )
         strm_accounts = [acc for acc in enabled_accounts if strm.account_supports_strm_302(acc)[0]]
@@ -247,35 +326,67 @@ def _estimate_orphan_empty_dirs(
             orphan_by_dir[pdir] += 1
     return sum(1 for d, ocnt in orphan_by_dir.items() if ocnt > 0 and ocnt >= total_by_dir.get(d, 0))
 
+
+def _strm_first_line(raw: bytes) -> str:
+    return raw.partition(b"\n")[0].partition(b"\r")[0].decode("utf-8", "replace").strip()
+
+
+@dataclass
+class _OrphanPlan:
+    alignment: tuple[str, str, str] = ("", "", "rel")
+    digests: dict[str, bytes] = field(default_factory=dict)
+    nfo_digests: dict[str, bytes] = field(default_factory=dict)
+
+    def record(self, fp: Path, rel: str, digest: bytes) -> None:
+        self.digests[rel] = digest
+        nfo = fp.with_suffix(".nfo")
+        try:
+            if not nfo.is_symlink() and nfo.is_file():
+                with nfo.open("rb") as fh:
+                    self.nfo_digests[rel] = hashlib.file_digest(fh, "sha256").digest()
+        except OSError as exc:
+            logger.debug("Cannot fingerprint companion NFO %s: %s", nfo, exc)
+
+    def verify_strm(self, fp: Path, rel: str, still_unmatched: Callable[[str, str], bool]) -> bool:
+        with fp.open("rb") as fh:
+            raw = fh.read(MAX_STRM_MEMBER_BYTES + 1)
+        return (len(raw) <= MAX_STRM_MEMBER_BYTES and hashlib.sha256(raw).digest() == self.digests.get(rel)
+                and still_unmatched(rel, _strm_first_line(raw)))
+
+
 def _find_orphan_strm_targets(
     target_path: Path,
     *,
     cache_idx: _CacheMatchIndex,
     explicit_strip: str | None = None,
     explicit_prepend: str | None = None,
+    plan: _OrphanPlan | None = None,
 ) -> tuple[list[tuple[Path, str]], int, list[str]]:
     """基于本地目录缓存识别目标目录中网盘已不存在的孤儿 .strm（严格排除歧义项，仅纳入确切 unmatched）。"""
-    disk_entries: list[tuple[Path, str, str]] = []
+    disk_entries: list[tuple[Path, str, str, bytes]] = []
     for fp, rel in _iter_disk_strm_files(target_path):
         try:
-            with open(fp, "r", encoding="utf-8", errors="replace") as fh:
-                first_line = fh.readline().rstrip("\r\n").strip()
+            with fp.open("rb") as fh:
+                raw = fh.read(MAX_STRM_MEMBER_BYTES + 1) if plan else fh.readline()
+            first_line = _strm_first_line(raw)
         except OSError as exc:
             logger.debug("read strm for orphan check skipped path=%s err=%s", fp, exc)
-            first_line = ""
-        disk_entries.append((fp, rel, first_line))
+            continue
+        disk_entries.append((fp, rel, first_line, hashlib.sha256(raw).digest() if plan else b""))
     if not disk_entries:
         return [], 0, []
 
-    sample_rels = [rel for _, rel, _ in disk_entries[:_SAMPLE_ALIGN_LIMIT]]
+    sample_rels = [rel for _, rel, _, _ in disk_entries[:_SAMPLE_ALIGN_LIMIT]]
     best_strip, best_prepend, align_field = _detect_best_strm_alignment(
         sample_rels,
         cache_idx,
         explicit_strip=explicit_strip,
         explicit_prepend=explicit_prepend,
     )
+    if plan:
+        plan.alignment = best_strip, best_prepend, align_field
     orphans: list[tuple[Path, str]] = []
-    for fp, rel, first_line in disk_entries:
+    for fp, rel, first_line, digest in disk_entries:
         strategy, ref = _match_single_strm(
             rel,
             first_line,
@@ -285,9 +396,11 @@ def _find_orphan_strm_targets(
             align_field=align_field,
         )
         if ref is None and strategy == "unmatched":
+            if plan:
+                plan.record(fp, rel, digest)
             orphans.append((fp, rel))
     orphan_rel_set = {rel for _, rel in orphans}
-    empty_dirs_cnt = _estimate_orphan_empty_dirs([rel for _, rel, _ in disk_entries], orphan_rel_set)
+    empty_dirs_cnt = _estimate_orphan_empty_dirs([rel for _, rel, _, _ in disk_entries], orphan_rel_set)
     return orphans, empty_dirs_cnt, [rel for _, rel in orphans[:15]]
 
 def _prune_orphan_strms_with_backup(
@@ -296,6 +409,8 @@ def _prune_orphan_strms_with_backup(
     *,
     eff_strm_root: Path,
     eff_mode: str,
+    plan: _OrphanPlan,
+    still_unmatched: Callable[[str, str], bool],
     existing_backup_filename: str | None = None,
     create_backup: bool = True,
     trigger: str = "platform_migrate",
@@ -306,32 +421,15 @@ def _prune_orphan_strms_with_backup(
         return {"pruned_orphans": 0, "pruned_sidecars": 0, "removed_dirs": [], "backup_filename": existing_backup_filename}
 
     backup_filename = existing_backup_filename
-    if create_backup:
-        backup_dir = Path(settings.resolved_app_data_dir).resolve() / "backups"
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        if backup_filename and (backup_dir / backup_filename).is_file():
-            zip_path = backup_dir / backup_filename
-            with zipfile.ZipFile(zip_path, "a", compression=zipfile.ZIP_DEFLATED) as zf:
-                existing_names = set(zf.namelist())
-                for fp, rel in orphan_files:
-                    if rel not in existing_names and fp.is_file():
-                        zf.write(fp, arcname=rel)
-        else:
-            ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-            short_hex = uuid.uuid4().hex[:4]
-            backup_filename = f"strm-platform-migrate-{ts}-{short_hex}.zip"
-            zip_path = backup_dir / backup_filename
-            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                meta = {
-                    "created_at": _now_utc_z(),
-                    "target_dir": target_path.as_posix(),
-                    "file_count": len(orphan_files),
-                    "includes_pruned_orphans": True,
-                }
-                zf.writestr(_BACKUP_META_MEMBER, json.dumps(meta, ensure_ascii=False))
-                for fp, rel in orphan_files:
-                    if fp.is_file():
-                        zf.write(fp, arcname=rel)
+    if not backup_filename:
+        backup_filename = _prepare_strm_backup(
+            target_path, orphan_files, includes_orphans=True, create_backup=create_backup,
+        )
+    elif create_backup:
+        with open_strm_backup(Path(settings.resolved_app_data_dir) / "backups" / backup_filename) as zf:
+            names = set(zf.namelist())
+            if any(rel not in names for _, rel in orphan_files):
+                raise ValueError("孤儿 STRM 未包含在迁移备份中，已停止清理")
 
     # M-21: 将孤儿 .strm 与同目录伴随 NFO/海报/字幕一并安全移入 .trash/（可恢复，杜绝未进 ZIP 备份的 sidecar 被永久 unlink）
     from app.services.dl302_strm_parts.incremental_ops import _INCREMENTAL_MANIFEST_LOCK
@@ -344,7 +442,7 @@ def _prune_orphan_strms_with_backup(
     trash_ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     trash_base = (resolved_target / ".trash" / f"platform-migrate-{trash_ts}").resolve()
 
-    def _move_to_trash(src_file: Path) -> bool:
+    def _move_to_trash(src_file: Path, rel: str, strm_path: Path) -> bool:
         try:
             if src_file.is_symlink() or not src_file.is_file():
                 return False
@@ -357,7 +455,22 @@ def _prune_orphan_strms_with_backup(
                 return False
             from app.core.path_utils import ensure_world_readable_dir
 
+            before = src_file.stat()
+            if src_file == strm_path:
+                if not plan.verify_strm(src_file, rel, still_unmatched):
+                    return False
+            elif src_file.suffix.lower() == ".nfo":
+                with src_file.open("rb") as fh:
+                    if hashlib.file_digest(fh, "sha256").digest() != plan.nfo_digests.get(rel):
+                        return False
             ensure_world_readable_dir(dst_item.parent)
+            # Do not move a replacement or take a companion from a recreated STRM.
+            after = src_file.lstat()
+            if (not os.path.samestat(before, after) or before.st_size != after.st_size
+                    or before.st_mtime_ns != after.st_mtime_ns):
+                return False
+            if src_file != strm_path and (strm_path.exists() or strm_path.is_symlink()):
+                return False
             shutil.move(str(src_res), str(dst_item))
             return True
         except OSError as mv_exc:
@@ -373,7 +486,7 @@ def _prune_orphan_strms_with_backup(
             continue
         stem = fp_res.stem
         parent_dir = fp_res.parent
-        if not _move_to_trash(fp_res):
+        if not _move_to_trash(fp_res, rel, fp_res):
             continue
         pruned_orphans += 1
         removed_rels.append(rel)
@@ -402,24 +515,13 @@ def _prune_orphan_strms_with_backup(
                             )
                         )
                     )
-                    if is_same_stem and _move_to_trash(sib):
+                    if is_same_stem and _move_to_trash(sib, rel, fp_res):
                         pruned_sidecars += 1
             except OSError as sib_exc:
                 logger.debug("移入同名伴随文件跳过 dir=%s err=%s", parent_dir, sib_exc)
-        # 若父目录内已无 .strm 与子目录、仅剩孤立 sidecar，一并移入 .trash/ 再回收空目录
-        cur_dir = parent_dir
-        while cur_dir != resolved_target and cur_dir.exists() and is_path_within(cur_dir, resolved_target, strict_child=True):
-            try:
-                children = list(cur_dir.iterdir())
-                if children and all(strm._is_orphan_strm_sidecar_file(ch) for ch in children):
-                    for ch in children:
-                        if _move_to_trash(ch):
-                            pruned_sidecars += 1
-                cur_dir.rmdir()
-            except OSError as rmdir_exc:
-                logger.debug("清理迁移孤儿空目录跳过 dir=%s err=%s", cur_dir, rmdir_exc)
-                break
-            cur_dir = cur_dir.parent
+    from app.services.dl302_strm_parts.orphan_cleanup import clean_parents
+
+    clean_parents((resolved_target / d for d in removed_dirs), resolved_target)
 
     rel_prefix = _resolve_rel_to_strm_root(target_path, eff_strm_root)
     if pruned_orphans > 0 and rel_prefix is not None:

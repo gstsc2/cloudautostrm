@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -57,6 +57,7 @@ class UserUiPreferencesOut(BaseModel):
     notify_banner_dismissed: bool = False
     dl302_scene_guide_collapsed: bool = False
     drive_view_mode: str = Field(default="cards", max_length=32)
+    drama_savepath_mode: Literal["transfer", "library"] | None = Field(default=None)
     task_view_prefs: dict[str, Any] = Field(default_factory=dict)
     organize_view_prefs: dict[str, Any] = Field(default_factory=dict)
 
@@ -71,5 +72,6 @@ class UserUiPreferencesPatchIn(BaseModel):
     notify_banner_dismissed: bool | None = None
     dl302_scene_guide_collapsed: bool | None = None
     drive_view_mode: str | None = Field(default=None, max_length=32)
+    drama_savepath_mode: Literal["transfer", "library"] | None = Field(default=None)
     task_view_prefs: dict[str, Any] | None = None
     organize_view_prefs: dict[str, Any] | None = None

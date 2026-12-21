@@ -21,7 +21,7 @@ export interface ThoroughDeleteTarget {
   kind: 'records' | 'files'
   record_ids?: string[]
   source_key?: string
-  files?: Array<{ path: string; name?: string; fid?: string; is_dir?: boolean }>
+  files?: Array<{ path: string; name?: string; fid?: string; is_dir?: boolean; size?: number; updated_at?: string | null }>
   title?: string
 }
 
@@ -43,12 +43,17 @@ const confirmNonEmptyDir = ref(false)
 const allowPermanentDelete = ref(false)
 const loadingPreview = ref(false)
 const executing = ref(false)
-const preview = ref<ThoroughDeletePreviewResult | null>(null)
+type DeletePreview = ThoroughDeletePreviewResult & { eligible_record_ids?: string[]; preview_token?: string; truncated?: boolean }
+const preview = ref<DeletePreview | null>(null)
 
 let previewReqSeq = 0
 let previewController: AbortController | null = null
 
 const isFilesMode = computed(() => props.target?.kind === 'files')
+const requestKey = computed(() => JSON.stringify([props.open, props.target, mode.value]))
+let previewKey = ''
+const noMedia = computed(() => !isFilesMode.value && isDestructiveMediaMode.value &&
+  preview.value && preview.value.local_file_count + preview.value.cloud_file_count === 0)
 const isDestructiveMediaMode = computed(() => mode.value !== 'record_only')
 
 const isBlockedByProtection = computed(() => isDestructiveMediaMode.value && Boolean(preview.value?.blocked_by_protection))
@@ -59,6 +64,9 @@ const showsSoftDeleteHint = computed(() => isDestructiveMediaMode.value && Boole
 
 const submitDisabled = computed(() => {
   if (executing.value || loadingPreview.value || !preview.value) return true
+  if (previewKey !== requestKey.value || preview.value.mode !== mode.value || noMedia.value) return true
+  if (!isFilesMode.value && !preview.value.eligible_record_ids?.length) return true
+  if (isDestructiveMediaMode.value && (!preview.value.preview_token || preview.value.truncated)) return true
   if (isBlockedByProtection.value || isExceedsBatchLimit.value) return true
   if (needsNonEmptyDirConfirm.value && !confirmNonEmptyDir.value) return true
   if (needsPermanentConfirm.value && !allowPermanentDelete.value) return true
@@ -83,22 +91,22 @@ const modeOptions = computed(() =>
     ? [
         {
           value: 'record_only' as ThoroughDeleteMode,
-          title: '仅清过期目录缓存（安全）',
-          desc: '不删实际文件，仅移除本地目录缓存中的残留幽灵项。',
+          title: '只清理过期的目录缓存',
+          desc: '保留实际文件，只移除目录里已经失效的条目。',
           tone: 'neutral',
           icon: FileX2,
         },
         {
           value: 'record_and_media' as ThoroughDeleteMode,
-          title: '删云盘/本地媒体文件 + 清缓存',
-          desc: '将所选文件移入网盘回收站（或删本地文件），同步清理对应 STRM 与目录缓存。',
+          title: '删除网盘或本地文件并清理缓存',
+          desc: '删除所选文件，并清理对应的播放链接和目录缓存。',
           tone: 'amber',
           icon: Trash2,
         },
         {
           value: 'thorough' as ThoroughDeleteMode,
-          title: '彻底清理防复活（媒体 + STRM/NFO + 暂停追剧）',
-          desc: '连根清理媒体文件与本地 .strm/.nfo，并可同步暂停关联追剧任务防止自动重拉。',
+          title: '删除文件并清理已核实的播放链接',
+          desc: '还可以暂停关联的追剧任务，避免再次自动转存。',
           tone: 'red',
           icon: Flame,
         },
@@ -106,22 +114,22 @@ const modeOptions = computed(() =>
     : [
         {
           value: 'record_only' as ThoroughDeleteMode,
-          title: '① 仅删整理记录（默认最安全）',
-          desc: '只从整理历史列表中移除记录，不碰任何云盘/本地媒体文件与 STRM。',
+          title: '只删记录',
+          desc: '保留所有本地正片、网盘文件和播放链接。',
           tone: 'neutral',
           icon: FileX2,
         },
         {
           value: 'record_and_media' as ThoroughDeleteMode,
-          title: '② 删记录 + 网盘/本地媒体文件',
-          desc: '移除记录并把对应云盘文件移入回收站（或删本地文件），同步清理 STRM 与目录缓存。',
+          title: '删除记录和对应的正片',
+          desc: '仅删除下方核对成功的文件和对应记录。本地文件删除后无法恢复。',
           tone: 'amber',
           icon: Trash2,
         },
         {
           value: 'thorough' as ThoroughDeleteMode,
-          title: '③ 彻底清理防复活（连根清除 + 暂停关联追剧）',
-          desc: '同步清除记录、云盘/本地媒体文件、本地 .strm/.nfo，并可暂停关联追剧任务防复活。',
+          title: '同时清理已核实的播放链接',
+          desc: '删除核对成功的文件、对应记录和播放链接，还可以暂停关联的追剧任务。',
           tone: 'red',
           icon: Flame,
         },
@@ -138,6 +146,8 @@ function abortPendingPreview() {
 async function loadPreview() {
   if (!props.open || !props.target) return
   abortPendingPreview()
+  preview.value = null
+  const key = requestKey.value
   const seq = ++previewReqSeq
   const ctrl = new AbortController()
   previewController = ctrl
@@ -155,7 +165,9 @@ async function loadPreview() {
             { source_key: props.target.source_key || '', items: props.target.files || [], mode: mode.value },
             ctrl.signal,
           )
-    if (seq !== previewReqSeq) return
+    if (seq !== previewReqSeq || key !== requestKey.value || ctrl.signal.aborted) return
+    if (data.mode !== mode.value) throw new Error('删除方式已变化，请重新预览')
+    previewKey = key
     preview.value = data
   } catch (err: unknown) {
     if (seq !== previewReqSeq || ctrl.signal.aborted) return
@@ -175,6 +187,8 @@ watch(
   ([isOpen]) => {
     if (!isOpen || !props.target) {
       abortPendingPreview()
+      preview.value = null
+      ++previewReqSeq
       return
     }
     mode.value = props.target.kind === 'files' ? 'record_and_media' : 'record_only'
@@ -184,7 +198,7 @@ watch(
     preview.value = null
     void loadPreview()
   },
-  { immediate: true },
+  { immediate: true, deep: true },
 )
 
 watch(mode, () => {
@@ -199,19 +213,22 @@ async function handleExecute() {
   if (!props.target || submitDisabled.value) return
   executing.value = true
   try {
+    const binding = { preview_token: preview.value?.preview_token, truncated: Boolean(preview.value?.truncated) }
     const res =
       props.target.kind === 'records'
         ? await executeRecordDelete({
-            record_ids: props.target.record_ids || [],
+            ...binding,
+            record_ids: preview.value?.eligible_record_ids || [],
             mode: mode.value,
-            pause_related_tasks: pauseRelatedTasks.value,
+            pause_related_tasks: pauseRelatedTasks.value && Boolean(preview.value?.related_tasks.length),
             allow_permanent_delete: allowPermanentDelete.value,
           })
         : await executeStorageDelete({
+            ...binding,
             source_key: props.target.source_key || '',
             items: props.target.files || [],
             mode: mode.value,
-            pause_related_tasks: pauseRelatedTasks.value,
+            pause_related_tasks: pauseRelatedTasks.value && Boolean(preview.value?.related_tasks.length),
             allow_permanent_delete: allowPermanentDelete.value,
           })
 
@@ -232,6 +249,7 @@ async function handleExecute() {
     emit('update:open', false)
   } catch (err) {
     toast.error(extractErrorMessage(err, '执行清理失败'))
+    if (props.open) void loadPreview()
   } finally {
     executing.value = false
   }
@@ -256,7 +274,7 @@ function close() {
           <div class="flex items-center gap-2">
             <ShieldAlert class="h-4 w-4 text-rose-500" />
             <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">
-              选择清理档位{{ target.title ? ` · ${target.title}` : '' }}
+              确认删除范围{{ target.title ? ` · ${target.title}` : '' }}
             </h3>
           </div>
           <button
@@ -269,12 +287,15 @@ function close() {
         </div>
 
         <div class="max-h-[70dvh] overflow-y-auto p-5 space-y-3.5">
-          <!-- 三档单选卡片 -->
+          <p v-if="!isFilesMode" class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+            跳过、失败、待确认的记录，以及无法确认由本次整理写入的文件，只能选择“只删记录”清理。原有本地正片不会被删除。
+          </p>
           <div class="space-y-2">
             <button
               v-for="opt in modeOptions"
               :key="opt.value"
               type="button"
+              :disabled="executing"
               class="flex w-full items-start gap-3 rounded-xl border p-3 text-left transition cursor-pointer"
               :class="
                 mode === opt.value
@@ -305,6 +326,9 @@ function close() {
               <span class="font-semibold text-[hsl(var(--foreground))]">影响范围预览</span>
               <Loader2 v-if="loadingPreview" class="h-3.5 w-3.5 animate-spin text-[hsl(var(--primary))]" />
             </div>
+            <button v-if="!preview && !loadingPreview" type="button" class="underline" @click="loadPreview">
+              还没有可用的预览，点击重试
+            </button>
             <template v-if="preview">
               <div class="grid grid-cols-2 gap-2 sm:grid-cols-4 text-[11px]">
                 <div class="rounded-lg bg-[hsl(var(--card))] p-2">
@@ -312,20 +336,30 @@ function close() {
                   <div class="mt-0.5 font-semibold">{{ preview.record_count }}</div>
                 </div>
                 <div class="rounded-lg bg-[hsl(var(--card))] p-2">
-                  <div class="text-[hsl(var(--muted-foreground))]">云盘媒体</div>
+                  <div class="text-[hsl(var(--muted-foreground))]">将删网盘文件</div>
                   <div class="mt-0.5 font-semibold">{{ mode === 'record_only' ? 0 : preview.cloud_file_count }}</div>
                 </div>
                 <div class="rounded-lg bg-[hsl(var(--card))] p-2">
-                  <div class="text-[hsl(var(--muted-foreground))]">本地媒体</div>
+                  <div class="text-[hsl(var(--muted-foreground))]">将删本地正片</div>
                   <div class="mt-0.5 font-semibold">{{ mode === 'record_only' ? 0 : preview.local_file_count }}</div>
                 </div>
                 <div class="rounded-lg bg-[hsl(var(--card))] p-2">
-                  <div class="text-[hsl(var(--muted-foreground))]">本地 STRM</div>
+                  <div class="text-[hsl(var(--muted-foreground))]">将删播放链接</div>
                   <div class="mt-0.5 font-semibold">{{ mode === 'record_only' ? 0 : preview.strm_file_count }}</div>
                 </div>
               </div>
-
-              <!-- 递归目录影响统计 -->
+              <div v-if="!isFilesMode && isDestructiveMediaMode && preview.local_files.length" class="space-y-1">
+                <strong>将删除以下本地正片，执行前会再次核对</strong>
+                <ul class="max-h-32 overflow-y-auto break-all">
+                  <li v-for="path in preview.local_files" :key="path">{{ path }}</li>
+                </ul>
+              </div>
+              <div v-if="!isFilesMode && isDestructiveMediaMode && preview.cloud_files.length" class="space-y-1">
+                <strong>将删除以下网盘文件</strong>
+                <ul class="max-h-32 overflow-y-auto break-all">
+                  <li v-for="file in preview.cloud_files" :key="file.account_name + file.fid">{{ file.account_name }} · {{ file.path }}</li>
+                </ul>
+              </div>
               <div
                 v-if="isDestructiveMediaMode && ((preview.dir_count || 0) > 0 || (preview.recursive_total_bytes || 0) > 0)"
                 class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[hsl(var(--card))] px-2.5 py-2 text-[11px] text-[hsl(var(--muted-foreground))]"
@@ -347,15 +381,18 @@ function close() {
               >
                 <div class="flex items-center gap-1.5 font-semibold">
                   <ShieldAlert class="h-4 w-4 shrink-0" />
-                  <span>安全拦截：选中项命中受保护目录或其上级目录，禁止执行删除</span>
+                  <span>选中了受保护的目录或它的上级目录，无法删除</span>
                 </div>
                 <ul class="list-disc pl-5 space-y-0.5 text-[11px]">
                   <li v-for="(c, idx) in preview.protected_conflicts || []" :key="idx">
-                    {{ c.path }} → 受保护根「{{ c.protected_root }}」（{{ c.reason }}）
+                    {{ c.path }} 属于受保护目录“{{ c.protected_root }}”（{{ c.reason }}）
                   </li>
                 </ul>
               </div>
 
+              <p v-if="isDestructiveMediaMode && preview.truncated" role="alert" class="text-sm text-rose-600">
+                预览已截断，文件超过 5,000 个。请缩小范围后重新预览。
+              </p>
               <!-- 超过单批上限阻断 -->
               <div
                 v-if="isExceedsBatchLimit"
@@ -373,7 +410,7 @@ function close() {
                 class="flex items-start gap-2 rounded-lg border border-sky-500/35 bg-sky-500/10 p-2.5 text-[11.5px] text-sky-700 dark:text-sky-300"
               >
                 <Info class="mt-0.5 h-4 w-4 shrink-0" />
-                <span>将移入云盘 /_回收 目录保留 30 天（可随时在回收站一键还原），不会直接不可恢复物理删除。</span>
+                <span>文件会移入网盘的 /_回收 目录，保留 30 天，期间可以还原。</span>
               </div>
 
               <!-- 含非空文件夹二次确认 -->
@@ -386,12 +423,12 @@ function close() {
                   <input v-model="confirmNonEmptyDir" type="checkbox" class="mt-0.5 h-3.5 w-3.5 accent-amber-500" />
                   <span class="flex items-center gap-1 text-[11.5px] font-medium text-amber-800 dark:text-amber-300">
                     <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
-                    我已核对文件夹内共 {{ preview.recursive_file_count || 0 }} 个文件（{{ formatBytes(preview.recursive_total_bytes) }}），确认递归删除
+                    我已核对文件夹内的 {{ preview.recursive_file_count || 0 }} 个文件（{{ formatBytes(preview.recursive_total_bytes) }}），确认全部删除
                   </span>
                 </label>
               </div>
 
-              <!-- 无回收站网盘（迅雷/光鸭）不可恢复物理删除确认 -->
+              <!-- 无回收站的网盘需再次确认 -->
               <div
                 v-if="needsPermanentConfirm && !isBlockedByProtection && !isExceedsBatchLimit"
                 data-testid="delete-permanent-confirm"
@@ -400,7 +437,7 @@ function close() {
                 <label class="flex items-start gap-2 cursor-pointer">
                   <input v-model="allowPermanentDelete" type="checkbox" class="mt-0.5 h-3.5 w-3.5 accent-rose-600" />
                   <span class="text-[11.5px] font-semibold text-rose-700 dark:text-rose-300">
-                    我已明确知悉：所选网盘不支持安全回收站，本次操作将直接物理彻底删除且无法恢复
+                    所选网盘没有回收站，我确认删除这些文件，删除后无法恢复
                   </span>
                 </label>
               </div>
@@ -409,7 +446,7 @@ function close() {
                 <label class="flex items-start gap-2 cursor-pointer">
                   <input v-model="pauseRelatedTasks" type="checkbox" class="mt-0.5 h-3.5 w-3.5 accent-rose-500" />
                   <span class="text-[11.5px] font-medium text-rose-700 dark:text-rose-300">
-                    同时自动暂停关联的 {{ preview.related_tasks.length }} 个追剧任务（防止下次定时巡检重新转存复活）
+                    同时暂停关联的 {{ preview.related_tasks.length }} 个追剧任务，避免再次转存
                   </span>
                 </label>
                 <div class="flex flex-wrap gap-1 pl-5">
@@ -441,7 +478,7 @@ function close() {
             @click="handleExecute"
           >
             <Loader2 v-if="executing" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
-            {{ mode === 'thorough' ? '确认彻底清理' : mode === 'record_and_media' ? '确认删除媒体' : '确认清理' }}
+            {{ noMedia ? '没有可删除的文件' : mode === 'record_only' ? (isFilesMode ? '确认清理缓存' : '确认只删记录') : '确认删除所列文件' }}
           </Button>
         </div>
       </template>

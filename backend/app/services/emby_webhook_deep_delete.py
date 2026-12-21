@@ -14,26 +14,27 @@ from collections import deque
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
+import stat
 import threading
 import time
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.core.net_safety import is_path_within
-from app.core.path_utils import escape_like as _escape_like
-from app.core.playback_contract import (
-    _STRM_DL_RE,
-    normalize_dl2_path,
-    resolve_dl2_drive_key,
-    verify_dl2_anchor,
+from app.core.playback_contract import _STRM_DL_RE, resolve_dl2_drive_key
+from app.services.coordinate_broker import (
+    CoordState, StrmAnchor, _map_local_strm_path, _norm_slash, cloud_to_strm_candidates,
+    read_strm_anchor, resolve_cloud_full_path_from_cache, resolve_cloud_target, safe_reason,
+    verify_and_extract_dl2_anchor,
 )
 from app.db.session import session_scope
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.monitor_file_record import MonitorFileRecord
+from app.models.monitor_source import MonitorSource
+from app.services.dl302_strm_parts.manifest_paths import effective_manifest_rel_path
 from app.models.strm_manifest_entry import StrmManifestEntry
 from app.models.strm_scrape import StrmScrapeItem
 from app.services import core_client, drive_trash, operation_logs, playback_sync
@@ -55,10 +56,10 @@ _RECENT_EVENTS: deque[dict[str, Any]] = deque(maxlen=20)
 def record_webhook_event(*, event: str, action: str, detail: str, work_path: str = "") -> dict[str, Any]:
     entry = {
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-        "event": str(event or ""),
-        "action": str(action or ""),
-        "detail": str(detail or "")[:300],
-        "work_path": str(work_path or ""),
+        "event": safe_reason(event),
+        "action": safe_reason(action),
+        "detail": safe_reason(detail, 300),
+        "work_path": safe_reason(work_path),
     }
     with _RECENT_EVENTS_LOCK:
         _RECENT_EVENTS.appendleft(entry)
@@ -93,13 +94,6 @@ def try_acquire_delete_debounce(key: str, window_seconds: int) -> bool:
                 if ts < cutoff:
                     _RECENT_DELETED.pop(k, None)
     return True
-
-
-def _norm_slash(raw: str) -> str:
-    text = str(raw or "").strip().replace("\\", "/")
-    while "//" in text:
-        text = text.replace("//", "/")
-    return text
 
 
 def resolve_emby_webhook_strm_root(db: Session | None) -> Path | None:
@@ -209,170 +203,15 @@ def parse_deep_delete_targets(payload: dict[str, Any]) -> list[str]:
     return targets
 
 
-def verify_and_extract_dl2_anchor(url: str, *, url_token: str | None) -> dict[str, Any] | None:
-    """从 `/dl2/` 或 `/dl/` URL 解析并恒定时间校验 7 元 HMAC 锚点；篡改或缺失一律 Fail-Closed 返回 None。"""
-    raw = str(url or "").strip()
-    if not raw:
-        return None
-    m = _STRM_DL_RE.search(raw)
-    if not m:
-        return None
-    drive_key = resolve_dl2_drive_key(m.group(1))
-    encoded_path = m.group(2)
-    clean_path = normalize_dl2_path(unquote(encoded_path), decode=False)
-    if not drive_key or not clean_path:
-        return None
-
-    parsed = urlparse(raw)
-    qs = parse_qs(parsed.query or "", keep_blank_values=False)
-
-    def _q(name: str) -> str | None:
-        vals = qs.get(name)
-        return str(vals[0]).strip() if vals else None
-
-    vfid, vpc, vaid, vsz, verified_ok = verify_dl2_anchor(
-        drive_key=drive_key,
-        clean_path=clean_path,
-        fid=_q("fid"),
-        pick_code=_q("pc"),
-        account_id=_q("aid"),  # type: ignore[arg-type]
-        file_size=_q("sz"),  # type: ignore[arg-type]
-        sig=_q("sig"),
-        url_token=url_token,
-    )
-    if not verified_ok or not vfid or not vaid:
-        return None
-    return {
-        "drive_key": drive_key,
-        "clean_path": clean_path,
-        "fid": vfid,
-        "pick_code": vpc,
-        "account_id": int(vaid),
-        "file_size": int(vsz),
-    }
-
-
-def _path_suffix_matches(full_path: str, clean_path: str) -> bool:
-    fp = "/" + _norm_slash(full_path).strip("/")
-    cp = "/" + _norm_slash(clean_path).strip("/")
-    return fp == cp or fp.endswith(cp)
-
-
-def resolve_cloud_full_path_from_cache(
-    db: Session,
-    *,
-    account_id: int,
-    fid: str,
-    clean_path: str,
-) -> tuple[str, str, str] | None:
-    """按 `(account_id, fid)` 反查 `DriveAccountLsdirCache.full_path` 并校验非目录与后缀一致（未命中 Fail-Closed）。"""
-    row = db.execute(
-        select(DriveAccountLsdirCache).where(
-            DriveAccountLsdirCache.account_id == int(account_id),
-            DriveAccountLsdirCache.fid == str(fid),
-            DriveAccountLsdirCache.is_dir.is_(False),
-        )
-    ).scalars().first()
-    if row is None or not row.full_path:
-        return None
-    if not _path_suffix_matches(str(row.full_path), clean_path):
-        return None
-    acc = db.get(DriveAccount, int(account_id))
-    if acc is None:
-        return None
-    return str(row.full_path), str(acc.name or ""), str(acc.drive_type or "")
-
-
-def _map_local_strm_path(raw_path: str, *, strm_root: Path, path_mappings: list[dict[str, Any]]) -> Path | None:
-    resolved_root = strm_root.resolve()
-    norm_raw = _norm_slash(raw_path)
-    if not norm_raw:
-        return None
-    for m in path_mappings or ():
-        if not isinstance(m, dict):
-            continue
-        emby_pre = _norm_slash(str(m.get("emby_prefix") or "")).rstrip("/")
-        local_pre = _norm_slash(str(m.get("local_prefix") or "")).rstrip("/")
-        if emby_pre and local_pre and (norm_raw == emby_pre or norm_raw.startswith(emby_pre + "/")):
-            tail = norm_raw[len(emby_pre) :].lstrip("/")
-            cand = (Path(local_pre) / tail).resolve()
-            if is_path_within(cand, resolved_root, strict_child=True):
-                return cand
-    try:
-        cand = Path(raw_path).resolve()
-        if is_path_within(cand, resolved_root, strict_child=True):
-            return cand
-    except OSError as exc:
-        logger.debug("emby_webhook map local strm path skipped raw=%s err=%s", raw_path, exc)
-        return None
-    return None
-
-
-def _resolve_target_via_db_manifest(
-    db: Session,
-    *,
-    rel_strm_path: str,
-    strm_root: Path,
-    strm_mode: str,
-) -> dict[str, Any] | None:
-    """神医已先删本地 `.strm` 时，通过 `StrmManifestEntry` + `DriveAccountLsdirCache` 唯一匹配反查（>1 条歧义跳过）。"""
-    rel_norm = _norm_slash(rel_strm_path).lstrip("/")
-    if not rel_norm.lower().endswith(".strm"):
-        return None
-    root_key = mstore.compute_strm_root_key(strm_root)
-    rhash = mstore.compute_rel_path_hash(rel_norm)
-    entry = db.execute(
-        select(StrmManifestEntry).where(
-            StrmManifestEntry.root_key == root_key,
-            StrmManifestEntry.mode == str(strm_mode or "independent").strip().lower(),
-            StrmManifestEntry.rel_path_hash == rhash,
-        )
-    ).scalars().first()
-    if entry is None:
-        return None
-
-    rel_stem = "/" + rel_norm[:-5].lstrip("/")
-    esc = _escape_like(rel_stem)
-    rows = (
-        db.execute(
-            select(DriveAccountLsdirCache)
-            .where(
-                DriveAccountLsdirCache.is_dir.is_(False),
-                DriveAccountLsdirCache.full_path.like(f"%{esc}.%", escape="\\"),
-            )
-            .limit(10)
-        )
-        .scalars()
-        .all()
-    )
-    matched = [r for r in rows if Path(str(r.full_path or "")).with_suffix("").as_posix().lower().endswith(rel_stem.lower())]
-    if len(matched) != 1:
-        return {"ambiguous": len(matched) > 1, "rel_strm": rel_norm}
-    row = matched[0]
-    acc = db.get(DriveAccount, int(row.account_id))
-    if acc is None:
-        return None
-    return {
-        "account_id": int(row.account_id),
-        "account_name": str(acc.name or ""),
-        "drive_type": str(acc.drive_type or ""),
-        "drive_key": resolve_dl2_drive_key(str(acc.drive_type or "")),
-        "fid": str(row.fid or ""),
-        "cloud_full_path": str(row.full_path),
-        "clean_path": str(row.full_path).lstrip("/"),
-        "rel_strm": rel_norm,
-    }
-
-
 def _cleanup_local_strm_and_empty_parents(strm_path: Path | None, *, strm_root: Path) -> int:
     """O(1) 清理单个 `.strm` + 同 stem 侧车并向上清理空季/空作品目录（严守 `strict_child=True`，零 rglob）。"""
-    if strm_path is None:
+    if strm_path is None or strm_path.is_symlink():
         return 0
     resolved_root = strm_root.resolve()
     try:
         resolved_strm = strm_path.resolve()
     except OSError as exc:
-        logger.debug("emby_webhook resolve local strm skipped path=%s err=%s", strm_path, exc)
+        logger.debug("emby_webhook resolve local strm skipped path=%s err=%s", safe_reason(strm_path), safe_reason(exc))
         return 0
     if not is_path_within(resolved_strm, resolved_root, strict_child=True):
         return 0
@@ -396,11 +235,11 @@ def _cleanup_local_strm_and_empty_parents(strm_path: Path | None, *, strm_root: 
                     break
                 cur.rmdir()
             except OSError as exc:
-                logger.debug("emby_webhook rmdir skipped dir=%s err=%s", cur, exc)
+                logger.debug("emby_webhook rmdir skipped dir=%s err=%s", safe_reason(cur), safe_reason(exc))
                 break
             cur = cur.parent
     except OSError as exc:
-        logger.debug("deep.delete local strm cleanup skipped path=%s err=%s", strm_path, exc)
+        logger.debug("deep.delete local strm cleanup skipped path=%s err=%s", safe_reason(strm_path), safe_reason(exc))
     return removed
 
 
@@ -420,13 +259,8 @@ def _cleanup_db_for_target(
             db, root_dir=strm_root, mode=strm_mode, rel_paths=[rel_strm]
         )
         rel_clean = _norm_slash(rel_strm).lstrip("/")
-        sc_conds = [StrmScrapeItem.rel_path == rel_clean]
-        if fid:
-            sc_conds.append(StrmScrapeItem.source_fid == str(fid))
-        res_sc = db.execute(delete(StrmScrapeItem).where(or_(*sc_conds)))
-        counts["scrape"] = int(getattr(res_sc, "rowcount", 0) or 0)
-    elif fid:
-        res_sc = db.execute(delete(StrmScrapeItem).where(StrmScrapeItem.source_fid == str(fid)))
+        # A fid is only unique inside an account. Scrape rows have no account column.
+        res_sc = db.execute(delete(StrmScrapeItem).where(StrmScrapeItem.rel_path == rel_clean))
         counts["scrape"] = int(getattr(res_sc, "rowcount", 0) or 0)
     if account_id and fid:
         res_ls = db.execute(
@@ -436,12 +270,13 @@ def _cleanup_db_for_target(
             )
         )
         counts["lsdir"] = int(getattr(res_ls, "rowcount", 0) or 0)
-        res_mf = db.execute(delete(MonitorFileRecord).where(MonitorFileRecord.fid == str(fid)))
-        counts["monitor"] = int(getattr(res_mf, "rowcount", 0) or 0)
-    if account_id and cloud_full_path:
-        counts["replicas"] = core_client.mark_media_replicas_orphaned(
-            db, account_id=int(account_id), rel_paths=[cloud_full_path]
+        sources = select(MonitorSource.id).join(DriveAccount, DriveAccount.name == MonitorSource.account_name).where(
+            DriveAccount.id == account_id, MonitorSource.source_type == "account",
         )
+        res_mf = db.execute(delete(MonitorFileRecord).where(
+            MonitorFileRecord.fid == str(fid), MonitorFileRecord.source_id.in_(sources),
+        ))
+        counts["monitor"] = int(getattr(res_mf, "rowcount", 0) or 0)
     return counts
 
 
@@ -453,84 +288,60 @@ def _inspect_single_target(
     strm_mode: str,
     path_mappings: list[dict[str, Any]],
     url_token: str | None,
+    strm_cfg: dict,
 ) -> dict[str, Any]:
+    entry = None
     target = str(raw_target or "").strip()
+    local = None
+    rel = ""
     if _STRM_DL_RE.search(target):
-        anchor = verify_and_extract_dl2_anchor(target, url_token=url_token)
-        if anchor is None:
-            return {"status": "anchor_missing_or_unmapped", "raw": target}
-        resolved = resolve_cloud_full_path_from_cache(
-            db,
-            account_id=anchor["account_id"],
-            fid=anchor["fid"],
-            clean_path=anchor["clean_path"],
-        )
-        if resolved is None:
-            return {"status": "anchor_missing_or_unmapped", "raw": target, "drive_key": anchor["drive_key"], "clean_path": anchor["clean_path"]}
-        cloud_full_path, account_name, drive_type = resolved
-        return {
-            "status": "resolved",
-            "raw": target,
-            "account_id": anchor["account_id"],
-            "account_name": account_name,
-            "drive_type": drive_type,
-            "drive_key": anchor["drive_key"],
-            "fid": anchor["fid"],
-            "clean_path": anchor["clean_path"],
-            "cloud_full_path": cloud_full_path,
-            "local_strm": None,
-            "rel_strm": None,
-        }
-
-    # Channel B: 本地路径
-    local_cand = _map_local_strm_path(target, strm_root=strm_root, path_mappings=path_mappings)
-    if local_cand is None:
-        return {"status": "outside_strm_root", "raw": target}
-    rel_strm = local_cand.relative_to(strm_root.resolve()).as_posix()
-    if local_cand.is_file() and not local_cand.is_symlink() and local_cand.suffix.lower() == ".strm":
-        first_url = ""
+        signed = verify_and_extract_dl2_anchor(target, url_token=url_token)
+        if not signed:
+            return {"status": safe_reason("anchor_invalid"), "raw": "[DL2]"}
+        anchor = StrmAnchor(**signed, verified=True)
+    else:
+        local = _map_local_strm_path(target, strm_root=strm_root, path_mappings=path_mappings)
+        if local is None or local.suffix.lower() != ".strm":
+            return {"status": safe_reason("outside_strm_root")}
+        rel = local.relative_to(strm_root.resolve()).as_posix()
         try:
-            with open(local_cand, "r", encoding="utf-8", errors="ignore") as fp:
-                for line in fp:
-                    s = line.strip()
-                    if s:
-                        first_url = s
-                        break
-        except OSError:
-            first_url = ""
-        if first_url and _STRM_DL_RE.search(first_url):
-            anchor = verify_and_extract_dl2_anchor(first_url, url_token=url_token)
-            if anchor is not None:
-                resolved = resolve_cloud_full_path_from_cache(
-                    db, account_id=anchor["account_id"], fid=anchor["fid"], clean_path=anchor["clean_path"]
-                )
-                if resolved is not None:
-                    cloud_full_path, account_name, drive_type = resolved
-                    return {
-                        "status": "resolved",
-                        "raw": target,
-                        "account_id": anchor["account_id"],
-                        "account_name": account_name,
-                        "drive_type": drive_type,
-                        "drive_key": anchor["drive_key"],
-                        "fid": anchor["fid"],
-                        "clean_path": anchor["clean_path"],
-                        "cloud_full_path": cloud_full_path,
-                        "local_strm": local_cand,
-                        "rel_strm": rel_strm,
-                    }
-        return {"status": "anchor_missing_or_unmapped", "raw": target, "local_strm": local_cand, "rel_strm": rel_strm}
-
-    # .strm 已被神医提前删掉：通过 manifest + lsdir 唯一匹配
-    via_db = _resolve_target_via_db_manifest(db, rel_strm_path=rel_strm, strm_root=strm_root, strm_mode=strm_mode)
-    if via_db is None or via_db.get("ambiguous"):
-        return {
-            "status": "ambiguous_skip" if (via_db and via_db.get("ambiguous")) else "anchor_missing_or_unmapped",
-            "raw": target,
-            "local_strm": local_cand,
-            "rel_strm": rel_strm,
-        }
-    return {**via_db, "status": "resolved", "raw": target, "local_strm": local_cand}
+            mode = local.stat().st_mode
+        except FileNotFoundError:
+            # A missing file is only eligible when the precise manifest entry survived.
+            entry = db.scalar(select(StrmManifestEntry).where(
+                StrmManifestEntry.root_key == mstore.compute_strm_root_key(strm_root),
+                StrmManifestEntry.mode == strm_mode,
+                StrmManifestEntry.rel_path_hash == mstore.compute_rel_path_hash(rel),
+                effective_manifest_rel_path(StrmManifestEntry) == rel,
+            ))
+            if entry is None:
+                return {"status": safe_reason("unmapped")}
+            anchor = None
+        except OSError as exc:
+            logger.debug("STRM stat failed: %s", safe_reason(exc))
+            return {"status": safe_reason(CoordState.TRANSIENT_ERROR)}
+        else:
+            if not stat.S_ISREG(mode):
+                return {"status": safe_reason("unmapped")}
+            anchor = read_strm_anchor(local, strm_root=strm_root, url_token=url_token)
+    info = {"raw": safe_reason(rel or "[DL2]"), "local_strm": local, "rel_strm": rel or None}
+    cloud, reason = resolve_cloud_target(db, strm_rel_path=rel, anchor=anchor, strm_cfg=strm_cfg)
+    if entry is not None and entry.account_id:
+        owner = db.get(DriveAccount, entry.account_id)
+        if not owner or not owner.enabled or (cloud and cloud.account_id != owner.id):
+            return {**info, "status": safe_reason("anchor_account_mismatch")}
+        if db.scalar(select(DriveAccount.id).where(
+            DriveAccount.drive_type == owner.drive_type, DriveAccount.enabled.is_(True), DriveAccount.id != owner.id,
+        ).limit(1)):
+            return {**info, "status": safe_reason("ambiguous_skip")}
+    if not cloud:
+        return {**info, "status": reason}
+    return {
+        **info, "status": "resolved", "account_id": cloud.account_id, "account_name": cloud.account_name,
+        "drive_type": cloud.drive_type, "drive_key": resolve_dl2_drive_key(cloud.drive_type),
+        "fid": cloud.fid, "clean_path": anchor.clean_path if anchor else cloud.full_path.lstrip("/"),
+        "cloud_full_path": cloud.full_path,
+    }
 
 
 def _write_deep_delete_op_log(
@@ -566,7 +377,7 @@ def _write_deep_delete_op_log(
             with session_scope() as s_log:
                 _log_op(s_log)
     except Exception as exc:
-        logger.debug("deep.delete operation log skipped: %s", exc)
+        logger.debug("deep.delete operation log skipped: %s", safe_reason(exc))
 
 
 def _execute_target_cleanup_stage3(
@@ -609,7 +420,7 @@ def _execute_target_cleanup_stage3(
             playback_sync.evict_playback_path_cache(drive_key=drive_key, clean_path=clean_path)
         emit_simple_mutation(
             source="emby_webhook",
-            ops=["delete"],
+            ops=["delete"], metadata=info.get("mutation"),
             paths=[str(cloud_path)],
             strm_rel_paths=[str(info["rel_strm"])] if info.get("rel_strm") else [],
             account_id=int(aid),
@@ -631,6 +442,7 @@ def _reverse_lookup_local_strm_for_channel_a(
     fid: str | None,
     clean_path: str,
     cloud_full_path: str,
+    url_token: str | None,
 ) -> tuple[Path | None, str | None]:
     """纯通道 A（`/dl2/` URL 回调）O(1) 反查对应本地 `.strm` 与 `rel_strm`（严守 `strict_child=True`）。"""
     resolved_root = strm_root.resolve()
@@ -644,12 +456,19 @@ def _reverse_lookup_local_strm_for_channel_a(
         if ".." in Path(rel_norm).parts:
             return None
         try:
-            cand = (resolved_root / rel_norm).resolve()
+            local = resolved_root / rel_norm
+            if local.is_symlink():
+                return None
+            cand = local.resolve()
         except OSError as exc:
-            logger.debug("emby_webhook channel_a resolve skipped rel=%s err=%s", rel_norm, exc)
+            logger.debug("emby_webhook channel_a resolve skipped rel=%s err=%s", safe_reason(rel_norm), safe_reason(exc))
             return None
         if not is_path_within(cand, resolved_root, strict_child=True):
             return None
+        if cand.exists():
+            anchor = read_strm_anchor(cand, strm_root=resolved_root, url_token=url_token)
+            if not anchor or not anchor.verified or anchor.account_id != account_id or anchor.fid != fid:
+                return None
         return cand, rel_norm
 
     candidates: list[str] = []
@@ -661,6 +480,14 @@ def _reverse_lookup_local_strm_for_channel_a(
         if rel_strm and rel_strm not in candidates:
             candidates.append(rel_strm)
 
+    if account_id:
+        from app.services.dl302_strm import load_effective_strm_config
+
+        account = db.get(DriveAccount, account_id)
+        if account:
+            config = load_effective_strm_config(db, create_if_missing=False)
+            candidates = list(dict.fromkeys(cloud_to_strm_candidates(account, cloud_full_path, config) + candidates))
+
     # 1) O(1) 哈希精确查 StrmManifestEntry
     for rel_cand in candidates:
         rhash = mstore.compute_rel_path_hash(rel_cand)
@@ -668,11 +495,12 @@ def _reverse_lookup_local_strm_for_channel_a(
             select(StrmManifestEntry).where(
                 StrmManifestEntry.root_key == root_key,
                 StrmManifestEntry.mode == mode_norm,
+                StrmManifestEntry.account_id == account_id,
                 StrmManifestEntry.rel_path_hash == rhash,
             )
         ).scalars().first()
         if entry is not None:
-            safe = _safe_local(str(entry.rel_path or rel_cand))
+            safe = _safe_local(str(effective_manifest_rel_path(entry) or rel_cand))
             if safe is not None:
                 return safe
 
@@ -691,36 +519,7 @@ def _reverse_lookup_local_strm_for_channel_a(
         if len(valid_scrape) == 1:
             return valid_scrape[0]
 
-    # 3) 带盘/账号前缀的 STRM：按 account_id + 后缀唯一匹配 StrmManifestEntry（>1 条歧义 Fail-Closed）
-    if account_id and candidates:
-        base_rel = candidates[0]
-        esc = _escape_like(base_rel)
-        m_rows = (
-            db.execute(
-                select(StrmManifestEntry.rel_path)
-                .where(
-                    StrmManifestEntry.root_key == root_key,
-                    StrmManifestEntry.mode == mode_norm,
-                    StrmManifestEntry.account_id == int(account_id),
-                    StrmManifestEntry.rel_path.like(f"%{esc}", escape="\\"),
-                )
-                .limit(10)
-            )
-            .scalars()
-            .all()
-        )
-        matched_m: list[tuple[Path, str]] = []
-        suffix_l = "/" + base_rel.lower()
-        for rp in m_rows:
-            norm_rp = _norm_slash(str(rp or "")).lstrip("/")
-            if norm_rp.lower() == base_rel.lower() or ("/" + norm_rp.lower()).endswith(suffix_l):
-                safe = _safe_local(norm_rp)
-                if safe is not None:
-                    matched_m.append(safe)
-        if len(matched_m) == 1:
-            return matched_m[0]
-
-    # 4) O(1) 磁盘直查候选路径（兼容无 manifest 场景）
+    # 3) O(1) 磁盘直查候选路径（兼容无 manifest 场景）
     for rel_cand in candidates:
         safe = _safe_local(rel_cand)
         if safe is not None and safe[0].is_file() and not safe[0].is_symlink():
@@ -735,6 +534,7 @@ def _coalesce_inspected_targets(
     *,
     strm_root: Path,
     strm_mode: str,
+    url_token: str | None,
 ) -> list[dict[str, Any]]:
     """单事件内归并同源 `(account_id, fid or cloud_full_path)` 目标，合并通道 B 的本地 `.strm` 并为纯通道 A 反查本地路径。"""
     coalesced: list[dict[str, Any]] = []
@@ -770,7 +570,7 @@ def _coalesce_inspected_targets(
             strm_mode=strm_mode,
             account_id=entry.get("account_id"),
             fid=entry.get("fid"),
-            clean_path=str(entry.get("clean_path") or ""),
+            clean_path=str(entry.get("clean_path") or ""), url_token=url_token,
             cloud_full_path=str(entry.get("cloud_full_path") or ""),
         )
         if found_local is not None and entry.get("local_strm") is None:
@@ -801,13 +601,17 @@ def handle_deep_delete_event(
     path_mappings = cfg.get("path_mappings") if isinstance(cfg.get("path_mappings"), list) else []
 
     def _stage1_inspect(sess: Session) -> list[dict[str, Any]]:
+        from app.services.dl302_strm import load_effective_strm_config
+
+        strm_cfg = load_effective_strm_config(sess, create_if_missing=False)
         raw_inspected = [
             _inspect_single_target(
-                sess, t, strm_root=strm_root, strm_mode=strm_mode, path_mappings=path_mappings, url_token=url_token
+                sess, t, strm_root=strm_root, strm_mode=strm_mode, path_mappings=path_mappings,
+                url_token=url_token, strm_cfg=strm_cfg,
             )
             for t in raw_targets
         ]
-        return _coalesce_inspected_targets(sess, raw_inspected, strm_root=strm_root, strm_mode=strm_mode)
+        return _coalesce_inspected_targets(sess, raw_inspected, strm_root=strm_root, strm_mode=strm_mode, url_token=url_token)
 
     if db is not None:
         inspected = _stage1_inspect(db)
@@ -834,7 +638,7 @@ def handle_deep_delete_event(
         cloud_trashed = False
         if mode == "trash_drive":
             if st != "resolved" or not aid or not cloud_path:
-                skipped_reasons.append(str(st or "anchor_missing_or_unmapped"))
+                skipped_reasons.append(safe_reason(st or "unmapped"))
                 processed_details.append({"target": info.get("raw"), "action": "skipped_cloud", "reason": st})
             else:
                 try:
@@ -854,21 +658,27 @@ def handle_deep_delete_event(
                         )
 
                     if db is not None:
-                        _do_trash(db)
+                        receipt = _do_trash(db)
                     else:
                         with session_scope() as s2:
-                            _do_trash(s2)
+                            receipt = _do_trash(s2)
+                    if not receipt.get("ok") or (not dry_run and not receipt.get("trashed_count")):
+                        skipped_reasons.append("cloud_trash_unconfirmed")
+                        continue
+                    info["mutation"] = receipt.get("mutation")
                     cloud_trashed = True
                     trashed_count += 1
                 except Exception as exc:
-                    skipped_reasons.append(f"cloud_trash_error:{exc}")
-                    processed_details.append({"target": cloud_path, "action": "cloud_failed", "reason": str(exc)[:200]})
+                    skipped_reasons.append(safe_reason(f"cloud_trash_error:{exc}"))
+                    processed_details.append({"target": safe_reason(cloud_path), "action": "cloud_failed", "reason": safe_reason(exc, 200)})
                     continue
 
+        if mode == "trash_drive" and not cloud_trashed:
+            continue
         if not dry_run:
             cleaned_local += _execute_target_cleanup_stage3(db, info=info, strm_root=strm_root, strm_mode=strm_mode)
         processed_details.append(
-            {"target": cloud_path or info.get("raw"), "action": "trashed" if cloud_trashed else "cleaned_local"}
+            {"target": safe_reason(cloud_path or info.get("raw")), "action": "trashed" if cloud_trashed else "cleaned_local"}
         )
 
     action = (

@@ -4,6 +4,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.routing_v2_contracts import Outcome
+
 
 class EdgePairIn(BaseModel):
     origin_url: str | None = Field(default=None, max_length=512)
@@ -145,7 +147,45 @@ class EdgeAnchorIn(BaseModel):
     sig: str | None = Field(default=None, max_length=128)
 
 
+class EdgeOutcomeIn(BaseModel):
+    outcome: Outcome | None = None
+    intent: str = "playback"
+    event_type: str = "playback"
+    outcome_status: str = ""
+    drive: str = ""
+    resolved_drive_key: str = ""
+    path: str = ""
+    account_id: int = 0
+    status_code: int = 200
+    ok: bool = True
+    latency_ms: float = 0.0
+    resolve_ms: float = 0.0
+    ttfb_ms: float = 0.0
+    stream_ms: float = 0.0
+    is_streaming_link: bool = False
+    bytes_sent: int = 0
+    file_size: int = 0
+    client_ip: str = ""
+    user_agent: str = ""
+    mode: str = ""
+    method: str = "GET"
+    is_head: bool = False
+    cache_hit: bool = False
+    error_detail: str = ""
+    timestamp: int = 0
+    risk_freeze_sec: int = Field(default=0, ge=0, le=86400, strict=True)
+    risk_reason: str = Field(default="", max_length=128)
+
+
 class EdgeResolveIn(BaseModel):
+    is_head: bool = False
+    egress_trust: str = Field(default="unknown", max_length=32)
+    allow_self_refresh_fallback: bool = Field(default=False, strict=True)
+    ua_present: bool = Field(default=False, strict=True)
+    requested_mode: str = Field(default="", pattern="^(proxy|redirect|302)?$")
+    device_id: str = Field(default="", max_length=256)
+    prefer_ephemeral_replica: bool = Field(default=False, strict=True)
+    target_account_id: int = Field(default=0, ge=0)
     drive: str = Field(min_length=1, max_length=32)
     path: str = Field(min_length=1, max_length=2048)
     user_agent: str = Field(default="", max_length=512)
@@ -160,6 +200,17 @@ class EdgeResolveIn(BaseModel):
 class EdgeHeartbeatIn(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
+    protocol: str = Field(default="edge-v1.1", max_length=32)
+    runtime: str = Field(default="", max_length=64)
+    allocated_max_streams: int = Field(default=0, ge=0)
+    allocated_max_mbps: int = Field(default=0, ge=0)
+    resolve_p50_ms: float = Field(default=0, ge=0, allow_inf_nan=False)
+    resolve_p95_ms: float = Field(default=0, ge=0, allow_inf_nan=False)
+    origin_fallback_total: int = Field(default=0, ge=0)
+    delivery_confirmed_total: int = Field(default=0, ge=0)
+    delivery_abandoned_total: int = Field(default=0, ge=0)
+    risk_freezes_reported_total: int = Field(default=0, ge=0)
+    applied_policy_revision: int = Field(default=0, ge=0)
     agent_version: str | None = Field(default=None, max_length=64)
     active_sessions: int = Field(default=0, ge=0, le=1_000_000)
     active_302_sessions: int = Field(default=0, ge=0, le=1_000_000)
@@ -181,6 +232,10 @@ class EdgeHeartbeatOut(BaseModel):
     scope: str
     key_rotation_grace_active: bool = False
     heartbeat_interval_sec: int = 45
+    master_license_proof: dict[str, dict[str, Any] | None] | None = None
+    expected_policy_revision: int = 0
+    allocated_max_streams: int = 0
+    allocated_max_mbps: int = 0
 
 
 class EdgeWebhookTestOut(BaseModel):

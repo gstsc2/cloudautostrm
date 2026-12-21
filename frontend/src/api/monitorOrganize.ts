@@ -308,6 +308,39 @@ export async function updateGlobalIdentifyWords(rules: GlobalIdentifyWordRule[])
   return data
 }
 
+export interface GlobalIdentifyWordsExportOut {
+  text: string
+  items: GlobalIdentifyWordRule[]
+  count: number
+}
+
+export interface GlobalIdentifyWordsImportOut {
+  added: number
+  skipped: number
+  total: number
+  items: GlobalIdentifyWordRule[]
+}
+
+export async function exportGlobalIdentifyWords() {
+  const { data } = await http.get<GlobalIdentifyWordsExportOut>(
+    '/monitor-organize/identify-words/export',
+    SILENT,
+  )
+  return data
+}
+
+export async function importGlobalIdentifyWords(payload: {
+  text: string
+  mode: 'merge' | 'replace'
+}) {
+  const { data } = await http.post<GlobalIdentifyWordsImportOut>(
+    '/monitor-organize/identify-words/import',
+    payload,
+    SILENT,
+  )
+  return data
+}
+
 // ---------------------------------------------------------------- 识别与命名中心扩展策略 & 嗅探/看图（v2.39.11）
 
 export async function fetchNamingCenterAdvanced() {

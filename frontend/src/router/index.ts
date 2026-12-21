@@ -1,6 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 
-import { appRoutes, publicRoutes } from './routes'
+import { appRoutes, publicRoutes, redirectLegacyRouting } from './routes'
 
 const PUBLIC_ROUTE_NAMES = new Set(['login', 'setup', 'forbidden'])
 
@@ -9,6 +9,7 @@ const router = createRouter({
   routes: [...appRoutes, ...publicRoutes],
 })
 
+router.beforeEach(redirectLegacyRouting)
 router.beforeEach(async (to, _from) => {
   // Set document title
   const title = to.meta?.title as string | undefined
@@ -80,6 +81,14 @@ router.beforeEach(async (to, _from) => {
   }
 
   return true
+})
+
+import { isDynamicImportError, trySingleChunkReload } from '@/utils/chunkReload'
+
+router.onError((error, to) => {
+  if (isDynamicImportError(error)) {
+    trySingleChunkReload(to?.fullPath)
+  }
 })
 
 export default router

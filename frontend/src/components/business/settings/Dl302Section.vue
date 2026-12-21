@@ -1,21 +1,22 @@
 <script setup lang="ts">
-import { computed, provide } from 'vue'
+import { computed, defineAsyncComponent, provide } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
-import { RefreshCw } from 'lucide-vue-next'
+import { Globe, RefreshCw } from 'lucide-vue-next'
 import SettingsSubRail, { type SettingsSubRailItem } from '@/components/business/settings/SettingsSubRail.vue'
 import LongJobProgressBar from '@/components/common/LongJobProgressBar.vue'
-import PlaybackQualityTab from '@/components/business/playback/PlaybackQualityTab.vue'
-import PlaybackSessionsTab from '@/components/business/playback/PlaybackSessionsTab.vue'
-import PlaybackTelemetryTab from '@/components/business/playback/PlaybackTelemetryTab.vue'
-import Dl302RoutingPanel from './dl302/Dl302RoutingPanel.vue'
-import Dl302QuarkPanel from './dl302/Dl302QuarkPanel.vue'
-import Dl302CasPanel from './dl302/Dl302CasPanel.vue'
-import Dl302WebDavPanel from './dl302/Dl302WebDavPanel.vue'
-import Dl302ReverseProxyPanel from './dl302/Dl302ReverseProxyPanel.vue'
-import Dl302StrmOpsPanel from './dl302/Dl302StrmOpsPanel.vue'
 import { DL302_CTX_KEY, useDl302State, type Dl302Mode } from './dl302/useDl302State'
 import { registerSettingsDirtyChecker } from '@/composables/useSettingsDirtyGuard'
+
+const PlaybackQualityTab = defineAsyncComponent(() => import('@/components/business/playback/PlaybackQualityTab.vue'))
+const PlaybackSessionsTab = defineAsyncComponent(() => import('@/components/business/playback/PlaybackSessionsTab.vue'))
+const PlaybackTelemetryTab = defineAsyncComponent(() => import('@/components/business/playback/PlaybackTelemetryTab.vue'))
+const Dl302RoutingPanel = defineAsyncComponent(() => import('./dl302/Dl302RoutingPanel.vue'))
+const Dl302QuarkPanel = defineAsyncComponent(() => import('./dl302/Dl302QuarkPanel.vue'))
+const Dl302CasPanel = defineAsyncComponent(() => import('./dl302/Dl302CasPanel.vue'))
+const Dl302WebDavPanel = defineAsyncComponent(() => import('./dl302/Dl302WebDavPanel.vue'))
+const Dl302ReverseProxyPanel = defineAsyncComponent(() => import('./dl302/Dl302ReverseProxyPanel.vue'))
+const Dl302StrmOpsPanel = defineAsyncComponent(() => import('./dl302/Dl302StrmOpsPanel.vue'))
 
 const props = withDefaults(
   defineProps<{
@@ -48,8 +49,8 @@ const {
 } = ctx
 
 const POLICY_SUB_DESCRIPTIONS: Record<string, string> = {
-  routes: '8 大网盘直链路由、负载均衡与片头首段 LRU 缓存',
-  quark: '123 云盘播放传输策略与夸克全场景转码/防限速策略',
+  routes: '10 大网盘 302 直链/多路流代路由、一键探针与播放加速',
+  quark: '123 / 光鸭传输兜底与夸克 / UC 三模式 302 播放策略',
   webdav: '只读媒体库 /dav/ 与多子账号 302 直连',
   cas: '跨盘零流量秒传备源，主盘限速或失效时自动切盘播放',
   proxy: '不改内网 .strm，让外网 Emby/Jellyfin 经 8097 自动 302 直连网盘',
@@ -71,8 +72,11 @@ const policyRailItems = computed<SettingsSubRailItem[]>(() =>
     <!-- Header（仅 full 独立页展示；三路归位时由宿主页面提供精简头） -->
     <div v-if="props.mode === 'full'" class="mb-5 flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h2 class="text-xl font-bold text-[hsl(var(--foreground))]">🌐 302 代理</h2>
-        <p class="mt-0.5 text-sm text-[hsl(var(--muted-foreground))]">DL302 直连 / 反代、CAS 秒传与 STRM 生成</p>
+        <h2 class="inline-flex items-center gap-2 text-xl font-bold text-[hsl(var(--foreground))]">
+          <Globe class="h-5 w-5 text-[var(--apple-gold)]" />
+          <span>302 代理</span>
+        </h2>
+        <p class="mt-0.5 text-sm text-[hsl(var(--muted-foreground))]">DL302 直连 / 反代、跨盘秒传与 STRM 生成</p>
       </div>
       <Button variant="outline" size="sm" :disabled="loading" @click="loadPage">
         <RefreshCw class="mr-1 h-4 w-4" :class="{ 'animate-spin': loading }" />
@@ -136,7 +140,7 @@ const policyRailItems = computed<SettingsSubRailItem[]>(() =>
         {{ sub.label }}
       </button>
       <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
-        普通 STRM + 302 播放无需配置此页，仅在使用旧版 CAS 迁移或 8097 透明反代时按需开启
+        普通 STRM + 302 播放无需配置此页，仅在使用旧版秒传迁移或 8097 透明反代时按需开启
       </span>
     </div>
 
@@ -144,7 +148,7 @@ const policyRailItems = computed<SettingsSubRailItem[]>(() =>
     <div v-if="props.mode === 'policy'" class="mb-5">
       <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">播放与 302</h2>
       <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-        管理 8 大直连/反代网盘直链路由、多账号负载均衡、网盘专属策略，以及跨盘秒传与播放器反代进阶能力
+        管理网盘播放策略、WebDAV、跨盘秒传与播放器反代。
       </p>
     </div>
 
@@ -211,7 +215,7 @@ const policyRailItems = computed<SettingsSubRailItem[]>(() =>
         <Dl302WebDavPanel v-if="props.mode === 'policy' && policySubTab === 'webdav'" />
 
         <!-- ================= CAS 管理（含弹窗与自动化任务） ================= -->
-        <Dl302CasPanel v-if="props.mode === 'policy' || props.mode === 'full'" />
+        <Dl302CasPanel v-if="props.mode === 'policy' ? policySubTab === 'cas' : activeTab === 'cas'" />
 
         <!-- ================= 反代设置 ================= -->
         <Dl302ReverseProxyPanel v-if="props.mode === 'policy' || props.mode === 'full'" />

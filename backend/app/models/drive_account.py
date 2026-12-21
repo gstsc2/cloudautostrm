@@ -21,6 +21,7 @@ class DriveAccount(Base):
     # 实现非 dl302 网盘默认 Fernet 加密（或 DRIVE_CREDENTIALS_ENCRYPT_ALL=1 全网盘加密），读时透明解密兼容旧明文。
     _cookie_stored: Mapped[str] = mapped_column("cookie", Text, nullable=False)
     _config_json_stored: Mapped[str | None] = mapped_column("config_json", Text, nullable=True)
+    credential_epoch: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     profile_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="1")
     is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="0")
@@ -32,6 +33,10 @@ class DriveAccount(Base):
     probe_fail_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    def bump_credential_epoch(self) -> None:
+        """Explicit credential and lifecycle changes only, never adapter writeback."""
+        self.credential_epoch = int(self.credential_epoch or 0) + 1
 
     @hybrid_property
     def cookie(self) -> str:

@@ -130,6 +130,8 @@ export type MonitorSourceItem = {
   source_type: string
   account_name: string | null
   dir_path: string
+  source_path?: string | null
+  watch_path?: string | null
   recursive: boolean
   poll_seconds: number
   monitor_mode?: MonitorMode
@@ -602,7 +604,7 @@ export type OrganizeRunItem = {
   status: string
   trigger: string | null
   message: string | null
-  stats_json: string | null
+  stats_json: string | OrganizeRunStats | null
   started_at: string | null
   finished_at: string | null
 }
@@ -615,6 +617,10 @@ export type OrganizeRunDetail = OrganizeRunItem & {
 
 /** stats_json 解析后的结构（见 services/monitor_organize/runner.py 初始化处） */
 export type OrganizeRunStats = {
+  cleaned_dirs?: number
+  sidecars_moved?: number
+  redundant_moved?: number
+  post_failed?: boolean
   scanned_files?: number
   new_files?: number
   changed_files?: number

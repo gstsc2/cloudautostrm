@@ -21,7 +21,13 @@ from app.services.system_config_store import read_config_raw, write_config_raw
 logger = logging.getLogger(__name__)
 
 BACKUP_SCHEDULE_CONFIG_KEY = "backup_schedule"
-_AUTO_BACKUP_RE = re.compile(r"^cloudautostrm-backup-[0-9]{8}-[0-9]{6}-auto\.zip$")
+_AUTO_BACKUP_RE = re.compile(r"^cloudautostrm-backup-[0-9]{8}-[0-9]{6}(?:-[0-9a-f]{6})?-auto\.zip$")
+
+
+def _strict_bool(value: Any, *, field: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"backup_schedule.{field} 必须为布尔值（true/false）")
+    return value
 
 
 def _iso(dt: datetime | None) -> str | None:
@@ -54,6 +60,7 @@ def migrate_legacy_backup_schedule_secrets(db: Session) -> bool:
 
 
 def load_backup_schedule_config(db: Session) -> dict[str, Any]:
+    """纯读路径（Phase 4-3 C-06/C-07）：严禁在读函数内隐式写库，且严格按 isinstance(..., bool) 解析布尔项。"""
     cfg: dict[str, Any] = {
         "enabled": bool(settings.backup_schedule_enabled),
         "hour": max(0, min(23, int(settings.backup_cron_hour))),
@@ -64,23 +71,21 @@ def load_backup_schedule_config(db: Session) -> dict[str, Any]:
     saved = read_config_raw(db, BACKUP_SCHEDULE_CONFIG_KEY)
     if isinstance(saved, dict):
         try:
-            if "enabled" in saved:
-                cfg["enabled"] = bool(saved["enabled"])
-            if "hour" in saved:
+            if "enabled" in saved and isinstance(saved["enabled"], bool):
+                cfg["enabled"] = saved["enabled"]
+            if "hour" in saved and not isinstance(saved["hour"], bool):
                 cfg["hour"] = max(0, min(23, int(saved["hour"])))
-            if "minute" in saved:
+            if "minute" in saved and not isinstance(saved["minute"], bool):
                 cfg["minute"] = max(0, min(59, int(saved["minute"])))
-            if "keep" in saved:
+            if "keep" in saved and not isinstance(saved["keep"], bool):
                 cfg["keep"] = max(1, min(60, int(saved["keep"])))
-            if "include_secrets" in saved:
-                raw_inc = bool(saved["include_secrets"])
-                if raw_inc and not bool(saved.get(_INCLUDE_SECRETS_EXPLICIT_KEY)):
-                    # R2-135: 旧版默认写入的历史记录自动收敛为 false 并记录警告
-                    saved["include_secrets"] = False
-                    write_config_raw(db, BACKUP_SCHEDULE_CONFIG_KEY, saved)
+            if "include_secrets" in saved and isinstance(saved["include_secrets"], bool):
+                raw_inc = saved["include_secrets"]
+                explicit = saved.get(_INCLUDE_SECRETS_EXPLICIT_KEY) is True
+                if raw_inc and not explicit:
                     cfg["include_secrets"] = False
                     logger.warning(
-                        "R2-135: 历史备份计划仍包含凭据（include_secrets=true），已自动收敛为 false；如确需包含凭据请手动重新开启"
+                        "R2-135: 历史备份计划未显式授权包含凭据，读取时已收敛为 false（不隐式写库）"
                     )
                 else:
                     cfg["include_secrets"] = raw_inc
@@ -93,17 +98,17 @@ def load_backup_schedule_config(db: Session) -> dict[str, Any]:
 
 def save_backup_schedule_config(db: Session, patch: dict[str, Any]) -> dict[str, Any]:
     prev_saved = read_config_raw(db, BACKUP_SCHEDULE_CONFIG_KEY)
-    prev_explicit = bool(prev_saved.get(_INCLUDE_SECRETS_EXPLICIT_KEY)) if isinstance(prev_saved, dict) else False
+    prev_explicit = (prev_saved.get(_INCLUDE_SECRETS_EXPLICIT_KEY) is True) if isinstance(prev_saved, dict) else False
 
     cfg = load_backup_schedule_config(db)
-    for k in ("enabled", "hour", "minute", "keep", "include_secrets"):
+    for k in ("enabled", "include_secrets"):
         if k in patch and patch[k] is not None:
-            cfg[k] = patch[k]
-    cfg["enabled"] = bool(cfg["enabled"])
-    cfg["hour"] = max(0, min(23, int(cfg["hour"])))
-    cfg["minute"] = max(0, min(59, int(cfg["minute"])))
-    cfg["keep"] = max(1, min(60, int(cfg["keep"])))
-    cfg["include_secrets"] = bool(cfg["include_secrets"])
+            cfg[k] = _strict_bool(patch[k], field=k)
+    for k, lo, hi in (("hour", 0, 23), ("minute", 0, 59), ("keep", 1, 60)):
+        if k in patch and patch[k] is not None:
+            if isinstance(patch[k], bool):
+                raise ValueError(f"backup_schedule.{k} 必须为整数")
+            cfg[k] = max(lo, min(hi, int(patch[k])))
 
     stored = dict(cfg)
     if "include_secrets" in patch and patch["include_secrets"] is not None:

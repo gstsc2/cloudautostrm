@@ -18,7 +18,7 @@ from app.services.drive_account_lsdir_cache import _escape_like, _normalize_pare
 
 logger = logging.getLogger(__name__)
 
-# 原缓存已有 >= 10 条记录的目录若单次全量刷新突变为 0 条且未显式人工放行，自动触发归零断崖冻结
+# 仅部分缩减使用此最小基数。非豁免目录意外清空时，即使只有一条旧记录也须显式强制覆写。
 CLIFF_DROP_MIN_EXISTING_ITEMS = 10
 
 # 支持官方 OpenAPI 通道的网盘集合（当 web 通道疑似改版时给出切换引导）
@@ -83,6 +83,8 @@ def extract_listing_items_strict(
             channel=channel,
             reason="missing_list_payload",
         )
+    from .completeness import require_complete, valid_normalization
+    require_complete(resp, drive_type=drive_type, channel=channel)
     items = data["list"]
     if not items:
         return []
@@ -94,9 +96,9 @@ def extract_listing_items_strict(
             reason="item_schema_drift",
         )
     normalized = normalize_lsdir_items("/", items)
-    if not normalized or not any(has_valid_listing_item_keys(item) for item in items):
+    if not valid_normalization(items, normalized, has_valid_listing_item_keys):
         raise ProtocolDriftError(
-            f"{action} protocol_drift: all {len(items)} items missing valid fid/name keys",
+            f"{action} protocol_drift: invalid or duplicate fid/name in {len(items)} items",
             drive_type=drive_type,
             channel=channel,
             reason="item_schema_drift",
@@ -168,35 +170,29 @@ def is_cliff_drop_exempt_path(
     norm_path = _normalize_parent_path(parent_path)
     if not norm_path or norm_path == "/":
         return False
-    if is_staging_path(norm_path):
-        return True
+    staging = is_staging_path(norm_path)
     if db is None or int(account_id or 0) <= 0:
-        return False
+        return staging
     try:
         from app.models.drive_account import DriveAccount
         from app.services.drive_accounts import resolve_drive_account_config
 
         acc = db.get(DriveAccount, int(account_id))
         if acc is None:
-            return False
+            return staging
         cfg = resolve_drive_account_config(acc)
         if not isinstance(cfg, dict):
             return False
-        raw_transfer = str(cfg.get("default_transfer_dir") or "").strip()
-        if not raw_transfer:
-            return False
-        transfer_dir = _normalize_parent_path(raw_transfer)
-        if not transfer_dir or transfer_dir == "/":
-            return False
-        raw_media = str(cfg.get("default_media_dir") or "").strip()
-        media_dir = _normalize_parent_path(raw_media) if raw_media else ""
-        if media_dir and media_dir != "/" and (
-            media_dir == transfer_dir or media_dir.startswith(f"{transfer_dir}/")
-        ):
-            return False
-        return norm_path == transfer_dir or norm_path.startswith(f"{transfer_dir}/")
+        media = str(cfg.get("default_library_root") or cfg.get("default_media_dir") or "").strip()
+        if media:
+            media = _normalize_parent_path(media)
+            if media == "/" or norm_path == media or norm_path.startswith(media + "/") or media.startswith(norm_path + "/"):
+                return False
+        transfer = _normalize_parent_path(str(cfg.get("default_transfer_dir") or "").strip())
+        return staging or bool(transfer and transfer != "/" and (
+            norm_path == transfer or norm_path.startswith(transfer + "/")))
     except Exception as exc:
-        logger.debug("is_cliff_drop_exempt_path check skipped account_id=%s path=%s err=%s", account_id, norm_path, exc)
+        logger.debug("is_cliff_drop_exempt_path check skipped account_id=%s path=%s err=%s", account_id, norm_path, scrub_sensitive_text(str(exc)))
         return False
 
 
@@ -210,18 +206,16 @@ def should_freeze_cliff_drop(
     force_empty_overwrite: bool = False,
     min_existing: int = CLIFF_DROP_MIN_EXISTING_ITEMS,
 ) -> tuple[bool, int]:
-    """判定本次空列表结果是否命中「非空大目录归零断崖保护」。
-
-    仅当：
-    1. 本次拉取返回 0 条；
-    2. 未显式启用人工放行 `force_empty_overwrite=True`；
-    3. 非动态暂存/转存目录（`/转存目录/...` 与账号自定义 `default_transfer_dir` 迁空属正常）；
-    4. 该目录原缓存条目数 >= `min_existing`（默认 10 条）；
-    时返回 `(True, existing_count)`，冻结缓存清空并交上层锁死孤儿删除与发出告警。
-    """
-    if int(incoming_count or 0) > 0 or bool(force_empty_overwrite):
+    """Freeze unexpected empty directories and severe partial drops. Manual bypass is empty-only."""
+    incoming = int(incoming_count or 0)
+    if is_cliff_drop_exempt_path(db, account_id=account_id, parent_path=parent_path):
         return False, 0
-    if is_cliff_drop_exempt_path(db, account_id=int(account_id), parent_path=parent_path):
+    # A partial listing losing >=90% is guarded (100→10, but not 100→11).
+    # Even 1→0 freezes. Only a confirmed empty deletion may use force_empty_overwrite.
+    if incoming:
+        from .completeness import partial_drop
+        return partial_drop(db, int(account_id), parent_fid, incoming, max(1, min_existing), parent_path)
+    if force_empty_overwrite is True:
         return False, 0
     eff_min = max(1, int(min_existing or CLIFF_DROP_MIN_EXISTING_ITEMS))
     existing = count_existing_dir_cache_entries(
@@ -231,7 +225,7 @@ def should_freeze_cliff_drop(
         parent_path=parent_path,
         limit=eff_min,
     )
-    if existing >= eff_min:
+    if existing > 0:
         return True, existing
     return False, existing
 
@@ -281,8 +275,8 @@ def record_and_alert_protocol_drift(
         from app.services.notifications.sender import send_runtime_async
 
         send_runtime_async(
-            title,
-            content,
+            scrub_sensitive_text(title),
+            scrub_sensitive_text(content, max_len=1200),
             event_key=f"protocol_drift:{dt}:{ch}",
             bypass_quiet_hours=False,
             job_name=f"协议漂移告警:{dt}/{ch}",

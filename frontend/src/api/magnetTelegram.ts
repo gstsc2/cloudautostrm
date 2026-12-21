@@ -260,6 +260,25 @@ export async function saveTelegramUserMonitorConfig(payload: Partial<TelegramUse
   return data
 }
 
+export interface TelegramResolveChatResult {
+  ok: boolean
+  chat: TelegramChatItem
+  joined: boolean
+  already_monitored: boolean
+  warning: string | null
+  monitored_chats: TelegramChatItem[]
+  message: string
+}
+
+export async function resolveTelegramUserMonitorChat(payload: {
+  chat_ref: string
+  auto_join: boolean
+  add_to_monitor: boolean
+}) {
+  const { data } = await http.post<TelegramResolveChatResult>('/telegram/user-monitor/resolve-chat', payload)
+  return data
+}
+
 export async function fetchTelegramUserMonitorStatus() {
   const { data } = await http.get<TelegramUserMonitorStatus>('/telegram/user-monitor/status')
   return data

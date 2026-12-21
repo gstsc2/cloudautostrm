@@ -324,8 +324,8 @@ def _load_cursor(cursor_path: Path) -> dict[str, int]:
 
 def _save_cursor(cursor_path: Path, *, inode: int, offset: int) -> None:
     try:
-        cursor_path.parent.mkdir(parents=True, exist_ok=True)
-        cursor_path.write_text(json.dumps({"inode": inode, "offset": offset}), encoding="utf-8")
+        cursor_path.parent.mkdir(parents=True, exist_ok=True)  # media-fs-perm: allowed-private-data
+        cursor_path.write_text(json.dumps({"inode": inode, "offset": offset}), encoding="utf-8")  # media-fs-perm: allowed-private-data
     except Exception as exc:
         logger.debug("保存 302 播放日志游标失败 path=%s err=%s", cursor_path, exc)
 

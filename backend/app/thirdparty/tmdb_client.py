@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import logging
 import time
+import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
 from typing import Any, Optional
 
 import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
 from app.core.net_safety import mask_secrets
+from app.core.subscription_http import checked_list, count_raw, safe_fetch
 from app.core.outbound import apply_outbound_proxies
 
 
@@ -30,6 +33,15 @@ class TmdbUpstreamError(RuntimeError):
         self.status_code = int(status_code) if status_code is not None else None
         self.retry_after_seconds = float(retry_after_seconds) if retry_after_seconds is not None else None
         self.message = clean_msg
+
+
+class TmdbPartialRateLimit(TmdbUpstreamError):
+    """让协调器先记录冷却，再由缓存层取回已成功的部分。"""
+
+    def __init__(self, partial_detail, retry_after):
+        super().__init__(status_code=429, retry_after_seconds=retry_after, message="TMDB HTTP 429")
+        self.partial_detail = partial_detail
+        self.retry_after = retry_after
 
 
 def _parse_retry_after_header(resp: Any) -> float | None:
@@ -67,13 +79,39 @@ def _extract_upstream_status_and_retry(exc: BaseException) -> tuple[int | None, 
         if code == 429 and ra is None:
             ra = 60.0
         return code, ra
+    status = getattr(exc, "status_code", None)
+    if status == 429:
+        return 429, getattr(exc, "retry_after_seconds", None) or 60.0
     msg = str(exc)
-    if "429" in msg and "too many" in msg.lower():
-        return 429, 60.0
     for code in (500, 502, 503, 504):
         if f" {code} " in msg or f"HTTP {code}" in msg or f"too many {code}" in msg.lower():
             return code, None
     return None, None
+
+
+_deadline = ContextVar("tmdb_deadline", default=None)
+_cancel = ContextVar("tmdb_cancel", default=None)
+
+
+def check_tmdb_active(deadline):
+    event = _cancel.get()
+    if (event is not None and event.is_set()) or time.monotonic() >= deadline:
+        raise TmdbUpstreamError(message="TMDB 请求已取消或时间预算已耗尽")
+
+
+@contextmanager
+def tmdb_request_budget(seconds: float, *, deadline=None, cancel_event=None):
+    deadline = min(time.monotonic() + seconds, deadline if deadline is not None else float("inf"))
+    if _deadline.get() is not None:
+        deadline = min(deadline, _deadline.get())
+    token = _deadline.set(deadline)
+    cancel_token = _cancel.set(cancel_event or _cancel.get())
+    try:
+        check_tmdb_active(deadline)
+        yield deadline
+    finally:
+        _cancel.reset(cancel_token)
+        _deadline.reset(token)
 
 
 class TMDBClient:
@@ -81,29 +119,25 @@ class TMDBClient:
         self.api_key = api_key
         self.primary_url = "https://api.tmdb.org/3"
         self.backup_url = "https://api.themoviedb.org/3"
-        self.current_url = self.primary_url
         self.language = language
         self.raise_on_error = bool(raise_on_error)
 
-        self.session = requests.Session()
-        status_list = [500, 502, 503, 504] if self.raise_on_error else [429, 500, 502, 503, 504]
-        retries = Retry(
-            total=1 if self.raise_on_error else 3,
-            backoff_factor=0.3 if self.raise_on_error else 0.5,
-            status_forcelist=status_list,
-            respect_retry_after_header=not self.raise_on_error,
-            allowed_methods=["GET"],
-        )
-        adapter = HTTPAdapter(max_retries=retries, pool_connections=20, pool_maxsize=50)
-        self.session.mount("http://", adapter)
-        self.session.mount("https://", adapter)
-        try:
-            apply_outbound_proxies(self.session, "tmdb")
-        except Exception as exc:
-            logger.debug("TMDB apply_outbound_proxies skipped: %s", mask_secrets(exc))
-
+        self._local = threading.local()
+        self._cache_lock = threading.Lock()
         self._cache: dict[Any, Any] = {}
         self._cache_ttl_seconds = 600
+
+    @property
+    def session(self):
+        # requests 默认不重试。仅在请求层切换一次域名，避免重试与 Retry-After 叠加。
+        if not hasattr(self._local, "session"):
+            session = requests.Session()
+            try:
+                apply_outbound_proxies(session, "tmdb")
+            except Exception as exc:
+                logger.debug("TMDB apply_outbound_proxies skipped: %s", mask_secrets(exc))
+            self._local.session = session
+        return self._local.session
 
     def is_configured(self) -> bool:
         return bool(self.api_key and str(self.api_key).strip())
@@ -126,7 +160,7 @@ class TMDBClient:
                 break
             req_timeout = min(remaining, max(2.0, budget * 0.65)) if idx == 0 else remaining
             try:
-                resp = requests.get(
+                resp = safe_fetch(
                     f"{base}/configuration",
                     params={"api_key": self.api_key},
                     proxies=proxies,
@@ -138,6 +172,8 @@ class TMDBClient:
                 if resp.status_code in (401, 403):
                     return False, elapsed_ms, f"API Key 鉴权失败（HTTP {resp.status_code}）"
                 last_err = f"HTTP {resp.status_code}"
+                if resp.status_code == 429:
+                    break
             except Exception as exc:
                 last_err = mask_secrets(str(exc))
         elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -155,25 +191,52 @@ class TMDBClient:
 
         eff_raise = self.raise_on_error if raise_on_error is None else bool(raise_on_error)
         req_params: dict[str, Any] = dict(params) if params is not None else {}
-        req_params.update({"api_key": self.api_key, "language": self.language, "include_adult": False})
+        req_params.setdefault("language", self.language)
+        req_params.update({"api_key": self.api_key, "include_adult": False})
 
         try:
             from time import time as _now
 
             cache_key = (endpoint, tuple(sorted(req_params.items())))
-            cached = self._cache.get(cache_key)
+            with self._cache_lock:
+                cached = self._cache.get(cache_key)
             if cached and (_now() - cached[0]) < self._cache_ttl_seconds:
-                return cached[1]
+                return deepcopy(cached[1])
         except Exception:
             cache_key = None
 
         def _do_get(base_url: str) -> Optional[dict[str, Any]]:
             url = f"{base_url}{endpoint}"
-            response = self.session.get(url, params=req_params, timeout=10)
+            session = self.session
+            check_tmdb_active(deadline)
+            remaining = deadline - time.monotonic()
+            if remaining < 1:
+                raise TmdbUpstreamError(message="TMDB 请求时间预算已耗尽")
+            response = safe_fetch(url, session=session, params=req_params, timeout=min(4.0, remaining),
+                                  check_active=lambda: check_tmdb_active(deadline))
+            check_tmdb_active(deadline)
             status_code = getattr(response, "status_code", 200)
+            is_search_endpoint = str(endpoint or "").startswith("/search/")
+            if status_code == 304:
+                if is_search_endpoint and eff_raise:
+                    raise TmdbUpstreamError(
+                        status_code=304,
+                        message=f"TMDB 搜索端点返回异常 HTTP 304 ({endpoint})",
+                    )
+                return {"items": [], "results": [], "cast": [], "crew": []}
             if status_code == 404:
+                if is_search_endpoint and eff_raise:
+                    raise TmdbUpstreamError(
+                        status_code=404,
+                        message=f"TMDB 搜索端点异常返回 HTTP 404 ({endpoint})",
+                    )
                 return None
-            if status_code == 429 and eff_raise:
+            if status_code in (401, 403) and eff_raise:
+                raise TmdbUpstreamError(
+                    status_code=int(status_code),
+                    message=f"TMDB API Key 鉴权失败（HTTP {status_code}，{endpoint}）",
+                )
+            if status_code == 429:
                 ra = _parse_retry_after_header(response)
                 raise TmdbUpstreamError(
                     status_code=429,
@@ -182,47 +245,39 @@ class TMDBClient:
                 )
             response.raise_for_status()
             data = response.json()
+            check_tmdb_active(deadline)
+            if eff_raise and not isinstance(data, dict):
+                raise ValueError("TMDB 未返回有效对象")
             try:
                 if cache_key is not None:
-                    self._cache[cache_key] = (_now(), data)
+                    with self._cache_lock:
+                        if len(self._cache) >= 256:
+                            self._cache.pop(next(iter(self._cache)))
+                        self._cache[cache_key] = (_now(), deepcopy(data))
             except TypeError as exc:
                 logger.debug("TMDB cache store skipped: %s", exc)
             return data
 
-        try:
-            return _do_get(self.current_url)
-        except TmdbUpstreamError:
-            self.current_url = self.primary_url
-            raise
-        except Exception as e:
-            logger.debug("TMDB主地址请求失败: %s", mask_secrets(e))
-            if self.current_url == self.primary_url:
-                self.current_url = self.backup_url
-                try:
-                    return _do_get(self.current_url)
-                except TmdbUpstreamError:
-                    self.current_url = self.primary_url
+        deadline = _deadline.get() or (time.monotonic() + 8.0)
+        for base in (self.primary_url, self.backup_url):
+            try:
+                return _do_get(base)
+            except TmdbUpstreamError:
+                if eff_raise:
                     raise
-                except Exception as backup_e:
-                    logger.error("TMDB备用地址请求也失败: %s", mask_secrets(backup_e))
-                    self.current_url = self.primary_url
-                    if eff_raise:
-                        sc, ra = _extract_upstream_status_and_retry(backup_e)
-                        raise TmdbUpstreamError(
-                            status_code=sc,
-                            retry_after_seconds=ra,
-                            message=f"TMDB 请求失败: {mask_secrets(backup_e)}",
-                        ) from backup_e
-                    return None
-            self.current_url = self.primary_url
-            if eff_raise:
-                sc, ra = _extract_upstream_status_and_retry(e)
-                raise TmdbUpstreamError(
-                    status_code=sc,
-                    retry_after_seconds=ra,
-                    message=f"TMDB 请求失败: {mask_secrets(e)}",
-                ) from e
-            return None
+                return None
+            except Exception as exc:
+                sc, ra = _extract_upstream_status_and_retry(exc)
+                if base == self.primary_url and sc not in (401, 403, 429):
+                    logger.debug("TMDB主地址请求失败: %s", mask_secrets(exc))
+                    continue
+                if eff_raise:
+                    raise TmdbUpstreamError(
+                        status_code=sc, retry_after_seconds=ra,
+                        message=f"TMDB 请求失败: {mask_secrets(exc)}",
+                    ) from exc
+                logger.error("TMDB请求失败: %s", mask_secrets(exc))
+        return None
 
     def search_tv_all(
         self,
@@ -272,7 +327,12 @@ class TMDBClient:
         params: dict[str, Any] = {"query": query, "page": page}
         if year:
             params["first_air_date_year"] = year
-        return self._make_request("/search/tv", params, raise_on_error=raise_on_error) or {}
+        strict = self.raise_on_error if raise_on_error is None else bool(raise_on_error)
+        result = self._make_request("/search/tv", params, raise_on_error=raise_on_error)
+        if strict:
+            checked_list(result, "results")
+            return result  # type: ignore[return-value]
+        return result or {}
 
     def search_movie_page(
         self,
@@ -285,7 +345,12 @@ class TMDBClient:
         params: dict[str, Any] = {"query": query, "page": page}
         if year:
             params["year"] = year
-        return self._make_request("/search/movie", params, raise_on_error=raise_on_error) or {}
+        strict = self.raise_on_error if raise_on_error is None else bool(raise_on_error)
+        result = self._make_request("/search/movie", params, raise_on_error=raise_on_error)
+        if strict:
+            checked_list(result, "results")
+            return result  # type: ignore[return-value]
+        return result or {}
 
     def search_multi_page(
         self,
@@ -295,7 +360,12 @@ class TMDBClient:
         raise_on_error: bool | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"query": query, "page": page}
-        return self._make_request("/search/multi", params, raise_on_error=raise_on_error) or {}
+        strict = self.raise_on_error if raise_on_error is None else bool(raise_on_error)
+        result = self._make_request("/search/multi", params, raise_on_error=raise_on_error)
+        if strict:
+            checked_list(result, "results")
+            return result  # type: ignore[return-value]
+        return result or {}
 
     def get_tv_details(
         self,
@@ -358,9 +428,10 @@ class TMDBClient:
         mt = "movie" if str(media_type or "").strip().lower() == "movie" else "tv"
         params = {k: v for k, v in filters.items() if v is not None and v != ""}
         result = self._make_request(f"/discover/{mt}", params, raise_on_error=raise_on_error)
-        if result and isinstance(result.get("results"), list):
-            return list(result["results"])
-        return []
+        strict = self.raise_on_error if raise_on_error is None else raise_on_error
+        if strict:
+            return checked_list(result, "results") if result is not None else []
+        return list(result["results"]) if result and isinstance(result.get("results"), list) else []
 
     def discover_page(
         self,
@@ -431,6 +502,12 @@ class TMDBClient:
             else f"/person/{int(person_id)}/combined_credits"
         )
         result = self._make_request(endpoint, raise_on_error=raise_on_error)
+        strict = self.raise_on_error if raise_on_error is None else raise_on_error
+        if strict and result is not None:
+            checked_list(result, "cast", "crew")
+            if any(k in result and not isinstance(result[k], list) for k in ("cast", "crew")):
+                raise ValueError("TMDB 作品列表格式错误")
+            count_raw(result.get("cast", []) + result.get("crew", []))
         if not isinstance(result, dict):
             return []
         merged: list[dict[str, Any]] = []
@@ -447,4 +524,6 @@ class TMDBClient:
                     continue
                 seen.add(key)
                 merged.append({**item, "media_type": item_mt})
+        if strict and not merged and (result.get("cast") or result.get("crew")):
+            raise ValueError("TMDB 作品缺少有效条目")
         return merged

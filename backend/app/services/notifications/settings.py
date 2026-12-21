@@ -16,6 +16,7 @@ from app.core.net_safety import (
     validate_outbound_url,
 )
 from app.models.notification_setting import NotificationSetting
+from app.services.notifications import legacy_notify
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +27,8 @@ _NOTIFICATION_URL_KEYS: frozenset[str] = frozenset(
     {
         "BARK_PUSH",
         "TG_API_HOST",
+        "TG_PROXY_HOST",
+        "SMTP_SERVER",
         "DEER_URL",
         "GOTIFY_URL",
         "QYWX_ORIGIN",
@@ -103,6 +106,23 @@ def get_runtime_notification_config(db: Session, *, include_wecom_agent_fallback
     return cfg
 
 
+def _normalize_event_routes(routes: Any) -> dict[str, list[str] | None]:
+    if not isinstance(routes, dict):
+        raise bad_request("NOTIFY_EVENT_CATEGORY_INVALID", "通知类别配置必须按渠道填写")
+    normalized = {}
+    for key, categories in routes.items():
+        cid = legacy_notify.normalize_channel_id(key)
+        if not cid or (categories is not None and not isinstance(categories, list)):
+            raise bad_request("NOTIFY_EVENT_CATEGORY_INVALID", "通知渠道和类别列表无效")
+        if categories is None:
+            normalized[cid] = None
+            continue
+        if any(not isinstance(c, str) or c not in legacy_notify.NOTIFY_EVENT_CATEGORIES for c in categories):
+            raise bad_request("NOTIFY_EVENT_CATEGORY_INVALID", "请为渠道选择有效的通知类别")
+        normalized[cid] = list(dict.fromkeys(categories))
+    return normalized
+
+
 def update_notification_setting(
     db: Session,
     *,
@@ -113,27 +133,42 @@ def update_notification_setting(
         existing = load_notification_config(item)
         incoming = dict(config)
         incoming.pop("CONSOLE", None)
+        if "__channel_event_routes" in incoming:
+            incoming["__channel_event_routes"] = _normalize_event_routes(incoming["__channel_event_routes"])
         for key in _NOTIFICATION_URL_KEYS:
             if key not in incoming:
                 continue
             new_val = str(incoming.get(key) or "").strip()
             old_val = str(existing.get(key) or "").strip()
             default_origin = _NOTIFICATION_DEFAULT_ORIGINS.get(key, "")
-            # 对带默认域名的覆盖键（如 TG_API_HOST/QYWX_ORIGIN），兼容未显式写 scheme 的裸域名写法
+            prefix = key.split("_", 1)[0].upper() + "_"
+            # Phase 4-3 (D-03): 清空非默认源 URL/主机键时同步清除同渠道旧密钥，封堵两步绕过
+            if not new_val and old_val and not default_origin:
+                for sk, sv in list(existing.items()):
+                    sk_u = str(sk).upper()
+                    if sk_u == key or not sk_u.startswith(prefix):
+                        continue
+                    if is_secret_key(sk_u, explicit_secret_keys=("QYWX_AM", "WEBHOOK_HEADERS")) and str(sv or "").strip():
+                        in_v = incoming.get(sk)
+                        in_s = "" if in_v is None else str(in_v).strip()
+                        if sk not in incoming or not in_s or is_masked_secret_placeholder(in_s) or "****" in in_s:
+                            incoming[sk] = ""
+                continue
+            # 对带默认域名的覆盖键（如 TG_API_HOST/QYWX_ORIGIN）与纯主机键（SMTP_SERVER/TG_PROXY_HOST）统一归一化
             norm_new = new_val
-            if norm_new and default_origin and not norm_new.lower().startswith(("http://", "https://")) and " " not in norm_new:
+            if norm_new and (default_origin or key in {"SMTP_SERVER", "TG_PROXY_HOST"}) and not norm_new.lower().startswith(("http://", "https://")) and " " not in norm_new:
                 norm_new = f"https://{norm_new}"
             norm_old = old_val or default_origin
-            if norm_old and default_origin and not norm_old.lower().startswith(("http://", "https://")) and " " not in norm_old:
+            if norm_old and (default_origin or key in {"SMTP_SERVER", "TG_PROXY_HOST"}) and not norm_old.lower().startswith(("http://", "https://")) and " " not in norm_old:
                 norm_old = f"https://{norm_old}"
-            if (
-                norm_new
-                and norm_old
-                and norm_new.lower().startswith(("http://", "https://"))
-                and norm_old.lower().startswith(("http://", "https://"))
-                and not is_same_origin(norm_new, norm_old)
-            ):
-                prefix = key.split("_", 1)[0].upper() + "_"
+            origin_changed = False
+            if norm_new and norm_new.lower().startswith(("http://", "https://")):
+                if not norm_old:
+                    # 之前未配 URL/被清空但仍存有渠道密钥 -> 同样视为跨源变更
+                    origin_changed = True
+                elif norm_old.lower().startswith(("http://", "https://")) and not is_same_origin(norm_new, norm_old):
+                    origin_changed = True
+            if origin_changed:
                 for sk, sv in existing.items():
                     sk_u = str(sk).upper()
                     if sk_u == key or not sk_u.startswith(prefix):

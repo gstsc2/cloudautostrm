@@ -96,8 +96,22 @@ export interface Dl2ExtendedStats {
   error?: string
 }
 
+export interface Dl2SampleStrmResult {
+  ok: boolean
+  empty?: boolean
+  strm_rel_path: string | null
+  source?: 'manifest' | 'scan' | 'empty' | string
+}
+
 export async function runDl2PlaybackProbe(payload: Dl2PlaybackProbeIn): Promise<Dl2PlaybackProbeResult> {
   const { data } = await http.post<Dl2PlaybackProbeResult>('/dl2/probe', payload)
+  return data
+}
+
+export async function fetchDl2ProbeSampleStrm(): Promise<Dl2SampleStrmResult> {
+  const { data } = await http.get<Dl2SampleStrmResult>('/dl2/probe/sample-strm', {
+    headers: { 'X-Silent-Toast': '1' },
+  })
   return data
 }
 

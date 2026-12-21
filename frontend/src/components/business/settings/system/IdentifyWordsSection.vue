@@ -9,6 +9,8 @@ import {
   ArrowRight,
   ArrowUp,
   ChevronDown,
+  Copy,
+  Download,
   Loader2,
   Play,
   Plus,
@@ -23,9 +25,11 @@ import {
 import {
   clearLearnedAliases,
   deleteLearnedAlias,
+  exportGlobalIdentifyWords,
   fetchGlobalIdentifyWords,
   fetchLearnedAliases,
   fetchTmdbTvEpisodeGroups,
+  importGlobalIdentifyWords,
   promoteLearnedAlias,
   testIdentify,
   unblockLearnedAliasKey,
@@ -33,9 +37,16 @@ import {
   updateLearnedAliasesSettings,
 } from '@/api/monitorOrganize'
 import { searchTMDB } from '@/api/media'
+import { confirmSettingsReload, registerSettingsDirtyChecker } from '@/composables/useSettingsDirtyGuard'
 import { useToast } from '@/composables/useToast'
 import { TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
+import { copyToClipboard } from '@/lib/clipboard'
+import {
+  exportIdentifyWordsPortable,
+  mergeIdentifyRules,
+  parseIdentifyWordsImport,
+} from './identifyWordsCodec'
 import { useAuthStore } from '@/stores/auth'
 import type { TMDBBrief } from '@/types/media'
 import type {
@@ -53,9 +64,139 @@ const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const loading = ref(false)
 const saving = ref(false)
 const rules = ref<GlobalIdentifyWordRule[]>([])
-const savedSnapshot = ref('')
+const savedSnapshot = ref(JSON.stringify(rules.value))
 const activeCategory = ref<'all' | GlobalIdentifyWordRuleType>('all')
 const showSyntaxHelp = ref(false)
+
+// 共享词表复制与导入弹窗
+const importModalOpen = ref(false)
+const importRawText = ref('')
+const importMode = ref<'merge' | 'replace'>('merge')
+const importing = ref(false)
+const copyingShareList = ref(false)
+
+const importPreview = computed(() => parseIdentifyWordsImport(importRawText.value))
+const importTypeSummary = computed(() => {
+  const counts: Record<GlobalIdentifyWordRuleType, number> = {
+    ignore: 0,
+    replace: 0,
+    regex_replace: 0,
+    tmdb_bind: 0,
+    ep_offset: 0,
+  }
+  for (const r of importPreview.value.rules) {
+    counts[r.rule_type] = (counts[r.rule_type] || 0) + 1
+  }
+  const labels: Array<[GlobalIdentifyWordRuleType, string]> = [
+    ['ignore', '屏蔽词'],
+    ['replace', '片名替换'],
+    ['regex_replace', '格式替换'],
+    ['tmdb_bind', '直绑 TMDB'],
+    ['ep_offset', '集号偏移'],
+  ]
+  return labels
+    .filter(([k]) => counts[k] > 0)
+    .map(([k, label]) => `${label} ${counts[k]} 条`)
+})
+
+const importMergePreview = computed(() => {
+  if (!importPreview.value.rules.length) {
+    return { addedCount: 0, duplicateCount: 0 }
+  }
+  const res = mergeIdentifyRules(rules.value, importPreview.value.rules, importMode.value)
+  return { addedCount: res.addedCount, duplicateCount: res.duplicateCount }
+})
+
+async function handleCopyShareList() {
+  if (copyingShareList.value) return
+  copyingShareList.value = true
+  try {
+    let text = ''
+    let exportedCount = 0
+    if (!isDirty.value) {
+      const res = await exportGlobalIdentifyWords()
+      text = String(res?.text || '')
+      exportedCount = Number(res?.count ?? res?.items?.length ?? 0)
+    } else {
+      const local = exportIdentifyWordsPortable(rules.value)
+      text = local.text
+      exportedCount = local.exportedCount
+    }
+    if (!text || exportedCount === 0) {
+      toast.info('当前暂无可分享的已启用识别词')
+      return
+    }
+    const ok = await copyToClipboard(text)
+    if (ok) {
+      toast.success(
+        isDirty.value
+          ? `已复制当前未保存的 ${exportedCount} 条识别词，可直接分享或粘贴到其他设备`
+          : `已复制 ${exportedCount} 条识别词，可直接分享或粘贴到其他设备`,
+      )
+    } else {
+      toast.error('当前环境无法自动复制，请检查浏览器剪贴板权限')
+    }
+  } catch (e: any) {
+    toast.error(extractErrorMessage(e, '导出分享词表失败'))
+  } finally {
+    copyingShareList.value = false
+  }
+}
+
+function openImportModal() {
+  if (!canWrite.value || saving.value || loading.value || importing.value) return
+  importRawText.value = ''
+  importMode.value = 'merge'
+  importModalOpen.value = true
+}
+
+function closeImportModal() {
+  if (importing.value) return
+  importModalOpen.value = false
+}
+
+async function handleConfirmImport() {
+  if (!canWrite.value || importing.value || saving.value || loading.value) return
+  const parsed = importPreview.value
+  if (parsed.error) {
+    toast.error(parsed.error)
+    return
+  }
+  if (!parsed.rules.length) {
+    toast.info(
+      importMode.value === 'replace'
+        ? '覆盖导入至少需要 1 条有效规则，不会清空现有词表'
+        : '请先粘贴至少一条有效的识别词规则',
+    )
+    return
+  }
+  importing.value = true
+  try {
+    const res = await importGlobalIdentifyWords({
+      text: importRawText.value,
+      mode: importMode.value,
+    })
+    rules.value = (res.items || []).map((item) => ({
+      ...item,
+      media_type: item.media_type || 'auto',
+      episode_group_id: item.episode_group_id ?? null,
+      episode_offset: Number(item.episode_offset || 0),
+    }))
+    savedSnapshot.value = JSON.stringify(rules.value)
+    importModalOpen.value = false
+    const skippedCount = Number(res.skipped || 0)
+    const skipTip = skippedCount > 0 ? `（已跳过重复或无效 ${skippedCount} 条）` : ''
+    toast.success(
+      importMode.value === 'replace'
+        ? `已覆盖导入 ${Number(res.total || 0)} 条识别词${skipTip}`
+        : `已合并导入 ${Number(res.added || 0)} 条新识别词，共 ${Number(res.total || 0)} 条${skipTip}`,
+    )
+  } catch (e: any) {
+    toast.error(extractErrorMessage(e, '导入识别词失败，请检查规则内容后重试'))
+  } finally {
+    importing.value = false
+  }
+}
 
 // 内嵌「片名试认」实时沙盒
 const sandbox = reactive({
@@ -248,6 +389,9 @@ function pickTmdbForRule(item: TMDBBrief) {
 }
 
 const isDirty = computed(() => JSON.stringify(rules.value) !== savedSnapshot.value)
+registerSettingsDirtyChecker(() => isDirty.value, () => {
+  rules.value = JSON.parse(savedSnapshot.value)
+})
 
 // v3.3.0 WP-2.1: 按 tmdb_id 缓存已加载的 TMDB 剧集组列表
 const episodeGroupsByTmdb = reactive<Record<number, TmdbEpisodeGroupItem[]>>({})
@@ -292,9 +436,16 @@ function makeId() {
 }
 
 async function loadRules() {
+  if (loading.value || saving.value) return
+  if (isDirty.value && !(await confirmSettingsReload('识别词', '刷新'))) return
+  const beforeRefresh = JSON.stringify(rules.value)
   loading.value = true
   try {
     const res = await fetchGlobalIdentifyWords()
+    if (JSON.stringify(rules.value) !== beforeRefresh) {
+      toast.info('刷新时识别词有新的修改，已保留你的修改。')
+      return
+    }
     rules.value = (res.rules || []).map((item) => ({
       id: item.id || makeId(),
       enabled: item.enabled !== false,
@@ -403,7 +554,8 @@ async function handleSave() {
       toast.error(`第 ${i + 1} 条「直绑 TMDB」规则必须填写大于 0 的 TMDB ID`)
       return
     }
-    if (r.rule_type === 'ep_offset' && Number(r.episode_offset || 0) === 0) {
+    const isMpv2OffsetRule = r.rule_type === 'ep_offset' && String(r.pattern || '').includes('>>')
+    if (r.rule_type === 'ep_offset' && Number(r.episode_offset || 0) === 0 && !isMpv2OffsetRule) {
       toast.error(`第 ${i + 1} 条「集号偏移」规则请填写非 0 整数偏移量`)
       return
     }
@@ -492,11 +644,35 @@ onMounted(() => {
           </p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" class="h-8 gap-1 text-xs" :disabled="loading" @click="loadRules">
+          <Button
+            variant="outline"
+            size="sm"
+            class="h-8 gap-1 text-xs"
+            data-testid="copy-identify-words-btn"
+            :disabled="loading || copyingShareList || !rules.length"
+            @click="handleCopyShareList"
+          >
+            <Loader2 v-if="copyingShareList" class="h-3.5 w-3.5 animate-spin" />
+            <Copy v-else class="h-3.5 w-3.5" />
+            复制分享词表
+          </Button>
+          <Button
+            v-if="canWrite"
+            variant="outline"
+            size="sm"
+            class="h-8 gap-1 text-xs"
+            data-testid="import-identify-words-btn"
+            :disabled="loading || saving || importing"
+            @click="openImportModal"
+          >
+            <Download class="h-3.5 w-3.5" />
+            导入共享词表
+          </Button>
+          <Button variant="outline" size="sm" class="h-8 gap-1 text-xs" :disabled="loading || saving || importing" @click="loadRules">
             <RefreshCw class="h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
             刷新
           </Button>
-          <Button size="sm" class="h-8 gap-1 text-xs" :disabled="!canWrite || saving" @click="handleSave">
+          <Button size="sm" class="h-8 gap-1 text-xs" :disabled="!canWrite || saving || loading || importing" @click="handleSave">
             <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
             <Save v-else class="h-3.5 w-3.5" />
             保存规则
@@ -897,7 +1073,7 @@ onMounted(() => {
               <Plus class="h-3.5 w-3.5" />
               新增一条规则
             </Button>
-            <Button size="sm" class="h-8 gap-1 text-xs" :disabled="saving" @click="handleSave">
+            <Button size="sm" class="h-8 gap-1 text-xs" :disabled="saving || loading" @click="handleSave">
               <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
               <Save v-else class="h-3.5 w-3.5" />
               保存全部更改
@@ -1218,5 +1394,135 @@ onMounted(() => {
             </button>
           </div>
         </BaseModal>
+
+    <!-- 共享词表导入弹窗（居中毛玻璃弹窗） -->
+    <BaseModal
+      :open="importModalOpen"
+      title="导入共享词表"
+      subtitle="粘贴分享的识别词文本或备份内容，导入前会自动预览条数并去重"
+      size="md"
+      z-class="z-[80]"
+      :close-on-backdrop="!importing"
+      :close-on-esc="!importing"
+      @close="closeImportModal"
+    >
+      <div class="space-y-3.5">
+        <div class="space-y-1.5">
+          <div class="text-xs font-medium text-[hsl(var(--foreground))]">导入方式</div>
+          <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <button
+              type="button"
+              data-testid="import-mode-merge"
+              class="rounded-xl border px-3 py-2 text-left text-xs transition cursor-pointer"
+              :class="
+                importMode === 'merge'
+                  ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.1)] text-[hsl(var(--foreground))]'
+                  : 'border-[hsl(var(--border))] bg-[hsl(var(--background)/0.65)] text-[hsl(var(--muted-foreground))] hover:border-[hsl(var(--primary)/0.45)]'
+              "
+              @click="importMode = 'merge'"
+            >
+              <div class="font-semibold">合并追加（推荐）</div>
+              <div class="mt-0.5 text-[11px] opacity-80">保留现有规则，仅补充不重复的新词条</div>
+            </button>
+            <button
+              type="button"
+              data-testid="import-mode-replace"
+              class="rounded-xl border px-3 py-2 text-left text-xs transition cursor-pointer"
+              :class="
+                importMode === 'replace'
+                  ? 'border-amber-500/70 bg-amber-500/10 text-[hsl(var(--foreground))]'
+                  : 'border-[hsl(var(--border))] bg-[hsl(var(--background)/0.65)] text-[hsl(var(--muted-foreground))] hover:border-amber-500/45'
+              "
+              @click="importMode = 'replace'"
+            >
+              <div class="font-semibold">覆盖导入</div>
+              <div class="mt-0.5 text-[11px] opacity-80">用本次粘贴的词表整体替换现有规则</div>
+            </button>
+          </div>
+          <p
+            v-if="importMode === 'replace'"
+            class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300"
+          >
+            注意：选择「覆盖导入」后，原有 {{ rules.length }} 条规则将被替换，建议先点右上角「复制分享词表」留存备份。
+          </p>
+          <p
+            v-if="isDirty"
+            class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] px-2.5 py-1.5 text-[11px] text-[hsl(var(--muted-foreground))]"
+          >
+            提示：导入将基于已保存的词表执行，建议先保存当前未提交的修改以免丢失。
+          </p>
+        </div>
+
+        <div class="space-y-1.5">
+          <label class="block text-xs font-medium text-[hsl(var(--foreground))]" for="import-identify-words-textarea">
+            粘贴词表内容
+          </label>
+          <textarea
+            id="import-identify-words-textarea"
+            v-model="importRawText"
+            rows="7"
+            class="w-full resize-y rounded-xl border border-[hsl(var(--input))] bg-[hsl(var(--background)/0.85)] px-3 py-2 font-mono text-xs leading-relaxed text-[hsl(var(--foreground))] focus:border-[hsl(var(--primary))] focus:outline-none focus:ring-1 focus:ring-[hsl(var(--primary))]"
+            placeholder="每行一条规则，示例：&#10;抢鲜版（屏蔽词）&#10;花少6 => 花儿与少年 S06（片名替换）&#10;某番剧关键词 => {[tmdbid=12345;type=tv;s=1]}（直绑作品）&#10;某长篇番剧 >> EP-12（集号偏移）&#10;也支持直接粘贴本工具导出的备份内容"
+          />
+        </div>
+
+        <div
+          v-if="importRawText.trim()"
+          data-testid="import-identify-words-preview"
+          class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.28)] px-3 py-2.5 text-xs space-y-1.5"
+        >
+          <p v-if="importPreview.error" class="text-rose-600 dark:text-rose-400">
+            {{ importPreview.error }}
+          </p>
+          <template v-else>
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="font-medium text-[hsl(var(--foreground))]">
+                已识别 {{ importPreview.rules.length }} 条规则
+              </span>
+              <span
+                v-if="importMode === 'merge' && importMergePreview.duplicateCount > 0"
+                class="text-[11px] text-[hsl(var(--muted-foreground))]"
+              >
+                （重复 {{ importMergePreview.duplicateCount }} 条将跳过，实际新增 {{ importMergePreview.addedCount }} 条）
+              </span>
+              <span
+                v-if="importPreview.skippedLines.length > 0"
+                class="text-[11px] text-amber-700 dark:text-amber-300"
+              >
+                （另有 {{ importPreview.skippedLines.length }} 行已跳过）
+              </span>
+            </div>
+            <div v-if="importTypeSummary.length" class="flex flex-wrap gap-1.5">
+              <Badge v-for="pill in importTypeSummary" :key="pill" variant="outline" class="text-[10px]">
+                {{ pill }}
+              </Badge>
+            </div>
+            <p
+              v-if="importMode === 'replace' && !importPreview.rules.length"
+              data-testid="import-replace-empty-warning"
+              class="text-[11px] text-rose-600 dark:text-rose-400"
+            >
+              覆盖导入至少需要 1 条有效规则，不会清空现有词表。
+            </p>
+          </template>
+        </div>
+      </div>
+
+      <template #footer>
+        <Button variant="outline" size="sm" class="h-8 text-xs" :disabled="importing" @click="closeImportModal">
+          取消
+        </Button>
+        <Button
+          size="sm"
+          class="h-8 gap-1 text-xs"
+          data-testid="confirm-import-identify-words-btn"
+          :disabled="importing || saving || loading || Boolean(importPreview.error) || !importPreview.rules.length"
+          @click="handleConfirmImport"
+        >
+          <Loader2 v-if="importing" class="h-3.5 w-3.5 animate-spin" />
+          确认导入（{{ importMode === 'merge' ? importMergePreview.addedCount : importPreview.rules.length }} 条）
+        </Button>
+      </template>
+    </BaseModal>
   </div>
 </template>

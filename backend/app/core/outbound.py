@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 OUTBOUND_PROXY_CONFIG_KEY = "outbound_proxy"
 
-ALLOWED_SCOPES: tuple[str, ...] = ("drive_api", "tmdb", "ai", "notify", "telegram", "subreq", "juying", "re0")
+ALLOWED_SCOPES: tuple[str, ...] = ("drive_api", "tmdb", "ai", "notify", "telegram", "subreq", "pt_qb", "juying", "re0")
 
 DOMESTIC_CLOUD_NO_PROXY_DOMAINS: tuple[str, ...] = (
     ".115.com",
@@ -40,6 +40,8 @@ DOMESTIC_CLOUD_NO_PROXY_DOMAINS: tuple[str, ...] = (
     ".alipan.com",
     ".aliyundrive.com",
     ".xunlei.com",
+    ".douban.com",
+    ".doubanio.com",
 )
 
 DEFAULT_NO_PROXY: list[str] = [
@@ -152,22 +154,48 @@ def save_outbound_proxy_config(db: Session, payload: dict[str, Any]) -> dict[str
 
     if "enabled" in payload and payload["enabled"] is not None:
         merged["enabled"] = bool(payload["enabled"])
+    old_url = str(existing.get("url") or "").strip()
+    old_pwd = str(existing.get("password") or "").strip()
+    url_changed_origin = False
+    url_cleared = False
     if "url" in payload and payload["url"] is not None:
         url = str(payload["url"]).strip()
-        if url and "***@" in url and existing.get("url"):
+        if url and "***@" in url and old_url:
             from app.core.net_safety import mask_url_credentials
 
-            if mask_url_credentials(str(existing["url"])) == url:
-                url = str(existing["url"])
-        merged["url"] = _normalize_proxy_url(url) if url else ""
+            if mask_url_credentials(old_url) == url:
+                url = old_url
+        norm_new = _normalize_proxy_url(url) if url else ""
+        if not norm_new:
+            if old_url:
+                url_cleared = True
+        else:
+            old_p = urlparse(old_url) if old_url else None
+            new_p = urlparse(norm_new)
+            old_host = (old_p.hostname or "").lower() if old_p else ""
+            new_host = (new_p.hostname or "").lower()
+            old_port = old_p.port if old_p else None
+            new_port = new_p.port
+            old_scheme = (old_p.scheme or "").lower() if old_p else ""
+            new_scheme = (new_p.scheme or "").lower()
+            if not old_url or (old_scheme, old_host, old_port) != (new_scheme, new_host, new_port):
+                url_changed_origin = True
+        merged["url"] = norm_new
     if "username" in payload and payload["username"] is not None:
         merged["username"] = str(payload["username"]).strip()
     if "password" in payload and payload["password"] is not None:
         raw_pwd = str(payload["password"])
         if is_masked_secret_placeholder(raw_pwd):
-            merged["password"] = existing.get("password", "")
+            if url_changed_origin and old_pwd:
+                raise ValueError("更换出站代理地址时必须重新填写代理密码（安全策略禁止将已保存密钥发往其他主机）")
+            merged["password"] = "" if url_cleared else existing.get("password", "")
         else:
             merged["password"] = raw_pwd
+    elif url_changed_origin and old_pwd:
+        raise ValueError("更换出站代理地址时必须重新填写代理密码（安全策略禁止将已保存密钥发往其他主机）")
+    elif url_cleared and old_pwd:
+        # Phase 4-3 (D-02/D-03): 清空代理地址时同步清空旧密码，堵死“先清空再改新主机”两步绕过
+        merged["password"] = ""
     if "scope" in payload and isinstance(payload["scope"], list):
         merged["scope"] = [str(s).strip() for s in payload["scope"] if str(s).strip() in ALLOWED_SCOPES]
     if "no_proxy" in payload and isinstance(payload["no_proxy"], list):

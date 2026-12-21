@@ -1,3 +1,5 @@
+import { playbackMessage, proxyModeLabel } from '@/lib/playbackDiagnosis'
+import { driveTypeLabel } from '@/utils/driveType'
 import fs from 'node:fs'
 import path from 'node:path'
 import ts from 'typescript'
@@ -134,10 +136,10 @@ function makeStats(total: number) {
     errors: 0,
     avg_ms: { resolve: 12, total: 35 },
     trend_granularity: 'hour',
-    trend: [],
+    trend: total ? [{ bucket: '10:00', total, cache_hits: 0, errors: 0, avg_total_ms: 35 }] : [],
     hot_items: [],
     by_client: {},
-    by_drive: {},
+    by_drive: { quark: total },
   }
 }
 
@@ -185,15 +187,27 @@ describe('PlaybackTelemetryTab (v2.63.0 WP-2.1)', () => {
           useToast: () => ({ toast: { success: mockToastSuccess, error: mockToastError, info: vi.fn() } }),
         },
         '@/constants/permissions': { TASK_WRITE: 'task:write' },
+        '@/utils/driveType': { driveTypeLabel },
         '@/lib/driveAuth': { extractErrorMessage: (_e: unknown, fallback: string) => fallback },
         '@/lib/monitorOrganize': { formatTime: (v: string) => v || '—' },
+        '@/lib/playbackDiagnosis': { playbackMessage, proxyModeLabel, diagnosePlaybackRecord: () => null },
         '@/stores/auth': { useAuthStore: () => ({ permissions: ['task:write'] }) },
+        'vue-router': { useRouter: () => ({ push: vi.fn() }) },
       },
       { mounted: mountedHooks, unmounted: unmountedHooks },
     )
     const renderFn = comp.setup({}, { expose: () => {}, emit: () => {}, attrs: {}, slots: {} })
     return {
-      renderFn,
+      async renderButtons() {
+        let buttons: ReturnType<typeof collectButtonHandlers> = []
+        await renderToString(createSSRApp({
+          render() {
+            buttons = collectButtonHandlers(renderFn({}, []))
+            return null
+          },
+        }))
+        return buttons
+      },
       renderHtml: async () => renderToString(createSSRApp(defineComponent({ render: () => renderFn({}, []) }))),
     }
   }
@@ -215,10 +229,12 @@ describe('PlaybackTelemetryTab (v2.63.0 WP-2.1)', () => {
   it('does not flash empty prompt while loading === true, and shows empty prompt after resolving empty', async () => {
     const recordsDeferred = createDeferred<{ data: { total: number; page: number; page_size: number; items: any[] } }>()
     const statsDeferred = createDeferred<{ data: ReturnType<typeof makeStats> }>()
+    const seedDeferred = createDeferred<{ data: any }>()
 
     mockHttpGet.mockImplementation((url: string) => {
       if (url === '/playback/records') return recordsDeferred.promise
       if (url === '/playback/stats') return statsDeferred.promise
+      if (url === '/playback/seeding-dashboard') return seedDeferred.promise
       throw new Error(`Unexpected URL: ${url}`)
     })
 
@@ -235,6 +251,20 @@ describe('PlaybackTelemetryTab (v2.63.0 WP-2.1)', () => {
 
     recordsDeferred.resolve({ data: { total: 0, page: 1, page_size: 50, items: [] } })
     statsDeferred.resolve({ data: makeStats(0) })
+    seedDeferred.resolve({
+      data: {
+        hours: 24,
+        summary: { total: 0, success: 0, failed: 0, seeded_accounts_count: 0 },
+        by_target: [],
+        by_source: [],
+        active_leases: [],
+        bound_accounts_count: 0,
+        total_active_ips: 0,
+        write_budget_snapshot: { accounts: {
+          '43': { account_name: '影音子号', drive_type: '115', last_hour_attempts: 2 },
+        } },
+      },
+    })
     await loadPromise
     await nextTick()
 
@@ -242,6 +272,9 @@ describe('PlaybackTelemetryTab (v2.63.0 WP-2.1)', () => {
     expect(emptyHtml).toContain('暂无 302 播放记录')
     expect(emptyHtml).not.toContain('采集 302 日志')
     expect(emptyHtml).toContain('Go 播放引擎实时自动记录')
+    expect(emptyHtml).toContain('seeding-dashboard-card')
+    expect(emptyHtml).toContain('影音子号')
+    expect(emptyHtml).not.toContain('>43</span>')
   })
 
   it('cancels stale requests via reqSeq + AbortController on rapid window switch and skips stats on pagination', async () => {
@@ -252,40 +285,46 @@ describe('PlaybackTelemetryTab (v2.63.0 WP-2.1)', () => {
       return deferred.promise
     })
 
-    const { renderFn, renderHtml } = mountComponent()
+    const { renderButtons, renderHtml } = mountComponent()
 
     // 1. Initial mount load (24h)
     const initialLoad = mountedHooks[0]()
-    expect(calls).toHaveLength(2)
+    expect(calls).toHaveLength(3)
     const req1Rec = calls[0]
     const req1Stats = calls[1]
+    const req1Seed = calls[2]
     expect(req1Rec.signal?.aborted).toBe(false)
 
     // 2. Rapidly switch to 7天
-    let buttons = collectButtonHandlers(renderFn({}, []))
+    let buttons = await renderButtons()
     const btn7d = buttons.find((b) => b.text === '7天')
     expect(btn7d).toBeDefined()
     btn7d!.onClick()
 
     expect(req1Rec.signal?.aborted).toBe(true)
     expect(req1Stats.signal?.aborted).toBe(true)
-    expect(calls).toHaveLength(4)
-    const req2Rec = calls[2]
-    const req2Stats = calls[3]
+    expect(req1Seed.signal?.aborted).toBe(true)
+    expect(calls).toHaveLength(6)
+    const req2Rec = calls[3]
+    const req2Stats = calls[4]
+    const req2Seed = calls[5]
 
     // 3. Rapidly switch to 30天
-    buttons = collectButtonHandlers(renderFn({}, []))
+    buttons = await renderButtons()
     const btn30d = buttons.find((b) => b.text === '30天')
     expect(btn30d).toBeDefined()
     btn30d!.onClick()
 
     expect(req2Rec.signal?.aborted).toBe(true)
     expect(req2Stats.signal?.aborted).toBe(true)
-    expect(calls).toHaveLength(6)
-    const req3Rec = calls[4]
-    const req3Stats = calls[5]
+    expect(req2Seed.signal?.aborted).toBe(true)
+    expect(calls).toHaveLength(9)
+    const req3Rec = calls[6]
+    const req3Stats = calls[7]
+    const req3Seed = calls[8]
     expect(req3Rec.signal?.aborted).toBe(false)
     expect(req3Stats.params).toEqual({ hours: 720, top_n: 10 })
+    expect(req3Seed.params).toEqual({ hours: 720 })
 
     // 4. Resolve latest (30天) first, then resolve stale (24h) later -> stale must NOT overwrite
     req3Rec.deferred.resolve({
@@ -309,25 +348,40 @@ describe('PlaybackTelemetryTab (v2.63.0 WP-2.1)', () => {
       },
     })
     req3Stats.deferred.resolve({ data: makeStats(333) })
+    req3Seed.deferred.resolve({
+      data: {
+        hours: 720,
+        summary: { total: 12, success: 11, failed: 1, seeded_accounts_count: 2 },
+        by_target: [],
+        by_source: [],
+        active_leases: [],
+        bound_accounts_count: 0,
+        total_active_ips: 0,
+        write_budget_snapshot: {},
+      },
+    })
     await Promise.resolve()
     await nextTick()
 
     req1Rec.deferred.resolve({ data: { total: 10, page: 1, page_size: 50, items: [] } })
     req1Stats.deferred.resolve({ data: makeStats(111) })
+    req1Seed.deferred.resolve({ data: null })
     req2Rec.deferred.reject({ name: 'CanceledError', code: 'ERR_CANCELED' })
     req2Stats.deferred.reject({ name: 'CanceledError', code: 'ERR_CANCELED' })
+    req2Seed.deferred.reject({ name: 'CanceledError', code: 'ERR_CANCELED' })
     await initialLoad
     await nextTick()
 
     const afterRaceHtml = await renderHtml()
     expect(afterRaceHtml).toContain('333')
+    expect(afterRaceHtml).toContain('网盘 夸克')
     expect(afterRaceHtml).not.toContain('>111<')
     expect(afterRaceHtml).toContain('最新30天影片')
     expect(mockToastError).not.toHaveBeenCalled()
 
     // 5. Pagination calls /playback/records ONLY and does NOT re-fetch /playback/stats
     const beforePageCalls = calls.length
-    buttons = collectButtonHandlers(renderFn({}, []))
+    buttons = await renderButtons()
     const nextPageBtn = buttons.find((b) => b.text === '下一页')
     expect(nextPageBtn).toBeDefined()
     nextPageBtn!.onClick()

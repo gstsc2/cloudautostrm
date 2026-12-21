@@ -123,7 +123,8 @@ function getFocusableElements(root: HTMLElement): HTMLElement[] {
     '[tabindex]:not([tabindex="-1"])',
   ].join(',')
   return Array.from(root.querySelectorAll<HTMLElement>(selector)).filter(
-    (el) => !el.hasAttribute('disabled') && el.getAttribute('aria-hidden') !== 'true',
+    (el) => el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length > 0
+      && !el.closest('[hidden], [inert], [aria-hidden="true"]'),
   )
 }
 
@@ -164,11 +165,11 @@ function onKeydown(e: KeyboardEvent): void {
     const last = focusables[focusables.length - 1]
     const active = document.activeElement as HTMLElement | null
     if (e.shiftKey) {
-      if (!active || active === first || !dialogRef.value.contains(active)) {
+      if (!active || active === first || !focusables.includes(active)) {
         e.preventDefault()
         last.focus()
       }
-    } else if (!active || active === last || !dialogRef.value.contains(active)) {
+    } else if (!active || active === last || !focusables.includes(active)) {
       e.preventDefault()
       first.focus()
     }
@@ -184,7 +185,7 @@ watch(
       acquireScrollLock()
       window.addEventListener('keydown', onKeydown)
       await nextTick()
-      if (dialogRef.value) {
+      if (props.open && openModalStack.at(-1) === instanceToken && dialogRef.value) {
         const focusables = getFocusableElements(dialogRef.value)
         if (focusables.length > 0) {
           focusables[0].focus({ preventScroll: true })

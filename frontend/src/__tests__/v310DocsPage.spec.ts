@@ -53,7 +53,7 @@ function loadDocsPageSfc() {
     'vue-router': {
       useRoute: () => ({ hash: '', path: '/docs' }),
     },
-    '@/components/ui/BaseModal.vue': { default: BaseModalStub },
+    '@/components/ui/BaseModal.vue': { __esModule: true, default: BaseModalStub },
     '@/lib/clipboard': { copyToClipboard: async () => true },
   }
   const customRequire = (id: string): unknown => {
@@ -106,16 +106,17 @@ describe('v3.1.0 DocsPage CAS copy cleanup, mobile table & floating TOC/top cont
     expect(source).toContain('lg:bottom-6 lg:right-6')
     expect(source).toContain('z-class="z-[80]"')
     expect(source).toContain('<BaseModal')
+    expect(html).not.toContain('data-testid="base-modal-stub"')
     expect(source).not.toContain('<Sheet')
     expect(source).toContain('closest(\'main\')')
     expect(source).toContain('onBeforeUnmount')
     expect(source).toContain('removeEventListener')
     expect(source).toContain('copyToClipboard')
     expect(source).not.toContain('navigator.clipboard')
-    expect(source).not.toMatch(/永久|免费/)
+    expect(source).not.toMatch(/\u6c38\u4e45|\u514d\u8d39/)
 
-    // 4) sw.js 缓存版本号遵循 cloudautostrm-shell-v3.x.y-rN 递增规范
+    // 4) sw.js 缓存版本号遵循 cloudautostrm-shell-v3.x.y[-beta.N|-rc.N]-rN 递增规范
     const swSource = fs.readFileSync(SW_PATH, 'utf8')
-    expect(swSource).toMatch(/const CACHE_NAME = 'cloudautostrm-shell-v3\.\d+\.\d+-r\d+'/)
+    expect(swSource).toMatch(/const CACHE_NAME = 'cloudautostrm-shell-v3\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?-r\d+'/)
   })
 })

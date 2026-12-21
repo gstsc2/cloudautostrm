@@ -1,13 +1,4 @@
-"""v2.61.0 Batch A1: 开源控制面（Shell）调用核心边车（Core）的统一门面。
-
-支持三种运行态：
-- `external`：显式配置 `CORE_BASE_URL` 或双进程分离模式（`APP_ROLE=control` + `DUAL_PROCESS_PLAYBACK=1`），
-  通过回环 HTTP + `X-Core-Internal-Token` + 禁用系统代理（`proxies={"http": None, "https": None}`）调用核心边车；
-- `inprocess`：单进程且本机存在内置核心模块（`app.services.dl2_redirect` 可导入且未设 `CORE_FORCE_ABSENT=1`），
-  直接执行进程内调用（零 HTTP 开销）；
-- `absent`：独立运行开源控制面且未挂核心边车，探针返回 `state="absent"`，非关键缓存同步返回 `skipped` 不抛错，
-  主动播放/CAS/WebDAV 请求通过 `require_core_available` / `raise_core_unavailable` 优雅返回 HTTP 503 + `CORE_ENGINE_UNAVAILABLE`。
-"""
+"""开源控制面调用核心边车的统一门面，隔离外置、内置和缺少核心的运行环境。"""
 
 from __future__ import annotations
 
@@ -28,7 +19,8 @@ from app.core.internal_token import build_internal_auth_headers
 from app.core.path_utils import escape_like as _escape_like_pattern
 from app.core.playback_contract import DL2_DRIVE_SPECS
 from app.core.settings import settings
-from app.services.playback_sync import is_control_with_split_playback
+from app.services.playback_sync import is_control_with_split_playback, invalidate_runtime_generation
+from app.services.core_rpc import _raise_from_core_response, _extract_health_error
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +30,7 @@ _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
 
 def get_core_base_url() -> str:
     """获取核心边车内部基址：优先 CORE_BASE_URL，回退 PLAYBACK_INTERNAL_URL / settings.playback_internal_url。"""
-    raw = str(os.getenv("CORE_BASE_URL") or os.getenv("PLAYBACK_INTERNAL_URL") or getattr(settings, "playback_internal_url", "http://127.0.0.1:8001") or "http://127.0.0.1:8001").strip()
+    raw = str(os.getenv("CORE_BASE_URL") or os.getenv("PLAYBACK_INTERNAL_URL") or getattr(settings, "playback_internal_url", "") or "").strip()
     return raw.rstrip("/")
 
 
@@ -62,6 +54,11 @@ def raise_core_unavailable(feature: str = "播放与 CAS 核心服务") -> NoRet
     raise ApiError(code="CORE_ENGINE_UNAVAILABLE", message=f"{label}不可用：未检测到 cloudautostrm-core 核心边车服务", http_status=503)
 
 
+def require_inprocess(feature="副本任务"):
+    if get_core_mode() != "inprocess":
+        raise_core_unavailable(feature)
+
+
 def require_core_available(feature: str = "播放与 CAS 核心服务") -> None:
     """校验核心引擎可用（external 或 inprocess），absent 态立即抛 503 CORE_ENGINE_UNAVAILABLE。"""
     if get_core_mode() == "absent":
@@ -69,9 +66,7 @@ def require_core_available(feature: str = "播放与 CAS 核心服务") -> None:
 
 
 def _core_request(
-    method: str,
-    path: str,
-    *,
+    method: str, path: str, *,
     json_body: dict[str, Any] | None = None,
     params: dict[str, Any] | None = None,
     timeout: tuple[float, float] | float = (0.6, 3.0),
@@ -81,7 +76,7 @@ def _core_request(
     verb = str(method or "GET").strip().upper()
     kwargs: dict[str, Any] = {
         "headers": build_internal_auth_headers(),
-        "proxies": {"http": None, "https": None},
+        "proxies": {"http": "", "https": ""}, "allow_redirects": False,
     }
     if json_body is not None:
         kwargs["json"] = json_body
@@ -94,30 +89,8 @@ def _core_request(
     return requests.request(verb, url, timeout=timeout, **kwargs)
 
 
-def _raise_from_core_response(resp: requests.Response, *, feature: str) -> NoReturn:
-    data: dict[str, Any] = {}
-    try:
-        parsed = resp.json() if resp.content else {}
-        if isinstance(parsed, dict):
-            data = parsed
-    except (TypeError, ValueError) as exc:
-        logger.debug("core_client parse error response failed feature=%s err=%s", feature, exc)
-    default_code = "CORE_ENGINE_UNAVAILABLE" if resp.status_code >= 500 else "INTERNAL_ERROR"
-    err_code = str(data.get("code") or default_code).strip() or default_code
-    err_msg = str(data.get("message") or f"{feature}失败（核心边车返回 HTTP {resp.status_code}）").strip()
-    raise ApiError(
-        code=err_code,
-        message=err_msg,
-        http_status=int(resp.status_code),
-        detail=data.get("detail"),
-    )
-
-
 def _core_json_call(
-    method: str,
-    path: str,
-    *,
-    feature: str,
+    method: str, path: str, *, feature: str,
     json_body: dict[str, Any] | None = None,
     params: dict[str, Any] | None = None,
     timeout: tuple[float, float] | float = (0.8, 15.0),
@@ -143,18 +116,6 @@ def _core_json_call(
     return data if isinstance(data, dict) else {}
 
 
-def _extract_health_error(data: dict[str, Any]) -> str:
-    rp = data.get("reverse_proxy") if isinstance(data.get("reverse_proxy"), dict) else {}
-    rp_err = str(rp.get("last_error") or "").strip()
-    if data.get("dl2_enabled") is False:
-        return "DL2_ENABLED=0"
-    if rp_err:
-        return f"反代异常：{rp_err[:100]}"
-    if rp.get("enabled"):
-        return str(rp.get("note") or "可选反代监听异常")[:100]
-    return "unhealthy"
-
-
 def probe_core_health(*, timeout: float = 2.0) -> dict[str, Any]:
     """探测核心引擎健康态（external 走 /api/dl2/internal/health，inprocess 构造本地等价快照，absent 返回 state='absent'）。"""
     mode = get_core_mode()
@@ -176,6 +137,8 @@ def probe_core_health(*, timeout: float = 2.0) -> dict[str, Any]:
 
         dl2_on = bool(dl2_redirect.is_dl2_enabled())
         dp_metrics = uds_control_service.fetch_dataplane_metrics(timeout=min(1.5, float(timeout)))
+        if uds_control_service.get_dataplane_admin_addr() and not dp_metrics.get("ok"):
+            return {**dp_metrics, "mode": mode, "state": "unavailable", "reachable": False}
         rp_status = dp_metrics.get("reverse_proxy") if isinstance(dp_metrics.get("reverse_proxy"), dict) else {
             "enabled": False,
             "running": False,
@@ -213,23 +176,9 @@ def probe_core_health(*, timeout: float = 2.0) -> dict[str, Any]:
 
     t0 = time.monotonic()
     try:
-        resp = _core_request(
-            "GET",
-            "/api/dl2/internal/health",
-            timeout=(min(1.0, float(timeout)), float(timeout)),
-        )
+        resp = _core_request("GET", "/api/dl2/internal/health", timeout=(min(1.0, float(timeout)), float(timeout)))
         latency_ms = int((time.monotonic() - t0) * 1000)
-        if resp.status_code != 200:
-            return {
-                "mode": "external",
-                "available": False,
-                "ok": False,
-                "reachable": False,
-                "state": "unreachable",
-                "latency_ms": latency_ms,
-                "error": f"HTTP {resp.status_code}",
-            }
-        data = resp.json() if resp.content else {}
+        data = resp.json() if resp.status_code == 200 and resp.content else None
         if not isinstance(data, dict):
             return {
                 "mode": "external",
@@ -238,9 +187,9 @@ def probe_core_health(*, timeout: float = 2.0) -> dict[str, Any]:
                 "reachable": False,
                 "state": "unreachable",
                 "latency_ms": latency_ms,
-                "error": "invalid_json_payload",
+                "error": "invalid_json_payload" if resp.status_code == 200 else f"HTTP {resp.status_code}",
             }
-        is_ok = bool(data.get("ok", True))
+        is_ok = data.get("ok") is True
         detail_err = None if is_ok else _extract_health_error(data)
         return {
             "mode": "external",
@@ -271,10 +220,9 @@ def fetch_core_stats(*, timeout: float = 1.5) -> dict[str, Any]:
         return {"source": "absent", "available": False}
 
     if mode == "inprocess":
-        from app.services.dl2_playback_probe import build_internal_playback_stats_snapshot
-
-        snap = build_internal_playback_stats_snapshot()
-        return {**snap, "source": "local", "available": True}
+        from app.services.playback_sync import fetch_playback_stats_snapshot
+        from app.services.uds_control_service import get_dataplane_admin_addr
+        return {**fetch_playback_stats_snapshot(timeout=timeout), "source": "go_dataplane" if get_dataplane_admin_addr() else "local"}
 
     try:
         resp = _core_request(
@@ -286,7 +234,7 @@ def fetch_core_stats(*, timeout: float = 1.5) -> dict[str, Any]:
             return {"source": "unreachable", "available": False, "error": f"HTTP {resp.status_code}"}
         data = resp.json() if resp.content else {}
         if isinstance(data, dict):
-            return {**data, "source": "playback_process", "available": True}
+            return {"available": True, **data, "source": "playback_process"}
         return {"source": "unreachable", "available": False, "error": "invalid_json_payload"}
     except Exception as exc:
         return {"source": "unreachable", "available": False, "error": str(exc)[:140]}
@@ -353,6 +301,8 @@ def notify_core_sync(
         "accounts": list(accounts) if accounts else None,
     }
     read_timeout = 15.0 if reload_reverse_proxy else (3.0 if clear_head_cache else 1.5)
+    if clear_dl2_cache and invalidate_accounts:
+        read_timeout = max(read_timeout, 5.0)  # Snapshot push plus live Go metrics.
     try:
         resp = _core_request(
             "POST",
@@ -361,12 +311,11 @@ def notify_core_sync(
             timeout=(0.6, read_timeout),
         )
         ok = 200 <= resp.status_code < 300
-        if not return_detail:
-            return ok
         data = resp.json() if (ok and resp.content) else {}
-        if isinstance(data, dict) and ok:
-            return {**data, "ok": True, "mode": "external"}
-        return {"ok": False, "mode": "external", "error": f"HTTP {resp.status_code}"}
+        if not ok or not isinstance(data, dict):
+            return {"ok": False, "mode": "external", "error": f"HTTP {resp.status_code}"} if return_detail else False
+        accepted = data.get("ok") is True and data.get("applied", True) is True
+        return {**data, "ok": accepted, "mode": "external"} if return_detail else accepted
     except Exception as exc:
         logger.warning("core_client notify_core_sync failed: %s", exc)
         if not return_detail:
@@ -719,7 +668,8 @@ def get_reverse_proxy_status(*, timeout: float = 2.0) -> dict[str, Any]:
                 "last_error": str(exc)[:140],
             }
 
-    from app.services.uds_control_service import _is_reverse_proxy_env_disabled, fetch_dataplane_metrics
+    from app.services.snapshot_proxy import _is_reverse_proxy_env_disabled
+    from app.services.uds_control_service import fetch_dataplane_metrics
 
     env_mode = "0" if _is_reverse_proxy_env_disabled() else (str(os.getenv("REVERSE_PROXY_302_ENABLED") or "auto").strip() or "auto")
     dp = fetch_dataplane_metrics(timeout=timeout)
@@ -762,52 +712,121 @@ def reload_reverse_proxy(*, timeout: float = 15.0) -> dict[str, Any]:
     return get_reverse_proxy_status(timeout=min(2.0, float(timeout)))
 
 
-def invalidate_local_routing_policy_cache() -> None:
-    """M2: 纯内存零 DB 失效本进程路由策略缓存（仅 inprocess 态执行，绝不在调用方事务内另起 SessionLocal）。"""
+def routing_rpc(method, path, **params):
+    return _core_json_call(method, "/internal/v1/routing/" + path, feature="分流工作台",
+                           params=params, timeout=(0.8, 3 if method == "GET" else 60))
+
+
+def read_admission_authority(*, reconcile_sync: bool = False):
+    if get_core_mode() == "external":
+        try:
+            result = routing_rpc("GET", "admission", reconcile_sync=reconcile_sync)
+            return result.get("live") or {}, result.get("status") or {}
+        except ApiError as exc:
+            logger.warning("External admission unavailable status=%s", exc.http_status)
+            return {}, {}
     if get_core_mode() != "inprocess":
-        return
+        return {}, {}
+    from app.services.uds_control_service import call_dataplane_admin
+    live = call_dataplane_admin("GET", "/go-admin/v1/admission/accounts", timeout=1.5)
+    status = call_dataplane_admin("GET", "/go-admin/v1/status", timeout=1.5) if reconcile_sync else None
+    return live or {}, status or {}
+
+
+def clear_dataplane_account(account_id: int) -> dict[str, Any]:
+    if get_core_mode() == "external":
+        return routing_rpc("POST", f"accounts/{int(account_id)}/release-leases")
+    require_inprocess("清理准入账本")
+    from app.services.uds_control_service import clear_dataplane_account as clear
+    return clear(account_id)
+
+
+def materialize_replica_job(**kwargs):
+    require_inprocess()
+    from app.services.playback_replica.materialize import ensure_sub_replica
+    return ensure_sub_replica(**kwargs)
+
+def materialize_replica_batch_115(**kwargs):
+    require_inprocess()
+    from app.services.playback_replica.materialize import ensure_115_sub_replicas_batch
+    return ensure_115_sub_replicas_batch(**kwargs)
+
+def request_dataplane_write_permit(account_id: int, drive_type: str, *, purpose: str = "seeding", session_bind=None) -> tuple[bool, str]:
+    require_inprocess("写入许可")
+    from app.services.uds_control_service import request_dataplane_write_permit as _req
+    return _req(account_id, drive_type, purpose=purpose, session_bind=session_bind)
+
+
+def invalidate_local_routing_policy_cache() -> None:
+    """M2: 纯内存零 DB 失效本进程路由策略缓存（仅 inprocess 态执行）。"""
+    if get_core_mode() != "inprocess": return
     try:
         from app.services import dl2_redirect
-
         dl2_redirect.invalidate_dl2_routing_policy_cache()
     except Exception as exc:
         logger.debug("core_client invalidate_local_routing_policy_cache skipped: %s", exc)
 
-
 def update_local_accel_config_cache(cfg: dict[str, Any]) -> None:
     _ = cfg
-    if get_core_mode() != "inprocess":
-        return
+    if get_core_mode() != "inprocess": return
     try:
         from app.services.uds_control_service import push_dataplane_snapshot
         push_dataplane_snapshot()
     except Exception as exc:
         logger.debug("core_client update_local_accel_config_cache skipped: %s", exc)
 
-
 def evict_drive_playback_cache(drive_type: str, *, push_snapshot: bool = True) -> dict[str, Any]:
     """按 drive_type 驱逐 Python dl2 / Go 数据面 LinkCache 并可选推送最新 RuntimeSnapshot。"""
     mode = get_core_mode()
-    if mode == "absent":
-        return {"ok": False, "skipped": True, "mode": "absent"}
+    if mode == "absent": return {"ok": False, "skipped": True, "mode": "absent"}
     if mode == "external":
         res = notify_core_sync(clear_dl2_cache=True, drive_type=drive_type, invalidate_accounts=True, return_detail=True)
         return res if isinstance(res, dict) else {"ok": bool(res), "mode": "external"}
     try:
         from app.services import dl2_redirect
         from app.services.uds_control_service import evict_dataplane_cache, push_dataplane_snapshot
-
         dl2_redirect.dl2_link_cache.clear()
         evict_dataplane_cache(drive=drive_type)
-        if push_snapshot:
-            push_dataplane_snapshot()
+        if push_snapshot: push_dataplane_snapshot()
         return {"ok": True, "mode": "inprocess", "drive": drive_type}
     except Exception as exc:
         logger.debug("core_client evict_drive_playback_cache(%s) skipped: %s", drive_type, exc)
         return {"ok": False, "mode": "inprocess", "error": str(exc)}
 
+def evict_account_playback_cache(account_id: int, *, db: Any = None, push_snapshot: bool = True) -> dict[str, Any]:
+    """按 account_id 显式驱逐 Python dl2 直链/负缓存与 Go LinkCache（供解冻租约与账号变更后立即失效）。"""
+    aid, mode = int(account_id or 0), get_core_mode()
+    if aid <= 0 or mode == "absent": return {"ok": False, "skipped": True, "mode": mode}
+    if mode == "external":
+        res = notify_core_sync(clear_dl2_cache=True, account_id=aid, invalidate_accounts=True, return_detail=True)
+        return res if isinstance(res, dict) else {"ok": bool(res), "mode": "external"}
+    try:
+        from app.services import dl2_redirect
+        from app.services.uds_control_service import evict_dataplane_cache, push_dataplane_snapshot
+        dl2_redirect.dl2_link_cache.evict_account(aid)
+        dl2_redirect.invalidate_dl2_routing_policy_cache()
+        evict_dataplane_cache(account_id=aid)
+        if push_snapshot: push_dataplane_snapshot(db=db)
+        return {"ok": True, "mode": "inprocess", "account_id": aid}
+    except Exception as exc:
+        logger.debug("core_client evict_account_playback_cache(%s) skipped: %s", aid, exc)
+        return {"ok": False, "mode": "inprocess", "error": str(exc)}
+
 def push_runtime_snapshot_best_effort(*, db: Any = None) -> dict[str, Any] | None:
-    if not is_local_core_available():
+    invalidate_runtime_generation()
+    if (mode := get_core_mode()) == "external":
+        from app.services.backup_restore_parts import generational_state as state
+        try:
+            pending = None if state.is_external_writes_enabled() else state.get_restore_generation_state()
+        except OSError as exc:
+            logger.warning("Cannot check pending restore (%s)", type(exc).__name__)
+            pending = None
+        ack = notify_core_sync(clear_dl2_cache=True, invalidate_accounts=True, return_detail=True)
+        if pending:
+            from app.services.backup_restore_parts.full_restore_runner import reverify_full_restore_readiness
+            reverify_full_restore_readiness(pending, ack)
+        return ack
+    if mode != "inprocess":
         return None
     try:
         from app.services.uds_control_service import push_dataplane_snapshot
@@ -817,7 +836,7 @@ def push_runtime_snapshot_best_effort(*, db: Any = None) -> dict[str, Any] | Non
         return None
 
 def clear_local_stream_ram_cache() -> int:
-    if not is_local_core_available():
+    if get_core_mode() != "inprocess":
         return 0
     try:
         from app.services.uds_control_service import clear_dataplane_head_cache
@@ -827,7 +846,7 @@ def clear_local_stream_ram_cache() -> int:
         return 0
 
 def clear_local_head_disk_cache() -> dict[str, Any]:
-    if not is_local_core_available():
+    if get_core_mode() != "inprocess":
         return {"removed_files": 0, "freed_bytes": 0}
     from app.services.uds_control_service import clear_local_head_cache_dir
     return dict(clear_local_head_cache_dir() or {})
@@ -845,13 +864,8 @@ def clear_stream_cache() -> dict[str, Any]:
         raw_err = str(res.get("error") or "playback_process_unreachable") if isinstance(res, dict) else "playback_process_unreachable"
         raise ApiError(code="CORE_ENGINE_UNAVAILABLE", message=f"播放片头缓存清理失败：{raw_err[:120]}", http_status=503)
     from app.services.uds_control_service import clear_dataplane_head_cache
-    dp_res = clear_dataplane_head_cache() or {}
-    removed_files, freed_bytes, ram_cleared = int(dp_res.get("removed_files") or 0), int(dp_res.get("freed_bytes") or 0), int(dp_res.get("ram_cleared") or 0)
-    if str(dp_res.get("scope") or "") != "local_disk":
-        extra = clear_local_head_disk_cache()
-        removed_files += int(extra.get("removed_files") or 0)
-        freed_bytes += int(extra.get("freed_bytes") or 0)
-    return {"ok": True, "removed_files": removed_files, "freed_bytes": freed_bytes, "ram_cleared": ram_cleared, "scope": str(dp_res.get("scope") or "local")}
+    # 离线回退由控制面统一处理，Go 返回零删除也已完成清理。
+    return clear_dataplane_head_cache()
 
 
 def _cas_engine_fallback_stats(*, state: str, error: str) -> dict[str, Any]:
@@ -1294,7 +1308,7 @@ def purge_cas_tasks(
         with session_scope(auto_commit=False) as short_db:
             acc = short_db.get(DriveAccount, int(account_id))
             if acc is None:
-                raise not_found("DL302_CAS_ACCOUNT_NOT_FOUND", "驱动账号不存在")
+                raise not_found("DL302_CAS_ACCOUNT_NOT_FOUND", "网盘账号不存在")
             eff_drive = str(acc.drive_type or "").strip() or None
             eff_account = str(acc.name or "").strip() or None
 
@@ -1424,38 +1438,9 @@ def _call_cas_asset_write(db: Session | None, path: str, feature: str, payload: 
 
 def run_after_commit(db: Session | None, callback: Callable[[], Any]) -> None:
     """在当前 SQLAlchemy Session 顶层事务提交后执行回调（防止持 SQLite 写锁跨连接/跨进程死锁）。"""
-    if db is None or not isinstance(db, Session) or not hasattr(db, "info"):
-        try:
-            callback()
-        except Exception as exc:
-            logger.warning("core_client post-commit CAS hook failed: %s", exc)
-        return
-    if not db.in_transaction():
-        try:
-            callback()
-        except Exception as exc:
-            logger.warning("core_client post-commit CAS hook failed (no active tx): %s", exc)
-        return
+    from app.services.transaction_hooks import defer_until_commit
 
-    hooks: list[Callable[[], Any]] = db.info.setdefault("_post_commit_cas_hooks", [])
-    hooks.append(callback)
-    if not db.info.get("_post_commit_cas_hooks_registered"):
-        from sqlalchemy import event
-
-        db.info["_post_commit_cas_hooks_registered"] = True
-
-        @event.listens_for(db, "after_commit")
-        def _on_after_commit(session: Session) -> None:
-            pending = list(session.info.pop("_post_commit_cas_hooks", None) or [])
-            for fn in pending:
-                try:
-                    fn()
-                except Exception as exc:
-                    logger.warning("core_client post-commit CAS hook failed: %s", exc)
-
-        @event.listens_for(db, "after_rollback")
-        def _on_after_rollback(session: Session) -> None:
-            session.info.pop("_post_commit_cas_hooks", None)
+    defer_until_commit(db, callback)
 
 
 def _strip_base_prefix(full_path: str, base_paths: list[str]) -> str | None:
@@ -1480,14 +1465,12 @@ def _strip_base_prefix(full_path: str, base_paths: list[str]) -> str | None:
     return None
 
 
-def mark_media_replicas_orphaned(
-    db: Session,
-    *,
-    account_id: int,
-    rel_paths: Iterable[str],
-) -> int:
+def mark_media_replicas_orphaned(db: Session, *, account_id: int, rel_paths: Iterable[str],
+                                 source_fid: str = "", source_version: str = "") -> int:
     """Shell 本地短事务辅助：按 <=100 路径分块将受删除/改名/4K洗版影响的 media_replicas 标记为 orphaned。"""
     aid = int(account_id or 0)
+    if not source_fid or not source_version:
+        return 0
     if aid <= 0 or importlib.util.find_spec("app.models.media_replica") is None:
         return 0
 
@@ -1566,7 +1549,9 @@ def mark_media_replicas_orphaned(
                 update(MediaReplica)
                 .where(
                     MediaReplica.origin_account_id == aid,
-                    MediaReplica.state.notin_(("orphaned", "deleted")),
+                    MediaReplica.state.in_(("active", "stale")),
+                    MediaReplica.source_fid == source_fid,
+                    MediaReplica.source_version == source_version,
                     or_(*conds),
                 )
                 .values(state="orphaned", updated_at=now_utc)
@@ -1585,7 +1570,7 @@ def notify_cas_source_lifecycle_change(
     rel_paths: list[str],
     new_rel_path: str | None = None,
 ) -> dict[str, Any]:
-    """Best-effort 通知 Core (:8001) 源视频删改/洗版失效 CAS 哈希缓存、.cas 清单与 dl2 缓存。"""
+    """Best-effort 通知 Core 源视频删改/洗版失效 CAS 哈希缓存、.cas 清单与 dl2 缓存。"""
     paths = [str(p or "").strip() for p in (rel_paths or []) if str(p or "").strip()]
     if not paths:
         return {"ok": True, "skipped": True, "reason": "empty_paths"}
@@ -1648,11 +1633,9 @@ def notify_cas_account_deleted(account_id: int, *, account_name: str = "", drive
 
 
 def reconcile_zombie_cas_tasks_on_startup() -> dict[str, Any]:
-    """Wave 0 启动自愈：将 dl302.db 中重启遗留的 pending/running 僵尸 CAS 任务标为 failed。"""
+    """Wave 0 启动自愈：将重启遗留的 pending/running 僵尸 CAS 任务标为 failed。"""
     mode = get_core_mode()
-    if mode == "absent":
-        return {"ok": False, "skipped": True, "reason": "CORE_ENGINE_UNAVAILABLE"}
-
+    if mode == "absent": return {"ok": False, "skipped": True, "reason": "CORE_ENGINE_UNAVAILABLE"}
     if mode == "external":
         try:
             resp = _core_request("POST", "/internal/v1/cas/tasks/reconcile-zombies", timeout=(0.4, 2.0))
@@ -1672,10 +1655,8 @@ def reconcile_zombie_cas_tasks_on_startup() -> dict[str, Any]:
         return {"ok": False, "mode": "inprocess", "error": str(exc)[:140]}
 
 def migrate_legacy_casx_files(db: Session | None = None, *, dry_run: bool = True, limit: int = 50) -> dict[str, Any]:
-    """迁移历史 `_legacy_casx` 文件（absent 抛 503）。"""
     mode = get_core_mode()
-    if mode == "absent":
-        raise_core_unavailable("原生 CAS 引擎")
+    if mode == "absent": raise_core_unavailable("原生 CAS 引擎")
     if mode == "external":
         return _core_json_call("POST", "/internal/v1/cas/migrate-legacy", feature="迁移历史 CASX 文件", json_body={"dry_run": bool(dry_run), "limit": max(1, int(limit or 50))}, timeout=(0.8, 60.0))
     from app.services import native_cas
@@ -1685,45 +1666,60 @@ def schedule_edge_invalidation(*, event: str, drive_type: str = "", account_id: 
     if get_core_mode() != "inprocess": return
     from app.services.edge_gateway import schedule_edge_invalidation as _sched
     _sched(event=event, drive_type=drive_type, account_id=account_id, paths=paths or [], clear_all=clear_all)
-
 def check_edge_nodes_offline_alerts_safe() -> dict[str, Any]:
     if get_core_mode() != "inprocess": return {"skipped": True, "checked_alerted": 0}
     from app.services.edge_gateway import check_edge_nodes_offline_alerts, has_edge_nodes_hint
     return {"skipped": True, "checked_alerted": 0} if has_edge_nodes_hint() is False else check_edge_nodes_offline_alerts()
-
 def snapshot_edge_gateway_telemetry_safe(remote_edge: Any = None, *, merge_remote: bool = False) -> dict[str, Any]:
     if get_core_mode() != "inprocess":
-        return dict(remote_edge) if isinstance(remote_edge, dict) and remote_edge else {"available": False, "state": "absent"}
+        return dict(remote_edge) if isinstance(remote_edge, dict) and remote_edge else {"available": False, "state": get_core_mode()}
     from app.services.edge_gateway import merge_edge_gateway_telemetry, snapshot_edge_gateway_telemetry
     snap = snapshot_edge_gateway_telemetry()
     return merge_edge_gateway_telemetry(snap, remote_edge) if merge_remote else snap
 
+def get_account_share_runtime_status(account_id: int) -> dict[str, Any]:
+    if get_core_mode() != "inprocess": return {}
+    from app.services.playback_replica import share_pool
+    return share_pool.get_account_share_runtime_status(account_id)
+
 def get_multi_account_topology_stats(db: Session | None = None) -> dict[str, Any]:
-    """v3.1.0: 经 core_client 桥接 Core playback_replica 拓扑与分流指标（absent 态安全返回空统计）。"""
+    if get_core_mode() == "external":
+        return routing_rpc("GET", "replica-stats")
     if get_core_mode() != "inprocess":
         return {"available": False, "state": "absent", "master_count": 0, "sub_player_count": 0, "total_active_replicas": 0, "total_replica_bytes": 0, "pools": [], "jit": {}, "share_pool": {}}
     from app.services.playback_replica.materialize import get_multi_account_topology_stats as _get_stats
     return {"available": True, "state": "ok", **_get_stats(db)}
-
 def trigger_playback_replica_lru_cleanup(*, synchronous: bool = False) -> dict[str, Any]:
-    """v3.1.0: 经 core_client 触发 Core 子号副本 LRU 配额自净（absent 抛 503 CORE_ENGINE_UNAVAILABLE）。"""
-    if get_core_mode() != "inprocess":
-        raise_core_unavailable("子号副本 LRU 配额清理")
+    if get_core_mode() == "external":
+        return routing_rpc("POST", "replica-cleanup", synchronous=synchronous)
+    require_inprocess("子号副本 LRU 配额清理")
     from app.services.playback_replica.lifecycle import submit_lru_cleanup_job
     return submit_lru_cleanup_job(synchronous=synchronous)
-
+def run_playback_replica_lru_cleanup_sync() -> dict[str, Any]:
+    if get_core_mode() == "external":
+        return routing_rpc("POST", "replica-cleanup")
+    require_inprocess("子号副本热冷自动清理")
+    from app.services.playback_replica.lifecycle import run_sub_player_lru_cleanup
+    return run_sub_player_lru_cleanup()
 def start_playback_replica_maintenance() -> dict[str, Any]:
     if get_core_mode() != "inprocess": return {"ok": False, "skipped": True, "reason": "CORE_ENGINE_UNAVAILABLE"}
     from app.services.playback_replica.lifecycle import start_wave2_playback_replica_maintenance
     return start_wave2_playback_replica_maintenance()
-
 def stop_playback_replica_maintenance() -> None:
     if get_core_mode() != "inprocess": return
     from app.services.playback_replica.lifecycle import stop_playback_replica_maintenance
     stop_playback_replica_maintenance()
-
 def preview_strm_hits_for_cloud_targets(db: Session, *, account_id: int, items: list[dict[str, Any]]) -> dict[str, Any]:
-    """v3.3.1 (ROI-2): 经 core_client 门面 O(1) 预览云盘删源影响的本地 STRM 条目。"""
     if get_core_mode() == "absent": return {"ok": False, "strm_files": [], "strm_file_count": 0, "strm_rel_paths": [], "skipped": True}
     from app.services.dl302_strm_parts.incremental_ops import preview_strm_hits_for_cloud_targets as _preview
     return _preview(db, account_id=account_id, items=items)
+
+def evict_gc_reclaimed_sources_to_dormant(reclaimed_pairs, **kwargs):
+    require_inprocess("CAS 副本回收")
+    from app.services.native_cas.lifecycle import evict_gc_reclaimed_sources_to_dormant as evict
+    return evict(reclaimed_pairs, **kwargs)
+
+def cas_rapid_drive_types():
+    if get_core_mode() != "inprocess": return ()
+    from app.services.cas_rapid_upload import RAPID_UPLOAD_DRIVES
+    return RAPID_UPLOAD_DRIVES

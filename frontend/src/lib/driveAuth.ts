@@ -10,7 +10,7 @@ type ApiErrorBody = {
 /** 支持 TV 扫码登录的驱动（仅保存 TV 凭据，整理/容量/302 仍需网页 Cookie；夸克/UC 已全部升级为网页扫码直接获取 Cookie） */
 export const TV_QRCODE_DRIVES: string[] = []
 /** 支持完整扫码登录（直接获取并写入网页 Cookie / Refresh Token）的驱动 */
-export const FULL_QRCODE_DRIVES = ['quark', 'uc', 'aliyun', '115', 'cloud189']
+export const FULL_QRCODE_DRIVES = ['quark', 'uc', 'aliyun', '115', 'cloud189', 'baidu', 'xunlei']
 /** 全部支持扫码的驱动 */
 export const QRCODE_DRIVES = [...FULL_QRCODE_DRIVES, ...TV_QRCODE_DRIVES]
 /** 支持「手机号 + 短信验证码」一键登录的驱动（123 云盘官方短信受滑块风控限制，请使用账号密码登录） */
@@ -87,6 +87,16 @@ export function supportsDualWebTvQrcode(driveType?: string | null) {
   return dt === 'quark' || dt === 'uc'
 }
 
+/** 判断扫码接口是否返回需人工合规验证/手动兜底终态（如迅雷官方验证引导） */
+export function isVerificationRequiredStatus(status?: string | null): boolean {
+  return String(status || '').trim().toUpperCase() === 'VERIFICATION_REQUIRED'
+}
+
+/** 判断驱动是否以官方合规认证引导 + 手动 refresh_token 为主（默认同时展开手动凭据表单） */
+export function isCompliantManualAuthDrive(driveType?: string | null): boolean {
+  return normalizeDriveType(driveType) === 'xunlei'
+}
+
 export function qrcodeGuideText(driveType?: string | null, channel: 'web' | 'tv' = 'web'): string {
   switch (normalizeDriveType(driveType)) {
     case '115':
@@ -95,6 +105,10 @@ export function qrcodeGuideText(driveType?: string | null, channel: 'web' | 'tv'
       return '请使用手机天翼云盘 App 扫描二维码，确认后将自动填入 SSO Cookie。'
     case 'aliyun':
       return '请使用手机阿里云盘 App 扫描二维码，确认后将自动填入 Refresh Token。'
+    case 'baidu':
+      return '请使用手机百度 App 或百度网盘 App 扫描二维码，确认后将自动填入完整 Cookie（BDUSS 与 STOKEN）。'
+    case 'xunlei':
+      return '支持调用迅雷官方设备授权扫码；若官方需要安全验证或暂不可用，请在本人浏览器打开 pan.xunlei.com 完成登录后，将 refresh_token 填入下方手动凭据表单。'
     case 'quark':
       return channel === 'tv'
         ? '请使用手机夸克 App 扫描 TV 二维码，确认后自动填入 TV 刷新令牌（真 302 与 4K 转码必选，绝不覆盖已有网页 Cookie）。'

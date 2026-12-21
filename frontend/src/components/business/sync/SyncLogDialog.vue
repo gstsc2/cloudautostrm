@@ -31,7 +31,7 @@ interface Props {
 
 const props = withDefaults(defineProps<Props>(), {
   title: '执行日志',
-  method: 'POST',
+  method: 'GET',
   taskId: null,
   initialExecutionId: null,
 })
@@ -234,9 +234,11 @@ function finalizeRemainingActiveEvents(finalStatus: string) {
 }
 
 // --- SSE ---
+const streamUrl = ref('')
+const streamMethod = ref<'GET' | 'POST'>('GET')
 const { start, stop, isConnected } = useStreamLog({
-  url: computed(() => props.url),
-  method: computed(() => props.method),
+  url: streamUrl,
+  method: streamMethod,
   onMessage(data: any) {
     const type = data.type || 'log'
     switch (type) {
@@ -328,20 +330,20 @@ function scrollLogsToBottom() {
   if (el) el.scrollTop = el.scrollHeight
 }
 
-function startConnection() {
+function connect(url: string, method: 'GET' | 'POST') {
+  stop()
+  stopPolling()
+  streamUrl.value = url
+  streamMethod.value = method
+  viewingHistory.value = false
+  selectedHistoryId.value = null
   status.value = 'connecting'
   rawLogs.value = []
   trimmedLogLines.value = 0
   fileEventsMap.value = new Map()
-  stats.total = 0
-  stats.done = 0
-  stats.copied = 0
-  stats.deleted = 0
-  stats.skipped = 0
-  stats.failed = 0
-  stats.totalBytes = 0
-  stats.doneBytes = 0
-  stats.sourceDeleted = 0
+  filePage.value = 1
+  Object.assign(stats, { total: 0, done: 0, copied: 0, deleted: 0, skipped: 0, failed: 0,
+    totalBytes: 0, doneBytes: 0, sourceDeleted: 0 })
   startedAt.value = null
   finishedAt.value = null
   stage.value = ''
@@ -349,6 +351,7 @@ function startConnection() {
   setCurrentExecutionId(0)
   startElapsedTicker()
   start()
+  startPolling()
 }
 
 function close() {
@@ -458,10 +461,9 @@ function formatExecOptionLabel(ex: SyncExecutionItem): string {
   return `#${ex.id} · ${ts} · ${stMap[ex.status] || ex.status}${failedCnt > 0 ? ` (失败 ${failedCnt})` : ''}`
 }
 
-async function loadHistoryList() {
+async function loadHistoryList(seq: number) {
   const tid = resolveTaskId()
   if (!tid) return
-  const seq = ++loadReqSeq
   try {
     const list = await fetchSyncExecutions(tid)
     if (seq !== loadReqSeq || !props.visible) return
@@ -475,7 +477,6 @@ async function loadHistoryExecution(execId: number) {
   const tid = resolveTaskId()
   if (!tid) return
   const seq = ++loadReqSeq
-  pollReqSeq += 1
   stop()
   stopPolling()
   viewingHistory.value = true
@@ -535,10 +536,10 @@ async function loadHistoryExecution(execId: number) {
 function handleHistoryChange(ev: Event) {
   const raw = (ev.target as HTMLSelectElement).value
   if (!raw || raw === '__LIVE__') {
-    viewingHistory.value = false
-    selectedHistoryId.value = null
-    startConnection()
-    startPolling()
+    const taskId = resolveTaskId()
+    if (!taskId) return
+    loadReqSeq += 1
+    connect(`/api/sync-tasks/${taskId}/log/stream`, 'GET')
     return
   }
   const id = Number(raw)
@@ -702,7 +703,6 @@ const statusBadgeClass = computed(() => {
 // --- Polling Logic (REST API for file details) ---
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let pollInFlight = false
-let pollDelayMs = 3000
 let currentExecutionId = 0
 
 function setCurrentExecutionId(id: number) {
@@ -750,15 +750,8 @@ function scheduleNextPoll(delayMs: number) {
       pollInFlight = false
       const elapsed = Date.now() - startTime
 
-      let nextDelay = 3000
-      if (elapsed > 2500) nextDelay = 8000
-      else if (elapsed > 800) nextDelay = 5000
-      else nextDelay = 3000
-
-      pollDelayMs = nextDelay
-
       if (props.visible && !viewingHistory.value && (status.value === 'running' || status.value === 'connecting')) {
-        scheduleNextPoll(pollDelayMs)
+        scheduleNextPoll(elapsed > 2500 ? 8000 : elapsed > 800 ? 5000 : 3000)
       }
     }
   }, delayMs)
@@ -863,18 +856,16 @@ async function pollOnce(seq: number) {
 // --- Lifecycle ---
 watch(
   () => [props.visible, props.url, props.initialExecutionId] as const,
-  async ([val, _url, initExecId]) => {
+  async ([val, url, initExecId]) => {
     if (val) {
+      const seq = ++loadReqSeq
       fileStatusFilter.value = 'all'
-      await loadHistoryList()
-      if (!props.visible) return
+      await loadHistoryList(seq)
+      if (seq !== loadReqSeq || !props.visible) return
       if (initExecId && initExecId > 0) {
         await loadHistoryExecution(initExecId)
       } else {
-        viewingHistory.value = false
-        selectedHistoryId.value = null
-        startConnection()
-        startPolling()
+        connect(url, props.method)
       }
     } else {
       loadReqSeq += 1
@@ -898,7 +889,7 @@ onBeforeUnmount(() => {
     :open="visible"
     hide-header
     width="w-[92vw] max-w-5xl"
-    z-class="z-[100]"
+    z-class="z-[90]"
     content-class="h-[85dvh]"
     @close="close"
   >

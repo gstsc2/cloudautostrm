@@ -573,7 +573,11 @@ class OpenListClient:
         }
         try:
             return self.request_json("POST", "/api/fs/listGet", json=payload)
-        except Exception:
+        except OpenListError as exc:
+            # Only a missing/unsupported listGet route warrants trying the legacy API.
+            # A failed scan must never be replaced by a different (possibly cached) listing.
+            if exc.http_status not in (404, 405) or str(exc.payload or "").lstrip().startswith("{"):
+                raise
             return self.request_json("POST", "/api/fs/list", json=payload)
 
     def fs_get(self, path: str, *, password: str = "") -> dict[str, Any]:
@@ -596,9 +600,9 @@ class OpenListClient:
         resp.raise_for_status()
         written = 0
         if dst_path is not None:
-            p = Path(dst_path)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            with p.open("wb") as f:
+            from app.core.path_utils import media_output
+
+            with media_output(dst_path) as f:
                 for chunk in resp.iter_content(chunk_size=chunk_size):
                     if not chunk:
                         continue
@@ -661,7 +665,8 @@ class OpenListClient:
         return self.request_json("POST", "/api/fs/mkdir", json={"path": path})
 
     def fs_rename(self, path: str, name: str, *, overwrite: bool = False) -> dict[str, Any]:
-        return self.request_json("POST", "/api/fs/rename", json={"path": path, "name": name, "overwrite": bool(overwrite)})
+        return self.request_json("POST", "/api/fs/rename", allow_retry=False,
+                                 json={"path": path, "name": name, "overwrite": bool(overwrite)})
 
     def fs_batch_rename(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return self.request_json("POST", "/api/fs/batch_rename", json=dict(payload))
@@ -718,7 +723,7 @@ class OpenListClient:
         )
 
     def fs_remove(self, dir_path: str, names: Iterable[str]) -> dict[str, Any]:
-        return self.request_json("POST", "/api/fs/remove", json={"dir": dir_path, "names": list(names)})
+        return self.request_json("POST", "/api/fs/remove", json={"dir": dir_path, "names": list(names)}, allow_retry=False)
 
     def fs_remove_empty_directory(self, src_dir: str) -> dict[str, Any]:
         return self.request_json("POST", "/api/fs/remove_empty_directory", json={"src_dir": src_dir})

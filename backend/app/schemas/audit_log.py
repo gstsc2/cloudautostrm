@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
+
+
+AuditOutcome = Literal["success", "skipped", "failed"]
 
 
 class AuditLogItemOut(BaseModel):
@@ -19,17 +23,18 @@ class AuditLogItemOut(BaseModel):
     source_label: str | None = None
     category: str = ""
     category_label: str = ""
-    action: str = Field(default="", max_length=96)
+    action: str = ""
     action_label: str = ""
 
-    target_type: str | None = Field(default=None, max_length=64)
-    target_id: str | None = Field(default=None, max_length=64)
-    target_name: str | None = Field(default=None, max_length=255)
+    target_type: str | None = None
+    target_id: str | None = None
+    target_name: str | None = None
 
     summary: str = ""
-    ip: str | None = Field(default=None, max_length=64)
+    ip: str | None = None
     success: bool = True
-    error_message: str | None = Field(default=None, max_length=512)
+    outcome: AuditOutcome
+    error_message: str | None = None
     has_detail: bool = False
 
 

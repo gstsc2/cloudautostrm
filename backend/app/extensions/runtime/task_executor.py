@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from datetime import datetime
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 from treelib import Tree
 
@@ -32,7 +31,6 @@ from app.extensions.runtime.task_executor_parts import (
     _safe_json_list,
     _truncate,
 )
-from app.models.drive_account import DriveAccount
 from app.models.task import Task
 from app.models.task_execution import TaskExecution
 from app.services import audit
@@ -57,7 +55,7 @@ class TaskExecutor(
         if token_response.get('status') != 200:
             raise RuntimeError(token_response.get('message') or '获取分享 token 失败')
         stoken = token_response['data']['stoken']
-        detail = adapter.get_detail(pwd_id, stoken, pdir_fid or '')
+        detail = adapter.get_detail(pwd_id, stoken, '' if pdir_fid is None else str(pdir_fid))
         items = (((detail or {}).get('data') or {}).get('list')) or []
 
         tree = Tree()
@@ -102,41 +100,20 @@ class TaskExecutor(
         bypass_runweek: bool = False,
     ) -> TaskExecution:
         """运行任务入口：统一在成功/异常出口写入运行审计，并按账号/目录接入写协调锁（v2.42.0）。"""
-        from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
+        from contextlib import ExitStack
+        from app.services.backup_restore_parts.generational_state import assert_external_writes_enabled
 
+        from app.services.drama_writer_scope import task_writer
+
+        assert_external_writes_enabled("追剧任务转存")
         log = log or ExecutionLog()
-        raw_acc_name = str(getattr(task, "account_name", None) or "").strip()
-        if not raw_acc_name:
-            try:
-                from app.services.drive_accounts import account_sort_key
-
-                drive_hint = self._detect_drive_type_for_task(task) if hasattr(self, "_detect_drive_type_for_task") else None
-
-                def _resolve_default_acc(rdb: Session) -> str:
-                    q = select(DriveAccount).where(DriveAccount.enabled.is_(True))
-                    if drive_hint:
-                        q = q.where(DriveAccount.drive_type == drive_hint)
-                    candidates = sorted(rdb.execute(q).scalars().all(), key=account_sort_key)
-                    return str(candidates[0].name or "").strip() if candidates else ""
-
-                # P1-3 (M-15): 兼容 TaskExecutor(db=None)，避免默认账号写锁键退化为 "cloud:__default__"
-                if self.db is not None:
-                    raw_acc_name = _resolve_default_acc(self.db)
-                else:
-                    raw_acc_name = self._read_with_session(_resolve_default_acc)
-            except Exception as acc_exc:
-                logger.debug("task_executor resolve default account_name skipped: %s", acc_exc)
-        acc_key = normalize_account_key(raw_acc_name or None, is_local=False)
-        save_dir = str(getattr(task, "savepath", "") or "/")
         try:
-            with acquire_account_write(
-                acc_key,
-                paths=[save_dir],
-                owner=f"drama:{getattr(task, 'taskname', '') or getattr(task, 'id', '')}",
-                wait_seconds=120.0,
-            ):
+            # 等实际选中适配器后再加锁，覆盖转存及后续解压、插件写入。
+            with task_writer(self.db, task, "task_executor", factory=SessionLocal), ExitStack() as write_lease:
                 execution = self._run_task_body(
                     task,
+                    write_lease=write_lease,
+                    audit_source=audit_source,
                     log=log,
                     persist_execution=persist_execution,
                     account_manager=account_manager,

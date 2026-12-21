@@ -29,7 +29,53 @@ describe('ThoroughDeleteDialog v3.3.1 WP-A 6 protections', () => {
     expect(source).toContain("mode === 'record_only' ? 0 : preview.strm_file_count")
   })
 
-  it('compiles and renders SSR shell cleanly without runtime errors', async () => {
+  it('blocks truncated or missing previews and submits the bound selection', async () => {
+    const { descriptor } = parse(source, { filename: SFC_PATH })
+    const script = compileScript(descriptor, { id: 'bound-delete' })
+    const js = ts.transpileModule(script.content, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText
+    const submit = vi.fn().mockResolvedValue({ ok: true, errors: [] })
+    const preview = { mode: 'record_and_media', related_tasks: [], truncated: true, preview_token: 'first' }
+    const api = { previewStorageDelete: async () => ({ ...preview }), executeStorageDelete: submit }
+    const modules: Record<string, unknown> = {
+      vue: realVue,
+      '@/api/organizeHub': api,
+      '@/composables/useToast': { useToast: () => ({ toast: { success: vi.fn() } }) },
+    }
+    type Dialog = {
+      loadPreview(): Promise<void>
+      handleExecute(): Promise<void>
+      submitDisabled: { value: boolean }
+    }
+    const exports = {} as { default: { setup: (props: unknown, ctx: unknown) => Dialog } }
+    new Function('require', 'exports', js)((id: string) => modules[id] || {}, exports)
+    const files = [{ path: '/Films/a.mkv', fid: '17', is_dir: false }]
+    const props = { open: true, target: { kind: 'files', source_key: 'account:1', files } }
+    let dialog!: Dialog
+    await renderToString(createSSRApp(defineComponent({
+      setup() {
+        dialog = exports.default.setup(props, { emit: vi.fn(), expose: vi.fn() })
+        return () => null
+      },
+    })))
+    await dialog.loadPreview()
+    expect(dialog.submitDisabled.value).toBe(true)
+    await dialog.handleExecute()
+    preview.truncated = false
+    preview.preview_token = ''
+    await dialog.loadPreview()
+    await dialog.handleExecute()
+    expect(submit).not.toHaveBeenCalled()
+    preview.preview_token = 'second'
+    await dialog.loadPreview()
+    await dialog.handleExecute()
+    expect(submit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      items: files, preview_token: 'second', truncated: false,
+    }))
+  })
+
+  it('previews records in record-only mode and shows the impact of explicit file deletion', async () => {
     const { descriptor } = parse(source, { filename: SFC_PATH })
     const compiled = compileScript(descriptor, { id: 'thorough-delete-test', inlineTemplate: true })
     const { outputText } = ts.transpileModule(compiled.content, {
@@ -49,6 +95,8 @@ describe('ThoroughDeleteDialog v3.3.1 WP-A 6 protections', () => {
         },
       },
     )
+    const previewRecordDelete = vi.fn().mockResolvedValue({ mode: 'record_only', eligible_record_ids: [7] })
+    const previewStorageDelete = vi.fn().mockResolvedValue({ mode: 'record_and_media' })
     const mocks: Record<string, unknown> = {
       vue: realVue,
       'lucide-vue-next': iconProxy,
@@ -67,9 +115,9 @@ describe('ThoroughDeleteDialog v3.3.1 WP-A 6 protections', () => {
         }),
       },
       '@/api/organizeHub': {
-        previewRecordDelete: vi.fn(),
+        previewRecordDelete,
         executeRecordDelete: vi.fn(),
-        previewStorageDelete: vi.fn(),
+        previewStorageDelete,
         executeStorageDelete: vi.fn(),
       },
       '@/composables/useToast': { useToast: () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() } }) },
@@ -83,13 +131,26 @@ describe('ThoroughDeleteDialog v3.3.1 WP-A 6 protections', () => {
     }, mod, mod.exports)
 
     const Comp = mod.exports.default as ReturnType<typeof defineComponent>
+    const records = await renderToString(
+      createSSRApp(Comp, {
+        open: true,
+        target: { kind: 'records', record_ids: [7] },
+      }),
+    )
+    expect(previewRecordDelete.mock.calls[0][0]).toEqual({ record_ids: [7], mode: 'record_only' })
+    expect(records).toContain('原有本地正片不会被删除')
+    expect(records).toContain('影响范围预览')
+    expect(records).toMatch(/<button disabled>(?:<!--.*?-->)?\s*确认只删记录<\/button>/)
+    expect(previewStorageDelete).not.toHaveBeenCalled()
     const html = await renderToString(
       createSSRApp(Comp, {
         open: true,
         target: { kind: 'files', source_key: 'cloud:1', files: [{ path: '/a.mkv', is_dir: false }], title: 'a.mkv' },
       }),
     )
-    expect(html).toContain('选择清理档位')
+    expect(previewStorageDelete.mock.calls[0][0]).toMatchObject({ mode: 'record_and_media' })
+    expect(html).toContain('确认删除范围 · a.mkv')
     expect(html).toContain('影响范围预览')
+    expect(html).toMatch(/<button disabled>(?:<!--.*?-->)?\s*确认删除所列文件<\/button>/)
   })
 })

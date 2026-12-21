@@ -3,7 +3,7 @@
 分层原则：
 - Wave 0（T=0s，`main.py` lifespan `yield` 前）：仅 Alembic 迁移、权限/遗留脱敏、脏锁/中断态清理与纯只读反代加载；
 - Wave 1（T+3~8s）：轻量交互守护（TG Bot / TG 个人号 / 本地监控）与 APScheduler（IntervalTrigger 延迟 20s 首发）；
-- Wave 2（T+20~45s）：重度写库/长扫描恢复（进入休眠前先做 <1ms 只读 `should_run` 预判，无需执行则立标 `skipped_noop` 免干等）。
+- Wave 2（T+20~48s）：重度写库/长扫描恢复（进入休眠前先做 <1ms 只读 `should_run` 预判，无需执行则立标 `skipped_noop` 免干等）。
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import time
 from typing import Any, Callable
 
 from app.services.background_jobs import BackgroundJobManager, JobContext, background_job_manager
+from app.services.drama_slot_v2_discovery import pending_task
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +49,9 @@ class StartupSequencer:
         return self._job_manager if self._job_manager is not None else background_job_manager
 
     def start(self, steps: list[StartupStep]) -> dict[str, Any]:
+        scheduler_step = next((s for s in steps if s.name == "task_scheduler"), None)
+        if scheduler_step:
+            steps = [*steps, StartupStep("license_heartbeat", 1, scheduler_step.delay_seconds, register_license_heartbeat)]
         ordered = sorted(
             [s for s in steps if callable(s.fn)],
             key=lambda s: (int(s.wave), max(0.0, float(s.delay_seconds))),
@@ -198,6 +202,31 @@ class StartupSequencer:
 startup_sequencer = StartupSequencer()
 
 
+def should_run_wave2_drama_slots() -> bool:
+    from app.db.session import SessionLocal
+    from app.services.drama_slot_cutover_recovery import pending_recovery
+
+    with SessionLocal() as db:
+        return pending_recovery(db) or pending_task(db) is not None
+
+
+def run_wave2_drama_slots():
+    from app.db.session import SessionLocal
+    from app.services.drama_slot_cutover_recovery import recover_slot_cutovers
+    from app.services.drama_slot_v2_backfill import run_backfill
+
+    def migrate(ctx):
+        while recover_slot_cutovers(SessionLocal)["pending"]:
+            if ctx.cancelled or startup_sequencer._stop_event.wait(1):
+                return {"batches": 0}
+        return run_backfill(SessionLocal, cancelled=lambda: ctx.cancelled or startup_sequencer._stop_event.is_set())
+
+    return background_job_manager.submit(
+        "drama_slot_backfill", migrate, name="追剧分集进度核验", dedup_key="drama_slot_backfill",
+        max_concurrency=1, persist_oplog=False,
+    )
+
+
 def should_run_wave2_life_115() -> bool:
     """<1ms 只读预判：是否存在启用中的 115 账号。"""
     from sqlalchemy import select
@@ -298,11 +327,31 @@ def should_run_wave2_recover_static_scans() -> bool:
     return False
 
 
+def run_wave2_storage_mutations():
+    from app.services.storage_mutation_retirement import run_wave2_recovery
+
+    return run_wave2_recovery(cancel_event=startup_sequencer._stop_event)
+
+
 def run_wave2_strm_manifest_migration_step() -> dict[str, Any]:
     """Wave 2 (GAP-09): 可中断分块迁移旧 `.manifest.json` 至 `strm_manifest_entries`，绝不阻塞 Wave 0。"""
     from app.services.dl302_strm_parts.manifest_store import run_wave2_strm_manifest_migration
 
     return run_wave2_strm_manifest_migration(cancel_event=startup_sequencer._stop_event)
+
+
+def run_wave1_hydrate_playback_write_budget() -> None:
+    """Wave 1: 从持久化配置恢复播放写频控预算，并同步为存量老库签发零外网 60 天过渡凭据。"""
+    from app.db.runtime import session_scope
+    from app.services import license_runtime
+    from app.services.routing_orchestration import hydrate_playback_write_budget_from_db
+
+    with session_scope(auto_commit=False) as sdb:
+        hydrate_playback_write_budget_from_db(sdb)
+    try:
+        license_runtime.ensure_offline_legacy_grace()
+    except Exception as exc:
+        logger.warning("Wave 1 存量过渡凭据初始化异常: %s", exc)
 
 
 def run_wave2_dl302_db_migration_step() -> dict[str, Any]:
@@ -321,3 +370,22 @@ def reconcile_zombie_cas_tasks_wave0() -> dict[str, Any]:
     except Exception as exc:
         logger.warning("Wave 0 CAS 僵尸任务自愈异常: %s", exc)
         return {"ok": False, "error": str(exc)[:140]}
+
+
+def register_license_heartbeat():
+    """Use the existing scheduler, leaving the startup worker idle between checks."""
+    import secrets
+    from datetime import datetime, timedelta, timezone
+    from app.extensions.runtime.task_scheduler import task_scheduler_manager
+    from app.services import license_runtime, pro_engine_bridge
+
+    scheduler = task_scheduler_manager.scheduler
+    if scheduler is not None and pro_engine_bridge.hook():
+        now = datetime.now(timezone.utc)
+        first = now + timedelta(seconds=60 + secrets.randbelow(121))
+        scheduler.add_job(license_runtime.periodic_heartbeat, "interval", hours=24,
+                          next_run_time=first, id="license_heartbeat_v2", replace_existing=True,
+                          max_instances=1, coalesce=True)
+        scheduler.add_job(license_runtime.periodic_rules_refresh, "interval", hours=24,
+                          start_date=now + timedelta(seconds=90), id="license_rules_bundle_refresh",
+                          coalesce=True, max_instances=1, misfire_grace_time=3600, replace_existing=True)

@@ -32,7 +32,7 @@ watch(
       :open="Boolean(state.open)"
       hide-header
       width="max-w-md"
-      z-class="z-[110]"
+      z-class="z-[95]"
       content-class="overflow-y-auto p-5 sm:p-6"
       @close="cancelAction"
     >

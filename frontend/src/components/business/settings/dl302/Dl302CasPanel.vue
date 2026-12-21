@@ -16,6 +16,7 @@ import { Save, Play, Pause, XCircle, RefreshCw, Zap, ListChecks, Database, HardD
 import Dl302CasTaskDialog from '../Dl302CasTaskDialog.vue'
 import Dl302CasAutoCard from './Dl302CasAutoCard.vue'
 import Dl302CasAssetsCard from './Dl302CasAssetsCard.vue'
+import Dl302CasTopologyGcCard from './Dl302CasTopologyGcCard.vue'
 import { useDriveTopologyMode } from '@/composables/useDriveTopologyMode'
 import { useDl302Context } from './useDl302State'
 
@@ -182,6 +183,9 @@ const filteredCasAccounts = computed(() => {
           「生成 CAS 数据」复用账号配置中的 <b class="text-[hsl(var(--foreground))]">STRM 扫描路径</b>：默认开启快算复用（优先读取本地哈希缓存与网盘自带文件指纹免整片下载，115 仅拉取前 128 KiB 即可完成快速校验），零流量向其余启用网盘秒传备源并即时写回目录缓存；主盘限速或失效时，普通 STRM 与 CAS 播放链路都会自动切换到可用备源盘。
         </div>
       </div>
+
+      <!-- v3.5.0-beta.4: CAS 2.0 容灾拓扑与定时/自定义副本瘦身（含 /cas/_legacy_casx 安全回收） -->
+      <Dl302CasTopologyGcCard :can-write="canWrite" />
 
       <!-- Batch 4: CAS 多源灾备资产与覆盖率看板 -->
       <Dl302CasAssetsCard :can-write="canWrite" />

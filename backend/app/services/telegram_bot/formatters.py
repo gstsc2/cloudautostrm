@@ -4,6 +4,7 @@ import html
 from typing import Any
 
 from app.core.version import APP_VERSION, get_telegram_group_handle, get_telegram_group_url
+from app.services.notifications.display import display_label, display_message
 from app.services.telegram_bot.callbacks import cb, task_quality_flush_cb
 
 
@@ -240,12 +241,12 @@ def _task_share_link_lines(item: dict[str, Any]) -> list[str]:
     lines.append(f"⭐ {share_link_status_icon((active_row or {}).get('status'))} {_short_text(active or '-', 84)}")
     active_reason = str((active_row or {}).get("reason") or "").strip()
     if active_reason:
-        lines.append(f"   ⚠️ {_short_text(active_reason, 68)}")
+        lines.append(f"   ⚠️ {_short_text(display_message(active_reason), 68)}")
     for idx, row in enumerate(backups):
         lines.append(f"#{idx + 1} {share_link_status_icon(row.get('status'))} {_short_text(row.get('url'), 84)}")
         reason = str(row.get("reason") or "").strip()
         if reason:
-            lines.append(f"   ⚠️ {_short_text(reason, 68)}")
+            lines.append(f"   ⚠️ {_short_text(display_message(reason), 68)}")
     return lines
 
 
@@ -255,8 +256,8 @@ def task_detail_message(item: dict[str, Any]) -> str:
     status_text = "🟢 启用" if item.get("enabled") else "⚪ 停用"
     tmdb_media_type = str(item.get("tmdb_media_type") or "").strip() or "-"
     tmdb_id = item.get("tmdb_id") or "-"
-    exec_status = str(execution.get("status") or "-")
-    exec_message = _short_text(execution.get("message") or "-", 72)
+    exec_status = display_label(execution.get("status") or "-")
+    exec_message = _short_text(display_message(execution.get("message") or "-"), 72)
     pending_wait_count = int(item.get("pending_wait_count") or 0)
     upgraded_count = int(item.get("upgraded_count") or 0)
     hq_unavailable_hint = bool(item.get("high_quality_unavailable_hint"))
@@ -330,7 +331,7 @@ def sync_tasks_message(payload: dict[str, Any]) -> str:
         status = "🟢 启用" if item.get("enabled") else "⚪ 停用"
         lines.append("")
         lines.append(f"#{item.get('id')} {_short_text(item.get('name') or '-', 58)}")
-        lines.append(f"🏷️ {item.get('mode') or '-'} · {status}")
+        lines.append(f"🏷️ {display_label(item.get('mode') or '-')} · {status}")
         source = item.get("source", {}) or {}
         target = item.get("target", {}) or {}
         if source.get("path"):
@@ -352,13 +353,13 @@ def sync_detail_message(item: dict[str, Any]) -> str:
     status_text = "🟢 启用" if item.get("enabled") else "⚪ 停用"
     source = item.get("source", {}) or {}
     target = item.get("target", {}) or {}
-    exec_status = str(execution.get("status") or "-")
-    exec_stage = str(execution.get("stage") or "-")
-    exec_message = _short_text(execution.get("message") or "-", 72)
+    exec_status = display_label(execution.get("status") or "-")
+    exec_stage = display_label(execution.get("stage") or "-")
+    exec_message = _short_text(display_message(execution.get("message") or "-"), 72)
     lines = [
         f"🔄 同步详情 · #{item.get('id')}",
         f"📝 {_short_text(item.get('name') or '-', 72)}",
-        f"🏷️ {item.get('mode') or '-'} · {status_text}",
+        f"🏷️ {display_label(item.get('mode') or '-')} · {status_text}",
         "",
         *_sync_endpoint_lines("📥 源", source),
         *_sync_endpoint_lines("📤 目标", target),
@@ -375,9 +376,9 @@ def sync_detail_message(item: dict[str, Any]) -> str:
         lines.append("")
         lines.append("🗂️ 最近文件")
         for row in recent_files[:5]:
-            status = str(row.get("status") or "-")
+            status = display_label(row.get("status") or "-")
             path = _short_text(row.get("path") or "-", 52)
-            message = _short_text(row.get("message") or "-", 32)
+            message = _short_text(display_message(row.get("message") or "-"), 32)
             lines.append(f"• {status} · {path} · {message}")
     return truncate("\n".join(lines))
 
@@ -405,7 +406,7 @@ def accounts_message(payload: dict[str, Any]) -> str:
         lines.append("")
         lines.append(f"#{item.get('id')} {_short_text(item.get('name') or '-', 58)}")
         lines.append(f"🏷️ {item.get('drive_type') or '-'} · {status}")
-        lines.append(f"📡 {item.get('runtime_status') or '-'} {default}".rstrip())
+        lines.append(f"📡 {display_label(item.get('runtime_status') or '-')} {default}".rstrip())
         if item.get("last_error"):
             lines.append(f"⚠️ {_short_text(item.get('last_error') or '-', 68)}")
     lines.append("")
@@ -416,7 +417,7 @@ def accounts_message(payload: dict[str, Any]) -> str:
 def account_detail_message(item: dict[str, Any]) -> str:
     enabled_text = "🟢 启用" if item.get("enabled") else "⚪ 停用"
     default_text = "⭐ 默认账号" if item.get("is_default") else "普通账号"
-    runtime_status = str(item.get("runtime_status") or "-")
+    runtime_status = display_label(item.get("runtime_status") or "-")
     last_error = _short_text(item.get("last_error") or "-", 88)
     lines = [
         f"👤 账号详情 · #{item.get('id')}",

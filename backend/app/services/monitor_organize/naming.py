@@ -24,6 +24,7 @@ from typing import Any, Iterable
 
 from sqlalchemy.orm import Session
 
+from app.services.media_tags import escape_tmdb_id_wrapper, template_tmdb_id
 from app.services.tmdb_settings import (
     DEFAULT_GUESSIT_TMDB_MOVIE_RENAME_TEMPLATE,
     DEFAULT_GUESSIT_TMDB_TV_RENAME_TEMPLATE,
@@ -62,6 +63,7 @@ class NamingTemplates:
     season_folder: str = DEFAULT_SEASON_FOLDER_TEMPLATE
     movie_file: str = DEFAULT_GUESSIT_TMDB_MOVIE_RENAME_TEMPLATE
     tv_file: str = DEFAULT_GUESSIT_TMDB_TV_RENAME_TEMPLATE
+    append_folder_tmdb_id: bool = False
 
 
 @dataclass(slots=True)
@@ -98,6 +100,7 @@ def load_site_templates(db: Session) -> NamingTemplates:
     return NamingTemplates(
         movie_file=str(config.get("guessit_tmdb_movie_rename_template") or DEFAULT_GUESSIT_TMDB_MOVIE_RENAME_TEMPLATE),
         tv_file=str(config.get("guessit_tmdb_tv_rename_template") or DEFAULT_GUESSIT_TMDB_TV_RENAME_TEMPLATE),
+        append_folder_tmdb_id=config.get("append_folder_tmdb_id") is True,
     )
 
 
@@ -118,6 +121,7 @@ def resolve_templates(
         season_folder=(season_folder_template or "").strip() or DEFAULT_SEASON_FOLDER_TEMPLATE,
         movie_file=(movie_file_template or "").strip() or base.movie_file,
         tv_file=(tv_file_template or "").strip() or base.tv_file,
+        append_folder_tmdb_id=base.append_folder_tmdb_id,
     )
 
 
@@ -251,7 +255,7 @@ def build_template_values(
 
     common_extras: dict[str, Any] = {
         **media_tags,
-        "tmdb_id": str(tmdb_id) if tmdb_id else "",
+        "tmdb_id": template_tmdb_id(tmdb_id),
         "category": category or "",
         "part": part or "",
         "variant": variant or "",
@@ -297,10 +301,11 @@ def render_template(template: str, values: tuple[dict[str, Any], dict[str, Any]]
     """渲染模板：先按字符串变量试，失败再按整型变量试（兼容 {season:02d}）；未知变量优雅置空不报废整条模板。"""
     if not template:
         return None
+    template = escape_tmdb_id_wrapper(str(template))
     string_values, int_values = values
     for candidate in (string_values, int_values):
         try:
-            return str(template).format_map(_SafeFormatDict(candidate))
+            return template.format_map(_SafeFormatDict(candidate))
         except (IndexError, ValueError) as exc:
             logger.debug("命名模板候选格式尝试失败 template=%r err=%s", template, exc)
             continue
@@ -443,6 +448,9 @@ def build_name_plan(
     folder_name = sanitize_name(render_template(dir_template, values) or "")
     if not folder_name:
         folder_name = sanitize_name(f"{display_title} ({year})" if year else display_title)
+    if tpl.append_folder_tmdb_id and re.fullmatch(r"[1-9][0-9]*", str(tmdb_id)):
+        if not re.search(r"tmdb(?:_?id|-)", f"{dir_template} {folder_name}", re.I):
+            folder_name += f" [tmdbid={tmdb_id}]"
 
     season_folder = ""
     if media_type == "tv" and isinstance(season, int):
@@ -542,6 +550,22 @@ def truncate_filename_utf8(file_name: str, *, max_bytes: int = MAX_FILENAME_UTF8
     return f"{trimmed}{tail}"
 
 
+def add_variety_template_id(file_name: str, template: str | None, tmdb_id: int | str | None = None) -> str:
+    """全季匹配等固定命名保留分集标题和版本信息，仅在模板指定时补上编号。"""
+    if not file_name or not template:
+        return file_name
+    marker = re.search(r"\[tmdbid[=-]\{tmdb_id\}\]|\{tmdbid[=-]\{tmdb_id\}\}|\{tmdb_id\}", template)
+    id_text = template_tmdb_id(tmdb_id)
+    if not marker or not id_text:
+        return file_name
+    tag = marker.group().replace("{tmdb_id}", id_text)
+    stem, ext = os.path.splitext(file_name)
+    separator = " " if template[:marker.start()].endswith(" ") else "."
+    if stem.endswith(separator + tag):
+        return file_name
+    return truncate_filename_utf8(f"{stem}{separator}{tag}{ext}")
+
+
 __all__ = [
     "DEFAULT_MOVIE_DIR_TEMPLATE",
     "DEFAULT_SEASON_FOLDER_TEMPLATE",
@@ -550,6 +574,7 @@ __all__ = [
     "MAX_FILENAME_UTF8_BYTES",
     "NamePlan",
     "NamingTemplates",
+    "add_variety_template_id",
     "apply_identify_rules",
     "build_name_plan",
     "build_template_values",

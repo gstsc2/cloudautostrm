@@ -40,6 +40,18 @@ from app.services.telegram_bot.handlers_task import TaskHandlerMixin
 logger = logging.getLogger(__name__)
 
 
+def _extract_message_text_with_entities(message: dict[str, Any]) -> str:
+    text = str(message.get("text") or message.get("caption") or "").strip()
+    links = []
+    for entity in message.get("entities") or message.get("caption_entities") or []:
+        if not isinstance(entity, dict) or entity.get("type") != "text_link":
+            continue
+        url = str(entity.get("url") or "").strip()
+        if url and url not in text and url not in links:
+            links.append(url)
+    return "\n".join([text, *links]).strip()
+
+
 @dataclass
 class TelegramBotHandler(
     TaskHandlerMixin,
@@ -67,14 +79,15 @@ class TelegramBotHandler(
         chat = message.get("chat") or {}
         chat_id = int(chat.get("id") or 0)
         chat_title = str(chat.get("title") or chat.get("username") or chat_id)
-        text = str(message.get("text") or message.get("caption") or "").strip()
+        text = _extract_message_text_with_entities(message)
         if not chat_id or not text:
             return
         from app.services import telegram_capture
 
         with self._open_session() as db:
             cap_cfg = telegram_capture.get_capture_config(db)
-            if not cap_cfg.get("auto_save_enabled"):
+            auto_save = bool(cap_cfg.get("auto_save_enabled"))
+            if not auto_save and text == str(message.get("text") or message.get("caption") or "").strip():
                 return
             allowed = {str(x).strip() for x in (cap_cfg.get("allowed_chat_ids") or []) if str(x).strip()}
             chat_id_str = str(chat_id)
@@ -88,23 +101,30 @@ class TelegramBotHandler(
                 chat_title=chat_title,
                 message_id=str(message.get("message_id") or ""),
                 text=text,
-                dry_run=False,
+                dry_run=not auto_save,
             )
-            db.commit()
-            if res.get("processed", 0) > 0 and cap_cfg.get("reply_in_chat", True):
+            if auto_save:
+                db.commit()
+            if not cap_cfg.get("reply_in_chat", True):
+                return
+            if not auto_save and res.get("results"):
+                lines = [f"检测到 {len(res['results'])} 条资源链接，自动保存已关闭。"]
+            elif res.get("processed", 0) > 0:
                 lines = [f"🤖 自动捕获 {res['processed']} 条资源："]
                 for item in (res.get("results") or [])[:5]:
                     lines.append(f"• [{item.get('drive_type')}] {item.get('title')} → {item.get('message')}")
-                try:
-                    self._send(chat_id, "\n".join(lines))
-                except Exception as send_exc:
-                    logger.debug("telegram group capture reply skipped: %s", send_exc)
+            else:
+                return
+            try:
+                self._send(chat_id, "\n".join(lines))
+            except Exception as send_exc:
+                logger.debug("telegram group capture reply skipped: %s", send_exc)
 
     def _open_session(self):
         return SessionLocal()
 
     def _actions(self, db: Session) -> TelegramBotActions:
-        return TelegramBotActions(db=db)
+        return TelegramBotActions(db=db, initiator_user_id=f"telegram:{self.config.user_id}")
 
     def _allowed(self, chat_id: int, user_id: int) -> bool:
         return int(chat_id) == int(self.config.user_id) and int(user_id) == int(self.config.user_id)
@@ -155,16 +175,16 @@ class TelegramBotHandler(
             if chat_id != user_id and chat_id != 0:
                 self._handle_group_or_channel_post(message, source="bot_group")
             return
-        text = str(message.get("text") or message.get("caption") or "").strip()
+        text = _extract_message_text_with_entities(message)
         with self._open_session() as db:
             session = load_session_data(db, chat_id=chat_id, user_id=user_id)
-            # v2.37.15: 用户新发文字或 /命令 时一律在聊天底部发送新消息回复（不再静默修改顶部历史控制台消息）；
-            # 仅点击卡片内联按钮（_handle_callback）时原地编辑当前卡片，保持正常的上下文聊天体验。
-            session.last_message_id = None
+            # 首次读取会创建会话。先提交，再处理消息中的分享链接。
+            db.commit()
+            session.last_message_id = None  # 新消息在聊天底部回复，按钮回调才原地编辑。
             if text.startswith("/"):
                 self._handle_command(db, chat_id, text, None)
                 return
-            if session.step == "idle" and text:
+            if session.step == "idle" and session.scene != "task_editor" and text:
                 # v2.36.0: 管理员空闲态直接向 Bot 发送磁力或网盘链接，秒级自动提交 115 离线或网盘转存
                 from app.services import telegram_capture
 
@@ -320,8 +340,49 @@ class TelegramBotHandler(
             reset_session(db, chat_id=chat_id, user_id=self.config.user_id, preserve_message_id=False)
             db.commit()
             self._show_home(db, chat_id, message_id=None)
+        elif cmd in {"/rules_approve", "/rules_reject"}:
+            self._handle_rules_approval_decision(
+                chat_id=chat_id,
+                approval_id=arg,
+                approved=(cmd == "/rules_approve"),
+                message_id=message_id,
+            )
         else:
             self._send(chat_id, "未知命令，可使用 /menu 返回主菜单，或发送 /ai <问题> 调用 AI 智能体。")
+
+    def _handle_rules_approval_decision(
+        self,
+        *,
+        chat_id: int,
+        approval_id: str,
+        approved: bool,
+        message_id: int | None = None,
+    ) -> None:
+        """P0-4: TG admin-only rules bundle approval/rejection entrypoint (only flips approval_id state)."""
+        aid = str(approval_id or "").strip()
+        if not aid:
+            self._send(chat_id, "请提供审批单号，例如：/rules_approve apr_xxxx 或 /rules_reject apr_xxxx")
+            return
+        from app.services.rules_bundle_approval import get_rules_approval_issuer
+
+        issuer = get_rules_approval_issuer()
+        try:
+            rec = issuer.record_tg_decision(
+                aid,
+                approved=approved,
+                approver_id=str(self.config.user_id),
+                tg_message_id=str(message_id or ""),
+            )
+            verb = "已批准" if approved else "已拒绝"
+            text = (
+                f"✅ 规则包审批{verb}\n"
+                f"审批单号：{rec.approval_id}\n"
+                f"版本：{rec.version} | 适用范围：{rec.client_range}\n"
+                f"内容摘要：{rec.content_sha256[:16]}…"
+            )
+        except Exception as exc:
+            text = f"❌ 规则包审批处理失败：{getattr(exc, 'message', None) or str(exc)}"
+        self._edit_or_send(chat_id, text, message_id=message_id)
 
     def _handle_callback(self, callback_query: dict[str, Any]) -> None:
         data = str(callback_query.get("data") or "")
@@ -344,90 +405,40 @@ class TelegramBotHandler(
                 self._send(chat_id, f"处理失败: {exc}")
 
     def _dispatch_callback(self, db: Session, chat_id: int, message_id: int, parts: list[str]) -> None:
-        if not parts:
+        if not parts or parts[0] in {"home", "cancel"}:
             self._show_home(db, chat_id, message_id=message_id)
             return
         head = parts[0]
-        if head == "home":
-            self._show_home(db, chat_id, message_id=message_id)
-            return
-        if head == "cancel":
-            reset_session(db, chat_id=chat_id, user_id=self.config.user_id, preserve_message_id=False)
-            db.commit()
-            self._show_home(db, chat_id, message_id=message_id)
-            return
         if head == "back":
             self._dispatch_back(db, chat_id, message_id)
             return
         if head == "menu":
             target = parts[1] if len(parts) > 1 else "home"
-            if target == "ai":
-                self._enter_ai_mode(db, chat_id, message_id=message_id, reset=False)
-            elif target == "tasks":
-                self._show_tasks(db, chat_id, page=1, message_id=message_id)
-            elif target == "sync":
-                self._show_sync_tasks(db, chat_id, page=1, message_id=message_id)
-            elif target == "accounts":
-                self._show_accounts(db, chat_id, page=1, message_id=message_id)
-            elif target == "search":
-                self._show_search_prompt(db, chat_id, message_id=message_id)
-            elif target == "settings":
-                self._show_settings_menu(db, chat_id, message_id=message_id)
-            elif target == "status":
-                self._show_status(db, chat_id, message_id=message_id)
+            if target in {"ai", "tasks", "sync", "accounts", "search", "settings", "status"}:
+                self._handle_command(db, chat_id, f"/{target}", message_id)
             else:
                 self._show_home(db, chat_id, message_id=message_id)
             return
-        if head == "ai":
-            self._dispatch_ai(db, chat_id, message_id, parts[1:])
+        dispatch = {
+            "ai": self._dispatch_ai, "quick": self._dispatch_quick,
+            "tsk": self._dispatch_task, "syn": self._dispatch_sync, "acc": self._dispatch_account,
+            "cfg": self._dispatch_settings, "auth": self._dispatch_auth, "confirm": self._dispatch_confirm,
+            "sea": self._dispatch_search_results, "tm": self._dispatch_tmdb_results,
+            "brw": self._dispatch_browser, "msel": self._dispatch_multi_select,
+            "asel": self._dispatch_task_account_selector, "ssel": self._dispatch_sync_account_selector,
+            "rsel": self._dispatch_task_magic_rule_selector, "lnk": self._dispatch_task_share_links,
+            "shr": self._dispatch_share_picker,
+        }.get(head)
+        if dispatch:
+            dispatch(db, chat_id, message_id, parts[1:])
             return
-        if head == "quick":
-            self._dispatch_quick(db, chat_id, message_id, parts[1:])
-            return
-        if head == "tsk":
-            self._dispatch_task(db, chat_id, message_id, parts[1:])
-            return
-        if head == "syn":
-            self._dispatch_sync(db, chat_id, message_id, parts[1:])
-            return
-        if head == "acc":
-            self._dispatch_account(db, chat_id, message_id, parts[1:])
-            return
-        if head == "cfg":
-            self._dispatch_settings(db, chat_id, message_id, parts[1:])
-            return
-        if head == "sea":
-            self._dispatch_search_results(db, chat_id, message_id, parts[1:])
-            return
-        if head == "tm":
-            self._dispatch_tmdb_results(db, chat_id, message_id, parts[1:])
-            return
-        if head == "brw":
-            self._dispatch_browser(db, chat_id, message_id, parts[1:])
-            return
-        if head == "msel":
-            self._dispatch_multi_select(db, chat_id, message_id, parts[1:])
-            return
-        if head == "auth":
-            self._dispatch_auth(db, chat_id, message_id, parts[1:])
-            return
-        if head == "asel":
-            self._dispatch_task_account_selector(db, chat_id, message_id, parts[1:])
-            return
-        if head == "ssel":
-            self._dispatch_sync_account_selector(db, chat_id, message_id, parts[1:])
-            return
-        if head == "rsel":
-            self._dispatch_task_magic_rule_selector(db, chat_id, message_id, parts[1:])
-            return
-        if head == "lnk":
-            self._dispatch_task_share_links(db, chat_id, message_id, parts[1:])
-            return
-        if head == "shr":
-            self._dispatch_share_picker(db, chat_id, message_id, parts[1:])
-            return
-        if head == "confirm":
-            self._dispatch_confirm(db, chat_id, message_id, parts[1:])
+        if head == "rba" and len(parts) >= 3 and parts[1] in {"approve", "reject"}:
+            self._handle_rules_approval_decision(
+                chat_id=chat_id,
+                approval_id=parts[2],
+                approved=(parts[1] == "approve"),
+                message_id=message_id,
+            )
             return
         self._show_home(db, chat_id, message_id=message_id)
 

@@ -4,7 +4,7 @@
  * 在 NAS 局域网（如 http://192.168.x.x:5116）中 `navigator.clipboard` 通常未定义或
  * 因非安全上下文抛异常，因此自动回退到离屏 `<textarea>` + `document.execCommand('copy')`。
  */
-export async function copyToClipboard(text: string): Promise<boolean> {
+export async function copyToClipboard(text: string, options: { sensitive?: boolean } = {}): Promise<boolean> {
   const value = String(text ?? '')
   if (!value) return false
 
@@ -18,6 +18,24 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   }
 
   if (typeof document === 'undefined') return false
+  // Write sensitive values directly to the copy event, never to a DOM element.
+  if (options.sensitive) {
+    let copied = false
+    const onCopy = (event: ClipboardEvent) => {
+      event.preventDefault()
+      if (!event.clipboardData) return
+      event.clipboardData.setData('text/plain', value)
+      copied = true
+    }
+    document.addEventListener('copy', onCopy, { capture: true, once: true })
+    try {
+      return document.execCommand('copy') && copied
+    } catch {
+      return false
+    } finally {
+      document.removeEventListener('copy', onCopy, { capture: true })
+    }
+  }
   let textarea: HTMLTextAreaElement | null = null
   try {
     textarea = document.createElement('textarea')

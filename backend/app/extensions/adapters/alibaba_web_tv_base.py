@@ -234,6 +234,7 @@ class AlibabaWebTvAdapterBase(BaseCloudDriveAdapter):
         *,
         m3u8_policy: str = "auto",
         requested_ext: str = "",
+        allow_raw_fallback: bool = True,
     ) -> Dict[str, Any]:
         """通过夸克/UC TV OpenAPI (`GET /file?method=streaming&fid=...`) 获取多码率 4K/MP4 或 HLS(m3u8) 真 302 直链。
 
@@ -274,8 +275,9 @@ class AlibabaWebTvAdapterBase(BaseCloudDriveAdapter):
                 item.get("resolution") or item.get("resolution_name") or item.get("quality") or vinfo.get("resolution") or ""
             ).strip().lower()
             canon = self._normalize_quark_quality(raw_res)
+            width = int(vinfo.get("width") or item.get("width") or 0)
+            height = int(vinfo.get("height") or item.get("height") or 0)
             if not canon:
-                width = int(vinfo.get("width") or item.get("width") or 0)
                 canon = "4k" if width >= 2560 else ("super" if width >= 1200 else ("high" if width >= 800 else "low"))
             fmt = str(vinfo.get("format") or item.get("format") or ("m3u8" if ".m3u8" in stream_url.lower() else "mp4")).lower()
             is_hls = fmt == "m3u8" or ".m3u8" in stream_url.lower()
@@ -284,6 +286,8 @@ class AlibabaWebTvAdapterBase(BaseCloudDriveAdapter):
                 "quality": canon,
                 "format": fmt,
                 "is_m3u8": is_hls,
+                "width": width,
+                "height": height,
                 "size": int(vinfo.get("size") or item.get("size") or 0),
                 "bitrate": int(vinfo.get("bitrate") or item.get("bitrate") or 0),
             }
@@ -320,6 +324,36 @@ class AlibabaWebTvAdapterBase(BaseCloudDriveAdapter):
                 raw_dl["m3u8_fallback_applied"] = True
                 return raw_dl
 
+        # 画质底线守卫：请求 4K/1080p(super) 且允许回退原画时，若云端转码最高只提供标清/低清档
+        # （无 4k/super，或实际宽度 < 1200px 如 960x402 糊片），禁止静默喂糊片，自动回退原画真 302。
+        if allow_raw_fallback and want_q in {"4k", "super"}:
+            chosen_w = int(chosen.get("width") or 0)
+            chosen_h = int(chosen.get("height") or 0)
+            below_hd_tier = chosen["quality"] not in {"4k", "super"}
+            below_hd_pixels = chosen_w > 0 and chosen_w < 1200
+            if below_hd_tier or below_hd_pixels:
+                try:
+                    raw_dl = self.tv_get_download_info(fid)
+                    raw_dl["quality"] = "fallback-raw"
+                    raw_dl["low_res_fallback_applied"] = True
+                    logger.warning(
+                        "[%s] TV 转码仅提供 %s（%dx%d），低于目标画质 %s，自动回退原画直链（fid=%s）",
+                        self.TV_DRIVE_LABEL,
+                        chosen["quality"],
+                        chosen_w,
+                        chosen_h,
+                        want_q,
+                        fid,
+                    )
+                    return raw_dl
+                except Exception as raw_exc:
+                    logger.warning(
+                        "[%s] 低清转码回退原画直链失败，降级返回当前转码流 fid=%s err=%s",
+                        self.TV_DRIVE_LABEL,
+                        fid,
+                        raw_exc,
+                    )
+
         unescape = getattr(self, "_unescape_file_name", lambda x: str(x or ""))
         return {
             "fid": fid,
@@ -348,6 +382,7 @@ class AlibabaWebTvAdapterBase(BaseCloudDriveAdapter):
         *,
         expire_days: int = 1,
         password: str = "",
+        on_share_id=None,
     ) -> Dict[str, Any]:
         """夸克 / UC 统一短效加密临时分享创建（/1/clouddrive/share + /task + /share/password）。"""
         clean_fids = [str(x or "").strip() for x in (fids or []) if str(x or "").strip()]
@@ -362,7 +397,7 @@ class AlibabaWebTvAdapterBase(BaseCloudDriveAdapter):
         resp = self._send_request(
             "POST",
             f"{base_api}/1/clouddrive/share",
-            params=params,
+            params=params, idempotent=False,
             json={
                 "fid_list": clean_fids,
                 "title": f"play_{clean_fids[0][:8]}",
@@ -372,8 +407,11 @@ class AlibabaWebTvAdapterBase(BaseCloudDriveAdapter):
             },
         )
         body = resp.json() if hasattr(resp, "json") else {}
-        if not isinstance(body, dict) or (body.get("code") not in (0, None) and body.get("status") not in (200, None)):
-            raise RuntimeError(f"{self.DRIVE_TYPE} 创建临时分享失败: {self._clean_message(body, str(body))}")
+        if not isinstance(body, dict) or getattr(resp, "status_code", 200) >= 500:
+            raise RuntimeError("share receipt uncertain")
+        if body.get("code") not in (0, None) or body.get("status") not in (200, None):
+            from .drive_share_ops import ShareRejected
+            raise ShareRejected(f"{self.DRIVE_TYPE} 创建临时分享被拒绝")
         data = body.get("data") if isinstance(body.get("data"), dict) else {}
         share_id = str(data.get("share_id") or "").strip()
         task_id = str(data.get("task_id") or "").strip()
@@ -392,6 +430,8 @@ class AlibabaWebTvAdapterBase(BaseCloudDriveAdapter):
                 time.sleep(0.25)
         if not share_id:
             raise RuntimeError(f"{self.DRIVE_TYPE} 创建临时分享未返回 share_id: {body}")
+        if on_share_id is not None:
+            on_share_id(share_id)
         p_resp = self._send_request(
             "POST",
             f"{base_api}/1/clouddrive/share/password",
@@ -418,7 +458,7 @@ class AlibabaWebTvAdapterBase(BaseCloudDriveAdapter):
         """夸克 / UC 统一撤销临时分享（/1/clouddrive/share/delete）。"""
         sid = str(share_id or "").strip()
         if not sid:
-            return {"code": 0, "message": "empty share_id", "data": {"deleted": False}}
+            raise ValueError("empty share_id")
         base_api = str(getattr(self, "BASE_URL", "") or "").rstrip("/")
         resp = self._send_request(
             "POST",
@@ -427,8 +467,14 @@ class AlibabaWebTvAdapterBase(BaseCloudDriveAdapter):
             json={"share_ids": [sid]},
         )
         body = resp.json() if hasattr(resp, "json") else {}
-        if isinstance(body, dict) and body.get("code") not in (0, None) and body.get("status") not in (200, None):
-            raise RuntimeError(f"{self.DRIVE_TYPE} 撤销临时分享失败: {self._clean_message(body, str(body))}")
+        data = body.get("data") if isinstance(body, dict) else None
+        flags = [obj[key] for obj in (body, data) if isinstance(obj, dict)
+                 for key in ("success", "deleted", "ok", "state") if key in obj]
+        if (not isinstance(body, dict) or getattr(resp, "status_code", 200) != 200
+                or body.get("status", 200) not in (200, "200") or body.get("code") not in (None, 0, "0")
+                or any(v is not True for v in flags) or data is False
+                or not (flags or body.get("code") in (0, "0"))):
+            raise RuntimeError(f"{self.DRIVE_TYPE} 撤销临时分享失败")
         return {"code": 0, "message": "success", "data": {"share_id": sid, "deleted": True}}
 
     @classmethod

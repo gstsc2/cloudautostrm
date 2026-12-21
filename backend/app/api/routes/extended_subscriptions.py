@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.deps import CurrentUser, get_current_user, get_current_user_scoped, require_permissions, require_permissions_scoped
+from app.core.net_safety import get_client_ip
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import get_db
 from app.services import extended_subscriptions as svc
@@ -125,31 +126,40 @@ def get_keyword_subs(db: Session = Depends(get_db)) -> dict[str, Any]:
 
 
 @router.post("/keyword", dependencies=[Depends(require_permissions(TASK_WRITE))])
-def post_keyword_sub(payload: KeywordSubIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
-    item = svc.create_keyword_subscription(db, payload.model_dump())
+def post_keyword_sub(
+    payload: KeywordSubIn, request: Request,
+    current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    item = svc.create_keyword_subscription(db, payload.model_dump(), actor=current.user, ip=get_client_ip(request))
     db.commit()
     return item
 
 
 @router.patch("/keyword/{sub_id:int}", dependencies=[Depends(require_permissions(TASK_WRITE))])
-def patch_keyword_sub(sub_id: int, payload: KeywordSubPatchIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
-    item = svc.update_keyword_subscription(db, sub_id, payload.model_dump(exclude_unset=True))
+def patch_keyword_sub(
+    sub_id: int, payload: KeywordSubPatchIn, request: Request,
+    current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    item = svc.update_keyword_subscription(
+        db, sub_id, payload.model_dump(exclude_unset=True), actor=current.user, ip=get_client_ip(request),
+    )
     db.commit()
     return item
 
 
 @router.delete("/keyword/{sub_id:int}", dependencies=[Depends(require_permissions(TASK_WRITE))])
-def del_keyword_sub(sub_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
-    svc.delete_keyword_subscription(db, sub_id)
+def del_keyword_sub(
+    sub_id: int, request: Request,
+    current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    svc.delete_keyword_subscription(db, sub_id, actor=current.user, ip=get_client_ip(request))
     db.commit()
     return {"ok": True}
 
 
-@router.post("/keyword/{sub_id:int}/run", dependencies=[Depends(require_permissions(TASK_WRITE))])
-def post_run_keyword_sub(sub_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
-    res = svc.run_keyword_subscription(db, sub_id, trigger="manual")
-    db.commit()
-    return res
+@router.post("/keyword/{sub_id:int}/run", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
+def post_run_keyword_sub(sub_id: int, current: CurrentUser = Depends(get_current_user_scoped)) -> dict[str, Any]:
+    return svc.run_keyword_subscription(None, sub_id, trigger="manual")
 
 
 # ---- RSS / Atom Subscriptions ----
@@ -180,11 +190,9 @@ def del_rss_sub(sub_id: int, current: CurrentUser = Depends(get_current_user), d
     return {"ok": True}
 
 
-@router.post("/rss/{sub_id:int}/sync", dependencies=[Depends(require_permissions(TASK_WRITE))])
-def post_sync_rss_sub(sub_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
-    res = svc.sync_rss_subscription(db, sub_id, trigger="manual")
-    db.commit()
-    return res
+@router.post("/rss/{sub_id:int}/sync", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
+def post_sync_rss_sub(sub_id: int, current: CurrentUser = Depends(get_current_user_scoped)) -> dict[str, Any]:
+    return svc.sync_rss_subscription(None, sub_id, trigger="manual")
 
 
 @router.get("/rss/{sub_id:int}/items", dependencies=[Depends(require_permissions(TASK_READ))])
@@ -220,11 +228,9 @@ def del_tmdb_sub(sub_id: int, current: CurrentUser = Depends(get_current_user), 
     return {"ok": True}
 
 
-@router.post("/tmdb/{sub_id:int}/sync", dependencies=[Depends(require_permissions(TASK_WRITE))])
-def post_sync_tmdb_sub(sub_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
-    res = svc.sync_tmdb_subscription(db, sub_id, trigger="manual")
-    db.commit()
-    return res
+@router.post("/tmdb/{sub_id:int}/sync", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
+def post_sync_tmdb_sub(sub_id: int, current: CurrentUser = Depends(get_current_user_scoped)) -> dict[str, Any]:
+    return svc.sync_tmdb_subscription(None, sub_id, trigger="manual")
 
 
 @router.post("/extended/create-task", dependencies=[Depends(require_permissions(TASK_WRITE))])

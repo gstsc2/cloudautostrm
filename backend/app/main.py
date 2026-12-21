@@ -111,6 +111,126 @@ def _reset_process_shutdown_latches() -> None:
             logger.debug("Wave 0 复位停机哨兵忽略 (%s): %s", _label, _exc)
 
 
+def _shutdown(startup_sequencer) -> None:
+    """Stop producers, drain accepted work, then persist final access records and checkpoint WAL."""
+    from app.services import core_client as _core_client
+
+    try:
+        startup_sequencer.stop(wait_seconds=1.0)
+    except Exception as e:
+        logger.debug("开机错峰编排器停止异常: %s", e)
+    try:
+        if bool(getattr(settings, "scheduler_enabled", True)):
+            task_scheduler_manager.shutdown()
+    except Exception as exc:
+        logger.warning("调度器停止异常: %s", exc)
+    try:
+        from app.services.lsdir_engine.life_115_daemon import life_115_realtime_daemon
+
+        life_115_realtime_daemon.stop()
+    except Exception as e:
+        logger.debug("115 生活事件高频实时监听器关闭异常: %s", e)
+    try:
+        from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
+
+        local_monitor_watch_manager.stop(shutdown_executor=True)
+    except Exception as e:
+        logger.debug("本地监控源实时监听器关闭异常: %s", e)
+    try:
+        from app.services.telegram_user_monitor import telegram_user_monitor_manager
+
+        telegram_user_monitor_manager.shutdown()
+    except Exception as e:
+        logger.debug("Telegram 个人账号群组监控器关闭异常: %s", e)
+    try:
+        telegram_bot_manager.shutdown()
+    except Exception as exc:
+        logger.warning("Telegram Bot 停止异常: %s", exc)
+    try:
+        from app.services.drive_account_lsdir_scan import pause_all_running_scans
+
+        pause_all_running_scans()
+    except Exception as e:
+        logger.debug("活跃扫盘协作暂停异常: %s", e)
+    try:
+        from app.services.background_jobs import background_job_manager
+        from app.services.post_ingest_pipeline import post_ingest_pipeline
+
+        try:
+            post_ingest_pipeline.flush_now(sync=False)
+            if not background_job_manager.wait_idle(timeout_seconds=6.0, namespaces={"post_ingest"}):
+                logger.warning("入库后处理未能在停机等待期内排空，正在请求协作停止")
+        finally:
+            post_ingest_pipeline.shutdown(wait_seconds=5.0)
+    except Exception as e:
+        logger.debug("入库后处理编排管线关闭异常: %s", e)
+    try:
+        from app.services.outbound_probe_coordinator import outbound_probe_coordinator
+
+        outbound_probe_coordinator.shutdown(wait=False)
+    except Exception as e:
+        logger.debug("出网探测调度协调器关闭异常: %s", e)
+    try:
+        from app.services.cache_freshness_coordinator import shutdown_coordinator
+
+        shutdown_coordinator()
+    except Exception as e:
+        logger.debug("缓存/通知聚合定时器关闭异常: %s", e)
+    for _shutdown_label, _mod_path, _fn_name in (
+        ("library_repair", "app.services.library_repair.service", "shutdown_library_repair_executor"),
+        ("dl302_strm", "app.services.dl302_strm", "shutdown_strm_sync_executor"),
+        ("native_cas", "app.services.native_cas", "shutdown_native_cas_executor"),
+    ):
+        try:
+            import importlib
+
+            _mod = importlib.import_module(_mod_path)
+            getattr(_mod, _fn_name)(wait=False)
+        except Exception as _sd_exc:
+            logger.debug("后台任务协作取消钩子异常 (%s): %s", _shutdown_label, _sd_exc)
+    try:
+        from app.services.background_jobs import background_job_manager
+
+        background_job_manager.shutdown(wait_seconds=10.0)
+    except Exception as e:
+        logger.debug("后台异步作业管理器关闭异常: %s", e)
+    for _shutdown_label, _mod_path, _fn_name in (
+        ("monitor_organize", "app.services.monitor_organize.runner", "shutdown_organize_executor"),
+        ("custom_plugins", "app.services.custom_plugins", "shutdown_custom_plugin_executor"),
+        ("cas_automation", "app.services.cas_automation", "shutdown_cas_automation"),
+        ("drive_provider", "app.services.drive_provider_service", "shutdown_drive_provider_pool"),
+    ):
+        try:
+            import importlib
+
+            _mod = importlib.import_module(_mod_path)
+            getattr(_mod, _fn_name)(wait=False)
+        except Exception as _sd_exc:
+            logger.debug("后台线程池关闭异常 (%s): %s", _shutdown_label, _sd_exc)
+
+    try:
+        _core_client.stop_playback_replica_maintenance()
+    except Exception as exc:
+        logger.warning("副本访问记录刷盘异常: %s", exc)
+    try:
+        from app.services.notifications.sender import flush_window_aggregated_notifications
+
+        with SessionLocal() as db:
+            db.info["notification_worker"] = True
+            flush_window_aggregated_notifications(db, force=True)
+            db.commit()
+    except Exception as exc:
+        logger.warning("停机发送聚合通知异常: %s", exc)
+    try:
+        from app.db.session import engine
+
+        if engine.dialect.name == "sqlite":
+            with engine.connect() as conn:
+                conn.exec_driver_sql("PRAGMA wal_checkpoint(PASSIVE)").close()
+    except Exception as exc:
+        logger.warning("停机 WAL 检查点未完成，保留日志供下次启动恢复: %s", exc)
+
+
 def create_app(app_role: str | None = None) -> FastAPI:
     from app.services import core_client as _core_client
     from app.services.playback_sync import (
@@ -122,7 +242,7 @@ def create_app(app_role: str | None = None) -> FastAPI:
     role = str(app_role or get_app_role()).strip().lower()
     if role not in {"all", "control"}:
         role = "all"
-    local_core_ready = _core_client.is_local_core_available()
+    engine_mode = _core_client.get_core_mode()
 
     setup_logging()
     _prepare_db_environment()
@@ -139,16 +259,22 @@ def create_app(app_role: str | None = None) -> FastAPI:
             with SessionLocal() as db:
                 ensure_permissions_and_roles(db)
                 from app.services.backup_scheduler import migrate_legacy_backup_schedule_secrets
+                from app.services.sync_plugin_legacy_migration import migrate_retired_legacy_media_sync_plugins
                 from app.services.ai_agent.runtime import sanitize_legacy_agent_secrets
                 from app.services.diagnostics import restore_diagnostic_mode_on_startup
+                from app.services.runtime_memory_profile import hydrate_runtime_memory_profile_on_startup
+                from app.services.workflow_engine import recover_running_workflow_runs_on_startup
 
                 migrate_legacy_backup_schedule_secrets(db)
+                migrate_retired_legacy_media_sync_plugins(db)
                 sanitize_legacy_agent_secrets(db)
                 restore_diagnostic_mode_on_startup(db)
                 recover_running_sync_executions_on_startup(db)
                 release_all_sync_task_locks_on_startup(db)
                 recover_running_monitor_organize_runs_on_startup(db)
                 release_all_monitor_organize_locks_on_startup(db)
+                hydrate_runtime_memory_profile_on_startup(db)
+                recover_running_workflow_runs_on_startup(db)
                 db.commit()
         except Exception as e:
             logger.warning("权限初始化失败: %s", e, exc_info=True)
@@ -169,24 +295,22 @@ def create_app(app_role: str | None = None) -> FastAPI:
         # Wave 1 (T+3~8s) & Wave 2 (T+20~45s): 经轻量开机编排器错峰启动，彻底消除冷启前 60s SQLite 写锁惊群
         from app.services.startup_sequencer import StartupStep, startup_sequencer
 
-        def _start_tg_user_monitor() -> None:
-            from app.services.telegram_user_monitor import telegram_user_monitor_manager
-
-            telegram_user_monitor_manager.start()
+        from app.services._parts_a3a import listeners
 
         def _start_local_monitor_watcher() -> None:
             from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
 
             local_monitor_watch_manager.sync_watches()
 
-        def _start_life_115_daemon() -> None:
-            from app.services.lsdir_engine.life_115_daemon import life_115_realtime_daemon
+        from app.services import startup_sequencer as _sq
 
-            life_115_realtime_daemon.start()
+        from app.services.monitor_organize.recovery import recover_on_startup
 
         wave_steps: list[StartupStep] = [
-            StartupStep(name="telegram_bot_manager", wave=1, delay_seconds=3.0, fn=telegram_bot_manager.start),
-            StartupStep(name="telegram_user_monitor", wave=1, delay_seconds=4.0, fn=_start_tg_user_monitor),
+            StartupStep(name="recover_monitor_organize", wave=2, delay_seconds=15.0, fn=recover_on_startup),
+            StartupStep(name="hydrate_playback_write_budget", wave=1, delay_seconds=0.5, fn=_sq.run_wave1_hydrate_playback_write_budget),
+            StartupStep(name="telegram_bot_manager", wave=1, delay_seconds=3.0, fn=listeners.start_bot),
+            StartupStep(name="telegram_user_monitor", wave=1, delay_seconds=4.0, fn=listeners.start_user),
             StartupStep(name="local_monitor_watcher", wave=1, delay_seconds=5.0, fn=_start_local_monitor_watcher),
         ]
         core_mode = _core_client.get_core_mode()
@@ -196,102 +320,26 @@ def create_app(app_role: str | None = None) -> FastAPI:
             wave_steps.append(StartupStep(name="cas_zombie_reconcile", wave=1, delay_seconds=5.5, fn=_core_client.reconcile_zombie_cas_tasks_on_startup))
         if bool(getattr(settings, "scheduler_enabled", True)):
             wave_steps.append(StartupStep(name="task_scheduler", wave=1, delay_seconds=8.0, fn=task_scheduler_manager.start))
-        from app.services import startup_sequencer as _sq
         wave_steps.extend(
             [
-                StartupStep(name="life_115_realtime_daemon", wave=2, delay_seconds=20.0, fn=_start_life_115_daemon, should_run=_sq.should_run_wave2_life_115),
+                StartupStep(name="life_115_realtime_daemon", wave=2, delay_seconds=20.0, fn=listeners.start_life),
                 StartupStep(name="recover_lsdir_scans", wave=2, delay_seconds=30.0, fn=recover_incomplete_drive_account_lsdir_scans, should_run=_sq.should_run_wave2_recover_lsdir),
                 StartupStep(name="migrate_strm_manifest_to_db", wave=2, delay_seconds=35.0, fn=_sq.run_wave2_strm_manifest_migration_step, should_run=_sq.should_run_wave2_strm_manifest_migration),
                 StartupStep(name="migrate_dl302_db_to_primary", wave=2, delay_seconds=38.0, fn=_sq.run_wave2_dl302_db_migration_step, should_run=_sq.should_run_wave2_dl302_db_migration),
+                StartupStep(name="recover_storage_mutations", wave=2, delay_seconds=40.0, fn=_sq.run_wave2_storage_mutations),
                 StartupStep(name="playback_replica_maintenance", wave=2, delay_seconds=42.0, fn=_core_client.start_playback_replica_maintenance),
                 StartupStep(name="recover_static_scans", wave=2, delay_seconds=45.0, fn=recover_incomplete_drive_account_static_scans, should_run=_sq.should_run_wave2_recover_static_scans),
+                StartupStep(name="drama_slot_backfill", wave=2, delay_seconds=48.0,
+                            fn=_sq.run_wave2_drama_slots, should_run=_sq.should_run_wave2_drama_slots),
             ]
         )
-        startup_sequencer.start(wave_steps)
-        yield
+        listeners.set_active(True)
         try:
-            startup_sequencer.stop(wait_seconds=1.0)
-        except Exception as e:
-            logger.debug("开机错峰编排器停止异常: %s", e)
-        try:
-            _core_client.stop_playback_replica_maintenance()
-        except Exception as e:
-            logger.debug("副本周期维护停止异常: %s", e)
-        try:
-            from app.services.lsdir_engine.life_115_daemon import life_115_realtime_daemon
-
-            life_115_realtime_daemon.stop()
-        except Exception as e:
-            logger.debug("115 生活事件高频实时监听器关闭异常: %s", e)
-        try:
-            from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
-
-            local_monitor_watch_manager.stop(shutdown_executor=True)
-        except Exception as e:
-            logger.debug("本地监控源实时监听器关闭异常: %s", e)
-        try:
-            from app.services.telegram_user_monitor import telegram_user_monitor_manager
-
-            telegram_user_monitor_manager.shutdown()
-        except Exception as e:
-            logger.debug("Telegram 个人账号群组监控器关闭异常: %s", e)
-        telegram_bot_manager.shutdown()
-        if bool(getattr(settings, "scheduler_enabled", True)):
-            task_scheduler_manager.shutdown()
-        try:
-            from app.services.drive_account_lsdir_scan import pause_all_running_scans
-
-            pause_all_running_scans()
-        except Exception as e:
-            logger.debug("活跃扫盘协作暂停异常: %s", e)
-        try:
-            from app.services.post_ingest_pipeline import post_ingest_pipeline
-
-            post_ingest_pipeline.shutdown(wait_seconds=5.0)
-        except Exception as e:
-            logger.debug("入库后处理编排管线关闭异常: %s", e)
-        try:
-            from app.services.outbound_probe_coordinator import outbound_probe_coordinator
-
-            outbound_probe_coordinator.shutdown(wait=False)
-        except Exception as e:
-            logger.debug("出网探测调度协调器关闭异常: %s", e)
-        try:
-            from app.services.cache_freshness_coordinator import shutdown_coordinator; from app.services.notifications.sender import clear_window_aggregated_notifications
-            clear_window_aggregated_notifications(); shutdown_coordinator()
-        except Exception as e:
-            logger.debug("缓存/通知聚合定时器关闭异常: %s", e)
-        for _shutdown_label, _mod_path, _fn_name in (
-            ("library_repair", "app.services.library_repair.service", "shutdown_library_repair_executor"),
-            ("dl302_strm", "app.services.dl302_strm", "shutdown_strm_sync_executor"),
-            ("native_cas", "app.services.native_cas", "shutdown_native_cas_executor"),
-        ):
-            try:
-                import importlib
-
-                _mod = importlib.import_module(_mod_path)
-                getattr(_mod, _fn_name)(wait=False)
-            except Exception as _sd_exc:
-                logger.debug("后台任务协作取消钩子异常 (%s): %s", _shutdown_label, _sd_exc)
-        try:
-            from app.services.background_jobs import background_job_manager
-
-            background_job_manager.shutdown(wait_seconds=10.0)
-        except Exception as e:
-            logger.debug("后台异步作业管理器关闭异常: %s", e)
-        for _shutdown_label, _mod_path, _fn_name in (
-            ("monitor_organize", "app.services.monitor_organize.runner", "shutdown_organize_executor"),
-            ("custom_plugins", "app.services.custom_plugins", "shutdown_custom_plugin_executor"),
-            ("cas_automation", "app.services.cas_automation", "shutdown_cas_automation"),
-            ("drive_provider", "app.services.drive_provider_service", "shutdown_drive_provider_pool"),
-        ):
-            try:
-                import importlib
-
-                _mod = importlib.import_module(_mod_path)
-                getattr(_mod, _fn_name)(wait=False)
-            except Exception as _sd_exc:
-                logger.debug("后台线程池关闭异常 (%s): %s", _shutdown_label, _sd_exc)
+            startup_sequencer.start(wave_steps)
+            yield
+        finally:
+            listeners.set_active(False)
+            _shutdown(startup_sequencer)
 
     from app.core.deps import require_permissions
     from app.core.json_utc import UTCJSONResponse
@@ -351,7 +399,17 @@ def create_app(app_role: str | None = None) -> FastAPI:
 
     app.include_router(api_router, prefix=settings.api_prefix)
     app.include_router(drive_provider_internal_router, prefix="/api/internal/drive-provider/v1")
-    if local_core_ready:
+    _mount_core_routes(app, engine_mode)
+    return app
+
+
+def _mount_core_routes(app, engine_mode):
+    if engine_mode == "external":
+        from app.api.routes.core_absent_fallback import external_router
+        app.include_router(external_router)
+    elif engine_mode == "inprocess":
+        from app.api.routes.routing_internal import router as routing_internal_router
+        app.include_router(routing_internal_router, prefix="/internal/v1/routing")
         from app.api.routes.dl2 import router as dl2_router, stats_router as dl2_stats_router
         from app.api.routes.dl2_probe import router as dl2_probe_router
         from app.api.routes.uds_control import router as uds_control_router
@@ -364,7 +422,6 @@ def create_app(app_role: str | None = None) -> FastAPI:
         from app.api.routes.core_absent_fallback import router as core_absent_router
 
         app.include_router(core_absent_router)
-    return app
 
 
 app = create_app()

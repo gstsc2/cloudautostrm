@@ -31,39 +31,55 @@ _ACTIVE_STATUSES = frozenset({"queued", "running"})
 _WORKER_TLS = threading.local()
 
 _DEFAULT_NAMESPACE_META: dict[str, tuple[str, str]] = {
-    "post_ingest": ("high", "入库后处理编排"),
+    "workflow_run": ("normal", "可视化工作流执行"),
+    "post_ingest": ("high", "入库后自动收尾"),
     "tg_share_capture": ("high", "Telegram 分享转存"),
+    "baidu_qr_unicast": ("high", "百度网盘扫码登录"),
+    "tg_bot_updates": ("high", "Telegram 机器人消息"),
     "drive_signin": ("normal", "网盘自动签到"),
     "sync_trigger": ("normal", "联动同步触发"),
     "library_repair": ("normal", "库内重整"),
     "library_migrate": ("normal", "入库搬迁"),
     "strm_sync": ("normal", "STRM 同步"),
     "strm_preview_bg": ("low", "STRM 预览差异"),
-    "native_cas": ("low", "CAS 秒传指纹"),
-    "sidecar_mirror": ("low", "侧车镜像"),
+    "native_cas": ("low", "云盘秒传指纹登记"),
+    "sidecar_mirror": ("low", "字幕海报同步"),
     "media_refresh": ("normal", "媒体库刷新"),
-    "nfo_backfill": ("low", "NFO 补全"),
-    "tmdb_refresh": ("normal", "TMDB 缓存刷新"),
+    "emby_trailing_scan": ("low", "媒体库延迟补刷"),
+    "nfo_backfill": ("low", "影片资料文件补全"),
+    "tmdb_refresh": ("normal", "TMDB 影视资料刷新"),
     "three_way_reconcile": ("low", "三方对账扫描"),
-    "strm_prefix_audit": ("low", "STRM 前缀审计"),
+    "strm_prefix_audit": ("low", "STRM 路径核对"),
     "strm_platform_migrate": ("low", "跨平台 STRM 与元数据迁移"),
     "strm_platform_preview": ("normal", "跨平台迁移目录对齐与预演"),
     "monitor_renumber": ("normal", "综艺重编号"),
+    "variety_renumber": ("normal", "综艺重编号"),
+    "manual_organize": ("normal", "手动整理"),
+    "selfcheck": ("normal", "系统体检"),
     "lsdir_scan": ("low", "网盘目录缓存扫盘"),
     "lsdir_batch_refresh": ("low", "批量目录缓存刷新"),
-    "notify_dispatch": ("low", "异步通知派发"),
-    "startup_sequencer": ("low", "开机错峰编排"),
+    "notify_dispatch": ("low", "消息通知发送"),
+    "startup_sequencer": ("low", "开机延迟启动任务"),
+    "drama_slot_backfill": ("low", "追剧分集进度核验"),
     "bluray_migrate": ("low", "蓝光原盘目录迁移"),
     "dl2_prewarm": ("low", "下集直链预热"),
     "drama_auto_search": ("normal", "追剧自动搜源"),
+    "drama_search_dispatch": ("normal", "追剧自动搜片"),
+    "drama_stream": ("normal", "追剧转存执行"),
+    "drama_linked": ("normal", "追剧联动同步"),
+    "drama_initial_run": ("normal", "追剧首次执行"),
     "drive_probe": ("low", "网盘账号探活"),
+    "drive_init_dirs": ("low", "网盘初始目录检查"),
+    "pan123_ephemeral_gc": ("low", "123网盘临时分享清理"),
     "library_dedup": ("low", "媒体库去重清理"),
     "library_health": ("low", "媒体库健康巡检"),
-    "mediainfo_preprobe": ("low", "首播 MediaInfo 预探测"),
-    "playback_replica_jit": ("high", "子号单文件即时转存"),
-    "playback_replica_lru": ("low", "子号副本 LRU 配额自净"),
-    "playback_replica_mirror": ("low", "115 批量低频镜像"),
-    "playback_replica_share_gc": ("low", "临时分享到期补撤"),
+    "mediainfo_sync_job": ("low", "视频画质音轨同步"),
+    "mediainfo_preprobe": ("low", "视频画质音轨预读"),
+    "playback_replica_jit": ("high", "子号点播即时缓存"),
+    "replica_jobs": ("low", "子号播放缓存备份"),
+    "playback_replica_lru": ("low", "子号过期缓存自动清理"),
+    "playback_replica_mirror": ("low", "115 批量低频备份"),
+    "playback_replica_share_gc": ("low", "临时分享过期回收"),
 }
 
 
@@ -271,6 +287,13 @@ class BackgroundJobManager:
         self._ephemeral_running = 0
         self._ephemeral_submitted_total = 0
         self._shutdown_flag = False
+        self._shutdown_event = threading.Event()
+
+    def is_shutting_down(self) -> bool:
+        return bool(self._shutdown_flag or self._shutdown_event.is_set())
+
+    def wait_shutdown(self, timeout: float) -> bool:
+        return bool(self._shutdown_event.wait(max(0.0, float(timeout))))
 
     def _ensure_namespace_locked(
         self,
@@ -885,6 +908,7 @@ class BackgroundJobManager:
         cancel_cbs: list[Callable[[], None]] = []
         with self._lock:
             self._shutdown_flag = True
+            self._shutdown_event.set()
             for queue in self._pending_queues.values():
                 while queue:
                     item = queue.popleft()

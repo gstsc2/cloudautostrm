@@ -1,5 +1,8 @@
 <script setup lang="ts">
-defineProps<{
+import { computed } from 'vue'
+import { progressLabel, selfcheckText } from '@/lib/operationLogLabels'
+
+const props = defineProps<{
   running: boolean
   label: string
   stage?: string
@@ -17,6 +20,8 @@ defineProps<{
 const emit = defineEmits<{
   cancel: []
 }>()
+
+const stageDisplay = computed(() => progressLabel(props.stage || ''))
 </script>
 
 <template>
@@ -36,15 +41,15 @@ const emit = defineEmits<{
           class="inline-block h-2 w-2 animate-pulse rounded-full bg-primary"
         />
         <span>{{ label }}</span>
-        <span v-if="stage" class="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-          {{ stage }}
+        <span v-if="stageDisplay" class="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+          {{ stageDisplay }}
         </span>
       </div>
       <div class="flex items-center gap-2 text-[11px] text-muted-foreground">
         <span v-if="total && total > 0">{{ done ?? 0 }}/{{ total }}</span>
         <span v-if="percent !== null && percent !== undefined">{{ percent }}%</span>
-        <span v-if="running">已用 {{ elapsedSec ?? 0 }}s</span>
-        <span v-if="running && etaSec">预计剩余 {{ etaSec }}s</span>
+        <span v-if="running">已用 {{ elapsedSec ?? 0 }} 秒</span>
+        <span v-if="running && etaSec">预计剩余 {{ etaSec }} 秒</span>
         <button
           v-if="running && cancellable"
           type="button"
@@ -69,10 +74,10 @@ const emit = defineEmits<{
     </div>
 
     <p v-if="errorMessage" class="mt-1.5 text-[11px] text-destructive">
-      {{ errorMessage }}
+      {{ selfcheckText(errorMessage) }}
     </p>
     <p v-else-if="message" class="mt-1.5 truncate text-[11px] text-muted-foreground">
-      {{ message }}
+      {{ selfcheckText(message) }}
     </p>
   </div>
 </template>

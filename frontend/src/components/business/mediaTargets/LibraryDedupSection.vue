@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { driveTypeLabel } from '@/utils/driveType'
 import BaseModal from '@/components/ui/BaseModal.vue'
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -32,6 +34,7 @@ import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatBytes } from '@/lib/capacity'
 
 const { toast } = useToast()
+const route = useRoute()
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const canReadDriveAccounts = computed(() => auth.permissions.includes(DRIVE_ACCOUNT_READ))
@@ -58,10 +61,38 @@ const form = reactive({
   sync_strm: true,
 })
 
+const matchDescriptions: Record<DedupMatchMode, string> = {
+  exact_hash: '按同哈希 + 同体积筛查重复文件。',
+  both: '优先匹配哈希和体积。缺少哈希时按同作品、同集和相同体积筛选，删除前请核对候选文件。',
+  same_work_same_size: '仅按同作品、同集和相同体积筛选，不校验哈希。文件内容可能不同，删除前请逐一核对。',
+}
+
 const scanResult = ref<LibraryDedupScanResult | null>(null)
 const selectedGroupIds = ref<Set<string>>(new Set())
 const keepIdByGroup = reactive<Record<string, number>>({})
 const activeJob = ref<LibraryDedupJob | null>(null)
+
+const fromHealth = computed(() => route.query.from === 'health')
+const requestedAccount = computed(() => {
+  const id = route.query.account_id
+  if (typeof id === 'string' && /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id))) return Number(id)
+  // Older health reports may only include the display name.
+  if (!fromHealth.value || !route.query.account_name) return null
+  const matches = accounts.value.filter(a => a.name === route.query.account_name)
+  return matches.length === 1 ? matches[0].id : null
+})
+watch([requestedAccount, () => route.query.dir], ([account, dir]) => {
+  form.account_id = account
+  form.root_path = typeof dir === 'string' && dir.trim() ? dir : '/'
+}, { immediate: true })
+
+let scopeRevision = 0
+watch([() => form.account_id, () => form.root_path], () => {
+  scopeRevision++
+  scanResult.value = null
+  confirmOpen.value = false
+  selectedGroupIds.value.clear()
+}, { flush: 'sync' })
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let pollInFlight = false
@@ -165,6 +196,7 @@ async function pollJobOnce(jobId: string) {
 
 async function handleScan(silent = false) {
   if (scanning.value) return
+  const revision = scopeRevision
   scanning.value = true
   try {
     const res = await scanLibraryDedup({
@@ -175,6 +207,7 @@ async function handleScan(silent = false) {
       keep_strategy: form.keep_strategy,
       limit_groups: 200,
     })
+    if (revision !== scopeRevision || disposed) return
     scanResult.value = res
     const nextSel = new Set<string>()
     for (const k of Object.keys(keepIdByGroup)) delete keepIdByGroup[k]
@@ -282,10 +315,10 @@ onMounted(() => {
         <div class="space-y-1">
           <div class="flex items-center gap-2">
             <CopyCheck class="h-4.5 w-4.5 text-emerald-600 dark:text-emerald-400" />
-            <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">网盘媒体库重复文件精准去重</h3>
+            <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">网盘媒体库重复文件去重</h3>
           </div>
           <p class="text-xs text-[hsl(var(--muted-foreground))]">
-            基于本地目录缓存零云盘 API 筛查「同哈希 + 同体积」100% 相同副本（每组强制至少保留 1 份），移入回收站并 0 秒同步清理对应 .strm 与单版本空目录
+            {{ matchDescriptions[form.mode] }}扫描使用本地目录缓存，每组至少保留 1 份。
           </p>
         </div>
         <Button size="sm" :disabled="scanning || isJobRunning" @click="handleScan(false)">
@@ -293,6 +326,11 @@ onMounted(() => {
           <ScanSearch v-else class="mr-1.5 h-3.5 w-3.5" />
           {{ scanning ? '扫描缓存中...' : '扫描重复文件' }}
         </Button>
+      </div>
+
+      <div v-if="fromHealth" class="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-300">
+        来自健康巡检的重复文件。当前去重模式都要求文件大小相同，同一集的不同大小版本请手动比较画质和内容后再决定保留哪一份。
+        <span v-if="form.account_id == null">请在扫描前确认网盘账号范围。</span>
       </div>
 
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5 text-xs">
@@ -303,7 +341,10 @@ onMounted(() => {
             class="h-9 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs"
           >
             <option :value="null">全部已启用网盘账号</option>
-            <option v-for="a in accounts" :key="a.id" :value="a.id">{{ a.name }}（{{ a.drive_type }}）</option>
+            <option v-if="form.account_id != null && !accounts.some(a => a.id === form.account_id)" :value="form.account_id">
+              账号 #{{ form.account_id }}
+            </option>
+            <option v-for="a in accounts" :key="a.id" :value="a.id">{{ a.name }}（{{ driveTypeLabel(a.drive_type) }}）</option>
           </select>
         </div>
 
@@ -318,7 +359,7 @@ onMounted(() => {
             v-model="form.mode"
             class="h-9 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs"
           >
-            <option value="exact_hash">精确哈希 + 同体积（100% 相同 · 推荐）</option>
+            <option value="exact_hash">精确哈希 + 同体积（推荐）</option>
             <option value="both">精确哈希优先 + 无哈希走同作品同体积</option>
             <option value="same_work_same_size">仅同作品同集 + 精确同体积</option>
           </select>

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+import re
+
+from app.services.media_parser._dirty_dict import RE_QUALITY_CHAIN, is_promo_tag
 from app.services.media_parser.anime_channel import is_anime, parse_anime_name
 from app.services.media_parser.info_path import (
     DirSegmentInfo,
@@ -12,7 +16,7 @@ from app.services.media_parser.info_path import (
     media_type_from_path,
     parse_dir_segment,
     parse_dir_title,
-    parse_media_path,
+    parse_media_path as _parse_media_path,
     work_title_from_parent,
 )
 from app.services.media_parser.normalizers import (
@@ -68,6 +72,58 @@ from app.services.media_parser.words_bridge import (
     safe_eval_ep_expr,
     strip_embedded_meta_tags,
 )
+
+_TITLE_YEAR = re.compile(r"(?<=[\s._-])(?:19|20)\d{2}(?=$|[\s._-])")
+
+
+def _has_title_noise(title: str) -> bool:
+    return bool(RE_QUALITY_CHAIN.search(title) or is_promo_tag(title) or is_residue_title(title))
+
+
+def parse_media_path(
+    file_name: str,
+    parent_dir: str = "",
+    grandparent_dir: str = "",
+    *,
+    fallback_title: str = "",
+    directory_title: str = "",
+    sibling_names: Sequence[str] | None = None,
+    treat_as_path: bool = True,
+) -> ParsedMedia:
+    """对标题残留发行信息的番剧结果，复核常规影视通道。"""
+    parsed = _parse_media_path(
+        file_name, parent_dir, grandparent_dir, fallback_title=fallback_title,
+        directory_title=directory_title, sibling_names=sibling_names, treat_as_path=treat_as_path,
+    )
+    if (
+        parsed.channel != "anime" or parsed.title_from != "name"
+        or parsed.is_special or parsed.is_extra or parsed.is_pack
+    ):
+        return parsed
+
+    trapped_year = _TITLE_YEAR.search(parsed.clean_title) if parsed.year is None else None
+    if not trapped_year and not _has_title_noise(parsed.clean_title):
+        return parsed
+    video = parse_video_name(file_name, parent_dir=parent_dir)
+    if (
+        not video.normalized_key or video.normalized_key not in parsed.normalized_key
+        or video.normalized_key == parsed.normalized_key or _has_title_noise(video.clean_title)
+        or video.is_extra or video.is_special
+        or (trapped_year and video.year != int(trapped_year[0]))
+        or (parsed.year and video.year and parsed.year != video.year)
+    ):
+        return parsed
+    if parsed.ep_start is not None or parsed.season is not None:
+        return parsed.with_updates(clean_title=video.clean_title, cleaned_name=video.cleaned_name,
+                                   normalized_key=video.normalized_key, year=video.year or parsed.year)
+    # 保留路径融合得到的目录年份、内嵌 ID 和分组信息。
+    return video.with_updates(
+        year=video.year or parsed.year, year_from_root_dir=parsed.year_from_root_dir and video.year is None,
+        embedded_tmdb_id=parsed.embedded_tmdb_id, embedded_media_type=parsed.embedded_media_type,
+        episode_group_id=parsed.episode_group_id, is_transparent_dir=parsed.is_transparent_dir,
+        arc_key=video.arc_key or parsed.arc_key,
+    )
+
 
 # 统一简洁别名
 parse_media = parse_media_path

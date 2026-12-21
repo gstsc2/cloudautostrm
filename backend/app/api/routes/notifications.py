@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.deps import CurrentUser, get_current_user, get_current_user_scoped, require_permissions, require_permissions_scoped
 from app.core.errors import unauthorized
 from app.core.settings import settings
 from app.core.permissions import NOTIFY_READ, NOTIFY_WRITE
@@ -20,7 +20,7 @@ from app.schemas.notification import NotificationConfigOut, NotificationConfigUp
 from app.core.net_safety import get_client_ip
 from app.services import audit
 from app.services.system_config_store import read_config_raw, write_config_raw
-from app.services.notifications import legacy_notify
+from app.services.notifications import legacy_notify, risk_alerts
 from app.services.notifications.sender import (
     DEFAULT_NOTIFY_TEMPLATES,
     NOTIFY_TEMPLATES_KEY,
@@ -38,7 +38,18 @@ from app.services.notifications.settings import (
 )
 
 
-router = APIRouter()
+router = APIRouter(lifespan=risk_alerts.lifespan)
+
+
+@router.get("/risk-alerts-config", dependencies=[Depends(require_permissions(NOTIFY_READ))])
+def get_risk_alerts_config(db: Session = Depends(get_db)) -> risk_alerts.RiskAlertConfig:
+    return risk_alerts.get_config(db)
+
+
+@router.put("/risk-alerts-config", dependencies=[Depends(require_permissions(NOTIFY_WRITE))])
+def put_risk_alerts_config(payload: risk_alerts.RiskAlertConfig, request: Request,
+                           current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
+    return risk_alerts.save_config(db, payload, current.user.id, get_client_ip(request))
 
 
 def _require_internal_runtime_token(request: Request) -> None:
@@ -127,11 +138,11 @@ def patch_notification_config(
     )
 
 
-@router.post("/test", response_model=NotificationTestOut, dependencies=[Depends(require_permissions(NOTIFY_WRITE))])
+@router.post("/test", response_model=NotificationTestOut, dependencies=[Depends(require_permissions_scoped(NOTIFY_WRITE))])
 def post_notification_test(
     request: Request,
     payload: NotificationTestIn,
-    current: CurrentUser = Depends(get_current_user),
+    current: CurrentUser = Depends(get_current_user_scoped),
     db: Session = Depends(get_db),
 ):
     from app.core.errors import bad_request
@@ -189,7 +200,14 @@ def post_notification_test(
         if rendered is not None:
             test_title, test_content = rendered
 
-    results = send_test(test_title, test_content, config=send_cfg, channels=payload.channels)
+    candidates = matched if requested_raw else legacy_notify.list_enabled_channel_ids(send_cfg)
+    targets = candidates
+    if payload.event_key or len(requested_raw) != 1:
+        category = legacy_notify.resolve_event_category(payload.event_key, payload.ctx)
+        targets = [cid for cid in candidates if legacy_notify.channel_accepts_category(send_cfg, cid, category)]
+    skipped = bool(candidates and not targets)
+    db.close()  # 网络测试前释放读取连接，写审计时再开启事务。
+    results = send_test(test_title, test_content, config=send_cfg, channels=targets) if targets else []
     ok_channels: list[str] = []
     fail_parts: list[str] = []
     for r in results:
@@ -201,7 +219,10 @@ def post_notification_test(
             raw_err = getattr(r, "error", r.get("error") if isinstance(r, dict) else None)
             fail_parts.append(f"{ch_name}({_sanitize_notify_error(raw_err)})")
     ok_count = len(ok_channels)
-    if not results:
+    if skipped:
+        op_status = "skipped"
+        op_summary = "所选渠道未订阅该通知类别，已跳过测试推送"
+    elif not results:
         op_status = "failed"
         op_summary = "测试推送失败：没有启用的通知渠道"
     else:
@@ -253,7 +274,7 @@ def post_notification_test(
     if not results:
         return NotificationTestOut(
             ok=False,
-            message="没有启用的通知渠道，请先在通知配置中开启并填写至少一个推送渠道",
+            message=op_summary if skipped else "没有启用的通知渠道，请先在通知配置中开启并填写至少一个推送渠道",
             results=[],
         )
     return NotificationTestOut(
@@ -344,12 +365,20 @@ def get_notification_channels(db: Session = Depends(get_db)):
             {
                 "code": code,
                 "test_id": test_id,
+                "event_types": [
+                    key for key in legacy_notify.NOTIFY_EVENT_CATEGORIES
+                    if legacy_notify.channel_accepts_category(cfg, test_id, key)
+                ],
                 "label": label,
                 "configured": configured,
                 "enabled": enabled,
             }
         )
-    return {"channels": channels, "enabled_count": sum(1 for c in channels if c["enabled"])}
+    return {
+        "channels": channels,
+        "enabled_count": sum(1 for c in channels if c["enabled"]),
+        "event_categories": [{"key": k, "label": v} for k, v in legacy_notify.NOTIFY_EVENT_CATEGORIES.items()],
+    }
 
 
 @router.get("/templates", dependencies=[Depends(require_permissions(NOTIFY_READ))])

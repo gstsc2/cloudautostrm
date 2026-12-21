@@ -1,3 +1,4 @@
+import { playbackMessage } from '@/lib/playbackDiagnosis'
 import fs from 'node:fs'
 import path from 'node:path'
 import ts from 'typescript'
@@ -151,6 +152,7 @@ describe('PlaybackQualityTab (v3.2.2)', () => {
       SFC_PATH,
       {
         '@/api/v218Ops': { fetchPlaybackQualitySummary: mockFetchSummary },
+        '@/lib/playbackDiagnosis': { playbackMessage },
         '@/lib/clipboard': { copyToClipboard: vi.fn().mockResolvedValue(true) },
         '@/components/business/drama/ResourceSearchDialog.vue': { __esModule: true, default: ResourceSearchDialogStub },
         '@/components/ui/button': {
@@ -243,7 +245,7 @@ describe('PlaybackQualityTab (v3.2.2)', () => {
           drives: ['115'],
           last_played_at: '2026-12-11T00:00:00Z',
           sample_path: '/a.mkv',
-          last_error: 'HTTP 502',
+          last_error: 'local_denied',
         },
         {
           work_title: '慢响应影片B',
@@ -286,6 +288,8 @@ describe('PlaybackQualityTab (v3.2.2)', () => {
 
     const errHtml = await renderHtml()
     expect(errHtml).toContain('异常影片A')
+    expect(errHtml).toContain('本地准入拦截')
+    expect(errHtml).not.toContain('local_denied')
     expect(errHtml).not.toContain('慢响应影片B')
     expect(errHtml).toContain('平均起播耗时（首包延迟）')
     expect(errHtml).toContain('转码播放占比')

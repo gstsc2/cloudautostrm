@@ -13,8 +13,10 @@ import {
   ScrollText,
   Search,
   Settings,
+  ShieldCheck,
   SlidersHorizontal,
   Users,
+  Workflow,
 } from 'lucide-vue-next'
 import {
   DRIVE_ACCOUNT_READ,
@@ -34,14 +36,15 @@ export interface AppNavItem {
   icon: Component
   permission: string | string[] | null
   tour?: string
+  proOnly?: boolean
   children?: AppNavItem[]
 }
 
 /**
- * 顶栏 Header、Sidebar 与移动端 MobileNav 共用的单一导航配置源（v2.41.6：首页 + 3/3/3/3 零三级菜单）：
+ * 顶栏 Header、Sidebar 与移动端 MobileNav 共用的单一导航配置源：
  * - 追剧（3 项）：追剧与离线 / 影视发现 / 自动订阅（TG 渠道配置归入「系统设置 → 通知与交互」）；
- * - 整理（3 项）：整理记录 / 文件管理 / 监控与整理目录；
- * - 网盘（3 项）：网盘账号 / STRM 同步 / 跨盘/本地同步；
+ * - 整理（4 项）：整理记录 / 文件管理 / 监控整理 / 工作流；
+ * - 网盘（4 项）：网盘账号 / 分流与风控 / STRM 同步 / 跨盘/本地同步；
  * - 系统（3 项）：系统设置 / 运维与日志 / 用户与权限。
  */
 export const APP_NAV_ITEMS: AppNavItem[] = [
@@ -75,7 +78,8 @@ export const APP_NAV_ITEMS: AppNavItem[] = [
     children: [
       { id: 'organize-records', path: '/organize/records', label: '整理记录', mobileLabel: '整理记录', icon: ClipboardList, permission: TASK_READ, tour: 'nav-organize-records' },
       { id: 'organize-files', path: '/organize/files', label: '文件管理', mobileLabel: '文件管理', icon: FolderOpen, permission: TASK_READ, tour: 'nav-organize-files' },
-      { id: 'organize-directories', path: '/organize/directories', label: '监控与整理目录', mobileLabel: '监控目录', icon: FolderCog, permission: TASK_READ, tour: 'nav-organize-directories' },
+      { id: 'organize-directories', path: '/organize/directories', label: '监控整理', mobileLabel: '监控整理', icon: FolderCog, permission: TASK_READ, tour: 'nav-organize-directories' },
+      { id: 'workflows', path: '/workflows', label: '可视化工作流', mobileLabel: '工作流', icon: Workflow, permission: TASK_READ, tour: 'nav-workflows' },
     ],
   },
   {
@@ -86,6 +90,7 @@ export const APP_NAV_ITEMS: AppNavItem[] = [
     permission: null,
     children: [
       { id: 'drives', path: '/drives', label: '网盘账号', mobileLabel: '网盘账号', icon: HardDrive, permission: DRIVE_ACCOUNT_READ, tour: 'nav-drives' },
+      { id: 'drives-routing', path: '/drives/routing', label: '分流与风控', mobileLabel: '分流风控', icon: ShieldCheck, permission: TASK_READ, tour: 'nav-drives-routing', proOnly: true },
       { id: 'drives-strm', path: '/drives/strm', label: 'STRM 同步', mobileLabel: 'STRM同步', icon: FileCode2, permission: TASK_READ, tour: 'nav-drives-strm' },
       { id: 'sync', path: '/sync', label: '跨盘/本地同步', mobileLabel: '跨盘同步', icon: RefreshCw, permission: SYNC_READ, tour: 'nav-sync' },
     ],

@@ -21,6 +21,7 @@ import threading
 import uuid
 from typing import Any, Callable, Sequence
 
+from app.services.dl302_strm_parts.manifest_paths import effective_manifest_rel_path, legacy_truncated
 from sqlalchemy import delete, func, select
 from sqlalchemy.dialects import mysql as mysql_dialect
 from sqlalchemy.dialects import sqlite as sqlite_dialect
@@ -191,6 +192,7 @@ def upsert_manifest_entries_batch(
     mode: str,
     entries: Sequence[tuple[str, str, int | None]],
     chunk_size: int = _UPSERT_BATCH_SIZE,
+    import_legacy: bool = False,
 ) -> int:
     """按 1,000 行方言原生批写 `strm_manifest_entries`（SQLite ON CONFLICT / MySQL ON DUPLICATE KEY UPDATE）。
 
@@ -212,7 +214,8 @@ def upsert_manifest_entries_batch(
             "root_key": root_key,
             "mode": norm_mode,
             "rel_path_hash": rhash,
-            "rel_path": clean_rel[:750] if len(clean_rel) > 750 else clean_rel,
+            "rel_path": clean_rel[:750],
+            "rel_path_overflow": clean_rel if len(clean_rel) > 750 else None,
             "url_hash": str(url_hash or "")[:64],
             "account_id": int(account_id) if account_id is not None else None,
             "updated_at": now,
@@ -229,10 +232,15 @@ def upsert_manifest_entries_batch(
         batch = rows[idx : idx + eff_chunk]
         if dname == "sqlite":
             stmt = sqlite_dialect.insert(table).values(batch)
+            if import_legacy:
+                db.execute(stmt.on_conflict_do_nothing(index_elements=["root_key", "mode", "rel_path_hash"]))
+                written += len(batch)
+                continue
             stmt = stmt.on_conflict_do_update(
                 index_elements=["root_key", "mode", "rel_path_hash"],
                 set_={
                     "rel_path": stmt.excluded.rel_path,
+                    "rel_path_overflow": stmt.excluded.rel_path_overflow,
                     "url_hash": stmt.excluded.url_hash,
                     "account_id": func.coalesce(stmt.excluded.account_id, table.c.account_id),
                     "updated_at": stmt.excluded.updated_at,
@@ -241,8 +249,13 @@ def upsert_manifest_entries_batch(
             db.execute(stmt)
         elif dname.startswith(("mysql", "mariadb")):
             stmt = mysql_dialect.insert(table).values(batch)
+            if import_legacy:
+                db.execute(stmt.on_duplicate_key_update(id=table.c.id))
+                written += len(batch)
+                continue
             stmt = stmt.on_duplicate_key_update(
                 rel_path=stmt.inserted.rel_path,
+                rel_path_overflow=stmt.inserted.rel_path_overflow,
                 url_hash=stmt.inserted.url_hash,
                 account_id=func.coalesce(stmt.inserted.account_id, table.c.account_id),
                 updated_at=stmt.inserted.updated_at,
@@ -262,7 +275,10 @@ def upsert_manifest_entries_batch(
             for item in batch:
                 hit = existing.get(item["rel_path_hash"])
                 if hit is not None:
+                    if import_legacy:
+                        continue
                     hit.rel_path = item["rel_path"]
+                    hit.rel_path_overflow = item["rel_path_overflow"]
                     hit.url_hash = item["url_hash"]
                     if item["account_id"] is not None:
                         hit.account_id = item["account_id"]
@@ -281,6 +297,7 @@ def get_manifest_url_hashes_by_hash(
     root_dir: str | Path,
     mode: str,
     hash_to_rel: dict[str, str],
+    owners: dict | None = None,
 ) -> dict[str, str]:
     """O(Δ) 按预先计算的 `{rel_path_hash: rel_path}` 批量点查已有 url_hash（避免重复 SHA-256）。"""
     if not hash_to_rel:
@@ -292,16 +309,18 @@ def get_manifest_url_hashes_by_hash(
     for idx in range(0, len(hashes), 400):
         chunk = hashes[idx : idx + 400]
         rows = db.execute(
-            select(StrmManifestEntry.rel_path_hash, StrmManifestEntry.url_hash).where(
+            select(StrmManifestEntry.rel_path_hash, StrmManifestEntry.url_hash, StrmManifestEntry.account_id).where(
                 StrmManifestEntry.root_key == root_key,
                 StrmManifestEntry.mode == norm_mode,
                 StrmManifestEntry.rel_path_hash.in_(chunk),
             )
         ).all()
-        for rhash, uhash in rows:
+        for rhash, uhash, aid in rows:
             rel_val = hash_to_rel.get(str(rhash))
             if rel_val is not None:
                 out[rel_val] = str(uhash or "")
+                if owners is not None:
+                    owners[rel_val] = aid
     return out
 
 
@@ -376,6 +395,9 @@ def pop_manifest_entries_by_prefix(
     root_dir: str | Path,
     mode: str,
     dir_prefix: str,
+    account_id: int | None = None,
+    pop: bool = True,
+    hashes: dict[str, str] | None = None,
 ) -> list[str]:
     """查询并删除指定目录前缀下的清单条目，返回被删 `rel_path` 列表。"""
     clean_pref = str(dir_prefix or "").strip().replace("\\", "/").strip("/")
@@ -385,16 +407,22 @@ def pop_manifest_entries_by_prefix(
     norm_mode = str(mode or "independent").strip().lower()
     like_pat = f"{_escape_like(clean_pref)}/%"
     rows = db.execute(
-        select(StrmManifestEntry.id, StrmManifestEntry.rel_path).where(
+        select(StrmManifestEntry.id, StrmManifestEntry.url_hash, StrmManifestEntry.rel_path, StrmManifestEntry.rel_path_hash, StrmManifestEntry.rel_path_overflow).where(
             StrmManifestEntry.root_key == root_key,
             StrmManifestEntry.mode == norm_mode,
-            StrmManifestEntry.rel_path.like(like_pat, escape="\\"),
+            StrmManifestEntry.account_id == account_id if account_id is not None else True,
+            effective_manifest_rel_path(StrmManifestEntry).like(like_pat, escape="\\"),
         )
     ).all()
     if not rows:
         return []
-    ids = [int(r[0]) for r in rows]
-    rels = [str(r[1]) for r in rows]
+    rows = [r for r in rows if not legacy_truncated(r)]
+    ids = [r.id for r in rows]
+    rels = [effective_manifest_rel_path(r) for r in rows]
+    if hashes is not None:
+        hashes.update((effective_manifest_rel_path(r), r.url_hash or "") for r in rows)
+    if not pop:
+        return rels
     for idx in range(0, len(ids), 400):
         db.execute(delete(StrmManifestEntry).where(StrmManifestEntry.id.in_(ids[idx : idx + 400])))
     db.flush()
@@ -445,7 +473,7 @@ def get_db_manifest_counts(db: Session, *, root_dir: str | Path, mode: str) -> t
     # 冷未命中：单趟线性流式投影 rel_path（去除无索引 ORDER BY id 导致的 20x 临时 B-Tree 全表重排）
     dir_set: set[str] = set()
     rel_stream = db.execute(
-        select(StrmManifestEntry.rel_path)
+        select(effective_manifest_rel_path(StrmManifestEntry))
         .where(
             StrmManifestEntry.root_key == root_key,
             StrmManifestEntry.mode == norm_mode,
@@ -482,7 +510,7 @@ def iter_db_manifest_rel_paths(
         if page_sz <= 0:
             break
         batch = db.execute(
-            select(StrmManifestEntry.id, StrmManifestEntry.rel_path)
+            select(StrmManifestEntry.id, effective_manifest_rel_path(StrmManifestEntry))
             .where(
                 StrmManifestEntry.root_key == root_key,
                 StrmManifestEntry.mode == norm_mode,
@@ -507,6 +535,8 @@ def sync_manifest_snapshot_to_db(
     final_hashes: dict[str, str],
     pruned_paths: Sequence[str] = (),
     replace_all: bool = False,
+    owner_paths: dict | None = None,
+    owners: dict | None = None,
 ) -> int:
     """全量流式落盘完成后，独立短事务同步 DB Manifest，保持 DB 与磁盘单一真相源。"""
     from app.db.session import SessionLocal
@@ -516,17 +546,42 @@ def sync_manifest_snapshot_to_db(
     written = 0
     try:
         with SessionLocal() as db:
-            if replace_all:
+            from app.services.dl302_strm_parts.manifest_paths import legacy_prefixes
+            from app.services.storage_mutation_cache import notify_switches, record_switch
+            quarantine = legacy_prefixes(db, root_dir, mode)
+            switches, previous = {}, {}
+            candidates = {compute_rel_path_hash(rel): rel for rel in owners or {}
+                          if rel in final_hashes and rel not in quarantine}
+            if candidates:
+                get_manifest_url_hashes_by_hash(db, root_dir=root_dir, mode=mode, hash_to_rel=candidates, owners=previous)
+                for rel, old in previous.items():
+                    record_switch(switches, old, owners[rel], (owner_paths or {}).get(rel, ""))
+            if replace_all and not quarantine:
                 clear_manifest_entries(db, root_dir=root_dir, mode=mode)
             elif pruned_paths:
                 delete_manifest_entries(db, root_dir=root_dir, mode=mode, rel_paths=pruned_paths)
             if final_hashes:
-                items = [(rel, str(uh or ""), None) for rel, uh in final_hashes.items()]
+                items = [(rel, str(uh or ""), (owners or {}).get(rel)) for rel, uh in final_hashes.items() if rel not in quarantine]
                 written = upsert_manifest_entries_batch(db, root_dir=root_dir, mode=mode, entries=items)
             db.commit()
+            if switches:
+                notify_switches(db.get_bind(), switches)
     except Exception as exc:
-        logger.warning("sync_manifest_snapshot_to_db failed root=%s mode=%s err=%s", root_dir, mode, exc)
+        logger.warning("sync_manifest_snapshot_to_db failed mode=%s err=%s", mode, type(exc).__name__)
+        raise
     return written
+
+
+def _read_legacy_manifest(path: Path) -> list[str] | None:
+    """Validate the entire list before trusting any hashes. Resume offsets use file order."""
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8")) if not path.is_symlink() and path.is_file() else None
+    except (OSError, ValueError, RecursionError) as exc:
+        logger.debug("旧 STRM 清单不可读，忽略独立哈希文件 err=%s", exc)
+        return None
+    if not isinstance(loaded, list) or any(not isinstance(p, str) or not p.strip() for p in loaded):
+        return None
+    return loaded
 
 
 def migrate_legacy_manifest_chunked(
@@ -566,24 +621,20 @@ def migrate_legacy_manifest_chunked(
         and int(prev_state.get("source_size") or -1) == int(st.st_size)
     )
     if same_source and str(prev_state.get("status") or "") == "completed":
-        return {
-            "ok": True,
-            "status": "already_completed",
-            "migrated": 0,
-            "total": int(prev_state.get("total") or 0),
-            "offset": int(prev_state.get("offset") or 0),
-        }
+        return {"ok": True, "status": "already_completed", "migrated": 0,
+                "total": int(prev_state.get("total") or 0), "offset": int(prev_state.get("offset") or 0)}
 
-    loaded_list = strm._load_manifest(legacy_path)
-    hashes_map = strm._load_hashes_manifest(hashes_path)
+    loaded_list = _read_legacy_manifest(legacy_path)
+    if loaded_list is None:
+        return {"ok": False, "status": "invalid_manifest", "migrated": 0}
+    hashes_map = strm._load_hashes_manifest(hashes_path) if loaded_list else {}
     total = len(loaded_list)
     offset = int(prev_state.get("offset") or 0) if same_source else 0
     if offset < 0 or offset > total:
         offset = 0
 
     eff_chunk = max(1, int(chunk_size or _WAVE2_CHUNK_SIZE))
-    migrated = 0
-    chunks_done = 0
+    migrated = chunks_done = 0
     interrupted = False
 
     while offset < total:
@@ -596,7 +647,7 @@ def migrate_legacy_manifest_chunked(
         batch_rels = loaded_list[offset : offset + eff_chunk]
         batch_entries = [(rel, str(hashes_map.get(rel) or ""), None) for rel in batch_rels]
         with session_factory() as db:
-            upsert_manifest_entries_batch(db, root_dir=root, mode=norm_mode, entries=batch_entries)
+            upsert_manifest_entries_batch(db, root_dir=root, mode=norm_mode, entries=batch_entries, import_legacy=True)
             db.commit()
         offset += len(batch_rels)
         migrated += len(batch_rels)
@@ -616,14 +667,8 @@ def migrate_legacy_manifest_chunked(
         )
 
     if interrupted or offset < total:
-        return {
-            "ok": True,
-            "status": "in_progress",
-            "migrated": migrated,
-            "offset": offset,
-            "total": total,
-            "chunks_done": chunks_done,
-        }
+        return {"ok": True, "status": "in_progress", "migrated": migrated, "offset": offset,
+                "total": total, "chunks_done": chunks_done}
 
     # 全部迁完：保留备份并原子切主
     backup_path = root / f"{legacy_path.name}.migrated-bak"
@@ -704,7 +749,7 @@ def _fetch_db_manifest_rows_paginated(db: Session, *, root_dir: str | Path, mode
     last_id = 0
     while True:
         batch = db.execute(
-            select(StrmManifestEntry.id, StrmManifestEntry.rel_path, StrmManifestEntry.url_hash)
+            select(StrmManifestEntry.id, effective_manifest_rel_path(StrmManifestEntry), StrmManifestEntry.url_hash)
             .where(
                 StrmManifestEntry.root_key == root_key,
                 StrmManifestEntry.mode == norm_mode,
@@ -833,13 +878,15 @@ def load_manifest_for_writer(
             with SessionLocal() as db:
                 rows = _fetch_db_manifest_rows_paginated(db, root_dir=root, mode=norm_mode)
                 if rows or is_db_manifest_initialized(root, norm_mode):
-                    prev_files = {r[0] for r in rows}
-                    prev_hashes = {r[0]: r[1] for r in rows}
-                    return True, prev_files, prev_hashes
+                    prev_hashes = dict(rows)
+                    return True, set(prev_hashes), prev_hashes
         except Exception as exc:
             logger.debug("load_manifest_for_writer DB fallback err=%s", exc)
-    has_valid, loaded = strm._load_manifest_with_state(manifest_path)
-    return has_valid, set(loaded), strm._load_hashes_manifest(hashes_path)
+    loaded = _read_legacy_manifest(manifest_path)
+    if not loaded:
+        return loaded is not None, set(), {}
+    files = set(loaded)
+    return True, files, {k: v for k, v in strm._load_hashes_manifest(hashes_path).items() if k in files}
 
 
 def persist_full_write_manifest(
@@ -852,27 +899,20 @@ def persist_full_write_manifest(
     final_hashes: dict[str, str],
     pruned_paths: Sequence[str],
     replace_all: bool,
+    owner_paths: dict | None = None,
+    owners: dict | None = None,
 ) -> None:
     """全量写盘结束后同步 DB Manifest；切主后绝不因空清单重新在磁盘生成旧 `.json`。"""
     from app.services.dl302_strm_parts.streaming_writer import _atomic_write_text
 
     sync_manifest_snapshot_to_db(
-        root_dir=root,
-        mode=norm_mode,
-        final_hashes=final_hashes,
-        pruned_paths=pruned_paths,
-        replace_all=replace_all,
+        root_dir=root, mode=norm_mode, final_hashes=final_hashes, pruned_paths=pruned_paths,
+        replace_all=replace_all, owners=owners, owner_paths=owner_paths,
     )
     if manifest_path.is_file():
-        _atomic_write_text(
-            manifest_path,
-            json.dumps(final_manifest, ensure_ascii=False, separators=(",", ":")),
-        )
+        _atomic_write_text(manifest_path, json.dumps(final_manifest, ensure_ascii=False, separators=(",", ":")))
         try:
-            _atomic_write_text(
-                hashes_path,
-                json.dumps(final_hashes, ensure_ascii=False, separators=(",", ":")),
-            )
+            _atomic_write_text(hashes_path, json.dumps(final_hashes, ensure_ascii=False, separators=(",", ":")))
         except OSError as hash_exc:
             logger.warning("写入 STRM 哈希快照失败 path=%s err=%s", hashes_path, hash_exc)
     else:
@@ -889,13 +929,27 @@ def finalize_orphan_reconcile_manifest(
     """孤儿对账移入 `.trash/` 后同步删 DB Manifest 并经变动总线通知局部刷库。"""
     if not trashed_rel_paths:
         return
+    from app.services import dl302_strm as strm
+    from app.services.dl302_strm_parts.streaming_writer import _atomic_write_text
+    removed = set(trashed_rel_paths)
+    for prefix in (strm._MANIFEST_PREFIX, strm._HASHES_PREFIX):
+        path = root_dir / f"{prefix}{mode}.json"
+        if path.is_file() and not path.is_symlink():
+            if prefix == strm._MANIFEST_PREFIX:
+                valid, keys = strm._load_manifest_with_state(path)
+                if not valid:
+                    continue
+                data = sorted(set(keys) - removed)
+            else:
+                data = {k: v for k, v in strm._load_hashes_manifest(path).items() if k not in removed}
+            _atomic_write_text(path, json.dumps(data, ensure_ascii=False))
     delete_manifest_entries(db, root_dir=root_dir, mode=mode, rel_paths=list(trashed_rel_paths))
     from app.services.storage_mutation_bus import emit_simple_mutation
 
     emit_simple_mutation(
         source="strm:orphan_reconcile",
         ops=["delete"],
-        strm_rel_paths=list(trashed_rel_paths)[:64],
+        strm_rel_paths=list(trashed_rel_paths),
         storage_kind="local",
         rebuild_strm=False,
         refresh_media=True,
@@ -923,4 +977,4 @@ def run_wave2_strm_manifest_migration(*, cancel_event: threading.Event | None = 
             chunk_size=_WAVE2_CHUNK_SIZE,
             cancel_event=cancel_event,
         )
-    return {"ok": True, "modes": results}
+    return {"ok": all(result["ok"] for result in results.values()), "modes": results}

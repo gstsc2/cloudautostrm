@@ -16,7 +16,11 @@ from urllib.parse import urlparse, unquote
 
 import requests
 
+from app.extensions.adapters.adapter_pagination import stalled_page, truncated_listing
 from app.extensions.adapters.base_adapter import BaseCloudDriveAdapter
+from .listing_page import page_request
+from ._parts_a1b.ali_batch import receipts
+from ._parts_a1b.ownership import valid_id
 
 
 logger = logging.getLogger(__name__)
@@ -317,9 +321,11 @@ class AliyunAdapter(BaseCloudDriveAdapter):
         except Exception as e:
             logger.error(f"[Aliyun] 初始化 token 失败: {e}")
 
-    def _do_refresh_token(self, *, force: bool = False) -> bool:
+    def _do_refresh_token(self, *, force: bool = False, failed_token: str = "") -> bool:
         """刷新 access_token（v2.42.0 / v2.61.3 PB-05：同进程持锁二次核验 + 跨进程 drive_token_lock 双检防轮转风暴）。"""
         with self._token_lock:
+            if failed_token and self._token and self._token.access_token != failed_token and not self._token.is_expired:
+                return True
             if not force and self._token and not self._token.is_expired:
                 return True
             if not self._refresh_token:
@@ -360,6 +366,15 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                         "grant_type": "refresh_token",
                     }
 
+                    from app.extensions.runtime.adapter_credential_store import (
+                        record_refresh_dispatch,
+                        record_refresh_unknown_outcome,
+                    )
+
+                    old_rt_dispatched = str(self._refresh_token or "").strip()
+                    if not record_refresh_dispatch("aliyun", acc_name, old_rt_dispatched):
+                        logger.warning("[Aliyun] 单次刷新派发留痕落库失败，已中止外发刷新请求 account=%s", acc_name)
+                        return False
                     resp = self._session.post(url, json=data, timeout=30)
                     result = resp.json()
 
@@ -384,6 +399,14 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                     return True
 
                 except Exception as e:
+                    from app.extensions.runtime.adapter_credential_store import record_refresh_unknown_outcome
+
+                    record_refresh_unknown_outcome(
+                        "aliyun",
+                        acc_name,
+                        self._refresh_token,
+                        reason=f"阿里云盘单次刷新令牌请求异常（{type(e).__name__}），结果未知，已停止自动重放",
+                    )
                     logger.error(f"[Aliyun] 刷新 token 异常: {e}")
                     return False
 
@@ -473,7 +496,7 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                     req_method,
                     url,
                     session=self._session,
-                    attempts=4,
+                    attempts=4, idempotent=path not in (ADRIVE_V2_BATCH, V2_FILE_CREATE, V3_FILE_UPDATE),
                     retry_on=(429, 503),
                     jitter=(0.6, 1.4),
                     throttle=True,
@@ -485,7 +508,9 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                 )
                 if not ignore_auth and auth_attempt == 0 and _is_access_token_invalid_resp(resp):
                     logger.warning("[Aliyun] 命中 HTTP 401/AccessTokenInvalid，强制续期并重放一次 path=%s", path)
-                    if not self._do_refresh_token(force=True) or not self._token:
+                    failed = str(req_headers.get("Authorization", "")).removeprefix("Bearer ")
+                    if (not self._do_refresh_token(force=True, failed_token=failed) or not self._token
+                            or self._token.access_token == failed):
                         raise RuntimeError("阿里云盘 HTTP 401 AccessTokenInvalid：自动续期失败，请重新登录")
                     req_headers["Authorization"] = f"Bearer {self._token.access_token}"
                     continue
@@ -666,7 +691,8 @@ class AliyunAdapter(BaseCloudDriveAdapter):
             # 获取文件列表
             file_list = []
             marker = ""
-            while True:
+            seen, markers = set(), set()
+            for _ in range(500):
                 body = {
                     "share_id": pwd_id,
                     "parent_file_id": parent_file_id,
@@ -687,14 +713,22 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                         "data": {"list": []},
                     }
                 
-                items = data.get("items", [])
+                items = data.get("items")
+                if not isinstance(items, list):
+                    break
                 for item in items:
                     file_info = self._convert_share_item(item)
+                    fid = file_info.get("fid")
+                    if not fid or fid in seen or not file_info.get("file_name"):
+                        raise ValueError("阿里分享文件重复或缺少编号")
+                    seen.add(fid)
                     file_list.append(file_info)
-                
                 marker = data.get("next_marker", "")
-                if not marker:
+                if not marker or marker in markers or not items:
                     break
+                markers.add(marker)
+            if marker or not isinstance(items, list):
+                return {"code": 1, "truncated": True, "message": "阿里分享清单不完整", "data": {"list": []}}
             
             # 获取面包屑路径
             full_path = []
@@ -709,7 +743,7 @@ class AliyunAdapter(BaseCloudDriveAdapter):
             }
         except Exception as e:
             logger.error(f"[Aliyun] 获取分享详情失败: {e}")
-            return {"code": 1, "message": str(e), "data": {"list": []}}
+            return {"code": 1, "truncated": True, "message": str(e), "data": {"list": []}}
 
     def _get_share_path(self, share_id: str, share_token: str, file_id: str) -> List[Dict]:
         """获取分享文件的路径（面包屑）"""
@@ -863,10 +897,13 @@ class AliyunAdapter(BaseCloudDriveAdapter):
             "Authorization": auth_header,
             "Content-Type": "application/json",
         }
-        file_list: List[Dict[str, Any]] = []
+        from ._parts_a1b.native_pages import PageEvidence
+        hints = PageEvidence()
+        file_list = []
         seen_fids: set[str] = set()
         seen_markers: set[str] = set()
-        marker = ""
+        req = page_request(self)
+        marker = (req.token or "") if req else ""
         max_pages = 500
         truncated_by_cap = False
         for page_idx in range(1, max_pages + 1):
@@ -875,7 +912,7 @@ class AliyunAdapter(BaseCloudDriveAdapter):
             body = {
                 "drive_id": drive_id,
                 "parent_file_id": parent_file_id,
-                "limit": 200,
+                "limit": req.size(200) if req else 200,
                 "marker": marker,
                 "order_by": "name",
                 "order_direction": "ASC",
@@ -921,13 +958,21 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                     "data": {"list": []},
                 }
             items = data["items"]
+            hints.cursor_page(data, "next_marker", items, body["limit"])
+            if hints.invalid:
+                return hints.failure(truncated_listing())
+            if req:
+                token = data.get("next_marker")
+                return req.finish([self._convert_item(row) for row in items], body["limit"], hints.total,
+                                  bool(token), token=token, cursor_based=True, channel="open")
             added_in_page = 0
             for item in items:
                 if not isinstance(item, dict):
-                    continue
+                    return truncated_listing()
                 file_info = self._convert_item(item)
                 fid_key = str(file_info.get("fid") or "")
                 if fid_key and fid_key in seen_fids:
+                    hints.invalid = True
                     continue
                 if fid_key:
                     seen_fids.add(fid_key)
@@ -939,26 +984,17 @@ class AliyunAdapter(BaseCloudDriveAdapter):
             if max_items > 0 and len(file_list) >= max_items:
                 break
             next_marker = str((data or {}).get("next_marker") or "")
-            if not next_marker or next_marker in seen_markers or not items or added_in_page == 0:
+            if stalled_page(added_in_page, continued=bool(seen_markers), cursor=next_marker, seen=seen_markers):
+                return truncated_listing()
+            if not next_marker:
                 break
             if page_idx >= max_pages:
                 truncated_by_cap = True
                 break
             marker = next_marker
-        # v2.50.0 (M-10): 跑满 500 页仍有 next_marker 时 Fail-Closed 拒交截断列表
-        if truncated_by_cap and max_items <= 0:
-            return {
-                "code": 1,
-                "truncated": True,
-                "message": f"阿里云盘 OpenAPI 目录超过 {max_pages} 页上限（parent={parent_file_id}），拒绝返回不完整列表",
-                "data": {"list": []},
-            }
-        return {
-            "code": 0,
-            "message": "success",
-            "data": {"list": file_list},
-            "metadata": {"_total": len(file_list), "_api": "openapi"},
-        }
+        if truncated_by_cap:
+            return truncated_listing()
+        return hints.finish(file_list, max_items, _api="openapi")
 
     def search_recent_files(
         self, updated_after_iso: str, *, limit: int = 50, parent_file_id: str | None = None
@@ -1012,15 +1048,18 @@ class AliyunAdapter(BaseCloudDriveAdapter):
         try:
             parent_file_id = str(pdir_fid) if pdir_fid and str(pdir_fid) != "0" else "root"
 
-            if self._get_open_access_token():
+            req = page_request(self)
+            if self._get_open_access_token() and (not req or req.channel != "web"):
                 open_res = self._ls_dir_openapi(drive_id, parent_file_id, max_items=max_items)
                 if open_res is not None:
                     return open_res
             
+            from ._parts_a1b.native_pages import PageEvidence
+            hints = PageEvidence()
             file_list = []
             seen_fids: set[str] = set()
             seen_markers: set[str] = set()
-            marker = ""
+            marker = (req.token or "") if req else ""
             max_pages = 1000
             for page_idx in range(1, max_pages + 1):
                 if marker:
@@ -1028,7 +1067,7 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                 body = {
                     "drive_id": drive_id,
                     "parent_file_id": parent_file_id,
-                    "limit": 100,
+                    "limit": req.size(100) if req else 100,
                     "marker": marker,
                     "order_by": "name",
                     "order_direction": "ASC",
@@ -1053,11 +1092,22 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                         "data": {"list": []},
                     }
                 items = data["items"]
+                if any(str(row[key]) != parent_file_id for row in items for key in ("parent_file_id", "parent_fid")
+                       if row.get(key) is not None):
+                    raise ValueError("阿里云盘返回了其他目录的条目")
+                hints.cursor_page(data, "next_marker", items, body["limit"])
+                if hints.invalid:
+                    return hints.failure(truncated_listing())
+                if req:
+                    token = data.get("next_marker")
+                    return req.finish([self._convert_item(row) for row in items], body["limit"], hints.total,
+                                      bool(token), token=token, cursor_based=True, channel="web")
                 added_in_page = 0
                 for item in items:
                     file_info = self._convert_item(item)
                     fid_key = str(file_info.get("fid") or "")
                     if fid_key and fid_key in seen_fids:
+                        hints.invalid = True
                         continue
                     if fid_key:
                         seen_fids.add(fid_key)
@@ -1072,7 +1122,9 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                     break
 
                 next_marker = str(data.get("next_marker") or "")
-                if not next_marker or next_marker in seen_markers or not items or added_in_page == 0:
+                if stalled_page(added_in_page, continued=bool(seen_markers), cursor=next_marker, seen=seen_markers):
+                    return truncated_listing()
+                if not next_marker:
                     break
                 if page_idx >= max_pages:
                     return {
@@ -1083,12 +1135,7 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                     }
                 marker = next_marker
             
-            return {
-                "code": 0,
-                "message": "success",
-                "data": {"list": file_list},
-                "metadata": {"_total": len(file_list)},
-            }
+            return hints.finish(file_list, max_items)
         except Exception as e:
             logger.error(f"[Aliyun] 列出目录失败: {e}")
             return {"code": 1, "message": str(e), "data": {"list": []}}
@@ -1107,6 +1154,7 @@ class AliyunAdapter(BaseCloudDriveAdapter):
 
         return {
             "fid": file_id,
+            **({"parent_fid": item.get("parent_file_id", item.get("parent_fid"))} if "parent_file_id" in item or "parent_fid" in item else {}),
             "file_name": item.get("name", ""),
             "file_type": 0 if is_folder else 1,
             "dir": is_folder,
@@ -1192,7 +1240,9 @@ class AliyunAdapter(BaseCloudDriveAdapter):
             if not is_last:
                 if not matched.get("dir"):
                     raise RuntimeError(f"路径段是文件非目录：{seg}")
-                parent_id = str(matched.get("fid") or "root")
+                if not valid_id(matched.get("fid")):
+                    raise RuntimeError("阿里云盘未返回上级目录编号")
+                parent_id = str(matched["fid"])
             else:
                 if matched.get("dir"):
                     raise RuntimeError(f"目标路径为目录：{normalized}")
@@ -1226,7 +1276,8 @@ class AliyunAdapter(BaseCloudDriveAdapter):
         try:
             to_parent_id = to_pdir_fid if to_pdir_fid and str(to_pdir_fid) != "0" else "root"
             to_drive_id = str(self._token.default_drive_id) if self._token.default_drive_id else ""
-            before_items = self.snapshot_dest_dir_items(to_parent_id, max_items=1000) if file_names else {}
+            if not fid_list or len(fid_list) != len(fid_token_list):
+                raise ValueError("转存文件清单不完整")
             
             # 验证 drive_id 格式
             if not to_drive_id:
@@ -1264,31 +1315,7 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                     "data": {},
                 }
             
-            # 提取转存后的文件 ID
-            saved_fids = []
-            responses = data.get("responses", [])
-            for resp_item in responses:
-                if resp_item.get("status") in [200, 201, 202]:
-                    body = resp_item.get("body", {})
-                    saved_fids.append(body.get("file_id", ""))
-                else:
-                    saved_fids.append("")
-
-            if file_names:
-                matched_count = sum(1 for fid in saved_fids if str(fid or "").strip())
-                if len(saved_fids) != len(file_names) or matched_count < len(file_names):
-                    aligned = self.align_saved_fids_from_dir(
-                        to_parent_id,
-                        file_names,
-                        before_items=before_items,
-                        max_items=1000,
-                        timeout_seconds=20,
-                        interval_seconds=1,
-                        accept_partial_best=True,
-                    )
-                    if sum(1 for fid in aligned if str(fid or "").strip()) >= matched_count:
-                        saved_fids = aligned
-            
+            saved_fids = receipts(requests_list, data, copy=True)
             return {
                 "code": 0,
                 "message": "success",
@@ -1378,23 +1405,8 @@ class AliyunAdapter(BaseCloudDriveAdapter):
 
     def _find_by_name(self, drive_id: str, parent_id: str, name: str, file_type: str = None) -> Optional[Dict]:
         """在指定目录下查找文件/文件夹"""
-        try:
-            body = {
-                "drive_id": drive_id,
-                "parent_file_id": parent_id,
-                "limit": 100,
-            }
-            resp = self._request("POST", V2_FILE_LIST, body=body)
-            data = self._check_response(resp)
-            
-            for item in data.get("items", []):
-                if item.get("name") == name:
-                    if file_type is None or item.get("type") == file_type:
-                        return item
-            return None
-        except Exception as exc:
-            logger.warning("[Aliyun] 查找目录项失败 parent_id=%s name=%s: %s", parent_id, name, exc)
-            return None
+        from ._parts_a1b.ali_batch import find_child
+        return find_child(self, V2_FILE_LIST, drive_id, parent_id, name, file_type)
 
     def rename(self, fid: str, file_name: str) -> Dict:
         """重命名文件"""
@@ -1431,14 +1443,12 @@ class AliyunAdapter(BaseCloudDriveAdapter):
         try:
             drive_id = self._token.default_drive_id
             
-            # 批量删除（移到回收站）
+            if not filelist or not all(valid_id(fid) for fid in filelist):
+                raise ValueError("请先选择有效的文件，不能删除根目录")
             requests_list = []
             for file_id in filelist:
                 requests_list.append({
-                    "body": {
-                        "drive_id": drive_id,
-                        "file_id": file_id,
-                    },
+                    "body": {"drive_id": drive_id, "file_id": file_id},
                     "headers": {"Content-Type": "application/json"},
                     "id": file_id,
                     "method": "POST",
@@ -1454,19 +1464,7 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                     "code": 1,
                     "message": self._get_error_message(data.get("code")),
                 }
-            # v2.41.4: 对齐 move_files 校验 ADRIVE_V2_BATCH 逐条 responses 状态码，杜绝删失败返回 code=0 假成功
-            responses = data.get("responses")
-            if isinstance(responses, list) and responses:
-                for item in responses:
-                    if not isinstance(item, dict):
-                        continue
-                    status = int(item.get("status") or 0)
-                    if status < 200 or status >= 300:
-                        item_body = item.get("body") if isinstance(item.get("body"), dict) else {}
-                        err_code = item_body.get("code") or f"HTTP {status}"
-                        err_msg = item_body.get("message") or self._get_error_message(str(err_code))
-                        return {"code": 1, "message": f"删除失败: {err_msg}", "data": data}
-            
+            receipts(requests_list, data)
             return {"code": 0, "message": "success"}
         except Exception as e:
             logger.error(f"[Aliyun] 删除失败: {e}")
@@ -1511,17 +1509,7 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                     "message": self._get_error_message(data.get("code")),
                     "data": data,
                 }
-            responses = data.get("responses")
-            if isinstance(responses, list) and responses:
-                for item in responses:
-                    if not isinstance(item, dict):
-                        continue
-                    status = int(item.get("status") or 0)
-                    if status < 200 or status >= 300:
-                        item_body = item.get("body") if isinstance(item.get("body"), dict) else {}
-                        err_code = item_body.get("code") or f"HTTP {status}"
-                        err_msg = item_body.get("message") or self._get_error_message(str(err_code))
-                        return {"code": 1, "message": f"移动失败: {err_msg}", "data": data}
+            receipts(requests_list, data)
             return {"code": 0, "message": "success", "data": data}
         except Exception as e:
             logger.error(f"[Aliyun] 移动失败: {e}")
@@ -1577,13 +1565,12 @@ class AliyunAdapter(BaseCloudDriveAdapter):
             parent_id = "root"
             found = True
             
-            for name in parts:
-                item = self._find_by_name(drive_id, parent_id, name)
-                if item:
-                    parent_id = item.get("file_id")
-                else:
+            for index, name in enumerate(parts):
+                item = self._find_by_name(drive_id, parent_id, name, "folder" if index + 1 < len(parts) else None)
+                if not item or not valid_id(item.get("file_id")):
                     found = False
                     break
+                parent_id = item["file_id"]
             
             if found:
                 results.append({"file_path": path, "fid": parent_id})

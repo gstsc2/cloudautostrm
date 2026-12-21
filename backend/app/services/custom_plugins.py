@@ -157,7 +157,7 @@ _FORBIDDEN_LOGGING_SYMBOLS: frozenset[str] = frozenset({
 _FORBIDDEN_IMPORT_SYMBOLS: frozenset[str] = frozenset({"Formatter"}) | _FORBIDDEN_LOGGING_SYMBOLS | _FORBIDDEN_NAMES
 
 # 运行时防护：有界线程池 + 滑动窗口频控 + 连续失败自动熔断 + 上传频控
-_CUSTOM_EXEC_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="custom-plugin")
+_CUSTOM_EXEC_POOL: ThreadPoolExecutor | None = None
 _GUARD_LOCK = threading.RLock()
 
 
@@ -174,7 +174,7 @@ def shutdown_custom_plugin_executor(*, wait: bool = False) -> None:
     global _CUSTOM_EXEC_POOL
     with _GUARD_LOCK:
         pool = _CUSTOM_EXEC_POOL
-        _CUSTOM_EXEC_POOL = None  # type: ignore[assignment]
+        _CUSTOM_EXEC_POOL = None
     if pool is not None:
         pool.shutdown(wait=wait, cancel_futures=True)
 _CALL_TIMESTAMPS: dict[str, deque[float]] = {}
@@ -463,7 +463,7 @@ def get_custom_plugins_dir(kind: PluginKind, *, create: bool = False) -> Path:
     subdir = "sync" if kind == "sync" else "cas"
     target = _resolve_app_data_dir() / "custom_plugins" / subdir
     if create:
-        target.mkdir(parents=True, exist_ok=True)
+        target.mkdir(parents=True, exist_ok=True)  # media-fs-perm: allowed-private-data
     return target
 
 
@@ -708,7 +708,8 @@ def validate_custom_plugin_source(
         )
     version = _extract_class_str_attr(matched_class, "plugin_version")
 
-    if stem in builtin_modules or plugin_key in builtin_keys:
+    if (stem.strip().lower() in {name.strip().lower() for name in builtin_modules}
+            or plugin_key.strip().lower() in {name.strip().lower() for name in builtin_keys}):
         raise bad_request(
             "PLUGIN_BUILTIN_CONFLICT",
             f"插件名 {plugin_key}（模块 {stem}）与系统内置插件冲突，请更换文件名或 plugin_name",
@@ -751,7 +752,7 @@ def save_and_verify_custom_plugin(
     tmp_path = target_dir / f".{meta.module_name}.py.tmp"
     normalized = raw_bytes.replace(b"\r\n", b"\n")
     try:
-        tmp_path.write_bytes(normalized)
+        tmp_path.write_bytes(normalized)  # media-fs-perm: allowed-private-data
         tmp_path.replace(target_path)
         load_future = _get_custom_exec_pool().submit(
             load_custom_plugin_module, kind, meta.module_name, target_path, force_reload=True
@@ -764,6 +765,8 @@ def save_and_verify_custom_plugin(
         cls = resolve_plugin_class(mod, meta.module_name)
         if cls is None:
             raise ImportError(f"模块已导入但未找到类 {meta.class_name}")
+        if kind == "sync" and str(getattr(cls, "plugin_name", None) or meta.module_name).strip() != meta.plugin_key:
+            raise ImportError("同步插件加载后的名称与预览不一致")
         reset_custom_plugin_guard(meta.plugin_key)
     except Exception as exc:
         logger.warning("custom plugin %s/%s load verification failed: %s", kind, meta.module_name, exc)
@@ -775,7 +778,7 @@ def save_and_verify_custom_plugin(
             logger.debug("cleanup temp plugin failed: %s", cleanup_exc)
         try:
             if backup_bytes is not None:
-                target_path.write_bytes(backup_bytes)
+                target_path.write_bytes(backup_bytes)  # media-fs-perm: allowed-private-data
             elif target_path.exists():
                 target_path.unlink()
         except Exception as rollback_exc:

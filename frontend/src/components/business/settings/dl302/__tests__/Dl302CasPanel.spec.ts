@@ -187,6 +187,7 @@ describe('Dl302CasPanel (v3.2.2 unified grid & zero empty drive placeholders)', 
       '../Dl302CasTaskDialog.vue': { __esModule: true, default: StubBox },
       './Dl302CasAutoCard.vue': { __esModule: true, default: StubBox },
       './Dl302CasAssetsCard.vue': { __esModule: true, default: StubBox },
+      './Dl302CasTopologyGcCard.vue': { __esModule: true, default: StubBox },
       '@/composables/useDriveTopologyMode': {
         useDriveTopologyMode: () => ({
           isReady: ref(true),

@@ -25,10 +25,10 @@ export const LEGACY_AUTO_STRATEGY_OPTION: StrmStrategyOption = {
 }
 
 export function getVisibleStrmStrategyOptions(
-  currentStrategy: StrmStrategyKey,
+  _currentStrategy: StrmStrategyKey,
   savedStrategy: StrmStrategyKey,
 ): StrmStrategyOption[] {
-  if (currentStrategy === 'auto' || savedStrategy === 'auto') {
+  if (savedStrategy === 'auto') {
     return [...PRIMARY_STRM_STRATEGY_OPTIONS, LEGACY_AUTO_STRATEGY_OPTION]
   }
   return PRIMARY_STRM_STRATEGY_OPTIONS

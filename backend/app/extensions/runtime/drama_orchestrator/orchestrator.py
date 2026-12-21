@@ -22,6 +22,7 @@ from treelib import Tree
 
 from app.core.errors import bad_request
 from app.core.settings import settings
+from app.services.drama_share_expiry import share_failure_message
 from app.extensions.runtime.drama_orchestrator.common import (
     DramaExecutorCoreMixin,
     DramaPlanItem,
@@ -34,12 +35,22 @@ from app.extensions.runtime.drama_orchestrator.common import (
     evaluate_drama_schedule_skip_reason,
 )
 from app.extensions.runtime.drama_orchestrator.post_hooks import DramaPostHooksMixin
+from .post_hooks_upgrade import wash_scope
 from app.extensions.runtime.drama_orchestrator.rename_stage import DramaRenameStageMixin
+from app.extensions.runtime.drama_orchestrator.season_subdir import season_dir_number
 from app.extensions.runtime.drama_orchestrator.share_plan import DramaSharePlanMixin
 from app.extensions.runtime.drama_orchestrator.transfer_runner import DramaTransferRunnerMixin
 from app.extensions.runtime.retry_utils import RetryResult, summarize_payload
 
 logger = logging.getLogger(__name__)
+
+
+class _SeasonDirectories:
+    """Match only structural season folders at every depth of a mixed share."""
+
+    @staticmethod
+    def search(name: str) -> bool:
+        return season_dir_number(name) is not None
 
 
 class DramaTaskExecutor(
@@ -49,7 +60,15 @@ class DramaTaskExecutor(
     DramaSharePlanMixin,
     DramaRenameStageMixin,
 ):
+    def _handoff_rename(self) -> bool:
+        # A downstream monitor cannot reconstruct per-file version labels.
+        if self.destinations and self.destinations.derived_label_used:
+            return False
+        return super()._handoff_rename()
+
     def execute(self) -> Tree:
+        from .upgrade_recovery import resume
+        resume(self)
         ctx = self._execute_prepare_share_context()
         tree = Tree()
         tree.create_node(str(self.task_data.get("taskname") or ""), "root")
@@ -58,7 +77,18 @@ class DramaTaskExecutor(
         self._set_stage("plan_transfer")
         self._section("生成转存计划")
         plan = self._plan_transfer(share_files=self._iter_files(ctx["root_files"]), dest_file_list=ctx["dest_file_list"])
+        self.destinations.root.fid = ctx["dest_root_fid"]
         self._line(f"待转存文件数: {len(plan)}")
+        if self.task_data.get("_cross_drive_trial"):
+            from app.services.drama_cross_progress import validate_trial_plan
+            validate_trial_plan(plan, ctx["savepath"])
+            if compiled_subdir:
+                self._preflight_trial_dirs(ctx, compiled_subdir, unwrap_single_wrapper)
+        self._execute_transfers(ctx, plan, tree, compiled_subdir, unwrap_single_wrapper, mode)
+        return self._execute_finalize_tree(tree=tree, had_root_plan=bool(plan))
+
+    @wash_scope
+    def _execute_transfers(self, ctx, plan, tree, compiled_subdir, unwrap_single_wrapper, mode):
         if plan:
             ctx["dest_root_fid"] = self._execute_root_plan_and_rename(ctx=ctx, plan=plan, tree=tree)
         if compiled_subdir:
@@ -69,7 +99,33 @@ class DramaTaskExecutor(
                 unwrap_single_wrapper=unwrap_single_wrapper,
                 mode=mode,
             )
-        return self._execute_finalize_tree(tree=tree, had_root_plan=bool(plan))
+        if self.task_data.get("_cross_drive_trial") and self._subdir_sync_failures:
+            raise RuntimeError("备用链接有子目录未能转存，保留原任务设置")
+
+    def _preflight_trial_dirs(self, ctx, pattern, unwrap):
+        """根目录写入前先核验后续子目录，执行时复用同一份清单。"""
+        from app.services.drama_cross_progress import validate_trial_plan
+        from app.services.drama_variety import excluded
+        from app.services.media_parser import is_video_filename
+
+        cache = self._trial_listings = {}
+        queue = [(item, 0, ctx["savepath"]) for item in ctx["root_dirs"] if pattern.search(_get_name(item))]
+        while queue:
+            item, depth, parent = queue.pop()
+            fid, name = _get_fid(item), _get_name(item)
+            if not fid or fid in cache or excluded(name) or time.monotonic() >= self._run_deadline_mono:
+                raise SkipTask("备用链接目录不明确或包含衍生内容，已停止试存")
+            path = f"{parent}/{name}"
+            items = self._fetch_share_items(pwd_id=ctx["pwd_id"], stoken=ctx["stoken"], pdir_fid=fid)
+            cache[fid] = items
+            for raw in items:
+                filename = _get_name(raw)
+                if _is_dir(raw):
+                    if depth < 3 and (unwrap or pattern.search(filename)):
+                        queue.append((raw, depth + 1, path))
+                elif is_video_filename(filename):
+                    validate_trial_plan([DramaPlanItem(_get_fid(raw), None, filename, filename,
+                                                       file_size=int(raw.get("size") or 0))], path)
 
     def _execute_prepare_share_context(self) -> dict[str, Any]:
         self._set_stage("validate_schedule")
@@ -86,8 +142,9 @@ class DramaTaskExecutor(
         pwd_id, passcode, extracted_pdir_fid, _ = self.adapter.extract_url(self.task_data.get("shareurl") or "")
         if not pwd_id:
             raise bad_request("TASK_SHAREURL_INVALID", "无法解析分享链接")
+        resolved_pdir_fid = "" if extracted_pdir_fid is None else str(extracted_pdir_fid)
         self._line(f"pwd_id: {pwd_id}")
-        self._line(f"pdir_fid: {extracted_pdir_fid or ''}")
+        self._line(f"pdir_fid: {resolved_pdir_fid}")
 
         self._set_stage("get_stoken")
         self._section("获取分享 token")
@@ -98,7 +155,7 @@ class DramaTaskExecutor(
             st = ((resp or {}).get("data") or {}).get("stoken")
             if st:
                 return RetryResult(value=resp, ok=True)
-            msg = str((resp or {}).get("message") or "获取分享 token 失败")
+            msg = share_failure_message(resp or {}, "获取分享 token 失败")
             st_code = (resp or {}).get("status")
             if st_code in (400, 403, 404, "400", "403", "404") or any(kw in msg for kw in perm_keywords):
                 permanent_stoken_error.append(msg)
@@ -112,6 +169,7 @@ class DramaTaskExecutor(
         if not stoken:
             raise RuntimeError(str((token_response or {}).get("message") or "获取分享 token 失败"))
         self._share_title = str(((token_response or {}).get("data") or {}).get("title") or "").strip()
+        self.task_data["_share_title"] = self._share_title
         self._line("OK: stoken 获取成功")
         self._run_deadline_mono = time.monotonic() + float(getattr(settings, "drama_task_max_run_seconds", 300.0) or 300.0)
 
@@ -143,7 +201,7 @@ class DramaTaskExecutor(
 
         self._set_stage("fetch_share_items")
         self._section("读取分享列表")
-        share_items = self._fetch_share_items(pwd_id=str(pwd_id), stoken=str(stoken), pdir_fid=str(extracted_pdir_fid or ""))
+        share_items = self._fetch_share_items(pwd_id=str(pwd_id), stoken=str(stoken), pdir_fid=resolved_pdir_fid)
         self._line(f"分享列表项数: {len(share_items)}")
         return {
             "pwd_id": str(pwd_id),
@@ -187,7 +245,9 @@ class DramaTaskExecutor(
         unwrap_single_wrapper = False
         root_dirs = ctx["root_dirs"]
         savepath = ctx["savepath"]
-        if selected_fids is None and compiled_subdir is None and root_dirs and not has_root_media:
+        if selected_fids is None and compiled_subdir is None and root_dirs:
+            if has_root_media:
+                return _SeasonDirectories(), False, mode
             compiled_subdir = re.compile(r".*")
             if len(root_dirs) == 1:
                 from app.services.monitor_organize.identify_normalizers import should_unwrap_single_wrapper_dir
@@ -201,6 +261,7 @@ class DramaTaskExecutor(
             compiled_subdir = None
         return compiled_subdir, unwrap_single_wrapper, mode
 
+    @wash_scope
     def _execute_root_plan_and_rename(
         self,
         *,
@@ -215,34 +276,173 @@ class DramaTaskExecutor(
             self._line(f"已创建目标目录 fid: {dest_root_fid}")
             normalized_savepath = re.sub(r"/{2,}", "/", f"/{savepath}")
             self._cache_adapter_savepath_fid(savepath, normalized_savepath, str(dest_root_fid))
+        self.destinations.root.fid = dest_root_fid
+        groups: dict[str, list[DramaPlanItem]] = {}
+        for item in plan:
+            groups.setdefault(item.target_season_dir, []).append(item)
+        offset = 0
+        for relative, batch in groups.items():
+            if self.partial_reason == "quota_exhausted":
+                self.missing_episodes.extend(item.target_name for item in batch)
+                continue
+            dest = self.destinations.folder(relative)
+            if not dest.fid:
+                dest.fid = self._ensure_dest_dir_fid(f"{savepath.rstrip('/')}/{relative}")
+                self.destinations.root.dirs[relative] = dest.fid
+                ctx["dest_dir_map"][relative] = dest.fid
+            self._execute_root_batch(ctx, batch, tree, dest.fid, relative, offset)
+            offset += len(batch)
+        return str(dest_root_fid)
+
+    def _filter_root_batch_by_gap_fill_slots(
+        self, plan: list[DramaPlanItem], relative: str,
+    ) -> tuple[list[DramaPlanItem], dict[int, tuple[int, int, str]]]:
+        guard_fn = self.task_data.get("_gap_fill_file_guard")
+        if not callable(guard_fn) or not plan:
+            return plan, {}
+        from app.services.drama_progress_index import extract_progress_entry_from_file
+
+        extra_cfg = self.task_data.get("extra") if isinstance(self.task_data.get("extra"), dict) else {}
+        raw_target_sn = extra_cfg.get("target_season") or extra_cfg.get("season")
+        default_sn = 1
+        if raw_target_sn is not None and not isinstance(raw_target_sn, bool):
+            try:
+                parsed_sn = int(raw_target_sn)
+                if parsed_sn > 0:
+                    default_sn = parsed_sn
+            except (TypeError, ValueError) as exc:
+                logger.debug("filter_root_batch_by_gap_fill_slots ignore target_season=%r: %s", raw_target_sn, exc)
+        savepath = str(self.task_data.get("savepath") or "").strip().rstrip("/")
+        rel_clean = str(relative or "").strip().strip("/")
+        full_ctx_path = f"{savepath}/{rel_clean}" if (savepath and rel_clean) else (savepath or rel_clean)
+
+        kept: list[DramaPlanItem] = []
+        locked_map: dict[int, tuple[int, int, str]] = {}
+        from .season_subdir import explicit_season as _exp_sn, season_dir_number as _dir_sn
+
+        for item in plan:
+            fname = item.target_name or item.origin_name
+            entry = extract_progress_entry_from_file(
+                filename=fname,
+                full_path=full_ctx_path,
+                default_season=default_sn,
+            )
+            if not entry or entry.get("content_variant") != "main" or not entry.get("episode"):
+                kept.append(item)
+                continue
+            resolved_sn = _exp_sn(fname)
+            if resolved_sn is None:
+                resolved_sn = _dir_sn(full_ctx_path)
+            if resolved_sn is None:
+                resolved_sn = _exp_sn(full_ctx_path)
+            sn = int(resolved_sn if resolved_sn is not None else default_sn)
+            ep = int(entry.get("episode") or 0)
+            if sn <= 0 or ep <= 0:
+                kept.append(item)
+                continue
+            g = guard_fn(sn, ep, item.origin_name, item.file_size) or {}
+            if not g.get("allow_dispatch", True):
+                self._line(f"SKIP: 常规追更主链 S{sn:02d}E{ep:02d} {g.get('reason') or '已由漏集补全锁定，跳过并发二次转存'} file={item.origin_name}")
+                continue
+            idx = len(kept)
+            kept.append(item)
+            did = str(g.get("dispatch_id") or "")
+            if did:
+                locked_map[idx] = (sn, ep, did)
+        return kept, locked_map
+
+    def _finish_gap_fill_locks(
+        self,
+        locked_map: dict[int, tuple[int, int, str]],
+        *,
+        saved_fids: list[str] | None,
+        names: list[str] | None,
+        outcome_override: str | None = None,
+        error: str = "",
+    ) -> None:
+        finish_fn = self.task_data.get("_gap_fill_file_finish")
+        if not callable(finish_fn) or not locked_map:
+            return
+        for idx, (sn, ep, did) in locked_map.items():
+            if outcome_override is not None:
+                finish_fn(sn, ep, did, outcome_override, "", "", error)
+            else:
+                sfid = str(saved_fids[idx] or "").strip() if saved_fids and idx < len(saved_fids) else ""
+                fname = str(names[idx] or "") if names and idx < len(names) else ""
+                finish_fn(sn, ep, did, "transferred" if sfid else "skipped", sfid, fname, "")
+
+    @wash_scope
+    def _execute_root_batch(
+        self, ctx: dict[str, Any], plan: list[DramaPlanItem], tree: Tree,
+        dest_root_fid: str, relative: str, offset: int,
+    ) -> None:
+        # Trials own a separate ledger. Replacement plans must prove the whole set before recycling.
+        multi = len(plan) > 100 and not self.task_data.get("_cross_drive_trial")
+        if multi and not any(item.replace_target is not None for item in plan):
+            self._validated_save_inputs(plan, dest_root_fid)
+            self._wash_plan.sources = {str(item.fid) for item in plan}
+            for start in range(0, len(plan), 100):
+                if self.partial_reason == "quota_exhausted":
+                    self.missing_episodes.extend(item.target_name for item in plan[start:])
+                    break
+                self._execute_root_chunk(ctx, plan[start:start + 100], tree, dest_root_fid, relative, offset + start)
+            self._verified_receipts = self._wash_plan.proofs
+            return
+        self._execute_root_chunk(ctx, plan, tree, dest_root_fid, relative, offset)
+
+    def _execute_root_chunk(self, ctx, plan, tree, dest_root_fid, relative, offset):
+        requested = len(plan)
+        plan, locked_map = self._filter_root_batch_by_gap_fill_slots(plan, relative)
+        if len(plan) != requested:
+            self._wash_plan.complete = False
+        if not plan:
+            return
         self._line_file_details([(item.origin_name, item.target_name) for item in plan])
-        self._mark_changed_dir("")
         self._set_stage("save_file")
         self._section("执行转存")
-        saved_fids = self._save_with_saved_fids(
-            pwd_id=ctx["pwd_id"],
-            stoken=ctx["stoken"],
-            dest_root_fid=dest_root_fid,
-            plan=plan,
+        try:
+            saved_fids = self._save_with_saved_fids(
+                pwd_id=ctx["pwd_id"],
+                stoken=ctx["stoken"],
+                dest_root_fid=dest_root_fid,
+                plan=plan, relative=relative, allow_rename_retry=True,
+            )
+            self._require_trial_landing(saved_fids, plan)
+            if self._pending_rename:
+                from app.services._parts_b7_fix3.receipts import verify_after_rename
+                verify_after_rename(self, saved_fids, plan, dest_root_fid)
+                self._record_landed_batch(saved_fids, plan, relative, renamed=True)
+        except Exception as exc:
+            self._finish_gap_fill_locks(locked_map, saved_fids=None, names=None, outcome_override="unknown", error=str(exc))
+            raise
+        self._finish_gap_fill_locks(
+            locked_map,
+            saved_fids=saved_fids,
+            names=[item.target_name or item.origin_name for item in plan],
         )
-        handoff_rename = bool(self.task_data.get("_ingest_handoff_rename"))
+        self._wash_plan.observe(saved_fids, len(plan), self._verified_receipts)
+        if not any(saved_fids):
+            return
+        self._mark_changed_dir(relative)
+        handoff_rename = self._handoff_rename()
         limit = min(len(plan), len(saved_fids))
         normal_fids: list[str] = []
         normal_plan: list[DramaPlanItem] = []
         deferred_indices: set[int] = set()
-        self._renamed_fids_map.clear()
         if not handoff_rename:
             self._set_stage("rename")
             self._section("重命名")
             for i in range(limit):
                 item = plan[i]
                 sfid = str(saved_fids[i] or "").strip()
+                if not sfid:
+                    continue
                 if (
                     item.replace_target is not None
                     and item.origin_name != item.target_name
                     and self._would_collide_with_replace_target(
                         target_name=item.target_name,
-                        dest_relative_path="",
+                        dest_relative_path=relative,
                         replace_target=item.replace_target,
                     )
                 ):
@@ -250,63 +450,85 @@ class DramaTaskExecutor(
                 else:
                     normal_fids.append(sfid)
                     normal_plan.append(item)
-            if normal_plan:
+            if normal_plan and not self._pending_rename:
                 self._rename_by_fids(saved_fids=normal_fids, plan=normal_plan, dest_root_fid=dest_root_fid)
         else:
             self._line("INFO: 保存目录归属活跃监控源（IngestOwnership），重命名与入库整理移交监控整理执行")
 
         for i in range(limit):
+            if not saved_fids[i]:
+                continue
             item = plan[i]
-            saved_fid = str(saved_fids[i] or "").strip()
+            saved_fid = str(saved_fids[i]).strip()
             eff_fid = self._renamed_fids_map.get(saved_fid, saved_fid)
-            final_name = item.origin_name if (handoff_rename or i in deferred_indices) else item.target_name
-            if item.replace_target is not None and eff_fid:
-                old_deleted, eff_fid = self._handle_post_save_upgrade_replace(
-                    saved_fid=eff_fid,
-                    final_name=final_name,
-                    dest_relative_path="",
-                    ep_key=str(item.ep_key or ""),
-                    new_quality_label=str(item.quality_label or "unknown"),
-                    replace_target=item.replace_target,
-                    planned_target_name=item.target_name,
-                    file_size=int(item.file_size or 0),
-                )
-                if not handoff_rename and i in deferred_indices and old_deleted and eff_fid:
-                    if self._rename_one(fid=eff_fid, origin=item.origin_name, target=item.target_name):
-                        if self._last_renamed_fid:
-                            eff_fid = self._last_renamed_fid
-                        final_name = item.target_name
-                        self._line(f"重命名: {item.origin_name} → {item.target_name}")
-                        self._finalize_pending_upgrade_strm_sync(
-                            final_fid=eff_fid,
-                            final_name=final_name,
-                            dest_relative_path="",
-                            file_size=int(item.file_size or 0),
-                        )
-                    else:
-                        self._cleanup_upgrade_strm_after_rename_failure()
-                elif old_deleted and eff_fid:
-                    self._finalize_pending_upgrade_strm_sync(
-                        final_fid=eff_fid,
-                        final_name=final_name,
-                        dest_relative_path="",
-                        file_size=int(item.file_size or 0),
-                    )
-            # v2.66.0: 修复 transferred_history_json 写入时机——在重命名落地后写入最终文件名与规范 (season, ep)
-            if saved_fid:
-                self._record_final_history_entry(origin_name=item.origin_name, final_name=final_name, fid=eff_fid)
-                if item.ep_key:
-                    self._record_quality_saved_episode(item.ep_key, was_fallback=bool(item.quality_fallback))
+            if self.task_data.get("_cross_drive_trial"):
+                from app.services.drama_cross_drive import valid_saved_fid
+
+                if not valid_saved_fid(eff_fid, item.fid):
+                    raise RuntimeError("重命名后未得到有效文件标识")
+            failed_rename = (item.origin_name != item.target_name and i not in deferred_indices
+                             and saved_fid not in self._renamed_fids_map)
+            final_name = item.origin_name if (handoff_rename or i in deferred_indices or failed_rename) else item.target_name
+            self._record_final_history_entry(origin_name=item.origin_name, final_name=final_name, fid=eff_fid,
+                                             relative_dir=relative, file_size=item.file_size)
+            destination = self.destinations.folder(relative) if self.destinations.auto or self.coexist else None
+            if item.ep_key:
+                self._record_quality_saved_episode(item.ep_key, was_fallback=bool(item.quality_fallback))
             data = {
                 "fid": eff_fid,
                 "pdir_fid": str(dest_root_fid or ""),
                 "file_name": item.origin_name,
                 "file_name_re": final_name,
                 "is_dir": False,
-                "relative_dir": "",
+                "relative_dir": relative,
             }
-            tree.create_node(f"{i + 1}. {item.origin_name} -> {final_name}", f"item-{i + 1}", parent="root", data=data)
-        return str(dest_root_fid)
+            node = tree.create_node(f"{offset + i + 1}. {item.origin_name} -> {final_name}",
+                                    f"item-{offset + i + 1}", parent="root", data=data)
+            if (item.replace_target is not None and not failed_rename and not handoff_rename
+                    and not self.task_data.get("_cross_drive_trial")):
+                self._defer_upgrade(node, destination, item.target_name, item.ep_key, item.quality_label,
+                                    item.replace_target, item.file_size)
+            elif destination:
+                destination.record_saved(final_name, eff_fid)
+        self._wash_plan.persist_history(self)
+
+    def _checkpoint_landed_batch(self, saved, plan, parent, relative):
+        """A deferred replacement may span several provider calls. Never run its recycle hook here."""
+        from app.services._parts_b7_fix3.receipts import LandingPending, verify_saved
+
+        if not all(saved):
+            return 0
+        try:
+            verify_saved(self, saved, plan, parent, relative, self._receipt_jobs)
+        except LandingPending:
+            # Preserve the normal whole-plan verification and quota handling.
+            self._line("批次回执暂未全部落地，待整组核验")
+            return 0
+        self._record_landed_batch(saved, plan, relative)
+        self.transfer_count += len(saved)
+        return len(saved)
+
+    def _record_landed_batch(self, saved, plan, relative, *, renamed=False):
+        from app.services.drama_writer_scope import persist_batch_history
+
+        start = len(self.saved_history_entries)
+        for fid, item in zip(saved, plan):
+            if fid:
+                self._record_final_history_entry(origin_name=item.origin_name, fid=fid, relative_dir=relative,
+                                                 final_name=item.target_name if renamed else item.origin_name,
+                                                 file_size=item.file_size)
+        if getattr(self, "_wash_plan", None):
+            self._wash_plan.persist_history(self)
+        else:
+            persist_batch_history(self.task_data, self.saved_history_entries[start:])
+
+    def _can_resave_source_folder(self, name: str) -> bool:
+        if not self.destinations.auto:
+            return True
+        from .season_subdir import season_dir_number
+
+        # A wrapper is not the destination when files are routed into seasons.
+        return self.destinations.root.season is None and season_dir_number(name, self.destinations.template) is not None
 
     def _execute_sync_subdirs(
         self,
@@ -322,6 +544,9 @@ class DramaTaskExecutor(
         subdir_file_pattern = self._compile_subdir_file_pattern()
         if subdir_file_pattern is not None:
             self._line(f"子目录内容过滤规则: {subdir_file_pattern.pattern}")
+        if (self.coexist or getattr(self, "_start_anchor", None) or "_cross_drive_pairs" in self.task_data) and mode == "delete_then_resave":
+            self._line("保留已有目录，只转存缺少的文件")
+            mode = "none"
         delete_then_resave_paths: list[str] = []
         for raw in natsorted(ctx["share_items"], key=lambda x: _get_name(x)):
             if not _is_dir(raw):
@@ -344,13 +569,18 @@ class DramaTaskExecutor(
                     dir_label=None, dir_node_id=None, bypass_library_dedup=(mode == "delete_then_resave"),
                 )
                 continue
-            if mode == "delete_then_resave":
+            if mode == "delete_then_resave" and self._can_resave_source_folder(name):
                 if not self._fetch_share_items(pwd_id=ctx["pwd_id"], stoken=ctx["stoken"], pdir_fid=fid):
                     self._line(f"跳过重存: 分享子目录 {name} 为空或读取失败，已保留本地旧目录")
                     continue
                 existing_dest_fid = ctx["dest_dir_map"].get(name)
                 if existing_dest_fid:
-                    self.adapter.delete([existing_dest_fid])
+                    from .upgrade_recovery import recycle_resave_dir
+                    path = f"{ctx['savepath'].rstrip('/')}/{name}"
+                    if not recycle_resave_dir(self, path, existing_dest_fid):
+                        continue
+                    self.destinations.root.dirs.pop(name, None)
+                    self.destinations.folders.pop(name, None)
                 delete_then_resave_paths.append(f"{ctx['savepath'].rstrip('/')}/{name}" if ctx["savepath"] else f"/{name}")
                 self._sync_share_dir(
                     pwd_id=ctx["pwd_id"], stoken=ctx["stoken"], share_dir_fid=fid, share_dir_name=name,
@@ -422,6 +652,8 @@ class DramaTaskExecutor(
             now_utc=self.quality_now_utc,
         )
         for attr, val in (
+            ("_transfer_count", self.transfer_count),
+            ("_saw_share_video", getattr(self, "_saw_share_video", False)),
             ("_changed_relative_dirs", sorted(self.changed_relative_dirs)),
             ("_transferred_history_entries", list(self.saved_history_entries)),
             ("_partial_reason", self.partial_reason),
@@ -468,9 +700,9 @@ class DramaRunOrchestrator:
 
         # 全部追剧入口（含“运行一次”/run_all/stream_run_all）统一强制 keep_runtime_tree=True 以支撑后置联动与进度回写
         eff_keep = True if str(getattr(task, "task_type", "") or "") == "drama" else bool(keep_runtime_tree)
-        # 手动单任务显式点击（run_single / stream_run_single / run_once）放行 runweek 星期限制，自动定时调度仍严格遵守
-        if "bypass_runweek" not in kwargs and str(entrypoint or "") in ("run_single", "stream_run_single", "run_once"):
-            kwargs["bypass_runweek"] = True
+        # 手动运行（含批量）放行星期限制，定时调度仍严格遵守。
+        if entrypoint in ("run_single", "stream_run_single", "run_once", "run_all", "stream_run_all"):
+            kwargs.setdefault("bypass_runweek", True)
         exe = TaskExecutor(db).run_task(
             task,
             keep_runtime_tree=eff_keep,

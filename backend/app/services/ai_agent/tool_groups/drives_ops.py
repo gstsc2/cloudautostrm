@@ -56,6 +56,13 @@ def _tool_refresh_drive_lsdir_cache(db: Session, _current: CurrentUser, args: di
     queued = trigger_drive_account_lsdir_scan(int(row.id), source="ai_agent")
     return {"ok": True, "account": row.name, "mode": "full_queued", "queued": bool(queued)}
 
+def _account_capacity(account: DriveAccount) -> dict[str, int | float | None]:
+    from app.services.drive_accounts import extract_capacity_metrics, resolve_drive_account_profile
+
+    used, total, ratio = extract_capacity_metrics(resolve_drive_account_profile(account))
+    return {"used_bytes": used, "total_bytes": total, "usage_ratio": ratio}
+
+
 def _tool_get_system_overview(db: Session, _current: CurrentUser, _args: dict[str, Any]) -> dict[str, Any]:
     from app.core.version import APP_VERSION
     from app.services import operation_logs
@@ -74,6 +81,7 @@ def _tool_get_system_overview(db: Session, _current: CurrentUser, _args: dict[st
                 "enabled": bool(a.enabled),
                 "runtime_status": str(a.runtime_status),
                 "last_error": a.last_error,
+                **_account_capacity(a),
             }
             for a in accounts
         ],
@@ -92,7 +100,8 @@ def _tool_browse_drive_files(db: Session, _current: CurrentUser, args: dict[str,
         return {
             "ok": True,
             "accounts": [
-                {"id": int(a.id), "name": a.name, "drive_type": a.drive_type, "runtime_status": a.runtime_status}
+                {"id": int(a.id), "name": a.name, "drive_type": a.drive_type, "runtime_status": a.runtime_status,
+                 **_account_capacity(a)}
                 for a in rows
             ],
         }
@@ -420,7 +429,7 @@ def build_tool_specs() -> list[AgentToolSpec]:
                     category="system_drive",
                     category_label="系统与网盘运维",
                     label="获取系统运行概览",
-                    description="查看当前版本、全部网盘账号在线态、正在运行的长任务与 24 小时运行日志统计（只读）。",
+                    description="查看当前版本、全部网盘账号在线状态、已用和总容量（字节）、使用比例、正在运行的长任务与 24 小时运行日志统计（只读）。",
                     default_risk="read",
                     required_permission=None,
                     parameters={"type": "object", "properties": {}},

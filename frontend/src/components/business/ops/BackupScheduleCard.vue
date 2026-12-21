@@ -78,6 +78,19 @@ async function handleSave() {
   }
 }
 
+function formatLastRunStatus(raw?: string | null): string {
+  const key = String(raw || '').trim().toLowerCase()
+  if (!key) return '-'
+  if (key === 'ok' || key === 'success' || key === 'completed') return '成功'
+  if (key === 'failed' || key === 'error') return '失败'
+  if (key === 'running') return '进行中'
+  if (key === 'pending') return '等待中'
+  if (key === 'skipped') return '已跳过'
+  if (key === 'timeout') return '超时'
+  if (key === 'cancelled' || key === 'canceled') return '已取消'
+  return String(raw)
+}
+
 onMounted(() => {
   void loadSchedule()
 })
@@ -171,7 +184,7 @@ onMounted(() => {
         </span>
         <span v-if="status.last_run">
           最近执行：{{ status.last_run.at ? formatTime(status.last_run.at) : '-' }} ·
-          {{ status.last_run.message || status.last_run.status || '-' }}
+          {{ status.last_run.message || formatLastRunStatus(status.last_run.status) }}
         </span>
       </div>
     </div>

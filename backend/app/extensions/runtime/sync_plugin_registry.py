@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app.models.sync_plugin_definition import SyncPluginDefinition
+from app.services.sync_plugin_legacy_migration import is_retired_builtin, legacy_sync_migration_deferred
 from app.services.custom_plugins import (
     CUSTOM_SOURCE_TYPE,
     get_custom_plugins_dir,
@@ -44,6 +45,8 @@ class SyncPluginRegistry:
         }
 
     def load_active_plugins(self) -> list[dict[str, Any]]:
+        if legacy_sync_migration_deferred():
+            return []
         rows = (
             self.db.execute(
                 select(SyncPluginDefinition)
@@ -57,6 +60,8 @@ class SyncPluginRegistry:
         items: list[dict[str, Any]] = []
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         for definition in rows:
+            if is_retired_builtin(definition):
+                continue
             config = definition.config
             if config is None or not config.enabled:
                 continue

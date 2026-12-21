@@ -17,14 +17,26 @@ from app.services import backup_restore
 
 logger = logging.getLogger(__name__)
 
-MAX_BACKUP_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MiB
-MAX_BACKUP_ZIP_ENTRIES = 2000
-MAX_BACKUP_UNCOMPRESSED_BYTES = 500 * 1024 * 1024  # 500 MiB 防压缩炸弹
+def _parse_env_mb(name: str, default_mb: int, *, lo: int = 16, hi: int = 8192) -> int:
+    raw = str(os.getenv(name) or "").strip()
+    if not raw:
+        return default_mb * 1024 * 1024
+    try:
+        return max(lo, min(hi, int(raw))) * 1024 * 1024
+    except ValueError:
+        return default_mb * 1024 * 1024
+
+
+MAX_BACKUP_UPLOAD_BYTES = _parse_env_mb("BACKUP_UPLOAD_MAX_MB", 512)  # 默认 512 MiB（可配，PM-19）
+MAX_BACKUP_ZIP_ENTRIES = 10000
+MAX_BACKUP_MEMBER_BYTES = _parse_env_mb("BACKUP_MAX_MEMBER_MB", 1024)  # 单成员上限默认 1 GiB（与 restore 共用契约）
+MAX_BACKUP_UNCOMPRESSED_BYTES = _parse_env_mb("BACKUP_UPLOAD_MAX_UNCOMPRESSED_MB", 2048)  # 默认 2 GiB 防压缩炸弹（与 restore 共用契约）
 MAX_BACKUP_MANIFEST_BYTES = 2 * 1024 * 1024  # 2 MiB manifest.json 上限
+MAX_BACKUP_COMPRESSION_RATIO = 100.0  # 单成员 >1 MiB 时最大允许解压放大比，拦截 deflate 压缩炸弹
 _READ_CHUNK_BYTES = 64 * 1024
 _ZIP_LOCAL_HEADER_MAGIC = b"PK\x03\x04"
 _KNOWN_BACKUP_PAYLOAD_FILES: frozenset[str] = frozenset(
-    {"config_export.json", "database.sqlite3", "dl302.sqlite3", "secrets.json"}
+    {"config_export.json", "database.sqlite3", "database.mysql.json", "dl302.sqlite3", "secrets.json"}
 )
 
 
@@ -44,10 +56,10 @@ def _is_known_backup_member(norm_path: str) -> bool:
     return norm_path.startswith("cas_store/") and norm_path.lower().endswith(".cas")
 
 
-def _validate_zip_members(raw: bytes) -> list[str]:
+def _validate_zip_members_from_source(source: Any) -> list[str]:
     """严格校验 ZIP 成员路径、真实流式解压体积与合法备份快照结构（防 ZipSlip / 软链 / 篡改头压缩炸弹）。"""
     try:
-        zf = zipfile.ZipFile(io.BytesIO(raw), mode="r")
+        zf = zipfile.ZipFile(source, mode="r")
     except (zipfile.BadZipFile, RuntimeError, ValueError) as exc:
         raise ValueError(f"上传文件不是合法的 ZIP 压缩包：{exc}") from exc
 
@@ -60,6 +72,7 @@ def _validate_zip_members(raw: bytes) -> list[str]:
 
         total_uncompressed = 0
         member_names: list[str] = []
+        seen_names: set[str] = set()
         has_manifest = False
         has_payload_member = False
 
@@ -85,11 +98,15 @@ def _validate_zip_members(raw: bytes) -> list[str]:
 
             if info.is_dir():
                 continue
+            if norm in seen_names:
+                raise ValueError(f"安全拦截：ZIP 内包含重复成员名（{norm}）")
+            seen_names.add(norm)
 
             # 流式分块读取真实解压字节（不信任中央目录中可能被篡改的 info.file_size）
             is_manifest = norm == "manifest.json"
             manifest_buf = bytearray() if is_manifest else None
             member_real_bytes = 0
+            comp_size = max(1, int(info.compress_size or 0))
             try:
                 with zf.open(info, "r") as zfp:
                     while True:
@@ -97,9 +114,19 @@ def _validate_zip_members(raw: bytes) -> list[str]:
                         if not chunk:
                             break
                         member_real_bytes += len(chunk)
+                        if member_real_bytes > MAX_BACKUP_MEMBER_BYTES:
+                            raise ValueError(
+                                f"安全拦截：ZIP 单成员体积超出恢复上限（{name} > {MAX_BACKUP_MEMBER_BYTES // (1024 * 1024)} MB）"
+                            )
+                        if member_real_bytes >= (1024 * 1024) and (member_real_bytes / comp_size) > MAX_BACKUP_COMPRESSION_RATIO:
+                            raise ValueError(
+                                f"安全拦截：ZIP 成员压缩比异常（{name}，疑似压缩炸弹），已拒绝"
+                            )
                         total_uncompressed += len(chunk)
                         if total_uncompressed > MAX_BACKUP_UNCOMPRESSED_BYTES:
-                            raise ValueError("安全拦截：ZIP 真实解压后总体积超出安全上限（500 MB）")
+                            raise ValueError(
+                                f"安全拦截：ZIP 真实解压后总体积超出安全上限（{MAX_BACKUP_UNCOMPRESSED_BYTES // (1024 * 1024)} MB）"
+                            )
                         if is_manifest:
                             if member_real_bytes > MAX_BACKUP_MANIFEST_BYTES:
                                 raise ValueError("安全拦截：manifest.json 真实解压体积超出上限（2 MB）")
@@ -130,6 +157,46 @@ def _validate_zip_members(raw: bytes) -> list[str]:
         return member_names
 
 
+def _validate_zip_members(raw: bytes) -> list[str]:
+    return _validate_zip_members_from_source(io.BytesIO(raw))
+
+
+def save_uploaded_backup_zip_file(*, original_filename: str, temp_zip_path: Path, size_bytes: int) -> dict[str, Any]:
+    """PM-19 流式零内存落盘版：直接从磁盘临时文件校验魔数与 ZIP 成员并原子移入受管 backups 目录。"""
+    clean_orig = Path(str(original_filename or "").strip()).name
+    if not clean_orig or not clean_orig.lower().endswith(".zip"):
+        raise ValueError("仅允许上传 .zip 格式的备份压缩包")
+    if size_bytes <= 0 or not temp_zip_path.exists():
+        raise ValueError("上传的备份文件为空")
+    if size_bytes > MAX_BACKUP_UPLOAD_BYTES:
+        raise ValueError(f"备份压缩包体积超过上限（最大 {MAX_BACKUP_UPLOAD_BYTES // (1024 * 1024)} MB）")
+    with temp_zip_path.open("rb") as fp:
+        head = fp.read(4)
+    if head != _ZIP_LOCAL_HEADER_MAGIC:
+        raise ValueError("文件魔数校验失败：不是有效的 ZIP 压缩包（缺少 PK\\x03\\x04 文件头）")
+
+    members = _validate_zip_members_from_source(temp_zip_path)
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    rand_tag = secrets.token_hex(4)
+    safe_name = f"cloudautostrm-backup-{stamp}-up_{rand_tag}.zip"
+    target = backup_restore.validate_backup_filename(safe_name)
+    os.replace(str(temp_zip_path), str(target))
+    try:
+        os.chmod(target, 0o600)
+    except OSError as exc:
+        logger.debug("设置上传备份 600 权限略过: %s", exc)
+
+    return {
+        "ok": True,
+        "filename": safe_name,
+        "size_bytes": int(size_bytes),
+        "files": members[:100],
+        "has_database_snapshot": ("database.sqlite3" in members or "database.mysql.json" in members),
+        "message": f"已上传备份快照 {safe_name}（共 {len(members)} 个文件）",
+    }
+
+
 def save_uploaded_backup_zip(*, original_filename: str, content: bytes) -> dict[str, Any]:
     """校验并落盘受权上传的本地 .zip 备份快照至受管 backups 目录。"""
     clean_orig = Path(str(original_filename or "").strip()).name
@@ -155,7 +222,7 @@ def save_uploaded_backup_zip(*, original_filename: str, content: bytes) -> dict[
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    fd = os.open(str(tmp_path), flags, 0o600)
+    fd = os.open(str(tmp_path), flags, 0o600)  # media-fs-perm: allowed-private-data
     try:
         with os.fdopen(fd, "wb") as fp:
             fp.write(content)
@@ -175,6 +242,6 @@ def save_uploaded_backup_zip(*, original_filename: str, content: bytes) -> dict[
         "filename": safe_name,
         "size_bytes": len(content),
         "files": members[:100],
-        "has_database_snapshot": "database.sqlite3" in members,
+        "has_database_snapshot": ("database.sqlite3" in members or "database.mysql.json" in members),
         "message": f"已上传备份快照 {safe_name}（共 {len(members)} 个文件）",
     }

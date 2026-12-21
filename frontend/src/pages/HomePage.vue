@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { moduleLabelFor } from '@/lib/operationLogLabels'
 import { copyToClipboard } from '@/lib/clipboard'
 import { useRouter } from 'vue-router'
 import {
@@ -23,12 +24,15 @@ import {
   ChevronRight,
   Copy,
   Rocket,
+  Play,
 } from 'lucide-vue-next'
 import DramaCalendar from '@/components/business/drama/DramaCalendar.vue'
 import DramaDashboard from '@/components/business/drama/DramaDashboard.vue'
 import DramaTaskLauncher from '@/components/business/drama/DramaTaskLauncher.vue'
+import FirstPlayWizardModal from '@/components/business/home/FirstPlayWizardModal.vue'
 import { useMediaDiscoverQuery, useDoubanListQuery } from '@/hooks/queries/media'
 import { ackOperationLogs } from '@/api/opsCenter'
+import { fetchDl2DiagnosticHints, type Dl2DiagnosticHint } from '@/api/dl2Probe'
 import { useToast } from '@/composables/useToast'
 import { useUiPreferences } from '@/composables/useUiPreferences'
 import { useDramaTaskLauncher } from '@/composables/useDramaTaskLauncher'
@@ -54,6 +58,23 @@ const dash = useHomeDashboardData()
 const canReadTask = computed(() => auth.permissions.includes(TASK_READ))
 const canAckOplogs = computed(() => auth.permissions.includes(TASK_WRITE))
 const ackingOplogs = ref(false)
+const firstPlayWizardOpen = ref(false)
+const playbackHints = ref<Dl2DiagnosticHint[]>([])
+let playbackHintsDisposed = false
+
+async function loadPlaybackHintsQuietly() {
+  if (!canReadTask.value) return
+  try {
+    const res = await fetchDl2DiagnosticHints()
+    if (playbackHintsDisposed) return
+    const items = Array.isArray(res?.hints) ? res.hints : []
+    playbackHints.value = items
+      .filter((h: Dl2DiagnosticHint) => Boolean(h) && (h.severity === 'error' || h.severity === 'warn'))
+      .slice(0, 3)
+  } catch {
+    // 首页非关键诊断提示静默忽略，不阻塞主看板
+  }
+}
 const {
   layout,
   editMode,
@@ -74,11 +95,13 @@ function handleOplogsAckedEvent() {
 
 onMounted(() => {
   dash.ensureLoaded()
+  void loadPlaybackHintsQuietly()
   document.addEventListener('click', handleOutsideClick)
   window.addEventListener('cloudautostrm:oplogs-acked', handleOplogsAckedEvent)
 })
 
 onBeforeUnmount(() => {
+  playbackHintsDisposed = true
   document.removeEventListener('click', handleOutsideClick)
   window.removeEventListener('cloudautostrm:oplogs-acked', handleOplogsAckedEvent)
 })
@@ -115,6 +138,12 @@ const { data: hotData, isLoading: hotLoading, isError: hotError, refetch: refetc
   () => canReadTask.value,
 )
 const hotItems = computed<DoubanListItem[]>(() => hotData.value?.items || [])
+const hotFailed = computed(() => Boolean(hotError.value) || hotData.value?.success === false)
+const hotFailMessage = computed(() => {
+  const msg = hotData.value?.success === false ? String(hotData.value?.message || '').trim().slice(0, 140) : ''
+  if (msg) return msg
+  return hotError.value ? '豆瓣榜单拉取超时或受限' : '豆瓣榜单拉取受限或失败'
+})
 const hotTmdbConfigured = computed(() => Boolean(hotData.value?.tmdb_configured))
 const resolvingHotId = ref('')
 
@@ -365,6 +394,18 @@ const healthAlerts = computed<HealthPill[]>(() => {
     })
   }
 
+  // 0 配置开箱即用：把后台播放降级 / 凭据 / 映射诊断转为人话气泡（全部健康时零占位）
+  for (const hint of playbackHints.value) {
+    if (hint.code === 'STRM_PREFIX_LOOPBACK' && ov?.strm?.mismatch) continue
+    list.push({
+      key: `dl2_hint:${hint.code}`,
+      tone: hint.severity === 'error' ? 'rose' : 'amber',
+      label: hint.title,
+      detail: hint.fix_label || hint.detail,
+      to: hint.fix_route || '/settings?section=dl302',
+    })
+  }
+
   return list
 })
 
@@ -377,7 +418,7 @@ const failedModulesTitle = computed(() => {
   if (!mods.length) return head
   const text = mods
     .slice(0, 4)
-    .map((m) => `${m.module || '未分类'} ${m.count ?? 0}`)
+    .map((m) => `${m.module ? moduleLabelFor(m.module) : '未分类'} ${m.count ?? 0}`)
     .join(' / ')
   return `${head}（按模块：${text}）`
 })
@@ -497,13 +538,14 @@ const quickStartSteps = computed(() => {
     },
     {
       num: 5,
-      title: '一键测速验证 302',
+      title: '首次播通检测',
       desc: step5Done
-        ? '302 播放链路已验证畅通，可随时一键复测'
-        : '自动抽样库内影片一键验证 302 直链起播',
+        ? '播放链路已验证畅通，可随时一键复测'
+        : '4 步实测网盘、STRM、媒体库与直链播通状态',
       done: step5Done,
-      to: '/settings?section=dl302&sub=routes&focus=probe',
-      actionLabel: '一键测速',
+      to: '',
+      openWizard: true,
+      actionLabel: '首次播通检测',
     },
   ]
 })
@@ -1028,6 +1070,15 @@ const allWidgetIds = computed(() => layout.order)
             </div>
           </div>
           <div class="inline-flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-testid="home-open-first-play-wizard"
+              class="inline-flex items-center gap-1 rounded-full border border-[var(--apple-gold-ring)] bg-[var(--apple-gold-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--apple-gold)] transition hover:opacity-90 cursor-pointer"
+              @click.stop="firstPlayWizardOpen = true"
+            >
+              <Play class="h-3 w-3" />
+              <span>首次播通检测</span>
+            </button>
             <span class="inline-flex items-center gap-1 text-[11.5px] font-medium text-[hsl(var(--muted-foreground))]">
               {{ quickStartExpanded ? '收起' : '展开' }}
               <ChevronDown v-if="quickStartExpanded" class="h-4 w-4" />
@@ -1080,7 +1131,7 @@ const allWidgetIds = computed(() => layout.order)
                     <button
                       type="button"
                       class="inline-flex items-center gap-1 rounded-lg border border-[var(--apple-hairline)] bg-[var(--apple-surface)] px-2 py-1 text-[10.5px] font-medium text-[hsl(var(--foreground))] hover:border-[var(--apple-gold-ring)] cursor-pointer"
-                      @click="router.push('/settings?section=media_library')"
+                      @click="router.push('/settings?section=media_library&sub=targets')"
                     >
                       关联 Emby / 飞牛
                     </button>
@@ -1126,7 +1177,7 @@ const allWidgetIds = computed(() => layout.order)
                 :class="step.done
                   ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
                   : 'border-[var(--apple-gold-ring)] bg-[var(--apple-gold-soft)] text-[var(--apple-gold)] hover:opacity-90'"
-                @click="router.push(step.to)"
+                @click="(step as any).openWizard ? (firstPlayWizardOpen = true) : router.push(step.to)"
               >
                 {{ step.actionLabel }}
                 <ArrowRight class="h-3 w-3" />
@@ -1405,7 +1456,7 @@ const allWidgetIds = computed(() => layout.order)
             >
               <Film class="h-7 w-7 text-[hsl(var(--muted-foreground)/0.55)]" />
               <div class="text-xs font-medium text-[hsl(var(--foreground))]">
-                {{ hotError ? '豆瓣榜单拉取超时或受限' : '当前分类暂无推荐片单' }}
+                {{ hotFailed ? hotFailMessage : '当前分类暂无推荐片单' }}
               </div>
               <p class="max-w-sm text-[11px] text-[hsl(var(--muted-foreground))]">
                 若服务器在海外或网络受限，可重试或直接前往「影视发现」切换 TMDB 榜单。
@@ -1656,13 +1707,13 @@ const allWidgetIds = computed(() => layout.order)
     <!-- ===== Bottom-Right Floating Customize Homepage FAB + Upward 99% Opaque Popover ===== -->
     <div
       ref="fabAnchorRef"
-      class="fixed right-4 bottom-20 flex flex-col items-end md:right-6 md:bottom-6"
+      class="fixed right-4 bottom-[calc(84px+env(safe-area-inset-bottom,0px))] flex flex-col items-end md:right-6 md:bottom-6"
       :class="customizerOpen ? 'z-[60]' : 'z-30 md:z-50'"
     >
       <Transition name="fab-pop">
         <div
           v-if="customizerOpen"
-          class="mb-3 flex w-[368px] max-w-[calc(100vw-2rem)] flex-col gap-3 rounded-[24px] border border-[var(--apple-hairline)] bg-[rgba(253,252,249,0.99)] p-4 shadow-2xl dark:bg-[rgba(24,23,21,0.99)]"
+          class="mb-3 flex max-h-[calc(100dvh-10rem)] w-[368px] max-w-[calc(100vw-2rem)] flex-col gap-3 overflow-y-auto overscroll-contain rounded-[24px] border border-[var(--apple-hairline)] bg-[rgba(253,252,249,0.99)] p-4 shadow-2xl dark:bg-[rgba(24,23,21,0.99)]"
         >
           <div class="flex items-start justify-between gap-2">
             <div>
@@ -1838,6 +1889,7 @@ const allWidgetIds = computed(() => layout.order)
     </div>
 
     <DramaTaskLauncher :launcher="launcher" />
+    <FirstPlayWizardModal v-model:open="firstPlayWizardOpen" />
   </div>
 </template>
 
@@ -1895,7 +1947,6 @@ const allWidgetIds = computed(() => layout.order)
 }
 
 .home-widget {
-  will-change: transform;
   contain: layout style;
 }
 .home-widget--edit {
@@ -1904,6 +1955,7 @@ const allWidgetIds = computed(() => layout.order)
   border-radius: 26px;
 }
 .home-widget--pressing {
+  will-change: transform;
   transform: scale(0.992);
   transition: transform 0.15s ease;
   outline: 2px solid var(--apple-gold-ring) !important;
@@ -1911,6 +1963,7 @@ const allWidgetIds = computed(() => layout.order)
   border-radius: 26px;
 }
 .home-widget--dragging {
+  will-change: transform;
   outline: 2px solid var(--apple-gold) !important;
   outline-offset: 5px;
   border-radius: 26px;

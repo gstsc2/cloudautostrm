@@ -79,6 +79,8 @@ class LocalMonitorWatchManager:
         self._debounce_seconds = max(0.05, float(debounce_seconds))
         self._dispatch_fn = dispatch_fn
         self._lock = threading.Lock()
+        # 只串行管理监听器。事件回调只取 _lock，绝不等待监听器的内部锁。
+        self._lifecycle = threading.Lock()
         self._observer: Any = None
         self._entries: dict[int, _SourceWatchEntry] = {}
         self._dirty_dirs: dict[int, set[str]] = {}
@@ -143,10 +145,11 @@ class LocalMonitorWatchManager:
     def _record_event_path(self, source_id: int, path: str, *, is_directory: bool = False) -> bool:
         with self._lock:
             entry = self._entries.get(int(source_id))
-            if entry is None:
-                return False
-            rel_dir = self._should_accept_path(entry, path, is_directory=is_directory)
-            if rel_dir is None:
+        if entry is None:
+            return False
+        rel_dir = self._should_accept_path(entry, path, is_directory=is_directory)
+        with self._lock:
+            if rel_dir is None or self._entries.get(int(source_id)) is not entry:
                 return False
             bucket = self._dirty_dirs.setdefault(int(source_id), set())
             bucket.add(rel_dir)
@@ -161,6 +164,9 @@ class LocalMonitorWatchManager:
 
     def _flush_source(self, source_id: int) -> None:
         with self._lock:
+            timer = self._timers.get(source_id)
+            if isinstance(threading.current_thread(), threading.Timer) and timer is not threading.current_thread():
+                return
             self._timers.pop(int(source_id), None)
             dirty = self._dirty_dirs.pop(int(source_id), set())
             if not dirty:
@@ -209,9 +215,33 @@ class LocalMonitorWatchManager:
         obs = Observer()
         obs.daemon = True
         obs.start()
-        self._observer = obs
-        self._started = True
+        with self._lock:
+            self._observer = obs
+            self._started = True
         return obs
+
+    def _remove_watch(self, sid: int) -> None:
+        with self._lock:
+            old = self._entries.pop(sid, None)
+            timer = self._timers.pop(sid, None)
+            self._dirty_dirs.pop(sid, None)
+        if timer is not None:
+            timer.cancel()
+        if old and old.watch_handle is not None and self._observer is not None:
+            try:
+                self._observer.unschedule(old.watch_handle)
+            except Exception as exc:
+                logger.debug("取消本地监听失败 source_id=%s: %s", sid, exc)
+
+    def _add_watch(self, obs, entry: _SourceWatchEntry) -> None:
+        sid = entry.source_id
+        with self._lock:
+            self._entries[sid] = entry
+        try:
+            entry.watch_handle = obs.schedule(self._make_handler(sid), entry.root_path, recursive=entry.recursive)
+        except Exception:
+            self._remove_watch(sid)
+            raise
 
     def register_local_path_for_test(
         self,
@@ -223,16 +253,11 @@ class LocalMonitorWatchManager:
         exclude_keywords: tuple[str, ...] = (),
     ) -> bool:
         """供单测直接注册临时本地目录（不依赖数据库）。"""
-        with self._lock:
+        with self._lifecycle:
             obs = self._ensure_observer_started()
             if obs is None or not os.path.isdir(root_path):
                 return False
-            old = self._entries.pop(int(source_id), None)
-            if old is not None and old.watch_handle is not None:
-                try:
-                    obs.unschedule(old.watch_handle)
-                except Exception as exc:
-                    logger.debug("unschedule old test watch ignored: %s", exc)
+            self._remove_watch(int(source_id))
             entry = _SourceWatchEntry(
                 source_id=int(source_id),
                 root_path=root_path,
@@ -240,103 +265,87 @@ class LocalMonitorWatchManager:
                 exts=exts or normalize_exts(None),
                 exclude_keywords=exclude_keywords,
             )
-            entry.watch_handle = obs.schedule(self._make_handler(int(source_id)), entry.root_path, recursive=entry.recursive)
-            self._entries[int(source_id)] = entry
+            self._add_watch(obs, entry)
             return True
 
     def sync_watches(self) -> int:
         """按数据库当前启用的 local 监控源热同步 watchdog 监听列表。"""
-        if not is_watchdog_available():
-            return 0
-        desired: dict[int, _SourceWatchEntry] = {}
-        try:
-            with SessionLocal() as db:
-                rows = db.scalars(
-                    select(MonitorSource).where(
-                        MonitorSource.enabled.is_(True),
-                        MonitorSource.source_type == "local",
-                    )
-                ).all()
-                for row in rows:
-                    resolved = resolve_monitor_strategy(
-                        source_type=row.source_type,
-                        drive_type="local",
-                        requested_mode=getattr(row, "monitor_mode", "auto"),
-                        dir_path=row.dir_path,
-                    )
-                    if resolved.strategy != "local_watch":
-                        continue
-                    root_path = str(row.dir_path or "").strip()
-                    if not root_path or not os.path.isdir(root_path):
-                        continue
-                    # v2.50.0 (M-01): 复验 MONITOR_LOCAL_ALLOWED_ROOTS 白名单，拒绝 DB 篡改后的越权目录监听
-                    try:
-                        from app.core.net_safety import validate_local_organize_path
+        with self._lifecycle:
+            return self._sync_watches()
 
-                        validate_local_organize_path(root_path, field_name="dir_path")
-                    except Exception as path_exc:
-                        logger.warning("本地监控源路径未通过白名单校验，跳过监听 source_id=%s path=%s err=%s", row.id, root_path, path_exc)
-                        continue
-                    desired[int(row.id)] = _SourceWatchEntry(
-                        source_id=int(row.id),
-                        root_path=root_path,
-                        recursive=bool(row.recursive),
-                        exts=normalize_exts(row.video_exts),
-                        exclude_keywords=normalize_keywords(row.exclude_keywords),
-                    )
+    def _desired_watches(self) -> dict[int, _SourceWatchEntry]:
+        desired: dict[int, _SourceWatchEntry] = {}
+        with SessionLocal() as db:
+            rows = db.scalars(
+                select(MonitorSource).where(
+                    MonitorSource.enabled.is_(True),
+                    MonitorSource.poll_seconds > 0,
+                    MonitorSource.source_type == "local",
+                )
+            ).all()
+            for row in rows:
+                resolved = resolve_monitor_strategy(
+                    source_type=row.source_type,
+                    drive_type="local",
+                    requested_mode=getattr(row, "monitor_mode", "auto"),
+                    dir_path=row.dir_path,
+                )
+                if resolved.strategy != "local_watch":
+                    continue
+                root_path = str(row.dir_path or "").strip()
+                if not root_path or not os.path.isdir(root_path):
+                    continue
+                # v2.50.0 (M-01): 复验 MONITOR_LOCAL_ALLOWED_ROOTS 白名单，拒绝 DB 篡改后的越权目录监听
+                try:
+                    from app.core.net_safety import validate_local_organize_path
+                    validate_local_organize_path(root_path, field_name="dir_path")
+                except Exception as path_exc:
+                    logger.warning("本地监控源路径未通过白名单校验，跳过监听 source_id=%s path=%s err=%s", row.id, root_path, path_exc)
+                    continue
+                desired[int(row.id)] = _SourceWatchEntry(
+                    source_id=int(row.id),
+                    root_path=root_path,
+                    recursive=bool(row.recursive),
+                    exts=normalize_exts(row.video_exts),
+                    exclude_keywords=normalize_keywords(row.exclude_keywords),
+                )
+        return desired
+
+    def _sync_watches(self) -> int:
+        if not is_watchdog_available() and not self._entries:
+            return 0
+        try:
+            desired = self._desired_watches()
         except Exception as exc:
             logger.debug("sync local monitor watches db query failed: %s", exc)
             return len(self._entries)
 
-        with self._lock:
-            if not desired:
-                for sid, old in list(self._entries.items()):
-                    if self._observer is not None and old.watch_handle is not None:
-                        try:
-                            self._observer.unschedule(old.watch_handle)
-                        except Exception as exc:
-                            logger.debug("unschedule local watch source_id=%s ignored: %s", sid, exc)
-                    self._entries.pop(sid, None)
-                    t_old = self._timers.pop(sid, None)
-                    if t_old is not None:
-                        t_old.cancel()
-                    self._dirty_dirs.pop(sid, None)
-                return 0
-
-            obs = self._ensure_observer_started()
-            if obs is None:
-                return 0
-
-            # 移除失效或路径/递归设置变化的监听，同时取消其挂起防抖 timer（M-16）
-            for sid, old in list(self._entries.items()):
-                nxt = desired.get(sid)
-                if nxt is None or old.root_path != nxt.root_path or old.recursive != nxt.recursive:
-                    if old.watch_handle is not None:
-                        try:
-                            obs.unschedule(old.watch_handle)
-                        except Exception as exc:
-                            logger.debug("unschedule changed local watch source_id=%s ignored: %s", sid, exc)
-                    self._entries.pop(sid, None)
-                    t_old = self._timers.pop(sid, None)
-                    if t_old is not None:
-                        t_old.cancel()
-                    self._dirty_dirs.pop(sid, None)
-                else:
+        obs = self._ensure_observer_started() if desired else None
+        for sid, old in list(self._entries.items()):
+            nxt = desired.get(sid)
+            if nxt is None or old.root_path != nxt.root_path or old.recursive != nxt.recursive:
+                self._remove_watch(sid)
+            else:
+                with self._lock:
                     old.exts = nxt.exts
                     old.exclude_keywords = nxt.exclude_keywords
 
+        if obs is not None:
             for sid, entry in desired.items():
                 if sid in self._entries:
                     continue
                 try:
-                    entry.watch_handle = obs.schedule(self._make_handler(sid), entry.root_path, recursive=entry.recursive)
-                    self._entries[sid] = entry
+                    self._add_watch(obs, entry)
                     logger.info("已启动本地实时监控监听 source_id=%s path=%s recursive=%s", sid, entry.root_path, entry.recursive)
                 except Exception as exc:
                     logger.warning("本地监控源 watchdog 注册失败（将由周期轮询兜底）source_id=%s path=%s err=%s", sid, entry.root_path, exc)
-            return len(self._entries)
+        return len(self._entries)
 
     def stop(self, *, shutdown_executor: bool = False) -> None:
+        with self._lifecycle:
+            self._stop(shutdown_executor)
+
+    def _stop(self, shutdown_executor: bool) -> None:
         with self._lock:
             for timer in self._timers.values():
                 timer.cancel()

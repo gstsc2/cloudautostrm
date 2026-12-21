@@ -3,15 +3,18 @@ import { ref, watch, computed, reactive } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import BaseModal from '@/components/ui/BaseModal.vue'
-import { Folder, FolderOpen, Loader2, ArrowUp, RefreshCw, FileText } from 'lucide-vue-next'
+import { Folder, FolderOpen, Loader2, ArrowUp, RefreshCw, FileText, X } from 'lucide-vue-next'
 import { useToast } from '@/composables/useToast'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useCreateSyncTaskMutation, useUpdateSyncTaskMutation } from '@/hooks/mutations/sync'
 import { useDriveAccountsQuery } from '@/hooks/queries/extensions'
 import { useTasksQuery } from '@/hooks/queries/tasks'
 import { browseDriveAccountFiles, browseLocalSync } from '@/api/syncTasks'
 import { browseOpenList } from '@/api/openlist'
-import type { SyncTaskItem } from '@/types/syncTasks'
+import type { DriveAccountItem } from '@/types/extensions'
+import type { SyncEndpointType, SyncTaskItem } from '@/types/syncTasks'
 import { extractErrorMessage } from '@/lib/driveAuth'
+import { driveTypeLabel } from '@/utils/driveType'
 
 interface Props {
   open: boolean
@@ -30,6 +33,7 @@ const emit = defineEmits<{
 }>()
 
 const { toast } = useToast()
+const { confirm } = useConfirmDialog()
 const createMutation = useCreateSyncTaskMutation()
 const updateMutation = useUpdateSyncTaskMutation()
 const { data: accountsData } = useDriveAccountsQuery()
@@ -44,16 +48,23 @@ const availableAccounts = computed(() =>
     .sort((a, b) => (a.is_default ? -1 : b.is_default ? 1 : a.name.localeCompare(b.name))),
 )
 
+function sourceRestriction(account: DriveAccountItem) {
+  const role = String(account.account_role ?? '')
+  if (role === 'sub_player' || role === 'playback_only') return '此账号仅用于播放，不能作为同步源，请改选其他账号'
+  if (role === 'cas_backup') return '此账号仅用于备份，不能作为同步源，请改选其他账号'
+  return ''
+}
+
 const isEditing = computed(() => !!props.editTask)
 const title = computed(() => (isEditing.value ? '编辑同步任务' : '新建同步任务'))
 
 // Form state (default to out-of-the-box netdisk -> netdisk)
 const name = ref('')
 const enabled = ref(true)
-const sourceType = ref<'local' | 'netdisk' | 'openlist'>('netdisk')
+const sourceType = ref<SyncEndpointType>('netdisk')
 const sourceAccountId = ref<number | null>(null)
 const sourcePath = ref('/')
-const targetType = ref<'local' | 'netdisk' | 'openlist'>('netdisk')
+const targetType = ref<SyncEndpointType | ''>('netdisk')
 const targetAccountId = ref<number | null>(null)
 const targetPath = ref('/')
 const mode = ref<'one_way' | 'two_way'>('one_way')
@@ -68,6 +79,30 @@ const concurrency = ref(4)
 const requestIntervalSeconds = ref(0)
 const openlistCopyBatchSize = ref(200)
 const dramaTaskUids = ref<string[]>([])
+const form = reactive({
+  name, enabled, sourceType, sourceAccountId, sourcePath, targetType, targetAccountId, targetPath,
+  mode, overwrite, deleteExtras, forceRefresh, autoWash, deleteSourceAfterSync, fakeExt, forceWashMd5,
+  concurrency, requestIntervalSeconds, openlistCopyBatchSize, dramaTaskUids,
+})
+const initialForm = ref('')
+const isDirty = computed(() => props.open && JSON.stringify(form) !== initialForm.value)
+const isNativeSync = computed(() => sourceType.value === 'netdisk' && targetType.value === 'netdisk')
+const sourceRestrictionText = computed(() => {
+  if (sourceType.value !== 'netdisk') return ''
+  const account = accountsData.value?.find(a => a.id === sourceAccountId.value)
+  return account ? sourceRestriction(account) : ''
+})
+
+function ensureSupportedMode() {
+  if (isNativeSync.value && mode.value === 'two_way') {
+    mode.value = 'one_way'
+    // 切换模式时不要自动启用只在单向同步时生效的删除操作。
+    deleteExtras.value = false
+    deleteSourceAfterSync.value = false
+  }
+}
+watch([isNativeSync, mode], ensureSupportedMode)
+
 const dramaTasksLoaded = computed(() => dramaTasks.value !== undefined)
 const validDramaUidSet = computed(() => new Set((dramaTasks.value ?? []).map((dt) => String(dt.task_uid || '').trim()).filter(Boolean)))
 const orphanDramaUids = computed(() =>
@@ -93,14 +128,14 @@ function isNativeWriteSupported(driveType: string): boolean {
   return (NATIVE_SYNC_DST_DRIVES as readonly string[]).includes(driveType)
 }
 
-function isTargetTypeUnsupported(t: 'local' | 'netdisk' | 'openlist'): boolean {
+function isTargetTypeUnsupported(t: SyncEndpointType): boolean {
   const s = sourceType.value
   if (s === 'netdisk' && t !== 'netdisk') return true
   if (s !== 'netdisk' && t === 'netdisk') return true
   return false
 }
 
-function targetTypeOptionLabel(t: 'local' | 'netdisk' | 'openlist'): string {
+function targetTypeOptionLabel(t: SyncEndpointType): string {
   const s = sourceType.value
   if (t === 'local') {
     return s === 'netdisk' ? '本地路径（原生网盘不支持直连本地，请改用 OpenList）' : '本地路径'
@@ -113,9 +148,38 @@ function targetTypeOptionLabel(t: 'local' | 'netdisk' | 'openlist'): string {
   return s === 'netdisk' ? 'OpenList（不支持与原生网盘混搭，请将源端也改为 OpenList）' : 'OpenList'
 }
 
+function directoryKey(path: string, local: boolean) {
+  const normalized = path.trim().replaceAll('\\', '/')
+  if (!normalized) return ''
+  const windows = local && /^(?:[a-z]:\/|\/\/[^/])/i.test(normalized)
+  const parts: string[] = []
+  for (const part of normalized.split('/')) {
+    if (!part || part === '.') continue
+    if (part === '..') parts.pop()
+    else parts.push(part)
+  }
+  // 末尾保留分隔符，避免把 /a 和 /ab 误判为上下级目录。
+  const key = parts.length ? `/${parts.join('/')}/` : '/'
+  return !local || windows ? key.toLowerCase() : key
+}
+
 const comboWarning = computed<{ level: 'warn' | 'info'; text: string; showOpenListAction?: boolean } | null>(() => {
   const s = sourceType.value
   const t = targetType.value
+  const sameAccount = isNativeSync.value && !!sourceAccountId.value && sourceAccountId.value === targetAccountId.value
+  if (sameAccount || (s === t && (s === 'local' || s === 'openlist'))) {
+    const src = directoryKey(sourcePath.value, s === 'local')
+    const dst = directoryKey(targetPath.value, s === 'local')
+    if (src && dst && (src.startsWith(dst) || dst.startsWith(src))) {
+      return {
+        level: 'warn',
+        text: sameAccount
+          ? '同一网盘账号下，源目录与目标目录不能相同或互相包含，以免反复复制文件'
+          : '源目录与目标目录不能相同或互相包含，请修改路径',
+        showOpenListAction: s === 'openlist' && !props.openlistConfigured,
+      }
+    }
+  }
   if ((s === 'netdisk' && t === 'openlist') || (s === 'openlist' && t === 'netdisk')) {
     return {
       level: 'warn',
@@ -133,7 +197,7 @@ const comboWarning = computed<{ level: 'warn' | 'info'; text: string; showOpenLi
     s === 'netdisk' &&
     t === 'netdisk' &&
     targetDriveType.value &&
-    !(NATIVE_SYNC_DST_DRIVES as readonly string[]).includes(targetDriveType.value)
+    !isNativeWriteSupported(targetDriveType.value)
   ) {
     return {
       level: 'warn',
@@ -150,6 +214,32 @@ const comboWarning = computed<{ level: 'warn' | 'info'; text: string; showOpenLi
   }
   return null
 })
+
+const combinationError = computed(() => {
+  if (sourceRestrictionText.value) return sourceRestrictionText.value
+  if (!targetType.value) return '请选择与当前源类型兼容的同步目标'
+  if (comboWarning.value?.level === 'warn') return comboWarning.value.text
+  if (sourceType.value === 'netdisk' && !availableAccounts.value.some(a => a.id === sourceAccountId.value)) {
+    return '请选择可用的源网盘账号'
+  }
+  if (targetType.value === 'netdisk' && !isNativeWriteSupported(targetDriveType.value)) {
+    return '请选择支持原生直写的目标网盘账号'
+  }
+  return ''
+})
+
+function ensureSupportedTarget() {
+  if (targetType.value && isTargetTypeUnsupported(targetType.value)) {
+    targetType.value = ''
+    targetAccountId.value = null
+    targetPath.value = '/'
+  } else if (targetType.value === 'netdisk' && targetAccountId.value != null &&
+    accountsData.value && !isNativeWriteSupported(targetDriveType.value)) {
+    targetAccountId.value = null
+    targetPath.value = '/'
+  }
+}
+watch([sourceType, sourceAccountId, targetType, targetAccountId, availableAccounts], ensureSupportedTarget)
 
 function resetForm() {
   name.value = ''
@@ -209,11 +299,26 @@ watch(
       } else {
         resetForm()
       }
+      ensureSupportedTarget()
+      ensureSupportedMode()
+      initialForm.value = JSON.stringify(form)
     }
   },
+  { immediate: true },
 )
 
-function buildPayload() {
+watch(isDirty, (dirty, _, onCleanup) => {
+  if (!dirty || typeof window === 'undefined') return
+  const beforeUnload = (event: BeforeUnloadEvent) => {
+    event.preventDefault()
+    event.returnValue = ''
+  }
+  window.addEventListener('beforeunload', beforeUnload)
+  onCleanup(() => window.removeEventListener('beforeunload', beforeUnload))
+}, { flush: 'sync' })
+
+function buildPayload(target: SyncEndpointType) {
+  ensureSupportedMode()
   return {
     name: name.value.trim(),
     enabled: enabled.value,
@@ -223,9 +328,9 @@ function buildPayload() {
       account_id: sourceType.value === 'netdisk' ? sourceAccountId.value : undefined,
     },
     target: {
-      type: targetType.value,
+      type: target,
       path: targetPath.value,
-      account_id: targetType.value === 'netdisk' ? targetAccountId.value : undefined,
+      account_id: target === 'netdisk' ? targetAccountId.value : undefined,
     },
     mode: mode.value,
     strategy: {
@@ -247,10 +352,15 @@ function buildPayload() {
 }
 
 function handleSubmit() {
-  if (!name.value.trim()) return
+  if (!targetType.value || combinationError.value) {
+    toast.error(combinationError.value)
+    return
+  }
+  if (!name.value.trim() || isPending.value) return
+  const payload = buildPayload(targetType.value)
   if (isEditing.value && props.editTask) {
     updateMutation.mutate(
-      { syncTaskId: props.editTask.id, payload: buildPayload() },
+      { syncTaskId: props.editTask.id, payload },
       {
         onSuccess: () => {
           toast.success('同步任务已更新')
@@ -262,7 +372,7 @@ function handleSubmit() {
       },
     )
   } else {
-    createMutation.mutate(buildPayload(), {
+    createMutation.mutate(payload, {
       onSuccess: () => {
         toast.success('同步任务已创建')
         resetForm()
@@ -277,9 +387,31 @@ function handleSubmit() {
 
 const isPending = computed(() => createMutation.isPending.value || updateMutation.isPending.value)
 
-function handleOverlayClick() {
+let confirmingClose = false
+async function confirmDiscard(leaving: boolean) {
+  if (confirmingClose) return false
+  confirmingClose = true
+  try {
+    return await confirm({
+      title: leaving
+        ? (isEditing.value ? '放弃未保存的同步任务修改？' : '放弃未保存的新建同步配置？')
+        : '同步任务还没保存',
+      description: leaving ? '离开后，本次填写的内容将丢失。' : '关闭后会丢失这次修改，确定关闭吗？',
+      confirmText: leaving ? '放弃并离开' : '放弃修改',
+      cancelText: '继续编辑',
+      variant: 'destructive',
+    })
+  } finally {
+    confirmingClose = false
+  }
+}
+
+async function handleClose() {
+  if (isDirty.value && !await confirmDiscard(false)) return
   emit('close')
 }
+
+defineExpose({ isDirty, confirmDiscard })
 
 function toggleDramaTask(uid: string) {
   const idx = dramaTaskUids.value.indexOf(uid)
@@ -314,6 +446,11 @@ async function openPathPicker(endpoint: 'source' | 'target') {
   const type = endpoint === 'source' ? sourceType.value : targetType.value
   const accountId = endpoint === 'source' ? sourceAccountId.value : targetAccountId.value
 
+  if (!type) return
+  if (endpoint === 'source' && sourceRestrictionText.value) {
+    toast.info(sourceRestrictionText.value)
+    return
+  }
   if (type === 'netdisk' && !accountId) {
     toast.error('请先选择网盘账号')
     return
@@ -422,7 +559,7 @@ function closePicker() {
     :subtitle="pathPicker.endpointType === 'local' ? '本地路径' : pathPicker.endpointType === 'netdisk' ? '原生网盘' : 'OpenList'"
     :icon="FolderOpen"
     width="max-w-[640px]"
-    z-class="z-[100]"
+    z-class="z-[90]"
     body-class="p-0 flex flex-col"
     @close="closePicker"
   >
@@ -513,7 +650,9 @@ function closePicker() {
     width="max-w-[700px]"
     z-class="z-[80]"
     body-class="px-4 py-3.5 space-y-4 sm:px-5 sm:py-4"
-    @close="handleOverlayClick"
+    :dirty="isDirty"
+    @blocked-close="handleClose"
+    @close="handleClose"
   >
             <!-- 基础信息 -->
             <div class="space-y-4">
@@ -543,10 +682,11 @@ function closePicker() {
                   class="flex h-10 w-full rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-3 py-2 text-sm text-[hsl(var(--foreground))]"
                 >
                   <option :value="null">请选择账号</option>
-                  <option v-for="acc in availableAccounts" :key="acc.id" :value="acc.id">
-                    {{ acc.name }} ({{ acc.drive_type }})
+                  <option v-for="acc in availableAccounts" :key="acc.id" :value="acc.id" :disabled="!!sourceRestriction(acc)">
+                    {{ acc.name }}（{{ sourceRestriction(acc) || driveTypeLabel(acc.drive_type) }}）
                   </option>
                 </select>
+                <p v-if="sourceRestrictionText" class="text-xs text-amber-700 dark:text-amber-300">{{ sourceRestrictionText }}</p>
               </div>
 
               <div class="space-y-1.5">
@@ -566,13 +706,14 @@ function closePicker() {
                   v-model="targetType"
                   class="flex h-10 w-full rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-3 py-2 text-sm text-[hsl(var(--foreground))]"
                 >
-                  <option value="local" :disabled="!isEditing && isTargetTypeUnsupported('local')">
+                  <option value="" disabled>请选择目标类型</option>
+                  <option value="local" :disabled="isTargetTypeUnsupported('local')">
                     {{ targetTypeOptionLabel('local') }}
                   </option>
-                  <option value="netdisk" :disabled="!isEditing && isTargetTypeUnsupported('netdisk')">
+                  <option value="netdisk" :disabled="isTargetTypeUnsupported('netdisk')">
                     {{ targetTypeOptionLabel('netdisk') }}
                   </option>
-                  <option value="openlist" :disabled="!isEditing && isTargetTypeUnsupported('openlist')">
+                  <option value="openlist" :disabled="isTargetTypeUnsupported('openlist')">
                     {{ targetTypeOptionLabel('openlist') }}
                   </option>
                 </select>
@@ -589,7 +730,7 @@ function closePicker() {
                     v-for="acc in availableAccounts"
                     :key="acc.id"
                     :value="acc.id"
-                    :disabled="!isEditing && !isNativeWriteSupported(acc.drive_type)"
+                    :disabled="!isNativeWriteSupported(acc.drive_type)"
                   >
                     {{ acc.name }} ({{ acc.drive_type }}){{ isNativeWriteSupported(acc.drive_type) ? '' : ' — 仅支持作源盘，直写请改用 OpenList' }}
                   </option>
@@ -619,8 +760,8 @@ function closePicker() {
               <div class="space-y-1.5">
                 <label class="text-sm font-medium text-[hsl(var(--foreground))]">目标路径</label>
                 <div class="flex gap-2">
-                  <Input v-model="targetPath" placeholder="输入目标路径" class="flex-1" />
-                  <Button variant="outline" size="sm" @click="openPathPicker('target')">
+                  <Input v-model="targetPath" :disabled="!targetType" placeholder="输入目标路径" class="flex-1" />
+                  <Button variant="outline" size="sm" :disabled="!targetType" @click="openPathPicker('target')">
                     <FolderOpen class="h-4 w-4 mr-1" />
                     浏览
                   </Button>
@@ -634,8 +775,9 @@ function closePicker() {
                   class="flex h-10 w-full rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-3 py-2 text-sm text-[hsl(var(--foreground))]"
                 >
                   <option value="one_way">单向同步</option>
-                  <option value="two_way">双向同步</option>
+                  <option value="two_way" :disabled="isNativeSync">双向同步</option>
                 </select>
+                <p v-if="isNativeSync" class="text-xs text-[hsl(var(--muted-foreground))]">网盘原生同步仅支持单向模式</p>
               </div>
             </div>
 
@@ -777,12 +919,12 @@ function closePicker() {
             </div>
 
     <template #footer>
-      <Button variant="outline" size="sm" class="modal-btn rounded-xl" @click="emit('close')">取消</Button>
+      <Button variant="outline" size="sm" class="modal-btn rounded-xl" @click="handleClose">取消</Button>
       <Button
         variant="default"
         size="sm"
         class="rounded-xl"
-        :disabled="!name.trim() || isPending"
+        :disabled="!name.trim() || !!combinationError || isPending"
         @click="handleSubmit"
       >
         {{ isPending ? '保存中...' : isEditing ? '保存修改' : '创建任务' }}

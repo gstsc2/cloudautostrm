@@ -13,7 +13,7 @@ import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
       :icon="HardDrive"
     />
     <div class="px-4 py-6 sm:px-6">
-      <div class="mx-auto max-w-7xl">
+      <div class="mx-auto max-w-[1680px]">
         <PageFrame>
           <DriveAccountsSection />
         </PageFrame>

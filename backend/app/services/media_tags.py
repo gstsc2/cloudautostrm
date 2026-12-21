@@ -335,12 +335,22 @@ def merge_media_tags(guessit_tags: dict[str, Any] | None, file_name: str) -> dic
     return merged
 
 
+def template_tmdb_id(tmdb_id: int | str | None) -> str:
+    return str(int(tmdb_id)) if tmdb_id and str(tmdb_id).isdigit() and int(tmdb_id) > 0 else ""
+
+
+def escape_tmdb_id_wrapper(template: str) -> str:
+    """让 format_map 把 {tmdbid-{tmdb_id}} 的外层花括号当作字面量。"""
+    return re.sub(r"(?<!\{)\{(tmdbid[=-]\{tmdb_id\})\}", r"{{\1}}", template, flags=re.I)
+
+
 def clean_rendered_filename(name: str, *, ext: str = "") -> str:
     """清理模板渲染后的多余分隔符、空括号与连续点号，保留扩展名。"""
     s = str(name or "").strip()
     if not s:
         return ""
     s = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", s)
+    s = re.sub(r"\[tmdbid[=-]\]|\{tmdbid[=-]\}", "", s, flags=re.I)
     s = re.sub(r"[\(（]\s*[\)）]|\[\s*\]", "", s)
     s = re.sub(r"\.+\s*-\s+", " - ", s)
     s = re.sub(r"\s*\.\s*", ".", s)

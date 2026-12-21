@@ -1191,58 +1191,21 @@
     color: hsl(var(--foreground));
   }
 
-  /* --- Floating modal / dialog surface (unified with ManualOrganize glass modal) --- */
-  .modal-surface {
-    border-radius: 1.5rem;
-    border: 1px solid rgba(15, 23, 42, 0.1);
-    background: rgba(255, 255, 255, 0.96);
-    backdrop-filter: blur(18px) saturate(1.4);
-    -webkit-backdrop-filter: blur(18px) saturate(1.4);
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.95),
-      0 24px 60px -12px rgba(15, 23, 42, 0.22),
-      0 4px 16px -4px rgba(15, 23, 42, 0.08);
+  .mp-card {
+    border-radius: 1.15rem;
+    border: 1px solid hsl(var(--border) / 0.88);
+    background: hsl(var(--card));
+    box-shadow: var(--mp-card-shadow);
   }
-
-  @media (min-width: 640px) {
-    .modal-surface {
-      border-radius: 1.75rem;
-    }
-  }
-
-  .dark .modal-surface {
-    border-color: rgba(255, 255, 255, 0.12);
-    background: rgba(20, 22, 26, 0.95);
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.08),
-      0 28px 80px -12px rgba(0, 0, 0, 0.68);
+  .dark .mp-card {
+    border-color: hsl(var(--border));
+    background: hsl(var(--card));
   }
 
   .modal-bar {
     background: hsl(var(--muted) / 0.35);
     backdrop-filter: blur(16px) saturate(1.4);
     -webkit-backdrop-filter: blur(16px) saturate(1.4);
-  }
-
-  /* Global modal fade + subtle surface pop transition */
-  .fade-enter-active,
-  .fade-leave-active {
-    transition: opacity 0.18s cubic-bezier(0.22, 1, 0.36, 1);
-  }
-  .fade-enter-active .modal-surface,
-  .fade-leave-active .modal-surface {
-    transition:
-      transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
-      opacity 0.18s cubic-bezier(0.22, 1, 0.36, 1);
-  }
-  .fade-enter-from,
-  .fade-leave-to {
-    opacity: 0;
-  }
-  .fade-enter-from .modal-surface,
-  .fade-leave-to .modal-surface {
-    opacity: 0;
-    transform: translateY(8px) scale(0.985);
   }
 
   /* ===== Mobile Glassmorphism Primitives (41%/54% translucent glass + 22px blur + 1px rim + top specular) ===== */
@@ -1316,24 +1279,25 @@
   }
 }
 
+@layer components {
 /* ===== 全站统一功能页主工作舱（方案 1 · 纯净纸面主工作舱 + 镜面高光与指针柔光特效） =====
    常驻全局样式表，确保 /login、/setup 等懒加载入口页首屏即可命中，不依赖 PageFrame.vue 异步分包 CSS。 */
 .page-workspace-frame {
   position: relative;
   border-radius: 24px;
-  background: rgba(255, 255, 255, 0.96);
-  border: 1px solid rgba(15, 23, 42, 0.095);
+  background: rgba(253, 252, 248, 0.96);
+  border: 1px solid hsl(var(--border) / 0.85);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.96),
-    0 20px 44px -30px rgba(15, 23, 42, 0.16),
-    0 1px 3px rgba(15, 23, 42, 0.035);
+    0 20px 44px -30px rgba(42, 34, 20, 0.14),
+    0 1px 3px rgba(42, 34, 20, 0.035);
   transition:
     border-color 0.24s ease,
     box-shadow 0.24s ease;
 }
 
 .page-workspace-frame:hover {
-  border-color: rgba(15, 23, 42, 0.13);
+  border-color: hsl(var(--border));
 }
 
 /* 顶部细腻镜面高光丝线 */
@@ -1366,7 +1330,7 @@
   background: radial-gradient(
     360px circle at var(--pf-mx, -200px) var(--pf-my, -200px),
     rgba(182, 134, 52, 0.44),
-    rgba(59, 130, 246, 0.14) 38%,
+    rgba(229, 184, 105, 0.16) 38%,
     transparent 72%
   );
   -webkit-mask:
@@ -1385,30 +1349,31 @@
 
 /* 主工作舱内二级卡片降噪协调：减少重复厚重阴影，让主舱成为清晰第一视觉边界 */
 .page-workspace-frame .glass-tile {
-  background: #f8fafc;
-  border-color: rgba(15, 23, 42, 0.075);
+  background: hsl(40 18% 96%);
+  border-color: hsl(var(--border) / 0.78);
   box-shadow: none;
   transition: border-color 0.18s ease, transform 0.18s ease, background-color 0.18s ease;
 }
 .page-workspace-frame .glass-tile:hover {
   background: #ffffff;
-  border-color: rgba(15, 23, 42, 0.14);
+  border-color: hsl(var(--border));
   transform: translateY(-1px);
 }
 
 .page-workspace-frame .mp-card,
-.page-workspace-frame .glass-card {
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+.page-workspace-frame .glass-card,
+.page-workspace-frame .glass-panel {
+  box-shadow: 0 1px 2px rgba(42, 34, 20, 0.03);
 }
 
-/* 暗色主题：深曜石精工纸面主工作舱 + 香槟金流光边框 */
+/* 暗色主题：暖曜石精工纸面主工作舱 + 香槟金流光边框 */
 html.dark .page-workspace-frame {
-  background: rgba(19, 21, 27, 0.94);
-  border-color: rgba(255, 255, 255, 0.1);
+  background: rgba(20, 19, 17, 0.94);
+  border-color: rgba(255, 245, 224, 0.1);
   box-shadow:
     inset 0 1px 0 rgba(255, 245, 224, 0.08),
     0 24px 56px -26px rgba(0, 0, 0, 0.78),
-    0 0 0 1px rgba(255, 255, 255, 0.03);
+    0 0 0 1px rgba(255, 245, 224, 0.03);
 }
 
 html.dark .page-workspace-frame:hover {
@@ -1430,7 +1395,7 @@ html.dark .page-workspace-frame__sheen {
   background: radial-gradient(
     380px circle at var(--pf-mx, -200px) var(--pf-my, -200px),
     rgba(230, 191, 115, 0.52),
-    rgba(148, 163, 184, 0.16) 42%,
+    rgba(255, 245, 224, 0.12) 42%,
     transparent 72%
   );
 }
@@ -1474,13 +1439,13 @@ html.dark .page-workspace-frame .glass-tile:hover {
 
 /* 清透遮罩：浅色极轻冷灰零模糊，背后列表清晰可见；暗色柔和深幕 */
 .modal-backdrop {
-  background: rgba(15, 23, 42, 0.14);
+  background: rgba(28, 24, 18, 0.16);
 }
 html.dark .modal-backdrop {
-  background: rgba(0, 0, 0, 0.36);
+  background: rgba(0, 0, 0, 0.42);
 }
 
-/* 顶部细腻镜面高光线 + 与 ManualOrganizeDrawer 1:1 材质对齐
+/* 顶部细腻镜面高光线 + 暖石白/暖黑曜石材质统一
  * 注意：禁止在非 @layer 的 .modal-surface 上直接写 position: relative，
  * 否则会覆盖 Tailwind @layer utilities 的 .fixed，导致 AlertDialogContent 等弹窗掉到页面最底部！ */
 .modal-surface:not(.fixed):not(.absolute):not(.sticky) {
@@ -1488,14 +1453,14 @@ html.dark .modal-backdrop {
 }
 
 .modal-surface {
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  background: rgba(255, 255, 255, 0.96);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid hsl(var(--border) / 0.9);
+  background: rgba(253, 252, 249, 0.97);
+  backdrop-filter: blur(16px) saturate(1.3);
+  -webkit-backdrop-filter: blur(16px) saturate(1.3);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.95),
-    0 24px 60px -12px rgba(15, 23, 42, 0.22),
-    0 4px 16px -4px rgba(15, 23, 42, 0.08);
+    0 24px 60px -12px rgba(36, 28, 16, 0.2),
+    0 4px 16px -4px rgba(36, 28, 16, 0.08);
 }
 
 .modal-surface::before {
@@ -1514,60 +1479,60 @@ html.dark .modal-backdrop {
 }
 
 html.dark .modal-surface {
-  background: rgba(20, 23, 30, 0.96);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-  border-color: rgba(255, 255, 255, 0.12);
+  background: rgba(22, 21, 19, 0.96);
+  backdrop-filter: blur(18px) saturate(1.25);
+  -webkit-backdrop-filter: blur(18px) saturate(1.25);
+  border-color: rgba(255, 245, 224, 0.12);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.14),
-    0 28px 68px -12px rgba(0, 0, 0, 0.72),
-    0 0 0 1px rgba(255, 255, 255, 0.05);
+    inset 0 1px 0 rgba(255, 245, 224, 0.12),
+    0 28px 68px -12px rgba(0, 0, 0, 0.74),
+    0 0 0 1px rgba(255, 245, 224, 0.05);
 }
 
 html.dark .modal-surface::before {
   background: linear-gradient(
     90deg,
     transparent 8%,
-    rgba(255, 255, 255, 0.28) 50%,
+    rgba(255, 245, 224, 0.24) 50%,
     transparent 92%
   );
 }
 
-/* 统一弹窗顶栏 / 底栏 / 内嵌冷灰分组卡 / 边框按钮 */
+/* 统一弹窗顶栏 / 底栏 / 内嵌暖灰分组卡 / 边框按钮 */
 .modal-header {
-  background: rgba(255, 255, 255, 0.98);
-  border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(253, 252, 249, 0.98);
+  border-bottom: 1px solid hsl(var(--border) / 0.8);
 }
 html.dark .modal-header {
-  background: rgba(24, 28, 36, 0.96);
-  border-bottom-color: rgba(255, 255, 255, 0.08);
+  background: rgba(26, 24, 22, 0.96);
+  border-bottom-color: rgba(255, 245, 224, 0.08);
 }
 
 .modal-footer {
-  background: #f8fafc;
-  border-top: 1px solid rgba(15, 23, 42, 0.08);
+  background: hsl(40 18% 96%);
+  border-top: 1px solid hsl(var(--border) / 0.8);
 }
 html.dark .modal-footer {
-  background: rgba(16, 19, 25, 0.96);
-  border-top-color: rgba(255, 255, 255, 0.08);
+  background: rgba(17, 16, 15, 0.96);
+  border-top-color: rgba(255, 245, 224, 0.08);
 }
 
 .modal-inset {
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  background: #f8fafc;
+  border: 1px solid hsl(var(--border) / 0.78);
+  background: hsl(40 18% 96%);
 }
 html.dark .modal-inset {
-  border-color: rgba(255, 255, 255, 0.09);
-  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 245, 224, 0.09);
+  background: rgba(255, 245, 224, 0.04);
 }
 
 .modal-btn {
   background: #ffffff;
-  border-color: #cbd5e1;
+  border-color: hsl(var(--border));
 }
 html.dark .modal-btn {
-  background: rgba(255, 255, 255, 0.07);
-  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 245, 224, 0.07);
+  border-color: rgba(255, 245, 224, 0.14);
 }
 
 /* Ensure single-line native <select> always leaves clean room for the custom right chevron */
@@ -1575,53 +1540,43 @@ select:not([multiple]):not([size]):not(.pr-8):not(.pr-9):not(.pr-10) {
   padding-inline-end: 1.9rem;
 }
 
-/* 弹窗内部表单控件自动对齐「手动整理」纯白冷灰高对比质感，彻底消除暖灰输入盒割裂感 */
-.modal-surface
-  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]),
-.modal-surface select,
-.modal-surface textarea {
-  border: 1px solid #cbd5e1;
+/* 弹窗内部表单控件对齐暖石白/暖黑曜石统一色温（:where 零特异性，允许 Tailwind 工具类自由覆写） */
+:where(.modal-surface)
+  :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]), select, textarea) {
+  border: 1px solid hsl(var(--border));
   background-color: #ffffff;
   color: hsl(var(--foreground));
   border-radius: 0.75rem;
   transition: border-color 0.18s ease, background-color 0.18s ease, box-shadow 0.18s ease;
 }
 
-.modal-surface
-  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]):hover:not(:disabled),
-.modal-surface select:hover:not(:disabled),
-.modal-surface textarea:hover:not(:disabled) {
-  border-color: #94a3b8;
+:where(.modal-surface)
+  :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]), select, textarea):hover:not(:disabled) {
+  border-color: hsl(var(--muted-foreground) / 0.45);
 }
 
-.modal-surface
-  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]):focus,
-.modal-surface select:focus,
-.modal-surface textarea:focus {
+:where(.modal-surface)
+  :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]), select, textarea):focus-visible {
   outline: none;
-  border-color: hsl(var(--primary) / 0.75);
+  border-color: hsl(var(--ring) / 0.78);
   background-color: #ffffff;
-  box-shadow: 0 0 0 2px hsl(var(--primary) / 0.14);
+  box-shadow: 0 0 0 2px hsl(var(--ring) / 0.16);
 }
 
 html.dark
-  .modal-surface
-  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]),
-html.dark .modal-surface select,
-html.dark .modal-surface textarea {
-  border-color: rgba(255, 255, 255, 0.14);
-  background-color: rgba(12, 14, 19, 0.85);
+  :where(.modal-surface)
+  :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]), select, textarea) {
+  border-color: rgba(255, 245, 224, 0.14);
+  background-color: rgba(14, 13, 12, 0.88);
   color: hsl(var(--foreground));
 }
 
 html.dark
-  .modal-surface
-  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]):focus,
-html.dark .modal-surface select:focus,
-html.dark .modal-surface textarea:focus {
-  border-color: hsl(var(--primary) / 0.75);
-  background-color: rgba(15, 18, 25, 0.96);
-  box-shadow: 0 0 0 2px hsl(var(--primary) / 0.18);
+  :where(.modal-surface)
+  :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]), select, textarea):focus-visible {
+  border-color: hsl(var(--ring) / 0.78);
+  background-color: rgba(18, 17, 15, 0.96);
+  box-shadow: 0 0 0 2px hsl(var(--ring) / 0.2);
 }
 
 /* 弹窗内部标签与分节标题：统一紧凑清爽密度（与 ManualOrganizeDrawer 对齐） */
@@ -1634,44 +1589,49 @@ html.dark .modal-surface textarea:focus {
 
 .modal-surface .section-heading {
   padding-bottom: 0.45rem;
-  border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+  border-bottom: 1px solid hsl(var(--border) / 0.8);
   font-size: 0.8125rem;
   font-weight: 600;
   color: hsl(var(--foreground));
 }
 html.dark .modal-surface .section-heading {
-  border-bottom-color: rgba(255, 255, 255, 0.08);
+  border-bottom-color: rgba(255, 245, 224, 0.08);
 }
 
-/* 全局弹窗自然弹性展开 / 收起动效（对齐 ManualOrganizeDrawer） */
+/* 全局弹窗自然弹性展开 / 收起动效 */
 .fade-enter-active {
-  transition: opacity 0.24s ease-out;
+  transition: opacity 0.22s ease-out;
 }
 .fade-leave-active {
-  transition: opacity 0.2s ease-in;
+  transition: opacity 0.18s ease-in;
+}
+.fade-enter-from,
+.fade-leave-to {
+  opacity: 0;
 }
 .fade-enter-active .modal-surface {
   transition:
-    transform 0.32s cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 0.24s ease-out;
+    transform 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.22s ease-out;
 }
 .fade-leave-active .modal-surface {
   transition:
-    transform 0.2s cubic-bezier(0.4, 0, 1, 1),
-    opacity 0.18s ease-in;
+    transform 0.18s cubic-bezier(0.4, 0, 1, 1),
+    opacity 0.16s ease-in;
 }
 .fade-enter-from .modal-surface {
   opacity: 0;
-  transform: translateY(14px) scale(0.96);
+  transform: translateY(12px) scale(0.97);
 }
 .fade-leave-to .modal-surface {
   opacity: 0;
-  transform: translateY(10px) scale(0.97);
+  transform: translateY(8px) scale(0.98);
 }
 
 /* Dark mode native <select> option contrast on Chromium/Windows */
 html.dark select option,
 html.dark select optgroup {
-  background-color: #0f1219;
+  background-color: #171614;
   color: hsl(var(--foreground));
+}
 }

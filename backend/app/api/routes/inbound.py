@@ -12,6 +12,11 @@ Emby「Webhooks」插件配置里填：
 from __future__ import annotations
 
 import asyncio
+from email.parser import BytesParser
+import json
+import logging
+from typing import Any
+from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -22,13 +27,60 @@ from app.services.emby_webhook import handle_emby_event_scoped
 from app.services.wecom_agent import handle_wecom_callback_post, verify_wecom_callback_url
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+
+_MAX_EMBY_WEBHOOK_BYTES = 2 * 1024 * 1024
+
+
+def _parse_emby_webhook_body(raw: bytes, content_type: str) -> dict[str, Any]:
+    """兼容 Emby Webhooks 默认的 multipart/form-data (`data=<json>`)、form-urlencoded 与纯 JSON 请求体。"""
+    if not raw or len(raw) > _MAX_EMBY_WEBHOOK_BYTES:
+        return {}
+    text = raw.decode("utf-8", errors="ignore").strip()
+    if not text:
+        return {}
+    # 1) 直接 JSON
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+            return obj if isinstance(obj, dict) else {}
+        except ValueError as exc:
+            logger.debug("emby inbound json decode failed: %s", type(exc).__name__)
+    ct = str(content_type or "").lower()
+    # 2) application/x-www-form-urlencoded (data=...)
+    if "application/x-www-form-urlencoded" in ct or text.startswith("data="):
+        try:
+            qs = parse_qs(text, keep_blank_values=False)
+            data_val = (qs.get("data") or [""])[0]
+            if data_val:
+                obj = json.loads(data_val)
+                return obj if isinstance(obj, dict) else {}
+        except (ValueError, TypeError) as exc:
+            logger.debug("emby inbound form decode failed: %s", type(exc).__name__)
+    # 3) multipart/form-data (Emby Webhooks 插件默认格式，字段名 data)
+    if "multipart/form-data" in ct and "boundary=" in ct:
+        try:
+            header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
+            msg = BytesParser().parsebytes(header + raw)
+            for part in msg.walk():
+                if part.get_content_maintype() == "multipart":
+                    continue
+                if (part.get_param("name", header="content-disposition") or "").strip().lower() == "data":
+                    part_raw = part.get_payload(decode=True) or b""
+                    obj = json.loads(part_raw.decode("utf-8", errors="ignore"))
+                    return obj if isinstance(obj, dict) else {}
+        except (ValueError, TypeError) as exc:
+            logger.debug("emby inbound multipart decode failed: %s", type(exc).__name__)
+    return {}
 
 
 @router.post("/emby/{token}")
 async def emby_inbound(token: str, request: Request):
     try:
-        payload = await request.json()
-    except Exception:
+        raw = await request.body()
+        payload = _parse_emby_webhook_body(raw, request.headers.get("content-type", ""))
+    except Exception as exc:
+        logger.debug("emby inbound body read failed: %s", type(exc).__name__)
         payload = {}
     if not isinstance(payload, dict):
         payload = {"Event": "", "Item": {}}

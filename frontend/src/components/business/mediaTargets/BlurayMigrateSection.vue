@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { driveTypeLabel } from '@/utils/driveType'
 import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import {
@@ -304,7 +305,7 @@ onMounted(() => {
             class="h-9 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs"
           >
             <option :value="null">全部已启用网盘账号</option>
-            <option v-for="a in accounts" :key="a.id" :value="a.id">{{ a.name }}（{{ a.drive_type }}）</option>
+            <option v-for="a in accounts" :key="a.id" :value="a.id">{{ a.name }}（{{ driveTypeLabel(a.drive_type) }}）</option>
           </select>
         </div>
 
@@ -539,7 +540,7 @@ onMounted(() => {
           <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
             <span class="text-[hsl(var(--muted-foreground))]">{{ it.move_unit_label }}</span>
             <span v-if="!it.supports_move" class="text-amber-600 dark:text-amber-400">
-              当前网盘（{{ it.drive_type }}）暂不支持云端移动，仅预览
+              当前网盘（{{ driveTypeLabel(it.drive_type) }}）暂不支持云端移动，仅预览
             </span>
             <span v-else-if="it.conflict" class="text-amber-600 dark:text-amber-400">
               {{ it.conflict_note }}

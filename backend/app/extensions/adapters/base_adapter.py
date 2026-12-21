@@ -4,18 +4,65 @@
 定义所有网盘适配器必须实现的接口
 """
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from http.cookiejar import DefaultCookiePolicy
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import hashlib
 import logging
 import math
+import os
 import random
 import re
 import threading
 import time
 
+from . import adapter_pagination as pagination
+from .listing_page import ListingPage, page_request
+from .preview_budget import count_detail_request
+
 
 logger = logging.getLogger(__name__)
+_proxy_notice_lock = threading.Lock()
+_proxy_notice_logged = False
+
+
+_ROTATING_COOKIE_KEYS = ("__puus", "__pus")
+
+
+class _SessionCookiePolicy(DefaultCookiePolicy):
+    def set_ok(self, cookie, request):
+        # requests stores Set-Cookie in the shared session before returning the response.
+        # Rotating credentials travel in the explicit request header, subject to the CAS below.
+        return cookie.name not in _ROTATING_COOKIE_KEYS and super().set_ok(cookie, request)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _CookieRequest:
+    name: str
+    generation: tuple[int | None, int | None] | None
+    revision: int
+    cookie: str
+    persisted_cookie: str
+    refresh_token: str
+    access_token: str
+
+
+def configure_drive_proxy(session: Any, proxies: dict[str, str] | None) -> None:
+    """Keep signing and playback on the same egress. Respect direct-only sessions."""
+    global _proxy_notice_logged
+    if proxies:
+        session.trust_env = False
+        session.proxies = proxies
+        return
+    if os.getenv("DRIVE_INHERIT_ENV_PROXY", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return
+    session.trust_env = False
+    if not _proxy_notice_logged and any(os.getenv(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")):
+        with _proxy_notice_lock:
+            if not _proxy_notice_logged:
+                logger.info("检测到环境代理，网盘默认直连。可单独设置账号代理或启用 DRIVE_INHERIT_ENV_PROXY=1")
+                _proxy_notice_logged = True
 
 # v2.37.1: 按网盘驱动默认安全请求间隔（秒）——覆盖基类过激的 0.05-0.10s，防高频风控/封号
 _DEFAULT_DRIVE_RATE_LIMITS: dict[str, tuple[float, float]] = {
@@ -163,62 +210,67 @@ def _lookup_dotted_key(obj: dict[str, Any], dotted_key: str) -> tuple[bool, Any]
     return True, cur
 
 
-def safe_json_dict(
-    resp: Any,
-    *,
-    required_keys: Sequence[str] = (),
-    context: str = "",
-) -> dict[str, Any]:
-    """API-4: 统一 JSON 字典解析与结构护栏（拦 HTML 风控页、data: null、缺核心键，禁伪造 code=0）。"""
-    label = f"[{context}] " if context else ""
+def safe_parse_json(resp: Any, drive_label: str = "") -> dict[str, Any]:
+    """只返回对象，错误中不带上游正文、请求地址或凭据。"""
+    label = f"[{drive_label}] " if drive_label else ""
     status_code = getattr(resp, "status_code", None)
     if isinstance(resp, dict):
         data = resp
     else:
         headers = getattr(resp, "headers", None) or {}
         ctype = str(headers.get("Content-Type") or headers.get("content-type") or "").lower()
-        raw_text = ""
-        try:
-            raw_text = str(getattr(resp, "text", "") or "")
-        except Exception as exc:
-            logger.debug("%sread response.text skipped: %s", label, exc)
+        raw_text = str(getattr(resp, "text", "") or "")
         stripped = raw_text.lstrip("\ufeff \t\r\n")
-        stripped_lower = stripped.lower()
-        if (stripped_lower and stripped_lower.startswith(_HTML_RISK_PREFIXES)) or (
+        if stripped[:16].lower().startswith(_HTML_RISK_PREFIXES) or (
             "text/html" in ctype and not stripped.startswith("{")
         ):
             raise AdapterProtocolError(
-                f"{label}上游返回 HTML/XML 非 JSON 响应（可能触发风控或会话失效，HTTP {status_code or 0}）",
+                f"{label}网盘返回了网页，可能需要重新登录或稍后重试（HTTP {status_code or 0}）",
                 reason="html_risk_page",
                 code=int(status_code or 502),
                 protocol_drift=False,
                 status_code=status_code,
             )
         try:
+            if not stripped and getattr(resp, "content", None) == b"":
+                raise ValueError("empty response")
             if raw_text.startswith("\ufeff"):
                 import json as _json
 
                 data = _json.loads(stripped)
             else:
                 data = resp.json()
-        except Exception as exc:
-            snippet = raw_text[:200].replace("\r", " ").replace("\n", " ") or "(empty)"
+        except ValueError:
+            detail = "返回内容为空" if not stripped else "返回内容无法解析"
             raise AdapterProtocolError(
-                f"{label}响应 JSON 解析失败 (HTTP {status_code or 0}): {snippet}",
+                f"{label}网盘{detail}，请稍后重试（HTTP {status_code or 0}）",
                 reason="invalid_json",
                 code=int(status_code or 500),
                 protocol_drift=False,
                 status_code=status_code,
-            ) from exc
+            ) from None
 
     if not isinstance(data, dict):
         raise AdapterProtocolError(
-            f"{label}响应顶层结构异常，期望 dict 实际为 {type(data).__name__}",
+            f"{label}网盘返回格式异常（HTTP {status_code or 0}）",
             reason="non_dict_json",
             code=1,
             protocol_drift=True,
             status_code=status_code,
         )
+    return data
+
+
+def safe_json_dict(
+    resp: Any,
+    *,
+    required_keys: Sequence[str] = (),
+    context: str = "",
+) -> dict[str, Any]:
+    """API-4: 校验响应字典及必需字段，拒绝缺失或为 null 的核心数据。"""
+    data = safe_parse_json(resp, context)
+    label = f"[{context}] " if context else ""
+    status_code = getattr(resp, "status_code", None)
     for req_key in required_keys:
         found, val = _lookup_dotted_key(data, str(req_key))
         if not found:
@@ -315,7 +367,10 @@ class BaseCloudDriveAdapter(ABC):
             self._global_last_request_box = [0.0]
         self._last_request_at = self._global_last_request_box[0]
         self._cookie_persist_lock = threading.Lock()
+        self._cookie_revision = 0
+        self._cookie_generation = None
         self._last_cookie_persist_mono: float | None = None
+        self._persisted_cookie = str(self.config.get("cookie") or "").strip()
 
         self.savepath_fid: Dict[str, str] = {"/": "0"}
 
@@ -356,10 +411,7 @@ class BaseCloudDriveAdapter(ABC):
         from app.extensions.runtime.drive_op import configure_session_pool
 
         configure_session_pool(sess_obj, pool_connections=pool_connections, pool_maxsize=pool_maxsize)
-        proxies = self._build_proxy_dict()
-        if proxies:
-            sess_obj.trust_env = False
-            sess_obj.proxies = proxies
+        configure_drive_proxy(sess_obj, self._build_proxy_dict())
         return sess_obj
 
     def get_protocol_override(self, field: str, default: Any = None) -> Any:
@@ -379,6 +431,8 @@ class BaseCloudDriveAdapter(ABC):
         return str(val).strip().rstrip("/") if isinstance(val, str) and val.strip() else str(default or "").rstrip("/")
 
     def get_effective_page_size(self, default: int, *, min_size: int = 1, max_size: int = 5000) -> int:
+        if req := page_request(self):
+            max_size = req.size(max_size)
         val = self.get_protocol_override("page_size")
         if isinstance(val, int) and not isinstance(val, bool):
             return max(min_size, min(max_size, val))
@@ -409,10 +463,7 @@ class BaseCloudDriveAdapter(ABC):
         import requests
 
         sess = requests.Session()
-        proxies = cls.build_proxy_dict_from_url(proxy_url)
-        if proxies:
-            sess.trust_env = False
-            sess.proxies = proxies
+        configure_drive_proxy(sess, cls.build_proxy_dict_from_url(proxy_url))
         return sess
 
     @classmethod
@@ -425,20 +476,40 @@ class BaseCloudDriveAdapter(ABC):
         **kwargs: Any,
     ) -> Any:
         """API-4: 供无实例扫码登录等类方法统一发起可选代理请求，杜绝裸 requests 漏配代理。"""
-        import requests
-
-        proxies = cls.build_proxy_dict_from_url(proxy_url)
-        with requests.Session() as sess:
-            if proxies:
-                sess.trust_env = False
-                sess.proxies = proxies
+        with cls.create_proxy_session(proxy_url) as sess:
             return sess.request(method, url, **kwargs)
+
+    def _cookie_state(self) -> _CookieRequest:
+        generation = getattr(self, "_ingest_generation", None) or self._cookie_generation
+        account_id = getattr(self, "account_id", None)
+        if account_id is not None and (generation is None or generation[0] != account_id):
+            generation = (account_id, None)
+        return _CookieRequest(
+            self.account_name or "", generation,
+            self._cookie_revision, self.cookie, self._persisted_cookie, self.refresh_token, self.access_token,
+        )
+
+    def _cookie_request(self) -> _CookieRequest:
+        from requests.cookies import RequestsCookieJar
+        from app.extensions.runtime.adapter_credential_store import cookie_generation
+
+        with self._cookie_persist_lock:
+            jar = getattr(getattr(self, "_session", None), "cookies", None)
+            if isinstance(jar, RequestsCookieJar) and type(jar.get_policy()) is DefaultCookiePolicy:
+                jar.set_policy(_SessionCookiePolicy())
+            # Retry an incomplete lookup only on a new request, never on its response.
+            if getattr(self, "_ingest_generation", None) is None and (
+                self._cookie_generation is None or None in self._cookie_generation
+            ):
+                self._cookie_generation = cookie_generation(self.DRIVE_TYPE, self.account_name)
+            return self._cookie_state()
 
     def _capture_rotating_cookies(
         self,
         response: Any,
         *,
-        cookie_keys: Sequence[str] = ("__puus", "__pus"),
+        request: _CookieRequest,
+        cookie_keys: Sequence[str] = _ROTATING_COOKIE_KEYS,
         min_persist_interval_sec: float = 60.0,
     ) -> bool:
         """WP-2: 捕获响应 Set-Cookie 中轮转的新 __puus/__pus，仅值真实变化且节流 >=60s 才落库。"""
@@ -488,12 +559,13 @@ class BaseCloudDriveAdapter(ABC):
         if not incoming:
             return False
 
-        lock = getattr(self, "_cookie_persist_lock", None)
-        if lock is None:
-            lock = threading.Lock()
-            self._cookie_persist_lock = lock
-        with lock:
-            current_cookie = str(getattr(self, "cookie", "") or "").strip()
+        with self._cookie_persist_lock:
+            # Reject delayed replies before changing any live cookie representation.
+            if request != self._cookie_state():
+                return False
+            if request.generation is not None and None in request.generation:
+                return False
+            current_cookie = request.cookie
             ordered_keys: list[str] = []
             merged: dict[str, str] = {}
             for chunk in current_cookie.split(";"):
@@ -516,25 +588,39 @@ class BaseCloudDriveAdapter(ABC):
             if not changed:
                 return False
             updated_cookie = "; ".join(f"{k}={merged[k]}" for k in ordered_keys if merged.get(k))
+            if request.generation is not None:
+                now = time.monotonic()
+                critical = any(
+                    k.lower() in {"__puus", "sson", "cid", "seid", "uid", "kid", "bduss", "stoken", "refresh_token"}
+                    for k in incoming
+                )
+                last = self._last_cookie_persist_mono
+                if not critical and last is not None and now - last < min_persist_interval_sec:
+                    return False
+                # A different worker can rotate credentials without changing our local revision.
+                from app.extensions.runtime.adapter_credential_store import persist_adapter_runtime_config
+
+                account_id, epoch = request.generation
+                before = dict(cookie=request.persisted_cookie, refresh_token=request.refresh_token,
+                              access_token=request.access_token)
+                try:
+                    if not persist_adapter_runtime_config(
+                        self.DRIVE_TYPE, request.name, {"cookie": updated_cookie}, expected_credentials=before,
+                        account_id=account_id, expected_epoch=epoch,
+                    ):
+                        return False
+                except Exception as exc:
+                    logger.debug("[%s] rotating cookie persist skipped: %s", self.DRIVE_TYPE, exc)
+                    return False
+                self._persisted_cookie = updated_cookie
+                self._last_cookie_persist_mono = now
+            self._cookie_revision += 1
             self.cookie = updated_cookie
             if isinstance(getattr(self, "config", None), dict):
                 self.config["cookie"] = updated_cookie
             if isinstance(getattr(self, "_cookies_dict", None), dict):
                 self._cookies_dict.update(incoming)
-            now = time.monotonic()
-            last_mono = getattr(self, "_last_cookie_persist_mono", None)
-            if last_mono is not None and (now - last_mono) < float(min_persist_interval_sec):
-                return False
-            self._last_cookie_persist_mono = now
-
-        acc_name = str(getattr(self, "account_name", "") or getattr(self, "_account_name", "") or "").strip() or None
-        try:
-            from app.extensions.runtime.adapter_credential_store import persist_adapter_runtime_config
-
-            return bool(persist_adapter_runtime_config(self.DRIVE_TYPE, acc_name, self.export_runtime_config()))
-        except Exception as exc:
-            logger.debug("[%s] rotating cookie persist skipped: %s", self.DRIVE_TYPE, exc)
-            return False
+            return request.generation is not None
 
     def _request_with_account_proxy(
         self,
@@ -550,13 +636,15 @@ class BaseCloudDriveAdapter(ABC):
 
         proxies = self._build_proxy_dict(proxy_url)
         if session is not None:
+            if proxies or getattr(session, "proxies", None):
+                session.trust_env = False
+            else:
+                configure_drive_proxy(session, None)
             if proxies and not getattr(session, "proxies", None):
                 kwargs.setdefault("proxies", proxies)
             return session.request(method, url, **kwargs)
         with requests.Session() as sess:
-            if proxies:
-                sess.trust_env = False
-                sess.proxies = proxies
+            configure_drive_proxy(sess, proxies)
             return sess.request(method, url, **kwargs)
 
     def _safe_json_dict(
@@ -581,192 +669,39 @@ class BaseCloudDriveAdapter(ABC):
         return parse_remote_timestamp_s(raw, naive_tz=naive_tz)
 
     @staticmethod
-    def _collect_page_rows(
-        raw_items: Sequence[Any],
-        *,
-        convert_item: Callable[[Any], Optional[dict[str, Any]]],
-        fid_getter: Callable[[dict[str, Any]], str],
-        seen_fids: set[str],
-        merged: list[dict[str, Any]],
-        max_items: int,
-    ) -> tuple[int, int]:
-        added_in_page = 0
-        filtered_in_page = 0
-        for item in raw_items:
-            row = convert_item(item)
-            if row is None:
-                filtered_in_page += 1
-                continue
-            fid_key = str(fid_getter(row) or "")
-            if fid_key and fid_key in seen_fids:
-                continue
-            if fid_key:
-                seen_fids.add(fid_key)
-            merged.append(row)
-            added_in_page += 1
-            if max_items > 0 and len(merged) >= max_items:
-                break
-        return added_in_page, filtered_in_page
+    def _collect_page_rows(raw_items: Sequence[Any], *, convert_item: pagination.Converter,
+                           fid_getter: pagination.FidGetter, seen_fids: set[str],
+                           merged: list[dict[str, Any]], max_items: int) -> tuple[int, int]:
+        return pagination._collect_page_rows(raw_items, convert_item=convert_item, fid_getter=fid_getter,
+                                             seen_fids=seen_fids, merged=merged, max_items=max_items)
 
-    def _paginate_by_page(
-        self,
-        fetch_page: Callable[[int, int], tuple[list[Any], Optional[int], Optional[bool]]],
-        *,
-        convert_item: Callable[[Any], Optional[dict[str, Any]]],
-        fid_getter: Callable[[dict[str, Any]], str] = lambda row: str(row.get("fid") or ""),
-        page_size: int = 100,
-        start_page: int = 1,
-        max_pages: int = 500,
-        max_items: int = 0,
-        drive_label: str = "",
-        on_after_page: Optional[Callable[[], None]] = None,
-    ) -> list[dict[str, Any]]:
-        """API-4: 页码派通用分页器（内置 seen_fids / added_in_page==0 / 满页 Fail-Closed）。"""
-        merged: list[dict[str, Any]] = []
-        seen_fids: set[str] = set()
-        eff_max_pages = max(1, int(max_pages))
-        eff_size = max(1, int(page_size))
-        label = drive_label or str(getattr(self, "DRIVE_NAME", "") or getattr(self, "DRIVE_TYPE", ""))
-        for idx in range(eff_max_pages):
-            page = start_page + idx
-            raw_items, total_hint, has_more = fetch_page(page, eff_size)
-            if not raw_items:
-                break
-            added, filtered = self._collect_page_rows(
-                raw_items,
-                convert_item=convert_item,
-                fid_getter=fid_getter,
-                seen_fids=seen_fids,
-                merged=merged,
-                max_items=max_items,
-            )
-            if max_items > 0 and len(merged) >= max_items:
-                return merged[:max_items]
-            if added == 0 and filtered == 0:
-                break
-            if has_more is False:
-                break
-            if total_hint is not None and total_hint > 0 and len(merged) >= total_hint:
-                break
-            if has_more is None and (total_hint is None or total_hint <= 0) and len(raw_items) < eff_size:
-                break
-            if idx + 1 >= eff_max_pages:
-                raise PaginationLimitError(
-                    f"{label}目录分页达到上限({eff_max_pages}页)仍有余量，拒绝返回截断列表",
-                    reason="pagination_limit_exceeded",
-                    code=1,
-                )
-            if on_after_page is not None:
-                on_after_page()
-        return merged[:max_items] if max_items > 0 else merged
+    def _paginate_by_page(self, fetch_page: pagination.PageFetch, *, convert_item: pagination.Converter,
+                          fid_getter: pagination.FidGetter = pagination.row_fid, page_size: int = 100,
+                          start_page: int = 1, max_pages: int = 500, max_items: int = 0, strict: bool = True, drive_label: str = "",
+                          on_after_page: Optional[Callable[[], None]] = None) -> list[dict[str, Any]]:
+        if req := page_request(self):
+            return req.numbered(fetch_page, convert_item, page_size, drive_label)
+        return pagination._paginate_by_page(self, fetch_page, convert_item=convert_item, fid_getter=fid_getter, page_size=page_size,
+                                            start_page=start_page, max_pages=max_pages, max_items=max_items, drive_label=drive_label, strict=strict, on_after_page=on_after_page)
 
-    def _paginate_by_offset(
-        self,
-        fetch_page: Callable[[int, int], tuple[list[Any], Optional[int], Optional[bool]]],
-        *,
-        convert_item: Callable[[Any], Optional[dict[str, Any]]],
-        fid_getter: Callable[[dict[str, Any]], str] = lambda row: str(row.get("fid") or ""),
-        limit: int = 1000,
-        start_offset: int = 0,
-        max_pages: int = 500,
-        max_items: int = 0,
-        drive_label: str = "",
-    ) -> list[dict[str, Any]]:
-        """API-4: offset 派通用分页器（内置 seen_fids / added_in_page==0 / 满页 Fail-Closed）。"""
-        merged: list[dict[str, Any]] = []
-        seen_fids: set[str] = set()
-        offset = max(0, int(start_offset))
-        eff_limit = max(1, int(limit))
-        eff_max_pages = max(1, int(max_pages))
-        label = drive_label or str(getattr(self, "DRIVE_NAME", "") or getattr(self, "DRIVE_TYPE", ""))
-        for idx in range(eff_max_pages):
-            raw_items, total_hint, has_more = fetch_page(offset, eff_limit)
-            if not raw_items:
-                break
-            added, filtered = self._collect_page_rows(
-                raw_items,
-                convert_item=convert_item,
-                fid_getter=fid_getter,
-                seen_fids=seen_fids,
-                merged=merged,
-                max_items=max_items,
-            )
-            if max_items > 0 and len(merged) >= max_items:
-                return merged[:max_items]
-            if added == 0 and filtered == 0:
-                break
-            offset += len(raw_items)
-            if has_more is False:
-                break
-            if total_hint is not None and total_hint > 0 and len(merged) >= total_hint:
-                break
-            if has_more is None and len(raw_items) < eff_limit and (total_hint is None or total_hint <= 0 or offset >= total_hint):
-                break
-            if idx + 1 >= eff_max_pages:
-                raise PaginationLimitError(
-                    f"{label}目录分页达到上限({eff_max_pages}页)仍有余量，拒绝返回截断列表",
-                    reason="pagination_limit_exceeded",
-                    code=1,
-                )
-        return merged[:max_items] if max_items > 0 else merged
+    def _paginate_by_offset(self, fetch_page: pagination.PageFetch, *, convert_item: pagination.Converter,
+                            fid_getter: pagination.FidGetter = pagination.row_fid, limit: int = 1000,
+                            start_offset: int = 0, max_pages: int = 500, max_items: int = 0,
+                            strict: bool = True, drive_label: str = "", page_info: dict | None = None) -> list[dict[str, Any]]:
+        if req := page_request(self):
+            return req.numbered(fetch_page, convert_item, limit, drive_label, offset=True)
+        return pagination._paginate_by_offset(self, fetch_page, convert_item=convert_item, fid_getter=fid_getter, limit=limit,
+                                              start_offset=start_offset, max_pages=max_pages, max_items=max_items,
+                                              drive_label=drive_label, strict=strict, page_info=page_info)
 
-    def _paginate_by_cursor(
-        self,
-        fetch_page: Callable[[str, int], tuple[list[Any], Optional[str], Optional[int], Optional[bool]]],
-        *,
-        convert_item: Callable[[Any], Optional[dict[str, Any]]],
-        fid_getter: Callable[[dict[str, Any]], str] = lambda row: str(row.get("fid") or ""),
-        initial_cursor: str = "",
-        end_cursors: Sequence[str] = ("", "-1"),
-        allow_repeat_cursor: bool = False,
-        max_pages: int = 1000,
-        max_items: int = 0,
-        drive_label: str = "",
-    ) -> list[dict[str, Any]]:
-        """API-4: 游标派通用分页器（内置 seen_fids / seen_cursors / added_in_page==0 / 满页 Fail-Closed）。"""
-        merged: list[dict[str, Any]] = []
-        seen_fids: set[str] = set()
-        seen_cursors: set[str] = set()
-        end_set = set(str(c) for c in end_cursors)
-        cursor = str(initial_cursor)
-        eff_max_pages = max(1, int(max_pages))
-        label = drive_label or str(getattr(self, "DRIVE_NAME", "") or getattr(self, "DRIVE_TYPE", ""))
-        for page_idx in range(1, eff_max_pages + 1):
-            if cursor and not allow_repeat_cursor:
-                seen_cursors.add(cursor)
-            raw_items, next_cursor, total_hint, has_more = fetch_page(cursor, page_idx)
-            if not raw_items:
-                break
-            added, filtered = self._collect_page_rows(
-                raw_items,
-                convert_item=convert_item,
-                fid_getter=fid_getter,
-                seen_fids=seen_fids,
-                merged=merged,
-                max_items=max_items,
-            )
-            if max_items > 0 and len(merged) >= max_items:
-                return merged[:max_items]
-            if added == 0 and filtered == 0:
-                break
-            if has_more is False:
-                break
-            next_str = "" if next_cursor is None else str(next_cursor).strip()
-            if next_str in end_set:
-                if next_str == "-1" or has_more is not True:
-                    break
-            if not next_str and total_hint is not None and total_hint > 0 and len(merged) >= total_hint:
-                break
-            if next_str and not allow_repeat_cursor and next_str in seen_cursors:
-                break
-            if page_idx >= eff_max_pages:
-                raise PaginationLimitError(
-                    f"{label}目录分页达到上限({eff_max_pages}页)仍有余量，拒绝返回截断列表",
-                    reason="pagination_limit_exceeded",
-                    code=500,
-                )
-            cursor = next_str
-        return merged[:max_items] if max_items > 0 else merged
+    def _paginate_by_cursor(self, fetch_page: pagination.CursorFetch, *, convert_item: pagination.Converter,
+                            fid_getter: pagination.FidGetter = pagination.row_fid, initial_cursor: str = "",
+                            end_cursors: Sequence[str] = ("", "-1"), allow_repeat_cursor: bool = False,
+                            max_pages: int = 1000, max_items: int = 0, strict: bool = True, drive_label: str = "") -> list[dict[str, Any]]:
+        if req := page_request(self):
+            return req.by_cursor(fetch_page, convert_item, initial_cursor, end_cursors, allow_repeat_cursor, drive_label)
+        return pagination._paginate_by_cursor(self, fetch_page, convert_item=convert_item, fid_getter=fid_getter, initial_cursor=initial_cursor,
+                                              end_cursors=end_cursors, allow_repeat_cursor=allow_repeat_cursor, max_pages=max_pages, max_items=max_items, drive_label=drive_label, strict=strict)
 
     def _request_with_retry(
         self,
@@ -775,6 +710,7 @@ class BaseCloudDriveAdapter(ABC):
         *,
         session: Any = None,
         attempts: int = 3,
+        idempotent: bool = True,
         retry_on: tuple[int, ...] = (429, 500, 502, 503, 504),
         backoff: tuple[float, ...] = (0.6, 1.4),
         jitter: tuple[float, float] | None = None,
@@ -788,7 +724,9 @@ class BaseCloudDriveAdapter(ABC):
 
         kw.setdefault("timeout", 30)
 
-        max_attempts = max(1, int(attempts))
+        if not idempotent:
+            kw["allow_redirects"] = False
+        max_attempts = max(1, int(attempts)) if idempotent else 1
         retry_codes = set(int(c) for c in retry_on)
         url_tail = str(url or "").split("?", 1)[0][-80:]
         eff_session = session if session is not None else getattr(self, "_session", None)
@@ -816,7 +754,11 @@ class BaseCloudDriveAdapter(ABC):
             if throttle:
                 self._throttle_request()
             try:
+                from app.services.routing_v2.playback_errors import check_http_limit
+                check_http_limit()
+                count_detail_request(self.DRIVE_TYPE, url)
                 resp = caller(method, url, **kw)
+                check_http_limit(resp)
             except transient_errors as exc:
                 if attempt < max_attempts:
                     delay = _compute_delay(attempt)
@@ -943,6 +885,7 @@ class BaseCloudDriveAdapter(ABC):
         "mount_whitelist",
         "transport_mode",
         "link_ttl_sec",
+        "always_proxy",
     }
 
     @classmethod
@@ -1379,31 +1322,21 @@ class BaseCloudDriveAdapter(ABC):
                 return value
         return ""
 
-    @staticmethod
-    def _normalize_saved_name(name: str) -> str:
-        text = str(name or "").strip()
-        if not text:
-            return ""
-        return re.sub(r"[^\w\s\.]", "", text)
+    def ls_dir_page(self, pdir_fid: str, cursor: str | None = None, *, page_size: int | None = None) -> ListingPage:
+        """只拉取一页。续扫时请原样传回 next_cursor。"""
+        from .listing_page import fetch_listing_page
+        return fetch_listing_page(self, pdir_fid, cursor, page_size=page_size)
 
-    def snapshot_dest_dir_items(self, pdir_fid: str, *, max_items: int = 1000) -> dict[str, str]:
+    def list_directory_page(self, directory, cursor=None, limit=None, context=None) -> ListingPage:
+        return self.ls_dir_page(directory, cursor, page_size=limit)
+
+    def snapshot_dest_dir_items(self, pdir_fid: str, *, max_items: int = 1000) -> dict[str, str] | None:
+        from ._parts_a1b.ownership import snapshot
         try:
-            payload = self.ls_dir(pdir_fid, max_items=max_items) or {}
+            return snapshot(self, pdir_fid, max_items)
         except Exception as exc:
-            logger.debug("ls_dir fallback failed for pdir_fid=%s: %s", pdir_fid, exc)
-            return {}
-        if payload.get("code") not in (0, "0", None):
-            return {}
-        items = ((payload.get("data") or {}).get("list") or [])
-        result: dict[str, str] = {}
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            fid = self._extract_dir_item_fid(item)
-            if not fid:
-                continue
-            result[fid] = self._extract_dir_item_name(item)
-        return result
+            logger.warning("无法获取完整的转存目录清单（%s）", type(exc).__name__)
+            return None
 
     def align_saved_fids_from_dir(
         self,
@@ -1416,66 +1349,9 @@ class BaseCloudDriveAdapter(ABC):
         interval_seconds: float = 1.0,
         accept_partial_best: bool = True,
     ) -> list[str]:
-        ordered_names = [str(name or "") for name in (file_names or [])]
-        if not ordered_names:
-            return []
-
-        before_fids = set((before_items or {}).keys())
-        best_aligned: list[str] = []
-        best_matched = -1
-        deadline = time.time() + max(0.0, float(timeout_seconds or 0.0))
-
-        while True:
-            current_items = self.snapshot_dest_dir_items(pdir_fid, max_items=max_items)
-            if current_items:
-                name_to_fids: dict[str, list[str]] = {}
-                normalized_name_to_fids: dict[str, list[str]] = {}
-                for fid, name in current_items.items():
-                    if not fid or fid in before_fids:
-                        continue
-                    raw_name = str(name or "").strip()
-                    if not raw_name:
-                        continue
-                    name_to_fids.setdefault(raw_name, []).append(fid)
-                    normalized = self._normalize_saved_name(raw_name)
-                    if normalized:
-                        normalized_name_to_fids.setdefault(normalized, []).append(fid)
-
-                aligned: list[str] = []
-                used: set[str] = set()
-                for file_name in ordered_names:
-                    matched_fid = ""
-                    raw_name = str(file_name or "").strip()
-                    for candidate in name_to_fids.get(raw_name, []):
-                        if candidate and candidate not in used:
-                            matched_fid = candidate
-                            break
-                    if not matched_fid:
-                        normalized = self._normalize_saved_name(raw_name)
-                        for candidate in normalized_name_to_fids.get(normalized, []):
-                            if candidate and candidate not in used:
-                                matched_fid = candidate
-                                break
-                    if matched_fid:
-                        used.add(matched_fid)
-                    aligned.append(matched_fid)
-
-                matched = sum(1 for fid in aligned if fid)
-                if matched > best_matched:
-                    best_aligned = aligned
-                    best_matched = matched
-                if matched >= len(ordered_names):
-                    return aligned
-
-            if time.time() >= deadline:
-                break
-            time.sleep(max(0.1, float(interval_seconds or 0.0)))
-
-        if accept_partial_best:
-            if best_aligned:
-                return best_aligned
-            return ["" for _ in ordered_names]
-        return []
+        from ._parts_a1b.ownership import align
+        return align(self, pdir_fid, file_names, before_items, max_items,
+                     timeout_seconds, interval_seconds, accept_partial_best)
 
     def create_share(
         self,

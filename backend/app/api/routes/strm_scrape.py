@@ -113,6 +113,9 @@ def post_run_scrape(
     current: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    from app.services._parts_b7_fix3.scrape import batch_query
+
+    batch_query(db, payload.item_ids, payload.dir_prefix, payload.statuses, payload.only_missing_nfo, payload.q)
     if payload.async_mode:
         res = scraper.submit_scrape_job(
             item_ids=payload.item_ids,

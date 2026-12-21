@@ -308,7 +308,7 @@ async function handleFetchMounts() {
 
     <!-- Step 3: 传输模式 & 直链 TTL -->
     <div class="space-y-2 border-t border-[hsl(var(--border)/0.6)] pt-3">
-      <label class="block text-xs font-medium text-[hsl(var(--foreground))]">播放传输模式（transport_mode）</label>
+      <label class="block text-xs font-medium text-[hsl(var(--foreground))]">播放传输模式</label>
       <div class="grid gap-2 sm:grid-cols-3">
         <button
           v-for="opt in TRANSPORT_OPTIONS"
@@ -330,7 +330,7 @@ async function handleFetchMounts() {
 
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
-        <label class="block text-xs font-medium text-[hsl(var(--foreground))]">直链缓存有效期（link_ttl_sec）</label>
+        <label class="block text-xs font-medium text-[hsl(var(--foreground))]">直链缓存有效期（秒）</label>
         <p class="text-[11px] text-[hsl(var(--muted-foreground))]">范围 60–7200 秒（默认 600 秒；若上游预签名链接过期更早则自动取较小值）</p>
       </div>
       <Input

@@ -35,8 +35,11 @@ _MEDIA_REFRESH_PENDING: dict[str, Any] = {
 
 def shutdown_media_refresh_executor(*, wait: bool = False) -> None:
     """服务退出时通知媒体库局部刷新任务协作停止（兼容钩子）。"""
+    from app.services.media_post.emby_sync import cancel_pending_emby_scans
+
     _ = wait
     _MEDIA_REFRESH_SHUTDOWN.set()
+    cancel_pending_emby_scans()
 
 
 def reset_media_refresh_shutdown() -> None:
@@ -52,6 +55,32 @@ def _norm_posix(path: str) -> str:
     if norm in (".", ""):
         return ""
     return norm
+
+
+def cloud_batch_output_dirs(config: dict[str, Any], account: Any, paths: Sequence[str]) -> set[str]:
+    """按流式写盘的扫描根、输出子目录和布局，将任务变动路径映射到 STRM 相对目录。"""
+    from app.services import dl302_strm as strm
+    from app.services.dl302_settings import extract_strm_preserve_scan_root
+    from app.services.dl302_strm_parts.streaming_writer import scope_scan_output
+
+    roots = {src.scan_base_path for src in strm.list_account_strm_sources(config, account)} if account else {"/"}
+    subdir = strm.extract_dl302_strm_output_subdir(account) if account else ""
+    preserve = bool(account and extract_strm_preserve_scan_root(account))
+    use_account = account and config.get("strm_mode") == "independent" and config.get("strm_layout") != "flat"
+    dirs = set()
+    for path in paths:
+        directory = posixpath.dirname(path) if strm._is_allowed_media_file_path(path) else path
+        for base in roots:
+            relative = strm._to_relative_media_path(directory, base)
+            if relative is None:
+                continue
+            output = scope_scan_output(subdir, base, relative, preserve)
+            if use_account:
+                output = strm._join_relative_output(strm._sanitize_path_segment(account.name), output)
+            parts = output.strip("/").split("/")
+            if output.strip("/") and not {".", ".."}.intersection(parts):
+                dirs.add("/".join(strm._safe_strm_path_parts(parts)))
+    return dirs
 
 
 def resolve_strm_refresh_dir_for_cloud_path(
@@ -75,6 +104,8 @@ def resolve_strm_refresh_dir_for_cloud_path(
         return None
     norm_full = strm._normalize_relative_media_path(cloud_path)
     layout = str(config.get("strm_layout") or "account").strip().lower()
+    if config.get("strm_mode") == "auto":
+        layout = "flat"
     if layout not in {"account", "flat"}:
         layout = "account"
     output_subdir = strm.extract_dl302_strm_output_subdir(account)
@@ -85,7 +116,9 @@ def resolve_strm_refresh_dir_for_cloud_path(
         if not out_rel:
             continue
         strm_rel = strm._media_path_to_strm_relative_path(out_rel)
-        scoped = strm._join_relative_output(output_subdir, strm_rel) if output_subdir else strm_rel
+        from .streaming_writer import scope_scan_output
+        from app.services.dl302_settings import extract_strm_preserve_scan_root
+        scoped = scope_scan_output(output_subdir, src.scan_base_path, strm_rel, extract_strm_preserve_scan_root(account))
         out_key = scoped if layout == "flat" else strm._join_relative_output(account_dir, scoped)
         parts = [p for p in PurePosixPath(str(out_key).replace("\\", "/")).parts if p not in ("", "/", ".", "..")]
         safe_parts = strm._safe_strm_path_parts(parts) if parts else []
@@ -101,18 +134,17 @@ def refresh_media_for_same_name_upgrade(
     media_path: str,
     fallback_dir: str,
 ) -> dict[str, Any]:
-    """同名洗版精准刷新 Emby：优先映射云盘路径至真实 STRM 相对目录，未启 STRM 时回退 post_process 目录刷新。"""
-    from app.services.media_post.refresh import refresh_dirty_dirs_enabled
-
-    mapped = resolve_strm_refresh_dir_for_cloud_path(db, account=account, cloud_path=media_path)
+    """只有明确映射到 STRM 输出的目录才允许刷新。"""
+    from app.services.media_post.refresh import _refresh_read_scope
+    with _refresh_read_scope(db) as read:
+        mapped = resolve_strm_refresh_dir_for_cloud_path(read, account=account, cloud_path=media_path)
     if mapped is not None:
         s_root, s_rel_dir = mapped
         return refresh_media_for_strm_dirty_dirs(
-            db, root_dir=s_root, changed_dirs=[s_rel_dir], trigger="drama_quality_upgrade"
+            db, root_dir=s_root, changed_dirs=[s_rel_dir], trigger="same_name_upgrade"
         )
-    return refresh_dirty_dirs_enabled(
-        db, paths=[fallback_dir], trigger="post_process", source_trigger="same_name_upgrade"
-    )
+    logger.warning("同名洗版未找到 STRM 输出映射，跳过媒体库刷新")
+    return {"ok": True, "skipped": "no_strm_mapping", "failed": 0}
 
 
 def collapse_dirty_dirs(
@@ -127,7 +159,7 @@ def collapse_dirty_dirs(
     绝不越过 `root_depth + min_depth_offset`（彻底禁止上卷为 `/strm` 根路径）。
     """
     root_norm = _norm_posix(root_dir) or "/strm"
-    if not root_norm.startswith("/"):
+    if not root_norm.startswith("/") and root_norm[1:3] != ":/":
         root_norm = "/" + root_norm
     root_norm = root_norm.rstrip("/") or "/"
     cap = max(1, int(max_dirs or DEFAULT_MAX_DIRTY_DIRS))
@@ -195,12 +227,16 @@ def refresh_media_for_strm_dirty_dirs(
     removed_strm_paths: Sequence[str] | set[str] | None = None,
     trigger: str = "strm_sync",
     max_dirs: int = DEFAULT_MAX_DIRTY_DIRS,
+    skip_media_kinds: frozenset[str] = frozenset(),
+    preserve_directories: bool = False,
+    sync_safe: bool = False,
 ) -> dict[str, Any]:
     """对 STRM 变动目录集合执行安全折叠并按批次触发外部媒体库精准局部刷新（绝不发送 Deleted /strm；透传精确已删 .strm 供 Emby 直删条目）。"""
-    from app.services.media_post.refresh import refresh_dirty_dirs_enabled
+    from app.services.dl302_strm import load_effective_strm_config
+    from app.services.media_post.refresh import _refresh_read_scope, refresh_dirty_dirs_enabled
 
     root_norm = _norm_posix(root_dir) or "/strm"
-    if not root_norm.startswith("/"):
+    if not root_norm.startswith("/") and root_norm[1:3] != ":/":
         root_norm = "/" + root_norm
     root_norm = root_norm.rstrip("/") or "/"
     root_depth = 0 if root_norm == "/" else root_norm.count("/")
@@ -217,21 +253,28 @@ def refresh_media_for_strm_dirty_dirs(
             seen_strm_abs.add(abs_p)
             removed_strm_abs.append(abs_p)
 
-    # 绝不上卷到 root_norm 或账号顶层 /strm/<account>（AGENTS §8.4：min_depth_offset=2，超限由下方分批发送承载）
-    created_abs = collapse_dirty_dirs(root_norm, changed_dirs or (), max_dirs=batch_cap, allow_root=False, min_depth_offset=2)
+    # auto 与 flat 都直接输出作品目录；仅独立账号布局需要保护 /strm/<account>。
+    with _refresh_read_scope(db) as read:
+        cfg = load_effective_strm_config(read, create_if_missing=False)
+    min_depth_offset = 1 if cfg.get("strm_layout") == "flat" or cfg.get("strm_mode") == "auto" else 2
+    # 一级可能是作品也可能是分类目录，超限时分批，避免把不同作品合并为同一分类。
+    created_cap = max(batch_cap, len(changed_dirs or ())) if min_depth_offset == 1 or preserve_directories else batch_cap
+    created_abs = collapse_dirty_dirs(
+        root_norm, changed_dirs or (), max_dirs=created_cap, allow_root=False, min_depth_offset=min_depth_offset,
+    )
     removed_list = list(removed_dirs or ())
     removed_abs_raw = collapse_dirty_dirs(
         root_norm,
         removed_list,
         max_dirs=max(batch_cap, len(removed_list) + 1),
         allow_root=False,
-        min_depth_offset=2,
+        min_depth_offset=min_depth_offset,
     )
     created_set = set(created_abs)
     deleted_only_abs = [
         p
         for p in removed_abs_raw
-        if p not in created_set and p != root_norm and p.count("/") >= root_depth + 2
+        if p not in created_set and p != root_norm and p.count("/") >= root_depth + min_depth_offset
     ]
     if not created_abs and not deleted_only_abs and not removed_strm_abs:
         return {"ok": True, "skipped": True, "reason": "no_dirty_dirs", "paths": [], "deleted_paths": []}
@@ -268,6 +311,7 @@ def refresh_media_for_strm_dirty_dirs(
             trigger="post_process",
             strm_root_dir=root_norm,
             source_trigger=trigger,
+            skip_media_kinds=skip_media_kinds, sync_safe=sync_safe,
         )
         last_res = res
         total_targets = max(total_targets, int(res.get("total") or 0))

@@ -22,7 +22,7 @@ import logging
 from pathlib import PurePosixPath
 import re
 import threading
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
@@ -32,7 +32,7 @@ from sqlalchemy.orm import Session
 from app.core.errors import bad_request
 from app.core.playback_contract import rel_media_path
 from app.models.drive_account import DriveAccount
-from app.services import core_client
+from app.services import core_client, pro_engine_bridge
 from app.services.account_write_coordinator import find_overlapping_active_writes, normalize_account_key
 from app.services.dl302_cas import collect_cas_target_files, extract_account_media_base_paths
 from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
@@ -60,6 +60,9 @@ class CasAutomationConfig(BaseModel):
     quiet_window_end: str = "06:30"
     account_ids: list[int] = Field(default_factory=list)
     target_account_ids: list[int] = Field(default_factory=list)
+    target_account_mode: Literal["auto", "whitelist"] = Field(
+        default_factory=lambda data: "whitelist" if data.get("target_account_ids") else "auto"
+    )
 
 
 _CAS_AUTO_STORE = TypedConfigStore(
@@ -119,7 +122,8 @@ def is_within_quiet_window(cfg: dict[str, Any], now_dt: datetime | None = None) 
 
 
 def load_cas_automation_config(db: Session) -> dict[str, Any]:
-    model = _CAS_AUTO_STORE.load(db, strict=False)
+    # 配置损坏不能回落到允许所有目标的默认值。
+    model = _CAS_AUTO_STORE.load(db, strict=True)
     return model.model_dump()
 
 
@@ -129,7 +133,17 @@ def save_cas_automation_config(db: Session, payload: dict[str, Any]) -> dict[str
     merged["quiet_window_start"] = _normalize_hhmm(merged.get("quiet_window_start"), "01:00")
     merged["quiet_window_end"] = _normalize_hhmm(merged.get("quiet_window_end"), "06:30")
     merged["account_ids"] = sorted({int(x) for x in (merged.get("account_ids") or []) if int(x) > 0})
-    merged["target_account_ids"] = sorted({int(x) for x in (merged.get("target_account_ids") or []) if int(x) > 0})
+    targets = merged.get("target_account_ids") or []
+    if any(type(x) is not int or x <= 0 for x in targets):
+        raise bad_request("CAS_AUTO_CONFIG_INVALID", "请选择有效的秒传目标账号")
+    # 旧客户端只提交列表，清空或过滤失效账号不能撤销已保存的白名单。
+    mode = (payload or {}).get("target_account_mode")
+    if mode is None:
+        mode = "whitelist" if targets else current["target_account_mode"]
+    merged["target_account_mode"] = mode
+    if mode == "auto":
+        targets = []
+    merged["target_account_ids"] = sorted(set(targets))
     try:
         model = CasAutomationConfig.model_validate(merged)
     except Exception as exc:
@@ -229,6 +243,8 @@ def run_cas_automation_for_account(
     force_ignore_quiet: bool = False,
     run_async: bool = True,
 ) -> dict[str, Any]:
+    if not pro_engine_bridge.is_pro_active():
+        return {"account_id": int(account_id), "submitted": False, "skipped": True, "reason": "pro_required"}
     if core_client.get_core_mode() == "absent":
         return {
             "account_id": int(account_id),
@@ -237,6 +253,18 @@ def run_cas_automation_for_account(
             "reason": "CORE_ENGINE_UNAVAILABLE",
         }
     effective_cfg = dict(cfg) if cfg is not None else load_cas_automation_config(db)
+    configured = effective_cfg.get("target_account_ids") or []
+    mode = effective_cfg.get("target_account_mode")
+    target_ids = None
+    if mode == "whitelist" or (mode is None and configured):
+        target_ids = [x for x in configured if type(x) is int and x > 0 and x != int(account_id)]
+        if mode == "whitelist" and target_ids:
+            target_ids = list(db.scalars(select(DriveAccount.id).where(
+                DriveAccount.id.in_(target_ids), DriveAccount.enabled.is_(True)
+            ).order_by(DriveAccount.id)))
+    if target_ids == [] or mode not in (None, "auto", "whitelist"):
+        return {"account_id": int(account_id), "submitted": False, "skipped": True,
+                "reason": "no_eligible_targets"}
     dl_cfg = load_dl302_config(get_or_create_dl302_setting(db))
     cas_root_dir = str(dl_cfg.get("cas_root_dir") or "").strip()
     if not cas_root_dir:
@@ -307,9 +335,21 @@ def run_cas_automation_for_account(
             "active_writes": len(active_writes),
         }
 
-    # 护栏 3：静默低峰窗判断（窗口外自动切至 fast_compute_only 零拉流模式）
+    # 护栏 3：静默低峰窗与小带宽云服务器零下载护栏判断
     fast_only = bool(effective_cfg.get("fast_compute_only", True))
     quiet_forced_fast = False
+    cloud_vps_guarded = False
+    try:
+        from app.core.routing_v2_contracts import RoutingPolicyV2
+        from app.services.routing_v2.policy_store import latest as _latest_policy
+
+        pol_row = _latest_policy(db)
+        if pol_row is not None and getattr(pol_row, "policy_json", ""):
+            if RoutingPolicyV2.model_validate_json(pol_row.policy_json).deployment.environment == "cloud_vps":
+                cloud_vps_guarded = True
+                fast_only = True
+    except Exception as pol_exc:
+        logger.debug("CAS 自动化读取部署环境失败，跳过小带宽护栏判定 err=%s", pol_exc)
     if not fast_only and not force_ignore_quiet and not is_within_quiet_window(effective_cfg):
         fast_only = True
         quiet_forced_fast = True
@@ -334,11 +374,6 @@ def run_cas_automation_for_account(
             "already_has_cas": already_done,
             "deferred": deferred,
         }
-
-    target_ids = [
-        int(x) for x in (effective_cfg.get("target_account_ids") or [])
-        if int(x) > 0 and int(x) != int(account_id)
-    ] or None
 
     task = core_client.submit_cas_task(
         db,
@@ -373,6 +408,8 @@ def run_cas_auto_reconcile(
     run_async: bool = True,
 ) -> dict[str, Any]:
     """模式 B（夜间低峰定时补漏）与手动「立即执行一次」统一入口。"""
+    if not pro_engine_bridge.is_pro_active():
+        return {"ok": True, "skipped": True, "reason": "pro_required", "results": []}
     if core_client.get_core_mode() == "absent":
         return {"ok": True, "skipped": True, "reason": "CORE_ENGINE_UNAVAILABLE", "results": []}
 
@@ -583,6 +620,8 @@ def enqueue_cas_auto_paths_from_pipeline(
     db: Session | None = None,
 ) -> dict[str, Any]:
     """PostIngestPipeline Stage 5 调用入口：消费同账号待处理 CAS 路径并保留四道护栏与遇忙退避。"""
+    if not pro_engine_bridge.is_pro_active():
+        return {"submitted": False, "skipped": True, "reason": "pro_required"}
     if core_client.get_core_mode() == "absent":
         return {"submitted": False, "skipped": True, "reason": "CORE_ENGINE_UNAVAILABLE"}
     aid = int(account_id or 0)
@@ -613,6 +652,8 @@ def enqueue_cas_auto_paths(
     db: Session | None = None,
 ) -> dict[str, Any]:
     """模式 A 入口：在追剧/监控整理/跨盘同步写盘完成后投入 PostIngestPipeline 防抖聚合队列（仅开启 want_cas）。"""
+    if not pro_engine_bridge.is_pro_active():
+        return {"queued": False, "skipped": True, "reason": "pro_required"}
     if _SHUTTING_DOWN or int(account_id or 0) <= 0:
         return {"queued": False, "reason": "inactive"}
 

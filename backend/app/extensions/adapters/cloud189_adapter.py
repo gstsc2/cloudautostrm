@@ -15,12 +15,15 @@ from xml.etree import ElementTree as ET
 
 import requests
 
+from .listing_page import page_request
+from ._parts_a1b import tianyi
 from app.extensions.adapters.base_adapter import (
     AdapterProtocolError,
     BaseCloudDriveAdapter,
     parse_remote_timestamp_s,
 )
 from app.extensions.adapters.drive_auth import DriveAuthRequired
+from app.extensions.adapters.preview_budget import count_detail_request
 
 logger = logging.getLogger(__name__)
 _global_config_saver = None
@@ -30,6 +33,11 @@ def set_config_saver(config_path: Any):
     global _global_config_saver
     if callable(config_path):
         _global_config_saver = config_path
+
+
+def _entry_id(entry: dict, *keys: str) -> str:
+    # 天翼同步盘的数字 ID 为 0，不能用 or 回退。
+    return next((str(entry[key]) for key in keys if entry.get(key) not in (None, "")), "")
 
 
 class Cloud189CaptchaRequired(Exception):
@@ -51,7 +59,7 @@ class Cloud189Adapter(BaseCloudDriveAdapter):
     DRIVE_NAME = "天翼云盘"
     CONFIG_FORMAT = "kv"
     supports_move: bool = True
-    # R2-151 / R2-149: 天翼 open DELETE 批量接口为永久删除（不进网盘回收站）
+    # R2-151 / R2-149: 天翼 open DELETE 批量接口为物理删除（不进网盘回收站）
     delete_semantics: str = "permanent"
     supports_recycle: bool = False
     default_config = {
@@ -107,7 +115,7 @@ class Cloud189Adapter(BaseCloudDriveAdapter):
         {
             "key": "lsdir_cache_path",
             "label": "缓存路径",
-            "description": "lsdir 缓存刷新与网盘同步默认范围使用的根目录（网盘内路径）。",
+            "description": "目录缓存刷新与网盘同步默认范围使用的根目录（网盘内路径）。",
             "input_type": "text",
             "required": True,
             "secret": False,
@@ -116,7 +124,7 @@ class Cloud189Adapter(BaseCloudDriveAdapter):
         {
             "key": "static_lsdir_cache_path",
             "label": "静态缓存路径",
-            "description": "只做一次首扫并生成 lsdir 缓存的静态目录，适合完结类资源；仅在首次成功扫描或修改此配置后重扫，若位于缓存路径子树内会被普通扫描自动忽略。",
+            "description": "只做一次首扫并生成目录缓存的静态目录，适合完结类资源；仅在首次成功扫描或修改此配置后重扫，若位于缓存路径子树内会被普通扫描自动忽略。",
             "input_type": "text",
             "required": False,
             "secret": False,
@@ -211,7 +219,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         self._ssoncookie = self._cookie_kv.get("ssoncookie") or self._cookie_kv.get("SSON") or ""
         self._family_id = (self._cookie_kv.get("family_id") or self._cookie_kv.get("familyId") or "").strip()
         raw_space = str(self._cookie_kv.get("storage_space") or "personal").strip().lower()
-        self._storage_space = "family" if (raw_space == "family" and self._family_id) else "personal"
+        self._storage_space = raw_space
         self._protocol = (self._cookie_kv.get("protocol") or "pc").strip().lower()
         self._account_name = self._cookie_kv.get("name") or account_name or f"cloud189用户{self.index}"
         self._debug = (
@@ -245,6 +253,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
     ) -> requests.Response:
         if allow_redirects is not None:
             kwargs["allow_redirects"] = allow_redirects
+        if url.endswith(("createBatchTask.action", "moveFile.action")):
+            kwargs["idempotent"] = False
         self._throttle_request()
         resp = self._request_with_retry(method, url, session=self._session, timeout=timeout, **kwargs)
         if raise_status:
@@ -253,10 +263,12 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
 
     def _request_json(self, method: str, url: str, **kwargs) -> Any:
         resp = self._request(method, url, **kwargs)
-        try:
-            return resp.json()
-        except Exception:
-            raise RuntimeError((resp.text or "").strip()[:200] or "响应解析失败")
+        payload = self._safe_json_dict(resp, context="cloud189")
+        if url.endswith("/family/file/listFiles.action"):
+            folders, files = self._folder_and_file_lists(payload.get("fileListAO"))
+            if any(not isinstance(row, dict) or row.get("id") in (None, "") or not row.get("name") for row in folders + files):
+                raise AdapterProtocolError("天翼家庭云文件清单不完整")
+        return payload
 
     def _request_text(self, method: str, url: str, **kwargs) -> str:
         resp = self._request(method, url, **kwargs)
@@ -1212,7 +1224,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             raise RuntimeError(f"天翼批量{action_label}存在失败项（{'，'.join(detail_parts)}）")
 
     def _parse_time_to_ts(self, v: Any) -> int:
-        return parse_remote_timestamp_s(v, naive_tz=self._CN_TZ)
+        return self.parse_remote_timestamp_ms(v, naive_tz=self._CN_TZ) // 1000
 
     def _rsa_encrypt(self, text: str) -> str:
         try:
@@ -1830,7 +1842,16 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                         if not str(self._cookie_kv.get("refresh_token") or self._cookie_kv.get("refreshToken") or "").strip():
                             logger.info("[cloud189] cookie login ok but refresh_token missing, try isolated open-token supplement")
                             if self._user_name and self._password:
-                                self._ensure_open_tokens_after_login("cookie_supplement")
+                                from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
+
+                                acc_name = str(getattr(self, "account_name", "") or self._account_name or "").strip() or None
+                                with token_refresh_lock_context("cloud189", acc_name) as sup_cfg:
+                                    db_rt = str((sup_cfg or {}).get("refresh_token") or (sup_cfg or {}).get("refreshToken") or "").strip() if isinstance(sup_cfg, dict) else ""
+                                    if db_rt:
+                                        self._cookie_kv["refresh_token"] = db_rt
+                                        self._cookie_kv["refreshToken"] = db_rt
+                                    elif not (isinstance(sup_cfg, dict) and sup_cfg.get("__lock_timeout__")):
+                                        self._ensure_open_tokens_after_login("cookie_supplement")
                             else:
                                 logger.debug("[cloud189] supplement token skipped: username/password missing")
                         self.is_active = True
@@ -1974,6 +1995,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
 
     def _get_share_info_by_code_v2(self, share_code: str) -> Optional[Dict[str, Any]]:
         url = f"{self.HOST_URL}/api/open/share/getShareInfoByCodeV2.action"
+        count_detail_request(self.DRIVE_TYPE, url)
         resp = self._session.get(url, params={"noCache": str(time.time()), "shareCode": share_code}, timeout=15)
         if resp.status_code != 200:
             logger.warning(
@@ -1989,7 +2011,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                 res_msg = str(j.get("res_message") or j.get("resMessage") or "").strip()
                 res_code = str(j.get("res_code") or j.get("resCode") or "").strip()
                 ok = res_code in ("0", "") or j.get("res_code") == 0
-                file_id = str(j.get("fileId") or "")
+                file_id = _entry_id(j, "fileId")
                 share_mode = str(j.get("shareMode") or "3")
                 if ok:
                     share_id = str(j.get("shareId") or "")
@@ -2020,6 +2042,10 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                         "shareMode": share_mode,
                         "isFolder": bool(j.get("isFolder")),
                         "fileName": self._normalize_cloud189_name(j.get("fileName")),
+                        "shareDate": j.get("shareDate"),
+                        "expireTime": j.get("expireTime"),
+                        "expireType": j.get("expireType"),
+                        "creator": j.get("creator"),
                     }
                 if file_id:
                     logger.info(
@@ -2037,6 +2063,10 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                         "shareMode": share_mode,
                         "isFolder": bool(j.get("isFolder")),
                         "fileName": self._normalize_cloud189_name(j.get("fileName")),
+                        "shareDate": j.get("shareDate"),
+                        "expireTime": j.get("expireTime"),
+                        "expireType": j.get("expireType"),
+                        "creator": j.get("creator"),
                     }
                 if res_code or res_msg:
                     logger.warning(
@@ -2078,6 +2108,10 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             "shareMode": share_mode or "3",
             "isFolder": is_folder,
             "fileName": file_name,
+            "shareDate": self._xml_text(root, "shareDate"),
+            "expireTime": self._xml_text(root, "expireTime"),
+            "expireType": self._xml_text(root, "expireType"),
+            "creator": {"ownerAccount": self._xml_text(root, "creator/ownerAccount")},
         }
 
     def _check_access_code(self, share_code: str, access_code: str) -> Optional[str]:
@@ -2156,110 +2190,56 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             "descending": "true",
             "accessCode": access_code or "",
         }
-        merged: List[Dict[str, Any]] = []
-        page = 1
-        while True:
-            params["pageNum"] = page
-            resp = self._request("GET", url, params=params, timeout=15)
-            try:
-                j = resp.json()
-                if isinstance(j, dict) and int(j.get("res_code", 1)) != 0:
-                    logger.warning(
-                        "[cloud189] listShareDir failed share_id=%s file_id=%s share_mode=%s res_code=%s res_msg=%s passcode=%s",
-                        self._tail(str(meta.get("shareId") or "")),
-                        self._tail(str(file_id)),
-                        str(meta.get("shareMode") or ""),
-                        str(j.get("res_code") or ""),
-                        str(j.get("res_message") or ""),
-                        self._mask_passcode(access_code),
-                    )
-                    raise RuntimeError(j.get("res_message") or "解析分享失败")
-                ao = j.get("fileListAO") if isinstance(j, dict) else None
-                if not isinstance(ao, dict):
-                    break
-                total = int(ao.get("count") or 0)
-                folder_list = ao.get("folderList") or []
-                file_list = ao.get("fileList") or []
-                batch: List[Dict[str, Any]] = []
-                if isinstance(folder_list, list):
-                    for it in folder_list:
-                        if not isinstance(it, dict):
-                            continue
-                        batch.append(
-                            {
-                                "id": str(it.get("id") or ""),
-                                "parentId": str(it.get("parentId") or ""),
-                                "name": self._normalize_cloud189_name(it.get("name")),
-                                "createDate": it.get("createDate"),
-                                "lastOpTime": it.get("lastOpTime"),
-                                "size": 0,
-                                "isFolder": True,
-                            }
-                        )
-                if isinstance(file_list, list):
-                    for it in file_list:
-                        if not isinstance(it, dict):
-                            continue
-                        batch.append(
-                            {
-                                "id": str(it.get("id") or ""),
-                                "parentId": str(it.get("parentId") or ""),
-                                "name": self._normalize_cloud189_name(it.get("name")),
-                                "createDate": it.get("createDate"),
-                                "lastOpTime": it.get("lastOpTime"),
-                                "size": it.get("size") or 0,
-                                "isFolder": False,
-                            }
-                        )
-                merged.extend(batch)
-                if total and page * 60 >= total:
-                    break
-                if not batch:
-                    break
-            except Exception:
-                text = (resp.text or "").strip()
-                if not text.startswith("<?xml"):
-                    logger.warning(
-                        "[cloud189] listShareDir unexpected_body share_id=%s file_id=%s share_mode=%s body=%s",
-                        self._tail(str(meta.get("shareId") or "")),
-                        self._tail(str(file_id)),
-                        str(meta.get("shareMode") or ""),
-                        self._snippet(text),
-                    )
-                    raise RuntimeError("解析分享失败")
-                root = ET.fromstring(text)
-                file_list_node = root.find("fileList")
-                if file_list_node is None:
-                    break
-                count_text = self._xml_text(file_list_node, "count")
-                try:
-                    total = int(count_text) if count_text else 0
-                except Exception:
-                    total = 0
+
+        def fetch(page: int, size: int):
+            resp = self._request("GET", url, params={**params, "pageNum": page, "pageSize": size}, timeout=15)
+            text = (getattr(resp, "text", "") or "").lstrip()
+            if text.startswith("<?xml"):
+                node = ET.fromstring(text).find("fileList")
+                if node is None:
+                    raise AdapterProtocolError("天翼分享缺少 fileList", reason="missing_file_list", protocol_drift=True)
+                total = int(self._xml_text(node, "count") or 0)
                 batch = []
-                for child in list(file_list_node):
-                    if child.tag not in ("folder", "file"):
-                        continue
-                    item = {
-                        "id": self._xml_text(child, "id"),
-                        "parentId": self._xml_text(child, "parentId"),
-                        "name": self._normalize_cloud189_name(self._xml_text(child, "name")),
-                        "createDate": self._xml_text(child, "createDate"),
-                        "lastOpTime": self._xml_text(child, "lastOpTime"),
-                        "size": self._xml_text(child, "size"),
-                        "isFolder": child.tag == "folder",
+                for child in node:
+                    if child.tag in ("folder", "file"):
+                        item = {k: self._xml_text(child, k) for k in ("id", "parentId", "name", "createDate", "lastOpTime", "size")}
+                        item["isFolder"] = child.tag == "folder"
+                        item["name"] = self._normalize_cloud189_name(item["name"])
+                        batch.append(item)
+            else:
+                body = self._safe_json_dict(resp, required_keys=("res_code",), context="cloud189 share")
+                if int(body["res_code"]) != 0:
+                    raise RuntimeError(body.get("res_message") or "解析分享失败")
+                ao = body.get("fileListAO")
+                folders, files = self._folder_and_file_lists(ao)
+                total = int(ao.get("count") or 0)
+                batch = [
+                    {
+                        "id": _entry_id(it, "id"), "parentId": _entry_id(it, "parentId"),
+                        "name": self._normalize_cloud189_name(it.get("name")),
+                        "createDate": it.get("createDate"), "lastOpTime": it.get("lastOpTime"),
+                        "size": 0 if folder else it.get("size") or 0, "isFolder": folder,
                     }
-                    batch.append(item)
-                merged.extend(batch)
-                if total and page * 60 >= total:
-                    break
-                if not batch:
-                    break
-            page += 1
-            if page > 200:
-                break
-            time.sleep(0.2)
-        return merged
+                    for folder, entries in ((True, folders), (False, files)) for it in entries
+                ]
+            if any(not it["id"] or not it["name"] for it in batch):
+                raise AdapterProtocolError("天翼分享文件字段缺失", reason="invalid_share_item", protocol_drift=True)
+            return batch, total, None
+
+        return self._paginate_by_page(
+            fetch, convert_item=dict, fid_getter=lambda row: row["id"], page_size=60, max_pages=200,
+            strict=True, drive_label="天翼分享", on_after_page=lambda: time.sleep(0.2),
+        )
+
+    @staticmethod
+    def _folder_and_file_lists(ao: Any) -> tuple[list, list]:
+        if not isinstance(ao, dict) or not any(isinstance(ao.get(k), list) for k in ("folderList", "fileList")):
+            raise AdapterProtocolError("天翼缺少目录列表", reason="missing_fileListAO_lists", protocol_drift=True)
+        folders, files = ao.get("folderList"), ao.get("fileList")
+        if any(rows is not None and (not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows))
+               for rows in (folders, files)):
+            raise AdapterProtocolError("天翼目录列表格式异常", reason="invalid_file_list", protocol_drift=True)
+        return folders or [], files or []
 
     def _build_share_full_path_by_code_v2(
         self, share_meta: Dict[str, Any], root_file_id: str, target_file_id: str, access_code: str
@@ -2287,10 +2267,10 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                 try:
                     if not it.get("isFolder"):
                         continue
-                    cid = str(it.get("id") or "")
+                    cid = _entry_id(it, "id")
                     if not cid or cid in parent:
                         continue
-                    parent_id = str(it.get("parentId") or cur)
+                    parent_id = _entry_id(it, "parentId") or cur
                     parent[cid] = parent_id
                     name[cid] = str(it.get("name") or "")
                     q.append(cid)
@@ -2319,9 +2299,9 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             if meta2:
                 share_mode = str(meta2.get("shareMode") or "3")
                 share_id = str(meta2.get("shareId") or "")
-                file_id = str(meta2.get("fileId") or "")
+                file_id = _entry_id(meta2, "fileId")
                 # R2-127: 分享已过期/取消/无权限时 meta2 往往既无 shareId 也无 fileId 或带错误码，不能误报「提取码不能为空」
-                if meta2.get("errorCode") or meta2.get("expireType") == -1 or (not share_id and not file_id and share_mode != "1"):
+                if meta2.get("errorCode") or str(meta2.get("expireType")) == "-1" or (not share_id and not file_id and share_mode != "1"):
                     return {"status": 404, "message": "分享已失效或无权限", "data": {}}
                 if share_mode == "1":
                     if not passcode:
@@ -2342,7 +2322,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                         "[cloud189] get_stoken share_id_empty share=%s share_mode=%s file_id=%s",
                         self._tail(share_code),
                         share_mode,
-                        self._tail(str(meta2.get("fileId") or "")),
+                        self._tail(_entry_id(meta2, "fileId")),
                     )
                 stoken_obj = {
                     "shareId": share_id,
@@ -2351,7 +2331,13 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     "isFolder": bool(meta2.get("isFolder")),
                     "accessCode": passcode or "",
                 }
-                return {"status": 200, "data": {"stoken": json.dumps(stoken_obj, ensure_ascii=False)}}
+                creator = meta2.get("creator")
+                return {"status": 200, "data": {
+                    "stoken": json.dumps(stoken_obj, ensure_ascii=False),
+                    "shareDate": meta2.get("shareDate"),
+                    "expireTime": meta2.get("expireTime"),
+                    "creator": {"ownerAccount": creator.get("ownerAccount")} if isinstance(creator, dict) else None,
+                }}
 
             logger.warning(
                 "[cloud189] get_stoken fallback_web_share share=%s passcode=%s",
@@ -2370,7 +2356,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     self._tail(share_code),
                     self._snippet(html),
                 )
-                return {"status": 404, "message": "分享已失效或无权限", "data": {}}
+                return {"status": 502, "message": "分享页面响应解析失败", "data": {}}
             if is_file:
                 ok = self._verify_share_file(share_id, passcode or "")
                 if ok:
@@ -2445,14 +2431,14 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             access_code = ""
             share_id = str(meta2.get("shareId") or "")
             share_mode = str(meta2.get("shareMode") or "3")
-            root_file_id = str(meta2.get("fileId") or "")
+            root_file_id = _entry_id(meta2, "fileId")
             try:
                 st = json.loads(stoken) if stoken and stoken.strip().startswith("{") else {}
                 if isinstance(st, dict):
                     access_code = str(st.get("accessCode") or "")
                     token_share_id = str(st.get("shareId") or "").strip()
                     token_share_mode = str(st.get("shareMode") or "").strip()
-                    token_root_file_id = str(st.get("rootFileId") or "").strip()
+                    token_root_file_id = _entry_id(st, "rootFileId").strip()
                     if token_share_id and not share_id:
                         share_id = token_share_id
                     if token_share_mode:
@@ -2469,7 +2455,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                 if (not items) and file_id and (file_id != root_file_id) and str(file_id) not in ("0", "root", "/"):
                     file_items = self._list_share_dir_by_code_v2(share_meta, file_id, access_code, is_folder=False)
                     if file_items:
-                        parent_id = str(file_items[0].get("parentId") or "").strip()
+                        parent_id = _entry_id(file_items[0], "parentId").strip()
                         if parent_id and parent_id != file_id:
                             resolved_pdir_fid = parent_id
                             file_id = parent_id
@@ -2481,7 +2467,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             for it in items:
                 name = self._normalize_cloud189_name(it.get("name"))
                 is_folder = bool(it.get("isFolder"))
-                pid = str(it.get("parentId") or parent_id)
+                pid = _entry_id(it, "parentId") or parent_id
                 token = json.dumps({"pid": pid, "dir": 1 if is_folder else 0, "name": name}, ensure_ascii=False)
                 try:
                     size = int(it.get("size") or 0)
@@ -2540,7 +2526,10 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             parent_id = str(pdir_fid or "0")
         except Exception:
             parent_id = "0"
-        items = self._list_share_dir(share_id, verify_code, stoken or "", parent_id)
+        try:
+            items = self._list_share_dir(share_id, verify_code, stoken or "", parent_id)
+        except RuntimeError as exc:
+            return {"code": 1, "message": str(exc), "data": {"list": []}}
         data_list: List[Dict[str, Any]] = []
         for it in items:
             name = self._normalize_cloud189_name(it.get("fileName"))
@@ -2561,6 +2550,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
     def _get_share_file_info(self, share_id: str, access_code: str) -> Optional[Dict[str, Any]]:
         url = f"{self.HOST_URL}/shareFileVerifyPass.action"
         params = {"fileVO.id": share_id, "accessCode": access_code or ""}
+        count_detail_request(self.DRIVE_TYPE, url)
         resp = self._session.get(url, params=params, timeout=15)
         if resp.status_code != 200:
             return None
@@ -2581,9 +2571,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         parent_id: str,
     ) -> List[Dict[str, Any]]:
         url = f"{self.HOST_URL}/v2/listShareDir.action"
-        merged: List[Dict[str, Any]] = []
-        page = 1
-        while True:
+
+        def fetch(page: int, size: int):
             params: Dict[str, Any] = {
                 "shareId": share_id,
                 "verifyCode": verify_code,
@@ -2591,29 +2580,25 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                 "orderBy": 1,
                 "order": "ASC",
                 "pageNum": page,
-                "pageSize": 60,
+                "pageSize": size,
             }
             if parent_id not in ("0", "", None):
                 params["fileId"] = parent_id
             j = self._request_json("GET", url, params=params, timeout=15)
             if isinstance(j, dict) and "errorVO" in j:
                 raise RuntimeError("提取码错误或资源不可访问")
-            data = (j or {}).get("data") if isinstance(j, dict) else None
-            if not isinstance(data, list):
-                data = []
-            merged.extend(data)
-            record_count = (j or {}).get("recordCount") if isinstance(j, dict) else None
-            page_size = (j or {}).get("pageSize") if isinstance(j, dict) else None
-            page_num = (j or {}).get("pageNum") if isinstance(j, dict) else None
-            if isinstance(record_count, int) and isinstance(page_size, int) and isinstance(page_num, int):
-                if record_count <= page_size * page_num:
-                    break
-            if not data:
-                break
-            page += 1
-            if page > 100:
-                break
-        return merged
+            data = self._safe_json_dict(j, required_keys=("data",), context="cloud189 share")["data"]
+            if not isinstance(data, list) or any(
+                not isinstance(row, dict) or row.get("fileId") in (None, "") or not row.get("fileName") for row in data
+            ):
+                raise AdapterProtocolError("天翼分享列表格式异常", reason="invalid_share_list", protocol_drift=True)
+            count = j.get("recordCount")
+            return data, int(count) if count is not None else None, None
+
+        return self._paginate_by_page(
+            fetch, convert_item=dict, fid_getter=lambda row: str(row["fileId"]),
+            page_size=60, max_pages=100, strict=True, drive_label="天翼分享",
+        )
 
     def _map_root_fid(self, fid: str) -> str:
         if not fid or str(fid) in ("0", "root", "/"):
@@ -2621,11 +2606,15 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         return str(fid)
 
     def _convert_cloud189_entry(self, it: Dict[str, Any], *, is_root: bool, from_folder_list: bool = False) -> Dict[str, Any]:
-        is_folder = bool(it.get("isFolder")) if is_root else (from_folder_list or ("fileCount" in it) or bool(it.get("isFolder")))
+        fid = _entry_id(it, "fileId", "id") if is_root else _entry_id(it, "id")
+        if is_root:
+            is_folder = bool(it.get("isFolder", fid == "0"))
+        else:
+            is_folder = from_folder_list or "fileCount" in it or bool(it.get("isFolder"))
         content_hash = "" if is_folder else str(it.get("md5") or it.get("fileMd5") or it.get("content_hash") or "").strip().lower()
         return {
-            "fid": str(it.get("fileId" if is_root else "id", "") or ""),
-            "file_name": self._normalize_cloud189_name(it.get("fileName" if is_root else "name")),
+            "fid": fid,
+            "file_name": self._normalize_cloud189_name(it.get("fileName", it.get("name")) if is_root else it.get("name")),
             "dir": bool(is_folder),
             "size": (it.get("fileSize", 0) if is_root else it.get("size", 0)) or 0,
             "updated_at": self._parse_time_to_ts(it.get("lastOpTime") or it.get("createTime" if is_root else "createDate")),
@@ -2643,15 +2632,19 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         try:
             self._ensure_login()
             from app.extensions.adapters.cloud189_family_ops import is_family_storage_space, list_family_dir
+            if self._storage_space != "personal" and not is_family_storage_space(self):
+                raise ValueError("请先选择有效的家庭云空间")
             if is_family_storage_space(self):
                 return list_family_dir(self, pdir_fid, max_items=max_items)
             fid = self._map_root_fid(pdir_fid)
             host_url = self.get_effective_base_url(self.HOST_URL)
             init_page_size = self.get_effective_page_size(500, max_size=500)
+            if req := page_request(self):
+                init_page_size = req.size(init_page_size)
             if str(fid) == "-11":
                 url = f"{host_url}/api/portal/listFiles.action"
                 page_sz = [init_page_size]
-                fallback_sizes = [s for s in (200, 60) if s < init_page_size]
+                fallback_sizes = [] if req else [s for s in (200, 60) if s < init_page_size]
 
                 def _fetch_root(page: int, _size: int) -> tuple[list[Any], Optional[int], Optional[bool]]:
                     while True:
@@ -2669,15 +2662,15 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                         err_detail = (j.get("res_message") or j.get("errorMsg") or j.get("res_code") or j.get("errorCode")) if isinstance(j, dict) else "invalid response"
                         raise RuntimeError(f"获取天翼根目录列表失败: {err_detail}")
                     data = j.get("data")
-                    if not isinstance(data, list):
+                    if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
                         raise AdapterProtocolError("protocol_drift: 天翼根目录列表响应 data 字段缺失或非 list", reason="invalid_root_data_type", protocol_drift=True)
                     rc = j.get("recordCount")
                     total_hint = rc if isinstance(rc, int) and rc >= 0 else None
-                    return data, total_hint, (True if total_hint is None else None)
+                    return data, total_hint, None
 
                 merged = self._paginate_by_page(
                     _fetch_root,
-                    convert_item=lambda it: self._convert_cloud189_entry(it, is_root=True) if isinstance(it, dict) else None,
+                    convert_item=lambda it: self._convert_cloud189_entry(it, is_root=True),
                     page_size=init_page_size,
                     max_pages=100,
                     max_items=max_items,
@@ -2688,7 +2681,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
 
             url = f"{host_url}/api/open/file/listFiles.action"
             sub_sz = [init_page_size]
-            sub_fallback = [s for s in (200, 60) if s < init_page_size]
+            sub_fallback = [] if req else [s for s in (200, 60) if s < init_page_size]
 
             def _fetch_sub(page: int, _size: int) -> tuple[list[Any], Optional[int], Optional[bool]]:
                 while True:
@@ -2709,15 +2702,11 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     err_detail = (j.get("res_message") or j.get("errorMsg") or j.get("res_code") or j.get("errorCode")) if isinstance(j, dict) else "invalid response"
                     raise RuntimeError(f"获取天翼子目录列表失败: {err_detail}")
                 ao = j["fileListAO"]
-                raw_folders, raw_files = ao.get("folderList"), ao.get("fileList")
-                if ("folderList" not in ao and "fileList" not in ao) or (raw_folders is not None and not isinstance(raw_folders, list)) or (raw_files is not None and not isinstance(raw_files, list)):
-                    raise AdapterProtocolError("protocol_drift: 天翼子目录 fileListAO 缺少 folderList/fileList 列表字段", reason="missing_fileListAO_lists", protocol_drift=True)
-                batch: List[Tuple[bool, Dict[str, Any]]] = []
-                batch.extend((True, it) for it in (raw_folders or []) if isinstance(it, dict))
-                batch.extend((False, it) for it in (raw_files or []) if isinstance(it, dict))
+                raw_folders, raw_files = self._folder_and_file_lists(ao)
+                batch = [(True, it) for it in raw_folders] + [(False, it) for it in raw_files]
                 cnt = ao.get("count")
                 total_hint = cnt if isinstance(cnt, int) and cnt >= 0 else None
-                return batch, total_hint, (True if total_hint is None else None)
+                return batch, total_hint, None
 
             merged = self._paginate_by_page(
                 _fetch_sub,
@@ -2738,6 +2727,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         if not dir_path:
             return {"code": 1, "message": "目录不能为空", "data": {}}
         try:
+            tianyi.personal_only(self)
             self._ensure_login()
         except Exception as e:
             return {"code": 1, "message": str(e), "data": {}}
@@ -2747,7 +2737,10 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         parts = [x for x in p.split("/") if x]
         parent_id = "-11"
         for name in parts:
-            found = self._find_child_folder(parent_id, name)
+            try:
+                found = self._find_child_folder(parent_id, name)
+            except (AdapterProtocolError, requests.RequestException) as exc:
+                return {"code": 1, "message": str(exc), "data": {}}
             if found:
                 parent_id = found
                 continue
@@ -2765,7 +2758,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     parent_id = retry_found
                     continue
                 return {"code": 1, "message": f"mkdir failed: createFolder 异常且目录未找到 parent={parent_id} name={name}", "data": {}}
-            fid = j.get("fileId") if isinstance(j, dict) else None
+            fid = _entry_id(j, "fileId", "id") if isinstance(j, dict) else ""
             if not fid:
                 retry_found = self._find_child_folder(parent_id, name)
                 if retry_found:
@@ -2777,49 +2770,45 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         return {"code": 0, "message": "success", "data": {"fid": str(parent_id)}}
 
     def _find_child_folder(self, parent_id: str, folder_name: str) -> str:
-        try:
-            self._ensure_login()
-        except Exception as exc:
-            logger.debug("[cloud189] _find_child_folder ensure_login failed: %s", exc)
-            return ""
+        self._ensure_login()
         url = f"{self.HOST_URL}/api/open/file/listFiles.action"
-        page = 1
-        while True:
+        target_folder_norm = self._normalize_cloud189_name(folder_name)
+        last_page = 0
+
+        def fetch(page: int, size: int):
+            nonlocal last_page
+            last_page = page
             params = {
                 "folderId": str(parent_id),
                 "orderBy": "lastOpTime",
                 "descending": "true",
                 "pageNum": page,
-                "pageSize": 60,
+                "pageSize": size,
                 "iconOption": 5,
                 "mediaType": 0,
                 "noCache": str(time.time()),
             }
             resp = self._session.get(url, params=params, timeout=15)
-            if resp.status_code != 200:
-                return ""
-            try:
-                j = resp.json()
-            except Exception as exc:
-                logger.debug("[cloud189] _find_child_folder decode json failed parent=%s err=%s", parent_id, exc)
-                return ""
-            ao = j.get("fileListAO") or {}
-            folder_list = ao.get("folderList") or []
-            target_folder_norm = self._normalize_cloud189_name(folder_name)
-            if isinstance(folder_list, list):
-                for it in folder_list:
-                    if self._normalize_cloud189_name(it.get("name")) == target_folder_norm:
-                        return str(it.get("id", ""))
-            count = ao.get("count")
-            if isinstance(count, int) and page * 60 >= count:
-                break
-            if not folder_list:
-                break
-            page += 1
-            if page > 50:
-                break
-            time.sleep(0.1)
-        if page <= 2:
+            resp.raise_for_status()
+            j = self._safe_json_dict(resp, required_keys=("fileListAO",), context="cloud189 lookup")
+            folders, files = self._folder_and_file_lists(j["fileListAO"])
+            if any(not isinstance(it, dict) or it.get("id") in (None, "") or not it.get("name") for it in folders + files):
+                raise AdapterProtocolError("天翼目录项字段缺失", reason="invalid_child", protocol_drift=True)
+            count = j["fileListAO"].get("count")
+            batch = [{"fid": str(it["id"]), "name": self._normalize_cloud189_name(it["name"])} for it in folders]
+            batch.extend({"fid": str(it["id"]), "name": None} for it in files)
+            # A name miss is not a promise of another page. Let the paginator
+            # verify the total (or use short pages if the API omits it).
+            return batch, int(count) if str(count).isdigit() else None, None
+
+        rows = self._paginate_by_page(
+            fetch, convert_item=dict, page_size=60, max_pages=50, drive_label="天翼目录查找",
+            on_after_page=lambda: time.sleep(0.1),
+        )
+        for it in rows:
+            if it["name"] == target_folder_norm:
+                return it["fid"]
+        if last_page <= 2:
             try:
                 params_alt = {
                     "folderId": str(parent_id),
@@ -2832,14 +2821,11 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                 }
                 resp2 = self._session.get(url, params=params_alt, timeout=15)
                 if resp2.status_code == 200:
-                    j2 = resp2.json()
-                    ao2 = j2.get("fileListAO") or {}
-                    folder_list2 = ao2.get("folderList") or []
-                    target_folder_norm = self._normalize_cloud189_name(folder_name)
-                    if isinstance(folder_list2, list):
-                        for it in folder_list2:
-                            if self._normalize_cloud189_name(it.get("name")) == target_folder_norm:
-                                return str(it.get("id", ""))
+                    j2 = self._safe_json_dict(resp2, required_keys=("fileListAO",), context="cloud189 lookup")
+                    folder_list2, _ = self._folder_and_file_lists(j2["fileListAO"])
+                    for it in folder_list2:
+                        if self._normalize_cloud189_name(it.get("name")) == target_folder_norm:
+                            return str(it.get("id", ""))
             except Exception as exc:
                 logger.debug("[cloud189] _find_child_folder alt sort lookup failed parent=%s err=%s", parent_id, exc)
         return ""
@@ -2860,20 +2846,19 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                 logger.debug("[cloud189] _create_folder_fallback decode json failed err=%s", exc)
                 return ""
             if isinstance(j, dict):
-                fid = j.get("fileId") or j.get("id") or ""
+                fid = _entry_id(j, "fileId", "id")
                 if fid:
-                    return str(fid)
+                    return fid
                 res_data = j.get("data") or j.get("res") or {}
                 if isinstance(res_data, dict):
-                    fid = res_data.get("fileId") or res_data.get("id") or res_data.get("folderId") or ""
-                    if fid:
-                        return str(fid)
+                    return _entry_id(res_data, "fileId", "id", "folderId")
         except Exception as exc:
             logger.debug("[cloud189] _create_folder_fallback failed parent=%s name=%s err=%s", parent_id, folder_name, exc)
         return ""
 
     def rename(self, fid: str, file_name: str) -> Dict:
         try:
+            tianyi.personal_only(self)
             self._ensure_login()
             url = f"{self.HOST_URL}/api/open/file/renameFile.action"
             new_name = str(file_name or "").replace("/", "_").strip()
@@ -2900,24 +2885,11 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
 
     def delete(self, filelist: List[str]) -> Dict:
         try:
+            tianyi.personal_only(self)
             self._ensure_login()
             if not filelist:
                 return {"code": 0, "message": "success", "data": {}}
-            task_infos: List[Dict[str, Any]] = []
-            for fid in filelist:
-                info = self._get_file_info(fid)
-                if not info:
-                    continue
-                task_infos.append(
-                    {
-                        "fileId": str(info.get("fileId", fid)),
-                        "fileName": info.get("fileName", "") or "",
-                        "isFolder": 1 if info.get("isFolder") else 0,
-                    }
-                )
-            if not task_infos:
-                return {"code": 0, "message": "success", "data": {}}
-
+            task_infos = tianyi.verified_targets(self, filelist)
             task_id = self._open_batch_create_task("DELETE", task_infos, "")
             # R2-150: 按文件数动态计算轮询上限（每文件 1s，最少 60s），超时前再查一次最终状态防误报
             max_tries = max(120, len(task_infos) * 2)
@@ -2925,7 +2897,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             poll_started = time.monotonic()
             last_j: Any = None
             while True:
-                j = self._open_batch_check_task("DELETE", task_id)
+                j = tianyi.check_task(self._open_batch_check_task("DELETE", task_id), task_id)
                 last_j = j
                 status = j.get("taskStatus")
                 if self._debug:
@@ -2940,7 +2912,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     raise RuntimeError(str(msg or "删除失败"))
                 tries += 1
                 if tries >= max_tries:
-                    final_j = self._open_batch_check_task("DELETE", task_id)
+                    final_j = tianyi.check_task(self._open_batch_check_task("DELETE", task_id), task_id)
                     last_j = final_j
                     final_status = final_j.get("taskStatus")
                     if final_status in (4, "4"):
@@ -2980,6 +2952,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     f"天翼批量删除后仍有残留未删除（remaining={remaining[:10]}，count={len(remaining)}）"
                 )
             return {"code": 0, "message": "success", "data": {}}
+        except AdapterProtocolError as exc:
+            return exc.to_error_response()
         except Exception as e:
             return {"code": 1, "message": str(e), "data": {}}
 
@@ -2999,6 +2973,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
 
     def _move_single_file_open(self, file_id: str, target_folder_id: str) -> Dict[str, Any]:
         """R2-128: 天翼单文件移动兜底接口 /api/open/file/moveFile.action。"""
+        tianyi.personal_only(self)
         self._ensure_login()
         url = f"{self.HOST_URL}/api/open/file/moveFile.action"
         resp = self._request(
@@ -3021,6 +2996,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
     def move_files(self, fids: List[str], to_pdir_fid: str) -> Dict:
         """R2-128: 天翼云盘真实移动实现：优先 /api/open/batch/createBatchTask.action(type=MOVE)，失败兜底 moveFile.action。"""
         try:
+            tianyi.personal_only(self)
             self._ensure_login()
             cleaned_fids = [str(fid).strip() for fid in (fids or []) if str(fid).strip()]
             if not cleaned_fids:
@@ -3029,24 +3005,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             if not target_fid:
                 return {"code": 1, "message": "目标目录 ID 不能为空", "data": {}}
 
-            task_infos: List[Dict[str, Any]] = []
-            for fid in cleaned_fids:
-                info = self._get_file_info(fid)
-                if info:
-                    task_infos.append(
-                        {
-                            "fileId": str(info.get("fileId", fid)),
-                            "fileName": info.get("fileName", "") or "",
-                            "isFolder": 1 if info.get("isFolder") else 0,
-                        }
-                    )
-                else:
-                    # m-13: _get_file_info 失败时禁止硬编码 isFolder=0 盲移文件夹，先探测是否为目录否则明确报错
-                    is_folder_probe = self._probe_is_folder(fid)
-                    if is_folder_probe is None:
-                        raise RuntimeError(f"无法确认天翼云盘条目类型（fid={fid}），拒绝按普通文件盲移")
-                    task_infos.append({"fileId": fid, "fileName": "", "isFolder": 1 if is_folder_probe else 0})
-
+            task_infos = tianyi.verified_targets(self, cleaned_fids)
             batch_failed_ids: List[str] = []
             try:
                 task_id = self._open_batch_create_task("MOVE", task_infos, target_folder_id=target_fid)
@@ -3079,7 +3038,9 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     "data": {"task_id": task_id, "target_folder_id": target_fid, "count": len(cleaned_fids)},
                 }
             except Exception as batch_exc:
-                fallback_fids = batch_failed_ids if batch_failed_ids else cleaned_fids
+                if not batch_failed_ids or not set(batch_failed_ids).issubset(cleaned_fids):
+                    raise
+                fallback_fids = batch_failed_ids
                 logger.warning(
                     "[cloud189] 批量移动失败，尝试单文件 moveFile.action 兜底 (count=%s): %s",
                     len(fallback_fids),
@@ -3122,12 +3083,11 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         url = f"{self.HOST_URL}/v2/getFileInfo.action"
         resp = self._session.get(url, params={"fileId": str(file_id)}, timeout=15)
         if resp.status_code != 200:
-            return None
+            raise AdapterProtocolError("获取天翼文件详情失败，已停止操作", code=resp.status_code)
         try:
             j = resp.json()
         except ValueError as exc:
-            logger.debug("[cloud189] _get_file_info parse json failed: %s", exc)
-            return None
+            raise AdapterProtocolError("天翼返回的文件详情无法识别，已停止操作") from exc
         if not isinstance(j, dict):
             return None
         if self._has_api_error(j):
@@ -3138,7 +3098,6 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             return None
         if "fileName" in j:
             j["fileName"] = self._normalize_cloud189_name(j.get("fileName"))
-        j["isFolder"] = bool(j.get("isFolder")) or str(j.get("isFolder", "")).strip() == "1"
         return j
 
     def _is_file_still_present_after_delete(self, file_id: str) -> bool:
@@ -3149,6 +3108,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
 
     def get_fids(self, file_paths: List[str]) -> List[Dict]:
         try:
+            tianyi.personal_only(self)
             self._ensure_login()
         except Exception as exc:
             logger.debug("[cloud189] get_fids ensure_login failed: %s", exc)
@@ -3176,6 +3136,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         """R2-133 / v2.28.4 / v2.31.0 / v3.1.0: 按 fileId 换取天翼 CDN 直链（支持家庭云空间隔离与 >950MB 短路）。"""
         self._ensure_login()
         from app.extensions.adapters.cloud189_family_ops import get_family_download_url, is_family_storage_space
+        if self._storage_space != "personal" and not is_family_storage_space(self):
+            raise ValueError("请先选择有效的家庭云空间")
         if is_family_storage_space(self):
             return get_family_download_url(self, file_id, user_agent=user_agent, file_size=file_size)
         fid = str(file_id or "").strip()
@@ -3328,6 +3290,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         return fetch_family_list(self)
 
     def _create_batch_task(self, task_type: str, task_infos: List[Dict[str, Any]], target_folder_id: str, share_id: str = "") -> str:
+        tianyi.personal_only(self)
         self._ensure_login()
         url = f"{self.HOST_URL}/createBatchTask.action"
         data: Dict[str, Any] = {"type": task_type, "taskInfos": json.dumps(task_infos, ensure_ascii=False)}
@@ -3341,19 +3304,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             j = json.loads(task_id)
         except Exception:
             j = None
-        if isinstance(j, dict) and "taskId" in j:
-            task_id = j["taskId"]
-        if not task_id:
-            raise RuntimeError("创建任务失败")
-        if self._debug:
-            try:
-                logger.info(
-                    f"[cloud189] createBatchTask ok: type={task_type} taskId={task_id} "
-                    f"items={len(task_infos)} target={target_folder_id} shareId={share_id}"
-                )
-            except Exception as exc:
-                logger.debug("[cloud189] log createBatchTask skipped: %s", exc)
-        return task_id
+        return tianyi.task_id(j if j is not None else task_id)
 
     def _check_batch_task(self, task_type: str, task_id: str) -> Dict[str, Any]:
         self._ensure_login()
@@ -3366,6 +3317,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         return j
 
     def _open_batch_create_task(self, task_type: str, task_infos: List[Dict[str, Any]], target_folder_id: str = "") -> str:
+        tianyi.personal_only(self)
         self._ensure_login()
         url = f"{self.HOST_URL}/api/open/batch/createBatchTask.action"
         data: Dict[str, Any] = {"type": task_type, "taskInfos": json.dumps(task_infos, ensure_ascii=False)}
@@ -3383,16 +3335,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             j = resp.json()
         except Exception:
             j = None
-        if isinstance(j, dict):
-            if int(j.get("res_code", 1)) != 0:
-                raise RuntimeError(str(j.get("res_message") or j.get("msg") or "创建任务失败"))
-            task_id = str(j.get("taskId") or j.get("task_id") or j.get("data") or "")
-            if task_id:
-                return task_id
-        task_id = (resp.text or "").strip().strip('"').strip("'")
-        if not task_id:
-            raise RuntimeError("创建任务失败")
-        return task_id
+        return tianyi.task_id(j if j is not None else resp.text.strip())
 
     def _open_batch_check_task(self, task_type: str, task_id: str) -> Dict[str, Any]:
         self._ensure_login()
@@ -3410,7 +3353,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             raise RuntimeError("查询任务失败")
         if int(j.get("res_code", 0) or 0) not in (0,):
             raise RuntimeError(str(j.get("res_message") or j.get("msg") or "查询任务失败"))
-        return j
+        return tianyi.check_task(j, task_id)
 
     def save_file(
         self,
@@ -3422,6 +3365,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         file_names: List[str] = None,
     ) -> Dict:
         try:
+            tianyi.personal_only(self)
             self._ensure_login()
             if not fid_list:
                 return {"code": 0, "message": "success", "data": {"task_id": ""}}
@@ -3478,10 +3422,6 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     return {"code": 1, "message": str(e) or "解析分享失败", "data": {}}
             target = self._map_root_fid(to_pdir_fid)
 
-            before_items: Dict[str, str] = {}
-            if file_names:
-                before_items = self.snapshot_dest_dir_items(target, max_items=1000)
-
             task_infos: List[Dict[str, Any]] = []
             for i, fid in enumerate(fid_list):
                 token = (fid_token_list[i] if fid_token_list and i < len(fid_token_list) else "") or ""
@@ -3506,33 +3446,14 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     }
                 )
             task_id = self._create_batch_task("SHARE_SAVE", task_infos, target, share_id=share_id)
-
-            if not file_names:
-                return {"code": 0, "message": "success", "data": {"task_id": task_id}}
-
-            aligned = self.align_saved_fids_from_dir(
-                target,
-                file_names,
-                before_items=before_items,
-                max_items=1000,
-                timeout_seconds=120,
-                interval_seconds=2,
-                accept_partial_best=True,
-            )
-
-            return {
-                "code": 0,
-                "message": "success",
-                "data": {"task_id": task_id, "save_as_top_fids": aligned, "_sync": True},
-            }
+            return {"code": 0, "message": "已提交转存任务", "data": {"task_id": tianyi.task_id(task_id)}}
         except Exception as e:
             return {"code": 1, "message": str(e), "data": {}}
 
     def query_task(self, task_id: str) -> Dict:
         try:
             self._ensure_login()
-            if not task_id:
-                return {"code": 0, "message": "ok", "data": {"save_as": {"save_as_top_fids": []}}}
+            task_id = tianyi.task_id(task_id)
             tries = 0
             last_status = None
             last_j: Any = None
@@ -3557,6 +3478,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                             raise RuntimeError(err)
                     else:
                         raise RuntimeError(err)
+                tianyi.check_task(j, task_id)
                 status = j.get("taskStatus")
                 last_status = status
                 last_j = j
@@ -3576,7 +3498,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             ids = j.get("successedFileIdList") or j.get("successedFileIdList".lower()) or []
             if not isinstance(ids, list):
                 ids = []
-            save_as_top_fids = [str(x) for x in ids if str(x)]
+            from ._parts_a1b.ownership import validate_receipt
+            save_as_top_fids = validate_receipt(ids)
             failed_count, failed_ids = self._extract_batch_failures(j)
             if failed_count > 0 or failed_ids:
                 if not save_as_top_fids:
@@ -3596,12 +3519,13 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                         "partial_failure": True,
                     },
                 }
-            return {"code": 0, "message": "ok", "data": {"save_as": {"save_as_top_fids": save_as_top_fids}}}
+            return {"code": 0, "message": "ok", "data": {"status": 2, "save_as": {"save_as_top_fids": save_as_top_fids}}}
         except Exception as e:
             return {"code": 1, "message": str(e), "data": {"save_as": {"save_as_top_fids": []}}}
 
     # ── v2.37.10: 天翼云盘官方原生回收站列表与定期清空（CLEAR_RECYCLE 批量任务） ──
     supports_recycle_clean: bool = True
+    _parse_recycle_keep_days = staticmethod(tianyi.keep_days)
 
     @staticmethod
     def _parse_cloud189_recycle_ts(raw_time: Any) -> int:
@@ -3610,6 +3534,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
 
     def recycle_list(self, page: int = 1, size: int = 50) -> List[Dict[str, Any]]:
         """列出天翼云盘官方原生回收站文件与目录（/api/open/file/listRecycleBinFiles.action）。"""
+        tianyi.personal_only(self)
         self._ensure_login()
         p = max(1, int(page or 1))
         ps = max(1, min(int(size or 50), 100))
@@ -3622,17 +3547,15 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             raise_status=False,
         )
         resp.raise_for_status()
-        payload = resp.json() if resp.text else {}
+        payload = self._safe_json_dict(resp, context="cloud189 recycle")
         if not isinstance(payload, dict) or self._has_api_error(payload):
             msg = str((payload or {}).get("res_message") or (payload or {}).get("msg") or "获取天翼回收站列表失败")
             raise RuntimeError(msg)
 
         meta_cache: Dict[str, Dict[str, Any]] = getattr(self, "_recycle_item_meta", None) or {}
         out: List[Dict[str, Any]] = []
-        for is_dir, key in ((True, "folderList"), (False, "fileList")):
-            raw_items = payload.get(key) or []
-            if not isinstance(raw_items, list):
-                continue
+        folders, files = self._folder_and_file_lists(payload)
+        for is_dir, raw_items in ((True, folders), (False, files)):
             for it in raw_items:
                 if not isinstance(it, dict):
                     continue
@@ -3661,6 +3584,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
 
     def _run_clear_recycle_batch(self, task_infos: List[Dict[str, Any]]) -> int:
         """提交天翼原生回收站彻底删除批量任务（type=CLEAR_RECYCLE）并轮询完成。"""
+        tianyi.personal_only(self)
         if not task_infos:
             return 0
         task_id = self._open_batch_create_task("CLEAR_RECYCLE", task_infos, "")
@@ -3668,7 +3592,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         for _ in range(max_tries):
             chk = self._open_batch_check_task("CLEAR_RECYCLE", task_id)
             status = chk.get("taskStatus")
-            if status in (4, "4", 2, "2"):
+            if status in (4, "4"):
                 self._raise_if_batch_failed(chk, "CLEAR_RECYCLE")
                 succeeded = chk.get("successedCount")
                 try:
@@ -3689,7 +3613,10 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         password: str = "",
     ) -> Dict[str, Any]:
         """彻底清理天翼云盘官方原生回收站（record_ids=None 时全量清空，否则仅彻底清理指定 ID）。"""
-        del password  # 天翼原生回收站清空复用当前登录态，无需额外安全密码
+        tianyi.personal_only(self)
+        self._parse_recycle_keep_days(self.config.get("recycle_keep_days", 30))
+        if record_ids is None and self.config.get("recycle_auto_clean_enabled"):
+            raise ValueError("定时清理必须指定已过期的文件，已阻止全量清空")
         self._ensure_login()
         meta_cache: Dict[str, Dict[str, Any]] = dict(getattr(self, "_recycle_item_meta", None) or {})
         targets: List[Dict[str, Any]] = []
@@ -3731,7 +3658,9 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                         break
             for rid in clean_ids:
                 meta = meta_cache.get(rid)
-                targets.append(dict(meta) if meta is not None else {"fileId": rid, "fileName": "", "isFolder": 0})
+                if not meta or str(meta.get("fileId")) != rid:
+                    raise ValueError("未能核实回收站中的目标，已停止清理")
+                targets.append(dict(meta))
 
         if not targets:
             return {"code": 0, "message": "天翼原生回收站已为空", "data": {"cleaned": 0}}
@@ -3744,10 +3673,12 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
     supports_create_share: bool = True
 
     def create_share(self, fids: List[str], *, expire_days: int = 1, password: str = "") -> Dict[str, Any]:
+        tianyi.personal_only(self)
         from app.extensions.adapters.drive_share_ops import cloud189_create_share
         return cloud189_create_share(self, fids, expire_days=expire_days, password=password)
 
     def delete_share(self, share_id: str) -> Dict[str, Any]:
+        tianyi.personal_only(self)
         from app.extensions.adapters.drive_share_ops import cloud189_delete_share
         return cloud189_delete_share(self, share_id)
 
@@ -3764,7 +3695,7 @@ Cloud189Adapter.config_fields.extend(
         {
             "key": "recycle_auto_clean_enabled",
             "label": "定时自动清空原生回收站",
-            "description": "默认关闭。开启后，每日定时清理任务（03:15）及手动「清理到期回收站」会在清理 /_回收 隔离区后，自动彻底删除天翼官方回收站中超过保留天数的文件（清空后永久不可恢复；可在「网盘管理 → 文件/回收站 → 官方原生回收站」提前预览，面板删除保护区 /_回收 仍独立保留）。",
+            "description": "默认关闭。开启后，每日定时清理任务（03:15）及手动「清理到期回收站」会在清理 /_回收 隔离区后，自动物理删除天翼官方回收站中超过保留天数的文件（清空后不可恢复；可在「网盘管理 → 文件/回收站 → 官方原生回收站」提前预览，面板删除保护区 /_回收 仍独立保留）。",
             "input_type": "switch",
             "required": False,
             "secret": False,
@@ -3773,7 +3704,7 @@ Cloud189Adapter.config_fields.extend(
         {
             "key": "recycle_keep_days",
             "label": "原生回收站保留天数",
-            "description": "仅永久清理删除超过该天数的天翼官方回收站条目（默认 30 天）；填 0 表示每次定时任务直接清空全部天翼原生回收站（不可恢复，请先在面板「官方原生回收站」核对内容）。",
+            "description": "只清理超过保留天数的条目，请填写 1 到 365 的整数，默认 30 天。",
             "input_type": "text",
             "required": False,
             "secret": False,

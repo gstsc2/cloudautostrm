@@ -4,8 +4,15 @@ import type {
   FlushPendingQualityWaitResponse,
   MagicRegexResponse,
   RepairBannedTasksResponse,
+  SharePreviewBatchPayload,
   SharePreviewBatchResponse,
   SharePreviewResponse,
+  SlotCutoverConfirmIn,
+  SlotCutoverConfirmOut,
+  SlotCutoverPreviewOut,
+  SlotCutoverRollbackIn,
+  SlotCutoverRollbackOut,
+  SlotCutoverStatusOut,
   StopCompletedDramaTasksResponse,
   TaskExecutionItem,
   TaskItem,
@@ -16,6 +23,49 @@ import { detectDriveTypeByUrl } from '@/utils/driveType'
 
 export async function fetchTasks() {
   const { data } = await http.get<TaskItem[]>('/tasks')
+  return data
+}
+
+// The dialog translates failures locally. Never show raw verification codes in a global toast.
+const cutoverHeaders = { 'X-Silent-Toast': '1' }
+
+function cutoverKey() {
+  // Local HTTP installations may have getRandomValues but no randomUUID.
+  return crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+export async function fetchSlotCutoverPreview(taskId: number, signal?: AbortSignal) {
+  const { data } = await http.get<SlotCutoverPreviewOut>(`/tasks/${taskId}/slot-cutover/preview`, {
+    signal, headers: cutoverHeaders,
+  })
+  return data
+}
+
+export async function fetchSlotCutoverStatus(taskId: number, signal?: AbortSignal) {
+  const { data } = await http.get<SlotCutoverStatusOut>(`/tasks/${taskId}/slot-cutover/status`, {
+    signal, headers: cutoverHeaders,
+  })
+  return data
+}
+
+export async function confirmSlotCutover(taskId: number, input: Omit<SlotCutoverConfirmIn, 'idempotency_key'>) {
+  const { data } = await http.post<SlotCutoverConfirmOut>(`/tasks/${taskId}/slot-cutover/confirm`, {
+    task_uid: input.task_uid,
+    preview_token: input.preview_token,
+    expected_binding_version: input.expected_binding_version,
+    expected_route_epoch: input.expected_route_epoch,
+    idempotency_key: cutoverKey(),
+  }, { headers: cutoverHeaders })
+  return data
+}
+
+export async function rollbackSlotCutover(taskId: number, input: Omit<SlotCutoverRollbackIn, 'idempotency_key'>) {
+  const { data } = await http.post<SlotCutoverRollbackOut>(`/tasks/${taskId}/slot-cutover/rollback`, {
+    task_uid: input.task_uid,
+    expected_route_epoch: input.expected_route_epoch,
+    idempotency_key: cutoverKey(),
+  }, { headers: cutoverHeaders })
   return data
 }
 
@@ -146,12 +196,12 @@ export async function previewShare(payload: {
   exclude_keywords?: string[] | string | null
   tmdb_season_skip_unmatched?: boolean
   allow_archives?: boolean
-}) {
-  const { data } = await http.post<SharePreviewResponse>('/tasks/share/preview', payload)
+}, signal?: AbortSignal) {
+  const { data } = await http.post<SharePreviewResponse>('/tasks/share/preview', payload, { signal })
   return data
 }
 
-export async function previewShareBatch(payload: { shareurls: string[]; account_name?: string | null }) {
+export async function previewShareBatch(payload: SharePreviewBatchPayload) {
   const accountName = payload.account_name ?? null
   const shareurls = (payload.shareurls || []).map((x) => String(x || '').trim()).filter(Boolean)
   if (!shareurls.length) return { items: [] }
@@ -160,7 +210,12 @@ export async function previewShareBatch(payload: { shareurls: string[]; account_
   const postOnce = async (batch: string[]) => {
     const { data } = await http.post<SharePreviewBatchResponse>(
       '/tasks/share/preview-batch',
-      { shareurls: batch, account_name: accountName },
+      {
+        shareurls: batch,
+        account_name: accountName,
+        ...(payload.identify !== undefined ? { identify: payload.identify } : {}),
+        ...(payload.allow_ai ? { allow_ai: true } : {}),
+      },
       { headers: { 'X-Retryable': '1' } },
     )
     return data

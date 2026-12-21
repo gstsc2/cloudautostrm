@@ -1,3 +1,92 @@
+import type { ApiJsonBody, ApiSchemas } from './openapiContractChecks'
+
+export type RoutingOffloadMode = 'auto' | 'existing_only' | 'jit' | 'post_ingest_mirror'
+export type SavedOffloadMode = RoutingOffloadMode | 'mirror_only'
+
+// PATCH has a typed OpenAPI body. GET and PATCH return the same expanded state.
+export type AccountTopology = ApiSchemas['AccountTopology'] & {
+  master_playback_policy?: 'master_active' | 'master_fallback_only' | 'master_storage_only'
+  offload_mode?: SavedOffloadMode
+  always_proxy?: boolean
+}
+export type RoutingDrive = AccountTopology['drive_type']
+export type RoutingDeployment = ApiSchemas['Deployment']
+export type RoutingPolicyV2 = Omit<ApiSchemas['RoutingPolicyV2'], 'account_topology'> & {
+  account_topology: AccountTopology[]
+}
+export type PolicyPatch = ApiJsonBody<'/api/dl302/routing-workbench', 'patch'>
+
+export interface ProviderCapabilities {
+  strict_egress: boolean
+  max_concurrent_egress_default: number
+  recent_ip_history_min: number
+  write_per_min: number
+  write_per_hour: number
+  batch_limit: number
+  seed_mode: string
+  remote_delete: boolean
+  recycle_purge: boolean
+  auto_eviction: boolean
+  ua_bound: boolean
+  ip_bound: boolean
+  supports_rapid_quick_prep: boolean
+  supports_family_shared_fid: boolean
+  channels: string[]
+  requires_header_compat: boolean
+  supports_same_drive_share_jit: boolean
+  v2_requires_referer: boolean
+}
+
+export interface CompiledPolicySnapshot extends RoutingPolicyV2 {
+  effective_drives: Record<RoutingDrive, ProviderCapabilities>
+  effective_accounts: Record<string, {
+    enabled: boolean
+    proxy: boolean
+    always_proxy?: boolean
+    max_egress: number
+    ip_history_min: number
+  }>
+  warnings: string[]
+}
+
+export interface RoutingOutcomeMetrics {
+  link_delivery_rate: number | null
+  confirmed_playback_rate: number | null
+  feedback_coverage_rate: number | null
+  unknown_rate: number | null
+  policy_reject_rate: number | null
+  upstream_error_rate: number | null
+  timeout_rate: number | null
+}
+
+export interface ProxyDetection {
+  viewer_egress: string
+  egress_trust: 'unknown' | 'ambiguous' | 'direct_verified' | 'trusted_proxy_verified'
+  suggested_cidr: string
+  requires_confirmation: boolean
+  source?: 'admin_request' | 'playback_telemetry'
+  playback_suggested_cidrs?: string[]
+  impact_note: string
+}
+
+export type RoutingAuthoritySource = 'go_authority' | 'ledger_db'
+
+export interface RoutingWorkbenchV2 {
+  authority_source?: RoutingAuthoritySource
+  authority_ready?: boolean
+  authority_epoch?: number
+  policy_v2: RoutingPolicyV2
+  compiled_policy: CompiledPolicySnapshot
+  saved_revision: number
+  applied_go_revision: number
+  go_snapshot_synced: boolean
+  go_snapshot_error: string
+  readiness_summary: { ready_replicas: number; warnings: string[] }
+  outcome_metrics: RoutingOutcomeMetrics
+  provider_capabilities: Record<RoutingDrive, ProviderCapabilities>
+  proxy_detection: ProxyDetection
+}
+
 export type DL302CASTask = {
   id: number
   task_id: string
@@ -141,6 +230,7 @@ export type DL302Config = {
   strm_prefix_url?: string | null
   strm_include_cas_root_dir: boolean
   strm_embed_fid_anchor?: boolean
+  strm_sidecar_mode?: 'off' | 'incremental_subtitle' | 'manual_full'
   strm_mirror_sidecars?: boolean
   strm_sidecar_categories?: ('subtitle' | 'nfo' | 'artwork')[]
   strm_sidecar_max_files?: number
@@ -149,7 +239,7 @@ export type DL302Config = {
   strm_source_priority: 'video_first' | 'cas_first'
   cas_workers: number
   dl2_strm_drives?: string[]
-  dl2_route_strategy?: 'priority' | 'weighted_rr' | 'smart' | 'sticky_ip'
+  dl2_route_strategy?: 'priority' | 'weighted_rr' | 'smart' | 'sticky_ip' | 'least_used'
   dl2_prefer_cached_account?: boolean
   dl2_default_master_policy?: 'master_fallback_only' | 'master_storage_only' | 'master_active'
   dl2_sticky_scope?: 'auto' | 'client_ip' | 'client_ip_path' | 'device_id'

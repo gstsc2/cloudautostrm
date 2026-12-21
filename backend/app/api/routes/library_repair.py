@@ -54,6 +54,9 @@ class LibraryRepairApplyIn(BaseModel):
     download_images: bool = True
     force: bool = False
     async_mode: bool = False
+    rules_generation: int | None = None
+    rules_fingerprint: str | None = Field(default=None, max_length=128)
+    manually_edited: bool = False
 
 
 class LibraryRepairRollbackIn(BaseModel):
@@ -150,6 +153,9 @@ def post_apply(
             scrape_overwrite=payload.scrape_overwrite,
             download_images=payload.download_images,
             force=payload.force,
+            rules_generation=payload.rules_generation,
+            rules_fingerprint=payload.rules_fingerprint,
+            manually_edited=payload.manually_edited,
         )
     return library_repair.apply_library_repair(
         db,
@@ -167,6 +173,9 @@ def post_apply(
         scrape_overwrite=payload.scrape_overwrite,
         download_images=payload.download_images,
         force=payload.force,
+        rules_generation=payload.rules_generation,
+        rules_fingerprint=payload.rules_fingerprint,
+        manually_edited=payload.manually_edited,
     )
 
 

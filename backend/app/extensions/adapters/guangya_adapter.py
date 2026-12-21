@@ -14,7 +14,10 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import requests
 
-from app.extensions.adapters.base_adapter import BaseCloudDriveAdapter
+from app.extensions.adapters.adapter_pagination import truncated_listing
+from ._parts_a1b.guangya import collect
+from ._parts_a1b.ownership import valid_id
+from app.extensions.adapters.base_adapter import BaseCloudDriveAdapter, PaginationLimitError
 from app.extensions.adapters.drive_auth import DriveAuthRequired
 from app.extensions.adapters.guangya_protocol import (
     _clean_text,
@@ -137,12 +140,17 @@ class GuangyaClientLite:
         timeout: int | float = 20,
         **kwargs,
     ) -> requests.Response:
-        if self.refresh_token_value and self.token_expires_at and time.time() >= self.token_expires_at:
+        if retry_on_401 and self.refresh_token_value and self.token_expires_at and time.time() >= self.token_expires_at:
             self.refresh_token(failed_access_token=self.token or None, proactive=True)
         merged_headers = {"traceparent": generate_traceparent()}
         if headers:
             merged_headers.update(headers)
         used_token = self.token
+        if url.endswith(("/restore_share", "/create_dir", "/rename", "/move_file")):
+            retry_on_401 = False
+            kwargs["allow_redirects"] = False
+            if self._request_fn is not None:
+                kwargs["idempotent"] = False
         if self._request_fn is not None:
             response = self._request_fn(method, url, session=self._session, headers=merged_headers, timeout=timeout, **kwargs)
         else:
@@ -285,27 +293,49 @@ class GuangyaClientLite:
                         }
                     if db_rt and not refresh_token and db_rt != self.refresh_token_value:
                         self.refresh_token_value = db_rt
+                    if latest_cfg.get("__refresh_unknown_outcome__") or latest_cfg.get("__reauth_required__"):
+                        raise RuntimeError(
+                            str(latest_cfg.get("__reauth_reason__") or "光鸭单次刷新令牌结果未知，已停止自动重放，请重新授权")
+                        )
                     if latest_cfg.get("__lock_timeout__"):
                         raise RuntimeError("光鸭令牌刷新锁竞争超时，请稍后重试")
 
                 token = _clean_text(refresh_token or self.refresh_token_value)
                 if not token:
                     raise RuntimeError("无可用的 refresh_token")
+                acc_name = self._account_name_getter() if callable(self._account_name_getter) else None
+                if self._drive_type and acc_name:
+                    from app.extensions.runtime.adapter_credential_store import record_refresh_dispatch
+
+                    if not record_refresh_dispatch(self._drive_type, acc_name, token):
+                        raise RuntimeError("光鸭单次刷新令牌派发留痕落库失败，已中止外发刷新请求")
                 headers = self._account_headers()
                 headers["x-action"] = "401"
                 headers["authorization"] = None
-                response = self._session.post(
-                    f"{self.API_ACCOUNT}/auth/token",
-                    headers=headers,
-                    json={
-                        "client_id": self.CLIENT_ID,
-                        "grant_type": "refresh_token",
-                        "refresh_token": token,
-                    },
-                    timeout=20,
-                )
-                response.raise_for_status()
-                payload = response.json()
+                try:
+                    response = self._session.post(
+                        f"{self.API_ACCOUNT}/auth/token",
+                        headers=headers,
+                        json={
+                            "client_id": self.CLIENT_ID,
+                            "grant_type": "refresh_token",
+                            "refresh_token": token,
+                        },
+                        timeout=20,
+                    )
+                    response.raise_for_status()
+                    payload = response.json()
+                except Exception as exc:
+                    if self._drive_type and acc_name:
+                        from app.extensions.runtime.adapter_credential_store import record_refresh_unknown_outcome
+
+                        record_refresh_unknown_outcome(
+                            self._drive_type,
+                            acc_name,
+                            token,
+                            reason=f"光鸭单次刷新令牌请求异常（{type(exc).__name__}），结果未知，已停止自动重放",
+                        )
+                    raise
                 access_token = _clean_text(payload.get("access_token"))
                 if access_token:
                     self.token = access_token
@@ -363,6 +393,15 @@ class GuangyaClientLite:
                 return self._request_json("POST", f"{self.API_USERRES_V2}/file/create_dir", json=data)
             raise
 
+    def fs_move(self, file_ids: list[str], parent_id: str | int | None = None) -> dict[str, Any]:
+        data = {"fileIds": file_ids, "parentId": "" if parent_id in (None, "", "0", "/", "root") else str(parent_id)}
+        try:
+            return self._request_json("POST", f"{self.API_USERRES}/file/move_file", json=data)
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                return self._request_json("POST", f"{self.API_USERRES_V2}/file/move_file", json=data)
+            raise
+
     def fs_rename(self, file_id: str, new_name: str) -> dict[str, Any]:
         return self._request_json(
             "POST",
@@ -371,7 +410,7 @@ class GuangyaClientLite:
         )
 
     def fs_delete(self, file_ids: list[str]) -> dict[str, Any]:
-        return self._request_json("POST", f"{self.API_USERRES}/file/delete_file", json={"fileIds": file_ids})
+        raise RuntimeError("光鸭云盘无回收站，系统底层已硬性禁止远程删除云端文件")
 
     def fs_detail(self, file_id: str) -> dict[str, Any]:
         return self._request_json("POST", f"{self.API_USERRES}/file/get_file_detail", json={"fileId": file_id})
@@ -379,8 +418,14 @@ class GuangyaClientLite:
     def fs_download_url(self, file_id: str) -> dict[str, Any]:
         return self._request_json("POST", f"{self.API_USERRES}/get_res_download_url", json={"fileId": file_id})
 
-    def get_task_status(self, task_id: str) -> dict[str, Any]:
-        return self._request_json("POST", f"{self.API_USERRES}/get_task_status", json={"taskId": task_id})
+    def get_task_status(self, task_id: str, *, timeout: float | None = None) -> dict[str, Any]:
+        options = {}
+        if timeout is not None:
+            # 有截止时间的轮询不能让重试、重定向或刷新令牌重复消耗同一份预算。
+            options.update(timeout=timeout, retry_on_401=False, allow_redirects=False)
+            if self._request_fn is not None:
+                options["attempts"] = 1
+        return self._request_json("POST", f"{self.API_USERRES}/get_task_status", json={"taskId": task_id}, **options)
 
     def get_assets(self) -> dict[str, Any]:
         return self._request_json("POST", f"{self.API_ASSETS}/get_assets", json={})
@@ -461,6 +506,10 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
     DRIVE_NAME = "光鸭云盘"
     CONFIG_FORMAT = "kv"
     supports_direct_link: bool = True
+    supports_move: bool = True
+    delete_semantics: str = "permanent"
+    supports_soft_delete: bool = True
+    supports_permanent_delete: bool = False
     default_config = {
         "phone_number": "",
         "access_token": "",
@@ -511,7 +560,7 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         {
             "key": "lsdir_cache_path",
             "label": "缓存路径",
-            "description": "lsdir 缓存刷新与网盘同步默认范围使用的根目录（网盘内路径）。",
+            "description": "目录缓存刷新与网盘同步默认范围使用的根目录（网盘内路径）。",
             "input_type": "text",
             "required": False,
             "secret": False,
@@ -520,7 +569,7 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         {
             "key": "static_lsdir_cache_path",
             "label": "静态缓存路径",
-            "description": "只做一次首扫并生成 lsdir 缓存的静态目录，适合完结类资源；仅在首次成功扫描或修改此配置后重扫，若位于缓存路径子树内会被普通扫描自动忽略。",
+            "description": "只做一次首扫并生成目录缓存的静态目录，适合完结类资源；仅在首次成功扫描或修改此配置后重扫，若位于缓存路径子树内会被普通扫描自动忽略。",
             "input_type": "text",
             "required": False,
             "secret": False,
@@ -579,7 +628,10 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         if device_id:
             self.config["device_id"] = device_id
         if _CONFIG_SAVER is not None:
-            _CONFIG_SAVER(dict(self.config), getattr(self, "account_name", None) or self._account_name)
+            _CONFIG_SAVER(
+                dict(self.config),
+                _clean_text(getattr(self, "account_name", "")) or self._explicit_account_name or None,
+            )
         self.cookie = self.serialize_config(self.config)
 
     def _sync_runtime_config(self) -> None:
@@ -603,13 +655,19 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         return None if _clean_text(fid) in {"", "0", "/", "root"} else _clean_text(fid)
 
     def _normalize_output_fid(self, fid: Any) -> str:
-        return _clean_text(fid) or "0"
+        return _clean_text(fid)
 
     def _pick_item_id(self, item: dict[str, Any]) -> str:
-        return self._normalize_output_fid(_deep_get(item, "fid", "fileId", "id", "resId") or _deep_get(_extract_data(item), "fid", "fileId", "id", "resId"))
+        raw = _deep_get(item, "fid", "fileId", "id", "resId")
+        if raw is None:
+            raw = _deep_get(_extract_data(item), "fid", "fileId", "id", "resId")
+        return _clean_text(raw) if valid_id(raw) else ""
 
     def _pick_parent_id(self, item: dict[str, Any]) -> str:
-        return self._normalize_output_fid(_deep_get(item, "parentId", "pdir_fid", "parent_id") or _deep_get(_extract_data(item), "parentId", "pdir_fid", "parent_id"))
+        value = _deep_get(item, "parentId", "pdir_fid", "parent_id")
+        if value is None:
+            value = _deep_get(_extract_data(item), "parentId", "pdir_fid", "parent_id")
+        return self._normalize_output_fid(value)
 
     def _pick_name(self, item: dict[str, Any]) -> str:
         value = _deep_get(item, "file_name", "fileName", "name", "title")
@@ -662,37 +720,35 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
             return int(text)
         return 0
 
-    def _pick_content_hash(self, item: dict[str, Any]) -> str:
-        if self._pick_is_dir(item):
-            return ""
-        val = _deep_get(
-            item,
-            "content_hash",
-            "contentHash",
-            "md5",
-            "fileMd5",
-            "sha1",
-            "fileSha1",
-            "sha256",
-            "hash",
-            "etag",
-        )
-        if val is None:
-            val = _deep_get(
-                _extract_data(item),
-                "content_hash",
-                "contentHash",
-                "md5",
-                "fileMd5",
-                "sha1",
-                "fileSha1",
-                "sha256",
-                "hash",
-                "etag",
-            )
-        if isinstance(val, (dict, list)):
-            return ""
-        return _clean_text(val).lower()
+    @staticmethod
+    def _pick_content_hash(item: dict[str, Any]) -> str:
+        # 自有目录保持上游原生标识，只有分享文件需要按算法验证后再输出。
+        keys = ("content_hash", "contentHash", "md5", "fileMd5", "sha1", "fileSha1", "sha256", "hash", "etag")
+        value = _deep_get(item, *keys)
+        if value is None:
+            value = _deep_get(item.get("data"), *keys)
+        return "" if isinstance(value, (dict, list)) else _clean_text(value).lower()
+
+    @staticmethod
+    def _share_digests(item: dict[str, Any]) -> dict[str, str]:
+        digests = {}
+        algorithms = {32: "md5", 40: "sha1", 64: "sha256"}
+        sources = (item, item.get("data"))
+        for key, expected in (
+            ("md5", "md5"), ("fileMd5", "md5"), ("sha1", "sha1"), ("fileSha1", "sha1"),
+            ("sha256", "sha256"), ("fileSha256", "sha256"),
+            ("content_hash", None), ("contentHash", None), ("hash", None), ("etag", None),
+        ):
+            for source in sources:
+                value = source.get(key) if isinstance(source, dict) else None
+                if not isinstance(value, str):
+                    continue
+                digest = value.strip().lower()
+                algorithm = algorithms.get(len(digest))
+                if algorithm and expected in (None, algorithm) and re.fullmatch(r"[0-9a-f]+", digest):
+                    digests.setdefault(algorithm, digest)
+                    digests.setdefault("content_hash", digest)
+        return digests
 
     def _pick_is_dir(self, item: dict[str, Any]) -> bool:
         candidates = [
@@ -746,95 +802,10 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         raise RuntimeError(_extract_message(payload, default_message))
 
     def _list_fs_items(self, parent_id: str | None, *, max_items: int = 0) -> list[dict[str, Any]]:
-        items: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        page = 0
-        page_size = 50
-        max_pages = 500
-        while True:
-            payload = self._client.fs_files(parent_id=parent_id, page=page, page_size=page_size)
-            if not _is_success(payload):
-                raise RuntimeError(_extract_message(payload, "获取目录列表失败"))
-            batch = _extract_items_strict(payload)
-            if not batch:
-                break
-            added_in_page = 0
-            for it in batch:
-                fid_key = self._pick_item_id(it) if isinstance(it, dict) else ""
-                if fid_key and fid_key in seen_ids:
-                    continue
-                if fid_key:
-                    seen_ids.add(fid_key)
-                items.append(it)
-                added_in_page += 1
-                if max_items > 0 and len(items) >= max_items:
-                    return items[:max_items]
-            if added_in_page == 0:
-                break
-            if len(batch) < page_size:
-                break
-            page += 1
-            if page >= max_pages:
-                raise RuntimeError(f"光鸭云盘目录分页达到上限({max_pages}页)仍有余量，拒绝返回截断列表")
-        return items
+        return collect(self, parent_id, limit=max_items)
 
     def _list_share_items(self, access_token: str, parent_id: str = "") -> list[dict[str, Any]]:
-        items: list[dict[str, Any]] = []
-        seen_keys: set[str] = set()
-        stagnant_pages = 0
-        page = 0
-        page_size = 100
-        cursor: int | str | None = None
-        while True:
-            payload = self._client.share_files_list(access_token, parent_id=parent_id, page=page, page_size=page_size, cursor=cursor)
-            if not _is_success(payload):
-                raise RuntimeError(_extract_message(payload, "获取分享文件列表失败"))
-            batch = _extract_items(payload)
-            if not batch:
-                break
-            data = _extract_data(payload)
-            total = _to_int(_deep_get(data, "total", "totalCount", "count"), 0) if isinstance(data, dict) else 0
-            need_more = total > 0 and len(items) < total
-            added = 0
-            for item in batch:
-                fid = self._pick_item_id(item)
-                if fid and fid != "0":
-                    key = f"fid:{fid}"
-                else:
-                    key = f"fallback:{self._pick_parent_id(item)}:{int(self._pick_is_dir(item))}:{self._pick_name(item)}"
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                items.append(item)
-                added += 1
-            if added > 0:
-                stagnant_pages = 0
-            else:
-                stagnant_pages += 1
-            if total > 0 and len(items) >= total:
-                break
-            if added <= 0 and not need_more:
-                break
-            if added <= 0 and stagnant_pages >= 3:
-                break
-            has_more = _deep_get(data, "hasMore", "hasNext", "more") if isinstance(data, dict) else None
-            if has_more is not None and not _to_bool(has_more) and not need_more:
-                break
-            if len(batch) < page_size and not need_more:
-                break
-            next_cursor = _deep_get(data, "cursor", "nextCursor", "next_cursor") if isinstance(data, dict) else None
-            if next_cursor in (None, "", cursor):
-                if not need_more:
-                    break
-                stagnant_pages += 1
-                if stagnant_pages >= 3:
-                    break
-            else:
-                cursor = next_cursor
-            page += 1
-            if page > 200:
-                break
-        return items
+        return collect(self, parent_id, access_token=access_token)
 
     def _ensure_login(self) -> None:
         if self.is_active and self._client.token:
@@ -1068,7 +1039,7 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
             "size": resolved_size,
             "headers": headers,
             "throttle_tier": _detect_guangya_throttle_tier(dl_url),
-            "direct_link": True,
+            "direct_link": True, "redirect_safe": True, "advisory_headers": headers,
         }
 
     def resolve_download_by_path(self, file_path: str, user_agent: str = "") -> Dict[str, Any]:
@@ -1227,56 +1198,51 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         try:
             raw_items = self._list_share_items(access_token, parent_id=parent_id)
         except Exception as exc:
-            return {"code": 1, "message": str(exc), "data": {"list": []}}
+            return {"code": 1, "truncated": True, "message": str(exc), "data": {"list": []}}
         data_list: list[dict[str, Any]] = []
         for item in raw_items:
-            fid = self._pick_item_id(item)
-            name = self._pick_name(item)
-            is_dir = self._pick_is_dir(item)
-            pid = self._pick_parent_id(item)
-            data_list.append(
-                {
-                    "fid": fid,
-                    "file_name": name,
-                    "dir": is_dir,
-                    "size": self._pick_size(item),
-                    "updated_at": self._pick_updated_at(item),
-                    "share_fid_token": json.dumps(
-                        {
-                            "pid": pid,
-                            "dir": 1 if is_dir else 0,
-                            "name": name,
-                        },
-                        ensure_ascii=False,
-                    ),
-                }
+            row = self._directory_item(item, share=True)
+            row["share_fid_token"] = json.dumps(
+                {"pid": self._pick_parent_id(item), "dir": int(row["dir"]), "name": row["file_name"]},
+                ensure_ascii=False,
             )
+            data_list.append(row)
         data: dict[str, Any] = {"list": data_list, "full_path": []}
         if parent_id:
             data["resolved_pdir_fid"] = self._normalize_output_fid(parent_id)
         return {"code": 0, "message": "success", "data": data}
+
+    def _directory_item(self, item, *, share=False):
+        is_dir = self._pick_is_dir(item)
+        row = {
+            "fid": self._pick_item_id(item),
+            "file_name": self._pick_name(item),
+            "dir": is_dir,
+            "size": self._pick_size(item),
+            "updated_at": self._pick_updated_at(item),
+            "share_fid_token": "",
+        }
+        if not share:
+            row["content_hash"] = "" if is_dir else self._pick_content_hash(item)
+        elif not is_dir:
+            row.update(self._share_digests(item))
+        return row
 
     def ls_dir(self, pdir_fid: str, max_items: int = 0, **kwargs) -> Dict:
         from app.extensions.runtime.drive_op import ProtocolDriftError
 
         try:
             self._ensure_login()
-            raw_items = self._list_fs_items(self._normalize_root_parent_id(pdir_fid), max_items=max_items)
-            items = [
-                {
-                    "fid": self._pick_item_id(item),
-                    "file_name": self._pick_name(item),
-                    "dir": self._pick_is_dir(item),
-                    "size": self._pick_size(item),
-                    "updated_at": self._pick_updated_at(item),
-                    "content_hash": self._pick_content_hash(item),
-                    "share_fid_token": "",
-                }
-                for item in raw_items
-            ]
-            return {"code": 0, "message": "success", "data": {"list": items}}
+            limit = max_items + 1 if max_items > 0 else 0
+            raw_items = self._list_fs_items(self._normalize_root_parent_id(pdir_fid), max_items=limit)
+            partial = bool(limit and len(raw_items) >= limit)
+            items = [self._directory_item(row) for row in (raw_items[:max_items] if partial else raw_items)]
+            return {"code": 0, "message": "success", "truncated": partial, "data": {"list": items}}
+        except PaginationLimitError:
+            return truncated_listing()
         except ProtocolDriftError as drift_exc:
             return {
+                "truncated": True,
                 "code": 1,
                 "protocol_drift": True,
                 "protocol_drift_reason": drift_exc.reason or "missing_items",
@@ -1331,6 +1297,8 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
                 existing = self._find_child_folder(parent_id, part)
                 if existing is not None:
                     parent_id = self._pick_item_id(existing)
+                    if not parent_id:
+                        raise ValueError("无法核实光鸭上级目录")
                     continue
                 payload = self._client.fs_create_dir(part, parent_id=parent_id)
                 if not _is_success(payload) and not self._is_dir_already_exists_payload(payload):
@@ -1341,6 +1309,8 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
                     if existing is None:
                         raise RuntimeError("创建目录后未找到目标目录")
                     new_id = self._pick_item_id(existing)
+                if not valid_id(new_id):
+                    raise ValueError("光鸭未返回有效的目录编号")
                 parent_id = new_id
             return {"code": 0, "message": "success", "data": {"fid": self._normalize_output_fid(parent_id)}}
         except Exception as exc:
@@ -1349,22 +1319,69 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
     def rename(self, fid: str, file_name: str) -> Dict:
         try:
             self._ensure_login()
+            if not valid_id(fid):
+                raise ValueError("无法确认要改名的文件")
             payload = self._client.fs_rename(_clean_text(fid), _clean_text(file_name))
             self._raise_if_failed(payload, "重命名失败")
             return {"code": 0, "message": "success", "data": {}}
         except Exception as exc:
             return {"code": 1, "message": str(exc), "data": {}}
 
-    def delete(self, filelist: List[str]) -> Dict:
+    def _check_move_response(self, payload: dict[str, Any]) -> None:
+        self._raise_if_failed(payload, "光鸭移动文件失败")
+        if self._task_is_failed(payload):
+            reason = _extract_message(_extract_data(payload))
+            raise RuntimeError(f"光鸭移动任务失败：{reason}" if reason else "光鸭移动任务失败")
+
+    def _wait_for_move(self, task_id: str) -> None:
+        deadline = time.monotonic() + 30
+        for attempt in range(32):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                status = self._client.get_task_status(task_id, timeout=min(20, remaining))
+            except requests.Timeout:
+                logger.debug("光鸭移动状态查询超时，按剩余预算重试")
+                status = None
+            if status is not None:
+                self._check_move_response(status)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if status is not None and self._task_is_done(status):
+                return
+            time.sleep(min(0.25 * (attempt + 1), 1.0, remaining))
+        raise RuntimeError(f"光鸭移动任务超时未完成（task_id={task_id}）")
+
+    def move_files(self, fids: List[str], to_pdir_fid: str) -> Dict:
+        moved: list[str] = []
         try:
+            if not isinstance(fids, list) or not fids or not all(valid_id(fid) for fid in fids):
+                raise ValueError("请选择有效的移动文件")
+            if to_pdir_fid not in ("", "0", "/", "root") and not valid_id(to_pdir_fid):
+                raise ValueError("请选择有效的目标目录")
+            target = self._normalize_root_parent_id(to_pdir_fid) or ""
             self._ensure_login()
-            if not filelist:
-                return {"code": 0, "message": "success", "data": {}}
-            payload = self._client.fs_delete([_clean_text(fid) for fid in filelist if _clean_text(fid)])
-            self._raise_if_failed(payload, "删除失败")
-            return {"code": 0, "message": "success", "data": {}}
+            for start in range(0, len(fids), 50):
+                chunk = [_clean_text(fid) for fid in fids[start:start + 50]]
+                payload = self._client.fs_move(chunk, target)
+                self._check_move_response(payload)
+                task_id = self._extract_task_id(payload)
+                if task_id:
+                    self._wait_for_move(task_id)
+                elif not self._task_is_done(payload):
+                    raise RuntimeError("光鸭未返回移动任务编号，无法确认移动完成")
+                moved.extend(chunk)
+            return {"code": 0, "message": "success", "data": {"count": len(fids)}}
         except Exception as exc:
-            return {"code": 1, "message": str(exc), "data": {}}
+            progress = {}
+            if moved:
+                progress = {"moved_fids": moved, "failed_fids": [_clean_text(fid) for fid in fids[len(moved):]]}
+            return {"code": 1, "message": str(exc), "data": progress}
+
+    def delete(self, filelist: List[str]) -> Dict:
+        raise RuntimeError("光鸭云盘无回收站，系统底层已硬性禁止远程删除云端文件")
 
     def get_fids(self, file_paths: List[str]) -> List[Dict]:
         try:
@@ -1381,63 +1398,50 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
             parent_id: str | None = None
             ok = True
             for part in [item for item in normalized.split("/") if item]:
-                child = self._find_child_folder(parent_id, part)
+                try:
+                    child = self._find_child_folder(parent_id, part)
+                except Exception as exc:
+                    logger.warning("无法确认光鸭目录（%s）", type(exc).__name__)
+                    return []
                 if child is None:
                     ok = False
                     break
                 parent_id = self._pick_item_id(child)
+                if not parent_id:
+                    ok = False
+                    break
             if ok and parent_id:
                 results.append({"file_path": normalized, "fid": parent_id})
         return results
 
-    def _diff_dest_dir(self, dest_fid: str, before_fids: set[str], file_names: list[str]) -> list[str]:
-        dest_payload = self.ls_dir(dest_fid, max_items=1000)
-        if dest_payload.get("code") != 0:
-            return []
-        items = (dest_payload.get("data") or {}).get("list") or []
-        name_to_fids: dict[str, list[str]] = {}
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            fid = _clean_text(item.get("fid"))
-            name = _clean_text(item.get("file_name"))
-            if not fid or fid in before_fids or not name:
-                continue
-            name_to_fids.setdefault(name, []).append(fid)
-        aligned: list[str] = []
-        used: set[str] = set()
-        for name in file_names:
-            target = ""
-            for fid in name_to_fids.get(name, []):
-                if fid not in used:
-                    target = fid
-                    break
-            if target:
-                used.add(target)
-            aligned.append(target)
-        return aligned
-
-    def _task_is_done(self, payload: dict[str, Any]) -> bool:
+    @staticmethod
+    def _task_state(payload: dict[str, Any]) -> str:
         data_obj = _extract_data(payload)
-        status = _deep_get(data_obj, "status", "taskStatus", "state") if isinstance(data_obj, dict) else None
+        if "data" in payload and (_has_explicit_failure(payload) or payload.get("success") is False or payload.get("ok") is False):
+            return "failed"
+        status = _deep_get(data_obj, "status", "taskStatus", "state")
         if status is None:
             status = _deep_get(payload, "taskStatus", "state")
-        status_text = str(status or "").strip().lower()
-        if status_text in {"0", "1", "running", "pending", "processing", "waiting", "queued"}:
-            return False
-        if status_text in {"2", "3", "4", "done", "success", "completed", "finish", "finished"}:
-            return True
-        # 仅当无明确 taskStatus 时，从 data 内部消息判断，严禁把外层 HTTP/接口 message="success" 误判为异步任务完成
-        inner_msg = _extract_message(data_obj).lower() if isinstance(data_obj, dict) else ""
-        return any(token in inner_msg for token in ("完成", "finished", "completed"))
+        status_text = "" if status is None else str(status).strip().lower()
+        messages = " ".join(
+            str(obj[key]) for obj in (payload, data_obj) if isinstance(obj, dict)
+            for key in ("message", "msg", "errorMessage", "error_message", "detail") if obj.get(key)
+        ).lower()
+        if status_text in {"5", "-1", "fail", "failed", "error"} or re.search(r"失败|错误|fail|error", messages):
+            return "failed"
+        # 外层 success 只确认请求成功。即使返回终态，消息明确否认完成时也必须继续轮询。
+        if status_text not in {"2", "done", "success", "succeeded", "completed", "finished"}:
+            return "pending"
+        if re.search(r"[未没不].{0,8}完成|进行中|处理中|等待|排队|pending|running|processing|"
+                     r"queued|waiting|in progress|incomplete|unfinished|not\s+(?:yet\s+)?(?:done|finished|completed?)", messages):
+            return "pending"
+        return "done"
+
+    def _task_is_done(self, payload: dict[str, Any]) -> bool:
+        return self._task_state(payload) == "done"
 
     def _task_is_failed(self, payload: dict[str, Any]) -> bool:
-        status = _deep_get(_extract_data(payload), "status", "taskStatus", "state") or _deep_get(payload, "status", "taskStatus", "state")
-        status_text = str(status or "").strip().lower()
-        if status_text in {"5", "-1", "failed", "error"}:
-            return True
-        message = _extract_message(payload).lower()
-        return any(token in message for token in ("失败", "error", "failed"))
+        return self._task_state(payload) == "failed"
 
     def save_file(
         self,
@@ -1451,18 +1455,14 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         try:
             self._ensure_login()
             cleaned_fids = [_clean_text(fid) for fid in fid_list if _clean_text(fid)]
-            if not cleaned_fids:
-                return {
-                    "code": 0,
-                    "message": "success",
-                    "data": {"task_id": f"guangya_sync_{int(time.time())}", "save_as_top_fids": [], "_sync": True},
-                }
+            if not cleaned_fids or not all(valid_id(fid) for fid in fid_list) or not _clean_text(to_pdir_fid):
+                raise ValueError("请选择有效的转存文件和目标目录")
             token_payload = self._parse_stoken(stoken, pwd_id)
             access_token = _clean_text(token_payload.get("access_token"))
             if not access_token:
                 return {"code": 1, "message": "分享访问令牌获取失败", "data": {}}
             dest_fid = self._normalize_output_fid(to_pdir_fid)
-            before_items: dict[str, str] = {}
+            before_items = None
             if file_names:
                 before_items = self.snapshot_dest_dir_items(dest_fid, max_items=1000)
             payload = self._client.share_restore(access_token, cleaned_fids, parent_id="" if dest_fid == "0" else dest_fid)

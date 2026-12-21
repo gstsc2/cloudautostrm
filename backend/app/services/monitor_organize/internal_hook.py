@@ -43,6 +43,7 @@ _LOCK = threading.Lock()
 _SOURCE_INDEX: list[tuple[int, str, str, bool]] = []  # (source_id, account_name_lower, norm_dir_path, recursive)
 _INDEX_LOADED_AT: float = 0.0
 _TIMERS: dict[int, threading.Timer] = {}
+_SETTLE_TIMERS: dict[int, threading.Timer] = {}
 _PENDING_PATHS: dict[int, set[str]] = {}
 _SETTLE_ATTEMPTS: dict[int, int] = {}
 _SHUTDOWN = threading.Event()
@@ -55,8 +56,9 @@ def shutdown_internal_hook(*, wait: bool = False) -> None:
     _ = wait
     _SHUTDOWN.set()
     with _LOCK:
-        timers = list(_TIMERS.values())
+        timers = [*_TIMERS.values(), *_SETTLE_TIMERS.values()]
         _TIMERS.clear()
+        _SETTLE_TIMERS.clear()
         _PENDING_PATHS.clear()
         _SETTLE_ATTEMPTS.clear()
     for t in timers:
@@ -70,8 +72,9 @@ def reset_internal_hook_state(*, clear_dispatcher: bool = False) -> None:
     """复位站内直推停机哨兵与挂起定时器（用于应用重启或跨测试隔离，防止 _SHUTDOWN 遗留毒化后续调度）。"""
     global _INDEX_LOADED_AT, _SOURCE_INDEX, _DISPATCH_OVERRIDE
     with _LOCK:
-        timers = list(_TIMERS.values())
+        timers = [*_TIMERS.values(), *_SETTLE_TIMERS.values()]
         _TIMERS.clear()
+        _SETTLE_TIMERS.clear()
         _PENDING_PATHS.clear()
         _SETTLE_ATTEMPTS.clear()
         _SOURCE_INDEX = []
@@ -99,19 +102,24 @@ def _norm_posix(raw: str | None) -> str:
     return "/" + "/".join(parts)
 
 
-def invalidate_monitor_source_index() -> None:
-    """监控源增删改后主动失效路由缓存，并取消已删除/停用源的挂起防抖 timer。"""
+def invalidate_monitor_source_index(source_id: int | None = None, *, cancel_pending: bool = True) -> None:
+    """失效路由缓存。单源变更只取消该源的防抖与停稳复检。"""
     global _INDEX_LOADED_AT
     with _LOCK:
         _INDEX_LOADED_AT = 0.0
-        for sid, timer in list(_TIMERS.items()):
-            try:
-                timer.cancel()
-            except Exception as exc:
-                logger.debug("cancel pending hook timer source_id=%s ignored: %s", sid, exc)
-        _TIMERS.clear()
-        _PENDING_PATHS.clear()
-        _SETTLE_ATTEMPTS.clear()
+        _SOURCE_INDEX.clear()
+        if not cancel_pending:
+            return
+        ids = {source_id} if source_id is not None else (
+            _TIMERS.keys() | _SETTLE_TIMERS.keys() | _PENDING_PATHS.keys() | _SETTLE_ATTEMPTS.keys()
+        )
+        for sid in ids:
+            for timers in (_TIMERS, _SETTLE_TIMERS):
+                timer = timers.pop(sid, None)
+                if timer is not None:
+                    timer.cancel()
+            _PENDING_PATHS.pop(sid, None)
+            _SETTLE_ATTEMPTS.pop(sid, None)
 
 
 def set_internal_hook_dispatcher_for_test(fn: Callable[[int, set[str]], None] | None) -> None:
@@ -133,6 +141,7 @@ def _load_source_index_locked(now: float) -> list[tuple[int, str, str, bool]]:
             rows = db.scalars(
                 select(MonitorSource).where(
                     MonitorSource.enabled.is_(True),
+                    MonitorSource.poll_seconds > 0,
                     MonitorSource.source_type != "local",
                 )
             ).all()
@@ -172,6 +181,8 @@ def _rel_dir_from_mutation(mutated_path: str, source_dir: str) -> str:
 
 def _flush_hook(source_id: int) -> None:
     with _LOCK:
+        if isinstance(threading.current_thread(), threading.Timer) and _TIMERS.get(source_id) is not threading.current_thread():
+            return
         _TIMERS.pop(int(source_id), None)
         rel_dirs = _PENDING_PATHS.pop(int(source_id), set())
         dispatch = _DISPATCH_OVERRIDE
@@ -225,6 +236,8 @@ def on_drive_mutation(
     )
     matched_ids: list[int] = []
     with _LOCK:
+        if _SHUTDOWN.is_set():
+            return []
         index = _load_source_index_locked(now)
         for sid, idx_acc, idx_dir, idx_rec in index:
             if idx_acc != acc_lower:
@@ -234,7 +247,7 @@ def on_drive_mutation(
             for mp in norm_paths:
                 if _path_matches_source(mp, idx_dir, recursive=idx_rec):
                     matched = True
-                    hit_rels.add(_rel_dir_from_mutation(mp, idx_dir))
+                    hit_rels.add(_rel_dir_from_mutation(mp, idx_dir) if idx_rec else "")
             if not matched:
                 continue
             matched_ids.append(sid)
@@ -260,7 +273,9 @@ def reset_settle_recheck_attempts(source_id: int) -> None:
 def _flush_settle_recheck(source_id: int, delay_seconds: float, max_attempts: int) -> None:
     sid = int(source_id)
     with _LOCK:
-        _TIMERS.pop(sid, None)
+        if _SETTLE_TIMERS.get(sid) is not threading.current_thread():
+            return
+        _SETTLE_TIMERS.pop(sid, None)
         dispatch = _DISPATCH_OVERRIDE
         _STATS["settle_rechecks"] += 1
 
@@ -275,7 +290,12 @@ def _flush_settle_recheck(source_id: int, delay_seconds: float, max_attempts: in
             with SessionLocal() as db:
                 from app.models.monitor_organize_task import MonitorOrganizeTask
 
-                tids = [int(x) for x in db.scalars(select(MonitorOrganizeTask.id).where(MonitorOrganizeTask.source_id == sid)).all()]
+                tids = db.scalars(select(MonitorOrganizeTask.id).join(MonitorSource).where(
+                    MonitorSource.id == sid, MonitorSource.enabled.is_(True), MonitorSource.poll_seconds > 0,
+                    MonitorOrganizeTask.enabled.is_(True),
+                )).all()
+            if not tids:
+                return
             if any(is_task_running(tid) for tid in tids):
                 schedule_settle_recheck(sid, delay_seconds=delay_seconds, max_attempts=max_attempts, allow_in_testing=True)
                 return
@@ -300,7 +320,7 @@ def schedule_settle_recheck(
     max_attempts: int = 3,
     allow_in_testing: bool = False,
 ) -> bool:
-    """v3.3.0 WP-6: 复用 `_TIMERS`/`shutdown_internal_hook` 单一定时通道为未停稳文件安排防抖延迟复检。
+    """v3.3.0 WP-6: 独立于写入防抖定时器，为未停稳文件安排防抖延迟复检。
 
     在 `XXM_TESTING == "1"` 下默认关闭（除非显式 `allow_in_testing=True`），守住 INV-44 与防单测炸库。
     """
@@ -312,15 +332,17 @@ def schedule_settle_recheck(
     cap = max(1, int(max_attempts or 3))
     delay = max(0.05, float(delay_seconds or 20.0))
     with _LOCK:
+        if _SHUTDOWN.is_set():
+            return False
         cur = int(_SETTLE_ATTEMPTS.get(sid, 0))
         if cur >= cap:
             return False
-        if sid in _TIMERS:
+        if sid in _SETTLE_TIMERS:
             return True
         _SETTLE_ATTEMPTS[sid] = cur + 1
         timer = threading.Timer(delay, _flush_settle_recheck, args=(sid, delay, cap))
         timer.daemon = True
-        _TIMERS[sid] = timer
+        _SETTLE_TIMERS[sid] = timer
         timer.start()
     return True
 
@@ -331,5 +353,5 @@ def get_internal_hook_stats() -> dict[str, Any]:
             "matched_events": int(_STATS["matched_events"]),
             "dispatched_runs": int(_STATS["dispatched_runs"]),
             "settle_rechecks": int(_STATS["settle_rechecks"]),
-            "pending_sources": sorted(_TIMERS.keys()),
+            "pending_sources": sorted(_TIMERS.keys() | _SETTLE_TIMERS.keys()),
         }

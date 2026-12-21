@@ -17,7 +17,7 @@ import logging
 import os
 from typing import Any
 
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from sqlalchemy import Text, event
 from sqlalchemy.types import TypeDecorator
 
@@ -46,14 +46,40 @@ def _derive_fernet_key(raw_secret: str) -> bytes:
 
 
 def _get_fernet() -> Fernet:
+    """获取主写入 Fernet 实例（Phase 4-3 B-04 / P0-3：以 settings 运行时权威密钥为准，空密钥严格 fail-closed）。"""
     from app.core.settings import settings
 
+    runtime_key = str(getattr(settings, "credential_encryption_key", "") or "").strip()
     env_key = str(os.getenv("CREDENTIAL_ENCRYPTION_KEY") or "").strip()
-    raw_key = env_key or str(getattr(settings, "credential_encryption_key", "") or "").strip()
+    raw_key = runtime_key or env_key
     if not raw_key:
-        # 兜底派生自 jwt_secret_key，确保极端测试环境下不崩
-        raw_key = str(getattr(settings, "jwt_secret_key", "") or "cloudautostrm-fallback-key")
+        raise RuntimeError("credential_encryption_key 未初始化，拒绝降级使用硬编码或 JWT 密钥")
     return Fernet(_derive_fernet_key(raw_key))
+
+
+def _get_decrypt_fernet() -> Fernet | MultiFernet:
+    """获取解密器：支持凭据密钥分阶段轮换期间同时解密新旧密钥，写入始终只用新密钥。"""
+    from app.core.settings import settings
+
+    primary = _get_fernet()
+    prev_raw = str(getattr(settings, "credential_encryption_key_prev", "") or "").strip()
+    if prev_raw:
+        return MultiFernet([primary, Fernet(_derive_fernet_key(prev_raw))])
+    return primary
+
+
+def _looks_like_fernet_ciphertext(text: str) -> bool:
+    if not text.startswith(ENC_PREFIX):
+        return False
+    token = text[len(ENC_PREFIX) :]
+    if len(token) < 60:
+        return False
+    try:
+        raw = base64.urlsafe_b64decode(token.encode("ascii"))
+    except (ValueError, UnicodeError) as exc:
+        logger.debug("_looks_like_fernet_ciphertext decode skipped: %s", exc)
+        return False
+    return len(raw) >= 57 and raw[0] == 0x80
 
 
 def is_encrypted(value: str | None) -> bool:
@@ -71,7 +97,7 @@ def verify_encrypted_secret(value: str | None) -> str:
         return "plaintext"
     token = text[len(ENC_PREFIX) :]
     try:
-        _get_fernet().decrypt(token.encode("ascii"))
+        _get_decrypt_fernet().decrypt(token.encode("ascii"))
         return "encrypted_ok"
     except (InvalidToken, ValueError, UnicodeError):
         return "corrupted"
@@ -84,7 +110,7 @@ def encrypt_secret(value: str | None) -> str | None:
     if value is None:
         return None
     text = str(value)
-    if text == "" or text.startswith(ENC_PREFIX):
+    if text == "" or _looks_like_fernet_ciphertext(text):
         return text
     token = _get_fernet().encrypt(text.encode("utf-8")).decode("ascii")
     return f"{ENC_PREFIX}{token}"
@@ -179,7 +205,7 @@ def decrypt_secret(
         return text
     token = text[len(ENC_PREFIX) :]
     try:
-        return _get_fernet().decrypt(token.encode("ascii")).decode("utf-8")
+        return _get_decrypt_fernet().decrypt(token.encode("ascii")).decode("utf-8")
     except InvalidToken:
         hint = _cipher_hint(token)
         if defer_orm_log:
@@ -249,6 +275,10 @@ class EncryptedText(TypeDecorator):
     def process_bind_param(self, value: Any, dialect: Any) -> str | None:
         if value is None:
             return None
+        if isinstance(value, UndecryptableSentinel):
+            raise ValueError(
+                f"拒绝把解密失败占位值写回 {self.table}.{self.field}，防止覆盖尚可恢复的密文"
+            )
         return encrypt_secret(str(value))
 
     def process_result_value(self, value: Any, dialect: Any) -> str | None:

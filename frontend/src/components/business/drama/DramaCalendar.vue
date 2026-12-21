@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import BaseModal from '@/components/ui/BaseModal.vue'
 import { ref, computed, reactive, watch } from 'vue'
+import { useNow } from '@vueuse/core'
+import { formatExecStatusLabel } from './dramaProgressDisplay'
 import { useRouter } from 'vue-router'
 import { useQueryClient } from '@tanstack/vue-query'
 import {
@@ -65,10 +67,16 @@ const { toast } = useToast()
 
 // ── State ──
 const viewMode = ref<'week' | 'month'>('week')
+const now = useNow({ interval: 60_000 })
+const todayStart = computed(() => dateOnly(now.value).getTime())
 const weekOffset = ref(0)
-const monthCursor = ref(new Date(new Date().getFullYear(), new Date().getMonth(), 1))
+const monthCursor = ref(startOfMonth(now.value))
 const selectedMonthDate = ref<string>('')
 const expandedDays = reactive<Record<string, boolean>>({})
+
+watch([viewMode, weekOffset, monthCursor], () => {
+  selectedMonthDate.value = ''
+})
 
 // ── Quick-Action Popover for Clicked Calendar Show ──
 const activeEntry = ref<CalendarEntry | null>(null)
@@ -85,6 +93,13 @@ function closeEntry() {
 const activeLastExec = computed(() => {
   const execs = activeEntry.value?.task?.executions
   return Array.isArray(execs) && execs.length > 0 ? execs[0] : null
+})
+
+const lastExecLabel = computed(() => {
+  const exec = activeLastExec.value
+  if (!exec) return '尚未执行'
+  const status = exec.status === 'skipped' ? '已跳过（无新增）' : formatExecStatusLabel(exec.status)
+  return `${status} · ${formatShortTime(exec.finished_at || exec.started_at)}`
 })
 
 function formatShortTime(iso?: string | null): string {
@@ -164,8 +179,7 @@ function normalizeWeekdays(value: any): WeekdayKey[] {
 }
 
 function isToday(date: Date): boolean {
-  const now = new Date()
-  return date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() && date.getDate() === now.getDate()
+  return date.getTime() === todayStart.value
 }
 
 // ── TMDB helpers ──
@@ -247,8 +261,9 @@ function progressPercentFromDetail(data: any): number | null {
 // ── Week logic ──
 // Week starts from TODAY (not Monday), showing today + next 6 days.
 function getWeekStart(offset: number): Date {
-  const now = new Date()
-  return new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset * 7)
+  const start = new Date(todayStart.value)
+  start.setDate(start.getDate() + offset * 7)
+  return start
 }
 
 function weekdayLabelOf(d: Date): string {
@@ -388,8 +403,12 @@ const weekEntriesByDate = computed(() => {
 })
 
 const todayCount = computed(() => {
-  const key = formatYYYYMMDD(new Date())
-  return (weekEntriesByDate.value.get(key) || []).length
+  const weekday = isoWeekdayFromDate(new Date(todayStart.value))
+  const ids = new Set<number>()
+  for (const { task, weekdays } of schedules.value) {
+    if (weekdays.includes(weekday)) ids.add(task.id)
+  }
+  return ids.size
 })
 
 const weekTotalCount = computed(() => {
@@ -494,7 +513,6 @@ const monthEntriesByDate = computed(() => {
 
 const monthCells = computed(() => {
   const cur = monthCursor.value
-  const todayKey = formatYYYYMMDD(new Date())
   return monthGridDates.value.map((d) => {
     const key = formatYYYYMMDD(d)
     const list = monthEntriesByDate.value.get(key) || []
@@ -505,7 +523,7 @@ const monthCells = computed(() => {
       date: d,
       day: d.getDate(),
       inMonth,
-      isToday: key === todayKey,
+      isToday: isToday(d),
       items: display,
       total: list.length,
       more: Math.max(0, list.length - 3),
@@ -532,7 +550,7 @@ function prevWeek() { weekOffset.value-- }
 function nextWeek() { weekOffset.value++ }
 function goToday() {
   weekOffset.value = 0
-  monthCursor.value = new Date(new Date().getFullYear(), new Date().getMonth(), 1)
+  monthCursor.value = startOfMonth(new Date())
 }
 function prevMonth() { monthCursor.value = addMonths(monthCursor.value, -1) }
 function nextMonth() { monthCursor.value = addMonths(monthCursor.value, 1) }
@@ -815,15 +833,15 @@ const totalShows = computed(() => schedules.value.length)
         <div
           v-for="cell in monthCells"
           :key="cell.key"
-          class="min-h-[5.25rem] sm:min-h-[6.5rem] rounded-[12px] border p-1.5 flex flex-col gap-1 cursor-pointer transition-all"
+          class="min-h-[5.25rem] sm:min-h-[6.5rem] rounded-[12px] border p-1.5 flex flex-col gap-1 transition-all"
           :class="[
-            !cell.inMonth ? 'opacity-30 border-transparent' : '',
+            cell.inMonth ? 'cursor-pointer' : 'opacity-30 border-transparent',
             cell.isToday
               ? 'border-[var(--apple-gold-ring)] ring-1 ring-[var(--apple-gold-soft)] bg-[hsl(var(--card))]'
               : 'border-[var(--apple-hairline)] bg-[var(--apple-recessed)]/50 hover:bg-[hsl(var(--card))]',
             selectedMonthDate === cell.key ? 'ring-2 ring-[var(--apple-gold-ring)]' : '',
           ]"
-          @click="selectMonthCell(cell.key)"
+          @click="cell.inMonth && selectMonthCell(cell.key)"
         >
           <div class="flex items-center justify-between">
             <span
@@ -921,7 +939,7 @@ const totalShows = computed(() => schedules.value.length)
       :open="Boolean(activeEntry)"
       hide-header
       width="max-w-[420px]"
-      z-class="z-[120]"
+      z-class="z-[90]"
       content-class="p-5"
       @close="closeEntry"
     >
@@ -1013,7 +1031,7 @@ const totalShows = computed(() => schedules.value.length)
                 最近执行
               </span>
               <span class="tabular-nums text-[hsl(var(--foreground))]">
-                {{ activeLastExec ? `${activeLastExec.status || '完成'} · ${formatShortTime(activeLastExec.finished_at || activeLastExec.started_at)}` : '尚未执行' }}
+                {{ lastExecLabel }}
               </span>
             </div>
           </div>

@@ -4,6 +4,7 @@ import {
   joinLibraryRootWithRuleTarget,
   normalizeSavepath,
   recommendDramaSavepaths,
+  resolveEffectiveSavepathMode,
   resolveTargetAccountForRecommend,
   type RecommendAccountLike,
   type RecommendCategoryRules,
@@ -245,5 +246,107 @@ describe('INV-08: drama savepath recommendation (云初令 real incident + ortho
       driveType: null,
     })
     expect(acc2?.name).toBe('夸克默认')
+  })
+
+  it('appends [tmdbid=ID] to recommended savepaths when global appendFolderTmdbId is enabled without duplicating', () => {
+    const accs: RecommendAccountLike[] = [
+      {
+        id: 1,
+        name: '移动',
+        drive_type: 'cloud139',
+        enabled: true,
+        is_default: true,
+        config: { default_transfer_dir: '/更新中', default_library_root: '/影视' },
+      },
+    ]
+    const withId = recommendDramaSavepaths({
+      accounts: accs,
+      accountChoice: '移动',
+      preferredAccounts: [],
+      driveType: 'cloud139',
+      mediaType: 'tv',
+      taskname: '太平年',
+      tmdbId: 234567,
+      tmdbDetail: { id: 234567, name: '太平年', first_air_date: '2026-01-10', genres: [], origin_country: ['CN'] },
+      appendFolderTmdbId: true,
+      categoryRules: RELATIVE_RULES,
+      monitorSources: [],
+      organizeTasks: [],
+      modePref: 'transfer',
+    })
+    expect(withId.transfer?.path).toBe('/更新中/太平年(2026) [tmdbid=234567]')
+    expect(withId.library?.path).toBe('/影视/电视剧/国产剧/太平年(2026) [tmdbid=234567]')
+
+    const withoutId = recommendDramaSavepaths({
+      accounts: accs,
+      accountChoice: '移动',
+      preferredAccounts: [],
+      driveType: 'cloud139',
+      mediaType: 'tv',
+      taskname: '太平年',
+      tmdbId: 234567,
+      tmdbDetail: { id: 234567, name: '太平年', first_air_date: '2026-01-10', genres: [], origin_country: ['CN'] },
+      appendFolderTmdbId: false,
+      categoryRules: RELATIVE_RULES,
+      monitorSources: [],
+      organizeTasks: [],
+      modePref: 'transfer',
+    })
+    expect(withoutId.transfer?.path).toBe('/更新中/太平年(2026)')
+  })
+
+  it('Phase 5-2: enforces priority manual > user_pref > smart_default and safe fallback for direct-to-library', () => {
+    // 1. 智能初值：有监控整理默认 transfer，无监控整理默认 library
+    expect(resolveEffectiveSavepathMode({ manualChoice: null, userPref: null, hasActiveMonitorOrganize: true }))
+      .toEqual({ mode: 'transfer', source: 'smart_default' })
+    expect(resolveEffectiveSavepathMode({ manualChoice: null, userPref: null, hasActiveMonitorOrganize: false }))
+      .toEqual({ mode: 'library', source: 'smart_default' })
+    // 2. 后端偏好优先于智能初值；本次手选优先于后端偏好
+    expect(resolveEffectiveSavepathMode({ manualChoice: null, userPref: 'library', hasActiveMonitorOrganize: true }))
+      .toEqual({ mode: 'library', source: 'user_pref' })
+    expect(resolveEffectiveSavepathMode({ manualChoice: 'transfer', userPref: 'library', hasActiveMonitorOrganize: false }))
+      .toEqual({ mode: 'transfer', source: 'manual' })
+
+    // 3. 首选直达但未匹配 TMDB → 安全回退转存目录并给大白话原因
+    const unmatched = recommendDramaSavepaths({
+      accounts: NAS_ACCOUNTS,
+      accountChoice: '夸克',
+      preferredAccounts: [],
+      driveType: 'quark',
+      mediaType: 'tv',
+      taskname: '未识别合集',
+      tmdbId: null,
+      tmdbDetail: null,
+      categoryRules: RELATIVE_RULES,
+      monitorSources: NAS_SOURCES,
+      organizeTasks: NAS_JOBS,
+      modePref: 'library',
+      enforceDirectGate: true,
+    })
+    expect(unmatched.directEligible).toBe(false)
+    expect(unmatched.chosen?.mode).toBe('transfer')
+    expect(unmatched.chosen?.path).toBe('/转存目录/未识别合集')
+    expect(unmatched.directFallbackReason).toContain('未匹配 TMDB')
+
+    // 4. 下一条可识别链接仍按直达偏好直达媒体库
+    const matched = recommendDramaSavepaths({
+      accounts: NAS_ACCOUNTS,
+      accountChoice: '夸克',
+      preferredAccounts: [],
+      driveType: 'quark',
+      mediaType: 'tv',
+      taskname: '云初令',
+      tmdbId: 12345,
+      tmdbDetail: { ...YUNCHULING_TMDB, id: 12345 },
+      categoryRules: RELATIVE_RULES,
+      monitorSources: NAS_SOURCES,
+      organizeTasks: NAS_JOBS,
+      modePref: 'library',
+      enforceDirectGate: true,
+    })
+    expect(matched.directEligible).toBe(true)
+    expect(matched.chosen?.mode).toBe('library')
+    expect(matched.chosen?.path).toBe('/媒体库/电视剧/国产剧/云初令(2026)')
+    expect(matched.directFallbackReason).toBe('')
   })
 })

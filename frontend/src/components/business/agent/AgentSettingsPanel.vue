@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { ArrowUpRight, Bot, CheckCircle2, Loader2, MessageSquare, Save, ShieldAlert, XCircle, Zap } from 'lucide-vue-next'
 import {
   fetchAgentSettings,
@@ -16,9 +16,12 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import { useToast } from '@/composables/useToast'
+import { registerSettingsDirtyChecker, useSettingsDirtyGuard } from '@/composables/useSettingsDirtyGuard'
 import { TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { useAuthStore } from '@/stores/auth'
+
+const props = defineProps<{ toolCount: number; guardPageLeave?: boolean }>()
 
 const emit = defineEmits<{
   (e: 'saved', cfg: AgentSettings): void
@@ -50,6 +53,14 @@ const form = reactive({
   auto_execute_medium: false,
   system_prompt_extra: '',
 })
+const savedForm = ref(JSON.stringify(form))
+const isDirty = computed(() => JSON.stringify(form) !== savedForm.value)
+
+if (props.guardPageLeave) {
+  registerSettingsDirtyChecker(() => isDirty.value)
+  const { confirmLeaveIfDirty } = useSettingsDirtyGuard()
+  onBeforeRouteLeave(() => confirmLeaveIfDirty('离开后，未保存的 API 设置会丢失。确定离开吗？'))
+}
 
 function syncForm(data: AgentSettings) {
   settingsData.value = data
@@ -65,6 +76,7 @@ function syncForm(data: AgentSettings) {
   form.max_tool_steps = data.max_tool_steps || 8
   form.auto_execute_medium = Boolean(data.auto_execute_medium)
   form.system_prompt_extra = data.system_prompt_extra || ''
+  savedForm.value = JSON.stringify(form)
 }
 
 function applyPreset(preset: AgentProviderPreset) {
@@ -156,7 +168,7 @@ onMounted(() => void load())
             <span>启用 AI 智能体助手</span>
           </div>
           <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-            接入大模型 API 后，可通过自然语言自动调用全站 30 项业务工具（刮削、重命名、STRM、搬运、通知与企微配置、排障等）。
+            设置好模型后，你可以在对话中使用 {{ toolCount }} 个工具，比如整理文件、改名和发送通知。
           </p>
         </div>
         <ToggleSwitch v-model="form.enabled" :disabled="!canWrite" />
@@ -314,6 +326,9 @@ onMounted(() => void load())
 
       <!-- 底部操作 -->
       <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
+        <p v-if="isDirty" class="mr-auto text-xs text-[hsl(var(--muted-foreground))]">
+          修改还没保存。切换到能力或对话后，草稿会保留在这里。
+        </p>
         <Button variant="outline" size="sm" :disabled="!canWrite || testing" @click="handleTest">
           <Loader2 v-if="testing" :size="14" class="mr-1.5 animate-spin" />
           <Zap v-else :size="14" class="mr-1.5" />

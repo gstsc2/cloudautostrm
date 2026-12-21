@@ -2,15 +2,92 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterable
+from itertools import groupby
 from typing import Any
 
 from app.models.task import Task
 from app.models.task_execution import TaskExecution
+from app.services.media_parser.types import VIDEO_EXTS
+from app.services.notifications.display import display_message, fold_long_url, fold_urls_in_text
 
 logger = logging.getLogger(__name__)
 
 
 DRAMA_NOTIFY_TITLE = "【智能追剧平台】"
+
+
+def format_episode_ranges(pairs: Iterable[tuple[int, int]], *, style: str = "cn") -> str:
+    """按季合并连续集号，保留缺集和特别篇。"""
+    seasons: list[str] = []
+    for season, entries in groupby(sorted(set(pairs)), key=lambda pair: pair[0]):
+        ranges: list[tuple[int, int]] = []
+        for _, episode in entries:
+            if ranges and episode == ranges[-1][1] + 1:
+                ranges[-1] = (ranges[-1][0], episode)
+            else:
+                ranges.append((episode, episode))
+        if style == "se":
+            spans = [f"E{a:02d}" if a == b else f"E{a:02d}-E{b:02d}" for a, b in ranges]
+            seasons.append(f"S{season:02d}" + "、".join(spans))
+        else:
+            label = "特别篇" if season == 0 else f"第{season}季"
+            spans = [str(a) if a == b else f"{a}-{b}" for a, b in ranges]
+            prefix = "第" if len(ranges) == 1 and ranges[0][0] == ranges[0][1] else ""
+            seasons.append(f"{label} {prefix}{'、'.join(spans)}集")
+    return (" / " if style == "se" else "；").join(seasons)
+
+
+_SAVED_EPISODE_RE = re.compile(
+    r"(?:S(?:eason\s*)?(?P<season>\d{1,3})[ ._-]*|(?<![a-z0-9]))"
+    r"E(?:P(?:isode)?)?\s*(?P<episode>\d{1,4})(?![a-z0-9])"
+    r"|(?:第\s*(?P<cn_season>\d{1,3})\s*季\s*)?第\s*(?P<cn_episode>\d{1,4})\s*[集话話]",
+    re.IGNORECASE,
+)
+
+
+_EXTRA_RE = re.compile(r"预告|花絮|(?<![a-z0-9])(?:trailers?|teasers?|samples?|extras?|pv)\d*(?![a-z0-9])", re.I)
+_SEASON_DIR_RE = re.compile(r"(?<![a-z0-9])s(?:eason)?[ ._-]*(\d{1,3})(?![a-z0-9])|第\s*(\d{1,3})\s*季", re.I)
+
+
+def _saved_episode(name: str) -> tuple[int, int] | None:
+    *parents, filename = name.replace("\\", "/").split("/")
+    if _EXTRA_RE.search(name):
+        return None
+    match = _SAVED_EPISODE_RE.search(filename)
+    if not match:
+        return None
+    # 也接受没有文件扩展名的集号（如 Season01.Episode05）。
+    dot = filename.rfind(".")
+    if dot >= match.end() and filename[dot:].lower() not in VIDEO_EXTS:
+        return None
+    season = match["season"] or match["cn_season"]
+    if season is None:
+        for parent in reversed(parents):
+            if hint := _SEASON_DIR_RE.search(parent):
+                season = hint[1] or hint[2]
+                break
+    return int(season or 1), int(match["episode"] or match["cn_episode"])
+
+
+def summarize_saved_files_for_notify(file_names: list[str]) -> tuple[str, str]:
+    """只统计带明确集号的文件，电影年份、分辨率等数字保留在文件名中。"""
+    episodes: set[tuple[int, int]] = set()
+    others: list[str] = []
+    for name in file_names:
+        episode = _saved_episode(name)
+        if episode:
+            episodes.add(episode)
+        else:
+            others.append(name)
+    preview = "、".join(others[:5]) + (f" 等 {len(others)} 个" if len(others) > 5 else "")
+    if not episodes:
+        return "", preview
+    title = format_episode_ranges(episodes)
+    detail = f"{title}（共 {len(episodes)} 集）"
+    if preview:
+        detail += f"；另含：{preview}"
+    return title, detail
 
 
 def _normalize_savepath(value: str) -> str:
@@ -47,33 +124,67 @@ def format_root_file_tree(names: list[str]) -> str:
     return "\n".join(lines)
 
 
-def build_invalid_links_section(task: Task, execution: TaskExecution) -> str:
-    """多链接场景下本次新失效的链接明细；无新失效时返回空串。
-
-    数据由 TaskExecutor._attach_link_runtime_meta 挂在 execution 上（运行时属性，不入库）。
-    """
-    raw = getattr(execution, "_invalid_links", None)
+def _group_invalid_links(raw: Any) -> tuple[int, list[tuple[str, list[str]]]]:
+    """按大白话原因分组归并失效链接并折叠超长 URL。"""
     if not isinstance(raw, list) or not raw:
-        return ""
-    taskname = str(getattr(task, "taskname", "") or "")
-    total = int(getattr(execution, "_link_total", 0) or 0)
-    ok_count = int(getattr(execution, "_link_ok_count", 0) or 0)
-    head = f"⚠️《{taskname}》分享链接失效 {len(raw)} 条"
-    if total:
-        head += f"（共 {total} 条，仍可用 {ok_count} 条）"
-    lines = [head + "："]
+        return 0, []
+    grouped: dict[str, list[str]] = {}
+    order: list[str] = []
+    valid_count = 0
     for item in raw:
         if not isinstance(item, dict):
             continue
         url = str(item.get("url") or "").strip()
-        reason = str(item.get("reason") or "").strip()
         if not url:
             continue
-        lines.append(f"• {url}")
-        if reason:
-            lines.append(f"  原因: {reason}")
-    if len(lines) == 1:
+        valid_count += 1
+        raw_reason = str(item.get("reason") or "").strip()
+        reason_label = display_message(_humanize_failure_reason(raw_reason)).strip() if raw_reason else "链接已失效"
+        if not reason_label:
+            reason_label = "链接已失效"
+        if reason_label not in grouped:
+            grouped[reason_label] = []
+            order.append(reason_label)
+        folded = fold_long_url(url, max_len=70)
+        if folded not in grouped[reason_label]:
+            grouped[reason_label].append(folded)
+    return valid_count, [(r, grouped[r]) for r in order]
+
+
+def _format_invalid_groups_lines(groups: list[tuple[str, list[str]]], *, max_urls_per_group: int = 2) -> list[str]:
+    lines: list[str] = []
+    for reason_label, urls in groups:
+        if len(urls) > 1:
+            lines.append(f"• {reason_label}（{len(urls)} 条）")
+        else:
+            lines.append(f"• {reason_label}")
+        for u in urls[:max_urls_per_group]:
+            lines.append(f"  {u}")
+        if len(urls) > max_urls_per_group:
+            lines.append(f"  … 其余 {len(urls) - max_urls_per_group} 条已折叠")
+    return lines
+
+
+def build_invalid_links_section(task: Task, execution: TaskExecution) -> str:
+    """多链接场景下本次新失效的链接明细；按原因汇总计数并折叠超长链接，无新失效时返回空串。
+
+    数据由 TaskExecutor._attach_link_runtime_meta 挂在 execution 上（运行时属性，不入库）。
+    """
+    raw = getattr(execution, "_invalid_links", None)
+    valid_count, groups = _group_invalid_links(raw)
+    if valid_count <= 0 or not groups:
         return ""
+    taskname = str(getattr(task, "taskname", "") or "")
+    total = int(getattr(execution, "_link_total", 0) or 0)
+    ok_count = int(getattr(execution, "_link_ok_count", 0) or 0)
+    if total > 0 and ok_count <= 0:
+        head = f"⚠️《{taskname}》分享链接全部失效（共 {valid_count} 条），建议更换新资源链接"
+    elif total > 0:
+        head = f"⚠️《{taskname}》分享链接失效 {valid_count} 条（仍余 {ok_count} 条可用）"
+    else:
+        head = f"⚠️《{taskname}》分享链接失效 {valid_count} 条"
+    lines = [head + "："]
+    lines.extend(_format_invalid_groups_lines(groups))
     return "\n".join(lines)
 
 
@@ -170,6 +281,46 @@ def build_quality_sections(task: Task, execution: TaskExecution) -> tuple[str, s
     return upgrade_section, waiting_section
 
 
+_FAILURE_REASON_MAP: tuple[tuple[str, str], ...] = (
+    (
+        "needs_confirm: unmatched group episode",
+        "待人工确认：所选 TMDB 分集组中未匹配到对应集号，请检查该剧的分集组设置或点「转存预演」核对",
+    ),
+    (
+        "needs_confirm: episode group belongs to",
+        "待人工确认：当前分集组与该剧 TMDB 信息不匹配，请重新选择分集组",
+    ),
+    (
+        "needs_confirm: missing season/episode",
+        "待人工确认：资源文件名缺少季/集信息，系统已暂缓自动转存以防错配",
+    ),
+    (
+        "needs_confirm: invalid episode order",
+        "待人工确认：剧集排序配置异常，请检查该任务的 TMDB 分集组或季集设置",
+    ),
+    (
+        "needs_confirm:",
+        "待人工确认：识别结果存在歧义，系统已暂缓自动转存，请点击「转存预演」核对",
+    ),
+)
+
+
+def _humanize_failure_reason(raw: str) -> str:
+    text = str(raw or "").strip().replace("驱动账号", "网盘账号")
+    if not text:
+        return "未知错误"
+    low = text.lower()
+    for prefix, friendly in _FAILURE_REASON_MAP:
+        if prefix in low:
+            return friendly
+    if "没有可用的网盘账号" in text:
+        return text.replace(
+            "没有可用的网盘账号",
+            "没有可用的对应网盘账号（请前往「网盘账号」确认已启用可写账号）",
+        )
+    return text
+
+
 def build_task_quality_tg_reply_markup(task: Task, execution: TaskExecution) -> dict[str, Any] | None:
     """若本次执行存在挂起等待高画质集数，返回 TG 内联「⚡ 立刻转存」键盘。"""
     waiting_count, _eps, _ups, _dl = _extract_quality_runtime_meta(execution)
@@ -213,7 +364,7 @@ def build_scheduled_quality_tg_reply_markup(
 def build_task_section(task: Task, execution: TaskExecution) -> tuple[str, bool]:
     status = str(getattr(execution, "status", "") or "")
     taskname = str(getattr(task, "taskname", "") or "")
-    message = str(getattr(execution, "message", "") or "").strip()
+    message = display_message(getattr(execution, "message", "")).strip()
     # 多链接场景：部分链接失效但其他链接成功时任务整体仍为 success，
     # 必须单独抛出失效链接，否则链接逐条死掉而用户全程无感知
     invalid_section = build_invalid_links_section(task, execution)
@@ -232,7 +383,8 @@ def build_task_section(task: Task, execution: TaskExecution) -> tuple[str, bool]
             if not parts:
                 return "", False
             return "\n\n".join(parts), True
-        savepath = _normalize_savepath(str(getattr(task, "savepath", "") or ""))
+        runtime = getattr(execution, "_runtime_task_data", None) or {}
+        savepath = _normalize_savepath(str(runtime.get("savepath") or getattr(task, "savepath", "") or ""))
         tree = format_root_file_tree(names)
         parts = [f"✅《{taskname}》添加追更：\n{savepath}\n{tree}"]
         if upgrade_section:
@@ -257,13 +409,133 @@ def build_task_section(task: Task, execution: TaskExecution) -> tuple[str, bool]
         return (invalid_section, True) if invalid_section else ("", False)
 
     if status == "failed":
-        text = message or "未知错误"
-        section = f"❌《{taskname}》执行失败：\n{text}"
-        if invalid_section:
-            section = f"{section}\n\n{invalid_section}"
-        return section, True
+        text = fold_urls_in_text(_humanize_failure_reason(message or "未知错误"), max_len=90)
+        raw_invalid = getattr(execution, "_invalid_links", None)
+        invalid_count, invalid_groups = _group_invalid_links(raw_invalid)
+        if invalid_count > 0 and invalid_groups:
+            total = int(getattr(execution, "_link_total", 0) or 0)
+            ok_count = int(getattr(execution, "_link_ok_count", 0) or 0)
+            if total > 0 and ok_count <= 0:
+                lines = [f"❌《{taskname}》执行失败：分享链接全部失效（共 {invalid_count} 条），建议更换新资源链接"]
+                lines.extend(_format_invalid_groups_lines(invalid_groups))
+                return "\n".join(lines), True
+            if total > 0:
+                lines = [f"❌《{taskname}》执行失败（分享链接失效 {invalid_count} 条，仍余 {ok_count} 条可用）："]
+            else:
+                lines = [f"❌《{taskname}》执行失败（分享链接失效 {invalid_count} 条）："]
+            sole_reason = invalid_groups[0][0] if len(invalid_groups) == 1 else ""
+            if text and text != "未知错误" and text != sole_reason:
+                lines.append(text)
+            lines.extend(_format_invalid_groups_lines(invalid_groups))
+            return "\n".join(lines), True
+        return f"❌《{taskname}》执行失败：\n{text}", True
 
     return (invalid_section, True) if invalid_section else ("", False)
+
+
+def build_scheduled_drama_summary(
+    entries: list[tuple[Task, TaskExecution, str]],
+) -> dict[str, Any]:
+    """构建追剧定时汇总通知：去重标题、明确列出更新片名与新增集数，避免重复拼接。"""
+    sections: list[str] = []
+    updated_shows: list[tuple[str, int]] = []
+    warning_shows: list[str] = []
+    waiting_shows: list[str] = []
+    total_new_files = 0
+
+    for task, execution, section in entries:
+        sec_text = str(section or "").strip()
+        if not sec_text:
+            continue
+        sections.append(sec_text)
+        tname = str(getattr(task, "taskname", "") or "").strip() or "未命名任务"
+        status = str(getattr(execution, "status", "") or "").strip().lower()
+        new_files = extract_root_new_files(getattr(execution, "tree_summary", None))
+        if status == "success" and new_files:
+            cnt = len(new_files)
+            total_new_files += cnt
+            updated_shows.append((tname, cnt))
+        elif status == "success" and int(getattr(execution, "_quality_waiting_count", 0) or 0) > 0:
+            waiting_shows.append(tname)
+        else:
+            warning_shows.append(tname)
+
+    if updated_shows:
+        brief = "、".join(f"《{name}》+{cnt}集" for name, cnt in updated_shows[:3])
+        if len(updated_shows) > 3:
+            brief += f" 等 {len(updated_shows)} 部"
+        if warning_shows:
+            task_name = f"{brief}（另有 {len(warning_shows)} 部异常）"
+        else:
+            task_name = brief
+        title = f"🎬 追剧更新：{task_name}"
+    elif warning_shows:
+        brief = "、".join(f"《{name}》" for name in warning_shows[:3])
+        if len(warning_shows) > 3:
+            brief += f" 等 {len(warning_shows)} 部"
+        task_name = f"{brief} 巡检异常"
+        title = f"⚠️ 追剧巡检异常：{brief}"
+    elif waiting_shows:
+        brief = "、".join(f"《{name}》" for name in waiting_shows[:3])
+        if len(waiting_shows) > 3:
+            brief += f" 等 {len(waiting_shows)} 部"
+        task_name = f"{brief} 等待高画质"
+        title = f"⏳ 追剧暂缓转存：{brief}"
+    else:
+        task_name = f"定时汇总（{len(sections)} 项）"
+        title = f"🎬 追剧更新：{task_name}"
+
+    body_parts: list[str] = []
+    if len(updated_shows) > 1:
+        overview = "、".join(f"《{name}》+{cnt}集" for name, cnt in updated_shows[:5])
+        if len(updated_shows) > 5:
+            overview += f" 等 {len(updated_shows)} 部"
+        body_parts.append(f"本次更新 {len(updated_shows)} 部（共 {total_new_files} 个文件）：{overview}")
+    body_parts.extend(sections)
+    body = "\n\n".join(body_parts)
+
+    return {
+        "title": title,
+        "task_name": task_name,
+        "body": body,
+        "total_files": total_new_files,
+        "updated_count": len(updated_shows),
+        "warning_count": len(warning_shows),
+    }
+
+
+def dispatch_scheduled_drama_summary_notify(
+    scheduled_entries: list[tuple[Task, Any, str]],
+    sections: list[str],
+    waiting_quality_tasks: list[tuple[int, str]],
+) -> None:
+    """定时追剧汇总通知分发封装（收口模板渲染上下文与 TG 内联键盘）。"""
+    from app.core.net_safety import scrub_sensitive_text
+    from app.services.notifications.sender import send_runtime_async
+
+    try:
+        summary = build_scheduled_drama_summary(scheduled_entries)
+        joined = scrub_sensitive_text(str(summary["body"] or "\n\n".join(sections)), max_len=65536)
+        summary_title = scrub_sensitive_text(str(summary["title"] or DRAMA_NOTIFY_TITLE), max_len=240)
+        summary_task_name = scrub_sensitive_text(str(summary["task_name"] or ""), max_len=200)
+        tg_markup = build_scheduled_quality_tg_reply_markup(waiting_quality_tasks)
+        send_runtime_async(
+            summary_title,
+            joined,
+            event_key="task_done",
+            ctx={
+                "task_name": summary_task_name,
+                "summary_title": summary_title,
+                "summary_body": joined,
+                "count": int(summary["total_files"] or 0),
+                "status": "success" if int(summary["warning_count"] or 0) == 0 else "partial",
+                "reason": joined,
+            },
+            job_name="追剧定时汇总通知",
+            tg_reply_markup=tg_markup,
+        )
+    except Exception as notify_exc:
+        logger.debug("追剧定时汇总通知入队跳过: %s", notify_exc)
 
 
 def notify_drama_task_added(db: Any, task: Task) -> list[dict[str, Any]]:

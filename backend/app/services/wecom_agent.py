@@ -310,7 +310,11 @@ def save_wecom_agent_config(db: Session, payload: dict[str, Any]) -> dict[str, A
         old_origin = str(stored.get("api_origin") or _WECOM_DEFAULT_ORIGIN).strip().rstrip("/") or _WECOM_DEFAULT_ORIGIN
         origin = str(payload["api_origin"]).strip().rstrip("/") or _WECOM_DEFAULT_ORIGIN
         validate_outbound_url(origin)
-        has_existing_secret = bool(str(stored.get("corp_secret_enc") or "").strip())
+        eff_existing = load_wecom_agent_config(db)
+        has_existing_secret = bool(
+            str(stored.get("corp_secret_enc") or "").strip()
+            or str(eff_existing.get("corp_secret") or "").strip()
+        )
         if has_existing_secret and not is_same_origin(origin, old_origin):
             in_sec = str(payload.get("corp_secret") or "").strip() if "corp_secret" in payload else ""
             if "corp_secret" not in payload or not in_sec or is_masked_secret_placeholder(in_sec):

@@ -13,6 +13,8 @@ DEFAULT_SOURCE_ORDER = (
     "pansou",
     "cloudsaver",
     "tg_user",
+    "tg_web",
+    "mikan",
     "torznab",
     "magnet_rss",
     "net",
@@ -21,11 +23,13 @@ DEFAULT_SOURCE_ORDER = (
 MAGNET_SOURCE_ORDER = (
     "juying",
     "re0",
+    "mikan",
     "torznab",
     "magnet_rss",
     "pansou",
     "cloudsaver",
     "tg_user",
+    "tg_web",
     "net",
 )
 
@@ -163,16 +167,12 @@ def group_suggestions(
             if not u or u in seen_urls:
                 continue
             seen_urls.add(u)
-            alts.append(
-                {
-                    "shareurl": u,
-                    "drive_type": cand.get("drive_type"),
-                    "account_name": cand.get("account_name"),
-                    "priority": cand.get("priority", 100),
-                    "source": cand.get("source"),
-                    "taskname": cand.get("taskname"),
-                }
-            )
+            fields = ("shareurl", "drive_type", "account_name", "priority", "source", "source_key",
+                      "channel", "channel_name", "taskname", "content", "datetime", "group_key",
+                      "share_pwd", "password", "passcode", "quality_label", "episode_hint", "rank_score",
+                      "season", "season_number", "target_season",
+                      "requires_offline", "offline_targets")
+            alts.append({k: cand[k] for k in fields if k in cand})
             if len(alts) >= max_alternatives:
                 break
         primary["group_size"] = len(group)
@@ -181,3 +181,29 @@ def group_suggestions(
 
     output_pairs.sort(key=lambda pair: pair[0])
     return [pair[1] for pair in output_pairs]
+
+
+def expand_suggestions(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """展开同组候选，保留各自的频道、账号与提取码。"""
+    expanded = []
+    for item in items:
+        for row in [item, *(item.get("alternatives") or [])]:
+            if isinstance(row, dict) and row.get("shareurl"):
+                expanded.append({k: v for k, v in row.items() if k != "alternatives"})
+    return expanded
+
+
+def filter_cached_groups(db, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    from app.services.invalid_share_links import list_invalid_shareurls
+
+    groups = [expand_suggestions([item]) for item in items]
+    invalid = list_invalid_shareurls(db, shareurls=[row["shareurl"] for group in groups for row in group])
+    output = []
+    for item, group in zip(items, groups):
+        live = [row for row in group if row["shareurl"] not in invalid]
+        if live:
+            head = live[0]
+            head["alternatives"] = live[1:]
+            head["group_size"] = int(item.get("group_size") or len(group)) - (len(group) - len(live))
+            output.append(head)
+    return output

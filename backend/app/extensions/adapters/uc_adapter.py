@@ -17,6 +17,7 @@ from datetime import datetime
 
 from app.extensions.adapters.alibaba_web_tv_base import AlibabaPlfInvalidError, AlibabaWebTvAdapterBase, normalize_m3u8_policy
 from app.extensions.adapters.base_adapter import AdapterProtocolError
+from ._parts_a1b import uc_tasks
 
 
 logger = logging.getLogger(__name__)
@@ -83,7 +84,7 @@ class UCAdapter(AlibabaWebTvAdapterBase):
         {
             "key": "lsdir_cache_path",
             "label": "缓存路径",
-            "description": "lsdir 缓存刷新与网盘同步默认范围使用的根目录（网盘内路径）。",
+            "description": "目录缓存刷新与网盘同步默认范围使用的根目录（网盘内路径）。",
             "input_type": "text",
             "required": True,
             "secret": False,
@@ -92,7 +93,7 @@ class UCAdapter(AlibabaWebTvAdapterBase):
         {
             "key": "static_lsdir_cache_path",
             "label": "静态缓存路径",
-            "description": "只做一次首扫并生成 lsdir 缓存的静态目录，适合完结类资源；仅在首次成功扫描或修改此配置后重扫，若位于缓存路径子树内会被普通扫描自动忽略。",
+            "description": "只做一次首扫并生成目录缓存的静态目录，适合完结类资源；仅在首次成功扫描或修改此配置后重扫，若位于缓存路径子树内会被普通扫描自动忽略。",
             "input_type": "text",
             "required": False,
             "secret": False,
@@ -177,7 +178,7 @@ class UCAdapter(AlibabaWebTvAdapterBase):
         self.query_token = str(self.config.get("query_token") or "").strip()
         self._session = requests.Session()
         self._apply_proxy_to_session(self._session)
-        self._save_task_contexts: dict[str, dict[str, Any]] = {}
+        self._save_task_contexts: dict[str, tuple] = {}
         self._tv_refresh_lock = threading.Lock()
         self.last_init_error: str | None = None
         self.tv_only: bool = bool(not self.cookie and self._has_tv_credentials())
@@ -638,8 +639,9 @@ class UCAdapter(AlibabaWebTvAdapterBase):
 
     def _send_request(self, method: str, url: str, **kwargs) -> requests.Response:
         """发送 HTTP 请求（走基类统一节流与指数退避重试）"""
+        request = self._cookie_request()
         headers = {
-            "cookie": self.cookie,
+            "cookie": request.cookie,
             "content-type": "application/json",
             "user-agent": self.USER_AGENT,
             "origin": self.BASE_URL_DRIVE,
@@ -657,7 +659,7 @@ class UCAdapter(AlibabaWebTvAdapterBase):
                 method,
                 url,
                 session=getattr(self, "_session", None),
-                attempts=3,
+                attempts=3, idempotent=kwargs.pop("idempotent", is_idempotent),
                 retry_on=retry_codes,
                 backoff=(0.6, 1.4),
                 throttle=True,
@@ -666,7 +668,7 @@ class UCAdapter(AlibabaWebTvAdapterBase):
                 timeout=timeout_val,
                 **kwargs,
             )
-            self._capture_rotating_cookies(response)
+            self._capture_rotating_cookies(response, request=request)
             return response
         except Exception as e:
             logger.error("[UC] 请求失败: %s", e)
@@ -695,55 +697,57 @@ class UCAdapter(AlibabaWebTvAdapterBase):
         try:
             from app.extensions.runtime.adapter_credential_store import persist_adapter_runtime_config
 
-            persist_adapter_runtime_config(
+            saved = persist_adapter_runtime_config(
                 self.DRIVE_TYPE,
                 getattr(self, "account_name", None),
                 self.export_runtime_config(),
             )
+            if saved is False and self.account_name:
+                raise RuntimeError("UC 登录信息未保存")
         except Exception as persist_exc:
-            logger.debug("[uc-tv] 刷新 TV 令牌后落库跳过: %s", persist_exc)
+            raise RuntimeError("UC 新登录信息保存失败，请检查账号状态") from persist_exc
 
     def _refresh_tv_token_once(self, *, expected_old_access_token: str | None = None) -> None:
-        """P1-4 (M-27): 接入跨进程刷新锁与 DB 持久化，防止多进程并发刷新 UC TV refresh_token 互顶作废。"""
-        _ = expected_old_access_token
-        from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
+        """P1-4 (M-27) / Phase 4-3: 接入跨进程刷新锁与 DB 持久化，防止多进程并发刷新 UC TV refresh_token 互顶作废。"""
+        from app.extensions.runtime.adapter_credential_store import record_refresh_dispatch, record_refresh_unknown_outcome, token_refresh_lock_context
 
         with self._tv_refresh_lock:
+            cur_at = str(self.access_token or "").strip()
+            if expected_old_access_token is not None and cur_at and cur_at != expected_old_access_token:
+                return
             if not self.refresh_token:
                 self.last_init_error = "缺少网页 Cookie 或有效 TV refresh_token，请重新扫码或填写 Cookie"
                 raise RuntimeError(self.last_init_error)
-            device_id = self.device_id or self._ensure_tv_device_id(self.config)
-            old_rt = str(self.refresh_token or "").strip()
-            with token_refresh_lock_context(self.DRIVE_TYPE, getattr(self, "account_name", None)) as latest_cfg:
+            device_id, old_rt = self.device_id or self._ensure_tv_device_id(self.config), str(self.refresh_token or "").strip()
+            acc_name = getattr(self, "account_name", None)
+            with token_refresh_lock_context(self.DRIVE_TYPE, acc_name) as latest_cfg:
                 if isinstance(latest_cfg, dict):
-                    latest_rt = str(latest_cfg.get("refresh_token") or "").strip()
-                    latest_at = str(latest_cfg.get("access_token") or "").strip()
-                    if latest_rt and latest_rt != old_rt:
-                        self.refresh_token = latest_rt
-                        if latest_at:
-                            self.access_token = latest_at
+                    latest_rt, latest_at = str(latest_cfg.get("refresh_token") or "").strip(), str(latest_cfg.get("access_token") or "").strip()
+                    if (latest_rt and latest_rt != old_rt) or (expected_old_access_token is not None and latest_at and latest_at != expected_old_access_token):
+                        self.refresh_token, self.access_token = (latest_rt or self.refresh_token), (latest_at or self.access_token)
                         self.device_id = str(latest_cfg.get("device_id") or device_id)
+                        self.config.update(self.export_runtime_config())
                         return
                     if latest_cfg.get("__lock_timeout__"):
                         raise RuntimeError("UC TV 令牌刷新锁等待超时，请稍后重试")
+                if not record_refresh_dispatch(self.DRIVE_TYPE, acc_name, self.refresh_token):
+                    self.last_init_error = "UC TV 单次刷新令牌派发留痕落库失败，已中止外发刷新请求"
+                    raise RuntimeError(self.last_init_error)
                 try:
-                    token_data = self._tv_exchange_token(
-                        device_id=device_id,
-                        value=self.refresh_token,
-                        is_refresh=True,
-                        session=getattr(self, "_session", None),
-                    )
+                    token_data = self._tv_exchange_token(device_id=device_id, value=self.refresh_token, is_refresh=True, session=getattr(self, "_session", None))
                 except Exception as exc:
+                    record_refresh_unknown_outcome(self.DRIVE_TYPE, acc_name, self.refresh_token, reason=f"UC TV 单次刷新令牌请求异常（{type(exc).__name__}），结果未知，已停止自动重放")
                     self.last_init_error = f"UC TV 令牌已失效或换取失败，请重新扫码或粘贴网页 Cookie：{exc}"
                     raise RuntimeError(self.last_init_error) from exc
                 new_at = str((token_data or {}).get("access_token") or "").strip()
                 new_rt = str((token_data or {}).get("refresh_token") or "").strip()
-                if new_at:
-                    self.access_token = new_at
-                if new_rt:
-                    self.refresh_token = new_rt
+                self.access_token = new_at
+                self.refresh_token = new_rt or old_rt
                 self.device_id = device_id
+                self.config.update(self.export_runtime_config())
                 self._persist_tv_runtime_config()
+                if not new_at:
+                    raise RuntimeError("UC 未返回新的访问令牌，请重新登录")
 
     def init(self) -> Any:
         """初始化账户（支持浏览器 Cookie，或在仅存 TV refresh_token 时诚实标记 tv_only 且不伪装可播 Web 活跃态）。"""
@@ -907,61 +911,24 @@ class UCAdapter(AlibabaWebTvAdapterBase):
         fetch_share_full_path: int = 0,
     ) -> Dict:
         """获取分享文件详情"""
-        list_merge = []
-        page = 1
-        result = {}
-
-        while True:
-            url = f"{self.BASE_URL}/1/clouddrive/share/sharepage/detail"
-            params = {
-                "pr": "UCBrowser",
-                "fr": "pc",
-                "pwd_id": pwd_id,
-                "stoken": stoken,
-                "pdir_fid": pdir_fid,
-                "force": "0",
-                "_page": page,
-                "_size": "50",
-                "_fetch_banner": "0",
-                "_fetch_share": _fetch_share,
-                "_fetch_total": "1",
-                "_sort": "file_type:asc,updated_at:desc",
-                "fetch_share_full_path": fetch_share_full_path,
-            }
-
-            try:
-                response = self._send_request("GET", url, params=params)
-                result = self._safe_json(response)
-                
-                if result.get("code") != 0:
-                    return result
-                
-                file_list = result.get("data", {}).get("list", [])
-                if file_list:
-                    list_merge.extend(self._normalize_item_file_name(it) for it in file_list)
-                    page += 1
-                else:
-                    break
-                
-                total = result.get("metadata", {}).get("_total", 0)
-                if len(list_merge) >= total:
-                    break
-                    
-            except Exception as e:
-                logger.error(f"[UC] 获取分享详情失败: {e}")
-                return {"code": 1, "message": f"获取分享详情失败: {e}", "data": {"list": []}}
-
-        # 保留完整的API响应（包含full_path等字段），仅替换合并后的文件列表
-        if result.get("data"):
-            result["data"]["list"] = list_merge
-        else:
-            result["data"] = {"list": list_merge}
-        return result
+        url = f"{self.BASE_URL}/1/clouddrive/share/sharepage/detail"
+        params = {
+            "pr": "UCBrowser", "fr": "pc", "pwd_id": pwd_id, "stoken": stoken,
+            "pdir_fid": pdir_fid, "force": "0", "_size": "50", "_fetch_banner": "0",
+            "_fetch_share": _fetch_share, "_fetch_total": "1", "_sort": "file_type:asc,updated_at:desc",
+            "fetch_share_full_path": fetch_share_full_path,
+        }
+        try:
+            return uc_tasks.share_items(self, url, params)
+        except Exception as exc:
+            return {"code": 1, "message": str(exc), "truncated": True, "data": {"list": []}}
 
     def ls_dir(self, pdir_fid: str, max_items: int = 0, **kwargs) -> Dict:
         """列出目录内容（复用 API-4 页码分页器）。"""
         page_size = self.get_effective_page_size(1000, max_size=1000)
         base_url = self.get_effective_base_url(self.BASE_URL)
+        from ._parts_a1b.native_pages import PageEvidence
+        hints = PageEvidence()
         early_box: Dict[str, Any] = {"res": None}
 
         def _fetch(page: int, size: int) -> tuple[list[Any], Optional[int], Optional[bool]]:
@@ -983,12 +950,10 @@ class UCAdapter(AlibabaWebTvAdapterBase):
                     code=1,
                     protocol_drift=True,
                 )
-            raw_total = (result.get("metadata") or {}).get("_total")
-            try:
-                total = int(raw_total) if raw_total is not None else 0
-            except (TypeError, ValueError):
-                total = 0
-            return data_obj["list"], total, None
+            total, more = hints.observe(result, data_obj, result.get("metadata", {}))
+            if hints.invalid:
+                raise ValueError("UC 目录分页信息异常，无法确认已读完")
+            return data_obj["list"], total, more
 
         try:
             list_merge = self._paginate_by_page(
@@ -1002,17 +967,12 @@ class UCAdapter(AlibabaWebTvAdapterBase):
         except StopIteration:
             return early_box["res"]
         except AdapterProtocolError as exc:
-            return exc.to_error_response()
+            return hints.failure(exc.to_error_response())
         except Exception as e:
             logger.error("[UC] 列出目录失败: %s", e)
-            return {"code": 1, "message": f"列出目录失败: {e}", "data": {"list": []}}
+            return hints.failure({"code": 1, "message": f"列出目录失败: {e}", "data": {"list": []}})
 
-        return {
-            "code": 0,
-            "message": "success",
-            "data": {"list": list_merge},
-            "metadata": {"_total": len(list_merge)},
-        }
+        return hints.finish(list_merge, max_items, adapter=self)
 
     def save_file(
         self,
@@ -1024,7 +984,9 @@ class UCAdapter(AlibabaWebTvAdapterBase):
         file_names: List[str] | None = None,
     ) -> Dict:
         """转存文件"""
-        before_items = self.snapshot_dest_dir_items(to_pdir_fid, max_items=1000) if file_names else {}
+        before_items = self.snapshot_dest_dir_items(to_pdir_fid)
+        if before_items is None:
+            return {"code": 1, "message": "无法核实 UC 目标目录，已停止转存", "data": {}}
         url = f"{self.BASE_URL}/1/clouddrive/share/sharepage/save"
         params = {
             "entry": "update_share",
@@ -1042,7 +1004,6 @@ class UCAdapter(AlibabaWebTvAdapterBase):
             "pdir_fid": "0",
             "scene": "link",
         }
-        logger.debug(f"[UC] 转存文件参数: {payload}")
         try:
             response = self._send_request("POST", url, json=payload, params=params)
             result = self._safe_json(response)
@@ -1052,31 +1013,7 @@ class UCAdapter(AlibabaWebTvAdapterBase):
             if "capacity limit" in msg.lower():
                 logger.error("[UC] 网盘容量不足，无法转存")
                 return {"code": 1, "status": 400, "message": "UC网盘容量不足，请清理空间后重试", "data": {}}
-            if file_names and result.get("status") in (200, "200", None):
-                data = result.get("data") or {}
-                task_id = str(data.get("task_id") or result.get("task_id") or "").strip()
-                if task_id:
-                    self._save_task_contexts[task_id] = {
-                        "pdir_fid": str(to_pdir_fid),
-                        "file_names": [str(name or "") for name in file_names],
-                        "before_items": before_items,
-                    }
-                else:
-                    aligned = self.align_saved_fids_from_dir(
-                        str(to_pdir_fid),
-                        file_names,
-                        before_items=before_items,
-                        max_items=1000,
-                        timeout_seconds=15,
-                        interval_seconds=0.5,
-                        accept_partial_best=True,
-                    )
-                    data["task_id"] = f"uc_sync_{int(time.time() * 1000)}"
-                    data["save_as_top_fids"] = aligned
-                    data["_sync"] = True
-                    result["data"] = data
-            logger.debug(f"[UC] 转存结果: {result}")
-            return result
+            return uc_tasks.register(self, result, before_items, fid_list)
         except Exception as e:
             logger.error(f"[UC] 转存失败: {e}")
             return {"code": 1, "message": f"转存失败: {e}", "data": {}}
@@ -1109,13 +1046,8 @@ class UCAdapter(AlibabaWebTvAdapterBase):
 
     def query_task(self, task_id: str) -> Dict:
         """查询任务状态"""
-        if str(task_id or "").strip().startswith("uc_sync_"):
-            return {
-                "status": 200,
-                "code": 0,
-                "data": {"status": 2, "task_title": "转存文件", "save_as": {"save_as_top_fids": []}},
-                "message": "success",
-            }
+        if not task_id or str(task_id).startswith("uc_sync_"):
+            return {"code": 1, "message": "UC 任务编号无效"}
         retry_index = 0
         max_retries = 60
         result = {"status": 500, "code": 1, "message": "任务查询超时"}
@@ -1141,37 +1073,21 @@ class UCAdapter(AlibabaWebTvAdapterBase):
                     logger.error("[UC] 网盘容量不足")
                     return {"status": 400, "code": 1, "message": "UC网盘容量不足，请清理空间后重试", "data": {"status": -1}}
 
-                if result.get("status") != 200:
+                if result.get("code") not in (0, "0") or result.get("status") not in (None, 200, "200"):
                     return result
-
-                task_status = result.get("data", {}).get("status")
-
-                # 任务完成
+                data = result.get("data")
+                task_status = data.get("status") if isinstance(data, dict) else None
+                from ._parts_a1b.native_pages import task_matches
+                if task_status not in (-1, 0, 1, 2, "-1", "0", "1", "2") or not task_matches(result, task_id):
+                    return {"code": 1, "message": "UC 任务状态不明，无法确认结果"}
+                task_status = int(task_status)
                 if task_status == 2:
-                    ctx = self._save_task_contexts.pop(str(task_id), None)
-                    if ctx:
-                        save_as = result.setdefault("data", {}).get("save_as") or {}
-                        existing = save_as.get("save_as_select_top_fids")
-                        existing_fids = [str(x).strip() for x in existing] if isinstance(existing, list) else []
-                        aligned = self.align_saved_fids_from_dir(
-                            str(ctx.get("pdir_fid") or "0"),
-                            ctx.get("file_names") or [],
-                            before_items=ctx.get("before_items") or {},
-                            max_items=1000,
-                            timeout_seconds=15,
-                            interval_seconds=0.5,
-                            accept_partial_best=True,
-                        )
-                        if sum(1 for fid in aligned if fid) >= sum(1 for fid in existing_fids if fid):
-                            save_as["save_as_select_top_fids"] = aligned
-                            result["data"]["save_as"] = save_as
-                    if retry_index > 0:
-                        logger.info("")
-                    logger.debug(f"[UC] 任务结果: {result}")
+                    uc_tasks.check_receipt(self, task_id, data)
                     return result
 
                 # 任务失败
                 if task_status == -1:
+                    self._save_task_contexts.pop(str(task_id), None)
                     msg = result.get("data", {}).get("message", "任务执行失败")
                     logger.error(f"[UC] 任务失败: {msg}")
                     return {"status": 500, "code": 1, "message": str(msg or "任务执行失败"), "data": result.get("data") or {}}
@@ -1275,7 +1191,13 @@ class UCAdapter(AlibabaWebTvAdapterBase):
         fallback_from_streaming = False
         if norm_q and self._can_use_tv_download():
             try:
-                return self.tv_get_streaming_info(fid, quality=norm_q, m3u8_policy=normalize_m3u8_policy(m3u8_policy), requested_ext=requested_ext)
+                return self.tv_get_streaming_info(
+                    fid,
+                    quality=norm_q,
+                    m3u8_policy=normalize_m3u8_policy(m3u8_policy),
+                    requested_ext=requested_ext,
+                    allow_raw_fallback=allow_raw_fallback,
+                )
             except Exception as stream_exc:
                 if not allow_raw_fallback and not isinstance(stream_exc, AlibabaPlfInvalidError):
                     raise RuntimeError(f"UC 转码流不可用（q={norm_q} fid={fid}）: {stream_exc}") from stream_exc
@@ -1415,27 +1337,7 @@ class UCAdapter(AlibabaWebTvAdapterBase):
 
     def move_files_to_target(self, fid_list: List[str], to_pdir_fid: str) -> Dict:
         """将指定文件移动到目标目录，支持分批+轮询"""
-        if not fid_list:
-            return {"code": 0, "message": "无文件需要移动"}
-
-        logger.debug(f"[UC] 移动 {len(fid_list)} 个文件到目标目录...")
-        remaining = fid_list[:]
-        while remaining:
-            batch = remaining[:100]
-            remaining = remaining[100:]
-
-            move_result = self.move_file(batch, to_pdir_fid)
-            if move_result.get("code") != 0:
-                return move_result
-
-            task_id = move_result.get("data", {}).get("task_id")
-            if task_id:
-                query_result = self.query_task(task_id)
-                if query_result.get("code") != 0 or query_result.get("data", {}).get("status") == -1:
-                    msg = query_result.get("data", {}).get("message", query_result.get("message", "移动任务失败"))
-                    return {"code": 1, "message": msg}
-
-        return {"code": 0, "message": "移动完成"}
+        return uc_tasks.move(self, fid_list, to_pdir_fid)
 
     def get_fids(self, file_paths: List[str]) -> List[Dict]:
         """根据路径获取文件 ID"""
@@ -1485,6 +1387,7 @@ class UCAdapter(AlibabaWebTvAdapterBase):
     def export_runtime_config(self) -> dict[str, Any]:
         payload = dict(self.config)
         payload["cookie"] = str(self.cookie or "").strip()
+        payload["access_token"] = self.access_token
         payload["refresh_token"] = self.refresh_token
         payload["device_id"] = self.device_id
         payload["query_token"] = self.query_token

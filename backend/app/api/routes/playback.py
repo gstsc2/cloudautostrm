@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 import logging
 from typing import Any
@@ -31,6 +30,7 @@ from app.schemas.playback import (
     PlaybackRecordCreateIn,
     PlaybackRecordListOut,
     PlaybackRecordOut,
+    PlaybackSeedingDashboardOut,
     PlaybackSessionListOut,
     PlaybackSessionOut,
     PlaybackStatsOut,
@@ -45,6 +45,10 @@ router = APIRouter()
 def get_records(
     route: str | None = None,
     drive: str | None = None,
+    proxy_mode: str | None = None,
+    seeded: str | None = None,
+    account: str | None = None,
+    source_account: str | None = None,
     cache_hit: bool | None = None,
     only_errors: bool = False,
     page: int = Query(default=1, ge=1),
@@ -56,17 +60,41 @@ def get_records(
         db,
         route=route,
         drive=drive,
+        proxy_mode=proxy_mode,
+        seeded=seeded,
+        account=account,
+        source_account=source_account,
         cache_hit=cache_hit,
         only_errors=only_errors,
         page=page,
         page_size=page_size,
     )
+    items_out = [
+        PlaybackRecordOut.model_validate(entry["row"]).model_copy(
+            update={"is_seeded": entry["is_seeded"], "seed_source_label": entry["seed_source_label"]}
+        )
+        for entry in data.get("enriched", [])
+    ]
     return PlaybackRecordListOut(
         total=data["total"],
         page=data["page"],
         page_size=data["page_size"],
-        items=[PlaybackRecordOut.model_validate(r) for r in data["items"]],
+        items=items_out,
     )
+
+
+@router.get(
+    "/seeding-dashboard",
+    response_model=PlaybackSeedingDashboardOut,
+    dependencies=[Depends(require_permissions(TASK_READ))],
+)
+def get_seeding_dashboard(
+    hours: int = Query(default=720, ge=1, le=2160),
+    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user),
+):
+    """v3.3.0-beta.3: 播种大盘（总次数/成功率/被播种与来源账号占比排行 + 严格 302 实时绑定水位）。"""
+    return PlaybackSeedingDashboardOut(**service.get_seeding_dashboard(db, hours=hours))
 
 
 @router.post("/records", response_model=PlaybackRecordOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -177,7 +205,7 @@ def get_accel_config(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(get_current_user),
 ):
-    """F-054: 获取播放加速（片头首段缓存 + Nginx 零缓冲直通）配置。"""
+    """F-054: 获取播放加速（Go 数据面片头缓存与流式转发）配置。"""
     return PlaybackAccelConfigOut(**playback_config.load_accel_config(db))
 
 
@@ -249,7 +277,11 @@ def put_first_play_config(
         db,
         actor=current.user,
         action="playback.first_play_config.update",
-        summary=f"更新首播秒开 MediaInfo 预探测配置（启用={'开' if cfg.get('mediainfo_preprobe_enabled') else '关'}，侧车={'开' if cfg.get('write_sidecar_json') else '关'}）",
+        summary=(
+            f"更新首播加速配置（预读媒体信息={'开' if cfg.get('mediainfo_preprobe_enabled') else '关'}，"
+            f"直链预热={'开' if cfg.get('dl2_prewarm_enabled') else '关'}，"
+            f"侧车={'开' if cfg.get('write_sidecar_json') else '关'}）"
+        ),
         target_type="system_config",
         target_id=mediainfo_sync.PLAYBACK_FIRST_PLAY_CONFIG_KEY,
         target_name="首播秒开与 MediaInfo 预探测配置",
@@ -336,55 +368,8 @@ def post_clear_stream_cache(
     request: Request,
     current: CurrentUser = Depends(get_current_user_scoped),
 ):
-    """F-054 / v2.60.3 / v2.61.0: 清空 Tier-1 内存范围缓存与 Tier-2 磁盘片头缓存（双进程同步 :8001，absent 抛 503 CORE_ENGINE_UNAVAILABLE）。"""
-    from app.services.playback_sync import is_control_with_split_playback, notify_playback_sync
-
-    if core_client.get_core_mode() == "absent":
-        core_client.require_core_available("播放片头缓存清理")
-
-    result_payload: dict[str, Any]
-    if is_control_with_split_playback():
-        sig = inspect.signature(notify_playback_sync)
-        if "return_detail" in sig.parameters:
-            sync_res = notify_playback_sync(clear_head_cache=True, return_detail=True)
-        else:
-            sync_res = notify_playback_sync(clear_head_cache=True)
-
-        if isinstance(sync_res, dict) and sync_res.get("ok") and isinstance(sync_res.get("head_cache_cleared"), dict):
-            hc = dict(sync_res["head_cache_cleared"])
-            local_ram = core_client.clear_local_stream_ram_cache()
-            result_payload = {
-                "ok": True,
-                "removed_files": int(hc.get("removed_files") or 0),
-                "freed_bytes": int(hc.get("freed_bytes") or 0),
-                "ram_cleared": int(hc.get("ram_cleared") or 0) + local_ram,
-                "scope": "playback_process",
-            }
-        elif sync_res is True:
-            local_ram = core_client.clear_local_stream_ram_cache()
-            disk_res = core_client.clear_local_head_disk_cache()
-            result_payload = {
-                "ok": True,
-                "removed_files": int(disk_res.get("removed_files") or 0),
-                "freed_bytes": int(disk_res.get("freed_bytes") or 0),
-                "ram_cleared": local_ram,
-                "scope": "playback_process",
-            }
-        else:
-            # :8001 不可达时降级本地清盘并附带 sync_warning
-            local_ram = core_client.clear_local_stream_ram_cache()
-            disk_res = core_client.clear_local_head_disk_cache()
-            raw_err = str(sync_res.get("error") or "playback_process_unreachable") if isinstance(sync_res, dict) else "playback_process_unreachable"
-            result_payload = {
-                "ok": True,
-                "removed_files": int(disk_res.get("removed_files") or 0),
-                "freed_bytes": int(disk_res.get("freed_bytes") or 0),
-                "ram_cleared": local_ram,
-                "scope": "local_fallback",
-                "sync_warning": f"Go 数据面同步清理失败（已降级本地清盘）：{mask_secrets(raw_err)[:120]}",
-            }
-    else:
-        result_payload = core_client.clear_stream_cache()
+    """F-054 / v2.60.3 / v2.61.0: 清空 Tier-1 内存范围缓存与 Tier-2 磁盘片头缓存（Go 数据面，absent 抛 503 CORE_ENGINE_UNAVAILABLE）。"""
+    result_payload = core_client.clear_stream_cache()
 
     with session_scope() as db:
         audit.audit_log(

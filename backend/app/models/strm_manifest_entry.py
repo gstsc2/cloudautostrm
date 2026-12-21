@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, Index, Integer, String, UniqueConstraint, func
+from sqlalchemy import DateTime, Index, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -24,6 +24,7 @@ class StrmManifestEntry(Base):
     rel_path_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     # 严格不建索引，并按 MySQL 8.0 750 字符变体对齐 lsdir_cache.full_path 防 Error 1406
     rel_path: Mapped[str] = mapped_column(String(2048).with_variant(String(750), "mysql"), nullable=False)
+    rel_path_overflow: Mapped[str | None] = mapped_column(Text, nullable=True)
     url_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     account_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(

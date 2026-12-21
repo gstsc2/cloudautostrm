@@ -221,7 +221,11 @@ def save_agent_config(db: Session, payload: dict[str, Any], *, updated_by: str |
     if "base_url" in payload and payload["base_url"] is not None:
         url_val = str(payload["base_url"]).strip()
         new_base_url = validate_base_url(url_val) if url_val else ""
-        if new_base_url and old_base_url and old_api_key and not is_same_origin(new_base_url, old_base_url):
+        if not new_base_url:
+            # Phase 4-3 (D-03): 清空 base_url 时同步清除旧 api_key，封堵“先清空再改新主机”两步绕过
+            if old_base_url and old_api_key and not payload.get("api_key"):
+                raw["api_key"] = ""
+        elif old_api_key and (not old_base_url or not is_same_origin(new_base_url, old_base_url)):
             if not payload.get("clear_api_key"):
                 raw_in_key = str(payload.get("api_key") or "").strip() if "api_key" in payload else ""
                 if "api_key" not in payload or not raw_in_key or _is_masked_placeholder(raw_in_key):

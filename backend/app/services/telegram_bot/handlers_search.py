@@ -6,6 +6,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.core.net_safety import scrub_sensitive_text
 from app.services.telegram_bot.actions import MAX_BACKUP_LINKS
 from app.services.telegram_bot.formatters import (
     button,
@@ -53,11 +54,23 @@ class SearchHandlerMixin:
         )
         db.commit()
 
-    def _show_search_results(self, db: Session, chat_id: int, *, keyword: str, results: list[dict[str, Any]], page: int = 1, replace_task_id: int | None = None, message_id: int | None = None) -> None:
+    def _show_search_results(
+        self,
+        db: Session,
+        chat_id: int,
+        *,
+        keyword: str,
+        results: list[dict[str, Any]],
+        page: int = 1,
+        replace_task_id: int | None = None,
+        message_id: int | None = None,
+        message: str | None = None,
+    ) -> None:
         current = load_session_data(db, chat_id=chat_id, user_id=self.config.user_id)
         current_ctx = dict(current.context or {})
         selected_tmdb = dict(current_ctx.get("selected_tmdb") or {})
-        payload = {"items": results, "selected_tmdb": selected_tmdb}
+        clean_msg = scrub_sensitive_text(str(message or "").strip()) if message else ""
+        payload = {"items": results, "selected_tmdb": selected_tmdb, "message": clean_msg or None}
         mid = self._edit_or_send(
             chat_id,
             search_results_message(keyword, payload, page=page, page_size=6, replace_mode=bool(replace_task_id)),
@@ -73,6 +86,7 @@ class SearchHandlerMixin:
             context={
                 "keyword": keyword,
                 "results": results,
+                "search_message": clean_msg,
                 "replace_task_id": replace_task_id or 0,
                 "page": page,
                 "selected_tmdb": selected_tmdb,
@@ -158,12 +172,19 @@ class SearchHandlerMixin:
             last_message_id=loading_mid or message_id,
         )
         db.commit()
-        result = self._actions(db).search_resources(resource_keyword)
+        tmdb_info = dict(selected_tmdb or {})
+        tmdb_id = int(tmdb_info.get("id") or ctx.get("tmdb_id") or 0) or None
+        media_type = str(tmdb_info.get("media_type") or ctx.get("tmdb_media_type") or "").strip() or None
+        result = self._actions(db).search_resources(
+            resource_keyword,
+            tmdb_id=tmdb_id,
+            media_type=media_type,
+        )
         save_session_data(
             db,
             chat_id=chat_id,
             user_id=self.config.user_id,
-            context={**ctx, "selected_tmdb": dict(selected_tmdb or {})},
+            context={**ctx, "selected_tmdb": tmdb_info},
             last_message_id=loading_mid or message_id,
         )
         db.commit()
@@ -175,6 +196,7 @@ class SearchHandlerMixin:
             page=1,
             replace_task_id=replace_task_id,
             message_id=loading_mid or message_id,
+            message=result.get("message"),
         )
 
     def _dispatch_tmdb_results(self, db: Session, chat_id: int, message_id: int, parts: list[str]) -> None:
@@ -190,9 +212,7 @@ class SearchHandlerMixin:
             self._show_tmdb_results(db, chat_id, keyword=keyword, items=items, page=page, replace_task_id=replace_task_id, message_id=message_id, bind_mode=bind_mode)
             return
         if action == "pick":
-            idx = int(parts[1]) if len(parts) > 1 else -1
-            if idx < 0 or idx >= len(items):
-                raise ValueError("TMDB 条目不存在")
+            idx = self._parse_callback_index(parts, len(items), "TMDB 条目不存在")
             item = dict(items[idx] or {})
             if bind_mode:
                 draft = dict(ctx.get("draft") or {})
@@ -255,6 +275,18 @@ class SearchHandlerMixin:
             return
         self._show_tmdb_results(db, chat_id, keyword=keyword, items=items, page=1, replace_task_id=replace_task_id, message_id=message_id)
 
+    @staticmethod
+    def _parse_callback_index(parts: list[str], total: int, err_msg: str) -> int:
+        if len(parts) < 2:
+            raise ValueError(err_msg)
+        try:
+            idx = int(parts[1])
+        except (TypeError, ValueError):
+            raise ValueError(err_msg) from None
+        if idx < 0 or idx >= total:
+            raise ValueError(err_msg)
+        return idx
+
     def _dispatch_search_results(self, db: Session, chat_id: int, message_id: int, parts: list[str]) -> None:
         session = load_session_data(db, chat_id=chat_id, user_id=self.config.user_id)
         ctx = session.context or {}
@@ -265,24 +297,39 @@ class SearchHandlerMixin:
         action = parts[0] if parts else "list"
         if action == "list":
             page = int(parts[1]) if len(parts) > 1 and str(parts[1]).isdigit() else 1
-            self._show_search_results(db, chat_id, keyword=keyword, results=results, page=page, replace_task_id=replace_task_id, message_id=message_id)
+            self._show_search_results(
+                db,
+                chat_id,
+                keyword=keyword,
+                results=results,
+                page=page,
+                replace_task_id=replace_task_id,
+                message_id=message_id,
+                message=str(ctx.get("search_message") or "") or None,
+            )
         elif action == "create":
-            idx = int(parts[1])
-            if idx >= len(results):
-                raise ValueError("搜索结果不存在")
+            idx = self._parse_callback_index(parts, len(results), "搜索结果不存在")
             item = results[idx]
-            seed = {"task_type": "drama", "taskname": item.get("taskname") or "", "shareurl": item.get("shareurl") or "", "enabled": True}
+            shareurl = str(item.get("shareurl") or "").strip()
+            is_magnet = shareurl.lower().startswith("magnet:?") or str(item.get("drive_type") or "").strip().lower() == "magnet"
+            seed: dict[str, Any] = {
+                "task_type": "offline" if is_magnet else "drama",
+                "taskname": item.get("taskname") or "",
+                "shareurl": shareurl,
+                "enabled": True,
+            }
+            if is_magnet:
+                seed["savepath"] = "/离线下载"
             if int(selected_tmdb.get("id") or 0) > 0 and str(selected_tmdb.get("media_type") or "").strip():
                 seed["tmdb_id"] = int(selected_tmdb.get("id") or 0)
                 seed["tmdb_media_type"] = str(selected_tmdb.get("media_type") or "")
                 seed["__tmdb_title__"] = str(selected_tmdb.get("display_title") or selected_tmdb.get("title") or selected_tmdb.get("name") or "")
                 seed["taskname"] = str(selected_tmdb.get("display_title") or selected_tmdb.get("title") or selected_tmdb.get("name") or seed["taskname"])
             draft = seed_task_draft(TASK_FIELDS, seed)
-            self._start_editor(db, chat_id, kind="task", title="基于搜索结果新建任务", fields=TASK_FIELDS, draft=draft, message_id=message_id)
+            title = "基于搜索结果新建离线任务" if is_magnet else "基于搜索结果新建任务"
+            self._start_editor(db, chat_id, kind="task", title=title, fields=TASK_FIELDS, draft=draft, message_id=message_id)
         elif action == "replace":
-            idx = int(parts[1])
-            if idx >= len(results):
-                raise ValueError("搜索结果不存在")
+            idx = self._parse_callback_index(parts, len(results), "搜索结果不存在")
             if not replace_task_id:
                 raise ValueError("没有指定要替换的任务")
             item = results[idx]
@@ -301,9 +348,7 @@ class SearchHandlerMixin:
                 task_type=str(ctx.get("task_type") or "") or None,
             )
         elif action == "append":
-            idx = int(parts[1])
-            if idx >= len(results):
-                raise ValueError("搜索结果不存在")
+            idx = self._parse_callback_index(parts, len(results), "搜索结果不存在")
             if not replace_task_id:
                 raise ValueError("没有指定要追加备用链接的任务")
             item = results[idx]

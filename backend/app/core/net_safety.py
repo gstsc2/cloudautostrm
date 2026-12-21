@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import ipaddress
 import logging
 import os
 from pathlib import Path
 import re
 import socket
+import threading
 from typing import Any, Iterable
 from urllib.parse import parse_qsl, urlencode, urlparse
 
@@ -19,69 +20,24 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------- 1. 凭据脱敏与占位符判定
 
 _SECRET_KEY_TOKENS: tuple[str, ...] = (
-    "cookie",
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "authorization",
-    "api_key",
-    "apikey",
-    "push_key",
-    "sendkey",
-    "fskey",
-    "qywx_key",
-    "qywx_am",
-    "deer_key",
-    "bark_push",
-    "igot_push_key",
-    "webhook",
-    "app_key",
-    "appkey",
-    "client_secret",
-    "access_key",
-    "private_key",
-    "device_key",
-    "auth",
+    "cookie", "token", "secret", "password", "passwd", "authorization",
+    "api_key", "api-key", "apikey", "push_key", "sendkey", "sckey",
+    "fskey", "qywx_key", "qywx_am", "deer_key", "bark_push", "igot_push_key",
+    "webhook", "app_key", "appkey", "client_secret", "access_key", "private_key",
+    "device_key", "auth", "session_string", "api_hash", "aes_key", "encoding_aes_key",
+    "p256dh", "passphrase", "passcode", "smtp_pass", "dd_bot_sign", "signing_key",
+    "sign_key", "signature", "sson", "session_key", "bduss", "stoken", "passkey",
 )
 
-_NON_SECRET_EXACT_KEYS: frozenset[str] = frozenset(
-    {
-        "lsdir_cache_path",
-        "strm_scan_path",
-        "static_lsdir_cache_path",
-        "302_path",
-        "family_id",
-        "device_name",
-        "client_type",
-        "enabled",
-        "username",
-        "user_id",
-        "tg_user_id",
-        "smtp_server",
-        "smtp_ssl",
-        "smtp_email",
-        "smtp_name",
-        "smtp_email_to",
-        "tg_api_host",
-        "tg_proxy_host",
-        "tg_proxy_port",
-        "bark_group",
-        "bark_sound",
-        "bark_icon",
-        "bark_level",
-        "bark_archive",
-        "bark_url",
-        "qywx_origin",
-        "push_plus_user",
-        "push_plus_template",
-        "push_plus_channel",
-        "deer_url",
-        "gotify_url",
-        "gotify_priority",
-        "__channel_enabled",
-    }
-)
+_NON_SECRET_EXACT_KEYS: frozenset[str] = frozenset({
+    "lsdir_cache_path", "strm_scan_path", "static_lsdir_cache_path", "302_path",
+    "family_id", "device_name", "client_type", "enabled", "username", "user_id",
+    "tg_user_id", "smtp_server", "smtp_ssl", "smtp_email", "smtp_name", "smtp_email_to",
+    "tg_api_host", "tg_proxy_host", "tg_proxy_port", "bark_group", "bark_sound",
+    "bark_icon", "bark_level", "bark_archive", "bark_url", "qywx_origin",
+    "push_plus_user", "push_plus_template", "push_plus_channel", "deer_url",
+    "gotify_url", "gotify_priority", "__channel_enabled",
+})
 
 
 def is_secret_key(key: str, *, explicit_secret_keys: Iterable[str] = ()) -> bool:
@@ -118,12 +74,24 @@ def is_masked_secret_placeholder(value: Any) -> bool:
     return False
 
 
+def _mask_list_secrets(items: list[Any], *, explicit_secret_keys: set[str]) -> list[Any]:
+    out_list: list[Any] = []
+    for elem in items:
+        if isinstance(elem, dict):
+            out_list.append(mask_dict_secrets(elem, explicit_secret_keys=explicit_secret_keys))
+        elif isinstance(elem, list):
+            out_list.append(_mask_list_secrets(elem, explicit_secret_keys=explicit_secret_keys))
+        else:
+            out_list.append(elem)
+    return out_list
+
+
 def mask_dict_secrets(
     data: dict[str, Any] | None,
     *,
     explicit_secret_keys: Iterable[str] = (),
 ) -> dict[str, Any]:
-    """对字典中的敏感键做脱敏展示（非敏感字段如路径/开关原样保留）。"""
+    """对字典中的敏感键做脱敏展示（非敏感字段如路径/开关原样保留，支持递归 list）。"""
     if not isinstance(data, dict):
         return {}
     explicit = set(explicit_secret_keys)
@@ -131,6 +99,11 @@ def mask_dict_secrets(
     for k, v in data.items():
         if isinstance(v, dict):
             out[k] = mask_dict_secrets(v, explicit_secret_keys=explicit)
+        elif isinstance(v, list):
+            if is_secret_key(str(k), explicit_secret_keys=explicit):
+                out[k] = ["****" for _ in v] if v else []
+            else:
+                out[k] = _mask_list_secrets(v, explicit_secret_keys=explicit)
         elif is_secret_key(str(k), explicit_secret_keys=explicit):
             if isinstance(v, str) and v.strip():
                 out[k] = mask_secret_value(v)
@@ -143,13 +116,31 @@ def mask_dict_secrets(
     return out
 
 
+def _merge_preserved_list_secrets(
+    incoming: list[Any],
+    existing: list[Any],
+    *,
+    explicit_secret_keys: set[str],
+) -> list[Any]:
+    out_list: list[Any] = []
+    for idx, elem in enumerate(incoming):
+        prev_elem = existing[idx] if idx < len(existing) else None
+        if isinstance(elem, dict) and isinstance(prev_elem, dict):
+            out_list.append(merge_preserved_secrets(elem, prev_elem, explicit_secret_keys=explicit_secret_keys))
+        elif isinstance(elem, list) and isinstance(prev_elem, list):
+            out_list.append(_merge_preserved_list_secrets(elem, prev_elem, explicit_secret_keys=explicit_secret_keys))
+        else:
+            out_list.append(elem)
+    return out_list
+
+
 def merge_preserved_secrets(
     incoming: dict[str, Any] | None,
     existing: dict[str, Any] | None,
     *,
     explicit_secret_keys: Iterable[str] = (),
 ) -> dict[str, Any]:
-    """保存配置时，若敏感字段或任意字段提交的是脱敏占位符（`***`/`abcd****efgh`），自动保留库中原值（R2-33）。"""
+    """保存配置时，若敏感字段或任意字段提交的是脱敏占位符（`***`/`abcd****efgh`），自动保留库中原值（R2-33，支持递归 list）。"""
     if not isinstance(incoming, dict):
         return {}
     prev = existing if isinstance(existing, dict) else {}
@@ -158,6 +149,8 @@ def merge_preserved_secrets(
     for k, v in incoming.items():
         if isinstance(v, dict) and isinstance(prev.get(k), dict):
             merged[k] = merge_preserved_secrets(v, prev.get(k), explicit_secret_keys=explicit)
+        elif isinstance(v, list) and isinstance(prev.get(k), list):
+            merged[k] = _merge_preserved_list_secrets(v, prev.get(k), explicit_secret_keys=explicit)
         elif (
             is_masked_secret_placeholder(v) or (isinstance(v, str) and "****" in v)
         ) and (is_secret_key(str(k), explicit_secret_keys=explicit) or k in prev):
@@ -168,27 +161,90 @@ def merge_preserved_secrets(
 
 
 _SENSITIVE_KEY_ALT = (
-    r"SSON|COOKIE_LOGIN_USER|access_token|refresh_token|client_secret|sessionSecret|sessionKey|"
-    r"auth_key|api_key|b-user-id|signature|password|passwd|authorization|secret|token|cookie|"
-    r"sign|key|UID|CID|SEID|KID|__pus|__puus|BDUSS|STOKEN"
+    r"SSON|COOKIE_LOGIN_USER|(?:open[_-]?)?(?:access|refresh)[_-]?token|client[_-]?secret|"
+    r"(?:x-)?session[_-]?(?:secret|key|string|id)|(?:x-)?(?:api|auth|app|access|private|device)[_-]?key|"
+    r"(?:x-)?(?:auth|api|emby|webhook|lease|reply|fid|bot|csrf|xsrf)[_-]?token|"
+    r"passkey|passphrase|passcode|b-user-id|signature|password|passwd|pwd|(?:proxy-)?authorization|"
+    r"secret|(?:x-)?token|(?:set-)?cookie|api[_-]?hash|edge[_-]?ticket|dd_bot_sign|qywx_am|bark_push|"
+    r"smtp_pass|igot_push_key|qywx_key|aes_key|encoding_aes_key|sendkey|sckey|fskey|deer_key|"
+    r"sid|ssid|push_key|sign_key|signing_key|webhook|p256dh|x-app-id|x-gotify-key|x-access-token|"
+    r"sign|key|auth|UID|CID|SEID|KID|__pus|__puus|BDUSS|STOKEN|verification[_-]?code|code|"
+    r"share[_-]?(?:pwd|password)|receive[_-]?code|fid_token_list|license[_-]?key|验证码|提取码|访问码|口令|解压码|解压密码"
 )
-_CREDENTIAL_INLINE_RE = re.compile(
-    rf"(?<![A-Za-z0-9_-])({_SENSITIVE_KEY_ALT})\s*=\s*([^;\s\"'&,}}]+)",
+_CREDENTIAL_RE = re.compile(
+    rf"""(?=\w)(?<![a-z0-9_-])(?P<key>{_SENSITIVE_KEY_ALT})(?:\\?["'‘’“”\x60])?\s*[:=：]\s*""",
     re.I,
 )
-_CREDENTIAL_COLON_RE = re.compile(
-    rf"(?<![A-Za-z0-9_-])([\"']?(?:{_SENSITIVE_KEY_ALT})[\"']?\s*:\s*)([\"']?)([^\"',\s;}}]+)\2",
-    re.I,
-)
-_HEADER_SECRET_LINE_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(Cookie|Set-Cookie|Authorization)\s*:\s*([^\r\n\"']+)",
-    re.I,
-)
+_QUOTED_VALUE = re.compile(r"""(?P<q>["'\x60])(?:\\[\s\S]|(?!(?P=q))[^\\])*(?P=q)""")
+_PLAIN_VALUE = re.compile(r"""[^;\s"'&,}\]]+""")
+_HEADER_KEYS = {"cookie", "set-cookie", "authorization", "proxy-authorization"}
+
+
+def is_sensitive_text_key(key: str) -> bool:
+    return bool(_CREDENTIAL_RE.fullmatch(key.strip() + "="))
+
+
+def _mask_query_value(match: re.Match) -> str:
+    from urllib.parse import unquote_plus
+
+    key = unquote_plus(match["name"])
+    if is_sensitive_text_key(key) or is_secret_key(key):
+        if match["value"]:
+            return match["prefix"] + "***"
+        # Quoted and whitespace-separated values need the full credential scanner.
+        return match["prefix"][0] + (key if is_sensitive_text_key(key) else "token") + "="
+    return match[0]
+
+
+def _mask_credentials(text: str) -> str:
+    # Scan once, consuming the whole value before looking for another key inside it.
+    parts, pos = [], 0
+    while match := _CREDENTIAL_RE.search(text, pos):
+        start = match.end()
+        prefix = text[pos:start]
+        if match["key"] in ("验证码", "提取码", "访问码", "口令", "解压码", "解压密码"):
+            prefix = text[pos:match.start()] + match["key"] + "："
+        parts.append(prefix)
+        quote = text[start:start + 1]
+        if quoted := _QUOTED_VALUE.match(text, start):
+            parts.append(quote + "***" + quote)
+            pos = quoted.end()
+            continue
+        parts.append('"***"' if quote in ("[", "{") else "***")
+        if quote in ("[", "{"):
+            # Lists of tokens and cookie maps may themselves contain nested values.
+            import json
+            try:
+                _, pos = json.JSONDecoder().raw_decode(text, start)
+            except (ValueError, RecursionError):
+                # Malformed nested input has no reliable end delimiter. Drop its tail.
+                return "".join(parts)
+        elif quote in ('"', "'", "\x60", "“", "‘", "\\") or match["key"].lower() in _HEADER_KEYS:
+            end = text.find("\n", start)
+            pos = len(text) if end < 0 else end
+        else:
+            value = _PLAIN_VALUE.match(text, start)
+            pos = value.end() if value else start
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
 _PRIVATE_IPV4_RE = re.compile(
-    r"(?<![0-9.])(?:10(?:\.\d{1,3}){3}|127(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?![0-9.])"
+    r"(?<![0-9.])(?:10(?:\.\d{1,3}){3}|127(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|"
+    r"172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|"
+    r"100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2})(?![0-9.])"
 )
-_URL_USER_PASS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@:\"']*):([^/\s@\"']+)@")
-_URL_USER_ONLY_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@:\"']+)@")
+_TG_BOT_TOKEN_PATH_RE = re.compile(r"(/bot)\d+:[A-Za-z0-9_-]{8,}", re.I)
+_BEARER_BASIC_RE = re.compile(
+    r"""\b(Bearer|Basic)\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[A-Za-z0-9_\-./+=]{6,})""", re.I,
+)
+_JWT_TOKEN_RE = re.compile(r"eyJ[A-Za-z0-9_\-]{12,}\.?[A-Za-z0-9_\-.]*")
+_IPV6_HEX_COLON_RE = re.compile(r"[\da-fA-F]:[\da-fA-F]")
+_IPV6_ADDR_RE = re.compile(r"(?i)(?<![\da-f:])(?:[\da-f]{0,4}:){2,7}[\da-f]{0,4}(?:%[\w.-]+)?")
+_UDS_SOCK_RE = re.compile(r"""(?i)/(?:[^/\s'"<>]+/)*[^/\s'"<>]+\.sock\b""")
+# 从固定分隔符开始匹配，避免在长文本的每个位置重复扫描协议名。
+_URL_USER_PASSWORD_RE = re.compile(r"://[^/\s@:\"']*:[^/\s@\"']*@")
+_URL_USER_RE = re.compile(r"://[^/\s@:\"']*@")
 _HTTP_URL_IN_ERR_RE = re.compile(r"(?:https?|socks(?:4a?|5h?))://(?:[^\s/@\"']+@)?([^\s/\"']+)[^\s\"']*", re.I)
 
 
@@ -197,8 +253,9 @@ def mask_url_credentials(text: Any) -> str:
     raw = str(text or "")
     if not raw or "://" not in raw or "@" not in raw:
         return raw
-    masked = _URL_USER_PASS_RE.sub(r"\1***:***@", raw)
-    return _URL_USER_ONLY_RE.sub(r"\1***@", masked)
+    # 两种形式互斥，固定替换串避免每次命中都回调 Python。
+    masked = _URL_USER_PASSWORD_RE.sub("://***:***@", raw)
+    return _URL_USER_RE.sub("://***@", masked)
 
 
 _INBOUND_EMBY_TOKEN_PATH_RE = re.compile(r"^(/api/inbound/emby/+)[^/]+", re.IGNORECASE)
@@ -217,29 +274,38 @@ def scrub_sensitive_text(text: str | None, *, max_len: int = 240) -> str:
     raw = str(text or "").strip()
     if not raw:
         return ""
-    cleaned = mask_url_credentials(raw)
-    cleaned = _CREDENTIAL_INLINE_RE.sub(r"\1=***", cleaned)
-    # Bearer / Basic 认证头脱敏
-    cleaned = re.sub(r"\b(Bearer|Basic)\s+[A-Za-z0-9_\-./+=]{6,}", r"\1 ***", cleaned, flags=re.I)
-    # Cookie / Authorization 整行 Header 脱敏（保留已脱敏字段外其余段）
-    cleaned = _HEADER_SECRET_LINE_RE.sub(r"\1: ***", cleaned)
-    # JSON / Header 冒号形式敏感键值脱敏
-    cleaned = _CREDENTIAL_COLON_RE.sub(r"\1\2***\2", cleaned)
-    # JWT / base64 cookiejar 片段脱敏
-    cleaned = re.sub(r"eyJ[A-Za-z0-9_\-]{12,}\.?[A-Za-z0-9_\-.]*", "***", cleaned)
+    cleaned = mask_secrets(raw)
+    if "/bot" in cleaned.lower():
+        cleaned = _TG_BOT_TOKEN_PATH_RE.sub(r"\1<REDACTED>", cleaned)
+    if "::" in cleaned or (":" in cleaned and _IPV6_HEX_COLON_RE.search(cleaned)):
+        def mask_v6(match):
+            try:
+                address = ipaddress.IPv6Address(match[0].split("%", 1)[0])
+            except ValueError:
+                return match[0]
+            return "<private_ip>" if address.is_private or address.is_link_local or address.is_loopback else match[0]
+
+        cleaned = _IPV6_ADDR_RE.sub(mask_v6, cleaned)
+    if ".sock" in cleaned.lower():
+        cleaned = _UDS_SOCK_RE.sub("<uds>", cleaned)
     # 内网/回环 IPv4 脱敏
-    cleaned = _PRIVATE_IPV4_RE.sub("<private_ip>", cleaned)
+    if "." in cleaned:
+        cleaned = _PRIVATE_IPV4_RE.sub("<private_ip>", cleaned)
     return cleaned[:max_len]
 
 
 def humanize_adapter_error(exc: BaseException | str) -> str:
-    """R2-35 / M-08: 把 requests/HTTP/编码等底层原始异常转成可读中文消息，URL 仅保留脱敏域名，不泄露账密与内部路径。"""
+    """R2-35 / M-08 / US-P1-03: 把 requests/HTTP/编码等底层原始异常转成可读中文消息，URL 仅保留脱敏域名，不泄露账密、私网 IP 与内部路径。"""
     raw = mask_url_credentials(str(exc or "").strip())
     if not raw:
         return "请求失败，请稍后重试"
     lower = raw.lower()
     host_match = _HTTP_URL_IN_ERR_RE.search(raw)
-    host_hint = f"（{host_match.group(1)}）" if host_match else ""
+    host_hint = ""
+    if host_match:
+        safe_host = scrub_sensitive_text(host_match.group(1), max_len=80)
+        if safe_host and safe_host != "<private_ip>":
+            host_hint = f"（{safe_host}）"
 
     if "latin-1" in lower and "encode" in lower:
         return "请求头包含非 ASCII（中文/全角）字符，请检查 Cookie 或路径配置"
@@ -259,7 +325,19 @@ def humanize_adapter_error(exc: BaseException | str) -> str:
         return f"上游服务暂时不可用（HTTP 5xx）{host_hint}，请稍后重试"
     if "timed out" in lower or "timeout" in lower:
         return f"连接上游接口超时{host_hint}，请检查网络或出站代理设置"
-    if "connection refused" in lower or "failed to establish a new connection" in lower or "name or service not known" in lower:
+    if "sslerror" in lower or "certificate verify failed" in lower or "ssl:" in lower:
+        return f"上游 HTTPS 证书校验失败{host_hint}，请检查网络或证书配置"
+    if "proxyerror" in lower or "unable to connect to proxy" in lower:
+        return f"出站代理连接失败{host_hint}，请检查系统代理设置"
+    if (
+        "connection refused" in lower
+        or "failed to establish a new connection" in lower
+        or "name or service not known" in lower
+        or "getaddrinfo failed" in lower
+        or "remotedisconnected" in lower
+        or "max retries exceeded" in lower
+        or "connectionpool(" in lower
+    ):
         return f"无法连接到上游服务{host_hint}，请检查网络或服务地址"
 
     # 剥离 URL 路径与账密仅留脱敏域名并脱敏敏感键值
@@ -340,6 +418,7 @@ def is_same_origin(url_a: str | None, url_b: str | None) -> bool:
 
 _FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_BLOCKED_IPV6 = (ipaddress.ip_network("2001:db8::/32"), ipaddress.ip_network("64:ff9b::/96"))
 
 
 def _check_ip_allowed(
@@ -353,6 +432,8 @@ def _check_ip_allowed(
         ip_obj = ip_obj.ipv4_mapped
     if allow_fake_ip and isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _FAKE_IP_NETWORK:
         return
+    if any(ip_obj in network for network in _BLOCKED_IPV6):
+        raise ValueError("禁止访问文档地址或 NAT64 转换地址")
     if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
         raise ValueError(f"禁止访问链路本地或保留地址：{ip_obj}")
     if str(ip_obj) in ("169.254.169.254", "100.100.100.200", "fd00:ec2::254"):
@@ -498,17 +579,26 @@ def validate_outbound_url(
 def safe_read_bounded_response(
     resp: Any,
     *,
+    check_active: Any = None,
     max_bytes: int = 10 * 1024 * 1024,
 ) -> bytes:
     """安全有界读取 requests.Response 流，超过 max_bytes 直接中止防内存 OOM。"""
-    cap = max(1024, int(max_bytes))
-    content_len = str(resp.headers.get("content-length") or "").strip() if hasattr(resp, "headers") and resp.headers else ""
+    cap = max(1, int(max_bytes))
+    content_len = str(resp.headers.get("content-length") or resp.headers.get("Content-Length") or "").strip() if hasattr(resp, "headers") and resp.headers else ""
     if content_len.isdigit() and int(content_len) > cap:
         raise ValueError(f"响应体体积 {content_len} 字节超过安全上限 {cap} 字节")
+    # 已缓冲的 Response 可能没有底层流，仍需执行同一字节上限。
+    if isinstance(getattr(resp, "_content", None), bytes) and getattr(resp, "_content_consumed", True):
+        resp._content_consumed = True
+        if len(resp.content) > cap:
+            raise ValueError(f"响应体体积超过安全上限 {cap} 字节，已中止读取")
+        return resp.content
     if hasattr(resp, "iter_content"):
         chunks: list[bytes] = []
         total = 0
         for chunk in resp.iter_content(chunk_size=65536):
+            if check_active:
+                check_active()
             if not chunk:
                 continue
             total += len(chunk)
@@ -526,6 +616,95 @@ def safe_read_bounded_response(
     return data
 
 
+def _proxy_is_private_or_loopback(proxy_url: str | None) -> bool:
+    """判断代理服务器本身是否位于私网/回环/CGNAT/链路本地网段（如宿主机或局域网 Clash/Mihomo）。"""
+    text = str(proxy_url or "").strip()
+    if not text:
+        return False
+    try:
+        host = (urlparse(text).hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return True
+    if not host:
+        return False
+    if (
+        host in ("localhost", "localhost.localdomain", "host.docker.internal")
+        or host.endswith(".localhost")
+        or host.endswith(".local")
+    ):
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        ip_obj = _parse_nonstandard_ipv4(host)
+    if ip_obj is not None:
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
+        return bool(
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NETWORK)
+        )
+    return "." not in host and ":" not in host
+
+
+def validate_archive_budget(data: bytes, *, max_entries: int = 1024, max_bytes: int = 64 << 20) -> None:
+    """Preflight downloaded ZIPs before handing them to a consumer. Never extract to disk."""
+    import io
+    import stat
+    import zipfile
+
+    # ZipFile eagerly allocates one object per central-directory entry.
+    if data.count(b"PK\x01\x02") > max_entries:
+        raise ValueError("归档条目数超过安全上限")
+    if max_bytes < 0 or max_entries < 0:
+        raise ValueError("归档预算无效")
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            if len(archive.filelist) > max_entries:
+                raise ValueError("归档条目数超过安全上限")
+            names, remaining = set(), max_bytes
+            for info in archive.infolist():
+                name = info.filename.replace("\\", "/").rstrip("/")
+                parts = name.split("/")
+                mode = stat.S_IFMT(info.external_attr >> 16)
+                if (len(name) > 1024 or len(parts) > 32 or ":" in name or name in names
+                        or any(part in ("", ".", "..") for part in parts)
+                        or mode not in (0, stat.S_IFREG, stat.S_IFDIR) or info.flag_bits & 1
+                        or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)):
+                    raise ValueError("归档条目无效")
+                names.add(name)
+                remaining -= info.file_size
+                if remaining < 0 or info.file_size > max(1 << 20, info.compress_size * 100):
+                    raise ValueError("归档解压体积或压缩比超过安全上限")
+            remaining = max_bytes
+            for info in archive.infolist():
+                with archive.open(info) as stream:
+                    while chunk := stream.read(min(65536, remaining + 1)):
+                        remaining -= len(chunk)
+                        if remaining < 0:
+                            raise ValueError("归档实际解压体积超过安全上限")
+    except (zipfile.BadZipFile, NotImplementedError, EOFError) as exc:
+        raise ValueError("归档格式无效") from exc
+
+
+_CROSS_ORIGIN_SECRET = re.compile(
+    r"auth|cookie|token|secret|credential|api[-_]?key|signature|ticket|session|password|"
+    r"^(?:host|origin|referer|forwarded|x-forwarded-.*|x-real-ip|x-app-id|.*[-_]key)$", re.I,
+)
+
+
+def _strip_redirect_credentials(method: str, target: str, kwargs: dict) -> None:
+    if (method not in {"GET", "HEAD", "OPTIONS"} or urlparse(target).username is not None
+            or any(kwargs.get(k) is not None for k in ("data", "json", "files"))):
+        raise ValueError("禁止跨源重放写请求或凭据")
+    kwargs["headers"] = {k: v for k, v in (kwargs.get("headers") or {}).items()
+                         if not _CROSS_ORIGIN_SECRET.search(str(k).strip())}
+    for key in ("cookies", "auth", "cert", "hooks"):
+        kwargs.pop(key, None)
+
+
 def safe_http_request_bounded(
     session_or_requests: Any,
     method: str,
@@ -533,6 +712,8 @@ def safe_http_request_bounded(
     *,
     max_bytes: int = 10 * 1024 * 1024,
     max_redirects: int = 3,
+    return_redirect: bool = False,
+    check_active: Any = None,
     allow_private_networks: bool | None = None,
     allow_loopback: bool | None = None,
     resolve_dns: bool | None = None,
@@ -540,6 +721,7 @@ def safe_http_request_bounded(
 ) -> tuple[Any, bytes]:
     """逐跳 SSRF 校验 + allow_redirects=False + stream=True 有界读取响应体。"""
     from urllib.parse import urljoin
+    import requests as _req_mod
 
     current_url = validate_outbound_url(
         url,
@@ -551,28 +733,81 @@ def safe_http_request_bounded(
     req_kwargs["allow_redirects"] = False
     req_kwargs["stream"] = True
     method_upper = method.upper()
+    if method_upper not in _SAFE_HTTP_METHODS:
+        raise ValueError("不支持的 HTTP 请求方法")
     method_fn = getattr(session_or_requests, method_upper.lower(), None)
+    if session_or_requests is None:
+        session_or_requests = _req_mod
+    hop_allow_private = allow_private_networks
+    hop_allow_loopback = allow_loopback
+    hop_resolve_dns = resolve_dns
 
     for hop in range(max(0, int(max_redirects)) + 1):
+        if hop > 0:
+            req_kwargs.pop("params", None)
+        if check_active:
+            check_active()
         if callable(method_fn):
             resp = method_fn(current_url, **req_kwargs)
         else:
             resp = session_or_requests.request(method_upper, current_url, **req_kwargs)
-        if getattr(resp, "status_code", 200) in (301, 302, 303, 307, 308):
-            location = str((getattr(resp, "headers", None) or {}).get("location") or "").strip()
+        if getattr(resp, "status_code", 200) in _SAFE_HTTP_REDIRECT_CODES:
+            resp_hdrs = getattr(resp, "headers", None) or {}
+            location = str(resp_hdrs.get("location") or resp_hdrs.get("Location") or "").strip()
             if hasattr(resp, "close"):
                 resp.close()
+            if return_redirect and max_redirects == 0:
+                return resp, b""
             if not location or hop >= max_redirects:
                 raise ValueError("重定向次数过多或缺少 Location 响应头")
+            next_url = urljoin(current_url, location)
+            if (resp.status_code == 303 and method_upper != "HEAD") or (
+                    resp.status_code in (301, 302) and method_upper == "POST"):
+                method_upper = "GET"
+                method_fn = None
+                for key in ("data", "json", "files"):
+                    req_kwargs.pop(key, None)
+                req_kwargs["headers"] = {k: v for k, v in (req_kwargs.get("headers") or {}).items()
+                                         if str(k).lower() not in {"content-length", "content-type", "transfer-encoding"}}
+            if not is_same_origin(current_url, next_url):
+                # US-P0-05 / RR-P1-03: 跨源重定向强禁私网与回环、剥离认证头，隔离 Session 级头/Cookie，并按新目标重算代理与本地 DNS 校验
+                from app.core import outbound as _outbound_mod
+
+                hop_allow_private = False
+                hop_allow_loopback = False
+                eff_proxies = dict(getattr(session_or_requests, "proxies", None) or {})
+                if isinstance(req_kwargs.get("proxies"), dict):
+                    eff_proxies.update(req_kwargs["proxies"])
+                session_or_requests = _req_mod
+                method_fn = None
+                _strip_redirect_credentials(method_upper, next_url, req_kwargs)
+                no_proxy_rules = _outbound_mod.load_outbound_proxy_config().get("no_proxy")
+                if _outbound_mod.is_no_proxy_target(next_url, no_proxy_rules):
+                    req_kwargs.pop("proxies", None)
+                    hop_resolve_dns = True
+                else:
+                    selected_proxy = _req_mod.utils.select_proxy(next_url, eff_proxies) if eff_proxies else None
+                    if not selected_proxy:
+                        req_kwargs.pop("proxies", None)
+                        hop_resolve_dns = True
+                    else:
+                        req_kwargs["proxies"] = eff_proxies
+                        if _proxy_is_private_or_loopback(selected_proxy):
+                            hop_resolve_dns = True
             current_url = validate_outbound_url(
-                urljoin(current_url, location),
-                allow_private_networks=allow_private_networks,
-                allow_loopback=allow_loopback,
-                resolve_dns=resolve_dns,
+                next_url,
+                allow_private_networks=hop_allow_private,
+                allow_loopback=hop_allow_loopback,
+                resolve_dns=hop_resolve_dns,
             )
             continue
         try:
-            body = safe_read_bounded_response(resp, max_bytes=max_bytes)
+            body = safe_read_bounded_response(resp, max_bytes=max_bytes, check_active=check_active)
+            if body.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+                validate_archive_budget(body, max_bytes=min(max_bytes * 16, 64 << 20))
+            if isinstance(resp, _req_mod.Response) or hasattr(resp, "_content"):
+                resp._content = body
+                resp._content_consumed = True
             return resp, body
         finally:
             if hasattr(resp, "close"):
@@ -614,20 +849,24 @@ def get_allowed_local_roots() -> list[Path]:
 def is_path_within(path: Path | str, root: Path | str, *, strict_child: bool = False) -> bool:
     """基于 realpath (Path.resolve) 的包含校验，防御 `..` 与符号链接逃逸。"""
     try:
-        resolved_path = Path(path).resolve()
+        from urllib.parse import unquote
+
         resolved_root = Path(root).resolve()
-    except OSError as exc:
-        logger.debug("is_path_within resolve failed path=%s: %s", path, exc)
-        return False
-    if strict_child and resolved_path == resolved_root:
-        return False
-    try:
-        return resolved_path.is_relative_to(resolved_root)
-    except AttributeError:
-        # Python < 3.9 fallback
-        return str(resolved_path).startswith(str(resolved_root) + os.sep) or (
-            not strict_child and resolved_path == resolved_root
-        )
+        candidate = os.fspath(path)
+        for _ in range(4):
+            resolved = Path(candidate).resolve()
+            if not resolved.is_relative_to(resolved_root) or (strict_child and resolved == resolved_root):
+                return False
+            if os.name != "nt" and "\\" in candidate:
+                candidate = candidate.replace("\\", "/")
+                continue
+            decoded = unquote(candidate, errors="strict")
+            if candidate == decoded:
+                return True
+            candidate = decoded
+    except (OSError, ValueError, RuntimeError, TypeError) as exc:
+        logger.debug("is_path_within resolve failed: %s", type(exc).__name__)
+    return False
 
 
 def validate_local_organize_path(raw_path: str | None, *, field_name: str = "dir_path") -> str:
@@ -688,7 +927,7 @@ def validate_local_organize_path(raw_path: str | None, *, field_name: str = "dir
     )
 
 
-def validate_strm_root_path(raw_path: str | None) -> str:
+def validate_strm_root_path(raw_path: str | None, *, default_root: str = "/strm") -> str:
     """P0-1: 校验 STRM 根目录路径，封堵通过设置 strm_root_dir 越权读取 app_data_dir/secrets.json 或系统目录。
 
     规则：
@@ -749,7 +988,7 @@ def validate_strm_root_path(raw_path: str | None) -> str:
 
     # 3. 常规允许根：默认 /strm 及其子目录 + MONITOR_LOCAL_ALLOWED_ROOTS（严禁字符串前缀捷径，仅认 resolve 后归属）
     allowed_roots = get_allowed_local_roots()
-    strm_default_root = Path("/strm").resolve()
+    strm_default_root = Path(default_root).resolve()
     if is_path_within(resolved, strm_default_root):
         return text
     if allowed_roots and any(is_path_within(resolved, root) for root in allowed_roots):
@@ -757,7 +996,7 @@ def validate_strm_root_path(raw_path: str | None) -> str:
     if is_testing and os.getenv("MONITOR_LOCAL_ALLOWED_ROOTS") is None:
         return text
     # m-13: MONITOR_LOCAL_ALLOWED_ROOTS="" 时 Fail-Closed（仅允许 /strm），禁止退化为全盘放行
-    allowed_display = ", ".join(["/strm", *(str(r) for r in allowed_roots)])
+    allowed_display = ", ".join([default_root, *(str(r) for r in allowed_roots)])
     raise ValueError(
         f"STRM 目录 {text} 不在允许的根目录下（当前允许：{allowed_display}，可通过环境变量 MONITOR_LOCAL_ALLOWED_ROOTS 调整）"
     )
@@ -847,12 +1086,13 @@ _SENSITIVE_QUERY_KEYS: frozenset[str] = frozenset(
 )
 
 
-def _trusted_proxy_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
-    raw = os.getenv("TRUSTED_PROXIES")
-    if raw is None:
-        raw = str(getattr(settings, "trusted_proxies", "127.0.0.1/32,::1/128") or "")
+_proxy_lock = threading.Lock()
+_proxy_override: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] | None = None
+
+
+def _parse_proxy_networks(cidrs: Iterable[str]) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
     nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
-    for part in raw.split(","):
+    for part in cidrs:
         item = part.strip()
         if not item:
             continue
@@ -861,10 +1101,31 @@ def _trusted_proxy_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Netw
         except ValueError as exc:
             logger.debug("skip invalid trusted proxy cidr=%s: %s", item, exc)
             continue
-    return nets
+    return tuple(nets)
 
 
-def _is_trusted_proxy(peer_ip: str) -> bool:
+def set_trusted_proxy_cidrs_override(cidrs: Sequence[str] | None) -> None:
+    """None restores legacy settings. An empty V2 policy trusts no proxy."""
+    global _proxy_override
+    networks = None if cidrs is None else _parse_proxy_networks(cidrs)
+    with _proxy_lock:
+        _proxy_override = networks
+
+
+def _trusted_proxy_networks() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    with _proxy_lock:
+        if _proxy_override is not None:
+            return _proxy_override
+    raw = os.getenv("TRUSTED_PROXIES")
+    if raw is None:
+        raw = str(getattr(settings, "trusted_proxies", "127.0.0.1/32,::1/128") or "")
+    return _parse_proxy_networks(raw.split(","))
+
+
+def _is_trusted_proxy(
+    peer_ip: str,
+    networks: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network] | None = None,
+) -> bool:
     if not peer_ip:
         return False
     try:
@@ -874,24 +1135,45 @@ def _is_trusted_proxy(peer_ip: str) -> bool:
         return False
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
-    return any(addr in net for net in _trusted_proxy_networks())
+    if networks is None:
+        networks = _trusted_proxy_networks()
+    return any(addr in net for net in networks)
 
 
-def resolve_client_ip(peer_ip: str | None, x_forwarded_for: str | None, x_real_ip: str | None = None) -> str:
-    """仅当直连对端在 TRUSTED_PROXIES 内时才采信 X-Forwarded-For / X-Real-IP。"""
+_LOCAL_UDS_NETWORKS = _parse_proxy_networks(("127.0.0.1/32", "::1/128"))
+
+
+def resolve_client_ip(
+    peer_ip: str,
+    x_forwarded_for: str | None = None,
+    x_real_ip: str | None = None,
+    *,
+    trusted_proxies: Iterable[str] | None = None,
+    trust_local_uds_hop: bool = False,
+) -> str:
+    """仅当直连对端在当前可信代理名单内时才采信转发头。"""
     peer = str(peer_ip or "").strip()
-    if _is_trusted_proxy(peer):
-        if x_forwarded_for:
-            # 取 XFF 链中从右往左第一个非可信代理 IP（防止客户端伪造最左端 XFF）
-            hops = [h.strip() for h in x_forwarded_for.split(",") if h.strip()]
-            for hop in reversed(hops):
-                if not _is_trusted_proxy(hop):
-                    return hop
-            if hops:
-                return hops[0]
-        if x_real_ip and x_real_ip.strip():
-            return x_real_ip.strip()
-    return peer
+    # Evaluate the entire chain against one immutable policy, even during a reload.
+    networks = _trusted_proxy_networks() if trusted_proxies is None else _parse_proxy_networks(trusted_proxies)
+    if trust_local_uds_hop:
+        networks += _LOCAL_UDS_NETWORKS
+    if not (x_forwarded_for or x_real_ip) or not _is_trusted_proxy(peer, networks):
+        return peer
+
+    # 从右向左只越过可信代理。遇到非法地址时不能继续采信其左侧的值。
+    hops = x_forwarded_for.split(",") if x_forwarded_for else [x_real_ip or ""]
+    candidate = peer
+    for raw in reversed(hops):
+        candidate = raw.strip()
+        if "%" in candidate:
+            return peer
+        try:
+            ipaddress.ip_address(candidate)
+        except ValueError:
+            return peer
+        if not _is_trusted_proxy(candidate, networks):
+            break
+    return candidate
 
 
 def is_verified_local_uds_scope(scope: Any) -> bool:
@@ -916,17 +1198,85 @@ def is_verified_local_uds_scope(scope: Any) -> bool:
     return False
 
 
+def _forwarded_ip(value: str):
+    raw = value.strip()
+    if "%" in raw:
+        raise ValueError("scoped address")
+    if raw.startswith("["):
+        match = re.fullmatch(r"\[([0-9a-fA-F:.]+)\](?::([0-9]{1,5}))?", raw)
+        if not match or ":" not in match[1] or int(match[2] or 0) > 65535:
+            raise ValueError("invalid bracketed address")
+        raw = match[1]
+    elif raw.count(":") == 1:
+        raw, port = raw.split(":")
+        if not re.fullmatch(r"[0-9]{1,5}", port) or int(port) > 65535:
+            raise ValueError("invalid port")
+    addr = ipaddress.ip_address(raw)
+    addr = getattr(addr, "ipv4_mapped", None) or addr
+    if addr.is_unspecified or addr.is_multicast:
+        raise ValueError("invalid viewer")
+    return str(addr)
+
+
+def _forwarded_chain(name, values, networks):
+    hops = ",".join(values).split(",")
+    if len(hops) > 32 or (name == "x-real-ip" and len(hops) != 1):
+        raise ValueError("ambiguous forwarding chain")
+    selected = None
+    for raw in reversed(hops):
+        if name == "forwarded":
+            fields = [part.strip().partition("=") for part in raw.split(";")]
+            raw, = [v.strip() for k, sep, v in fields if sep and k.lower() == "for"]
+            if len(raw) >= 2 and raw[0] == raw[-1] == '"':
+                raw = raw[1:-1]
+        ip = _forwarded_ip(raw)
+        if not selected and not _is_trusted_proxy(ip, networks):
+            selected = ip
+    return selected or ip
+
+
+def playback_egress(request) -> tuple[str, str]:
+    """Use Go's original provenance only on the local control socket."""
+    headers = request.headers
+    uds = is_verified_local_uds_scope(request.scope)
+    networks = _trusted_proxy_networks()
+    ambiguous = ("", "ambiguous")
+    try:
+        peer = "127.0.0.1" if uds else _forwarded_ip(request.client.host if request.client else "")
+        trusted = uds or _is_trusted_proxy(peer, networks)
+        clients = set()
+        for name in ("x-forwarded-for", "forwarded", "x-real-ip"):
+            values = headers.getlist(name)
+            if values:
+                if not trusted:
+                    return ambiguous
+                clients.add(_forwarded_chain(name, values, networks))
+        if not clients:
+            return ambiguous if uds or trusted and not ipaddress.ip_address(peer).is_loopback else (peer, "direct_verified")
+        if len(clients) != 1:
+            return ambiguous
+        trust = "trusted_proxy_verified"
+        if uds:
+            trust, = headers.getlist("x-core-egress-trust")
+            if trust not in {"direct_verified", "trusted_proxy_verified"}:
+                return ambiguous
+        return clients.pop(), trust
+    except ValueError:
+        return ambiguous
+
+
 def get_client_ip(request: Any) -> str | None:
     """供 FastAPI 路由与审计日志统一获取真实客户端 IP。"""
     if request is None:
         return None
-    peer = request.client.host if getattr(request, "client", None) else ""
-    if not str(peer or "").strip() and is_verified_local_uds_scope(getattr(request, "scope", None)):
-        peer = "127.0.0.1"
+    is_uds = is_verified_local_uds_scope(getattr(request, "scope", None))
     headers = getattr(request, "headers", None) or {}
     xff = headers.get("x-forwarded-for")
     xri = headers.get("x-real-ip")
-    resolved = resolve_client_ip(peer, xff, xri)
+    if is_uds:
+        return resolve_client_ip("127.0.0.1", xff, xri, trust_local_uds_hop=True)
+    peer = request.client.host if getattr(request, "client", None) else ""
+    resolved = resolve_client_ip(peer, xff, xri, trust_local_uds_hop=False)
     return resolved or None
 
 
@@ -944,7 +1294,7 @@ def sanitize_query_string(raw_query: str) -> str:
     changed = False
     for k, v in pairs:
         kl = k.lower()
-        if kl in _SENSITIVE_QUERY_KEYS or any(tok in kl for tok in ("token", "secret", "password", "key", "cookie", "ticket")):
+        if kl in _SENSITIVE_QUERY_KEYS or is_sensitive_text_key(k) or any(tok in kl for tok in ("token", "secret", "password", "key", "cookie", "ticket")):
             masked.append((k, "***"))
             changed = True
         else:
@@ -952,25 +1302,40 @@ def sanitize_query_string(raw_query: str) -> str:
     return urlencode(masked) if changed else raw_query
 
 
-_SECRET_TEXT_RE = re.compile(
-    r"(?i)(?P<prefix>(?:[?&,\s\"']|\b)(?:api[_-]?key|auth[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|edge[_-]?ticket|token|passcode|password|pwd|secret|key)\s*[=:]\s*)(?P<val>[^&\s\"',;)}\]]+)"
-)
 _TG_BOT_URL_TOKEN_RE = re.compile(r"(?i)\b(bot)(\d{5,}:[A-Za-z0-9_-]{20,})")
 _TG_BARE_BOT_TOKEN_RE = re.compile(r"\b\d{6,12}:AA[A-Za-z0-9_-]{25,}")
+_OPENAI_BARE_KEY_RE = re.compile(r"\bsk-(?:proj-|ant-|svcacct-)?[A-Za-z0-9_-]{16,}")
+_GOOGLE_AI_BARE_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{20,}")
 
 
 def mask_secrets(text: Any) -> str:
-    """R2-77 / v2.61.2: 对任意日志/异常文本中的凭据键、URL 内嵌口令与 Telegram Bot Token 做脱敏。"""
+    """R2-77 / v2.61.2 / Phase 4-3 (E-01): 对任意日志/异常文本中的带引号 JSON/KV 凭据、URL 内嵌口令、JWT、裸 AI 密钥与 Telegram Bot Token 做脱敏。"""
     raw = str(text or "")
     if not raw:
         return ""
-    masked = _SECRET_TEXT_RE.sub(r"\g<prefix>***", mask_url_credentials(raw))
-    masked = _TG_BOT_URL_TOKEN_RE.sub(r"\1***", masked)
-    masked = _TG_BARE_BOT_TOKEN_RE.sub("***TG_BOT_TOKEN***", masked)
+    masked = mask_url_credentials(raw)
+    if "=" in masked and ("?" in masked or "&" in masked):
+        masked = re.sub(r"""(?P<prefix>[?&#](?P<name>[\w%.+-]{1,128})=)(?P<value>[^&\s#"'<>‘“\x60\\]*)""", _mask_query_value, masked)
+    if "=" in masked or ":" in masked or "：" in masked:
+        masked = _mask_credentials(masked)
+    if any(ch in masked for ch in " \t\n\r"):
+        masked = _BEARER_BASIC_RE.sub(r"\1 ***", masked)
+    if "eyJ" in masked:
+        masked = _JWT_TOKEN_RE.sub("***", masked)
+    if "sk-" in masked:
+        masked = _OPENAI_BARE_KEY_RE.sub("***", masked)
+    if "AIza" in masked:
+        masked = _GOOGLE_AI_BARE_KEY_RE.sub("***", masked)
+    if "bot" in masked.lower():
+        masked = _TG_BOT_URL_TOKEN_RE.sub(r"\1***", masked)
+    if ":AA" in masked:
+        masked = _TG_BARE_BOT_TOKEN_RE.sub("***TG_BOT_TOKEN***", masked)
+    if "enc:v1:" in masked:
+        masked = re.sub(r"enc:v1:[A-Za-z0-9_\-=+/]+", "***ENCRYPTED***", masked)
     return masked
 
 
-_ALLOWED_ACCOUNT_PROXY_SCHEMES: frozenset[str] = frozenset({"http", "https", "socks5", "socks5h", "socks4", "socks4a"})
+_ALLOWED_ACCOUNT_PROXY_SCHEMES: frozenset[str] = frozenset({"http", "https", "socks5", "socks5h"})
 
 
 def validate_account_proxy_url(raw: str | None, *, resolve_dns: bool = False) -> str:
@@ -983,11 +1348,9 @@ def validate_account_proxy_url(raw: str | None, *, resolve_dns: bool = False) ->
     parsed = urlparse(text)
     scheme = (parsed.scheme or "").strip().lower()
     if scheme not in _ALLOWED_ACCOUNT_PROXY_SCHEMES:
-        raise ValueError("独立代理格式仅支持 http://、https://、socks5://、socks5h://、socks4:// 或 socks4a://")
+        raise ValueError("不支持此代理协议，请改用 socks5h://、http://、https:// 或 socks5://")
     if scheme == "socks5":
         normalized = "socks5h://" + text[len("socks5://") :]
-    elif scheme == "socks4":
-        normalized = "socks4a://" + text[len("socks4://") :]
     else:
         normalized = text
     host = (parsed.hostname or "").strip()
@@ -1022,17 +1385,6 @@ def normalize_account_proxy_url(raw: str | None) -> str:
 
 _SAFE_HTTP_METHODS: frozenset[str] = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
 _SAFE_HTTP_REDIRECT_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
-_SAFE_HTTP_STRIP_ON_CROSS_ORIGIN: frozenset[str] = frozenset(
-    {
-        "authorization",
-        "cookie",
-        "referer",
-        "proxy-authorization",
-        "x-api-key",
-        "x-emby-token",
-        "x-gotify-key",
-    }
-)
 
 
 def safe_http_request(
@@ -1048,95 +1400,23 @@ def safe_http_request(
     **kwargs: Any,
 ):
     """B-12: 插件与出网组件统一安全 HTTP 请求封装：禁自动跳转 + 逐跳 SSRF/DNS 校验 + 跨源剥密头 + 2 MiB 流式体积上限。"""
-    from urllib.parse import urljoin
-    import requests as _requests
+    import requests
 
     cur_method = str(method or "GET").strip().upper()
     if cur_method not in _SAFE_HTTP_METHODS:
         raise ValueError(f"不支持的 HTTP 请求方法：{cur_method}")
 
-    current_url = str(url or "").strip()
-    cur_headers = {str(k): v for k, v in (headers or {}).items()}
-    cur_kwargs = dict(kwargs)
-    cur_kwargs.pop("allow_redirects", None)
-    cur_kwargs.pop("stream", None)
-    eff_timeout = max(1.0, min(60.0, float(timeout or 15.0)))
-    eff_max_bytes = max(1024, min(16 * 1024 * 1024, int(max_bytes or (2 * 1024 * 1024))))
-    eff_max_redirects = max(0, min(5, int(max_redirects)))
-
-    for hop in range(eff_max_redirects + 1):
-        validate_outbound_url(
-            current_url,
-            allow_private_networks=allow_private_networks,
-            allow_loopback=allow_loopback,
+    try:
+        response, _ = safe_http_request_bounded(
+            None, cur_method, url, timeout=max(1.0, min(60.0, float(timeout or 15.0))),
+            max_redirects=max(0, min(5, int(max_redirects))),
+            max_bytes=max(1, min(16 << 20, int(max_bytes))),
+            allow_private_networks=allow_private_networks, allow_loopback=allow_loopback,
+            headers=dict(headers or {}), **kwargs,
         )
-        try:
-            resp = _requests.request(
-                cur_method,
-                current_url,
-                headers=cur_headers,
-                timeout=eff_timeout,
-                allow_redirects=False,
-                stream=True,
-                **cur_kwargs,
-            )
-        except Exception as exc:
-            raise RuntimeError(f"出网请求失败：{mask_secrets(scrub_sensitive_text(str(exc), max_len=240))}") from None
-
-        if int(getattr(resp, "status_code", 0) or 0) in _SAFE_HTTP_REDIRECT_CODES:
-            location = str(resp.headers.get("Location") or "").strip()
-            try:
-                resp.close()
-            except Exception as close_exc:
-                logger.debug("safe_http_request close redirect resp err=%s", close_exc)
-            if not location:
-                raise ValueError(f"目标返回空重定向（HTTP {resp.status_code}）")
-            if hop >= eff_max_redirects:
-                raise ValueError(f"目标重定向次数超过 {eff_max_redirects} 次上限")
-            next_url = urljoin(current_url, location)
-            if not is_same_origin(current_url, next_url):
-                cur_headers = {
-                    k: v
-                    for k, v in cur_headers.items()
-                    if str(k).strip().lower() not in _SAFE_HTTP_STRIP_ON_CROSS_ORIGIN
-                }
-                cur_kwargs.pop("auth", None)
-                cur_kwargs.pop("cookies", None)
-            cur_kwargs.pop("params", None)
-            if int(resp.status_code) == 303 or (int(resp.status_code) in (301, 302) and cur_method == "POST"):
-                cur_method = "GET"
-                cur_kwargs.pop("data", None)
-                cur_kwargs.pop("json", None)
-            current_url = next_url
-            continue
-
-        try:
-            raw_cl = resp.headers.get("Content-Length") if hasattr(resp, "headers") else None
-            if raw_cl:
-                try:
-                    if int(raw_cl) > eff_max_bytes:
-                        raise ValueError(f"响应体超过 {eff_max_bytes // 1024} KB 安全上限")
-                except ValueError as cl_exc:
-                    if "安全上限" in str(cl_exc):
-                        raise
-            if hasattr(resp, "iter_content"):
-                buf = bytearray()
-                for chunk in resp.iter_content(chunk_size=16384):
-                    if not chunk:
-                        continue
-                    buf.extend(chunk)
-                    if len(buf) > eff_max_bytes:
-                        raise ValueError(f"响应体超过 {eff_max_bytes // 1024} KB 安全上限")
-                resp._content = bytes(buf)
-                resp._content_consumed = True
-            return resp
-        finally:
-            try:
-                resp.close()
-            except Exception as close_exc:
-                logger.debug("safe_http_request close resp err=%s", close_exc)
-
-    raise ValueError(f"目标重定向次数超过 {eff_max_redirects} 次上限")
+        return response
+    except requests.RequestException as exc:
+        raise RuntimeError(f"出网请求失败：{scrub_sensitive_text(str(exc))}") from None
 
 
 # ---------------------------------------------------------------- 6. 115 Web Cookie 真实性识别

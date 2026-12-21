@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from treelib import Tree
 
+from app.extensions.runtime.drama_orchestrator.multi_version import drama_destination_options
 from app.models.drive_account import DriveAccount
 from app.models.task import Task
 from app.models.task_execution import TaskExecution
@@ -71,6 +72,9 @@ def _normalize_transferred_history(entries: list[Any] | None) -> list[dict[str, 
             "saved_fid": saved_fid,
             "saved_at": saved_at,
         }
+        relative_dir = str(raw.get("relative_dir") or "").strip().strip("/")
+        if relative_dir:
+            item["relative_dir"] = relative_dir
         raw_season = raw.get("season")
         if raw_season is not None and not isinstance(raw_season, bool):
             try:
@@ -102,7 +106,7 @@ def _merge_transferred_history(
     new_entries: list[dict[str, Any]] | None,
 ) -> list[dict[str, Any]]:
     merged: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, str]] = set()
     for raw in (existing or []) + (new_entries or []):
         item = _normalize_transferred_history([raw])
         if not item:
@@ -110,7 +114,7 @@ def _merge_transferred_history(
         current = item[0]
         origin_name = str(current.get("origin_name") or "").strip()
         target_name = str(current.get("target_name") or "").strip()
-        key = (origin_name, target_name)
+        key = (origin_name, target_name, current.get("relative_dir", ""))
         if key in seen:
             continue
         seen.add(key)
@@ -138,6 +142,8 @@ class TaskStateHelpersMixin:
     @staticmethod
     def _write_with_session(writer):
         with _te_mod().SessionLocal() as db:
+            from app.services.drama_writer_scope import bind_callbacks
+            bind_callbacks(db)
             result = writer(db)
             db.commit()
             return result
@@ -149,6 +155,9 @@ class TaskStateHelpersMixin:
         transferred_entries: list[dict[str, Any]] | None = None,
     ) -> TaskExecution:
         def _persist(db: Session) -> None:
+            from app.services.drama_candidate_log import safe_log
+            execution.run_log = safe_log(execution.run_log)
+            execution.message = safe_log(execution.message)
             db.add(execution)
             db.flush()
             try:
@@ -164,23 +173,23 @@ class TaskStateHelpersMixin:
             db.commit()
         return execution
 
-    def _trigger_targeted_lsdir_refresh(self, *, task: Task, task_data: dict[str, Any], adapter: Any, tree: Tree, log: ExecutionLog) -> None:
+    def _trigger_targeted_lsdir_refresh(self, *, task: Task, task_data: dict[str, Any], adapter: Any, tree: Tree, log: ExecutionLog) -> bool:
         if str(task_data.get("task_type") or "") != "drama":
-            return
+            return False
         savepath = str(task_data.get("savepath") or "").strip()
         if not savepath:
             log.line("ls_dir 缓存增量刷新: 跳过（缺少 savepath）")
-            return
+            return False
         account_name = str(getattr(adapter, "account_name", "") or task_data.get("account_name") or "").strip()
         if not account_name:
             log.line("ls_dir 缓存增量刷新: 跳过（缺少 account_name）")
-            return
+            return False
         account_row = self._read_with_session(
             lambda db: db.execute(select(DriveAccount.id, DriveAccount.drive_type).where(DriveAccount.name == account_name)).first()
         )
         if account_row is None:
             log.line("ls_dir 缓存增量刷新: 跳过（无法解析账号）")
-            return
+            return False
         account_id = int(account_row[0])
         account_drive_type = str(account_row[1] or "")
         changed_relative_dirs = getattr(tree, "_changed_relative_dirs", None)
@@ -188,7 +197,7 @@ class TaskStateHelpersMixin:
             targets = _build_target_paths(savepath, changed_relative_dirs if isinstance(changed_relative_dirs, list) else [], recursive_savepath=False)
         except ValueError as exc:
             log.line(f"ls_dir 缓存增量刷新: 跳过（{exc}）")
-            return
+            return False
         savepath = targets[0][0]
         relative_dir_paths = [path.removeprefix(savepath.rstrip("/") + "/") for path, _ in targets[1:]]
         source = f"task_executor.drama.task_id={int(getattr(task, 'id', 0) or 0)}"
@@ -197,6 +206,7 @@ class TaskStateHelpersMixin:
             savepath=savepath,
             relative_dir_paths=relative_dir_paths,
             allow_static_path_rescan=True, include_static_base=False,
+            trigger_strm=False,  # 追剧联动批次收尾统一处理，监控接管时由整理流程负责。
             source=source,
         )
         # v2.50.0 (M-14): 追剧转存完成后统一经由变更协调中枢直推唤醒匹配监控整理源
@@ -220,10 +230,14 @@ class TaskStateHelpersMixin:
                 f" account_id={account_id} savepath={savepath} touched_dirs={len(relative_dir_paths)}"
             )
         else:
-            log.line("ls_dir 缓存增量刷新: 跳过（账号已有扫描任务运行中）")
+            log.line("ls_dir 缓存增量刷新: 未入队（待刷队列已满或后台任务不可用）")
+        return bool(queued)
 
     @staticmethod
     def _task_to_dict(task: Task) -> dict[str, Any]:
+        from app.services.drama_cross_drive import json_object
+
+        extra = json_object(task.extra_json)
         return {
             'task_uid': task.task_uid,
             'task_type': task.task_type,
@@ -242,27 +256,46 @@ class TaskStateHelpersMixin:
             'tmdb_media_type': task.tmdb_media_type,
             'enabled': task.enabled,
             'addition': json.loads(task.addition_json) if task.addition_json else {},
-            'extra': json.loads(task.extra_json) if task.extra_json else {},
+            'extra': extra,
+            **drama_destination_options(extra if isinstance(extra, dict) else {}),
             'transferred_history': _safe_json_list(getattr(task, "transferred_history_json", None)),
             'shareurls': [x["url"] for x in load_share_links(task)],
         }
 
-    def _persist_transferred_history(self, *, task: Task, tree: Tree) -> None:
+    def _persist_transferred_history(self, *, task: Task, tree: Tree, account_id: int | None = None,
+                                     session: Session | None = None) -> None:
         task_id = int(getattr(task, "id", 0) or 0)
         if task_id <= 0:
             return
         new_entries = getattr(tree, "_transferred_history_entries", None)
         if not isinstance(new_entries, list) or not new_entries:
             return
+        identity = ("task_uid", "tmdb_media_type", "tmdb_id", "episode_order_mode", "tmdb_episode_group_id")
+        original = tuple(getattr(task, key, None) for key in identity)
+
         def _persist(db: Session) -> None:
-            row = db.get(Task, task_id)
+            from app.services.drama_writer_scope import guard_callbacks
+            guard_callbacks(db, [task_id])
+            row = db.get(Task, task_id, with_for_update=True)
             if row is None:
                 return
+            if original != tuple(getattr(row, key, None) for key in identity):
+                logger.warning("追剧任务 %s 已重新绑定，跳过旧执行的进度写入", task_id)
+                return
             existing = _normalize_transferred_history(_safe_json_list(getattr(row, "transferred_history_json", None)))
-            merged = _merge_transferred_history(existing, _normalize_transferred_history(new_entries))
-            row.transferred_history_json = json.dumps(merged, ensure_ascii=False)
+            saved = _normalize_transferred_history(new_entries)
+            merged = _merge_transferred_history(existing, saved)
+            if account_id and task.tmdb_id and task.tmdb_media_type in ("movie", "tv"):
+                from app.services.media_lineage.store import record_task_saves
 
-        self._write_with_session(_persist)
+                record_task_saves(db, account_id, task, saved)
+            row.transferred_history_json = json.dumps(merged, ensure_ascii=False)
+            self._sync_drama_progress_index_from_tree(task=task, tree=tree, account_id=account_id, db=db)
+
+        if session is None:
+            self._write_with_session(_persist)
+        else:
+            _persist(session)
 
     def _persist_quality_state(
         self,
@@ -278,22 +311,19 @@ class TaskStateHelpersMixin:
         new_state = getattr(tree, "_quality_state", None)
         if not isinstance(new_state, dict):
             return
+        from app.services.drama_gap_fill_policy import _atomic_update_task_extra
         from app.services.drama_quality_policy import prune_quality_state
 
         def _persist(db: Session) -> None:
-            row = db.get(Task, task_id)
-            if row is None:
+            def _mutate(extra_obj: dict[str, Any]) -> tuple[bool, None]:
+                extra_obj["quality_state"] = prune_quality_state(new_state, now_utc=now_utc)
+                return True, None
+
+            try:
+                _atomic_update_task_extra(db, task_id, _mutate, commit=False)
+            except LookupError as exc:
+                logger.debug("task_executor persist quality_state skipped missing task_id=%s: %s", task_id, exc)
                 return
-            extra_obj: dict[str, Any] = {}
-            if getattr(row, "extra_json", None):
-                try:
-                    parsed = json.loads(row.extra_json)
-                    if isinstance(parsed, dict):
-                        extra_obj = parsed
-                except (TypeError, ValueError) as exc:
-                    logger.debug("task_executor parse extra_json for quality_state failed task_id=%s: %s", task_id, exc)
-            extra_obj["quality_state"] = prune_quality_state(new_state, now_utc=now_utc)
-            row.extra_json = json.dumps(extra_obj, ensure_ascii=False)
 
         self._write_with_session(_persist)
 
@@ -339,6 +369,7 @@ class TaskStateHelpersMixin:
         task: Task,
         tree: Tree | None,
         account_id: int | None = None,
+        db: Session | None = None,
     ) -> int:
         """v2.66.0: 收敛顶层 TaskSavepathSnapshot 至 `drama_episode_progress_index` 单一进度视图。"""
         task_id = int(getattr(task, "id", 0) or 0)
@@ -356,30 +387,31 @@ class TaskStateHelpersMixin:
             final_name = str(item.get("target_name") or item.get("origin_name") or "").strip()
             if not final_name:
                 continue
+            parent = str(getattr(task, "savepath", "") or "")
+            if item.get("relative_dir"):
+                parent = f"{parent.rstrip('/')}/{item['relative_dir']}"
             parsed = extract_progress_entry_from_file(
                 filename=final_name,
-                full_path=str(getattr(task, "savepath", "") or ""),
-                fid=str(item.get("saved_fid") or item.get("fid") or "").strip() or None,
+                full_path=parent,
+                fid=str(item.get("saved_fid") or "").strip() or None,
+                file_size=item.get("file_size"),
             )
             if parsed is not None:
-                if item.get("season") and item.get("episode"):
+                from app.services.task_savepath_snapshot import is_whole_episode
+                if parsed["content_variant"] == "main" and any(
+                    n and not is_whole_episode(n) for n in (item.get("origin_name"), final_name)
+                ):
+                    parsed["content_variant"] = "non_main"
+                if item.get("season") is not None and item.get("episode") and parsed["season"] != 0:
                     parsed["season"] = int(item["season"])
                     parsed["episode"] = int(item["episode"])
                 progress_entries.append(parsed)
         if not progress_entries:
             return 0
-        try:
-            return int(
-                self._write_with_session(
-                    lambda db: upsert_drama_episode_progress(
-                        db,
-                        task_id=task_id,
-                        account_id=account_id,
-                        entries=progress_entries,
-                    )
-                )
-                or 0
+
+        def persist(session):
+            return upsert_drama_episode_progress(
+                session, task_id=task_id, account_id=account_id, entries=progress_entries,
             )
-        except Exception as exc:
-            logger.debug("sync drama_episode_progress_index skipped task_id=%s err=%s", task_id, exc)
-            return 0
+
+        return persist(db) if db is not None else self._write_with_session(persist)

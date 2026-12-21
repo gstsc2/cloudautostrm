@@ -17,7 +17,13 @@ from base64 import standard_b64encode
 
 import requests
 
+from app.core.playback_contract import DEFAULT_BAIDU_DOWNLOAD_UA
+from app.extensions.adapters.baidu_download import BaiduDownloadMixin
+from app.extensions.adapters.baidu_qrcode_auth import BaiduQrcodeAuthMixin
+from app.extensions.adapters.adapter_pagination import stalled_page, truncated_listing
 from app.extensions.adapters.base_adapter import BaseCloudDriveAdapter
+from ._parts_a1b.baidu import PartialShare, convert, error_code
+from ._parts_a1b.native_pages import PageEvidence
 
 
 logger = logging.getLogger(__name__)
@@ -28,7 +34,7 @@ PCS_BAIDU_COM = "https://pcs.baidu.com"
 PAN_BAIDU_COM = "https://pan.baidu.com"
 
 # User-Agent
-PCS_UA = "softxm;netdisk"
+PCS_UA = DEFAULT_BAIDU_DOWNLOAD_UA
 PAN_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_14_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/77.0.3865.75 Safari/537.36"
 
 PCS_HEADERS = {"User-Agent": PCS_UA}
@@ -84,7 +90,7 @@ class PanNode:
         return f"{PAN_BAIDU_COM}/{node}"
 
 
-class BaiduAdapter(BaseCloudDriveAdapter):
+class BaiduAdapter(BaiduQrcodeAuthMixin, BaiduDownloadMixin, BaseCloudDriveAdapter):
     """百度网盘适配器"""
 
     DRIVE_TYPE = "baidu"
@@ -174,10 +180,13 @@ class BaiduAdapter(BaseCloudDriveAdapter):
         111: "有其他异步任务正在执行",
         145: "分享链接已失效",
         200025: "提取码错误",
+        31023: "请求参数有误，请检查分享链接和目标目录",
         31034: "命中接口频控限制（31034），请稍后重试",
+        31045: "登录已过期，请重新登录百度网盘",
         31061: "文件已存在",
         31066: "目录不存在",
         31299: "文件夹创建失败",
+        31326: "百度网盘已限制第三方客户端访问，请在官方客户端检查账号状态",
     }
 
     def __init__(
@@ -273,6 +282,7 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             headers = self._get_headers(url)
 
         try:
+            kwargs.setdefault("idempotent", method.upper() in {"GET", "HEAD"})
             resp = self._request_with_retry(
                 method,
                 url,
@@ -285,6 +295,8 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             )
             return resp
         except requests.exceptions.ContentDecodingError as e:
+            if method.upper() not in {"GET", "HEAD"}:
+                raise
             logger.warning(f"[Baidu] 响应解压失败，改用 identity 编码重试: {e}")
             retry_headers = dict(headers)
             retry_headers["Accept-Encoding"] = "identity"
@@ -308,7 +320,9 @@ class BaiduAdapter(BaseCloudDriveAdapter):
 
     def _check_response(self, info: Dict) -> Dict:
         """检查响应结果，处理错误码"""
-        errno = info.get("errno") or info.get("error_code") or 0
+        errno = error_code(info)
+        if errno:
+            info["errno"] = errno
         if errno != 0:
             error_msg = info.get("errmsg") or info.get("error_msg") or self._get_error_message(errno)
             logger.error(f"[Baidu] API 错误: errno={errno}, msg={error_msg}")
@@ -575,7 +589,7 @@ class BaiduAdapter(BaseCloudDriveAdapter):
         return {"supported": True, "ok": True, "reward": total_points, "message": message, "raw": raw}
 
     # ==================== 文件列表操作 ====================
-    def _api_list(self, remotepath: str, *, page: int = 1, num: int = 200) -> Dict:
+    def _api_list(self, remotepath: str, *, page: int = 1, num: int = 200, for_download: bool = False) -> Dict:
         """调用文件列表 API（v2.41.4 支持翻页）。"""
 
         url = PanNode.url(PanNode.FILE)
@@ -591,6 +605,8 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             "page": str(max(1, int(page or 1))),
             "dir": remotepath,
         }
+        if for_download:
+            return self._download_api("POST", url, params)
         resp = self._request("POST", url, params=params)
         parsed = self._check_response(resp.json())
         logger.debug(f"[Baidu] _api_list url={url} params={params},resp={parsed}")
@@ -615,7 +631,7 @@ class BaiduAdapter(BaseCloudDriveAdapter):
         return self._check_response(resp.json())
 
     # ==================== FID 到路径的转换 ====================
-    def _resolve_fid_to_path(self, fid: str) -> str:
+    def _resolve_fid_to_path(self, fid: str, *, for_download: bool = False) -> str:
         """
         将 fid 解析为百度网盘 API 可用的路径。
         
@@ -642,16 +658,19 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             next_dirs = []
             for current_dir in dirs_to_search:
                 try:
-                    info = self._api_list(current_dir)
+                    info = self._api_list(current_dir, for_download=True) if for_download else self._api_list(current_dir)
                     items = info.get("list", [])
                 except Exception as e:
+                    if for_download:
+                        raise
                     logger.debug(f"[Baidu] 列出 {current_dir} 失败: {e}")
                     continue
 
                 for item in items:
                     if str(item.get("fs_id")) == fid:
                         path = item.get("path", "")
-                        logger.debug(f"[Baidu] fid={fid} 解析为路径: {path}")
+                        if not for_download:
+                            logger.debug(f"[Baidu] fid={fid} 解析为路径: {path}")
                         return path
                     if item.get("isdir") == 1:
                         next_dirs.append(item.get("path", ""))
@@ -805,16 +824,54 @@ class BaiduAdapter(BaseCloudDriveAdapter):
 
         resp = self._request("POST", url, params=params, headers=headers, data=data, session=self._get_share_session())
         info = resp.json()
-
-        # 处理嵌套错误码
-        if info.get("info") and info["info"][0].get("errno"):
-            info["errno"] = info["info"][0]["errno"]
-
-        errno = info.get("errno") or info.get("error_code") or 0
+        errno = error_code(info, count=len(fs_ids))
+        info["errno"] = errno
         if errno:
             logger.error("[Baidu][share/transfer] 失败 dest=%s errno=%s msg=%s", remotedir, errno, self._get_error_message(errno))
 
         return self._check_response(info)
+
+    def _list_shared_paths_all(
+        self, remote_path: str, uk: int, share_id: int, size: int = 100, max_pages: int = 200,
+        *, first_page: List[Dict] | None = None,
+    ) -> List[Dict]:
+        """按分享文件编号去重。根目录复用网页首屏，续页失败仍保留已读内容。"""
+        items: dict[str, Dict] = {}
+        for page in range(1, max_pages + 1):
+            if page == 1 and first_page is not None:
+                batch = first_page
+            else:
+                errno = 1
+                try:
+                    info = self._api_list_shared_paths(remote_path, uk, share_id, page=page, size=size)
+                    errno = error_code(info)
+                    if errno:
+                        raise RuntimeError(self._get_error_message(errno))
+                    batch = info.get("list")
+                    if not isinstance(batch, list):
+                        raise RuntimeError("百度网盘未返回分享文件列表")
+                except Exception as exc:
+                    if first_page is None:
+                        raise
+                    logger.warning("[Baidu] 分享根目录第 %s 页读取失败，保留已读文件：%s", page, type(exc).__name__)
+                    return PartialShare(items.values(), errno or 1)
+            before = len(items)
+            for item in batch:
+                fid = item.get("fs_id")
+                if fid is None or not str(fid).strip():
+                    return PartialShare(items.values(), 1)
+                items.setdefault(str(fid), item)
+            if batch and len(items) == before or page == max_pages and len(batch) >= size:
+                return PartialShare(items.values(), 1)
+            if len(batch) < size:
+                break
+        return list(items.values())
+
+    def _share_root_files(self, file_list: List[Dict], uk: int, share_id: int) -> List[Dict]:
+        if len(file_list) < 100:
+            return file_list
+        parent = self._get_item_path(file_list[0]).rpartition("/")[0] or "/"
+        return self._list_shared_paths_all(parent, uk, share_id, first_page=file_list)
 
     # ==================== 分享目录树 BFS ====================
     def _get_item_path(self, item: Dict) -> str:
@@ -846,7 +903,9 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             [{"fid": "...", "file_name": "..."}, ...]
             未找到时返回 ("", [])
         """
-        # 先检查根级条目
+        # 通过编号进入子目录时，目标本身也可能位于根目录的后续页。
+        if not any(str(item.get("fs_id")) == target_fid for item in file_list):
+            file_list = self._share_root_files(file_list, uk, share_id)
         for item in file_list:
             fs_id = str(item.get("fs_id", ""))
             if fs_id == target_fid:
@@ -867,8 +926,7 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             next_queue: List[Tuple[str, List[Dict]]] = []
             for current_path, current_breadcrumb in queue:
                 try:
-                    info = self._api_list_shared_paths(current_path, uk, share_id)
-                    items = info.get("list", [])
+                    items = self._list_shared_paths_all(current_path, uk, share_id)
                 except Exception as e:
                     logger.debug(f"[Baidu] 列出分享目录 {current_path} 失败: {e}")
                     continue
@@ -904,15 +962,15 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             return fid
         if not fid.isdigit():
             logger.warning(f"[Baidu] share fid={fid} 格式无法识别")
-            return "/"
+            raise ValueError("无法核实分享目录")
         if not self._session:
-            return "/"
+            raise ValueError("无法核实分享目录")
 
         try:
             self._api_access_shared(share_url, passcode)
             shared_data = self._api_shared_paths(share_url)
             if not shared_data:
-                return "/"
+                raise ValueError("无法核实分享目录")
 
             uk = shared_data.get("share_uk") or shared_data.get("uk")
             if uk:
@@ -925,15 +983,17 @@ class BaiduAdapter(BaseCloudDriveAdapter):
                 file_list = file_list.get("list", [])
 
             if not file_list:
-                return "/"
+                raise ValueError("无法核实分享目录")
 
             path_str, _ = self._bfs_share_tree(
                 file_list, uk, share_id, bdstoken, fid
             )
-            return path_str if path_str else "/"
+            if path_str:
+                return path_str
+            raise ValueError("分享目录不存在")
         except Exception as e:
             logger.error(f"[Baidu] _resolve_share_fid_to_path 失败: {e}")
-            return "/"
+            raise ValueError("无法核实分享目录")
 
     def _resolve_share_path(
         self,
@@ -1006,7 +1066,7 @@ class BaiduAdapter(BaseCloudDriveAdapter):
                     "message": self._get_error_message(errno),
                 }
 
-        return {"status": 400, "code": 1, "message": "分享链接无效或已失效"}
+            return {"status": 500, "code": 1, "message": f"分享验证请求失败 ({type(e).__name__})"}
 
     def get_detail(
         self,
@@ -1059,10 +1119,7 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             full_path = []
 
             if is_root:
-                # 根目录使用第一个文件的路径的父目录
-                first_item = file_list[0]
-                first_path = self._get_item_path(first_item)
-                remote_path = "/".join(first_path.split("/")[:-1]) or "/"
+                folder_files = self._share_root_files(file_list, uk, share_id_num)
             elif pdir_fid.startswith("/"):
                 remote_path = pdir_fid
             elif pdir_fid.isdigit():
@@ -1073,24 +1130,20 @@ class BaiduAdapter(BaseCloudDriveAdapter):
                 if path_str:
                     remote_path = path_str
                 else:
-                    first_item = file_list[0]
-                    remote_path = self._get_item_path(first_item)
+                    raise ValueError("未找到指定的分享目录")
                 if fetch_share_full_path:
                     full_path = breadcrumb
             else:
-                logger.warning(f"[Baidu] pdir_fid={pdir_fid} 格式无法识别，使用根目录")
-                first_item = file_list[0]
-                remote_path = self._get_item_path(first_item)
+                raise ValueError("分享目录编号无效")
 
             # 获取文件列表
-            if is_root:
-                # 根目录直接使用 file_list
-                folder_files = file_list
-            else:
-                # 子目录通过 API 获取
-                info = self._api_list_shared_paths(remote_path, uk, share_id_num)
-                folder_files = info.get("list", [])
+            if not is_root:
+                folder_files = self._list_shared_paths_all(remote_path, uk, share_id_num)
 
+            if isinstance(folder_files, PartialShare):
+                return {"code": 0, "truncated": True, "error_code": folder_files.error_code,
+                        "message": "百度分享清单不完整，仅供预览", "metadata": {"_total": len(folder_files)},
+                        "data": {"list": [self._convert_shared_item(item) for item in folder_files]}}
             if not folder_files:
                 return {
                     "code": 0,
@@ -1134,12 +1187,13 @@ class BaiduAdapter(BaseCloudDriveAdapter):
     def ls_dir(self, pdir_fid: str, max_items: int = 0, **kwargs) -> Dict:
         """列出用户网盘目录内容"""
         if not self._session:
-            return {"code": 1, "message": "百度网盘客户端未初始化", "data": {"list": []}}
+            return {"code": 1, "truncated": True, "message": "百度网盘客户端未初始化", "data": {"list": []}}
 
         try:
             remote_path = self._resolve_fid_to_path(str(pdir_fid) if pdir_fid else "0")
             page_size = 1000
-            max_pages = 50  # 最多拉取 50,000 条防死循环
+            hints = PageEvidence()
+            max_pages = 50
             target_limit = int(max_items) if int(max_items or 0) > 0 else 0
             file_list = []
             seen_paths: set[str] = set()
@@ -1149,76 +1203,58 @@ class BaiduAdapter(BaseCloudDriveAdapter):
                 info = self._api_list(remote_path, page=page, num=page_size)
                 if not isinstance(info, dict):
                     return {
-                        "code": 1,
+                        "code": 1, "truncated": True,
                         "message": f"百度网盘列出目录第 {page} 页返回异常",
                         "data": {"list": []},
                     }
-                if info.get("errno"):
-                    # P1-4 (B-13): 任意页遇错误一律 Fail-Closed 返回非 0 错误码，严禁第 2+ 页静默截断伪装 code=0
-                    errno = info.get("errno")
+                if errno := error_code(info):
                     return {
-                        "code": errno,
+                        "code": errno, "truncated": True,
                         "message": f"第 {page} 页列出目录失败: {self._get_error_message(errno)}",
                         "data": {"list": []},
                     }
                 if "list" not in info or not isinstance(info.get("list"), list):
                     return {
-                        "code": 1,
+                        "code": 1, "truncated": True,
                         "protocol_drift": True,
                         "protocol_drift_reason": "missing_list",
                         "message": f"protocol_drift: 百度网盘第 {page} 页列目录响应缺少 list 列表字段",
                         "data": {"list": []},
                     }
+                hints.observe(info)
+                if hints.invalid:
+                    return hints.failure(truncated_listing())
                 batch = info["list"]
-                if not batch:
-                    break
                 added_in_page = 0
                 for item in batch:
-                    fs_id = str(item.get("fs_id", ""))
-                    path = item.get("path", "")
-                    if path and path in seen_paths:
+                    path = item.get("path")
+                    if not path:
+                        return truncated_listing()
+                    if path in seen_paths:
                         continue
-                    if path:
-                        seen_paths.add(path)
-                    server_filename = path.split("/")[-1]
-                    is_dir = item.get("isdir") == 1
-                    file_info = {
-                        "fid": path,  # 使用 path 作为 fid
-                        "file_name": server_filename,
-                        "file_type": 0 if is_dir else 1,
-                        "dir": is_dir,
-                        "size": item.get("size", 0),
-                        "updated_at": item.get("server_mtime", 0),
-                        "share_fid_token": fs_id,
-                        "path": path,
-                        "md5": str(item.get("md5") or ""),
-                    }
-                    file_list.append(file_info)
+                    seen_paths.add(path)
+                    file_list.append(convert(item))
                     added_in_page += 1
                     if target_limit and len(file_list) >= target_limit:
                         break
-                if (target_limit and len(file_list) >= target_limit) or len(batch) < page_size or added_in_page == 0:
+                more = info.get("has_more")
+                if more not in (None, 0, 1, "0", "1") or stalled_page(added_in_page, continued=page > 1 or more in (1, "1")):
+                    return truncated_listing()
+                if (target_limit and len(file_list) >= target_limit) or more in (0, "0") or (more is None and len(batch) < page_size):
                     break
                 if page == max_pages:
                     truncated_by_page_cap = True
 
             if truncated_by_page_cap:
-                return {
-                    "code": 1,
-                    "message": f"百度网盘目录分页达到上限({max_pages}页)，存在截断风险，拒绝返回不完整列表",
-                    "data": {"list": []},
-                }
-
-            return {
-                "code": 0,
-                "message": "success",
-                "data": {"list": file_list},
-                "metadata": {"_total": len(file_list)},
-            }
+                return hints.failure(truncated_listing())
+            # A short final page is terminal for the numbered Baidu list API.
+            if hints.total is None and hints.more is None and target_limit == 0:
+                hints.more = False
+            return hints.finish(file_list, target_limit)
 
         except Exception as e:
             logger.error(f"[Baidu] 列出目录失败: {e}")
-            return {"code": 1, "message": f"列出目录失败: {e}", "data": {"list": []}}
+            return {"code": 1, "truncated": True, "message": f"列出目录失败: {e}", "data": {"list": []}}
 
     def list_subtree_listall(
         self, remote_path: str, *, max_pages: int = 100, limit: int = 1000,
@@ -1237,6 +1273,7 @@ class BaiduAdapter(BaseCloudDriveAdapter):
         cursor = 0
         items_out: List[Dict[str, Any]] = []
         seen_paths: set[str] = set()
+        hints = PageEvidence()
         try:
             for page_idx in range(1, eff_max_pages + 1):
                 params = {"method": "listall", "path": norm_path, "recursion": "1", "limit": str(eff_limit), "start": str(cursor), "web": "1"}
@@ -1248,17 +1285,19 @@ class BaiduAdapter(BaseCloudDriveAdapter):
                 info = self._check_response(resp.json())
                 if not isinstance(info, dict):
                     return {"code": 1, "truncated": True, "message": f"百度 listall 第 {page_idx} 页返回格式异常", "data": {"list": []}}
-                errno = int(info.get("errno") or info.get("error_code") or 0)
-                if errno != 0:
-                    return {"code": errno, "truncated": True, "message": f"百度 listall 第 {page_idx} 页失败: {self._get_error_message(errno)}", "data": {"list": []}}
-                batch = info.get("list") or []
+                errno = error_code(info)
+                batch = info.get("list")
+                if errno or not isinstance(batch, list):
+                    return {"code": errno or 1, "error_code": info.get("error_code") or errno or 1,
+                            "truncated": True, "message": "百度网盘快速扫描未完成", "data": {"list": []}}
+                _, has_more = hints.observe(info, info.get("metadata", {}))
+                if hints.invalid or (has_more and not batch):
+                    return hints.failure(truncated_listing())
                 page_min_mtime: int | None = None
                 for item in batch:
-                    if not isinstance(item, dict):
-                        continue
                     item_path = str(item.get("path") or "").strip()
                     if not item_path or item_path in seen_paths:
-                        continue
+                        raise ValueError("百度网盘返回重复或无效路径")
                     seen_paths.add(item_path)
                     server_filename = str(item.get("server_filename") or item_path.rsplit("/", 1)[-1]).strip()
                     is_dir = int(item.get("isdir", 0) or 0) == 1
@@ -1270,30 +1309,22 @@ class BaiduAdapter(BaseCloudDriveAdapter):
                         "size": int(item.get("size") or 0), "updated_at": mtime_val,
                         "share_fid_token": str(item.get("fs_id") or ""), "path": item_path, "md5": str(item.get("md5") or ""),
                     })
-                has_more = int(info.get("has_more", 0) or 0) == 1
                 next_cursor = int(info.get("cursor") or 0)
                 if stop_wm > 0 and page_min_mtime is not None and page_min_mtime < stop_wm and has_more:
+                    if hints.total is not None and hints.total > len(items_out):
+                        return hints.failure(truncated_listing())
                     return {"code": 0, "truncated": False, "early_stopped": True, "message": "early_stopped", "data": {"list": items_out}, "metadata": {"_total": len(items_out), "_pages": page_idx}}
-                if not has_more or not batch:
-                    return {"code": 0, "truncated": False, "early_stopped": False, "message": "success", "data": {"list": items_out}, "metadata": {"_total": len(items_out), "_pages": page_idx}}
+                if not has_more:
+                    return hints.finish(items_out, 0, dict(code=0, truncated=False, early_stopped=False,
+                                        message="success", data={}), _pages=page_idx)
                 if next_cursor <= cursor:
-                    next_cursor = cursor + len(batch)
+                    raise ValueError("百度网盘快速扫描无法继续翻页")
                 if page_idx >= eff_max_pages:
                     return {"code": 1, "truncated": True, "message": f"百度 listall 子树 {norm_path} 达到页数上限({eff_max_pages}页)仍有余量，已 Fail-Closed 回退标准 BFS", "data": {"list": []}}
                 cursor = next_cursor
         except Exception as exc:
-            return {
-                "code": 1,
-                "truncated": True,
-                "message": f"百度 listall 异常: {exc}",
-                "data": {"list": []},
-            }
-        return {
-            "code": 1,
-            "truncated": True,
-            "message": f"百度 listall 子树 {norm_path} 未正常结束",
-            "data": {"list": []},
-        }
+            return {"code": 1, "truncated": True, "message": f"百度 listall 异常: {exc}", "data": {"list": []}}
+        return {"code": 1, "truncated": True, "message": f"百度 listall 子树 {norm_path} 未正常结束", "data": {"list": []}}
 
     def save_file(
         self,
@@ -1343,7 +1374,7 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             result = self._api_transfer_shared_paths(
                 remote_dir, fs_ids, uk, share_id_num, bdstoken, share_url
             )
-            if result.get("errno") == 2:
+            if result.get("errno") == 2 and not result.get("info"):
                 logger.warning("[Baidu][share/transfer] errno=2，重建分享会话后重试 dest=%s", remote_dir)
                 self._reset_share_session()
                 self._api_access_shared(share_url, passcode)
@@ -1356,6 +1387,8 @@ class BaiduAdapter(BaseCloudDriveAdapter):
                         remote_dir, fs_ids, int(retry_uk), retry_share_id, retry_bdstoken, share_url
                     )
 
+            if errno := error_code(result, count=len(fs_ids)):
+                return {"code": errno, "message": self._get_error_message(errno), "data": {}}
             saved_fids = self.align_saved_fids_from_dir(
                 to_pdir_fid if to_pdir_fid else "0",
                 file_names,
@@ -1366,24 +1399,9 @@ class BaiduAdapter(BaseCloudDriveAdapter):
                 accept_partial_best=True,
             ) if file_names else []
 
-            if result.get("errno") == 0 or not result.get("errno"):
-                return {
-                    "code": 0,
-                    "message": "success",
-                    "data": {
-                        "task_id": f"baidu_sync_{share_id}",
-                        "save_as_top_fids": saved_fids,
-                        "_sync": True,
-                    },
-                }
-            else:
-                errno = result.get("errno", 1)
-                return {
-                    "code": errno,
-                    "message": self._get_error_message(errno),
-                    "data": {},
-                }
-
+            return {"code": 0, "message": "success", "data": {
+                "task_id": f"baidu_sync_{share_id}", "save_as_top_fids": saved_fids, "_sync": True,
+            }}
         except Exception as e:
             error_msg = str(e)
             logger.error(f"[Baidu] 转存失败: {error_msg}")
@@ -1463,8 +1481,7 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             param = [{"from": old_path, "to": new_path}]
             info = self._api_file_operate("move", param)
 
-            if info.get("errno") and info.get("errno") != 0:
-                errno = info.get("errno")
+            if errno := error_code(info, count=len(param)):
                 return {"code": errno, "message": self._get_error_message(errno)}
 
             return {
@@ -1486,8 +1503,9 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             paths = []
             for fid in filelist:
                 path = self._resolve_fid_to_path(fid)
-                if path != "/":
-                    paths.append(path)
+                if not path or path == "/":
+                    raise ValueError("不能删除根目录或无法核实的路径")
+                paths.append(path)
 
             if not paths:
                 return {"code": 1, "message": "未找到要删除的文件"}
@@ -1495,8 +1513,7 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             param = [{"path": p} for p in paths]
             info = self._api_file_operate("delete", param)
 
-            if info.get("errno") and info.get("errno") != 0:
-                errno = info.get("errno")
+            if errno := error_code(info, count=len(param)):
                 return {"code": errno, "message": self._get_error_message(errno)}
 
             return {"code": 0, "message": "success"}
@@ -1522,14 +1539,17 @@ class BaiduAdapter(BaseCloudDriveAdapter):
 
             try:
                 parent_path = "/".join(path.rstrip("/").split("/")[:-1]) or "/"
-                target_name = path.rstrip("/").split("/")[-1]
-                info = self._api_list(parent_path)
-
-                for item in info.get("list", []):
-                    item_path = item.get("path", "")
-                    if item_path.split("/")[-1] == target_name:
+                cursor = None
+                for _ in range(250):
+                    page = self.ls_dir_page(parent_path, cursor, page_size=200)
+                    if page.truncated or page.raw_code:
+                        break
+                    if any(item["fid"] == path.rstrip("/") for item in page.items):
                         results.append({"file_path": path, "fid": path})
                         break
+                    if page.terminal:
+                        break
+                    cursor = page.next_cursor
             except Exception as exc:
                 logger.debug("[Baidu] resolve path skipped path=%s: %s", path, exc)
 

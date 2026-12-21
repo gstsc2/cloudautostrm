@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
@@ -44,6 +45,8 @@ from sqlalchemy.orm import Session
 from app.core.net_safety import is_path_within, validate_strm_root_path
 from app.core.path_utils import ensure_world_readable_dir, ensure_world_readable_file
 from app.models.drive_account import DriveAccount
+from app.services.dl302_strm_parts import rebuild_journal
+from app.services.dl302_settings import extract_strm_preserve_scan_root
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 
 logger = logging.getLogger(__name__)
@@ -99,7 +102,14 @@ def _has_symlink_component(root: Path, target: Path) -> bool:
     return False
 
 
-def _atomic_write_text(path: Path, text: str, *, stop_at: Path | None = None) -> None:
+def _identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _atomic_write_text(
+    path: Path, text: str, *, stop_at: Path | None = None, safe_rel: str | None = None,
+    expected_identity=...,
+) -> bool:
     """P1-R3 (M-15): 短隐藏随机临时文件 + O_NOFOLLOW/O_EXCL + `fchmod(0o644)` + `os.replace` 原子写入，杜绝 ENAMETOOLONG 与 umask 077 致 Emby Permission denied。"""
     ensure_world_readable_dir(path.parent, stop_at=stop_at)
     tmp = path.with_name(f".strmtmp.{uuid.uuid4().hex[:12]}")
@@ -117,7 +127,23 @@ def _atomic_write_text(path: Path, text: str, *, stop_at: Path | None = None) ->
             raise
         with fh:
             fh.write(text)
-        os.replace(tmp, path)
+        if safe_rel is None or stop_at is None:
+            os.replace(tmp, path)
+            return True
+        # 只在最终替换时与同一路径的增量操作互斥，慢速临时文件写入不阻塞即时删除。
+        with rebuild_journal.path_lock(safe_rel):
+            if rebuild_journal.touched(stop_at, safe_rel):
+                tmp.unlink(missing_ok=True)
+                return False
+            if expected_identity is not ...:
+                try:
+                    current = _identity(os.lstat(path))
+                except FileNotFoundError:
+                    current = None
+                if current != expected_identity:
+                    raise FileExistsError("STRM ownership changed while writing")
+            os.replace(tmp, path)
+            return True
     except BaseException:
         try:
             if tmp.exists() or tmp.is_symlink():
@@ -144,9 +170,17 @@ class _StrmAccountPlan:
     drive_type: str
     scan_base_paths: list[str]
     output_subdir: str
+    preserve_scan_root: bool
     account_dir: str
     drive_route: str | None
     sources: list[Any]
+
+
+def scope_scan_output(subdir: str, scan_base: str, relative: str, preserve: bool) -> str:
+    """Apply the scan leaf only to local output, leaving the playback URL untouched."""
+    if preserve and (leaf := PurePosixPath(scan_base).name):
+        subdir = str(PurePosixPath(subdir) / _facade()._sanitize_path_segment(leaf))
+    return _facade()._join_relative_output(subdir, relative) if subdir else relative
 
 
 def _snapshot_account_plans(
@@ -169,6 +203,7 @@ def _snapshot_account_plans(
                 drive_type=drive_type,
                 scan_base_paths=strm.extract_account_media_base_paths(account),
                 output_subdir=strm.extract_dl302_strm_output_subdir(account),
+                preserve_scan_root=extract_strm_preserve_scan_root(account),
                 account_dir=strm._sanitize_path_segment(name.strip() or f"account-{int(account.id)}"),
                 drive_route=strm._drive_route_for(drive_type, dl2_drives=dl2_drives) if mode == "independent" else None,
                 sources=strm.list_account_strm_sources(config, account, include_staging=include_staging),
@@ -213,7 +248,10 @@ def iter_strm_entries(
     since: datetime | None = None,
     include_staging: bool = False,
     stats_out: dict[str, Any] | None = None,
-) -> Iterator[tuple[str, str]]:
+    with_owner: bool = False,
+    with_source_path: bool = False,
+    partial: bool = False,
+) -> Iterator[tuple[str, str] | tuple[str, str, int] | tuple[str, str, int, str]]:
     """流式生成 `(output_key, strm_url)`，不将完整树常驻内存。
 
     完整复刻 `build_auto_strm_tree` 与 `build_independent_strm_tree` 的全部业务契约：
@@ -226,14 +264,18 @@ def iter_strm_entries(
     layout = str(config.get("strm_layout") or "account").strip().lower()
     if layout not in {"account", "flat"}:
         layout = "account"
-    dl2_drives = config.get("dl2_strm_drives")
     cas_root_dir = str(config.get("cas_root_dir") or "").strip()
-    url_token = str(config.get("dl2_url_token") or "").strip()
-    embed_fid_anchor = bool(config.get("strm_embed_fid_anchor", True))
 
     plans = _snapshot_account_plans(accounts, config, mode=eff_mode, include_staging=include_staging)
-    # 仅在跨账号可能产生同名输出键（auto 模式或 independent+flat 布局）时维护紧凑 16B 哈希去重集
+    from app.services.dl302_strm_parts.ownership import render
+    from app.services.dl302_strm_parts import shared_stream
+    config = dict(config, strm_prefix_url=prefix_url)
     need_global_dedup = (eff_mode == "auto") or (layout == "flat")
+    resolver = None
+    if need_global_dedup:
+        plans = shared_stream.shared_plans(plans, accounts, eff_mode, config)
+        if with_owner and (partial or since is not None):
+            resolver = shared_stream.partial_owner(db, config, accounts, eff_mode)
     seen_global_digests: set[bytes] | None = set() if need_global_dedup else None
 
     skipped_accounts = 0
@@ -312,7 +354,7 @@ def iter_strm_entries(
                 raw_size: int,
                 *,
                 is_cas: bool,
-            ) -> tuple[str, str] | None:
+            ) -> tuple[str, str] | tuple[str, str, int] | tuple[str, str, int, str] | None:
                 nonlocal acc_cached_count, collisions, acc_generated, candidate_count
                 if acc_seen_digests is not None:
                     fp_dig = _digest8(full_path)
@@ -323,59 +365,26 @@ def iter_strm_entries(
                     acc_cached_count += 1
 
                 strm_rel = strm._media_path_to_strm_relative_path(output_relative_path)
-                scoped_rel = strm._join_relative_output(plan.output_subdir, strm_rel) if plan.output_subdir else strm_rel
+                scoped_rel = scope_scan_output(plan.output_subdir, source.scan_base_path, strm_rel, plan.preserve_scan_root)
 
-                if eff_mode == "auto":
-                    output_key = scoped_rel
-                    if seen_global_digests is not None:
-                        k_dig = _digest16(output_key)
-                        if k_dig in seen_global_digests:
-                            return None
-                        seen_global_digests.add(k_dig)
-                    url_path = full_path if source.use_full_path_for_url else relative_path
-                    strm_url = strm._append_dl2_url_token(strm.render_auto_strm_url(prefix_url, url_path), url_token)
-                else:
-                    if layout == "flat":
-                        output_key = scoped_rel
-                        if seen_global_digests is not None:
-                            k_dig = _digest16(output_key)
-                            if k_dig in seen_global_digests:
-                                collisions += 1
-                                logger.debug(
-                                    "STRM flat 布局去重跳过低优先级重复项: account=%s drive=%s path=%s",
-                                    plan.name,
-                                    plan.drive_type,
-                                    scoped_rel,
-                                )
-                                return None
-                            seen_global_digests.add(k_dig)
-                    else:
-                        output_key = strm._join_relative_output(plan.account_dir, scoped_rel)
-                    url_path = full_path if source.use_full_path_for_url else relative_path
-                    strm_url = strm._append_dl2_url_token(
-                        strm.render_account_strm_url(
-                            prefix_url,
-                            plan.drive_type,
-                            plan.name,
-                            url_path,
-                            dl2_drives=dl2_drives,
-                        ),
-                        url_token,
-                    )
-                    if embed_fid_anchor and not is_cas:
-                        strm_url = strm._append_strm_anchor_params(
-                            strm_url,
-                            drive_type=plan.drive_type,
-                            fid=raw_fid,
-                            pick_code=raw_pick_code,
-                            account_id=plan.account_id,
-                            file_size=int(raw_size or 0),
-                            url_token=url_token,
-                        )
-
+                output_key = scoped_rel if need_global_dedup else strm._join_relative_output(plan.account_dir, scoped_rel)
+                if seen_global_digests is not None:
+                    digest = _digest16(output_key)
+                    if digest in seen_global_digests:
+                        collisions += int(eff_mode == "independent")
+                        return None
+                    seen_global_digests.add(digest)
+                url_path = full_path if source.use_full_path_for_url else relative_path
+                strm_url = render(config, eff_mode, plan, url_path, raw_fid, raw_pick_code, raw_size, is_cas)
                 acc_generated += 1
                 candidate_count += 1
-                return output_key, strm_url
+                if resolver:
+                    safe = "/".join(strm._safe_strm_path_parts(PurePosixPath(output_key.lstrip("/")).parts))
+                    if winner := resolver.winner(safe):
+                        return (output_key, winner.url, winner.aid, winner.path) if with_source_path else (output_key, winner.url, winner.aid)
+                if with_source_path:
+                    return output_key, strm_url, plan.account_id, full_path
+                return (output_key, strm_url, plan.account_id) if with_owner else (output_key, strm_url)
 
             cas_pending: list[tuple[str, str, str, str | None, str | None, int]] = []
 
@@ -419,13 +428,7 @@ def iter_strm_entries(
                 if cas_pending:
                     yield from _flush_cas_pending()
                 emitted = _emit_source_item(
-                    full_path,
-                    relative_path,
-                    output_relative_path,
-                    raw_fid,
-                    raw_pick_code,
-                    raw_size,
-                    is_cas=False,
+                    full_path, relative_path, output_relative_path, raw_fid, raw_pick_code, raw_size, is_cas=False,
                 )
                 if emitted is not None:
                     yield emitted
@@ -453,6 +456,8 @@ def iter_strm_entries(
             empty_cache_accounts.append(entry)
 
     if stats_out is not None:
+        if need_global_dedup:
+            breakdown, empty_cache_accounts = shared_stream.merged_stats(breakdown, empty_cache_accounts)
         stats_out["account_breakdown"] = breakdown
         stats_out["empty_cache_accounts"] = empty_cache_accounts
         stats_out["skipped_unmanaged_cas_count"] = skipped_unmanaged_cas
@@ -467,7 +472,7 @@ def collect_strm_safe_keys(
     config: dict[str, Any],
     *,
     mode: str = "independent",
-    include_staging: bool = False,
+    include_staging: bool = False, check_count=None,
 ) -> set[str]:
     """仅流式收集输出相对路径集合（跳过 URL 编码与 HMAC 签名），供按账号子集保护孤儿时使用。"""
     strm = _facade()
@@ -489,7 +494,7 @@ def collect_strm_safe_keys(
 
             def _record_safe_key(output_rel: str) -> None:
                 strm_rel = strm._media_path_to_strm_relative_path(output_rel)
-                scoped_rel = strm._join_relative_output(plan.output_subdir, strm_rel) if plan.output_subdir else strm_rel
+                scoped_rel = scope_scan_output(plan.output_subdir, source.scan_base_path, strm_rel, plan.preserve_scan_root)
                 if eff_mode == "independent" and layout != "flat":
                     output_key = strm._join_relative_output(plan.account_dir, scoped_rel)
                 else:
@@ -502,6 +507,8 @@ def collect_strm_safe_keys(
                     return
                 safe_parts = strm._safe_strm_path_parts(clean_parts)
                 keys.add("/".join(safe_parts))
+                if check_count:
+                    check_count(len(keys))
 
             def _flush_safe_cas_pending() -> None:
                 if not cas_pending:
@@ -548,7 +555,8 @@ def collect_strm_safe_keys(
 class _SafeDirCache:
     """线程安全的父目录解析与创建缓存：先校验 `Path.resolve()` + `is_path_within()` 再 `mkdir`。"""
 
-    def __init__(self, root_resolved: Path) -> None:
+    def __init__(self, root_resolved: Path, prefix_url: str = "") -> None:
+        self.prefix_url = prefix_url
         self.root = root_resolved
         self._lock = threading.Lock()
         self._verified: dict[str, Path] = {"": root_resolved}
@@ -625,7 +633,79 @@ class _ItemOutcome:
     parent_rel: str
     desired: str
     desired_hash: str
-    status: str  # "unchanged" | "added" | "updated" | "skip_unsafe" | "os_error"
+    status: str  # unchanged, added, updated, conflict, skip_unsafe or os_error
+
+
+# The paged DB writer only returns a 50-path preview. Collect actual unlinks in its
+# synchronous prune phase, scoped to this invocation (including nested rebuilds).
+_db_removals: ContextVar[list[str] | None] = ContextVar("strm_db_removals", default=None)
+
+
+def _write_db_with_removals(*, root: Path, **kwargs: Any) -> dict[str, Any]:
+    from app.services.dl302_strm_parts.seen_index import write_strm_files_db_streaming
+
+    removed: list[str] = []
+    token = _db_removals.set(removed)
+    try:
+        stats = write_strm_files_db_streaming(root=root, **kwargs)
+    finally:
+        _db_removals.reset(token)
+    _, added = rebuild_journal.snapshot(root)
+    stats["removed_strm_paths"] = [p for p in removed if p not in added] if added else removed
+    return stats
+
+
+def prune_if_current(root: Path, safe_rel: str, *, index=None, cancel_event=None):
+    from app.services.dl302_strm_parts.orphan_cleanup import delete_managed
+
+    with rebuild_journal.path_lock(safe_rel):
+        if (cancel_event is not None and cancel_event.is_set()) or rebuild_journal.touched(root, safe_rel):
+            return "protected_skip", 0
+        result = delete_managed(root, safe_rel, index)
+        removed = _db_removals.get()
+        if result[0] == "deleted" and removed is not None:
+            removed.append(safe_rel)
+        return result
+
+
+def _backup_legacy_manifest(manifest_path):
+    if manifest_path.exists():
+        try:
+            ts = datetime.now().strftime("%Y%m%d%H%M%S")
+            backup = manifest_path.with_name(f"{manifest_path.name}.bak-{ts}")
+            backup.write_text(manifest_path.read_text(encoding="utf-8"), encoding="utf-8")  # media-fs-perm: allowed-private-data
+        except OSError:
+            logger.warning("清理孤儿前备份 manifest 失败", exc_info=True)
+
+
+def _prune_legacy_files(root, candidates, protected, removed_dirs, pruned_paths, *, cancel_event):
+    from itertools import groupby
+    from app.services.dl302_strm_parts.orphan_cleanup import DirectoryIndex, clean_parents
+
+    parents = set()
+    removed = sidecars = failed = skipped = 0
+    processed = 0
+    for parent, paths in groupby(sorted(candidates, key=posixpath.dirname), key=posixpath.dirname):
+        index = DirectoryIndex()
+        for rel in paths:
+            if cancel_event is not None and cancel_event.is_set():
+                return removed, sidecars, skipped + len(candidates) - processed, failed, True
+            status, count = prune_if_current(root, rel, index=index, cancel_event=cancel_event)
+            processed += 1
+            if status in ("protected_skip", "delete_failed"):
+                protected.add(rel)
+                skipped += 1
+                failed += int(status == "delete_failed")
+            elif status == "deleted":
+                removed += 1
+                sidecars += count
+                pruned_paths.append(rel)
+                removed_dirs.add(parent.strip("/") or ".")
+        parents.add(index.parent)
+    cancelled = cancel_event is not None and cancel_event.is_set()
+    if not cancelled:
+        clean_parents(parents, root)
+    return removed, sidecars, skipped, failed, cancelled
 
 
 def _execute_write_microbatch(
@@ -638,46 +718,9 @@ def _execute_write_microbatch(
     """在工作线程（或内联主线程）上执行一批路径互不重叠的 `.strm` 差量校验与写入。"""
     outcomes: list[_ItemOutcome] = []
     for item in items:
-        parent_rel = "/".join(item.parent_parts)
-        # v3.3.0 WP-4: prev_hash is None 且非 dry_run 时省去第 1 次前置 lstat，保留单次安全 lstat + .strmtmp 原子写
-        if item.prev_hash is None and not dry_run:
-            try:
-                ensured_parent = dir_cache.resolve_parent(item.parent_parts, ensure_exists=True)
-                if ensured_parent is None:
-                    outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "skip_unsafe"))
-                    continue
-                final_target = ensured_parent / item.filename
-                st_after = None
-                try:
-                    st_after = os.lstat(final_target)
-                except FileNotFoundError:
-                    st_after = None
-                if st_after is not None:
-                    if stat.S_ISLNK(st_after.st_mode):
-                        logger.warning("跳过符号链接 STRM 目标路径：%s", item.safe_rel[:180])
-                        outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "skip_unsafe"))
-                        continue
-                    if not stat.S_ISREG(st_after.st_mode):
-                        logger.warning("目标 STRM 路径非普通文件已跳过 path=%s", item.safe_rel[:180])
-                        outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "os_error"))
-                        continue
-                    try:
-                        if final_target.read_text(encoding="utf-8", errors="replace") == item.desired:
-                            if os.name != "nt" and (st_after.st_mode & 0o004) == 0:
-                                ensure_world_readable_file(final_target)
-                            outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "unchanged"))
-                            continue
-                    except OSError as read_exc:
-                        logger.debug("读取存量 STRM 文件失败将尝试覆写 path=%s err=%s", item.safe_rel[:180], read_exc)
-                _atomic_write_text(final_target, item.desired, stop_at=dir_cache.root)
-                outcomes.append(
-                    _ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "updated" if st_after is not None else "added")
-                )
-            except OSError as write_exc:
-                logger.warning("写入单个 STRM 文件失败已跳过（不影响整轮重建）path=%s err=%s", item.safe_rel[:180], write_exc)
-                outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "os_error"))
+        if rebuild_journal.touched(root, item.safe_rel):
             continue
-
+        parent_rel = "/".join(item.parent_parts)
         try:
             parent_dir = dir_cache.resolve_parent(item.parent_parts, ensure_exists=False)
         except OSError as exc:
@@ -723,10 +766,20 @@ def _execute_write_microbatch(
         existing_text: str | None = None
         if exists_regular:
             try:
+                if st.st_size > 65536:
+                    raise OSError("existing STRM exceeds ownership check limit")
                 existing_text = target.read_text(encoding="utf-8", errors="replace")
             except OSError as read_exc:
-                logger.debug("读取存量 STRM 文件失败将尝试覆写 path=%s err=%s", item.safe_rel[:180], read_exc)
-                existing_text = None
+                logger.warning("STRM 读取失败，保留原文件 path=%s err=%s", item.safe_rel[:180], read_exc)
+                status = "conflict" if item.prev_hash is None else "os_error"
+                outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, status))
+                continue
+            unchanged = item.prev_hash is not None and _facade()._hash_strm_url(existing_text) == item.prev_hash
+            if not unchanged and not _facade().is_cloudautostrm_owned_strm_url(
+                    existing_text, prefix_url=getattr(dir_cache, "prefix_url", "")):
+                logger.warning("STRM 所有权冲突，保留原文件 path=%s", item.safe_rel[:180])
+                outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "conflict"))
+                continue
 
         if existing_text is not None and existing_text == item.desired:
             if os.name != "nt" and not dry_run and (mode_bits & 0o004) == 0:
@@ -742,23 +795,15 @@ def _execute_write_microbatch(
                     outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "skip_unsafe"))
                     continue
                 final_target = ensured_parent / item.filename
-                st_after = None
-                try:
-                    st_after = os.lstat(final_target)
-                except FileNotFoundError:
-                    st_after = None
-                if st_after is not None and stat.S_ISLNK(st_after.st_mode):
-                    logger.warning("写盘前二次复查拦截符号链接 STRM 路径：%s", item.safe_rel[:180])
-                    outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "skip_unsafe"))
+                expected = _identity(st) if exists_regular else None
+                if not _atomic_write_text(final_target, item.desired, stop_at=root, safe_rel=item.safe_rel,
+                                          expected_identity=expected):
                     continue
-                # M-15: 临时文件 + os.replace 原子落盘，既防写盘撕裂，又天然不跟随目标符号链接
-                _atomic_write_text(final_target, item.desired, stop_at=dir_cache.root)
+            except FileExistsError:
+                outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "conflict"))
+                continue
             except OSError as write_exc:
-                logger.warning(
-                    "写入单个 STRM 文件失败已跳过（不影响整轮重建）path=%s err=%s",
-                    item.safe_rel[:180],
-                    write_exc,
-                )
+                logger.warning("写入单个 STRM 文件失败已跳过 path=%s err=%s", item.safe_rel[:180], write_exc)
                 outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "os_error"))
                 continue
 
@@ -800,6 +845,20 @@ def _normalize_work_item(
     )
 
 
+def _guard_prune(root, eff_prune, has_valid_manifest, current_hashes, previous_files):
+    # Phase B: 孤儿检测与安全清理（STAGING-B1 & STAGING-B2 写盘引擎纵深防误删不变量）
+    writer_prune_downgraded_reason: str | None = None
+    if eff_prune and not has_valid_manifest:
+        eff_prune = False
+        writer_prune_downgraded_reason = "first_sync_no_manifest"
+        logger.warning("STRM 写盘纵深守卫触发：首次运行尚无有效历史 manifest（generated=%d），已禁用孤儿清理 root=%s", len(current_hashes), root)
+    elif eff_prune and len(current_hashes) == 0 and len(previous_files) == 0:
+        eff_prune = False
+        writer_prune_downgraded_reason = "empty_output_no_previous_manifest"
+        logger.warning("STRM 写盘纵深守卫触发：本轮生成 0 条且历史 manifest 为空，已禁用孤儿清理 root=%s", root)
+    return eff_prune, writer_prune_downgraded_reason
+
+
 def write_strm_files_streaming(
     *,
     root_dir: str,
@@ -833,14 +892,12 @@ def write_strm_files_streaming(
     hashes_path = root / f"{strm._HASHES_PREFIX}{norm_mode}.json"
     eff_workers = resolve_strm_write_workers(max_workers)
     eff_chunk_size = max(64, min(10000, int(chunk_size or _DEFAULT_WRITE_CHUNK_SIZE)))
-
     from app.services.dl302_strm_parts import manifest_store as mstore, seen_index as sidx
-
     use_db_stream, db_has_valid, prev_db_count = sidx.probe_db_manifest_streaming(
         root=root, norm_mode=norm_mode, manifest_path=manifest_path
     )
     if use_db_stream:
-        return sidx.write_strm_files_db_streaming(
+        return _write_db_with_removals(
             root=root, norm_mode=norm_mode, entries=entries, has_valid_manifest=db_has_valid,
             prev_db_count=prev_db_count, prune_orphans=prune_orphans, merge_manifest=merge_manifest,
             dry_run=dry_run, protected_keys=protected_keys, prune_predicate=prune_predicate,
@@ -849,33 +906,30 @@ def write_strm_files_streaming(
             eff_workers=eff_workers, eff_chunk_size=eff_chunk_size, streaming_mode=streaming_mode,
             scan_disk_orphans=scan_disk_orphans, started_mono=started_mono,
         )
-
     has_valid_manifest, previous_files, previous_hashes = mstore.load_manifest_for_writer(
-        root=root, norm_mode=norm_mode, manifest_path=manifest_path, hashes_path=hashes_path
-    )
-    dir_cache = _SafeDirCache(root)
+        root=root, norm_mode=norm_mode, manifest_path=manifest_path, hashes_path=hashes_path)
+    if not has_valid_manifest:
+        previous_files, previous_hashes = set(), {}
+    dir_cache = _SafeDirCache(root, prefix_url)
 
+    owners, owner_paths = {}, {}
     current_hashes: dict[str, str] = {}
     generated_dirs: set[str] = set()
-    changed_dirs: set[str] = set()
-    removed_dirs: set[str] = set()
+    changed_dirs, removed_dirs = set(), set()
     changed_urls: list[str] = []
     changed_strm_paths: list[str] = []
     all_urls: list[str] = []
 
-    added_files = 0
-    updated_files = 0
-    unchanged_files = 0
-    skipped_os_errors = 0
-    processed_items = 0
-    chunks_processed = 0
+    failed_keys = set()
+    added_files = updated_files = unchanged_files = skipped_os_errors = conflicts = 0
+    processed_items = chunks_processed = 0
     cancelled = False
     last_rel_seen = ""
 
     pool: ThreadPoolExecutor | None = None
     try:
         def _flush_chunk(batch_map: dict[str, _WriteWorkItem]) -> None:
-            nonlocal added_files, updated_files, unchanged_files, skipped_os_errors
+            nonlocal added_files, updated_files, unchanged_files, skipped_os_errors, conflicts
             nonlocal processed_items, chunks_processed, last_rel_seen, pool
             if not batch_map:
                 return
@@ -909,11 +963,19 @@ def write_strm_files_streaming(
                 )
 
             for out in chunk_outcomes:
+                if rebuild_journal.touched(root, out.safe_rel):
+                    continue
                 processed_items += 1
                 last_rel_seen = out.safe_rel
                 if out.status == "skip_unsafe":
                     continue
+                if out.status == "conflict":
+                    owners.pop(out.safe_rel, None)
+                    conflicts += 1
+                    continue
                 if out.status == "os_error":
+                    failed_keys.add(out.safe_rel)
+                    owners.pop(out.safe_rel, None)
                     skipped_os_errors += 1
                     continue
                 current_hashes[out.safe_rel] = out.desired_hash
@@ -951,7 +1013,7 @@ def write_strm_files_streaming(
                     logger.debug("strm write progress_cb error: %s", cb_exc)
 
         pending_chunk: dict[str, _WriteWorkItem] = {}
-        for raw_rel, raw_url in entries:
+        for raw_rel, raw_url, *owner in entries:
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
                 break
@@ -961,6 +1023,10 @@ def write_strm_files_streaming(
             # 同批内按 safe_rel 去重（保留首次/最新一致），彻底杜绝多线程并发写同一目标路径
             if work_item.safe_rel in current_hashes or work_item.safe_rel in pending_chunk:
                 continue
+            if owner:
+                from app.services.storage_mutation_cache import playback_path
+                owners[work_item.safe_rel] = owner[0]
+                owner_paths[work_item.safe_rel] = owner[1] if len(owner) > 1 else playback_path(raw_url)
             pending_chunk[work_item.safe_rel] = work_item
             if len(pending_chunk) >= eff_chunk_size:
                 _flush_chunk(pending_chunk)
@@ -980,23 +1046,22 @@ def write_strm_files_streaming(
     eff_prune = bool(prune_orphans)
     eff_merge = bool(merge_manifest)
     eff_predicate = prune_predicate
-    if cancelled:
+    cancelled = cancelled or (cancel_event is not None and cancel_event.is_set())
+    if not cancelled and not skipped_os_errors and not conflicts and callable(post_stream_safety_cb):
+        safe, eff_predicate = post_stream_safety_cb()
+        eff_prune = eff_prune and bool(safe)
+    cancelled = cancelled or (cancel_event is not None and cancel_event.is_set())
+    if cancelled or skipped_os_errors or conflicts:
         eff_prune = False
         eff_merge = True
-    elif callable(post_stream_safety_cb):
-        eff_prune, eff_predicate = post_stream_safety_cb()
-        eff_prune = bool(eff_prune)
 
-    # Phase B: 孤儿检测与安全清理（STAGING-B1 & STAGING-B2 写盘引擎纵深防误删不变量）
-    writer_prune_downgraded_reason: str | None = None
-    if eff_prune and not has_valid_manifest:
-        eff_prune = False
-        writer_prune_downgraded_reason = "first_sync_no_manifest"
-        logger.warning("STRM 写盘纵深守卫触发：首次运行尚无有效历史 manifest（generated=%d），已禁用孤儿清理 root=%s", len(current_hashes), root)
-    elif eff_prune and len(current_hashes) == 0 and len(previous_files) == 0:
-        eff_prune = False
-        writer_prune_downgraded_reason = "empty_output_no_previous_manifest"
-        logger.warning("STRM 写盘纵深守卫触发：本轮生成 0 条且历史 manifest 为空，已禁用孤儿清理 root=%s", root)
+    from .prune_safety import cliff
+    eff_prune, writer_prune_downgraded_reason = _guard_prune(
+        root, eff_prune and not eff_merge, has_valid_manifest, current_hashes, previous_files)
+    if eff_prune and callable(post_stream_safety_cb) and cliff(len(previous_files), len(current_hashes)):
+        eff_prune, writer_prune_downgraded_reason = False, "output_cliff"
+    if skipped_os_errors or conflicts:
+        writer_prune_downgraded_reason = "ownership_conflict" if conflicts else "write_failed"
     disk_strm_files: set[str] = set()
     disk_orphan_scan_skipped = False
     if eff_prune and not eff_merge and root.exists():
@@ -1005,15 +1070,20 @@ def write_strm_files_streaming(
         else:
             disk_strm_files = strm._iter_disk_strm_rel_paths(root)
 
-    protected_set = set(protected_keys or ())
+    protected_set = set(protected_keys or ()) | failed_keys
+    from app.services.dl302_strm_parts.manifest_paths import protected_orphans
+    if eff_prune:
+        protected_set.update(protected_orphans(root, norm_mode, previous_files | disk_strm_files))
     current_keys_view = current_hashes.keys()
     raw_orphans = sorted((previous_files | disk_strm_files) - current_keys_view - protected_set)
     orphan_candidates: list[str] = []
     protected_skipped = 0
     skipped_unmanaged_external = 0
-    for rel_candidate in raw_orphans:
-        # STAGING-B2 规则 2：未纳入历史 manifest 的磁盘 .strm 必须读取首行并校验本系统 /dl2/ 归属，
-        # 外部第三方（OpenList/CD2/CMS/外部 HTTP/本地挂载）生成的 .strm 一律保护跳过、绝不误删。
+    for offset, rel_candidate in enumerate(raw_orphans):
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            protected_skipped += len(raw_orphans) - offset
+            break
         if rel_candidate not in previous_files:
             if not strm._is_owned_unmanaged_strm_file(root, rel_candidate, prefix_url=prefix_url):
                 skipped_unmanaged_external += 1
@@ -1030,31 +1100,27 @@ def write_strm_files_streaming(
     removed_files = 0
     removed_sidecars = 0
     pruned_paths: list[str] = []
+    cancelled = cancelled or (cancel_event is not None and cancel_event.is_set())
+    if cancelled:
+        eff_prune = False
     if eff_prune and orphan_candidates:
-        if not dry_run and manifest_path.exists():
-            try:
-                ts = datetime.now().strftime("%Y%m%d%H%M%S")
-                (root / f"{manifest_path.name}.bak-{ts}").write_text(manifest_path.read_text(encoding="utf-8"), encoding="utf-8")
-            except OSError:
-                logger.warning("清理孤儿前备份 manifest 失败", exc_info=True)
-        for relative_strm_path in orphan_candidates:
-            if dry_run:
-                removed_files += 1
-                pruned_paths.append(relative_strm_path)
-            else:
-                del_ok, sidecar_cnt = strm._delete_managed_file_with_stats(root, relative_strm_path)
-                if del_ok:
-                    removed_files += 1
-                    removed_sidecars += sidecar_cnt
-                    pruned_paths.append(relative_strm_path)
-                    removed_dirs.add(posixpath.dirname(str(relative_strm_path or "").replace("\\", "/")).strip("/") or ".")
+        if dry_run:
+            removed_files = len(orphan_candidates)
+            pruned_paths.extend(orphan_candidates)
+        else:
+            _backup_legacy_manifest(manifest_path)
+            removed_files, removed_sidecars, skipped, failed, cancelled = _prune_legacy_files(
+                root, orphan_candidates, protected_set, removed_dirs, pruned_paths, cancel_event=cancel_event,
+            )
+            protected_skipped += skipped
+            skipped_os_errors += failed
 
     # Phase C: 合并最终 Manifest & Hashes 并原子落盘
     if eff_merge or not eff_prune:
         final_hashes = previous_hashes
         final_hashes.update(current_hashes)
         final_manifest_keys = previous_files | current_keys_view
-    elif protected_set or callable(eff_predicate):
+    elif cancelled or protected_set or callable(eff_predicate):
         pruned_set = set(pruned_paths)
         final_hashes = {k: v for k, v in previous_hashes.items() if k not in pruned_set}
         final_hashes.update(current_hashes)
@@ -1063,12 +1129,20 @@ def write_strm_files_streaming(
         final_hashes = current_hashes
         final_manifest_keys = set(current_keys_view)
 
+    # 旧 JSON 快照可能早于增量写入，保留本轮最新结果并避免整表替换。
+    deleted, added = rebuild_journal.snapshot(root)
+    final_manifest_keys.difference_update(deleted)
+    final_manifest_keys.update(added)
+    for rel in deleted:
+        final_hashes.pop(rel, None)
+    final_hashes.update(added)
+    pruned_paths = [rel for rel in pruned_paths if rel not in added]
     final_manifest = sorted(final_manifest_keys)
     if not dry_run and (bool(final_manifest) or has_valid_manifest):
         mstore.persist_full_write_manifest(
             root=root, norm_mode=norm_mode, manifest_path=manifest_path, hashes_path=hashes_path,
-            final_manifest=final_manifest, final_hashes=final_hashes, pruned_paths=pruned_paths,
-            replace_all=bool(eff_prune and not eff_merge and not protected_set and not callable(eff_predicate)),
+            final_manifest=final_manifest, final_hashes=final_hashes, pruned_paths=pruned_paths, owners=owners, owner_paths=owner_paths,
+            replace_all=bool(eff_prune and not cancelled and not eff_merge and not protected_set and not callable(eff_predicate) and not added),
         )
 
     elapsed_sec = max(0.0001, time.monotonic() - started_mono)
@@ -1081,10 +1155,10 @@ def write_strm_files_streaming(
     return {
         "generated_files": len(final_manifest), "generated_dirs": len(generated_dirs),
         "added_files": added_files, "updated_files": updated_files,
-        "removed_files": removed_files, "removed_sidecars": removed_sidecars,
+        "removed_files": removed_files, "removed_sidecars": removed_sidecars, "removed_strm_paths": [] if dry_run else pruned_paths,
         "unchanged_files": unchanged_files, "skipped_os_errors": skipped_os_errors,
         "skipped_orphans": (0 if eff_prune else len(orphan_candidates)) + protected_skipped,
-        "skipped_unmanaged_external": skipped_unmanaged_external,
+        "skipped_unmanaged_external": skipped_unmanaged_external + conflicts, "conflicts": conflicts,
         "prune_downgraded_reason": writer_prune_downgraded_reason, "pruned_paths": pruned_paths[:50],
         "changed_urls": changed_urls, "changed_strm_paths": changed_strm_paths, "all_urls": all_urls,
         "changed_dirs": sorted(changed_dirs), "removed_dirs": sorted(removed_dirs),

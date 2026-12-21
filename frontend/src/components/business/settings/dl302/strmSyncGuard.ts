@@ -1,3 +1,16 @@
+import type { StrmPreviewAccountCacheItem } from '@/api/dl302'
+
+export function isUnscannedStrmAccount(
+  acc: Pick<StrmPreviewAccountCacheItem, 'status' | 'supports_302' | 'scan_base_paths'>,
+): boolean {
+  return (
+    acc.status === 'empty_cache' &&
+    acc.supports_302 !== false &&
+    Array.isArray(acc.scan_base_paths) &&
+    acc.scan_base_paths.length > 0
+  )
+}
+
 export interface StrmPreSyncGuardInput {
   rootDir: string
   prefixUrl: string

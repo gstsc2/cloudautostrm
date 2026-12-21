@@ -26,15 +26,65 @@ from app.models.drive_account import DriveAccount
 
 logger = logging.getLogger(__name__)
 
+CORRUPTED_ACCOUNT_ROLE = "corrupted_role"
+
 ACCOUNT_ROLE_CONFIG_KEYS: tuple[str, ...] = (
     "account_role",
     "master_account_id",
+    "master_account_ids",
     "master_playback_policy",
     "offload_mode",
     "replica_cache_dir",
     "replica_quota_gb",
     "storage_space",
 )
+
+
+def normalize_master_account_ids(raw_ids: Any = None, raw_single: Any = None) -> list[int]:
+    """合并并去重规范化播放子号绑定的同盘主号 ID 列表（100% 兼容旧单值 master_account_id）。"""
+    out: list[int] = []
+    seen: set[int] = set()
+
+    def _add(val: Any) -> None:
+        if val in (None, "", 0, "0") or isinstance(val, bool):
+            return
+        if isinstance(val, int):
+            iv = val
+        else:
+            s = str(val).strip()
+            if not s.isdigit():
+                return
+            iv = int(s)
+        if iv > 0 and iv not in seen:
+            seen.add(iv)
+            out.append(iv)
+
+    if isinstance(raw_ids, (list, tuple, set)):
+        for item in raw_ids:
+            _add(item)
+    elif isinstance(raw_ids, str) and raw_ids.strip():
+        for part in raw_ids.split(","):
+            _add(part.strip())
+    _add(raw_single)
+    return out
+
+
+def sub_player_binds_master(acc_or_fields: Any, master_id: int) -> bool:
+    """判断某个子号配置字典或 AccountPlayMeta 是否绑定了指定主号 ID（兼容单主号与共享多主号）。"""
+    mid = int(master_id or 0)
+    if mid <= 0 or acc_or_fields is None:
+        return False
+    if isinstance(acc_or_fields, dict):
+        mids = normalize_master_account_ids(
+            acc_or_fields.get("master_account_ids"),
+            acc_or_fields.get("master_account_id"),
+        )
+        return mid in mids
+    mids = normalize_master_account_ids(
+        getattr(acc_or_fields, "master_account_ids", None),
+        getattr(acc_or_fields, "master_account_id", None),
+    )
+    return mid in mids
 
 
 def _normalize_posix_dir_strict(raw: Any, *, field_label: str) -> str:
@@ -66,27 +116,24 @@ def _paths_overlap(path_a: str, path_b: str) -> bool:
 
 
 def extract_account_role_fields(raw_config: dict[str, Any] | None) -> dict[str, Any]:
-    """从解密后的账号配置字典中安全提取 v3.1.0 主/子号角色与分流字段。"""
+    """从解密后的账号配置字典中安全提取 v3.1.0 主/子号角色与分流字段（未知非空角色按 fail-closed 拦截）。"""
     cfg = raw_config if isinstance(raw_config, dict) else {}
-    role = str(cfg.get("account_role") or "standalone").strip().lower()
-    if role not in DRIVE_ACCOUNT_ROLES:
-        role = "standalone"
+    role = get_account_role(cfg)
 
-    raw_mid = cfg.get("master_account_id")
-    master_account_id: int | None = None
-    if role == "sub_player" and raw_mid not in (None, "", 0, "0"):
-        try:
-            mid = int(raw_mid)
-            if mid > 0:
-                master_account_id = mid
-        except (TypeError, ValueError):
-            master_account_id = None
+    master_account_ids: list[int] = (
+        normalize_master_account_ids(cfg.get("master_account_ids"), cfg.get("master_account_id"))
+        if role == "sub_player"
+        else []
+    )
+    master_account_id: int | None = master_account_ids[0] if master_account_ids else None
 
-    policy = str(cfg.get("master_playback_policy") or "master_fallback_only").strip().lower()
-    if policy not in MASTER_PLAYBACK_POLICIES:
-        policy = "master_fallback_only"
+    raw_policy = str(cfg.get("master_playback_policy") or "").strip().lower()
+    explicit_policy = raw_policy if raw_policy in MASTER_PLAYBACK_POLICIES else ""
+    policy = explicit_policy or "master_fallback_only"
 
     offload_mode = str(cfg.get("offload_mode") or "auto").strip().lower()
+    if offload_mode == "mirror_only":
+        offload_mode = "existing_only"
     if offload_mode not in OFFLOAD_MODES:
         offload_mode = "auto"
 
@@ -116,7 +163,9 @@ def extract_account_role_fields(raw_config: dict[str, Any] | None) -> dict[str, 
     return {
         "account_role": role,
         "master_account_id": master_account_id,
+        "master_account_ids": master_account_ids,
         "master_playback_policy": policy,
+        "master_playback_policy_explicit": explicit_policy,
         "offload_mode": offload_mode,
         "replica_cache_dir": cache_dir,
         "replica_quota_gb": replica_quota_gb,
@@ -125,28 +174,67 @@ def extract_account_role_fields(raw_config: dict[str, Any] | None) -> dict[str, 
 
 
 def is_non_ingest_role(role: str | None) -> bool:
-    """判断账号角色是否禁止参与追剧选号与 STRM 生成（播放子号 / 纯秒传灾备盘）。"""
-    return str(role or "standalone").strip().lower() in NON_INGEST_DRIVE_ROLES
+    """判断账号角色是否禁止参与追剧选号与 STRM 生成（播放子号 / 纯秒传灾备盘 / 损坏或未知角色 fail-closed）。"""
+    if role is None:
+        return False
+    norm = str(role).strip().lower()
+    if not norm:
+        return False
+    if norm in NON_INGEST_DRIVE_ROLES:
+        return True
+    return norm not in DRIVE_ACCOUNT_ROLES
+
+
+def _role_sources(account: Any):
+    read = account.get if isinstance(account, dict) else lambda key: getattr(account, key, None)
+    yield {k: read(k) for k in ("account_role", "role", "sub_player_only")}
+    raw = read("config_json")
+    if read("_config_json_stored") and not raw:
+        raise ValueError("unreadable account configuration")
+    cookies = [read("cookie")]
+    for cfg in (read("runtime_config"), read("config"), raw):
+        if cfg is None or cfg == "":
+            continue
+        if isinstance(cfg, str):
+            cfg = json.loads(cfg)
+        if isinstance(cfg, dict):
+            yield cfg
+            cookies.append(cfg.get("cookie"))
+        else:
+            raise ValueError("invalid account configuration")
+    for cookie in cookies:
+        text = str(cookie or "").strip()
+        if text.startswith("{"):
+            yield json.loads(text)
+        else:
+            for chunk in text.split(";"):
+                key, sep, value = chunk.partition("=")
+                if sep and key.strip().lower() in {"role", "account_role", "sub_player_only"}:
+                    yield {key.strip().lower(): value.strip()}
 
 
 def get_account_role(account: Any) -> str:
-    """快速读取账号角色（兼容 ORM DriveAccount 与 AccountPlayMeta）。"""
-    direct = getattr(account, "account_role", None)
-    if isinstance(direct, str) and direct in DRIVE_ACCOUNT_ROLES:
-        return direct
-    rt_cfg = getattr(account, "runtime_config", None)
-    if isinstance(rt_cfg, dict):
-        return extract_account_role_fields(rt_cfg)["account_role"]
+    """所有来源均须允许入库，显式 standalone 不可覆盖历史限制。"""
+    role = None
     try:
-        cfg = AdapterRegistry.parse_config_json(
-            str(getattr(account, "drive_type", "") or ""),
-            getattr(account, "config_json", None),
-            getattr(account, "cookie", None),
-        )
-        return extract_account_role_fields(cfg)["account_role"]
+        for cfg in _role_sources(account):
+            if str(cfg.get("sub_player_only") or "").strip().lower() in {"1", "true", "yes", "on"}:
+                return "sub_player"
+            for key in ("account_role", "role"):
+                value = cfg.get(key)
+                if value is None or not str(value).strip():
+                    continue
+                candidate = str(value).strip().lower()
+                if candidate not in DRIVE_ACCOUNT_ROLES:
+                    logger.warning("未知账号角色，禁止入库")
+                    return CORRUPTED_ACCOUNT_ROLE
+                if is_non_ingest_role(candidate):
+                    return candidate
+                role = role or candidate
     except Exception as exc:
-        logger.debug("get_account_role fallback standalone id=%s err=%s", getattr(account, "id", None), exc)
-        return "standalone"
+        logger.warning("账号角色无法解析，禁止入库 (%s)", type(exc).__name__)
+        return CORRUPTED_ACCOUNT_ROLE
+    return role or "standalone"
 
 
 def list_bound_sub_players(db: Session, master_account_id: int) -> list[DriveAccount]:
@@ -161,7 +249,7 @@ def list_bound_sub_players(db: Session, master_account_id: int) -> list[DriveAcc
             continue
         cfg = AdapterRegistry.parse_config_json(row.drive_type, row.config_json, row.cookie)
         fields = extract_account_role_fields(cfg)
-        if fields["account_role"] == "sub_player" and fields["master_account_id"] == mid:
+        if fields["account_role"] == "sub_player" and mid in fields["master_account_ids"]:
             bound.append(row)
     return bound
 
@@ -192,20 +280,25 @@ def normalize_and_validate_role_config(
                 config[pkey] = ""
 
     raw_policy = config.get("master_playback_policy")
-    policy = str(raw_policy if raw_policy not in (None, "") else "master_fallback_only").strip().lower()
-    if policy not in MASTER_PLAYBACK_POLICIES:
-        raise bad_request(
-            "VALIDATION_ERROR",
-            f"不支持的主号播放策略：{raw_policy}（仅支持 master_fallback_only/master_storage_only/master_active）",
-        )
-    config["master_playback_policy"] = policy
+    if raw_policy in (None, "", "inherit"):
+        config.pop("master_playback_policy", None)
+    else:
+        policy = str(raw_policy).strip().lower()
+        if policy not in MASTER_PLAYBACK_POLICIES:
+            raise bad_request(
+                "VALIDATION_ERROR",
+                f"不支持的主号播放策略：{raw_policy}（仅支持 master_fallback_only/master_storage_only/master_active）",
+            )
+        config["master_playback_policy"] = policy
 
     raw_offload = config.get("offload_mode")
     offload_mode = str(raw_offload if raw_offload not in (None, "") else "auto").strip().lower()
+    if offload_mode == "mirror_only":
+        offload_mode = "existing_only"
     if offload_mode not in OFFLOAD_MODES:
         raise bad_request(
             "VALIDATION_ERROR",
-            f"不支持的子号供源模式：{raw_offload}（仅支持 auto/post_ingest_mirror/jit/mirror_only）",
+            f"不支持的子号供源模式：{raw_offload}（仅支持 auto/post_ingest_mirror/jit/existing_only，兼容 mirror_only）",
         )
     config["offload_mode"] = offload_mode
 
@@ -262,52 +355,38 @@ def normalize_and_validate_role_config(
     elif "replica_cache_dir" in config:
         config["replica_cache_dir"] = DEFAULT_REPLICA_CACHE_DIR
 
-    # master_account_id 强校验（仅 sub_player 必填：同 drive_type、目标为 master、防自指、防成环）
+    # master_account_id(s) 强校验（仅 sub_player 必填：支持绑定 1 个或多个同盘 master，防自指、防成环）
     if role == "sub_player":
+        raw_mids = config.get("master_account_ids")
         raw_mid = config.get("master_account_id")
-        if raw_mid in (None, "") or isinstance(raw_mid, bool):
-            raise bad_request("VALIDATION_ERROR", "播放子号（sub_player）必须绑定一个同网盘的主号（master_account_id）")
-        try:
-            mid = int(raw_mid)
-        except (TypeError, ValueError) as exc:
-            raise bad_request("VALIDATION_ERROR", "主号 ID（master_account_id）必须为正整数") from exc
-        if mid <= 0:
+        if raw_mids is not None and not isinstance(raw_mids, (list, tuple, set)):
+            raise bad_request("VALIDATION_ERROR", "绑定主号列表（master_account_ids）必须为正整数数组")
+        if raw_mid not in (None, "") and isinstance(raw_mid, bool):
             raise bad_request("VALIDATION_ERROR", "主号 ID（master_account_id）必须为正整数")
-        if account_id is not None and mid == int(account_id):
+        if raw_mids is not None:
+            for elem in raw_mids:
+                if isinstance(elem, bool):
+                    raise bad_request("VALIDATION_ERROR", "绑定主号列表（master_account_ids）必须为正整数数组")
+                try:
+                    if int(elem) <= 0:
+                        raise ValueError("non-positive")
+                except (TypeError, ValueError) as exc:
+                    raise bad_request("VALIDATION_ERROR", "绑定主号列表（master_account_ids）必须为正整数数组") from exc
+        if raw_mid not in (None, ""):
+            try:
+                if int(raw_mid) <= 0:
+                    raise ValueError("non-positive")
+            except (TypeError, ValueError) as exc:
+                raise bad_request("VALIDATION_ERROR", "主号 ID（master_account_id）必须为正整数") from exc
+        mids = normalize_master_account_ids(raw_mids, raw_mid)
+        if not mids:
+            raise bad_request("VALIDATION_ERROR", "播放子号（sub_player）必须至少绑定一个同网盘的主号（master_account_id）")
+        if account_id is not None and int(account_id) in mids:
             raise bad_request("VALIDATION_ERROR", "播放子号不能将自身设为绑定主号（禁止自指）")
         if db is not None:
-            # 若当前账号自身已挂载子号，禁止降为 sub_player 成链/成环
-            if account_id is not None and list_bound_sub_players(db, int(account_id)):
-                raise bad_request("VALIDATION_ERROR", "当前账号已绑定播放子号，请先解绑其子号后再修改角色")
-            target = db.get(DriveAccount, mid)
-            if target is None:
-                raise bad_request("VALIDATION_ERROR", f"绑定的主号 #{mid} 不存在")
-            if str(target.drive_type or "").strip().lower() != dt:
-                raise bad_request(
-                    "VALIDATION_ERROR",
-                    f"跨网盘绑定被拒绝：子号为 {dt}，但主号「{target.name}」为 {target.drive_type}",
-                )
-            t_cfg = AdapterRegistry.parse_config_json(target.drive_type, target.config_json, target.cookie)
-            t_fields = extract_account_role_fields(t_cfg)
-            if t_fields["account_role"] != "master":
-                raise bad_request(
-                    "VALIDATION_ERROR",
-                    f"目标账号「{target.name}」的角色为 {t_fields['account_role']}，仅允许绑定角色为 master 的主号",
-                )
-            # 防成环遍历
-            visited = {int(account_id)} if account_id is not None else set()
-            cur_id: int | None = mid
-            while cur_id is not None:
-                if cur_id in visited:
-                    raise bad_request("VALIDATION_ERROR", "检测到主/子号循环绑定，已拒绝保存")
-                visited.add(cur_id)
-                cur_acc = db.get(DriveAccount, cur_id)
-                if cur_acc is None:
-                    break
-                cur_cfg = AdapterRegistry.parse_config_json(cur_acc.drive_type, cur_acc.config_json, cur_acc.cookie)
-                cur_fields = extract_account_role_fields(cur_cfg)
-                cur_id = cur_fields["master_account_id"] if cur_fields["account_role"] == "sub_player" else None
-        config["master_account_id"] = mid
+            _validate_and_promote_sub_player_masters(db, dt=dt, mids=mids, account_id=account_id)
+        config["master_account_ids"] = mids
+        config["master_account_id"] = mids[0]
     else:
         if role in ("standalone", "cas_backup") and db is not None and account_id is not None:
             bound_subs = list_bound_sub_players(db, int(account_id))
@@ -318,8 +397,67 @@ def normalize_and_validate_role_config(
                     f"该主号仍绑定 {len(bound_subs)} 个播放子号（{names}），请先解绑或切换子号角色",
                 )
         config["master_account_id"] = None
+        config.pop("master_account_ids", None)
 
     return config
+
+
+def _validate_and_promote_sub_player_masters(
+    db: Session,
+    *,
+    dt: str,
+    mids: list[int],
+    account_id: int | None,
+) -> None:
+    """校验播放子号绑定的主存号列表（防自指/跨盘/成环），全部通过后原子升格同盘 standalone 常规号。"""
+    if account_id is not None and list_bound_sub_players(db, int(account_id)):
+        raise bad_request("VALIDATION_ERROR", "当前账号已绑定播放子号，请先解绑其子号后再修改角色")
+    targets_to_promote: list[tuple[DriveAccount, dict[str, Any]]] = []
+    for mid in mids:
+        target = db.get(DriveAccount, mid)
+        if target is None:
+            raise bad_request("VALIDATION_ERROR", f"绑定的主存号 #{mid} 不存在")
+        if str(target.drive_type or "").strip().lower() != dt:
+            raise bad_request(
+                "VALIDATION_ERROR",
+                f"跨网盘绑定被拒绝：子号为 {dt}，但主存号「{target.name}」为 {target.drive_type}",
+            )
+        t_cfg = AdapterRegistry.parse_config_json(target.drive_type, target.config_json, target.cookie)
+        t_fields = extract_account_role_fields(t_cfg)
+        if t_fields["account_role"] == "standalone":
+            if not bool(getattr(target, "enabled", False)):
+                raise bad_request(
+                    "VALIDATION_ERROR",
+                    f"目标账号「{target.name}」当前未启用，请先启用后再绑定播放子号",
+                )
+            targets_to_promote.append((target, t_cfg))
+        elif t_fields["account_role"] != "master":
+            raise bad_request(
+                "VALIDATION_ERROR",
+                f"目标账号「{target.name}」的角色为 {t_fields['account_role']}，播放子号只能绑定同网盘常规 / 主存号",
+            )
+        visited = {int(account_id)} if account_id is not None else set()
+        stack = [mid]
+        while stack:
+            cur_id = stack.pop()
+            if cur_id in visited:
+                raise bad_request("VALIDATION_ERROR", "检测到主/子号循环绑定，已拒绝保存")
+            visited.add(cur_id)
+            cur_acc = db.get(DriveAccount, cur_id)
+            if cur_acc is None:
+                continue
+            cur_cfg = AdapterRegistry.parse_config_json(cur_acc.drive_type, cur_acc.config_json, cur_acc.cookie)
+            cur_fields = extract_account_role_fields(cur_cfg)
+            if cur_fields["account_role"] == "sub_player":
+                stack.extend(cur_fields["master_account_ids"])
+    for target, t_cfg in targets_to_promote:
+        t_cfg["account_role"] = "master"
+        cur_mp = str(t_cfg.get("master_playback_policy") or "").strip().lower()
+        if cur_mp not in MASTER_PLAYBACK_POLICIES or cur_mp == "master_storage_only":
+            t_cfg["master_playback_policy"] = "master_fallback_only"
+        target.config_json = json.dumps(t_cfg, ensure_ascii=False)
+    if targets_to_promote:
+        db.flush()
 
 
 def guard_delete_master_account(
@@ -341,10 +479,18 @@ def guard_delete_master_account(
             detail=json.dumps({"绑定播放子号": len(bound_subs), "sub_player_names": sub_names}, ensure_ascii=False),
         )
     demoted: list[dict[str, Any]] = []
+    del_mid = int(account.id)
     for sub in bound_subs:
         cfg = AdapterRegistry.parse_config_json(sub.drive_type, sub.config_json, sub.cookie)
-        cfg["account_role"] = "standalone"
-        cfg.pop("master_account_id", None)
+        rem_mids = [m for m in normalize_master_account_ids(cfg.get("master_account_ids"), cfg.get("master_account_id")) if m != del_mid]
+        if rem_mids:
+            # 共享子号仍绑定其他主号：仅摘除已删主号，不误降级为独立号
+            cfg["master_account_ids"] = rem_mids
+            cfg["master_account_id"] = rem_mids[0]
+        else:
+            cfg["account_role"] = "standalone"
+            cfg.pop("master_account_id", None)
+            cfg.pop("master_account_ids", None)
         sub.config_json = json.dumps(cfg, ensure_ascii=False)
         demoted.append(
             {
@@ -381,17 +527,27 @@ def apply_batch_role_updates(
     *,
     account_role: str | None = None,
     master_account_id: int | None = None,
+    master_account_ids: list[int] | None = None,
     master_playback_policy: str | None = None,
     offload_mode: str | None = None,
     replica_cache_dir: str | None = None,
     replica_quota_gb: int | None = None,
     storage_space: str | None = None,
 ) -> dict[str, Any]:
-    """在批量 update_routing 中按需写入并强校验角色与主/子号分流字段。"""
+    """在批量 update_routing 中按需写入并强校验角色与主/子号分流字段（显式替换而非残留旧多主绑定）。"""
     touched = False
+    if master_account_ids is not None:
+        mids = normalize_master_account_ids(master_account_ids)
+        cfg["master_account_ids"] = mids
+        cfg["master_account_id"] = mids[0] if mids else None
+        touched = True
+    elif master_account_id is not None:
+        mids = normalize_master_account_ids(None, master_account_id)
+        cfg["master_account_ids"] = mids
+        cfg["master_account_id"] = mids[0] if mids else None
+        touched = True
     for key, val in (
         ("account_role", account_role),
-        ("master_account_id", master_account_id),
         ("master_playback_policy", master_playback_policy),
         ("offload_mode", offload_mode),
         ("replica_cache_dir", replica_cache_dir),
@@ -452,6 +608,82 @@ def prepare_atomic_master_promotion(
     return cfg, promoted
 
 
+def demote_orphaned_masters_if_unbound(
+    db: Session,
+    detached_master_ids: set[int] | list[int] | tuple[int, ...],
+    *,
+    exclude_sub_account_id: int | None = None,
+) -> list[tuple[int, str]]:
+    """子号解绑或删除后，若原主号已无任何剩余播放子号且未显式锁定纯存储禁播，则自动回归常规号（standalone），消除误导性“0 子号空主号”。"""
+    candidate_ids = sorted({int(x) for x in (detached_master_ids or ()) if int(x) > 0})
+    if not candidate_ids:
+        return []
+    all_rows = db.execute(select(DriveAccount).order_by(DriveAccount.id.asc())).scalars().all()
+    by_id: dict[int, DriveAccount] = {int(r.id): r for r in all_rows}
+    bound_counts: dict[int, int] = {}
+    for row in all_rows:
+        rid = int(row.id)
+        if exclude_sub_account_id is not None and rid == int(exclude_sub_account_id):
+            continue
+        r_cfg = AdapterRegistry.parse_config_json(row.drive_type, row.config_json, row.cookie)
+        r_fields = extract_account_role_fields(r_cfg if isinstance(r_cfg, dict) else {})
+        if r_fields["account_role"] == "sub_player":
+            for mid in r_fields["master_account_ids"]:
+                bound_counts[int(mid)] = bound_counts.get(int(mid), 0) + 1
+    demoted: list[tuple[int, str]] = []
+    for mid in candidate_ids:
+        if bound_counts.get(mid, 0) > 0:
+            continue
+        master_acc = by_id.get(mid)
+        if master_acc is None:
+            continue
+        stored_raw = str(getattr(master_acc, "_config_json_stored", "") or "").strip()
+        decrypted = str(master_acc.config_json or "").strip()
+        if stored_raw and not decrypted:
+            continue
+        try:
+            m_cfg = json.loads(decrypted) if decrypted else {}
+        except (TypeError, ValueError) as exc:
+            logger.debug("demote_orphaned_masters skip corrupt config id=%s err=%s", mid, exc)
+            continue
+        if not isinstance(m_cfg, dict):
+            continue
+        m_fields = extract_account_role_fields(m_cfg)
+        if m_fields["account_role"] != "master":
+            continue
+        # 保留显式设为 master_storage_only 的主号（交由全拓扑护栏校验是否具备跨盘 CAS 兜底）
+        if m_fields.get("master_playback_policy_explicit") == "master_storage_only":
+            continue
+        m_cfg["account_role"] = "standalone"
+        m_cfg.pop("master_playback_policy", None)
+        master_acc.config_json = json.dumps(m_cfg, ensure_ascii=False)
+        demoted.append((mid, str(master_acc.name or f"#{mid}")))
+    if demoted:
+        db.flush()
+    return demoted
+
+
+def demote_detached_sub_masters(
+    db: Session,
+    old_cfg: dict[str, Any] | None,
+    new_cfg: dict[str, Any] | None,
+    *,
+    exclude_sub_account_id: int | None = None,
+) -> list[tuple[int, str]]:
+    """对比变更前后的子号配置，自动释放已无任何绑定子号的原主号（未显式锁定纯存储禁播时回归 standalone）。"""
+    old_f = extract_account_role_fields(old_cfg if isinstance(old_cfg, dict) else {})
+    if old_f["account_role"] != "sub_player":
+        return []
+    old_mids = set(old_f["master_account_ids"])
+    new_f = extract_account_role_fields(new_cfg if isinstance(new_cfg, dict) else {}) if isinstance(new_cfg, dict) else None
+    new_mids = set(new_f["master_account_ids"]) if (new_f and new_f["account_role"] == "sub_player") else set()
+    detached = old_mids - new_mids
+    if not detached:
+        return []
+    db.flush()
+    return demote_orphaned_masters_if_unbound(db, detached, exclude_sub_account_id=exclude_sub_account_id)
+
+
 def build_role_invalidation_accounts(
     account: DriveAccount | None,
     *,
@@ -481,15 +713,15 @@ def build_role_invalidation_accounts(
     if account is not None:
         cfg = AdapterRegistry.parse_config_json(str(account.drive_type or ""), account.config_json, account.cookie)
         fields = extract_account_role_fields(cfg)
-        mid = fields.get("master_account_id")
-        if mid and int(mid) not in seen_ids:
-            seen_ids.add(int(mid))
-            items.append({
-                "account_id": int(mid),
-                "drive_type": eff_dt,
-                "evict_account_links": True,
-                "account_deleted": False,
-            })
+        for mid in fields.get("master_account_ids") or []:
+            if int(mid) not in seen_ids:
+                seen_ids.add(int(mid))
+                items.append({
+                    "account_id": int(mid),
+                    "drive_type": eff_dt,
+                    "evict_account_links": True,
+                    "account_deleted": False,
+                })
     for ex in extra_accounts or []:
         ex_id = int(ex.get("account_id") or 0)
         if ex_id > 0 and ex_id not in seen_ids:

@@ -73,6 +73,10 @@ class AdapterRegistry:
         "mount_whitelist",
         "transport_mode",
         "link_ttl_sec",
+        "seed_max_file_size_gb",
+        "seed_min_free_gb",
+        "daily_share_limit",
+        "always_proxy",
     }
     _ALT_CREDENTIAL_KEYS = (
         "refresh_token",
@@ -130,6 +134,25 @@ class AdapterRegistry:
         return config
 
     @classmethod
+    def merge_cookie_into_existing(
+        cls,
+        drive_type: str,
+        cookie: str,
+        existing_config: dict[str, Any] | None,
+        secret_keys: set[str] | frozenset[str],
+    ) -> dict[str, Any]:
+        """Rotate credentials from a top-level cookie string while preserving non-credential keys (e.g. always_proxy)."""
+        deserialized = cls.deserialize_cookie(drive_type, cookie)
+        if not existing_config:
+            return deserialized
+        default_cfg = dict(cls.get_drive_type_meta(drive_type).get("default_config", {}) or {})
+        merged = dict(existing_config)
+        for dk, dv in deserialized.items():
+            if dk in secret_keys or dk not in existing_config or dv != default_cfg.get(dk):
+                merged[dk] = dv
+        return cls.normalize_config(drive_type, merged)
+
+    @classmethod
     def normalize_config(cls, drive_type: str, config: dict[str, Any] | None) -> dict[str, Any]:
         meta = cls.get_drive_type_meta(drive_type)
         result = dict(meta.get("default_config", {}) or {})
@@ -165,6 +188,16 @@ class AdapterRegistry:
         for legacy_key in cls._DL302_LEGACY_CACHE_PATH_KEYS:
             result.pop(legacy_key, None)
         return result
+
+    @staticmethod
+    def retention_days(config: dict[str, Any], key: str, default: int = 30) -> int:
+        # Preserve the distinction between an omitted key and JSON null.
+        value = config[key] if key in config else default
+        if type(value) is str and value.isascii() and value.isdecimal() and len(value) <= 3:
+            value = int(value)
+        if type(value) is not int or not 1 <= value <= 365:
+            raise ValueError(f"{key} 保留天数须为 1 到 365 的整数，已停止自动清理")
+        return value
 
     @classmethod
     def parse_config_json(cls, drive_type: str, config_json: str | None, cookie: str | None = None) -> dict[str, Any]:

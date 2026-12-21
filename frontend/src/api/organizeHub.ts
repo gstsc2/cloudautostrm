@@ -70,6 +70,15 @@ export async function executeRecordDelete(payload: {
   return data
 }
 
+export async function ignoreOrganizeRecords(recordIds: string[]) {
+  const { data } = await http.post<{ ok: boolean; ignored: number; skipped: number }>(
+    '/organize-hub/records/ignore',
+    { record_ids: recordIds },
+    SILENT,
+  )
+  return data
+}
+
 export async function fetchManualOrganizeOptions() {
   const { data } = await http.get<ManualOrganizeOptionsResponse>('/organize-hub/manual-organize/options', SILENT)
   return data

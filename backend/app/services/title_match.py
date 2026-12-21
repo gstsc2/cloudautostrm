@@ -168,12 +168,31 @@ def _pick_season(text: str) -> tuple[int | None, str]:
     return None, text
 
 
+def _is_mmdd_period_date_token(raw_num: str, matched_text: str) -> bool:
+    """识别 `更新至1217期` / `第1217期` 等 4 位/8 位日期型期号线索（不误杀 4 位长篇集号如 `第1150集` / `S01E1150`）。"""
+    if "期" not in matched_text:
+        return False
+    digits = str(raw_num or "").strip()
+    if not digits.isdigit():
+        return False
+    if len(digits) == 4:
+        mm, dd = int(digits[:2]), int(digits[2:])
+        return 1 <= mm <= 12 and 1 <= dd <= 31
+    if len(digits) == 8 and digits.startswith(("19", "20")):
+        mm, dd = int(digits[4:6]), int(digits[6:8])
+        return 1 <= mm <= 12 and 1 <= dd <= 31
+    return False
+
+
 def _pick_episode(text: str) -> tuple[int | None, str]:
     from app.services.media_parser.normalizers import parse_cn_number
 
     for pat in (_RE_EPISODE_RANGE_CN, _RE_EPISODE_TOTAL_CN, _RE_EPISODE_ONLY, _RE_EPISODE_BARE_CN):
         if match := pat.search(text):
             raw_num = next((g for g in match.groups() if g), None)
+            if raw_num and _is_mmdd_period_date_token(raw_num, match.group(0)):
+                # 门② 最小契约：日期型期号（如 更新至1217期）仅作范围提示，剥离片名噪声但绝不产出 E1217
+                return None, pat.sub(" ", text)
             num = parse_cn_number(raw_num) if raw_num else None
             if num is not None and num > 0:
                 return int(num), pat.sub(" ", text)

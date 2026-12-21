@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from typing import Any, Callable
 
 from sqlalchemy import select, func
@@ -17,6 +18,89 @@ from app.services.background_jobs import background_job_manager
 
 
 logger = logging.getLogger(__name__)
+
+# v3.5.0 止血：同步任务忙时合并登记 1 次补跑，避免丢掉尾随新入库文件又不堆叠 N 次并发
+_COALESCE_LOCK = threading.Lock()
+_PENDING_RERUN_UIDS: dict[str, str] = {}  # sync_task_uid -> base_source
+_ACTIVE_SYNC_UIDS: set[str] = set()  # 进程内运行中集合，闭合查运行态与 finally 补跑的 TOCTOU 窗口
+
+
+def _strip_coalesced_prefix(source: str | None) -> str:
+    raw = str(source or "").strip()
+    while raw.startswith("coalesced:"):
+        raw = raw[len("coalesced:"):].strip()
+    return raw or "auto"
+
+
+def mark_sync_task_pending_rerun(sync_task_uid: str, *, source: str) -> bool:
+    """当同步任务正在运行被跳过时，合并登记 1 次补跑请求；已登记则幂等合并返回 False。"""
+    uid = str(sync_task_uid or "").strip()
+    if not uid:
+        return False
+    base_src = _strip_coalesced_prefix(source)
+    with _COALESCE_LOCK:
+        if uid in _PENDING_RERUN_UIDS:
+            return False
+        _PENDING_RERUN_UIDS[uid] = base_src
+        return True
+
+
+def pop_pending_rerun_source(sync_task_uid: str) -> str | None:
+    uid = str(sync_task_uid or "").strip()
+    if not uid:
+        return None
+    with _COALESCE_LOCK:
+        return _PENDING_RERUN_UIDS.pop(uid, None)
+
+
+def list_pending_rerun_uids() -> list[str]:
+    with _COALESCE_LOCK:
+        return list(_PENDING_RERUN_UIDS.keys())
+
+
+def clear_pending_reruns() -> None:
+    with _COALESCE_LOCK:
+        _PENDING_RERUN_UIDS.clear()
+        _ACTIVE_SYNC_UIDS.clear()
+
+
+def _schedule_coalesced_followup(sync_task_uid: str, *, _already_popped_source: str | None = None) -> bool:
+    """当前轮次真正执行完毕后若存在合并登记的补跑，投递且仅投递 1 次后台补跑（禁递归叠加 coalesced: 前缀）。"""
+    pending_src = _already_popped_source if _already_popped_source is not None else pop_pending_rerun_source(sync_task_uid)
+    if pending_src is None:
+        return False
+    base_src = _strip_coalesced_prefix(pending_src)
+    trigger_sync_tasks_by_sync_uids([sync_task_uid], source=f"coalesced:{base_src}")
+    return True
+
+
+def _try_acquire_sync_execution(sync_task_uid: str, *, db_running: bool, source: str) -> bool:
+    """原子检查并占坑运行态：若正在运行则登记 1 次补跑返回 False（skip 分支绝不进入 followup）。"""
+    uid = str(sync_task_uid or "").strip()
+    base_src = _strip_coalesced_prefix(source)
+    with _COALESCE_LOCK:
+        if db_running or uid in _ACTIVE_SYNC_UIDS:
+            if uid and uid not in _PENDING_RERUN_UIDS:
+                _PENDING_RERUN_UIDS[uid] = base_src
+            return False
+        if uid:
+            _ACTIVE_SYNC_UIDS.add(uid)
+        return True
+
+
+def _finish_sync_execution_and_followup(sync_task_uid: str, *, executed: bool) -> bool:
+    """仅由真正执行过任务体的调用方在收尾释放运行态并原子消费 1 次合并补跑，彻底杜绝自旋风暴与 TOCTOU 丢唤醒。"""
+    if not executed:
+        return False
+    uid = str(sync_task_uid or "").strip()
+    pending_src: str | None = None
+    with _COALESCE_LOCK:
+        _ACTIVE_SYNC_UIDS.discard(uid)
+        if uid:
+            pending_src = _PENDING_RERUN_UIDS.pop(uid, None)
+    if pending_src is None:
+        return False
+    return _schedule_coalesced_followup(uid, _already_popped_source=pending_src)
 
 
 def shutdown_sync_trigger_executor(*, wait: bool = False) -> None:
@@ -148,15 +232,15 @@ def run_linked_sync_tasks_blocking(
                 .scalars()
                 .first()
             )
-            if running is not None:
-                log.line(f"跳过: {sync_task_name}（正在运行 execution_id={int(running)}）")
+            if not _try_acquire_sync_execution(sync_task_uid, db_running=(running is not None), source=source):
+                log.line(f"跳过: {sync_task_name}（正在运行，已合并登记 1 次补跑 execution_id={int(running) if running is not None else 'active'}）")
                 results.append(
                     {
                         "sync_task_id": sync_task_id,
                         "uid": sync_task_uid,
                         "name": sync_task_name,
                         "status": "skipped",
-                        "execution_id": int(running),
+                        "execution_id": int(running) if running is not None else None,
                         "target_type": target_type,
                         "target_account_id": target_account_id,
                         "target_path": target_path,
@@ -166,6 +250,7 @@ def run_linked_sync_tasks_blocking(
                 continue
             row = tdb.get(SyncTask, int(sync_task_id))
             if row is None:
+                _finish_sync_execution_and_followup(sync_task_uid, executed=True)
                 log.line(f"跳过: {sync_task_name}（任务不存在）")
                 results.append(
                     {
@@ -237,6 +322,8 @@ def run_linked_sync_tasks_blocking(
                     "force_refresh_suppressed": False,
                 }
             )
+        finally:
+            _finish_sync_execution_and_followup(sync_task_uid, executed=True)
     return results
 
 
@@ -294,6 +381,7 @@ def _run_linked_sync_tasks(task_uids: list[str], source: str) -> None:
         for task_id, task_uid, task_name in tasks:
             # P1-3 (M-16): 短会话检重并取出脱管 task 后立即释放连接，严禁持 DB 连接跨越整轮同步任务
             task = None
+            executed = False
             with SessionLocal() as tdb:
                 running = (
                     tdb.execute(
@@ -306,10 +394,10 @@ def _run_linked_sync_tasks(task_uids: list[str], source: str) -> None:
                     .scalars()
                     .first()
                 )
-                if running is not None:
+                if not _try_acquire_sync_execution(task_uid, db_running=(running is not None), source=source):
                     skipped += 1
                     logger.info(
-                        "跳过同步任务：正在运行 sync_task_id=%s uid=%s name=%s running_execution_id=%s",
+                        "跳过同步任务：正在运行（已合并登记 1 次补跑） sync_task_id=%s uid=%s name=%s running_execution_id=%s",
                         task_id,
                         task_uid,
                         task_name,
@@ -318,9 +406,11 @@ def _run_linked_sync_tasks(task_uids: list[str], source: str) -> None:
                     continue
                 task = tdb.get(SyncTask, int(task_id))
                 if task is None:
+                    _finish_sync_execution_and_followup(task_uid, executed=True)
                     skipped += 1
                     continue
                 tdb.expunge(task)
+            executed = True
             try:
                 execution = SyncExecutor(db=None).run_sync_task(
                     task,
@@ -337,6 +427,8 @@ def _run_linked_sync_tasks(task_uids: list[str], source: str) -> None:
                     task_name,
                     str(e).strip() or type(e).__name__,
                 )
+            finally:
+                _finish_sync_execution_and_followup(task_uid, executed=executed)
 
         logger.info(
             "关联同步任务触发完成 source=%s drama_tasks=%s sync_tasks=%s success=%s skipped=%s failed=%s",
@@ -385,6 +477,7 @@ def _run_sync_tasks_by_uids(sync_uids: list[str], source: str) -> None:
         logger.info("直接触发同步任务 source=%s sync_tasks=%s", source, len(tasks))
         for task_id, task_uid, task_name in tasks:
             task = None
+            executed = False
             with SessionLocal() as tdb:
                 running = (
                     tdb.execute(
@@ -397,13 +490,15 @@ def _run_sync_tasks_by_uids(sync_uids: list[str], source: str) -> None:
                     .scalars()
                     .first()
                 )
-                if running is not None:
-                    logger.info("跳过同步任务（正在运行） uid=%s name=%s", task_uid, task_name)
+                if not _try_acquire_sync_execution(task_uid, db_running=(running is not None), source=source):
+                    logger.info("跳过同步任务（正在运行，已合并登记 1 次补跑） uid=%s name=%s", task_uid, task_name)
                     continue
                 task = tdb.get(SyncTask, int(task_id))
                 if task is None:
+                    _finish_sync_execution_and_followup(task_uid, executed=True)
                     continue
                 tdb.expunge(task)
+            executed = True
             try:
                 execution = SyncExecutor(db=None).run_sync_task(
                     task,
@@ -417,5 +512,7 @@ def _run_sync_tasks_by_uids(sync_uids: list[str], source: str) -> None:
                 )
             except Exception as e:
                 logger.warning("同步任务执行失败 uid=%s name=%s err=%s", task_uid, task_name, str(e).strip() or type(e).__name__)
+            finally:
+                _finish_sync_execution_and_followup(task_uid, executed=executed)
     except Exception as e:
         logger.exception("直接触发同步任务异常 sync_uids=%s source=%s err=%s", sync_uids, source, str(e).strip() or type(e).__name__)

@@ -15,8 +15,10 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session
 
+from app.core.net_safety import mask_secrets, scrub_sensitive_text
 from app.core.settings import get_settings
 from app.services.notifications import legacy_notify
+from app.services.notifications.display import display_label, display_message, display_summary
 from app.services.notifications.settings import get_runtime_notification_config
 from app.services.system_config_store import read_config_raw
 
@@ -31,6 +33,13 @@ _LEGACY_DEFAULT_SIGNATURES: dict[str, tuple[str, str]] = {
     "task_done": ("🎬 追剧更新：{task_name}", "{task_name} 完成转存，新增 {count} 个文件"),
 }
 
+_LEGACY_V2414_TASK_DONE_BODY = (
+    "{task_name} 新增转存 {count} 个文件"
+    "{% if total_size %}（{total_size}）{% endif %}"
+    "{% if save_path %}\n目录：{save_path}{% endif %}"
+    "{% if reason %}\n{reason}{% endif %}"
+)
+
 DEFAULT_NOTIFY_TEMPLATES: dict[str, Any] = {
     "quiet_hours_enabled": False,
     "quiet_start": "23:00",
@@ -39,6 +48,19 @@ DEFAULT_NOTIFY_TEMPLATES: dict[str, Any] = {
     "daily_digest_enabled": True,
     "daily_digest_time": "21:30",
     "events": {
+        **legacy_notify.PLAYBACK_RISK_TEMPLATES,
+        "pt_download_started": {
+            "enabled": True, "label": "PT 开始下载", "title": "📥 PT 开始下载：{task_name}", "body": "{reason}",
+        },
+        "pt_download_completed": {
+            "enabled": True, "label": "PT 下载完成", "title": "✅ PT 下载完成：{task_name}", "body": "{reason}",
+        },
+        "pt_torrent_error": {
+            "enabled": True, "label": "PT 下载异常", "title": "🚨 PT 红种/Tracker 异常：{task_name}", "body": "{reason}",
+        },
+        "pt_disk_space_low": {
+            "enabled": True, "label": "PT 磁盘空间不足", "title": "⚠️ PT 下载磁盘空间预警", "body": "{reason}",
+        },
         "drama_saved": {
             "enabled": True,
             "label": "追剧转存更新成功",
@@ -56,12 +78,13 @@ DEFAULT_NOTIFY_TEMPLATES: dict[str, Any] = {
         "task_done": {
             "enabled": True,
             "label": "追剧任务完成汇总",
-            "title": "🎬 追剧更新：{task_name}",
+            "title": "{% if summary_title %}{summary_title}{% endif %}{% if task_title_fallback %}🎬 追剧更新：{task_name}{% endif %}",
             "body": (
-                "{task_name} 新增转存 {count} 个文件"
+                "{% if summary_body %}{summary_body}{% endif %}"
+                "{% if task_body_fallback %}{task_name} 新增转存 {count} 个文件{% endif %}"
                 "{% if total_size %}（{total_size}）{% endif %}"
                 "{% if save_path %}\n目录：{save_path}{% endif %}"
-                "{% if reason %}\n{reason}{% endif %}"
+                "{% if detail_reason %}\n{detail_reason}{% endif %}"
             ),
         },
         "task_partial": {"enabled": True, "label": "追剧任务部分完成/异常", "title": "⚠️ 追剧任务异常：{task_name}", "body": "{task_name} 状态 {status}：{reason}"},
@@ -79,7 +102,7 @@ DEFAULT_NOTIFY_TEMPLATES: dict[str, Any] = {
                 "{% if skipped %} · 跳过 {skipped}{% endif %}"
                 "{% if redundant %} · 冗余 {redundant}{% endif %}\n"
                 "{% if works_summary %}明细：{works_summary}\n{% endif %}"
-                "{% if post_summary %}后处理：{post_summary}\n{% endif %}"
+                "{% if post_summary %}后处理：\n{post_summary}\n{% endif %}"
                 "{% if err_msg %}以下文件需处理：{err_msg}{% endif %}"
             ),
         },
@@ -199,9 +222,16 @@ def load_notify_templates(db: Session) -> dict[str, Any]:
                         default_ev = events.get(ek) or {}
                         legacy_sig = _LEGACY_DEFAULT_SIGNATURES.get(ek)
                         if (
-                            legacy_sig is not None
-                            and str(ev.get("title") or "").strip() == legacy_sig[0]
-                            and str(ev.get("body") or "").strip() == legacy_sig[1]
+                            (
+                                legacy_sig is not None
+                                and str(ev.get("title") or "").strip() == legacy_sig[0]
+                                and str(ev.get("body") or "").strip() == legacy_sig[1]
+                            )
+                            or (
+                                ek == "task_done"
+                                and str(ev.get("title") or "").strip() == "🎬 追剧更新：{task_name}"
+                                and str(ev.get("body") or "").strip() == _LEGACY_V2414_TASK_DONE_BODY
+                            )
                         ):
                             # 存量库中仍是未改过的旧版精简默认模板：平滑升级到新版富文本模板（保留用户开关状态）
                             upgraded = dict(default_ev)
@@ -222,8 +252,15 @@ def _build_render_ctx(ctx: dict[str, Any] | None, *, default_title: str = "", de
     task_name = str(raw.get("task_name") or raw.get("workflow_name") or raw.get("name") or default_title or "")
     reason = str(raw.get("reason") or raw.get("error") or raw.get("message") or default_content or "")
     account = str(raw.get("account") or raw.get("account_name") or "")
+    summary_title = str(raw.get("summary_title") or "")
+    summary_body = display_message(raw.get("summary_body")) if raw.get("summary_body") else ""
     safe: dict[str, Any] = {
         "task_name": task_name,
+        "summary_title": summary_title,
+        "task_title_fallback": "" if summary_title else "1",
+        "summary_body": summary_body,
+        "task_body_fallback": "" if summary_body else "1",
+        "detail_reason": "" if summary_body else display_message(reason),
         "workflow_name": str(raw.get("workflow_name") or task_name),
         "title_year": str(raw.get("title_year") or task_name),
         "season_episode": str(raw.get("season_episode") or ""),
@@ -240,7 +277,7 @@ def _build_render_ctx(ctx: dict[str, Any] | None, *, default_title: str = "", de
         "save_path": str(raw.get("save_path") or ""),
         "works_summary": str(raw.get("works_summary") or ""),
         "file_list_preview": str(raw.get("file_list_preview") or ""),
-        "post_summary": str(raw.get("post_summary") or ""),
+        "post_summary": display_message(raw.get("post_summary")),
         "err_msg": str(raw.get("err_msg") or ""),
         "actors": str(raw.get("actors") or ""),
         "overview": str(raw.get("overview") or ""),
@@ -248,9 +285,9 @@ def _build_render_ctx(ctx: dict[str, Any] | None, *, default_title: str = "", de
         "username": str(raw.get("username") or ""),
         "episode": str(raw.get("episode") or ""),
         "count": raw.get("count", 0),
-        "status": str(raw.get("status") or ""),
-        "reason": reason,
-        "error": str(raw.get("error") or reason),
+        "status": display_label(raw.get("status")),
+        "reason": display_message(reason),
+        "error": display_message(raw.get("error") or reason),
         "time": str(raw.get("time") or now_str),
         "account": account,
         "account_name": str(raw.get("account_name") or account),
@@ -263,12 +300,25 @@ def _build_render_ctx(ctx: dict[str, Any] | None, *, default_title: str = "", de
     for k, v in raw.items():
         if k not in safe and v is not None:
             safe[k] = v
+    for key in ("mode", "stage", "skipped"):
+        if isinstance(safe.get(key), str):
+            safe[key] = display_label(safe[key])
+    if isinstance(safe["skipped"], bool):
+        safe["skipped"] = "已跳过" if safe["skipped"] else ""
+    for key in ("message", "summary"):
+        if isinstance(safe.get(key), str):
+            safe[key] = display_message(safe[key])
     return safe
 
 
 KNOWN_NOTIFY_TEMPLATE_VARS: frozenset[str] = frozenset(
     {
         "task_name",
+        "summary_title",
+        "task_title_fallback",
+        "summary_body",
+        "task_body_fallback",
+        "detail_reason",
         "workflow_name",
         "title_year",
         "season_episode",
@@ -307,6 +357,12 @@ KNOWN_NOTIFY_TEMPLATE_VARS: frozenset[str] = frozenset(
         "message",
         "summary",
         "drive_type",
+        "freeze_seconds",
+        "failure_rate_pct",
+        "sample_total",
+        "failed_count",
+        "action_advice",
+        "node_name",
         "name",
     }
 )
@@ -394,8 +450,17 @@ def _safe_render_template(tpl: str, safe_ctx: dict[str, Any]) -> str:
             lambda m: "" if safe_ctx.get(m.group(1)) is None else str(safe_ctx.get(m.group(1), "")),
             expanded,
         )
-        # 清理条件块折叠后留下的多余空行或首尾孤立分隔符
-        cleaned_lines = [line.strip(" ·") for line in rendered.splitlines() if line.strip(" ·\t")]
+        # 清理条件块折叠后留下的多余空行或首尾孤立分隔符（保留行首无缩进的「· 」列表项前缀）
+        cleaned_lines: list[str] = []
+        for raw_line in rendered.splitlines():
+            if raw_line.startswith("· "):
+                item = "· " + raw_line[2:].strip(" ·\t")
+                if item != "· ":
+                    cleaned_lines.append(item)
+            else:
+                item = raw_line.strip(" ·\t")
+                if item:
+                    cleaned_lines.append(item)
         return "\n".join(cleaned_lines)
     except Exception as exc:
         logger.warning("F-093 通知模板变量渲染失败，回退默认文本 tpl=%r err=%s", text[:120], exc)
@@ -418,6 +483,7 @@ def render_event_message(
     - 渲染遇未知变量或格式错误时记 debug 并回退 (default_title, default_content)，绝不把原始 {xxx} 发出。
     """
     key = str(event_key or "").strip()
+    default_content = display_summary(default_content)
     if not key:
         return (default_title, default_content)
     tpl_cfg = templates if isinstance(templates, dict) else load_notify_templates(db)
@@ -432,6 +498,16 @@ def render_event_message(
     raw_body = str(ev.get("body") or "").strip()
     rendered_title = (_safe_render_template(raw_title, safe_ctx) or "").strip() if raw_title else ""
     rendered_body = (_safe_render_template(raw_body, safe_ctx) or "").strip() if raw_body else ""
+    # 避免当账号名已包含网盘名（如 `123 网盘`）时拼出重复的 `123 网盘 · 123 网盘`
+    dt_label = str(safe_ctx.get("drive_type") or "").strip()
+    acct_label = str(safe_ctx.get("account_name") or "").strip()
+    if dt_label and acct_label and (
+        f"{dt_label} 网盘".lower() in acct_label.lower()
+        or f"{dt_label}网盘".lower() in acct_label.lower()
+    ):
+        dup_prefix = f"{dt_label} 网盘 · {acct_label}"
+        rendered_body = rendered_body.replace(dup_prefix, acct_label)
+        rendered_title = rendered_title.replace(dup_prefix, acct_label)
     return (rendered_title or default_title, rendered_body or default_content)
 
 
@@ -486,11 +562,14 @@ def _is_in_quiet_hours(
     return cur_m >= start_m or cur_m < end_m
 
 
-def _should_dedup(title: str, content: str, *, ttl_seconds: float | None = None) -> bool:
+def _should_dedup(
+    title: str, content: str, *, targets: list[str] | None = None, ttl_seconds: float | None = None,
+) -> bool:
     ttl = _get_dedup_ttl_seconds() if ttl_seconds is None else float(ttl_seconds)
     if ttl <= 0:
         return False
-    digest = hashlib.sha256(f"{title}\n{content}".encode("utf-8", errors="ignore")).hexdigest()
+    key = json.dumps((targets, title, content), ensure_ascii=False)
+    digest = hashlib.sha256(key.encode("utf-8", errors="ignore")).hexdigest()
     now = time.monotonic()
     with _DEDUP_LOCK:
         expired = [k for k, ts in _RECENT_EVENTS.items() if now - ts >= ttl]
@@ -546,7 +625,6 @@ def _send_with_retry(
 
 def _mask_notify_urls(text: str) -> str:
     """R2-105 / v2.38.0: 脱敏通知错误中的内网 host、路径令牌（如 /bot<token>/、webhook key）与查询参数凭据。"""
-    from app.core.net_safety import mask_secrets
 
     def _mask_path(path: str) -> str:
         if not path:
@@ -623,7 +701,96 @@ def send_test(
     return sanitized
 
 
-def _enqueue_pending_notification(*, title: str, content: str, event_key: str | None, at: datetime) -> None:
+def _webpush_enabled(config: dict[str, Any]) -> bool:
+    enabled = {legacy_notify.normalize_channel_id(k): v for k, v in _get_channel_enabled_map(config).items()}
+    return enabled.get("webpush", True)
+
+
+def _enabled_targets(config: dict[str, Any]) -> list[str]:
+    targets = legacy_notify.list_enabled_channel_ids(config)
+    if _webpush_enabled(config):
+        targets.append("webpush")
+    return targets
+
+
+def _routed_channels(
+    config: dict[str, Any], category: str, channels: list[str] | None,
+) -> list[str] | None:
+    if channels is None and not config.get("__channel_event_routes"):
+        return None
+    requested = None if channels is None else {legacy_notify.normalize_channel_id(c) for c in channels}
+    return [
+        cid for cid in _enabled_targets(config)
+        if (requested is None or cid in requested) and legacy_notify.channel_accepts_category(config, cid, category)
+    ]
+
+
+def _worker_webpush(db: Session, title: str, content: str, url: str) -> dict[str, Any]:
+    """Release the dedicated worker connection before contacting any browser endpoint."""
+    from sqlalchemy import select, update
+    from app.models.push_subscription import PushSubscription
+    from app.services import webpush
+
+    targets = db.execute(select(PushSubscription.id, PushSubscription.endpoint, PushSubscription.p256dh,
+                                PushSubscription.auth).where(PushSubscription.enabled.is_(True))).all()
+    vapid = webpush.get_or_create_vapid_config(db) if targets else {}
+    db.commit()
+    payload = json.dumps(dict(title=title[:120], body=content[:400], url=url or "/",
+                              icon="/icon-192x192.png", tag="cloudautostrm-push"), ensure_ascii=False)
+    results = []
+    for sub in targets:
+        info = dict(endpoint=sub.endpoint, keys=dict(p256dh=sub.p256dh, auth=sub.auth))
+        try:
+            webpush._call_pywebpush(subscription_info=info, data_json=payload,
+                                    vapid_private_key=vapid["private_key_pem"], vapid_claims={"sub": vapid["subject"]})
+            results.append((sub, True, False))
+        except Exception as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            logger.debug("Web Push failed for subscription %s (%s)", sub.id, type(exc).__name__)
+            results.append((sub, False, status in (404, 410)))
+    for sub, ok, expired in results:
+        values = dict(last_ok_at=datetime.now(ZoneInfo("UTC")), fail_count=0) if ok else dict(fail_count=PushSubscription.fail_count + 1)
+        if expired:
+            values["enabled"] = False
+        db.execute(update(PushSubscription).where(PushSubscription.id == sub.id,
+                   PushSubscription.endpoint == sub.endpoint, PushSubscription.auth == sub.auth).values(**values))
+    sent = sum(ok for _, ok, _ in results)
+    return dict(channel="webpush", ok=bool(sent or not targets), total=len(targets), sent=sent,
+                failed=len(targets) - sent, disabled=sum(expired for _, _, expired in results))
+
+
+def _deliver(
+    db: Session, title: str, content: str, merged: dict[str, Any], targets: list[str] | None,
+    *, explicit: bool = False, url: str = "/",
+) -> list[dict[str, Any]]:
+    # Only a dedicated notification worker owns its transaction. Never commit a caller's business session.
+    if db.info.get("notification_worker"):
+        db.commit()
+    # legacy_notify.send 将空列表视为广播，过滤后没有目标时必须跳过调用。
+    legacy = None if targets is None else [cid for cid in targets if cid != "webpush"]
+    results = []
+    if legacy is None or legacy:
+        results = _send_with_retry(title, content, merged=merged, channels=legacy, max_attempts=3)
+    want_webpush = _webpush_enabled(merged) if targets is None else "webpush" in targets
+    if want_webpush:
+        try:
+            from app.services import webpush
+
+            send_push = _worker_webpush if db.info.get("notification_worker") else webpush.send_webpush_to_all
+            wp_res = send_push(db, title, content, url=url)
+            if explicit or int(wp_res.get("total") or 0) > 0:
+                results.append(wp_res)
+        except Exception as wp_exc:
+            error = mask_secrets(scrub_sensitive_text(str(wp_exc), max_len=160))
+            logger.warning("Web Push 通知发送异常: %s", error)
+            results.append({"channel": "webpush", "ok": False, "error": error})
+    return results
+
+
+def _enqueue_pending_notification(
+    *, title: str, content: str, event_key: str | None, at: datetime,
+    category: str | None = None, channels: list[str] | None = None,
+) -> None:
     global _HAS_QUIET_PENDING
     with _PENDING_LOCK:
         if len(_PENDING) >= _MAX_PENDING_ITEMS:
@@ -634,10 +801,41 @@ def _enqueue_pending_notification(*, title: str, content: str, event_key: str | 
                 "title": str(title or "").strip(),
                 "content": str(content or "").strip(),
                 "event_key": str(event_key or "") or None,
+                "category": category or legacy_notify.resolve_event_category(event_key),
+                "channels": None if channels is None else {legacy_notify.normalize_channel_id(c) for c in channels},
                 "at": at,
             }
         )
         _HAS_QUIET_PENDING = True
+
+
+def _quiet_batches(config: dict[str, Any], batch: list[dict[str, Any]]):
+    """仅合并可见记录完全相同的渠道，标题中的条数也只统计该渠道可见的记录。"""
+    if not config.get("__channel_event_routes") and all(e.get("channels") is None for e in batch):
+        yield None, range(len(batch))
+        return
+    groups: dict[tuple[int, ...], list[str]] = {}
+    for cid in _enabled_targets(config):
+        indices = tuple(
+            i for i, e in enumerate(batch)
+            if (e.get("channels") is None or cid in e["channels"])
+            and legacy_notify.channel_accepts_category(config, cid, e["category"])
+        )
+        if indices:
+            groups.setdefault(indices, []).append(cid)
+    for indices, targets in groups.items():
+        yield targets, indices
+
+
+def _quiet_summary(batch: list[dict[str, Any]]) -> tuple[str, str]:
+    lines = []
+    for entry in batch:
+        at_dt = entry.get("at")
+        hm = at_dt.strftime("%H:%M") if isinstance(at_dt, datetime) else "--:--"
+        title = str(entry.get("title") or "通知").strip()
+        body = " ".join(str(entry.get("content") or "").splitlines()).strip()[:80]
+        lines.append(f"[{hm}] {title} - {body}")
+    return f"夜间合并通知（{len(batch)} 条）", "\n".join(lines)
 
 
 def flush_pending_notifications(
@@ -665,16 +863,6 @@ def flush_pending_notifications(
         _PENDING.clear()
         _HAS_QUIET_PENDING = False
 
-    title = f"夜间合并通知（{len(batch)} 条）"
-    lines: list[str] = []
-    for entry in batch:
-        at_dt = entry.get("at")
-        hm = at_dt.strftime("%H:%M") if isinstance(at_dt, datetime) else "--:--"
-        e_title = str(entry.get("title") or "通知").strip()
-        e_body = " ".join(str(entry.get("content") or "").splitlines()).strip()[:80]
-        lines.append(f"[{hm}] {e_title} - {e_body}")
-    content = "\n".join(lines)
-
     try:
         from app.core.outbound import load_outbound_proxy_config
 
@@ -683,37 +871,23 @@ def flush_pending_notifications(
         logger.debug("warmup outbound proxy before flush_pending_notifications failed: %s", exc)
     merged = dict(legacy_notify.DEFAULT_PUSH_CONFIG)
     merged.update(config or {})
-    try:
-        results = _send_with_retry(title, content, merged=merged, channels=None, max_attempts=3)
-        # T9: 静默期聚合通知同样下发至 Web Push 订阅端
+    flushed = set()
+    for targets, indices in _quiet_batches(config, batch):
+        title, content = _quiet_summary([batch[i] for i in indices])
         try:
-            from app.services import webpush
-
-            wp_res = webpush.send_webpush_to_all(db, title, content, url="/logs")
-            if int(wp_res.get("total") or 0) > 0:
-                results.append(wp_res)
-        except Exception as wp_exc:
-            logger.debug("聚合通知 Web Push 发送异常: %s", wp_exc)
-        try:
-            from app.services import operation_logs
-
+            results = _deliver(db, title, content, merged, targets, url="/logs")
+            flushed.update(indices)
             ok_cnt = sum(1 for r in results if isinstance(r, dict) and r.get("ok"))
-            operation_logs.write_operation_log(
+            _write_notify_op_log(
                 db,
-                module="notify",
                 action="flush_aggregate",
                 status="success" if (not results or ok_cnt > 0) else "failed",
-                trigger="runtime",
-                target_type="notification",
                 target_name=title[:128],
                 summary=f"{title}（成功 {ok_cnt}/{len(results)} 渠道）",
             )
         except Exception:
-            logger.debug("写入聚合通知运行日志失败", exc_info=True)
-        return len(batch)
-    except Exception:
-        logger.warning("夜间合并通知发送异常", exc_info=True)
-        return 0
+            logger.warning("夜间合并通知发送异常", exc_info=True)
+    return len(flushed)
 
 
 def _write_notify_op_log(
@@ -776,6 +950,17 @@ def clear_window_aggregated_notifications() -> None:
             logger.debug("cancel notify aggregate timer ignored: %s", exc)
 
 
+def _window_batches(batches):
+    for (ev_key, work_key), items in batches:
+        # 同一事件和作品也可能带有不同的工作流类别覆盖。
+        default = legacy_notify.resolve_event_category(ev_key)
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for item in items:
+            groups.setdefault(item.get("category") or default, []).append(item)
+        for category, group in groups.items():
+            yield ev_key, work_key, category, group
+
+
 def flush_window_aggregated_notifications(
     db: Session,
     *,
@@ -784,7 +969,7 @@ def flush_window_aggregated_notifications(
 ) -> int:
     """v2.66.0: 全天候按 `(event_key, work_key)` 将窗口期内多条通知合并为 1 条结构化摘要发出。"""
     with _WINDOW_AGG_LOCK:
-        keys = [bucket_key] if (bucket_key is not None and bucket_key in _WINDOW_AGG_BUCKETS) else list(_WINDOW_AGG_BUCKETS.keys())
+        keys = [bucket_key] if bucket_key is not None else list(_WINDOW_AGG_BUCKETS)
         batches: list[tuple[tuple[str, str], list[dict[str, Any]]]] = []
         for k in keys:
             items = _WINDOW_AGG_BUCKETS.pop(k, None)
@@ -802,7 +987,10 @@ def flush_window_aggregated_notifications(
     merged = dict(legacy_notify.DEFAULT_PUSH_CONFIG)
     merged.update(config or {})
     total_flushed = 0
-    for (ev_key, work_key), items in batches:
+    for ev_key, work_key, category, items in _window_batches(batches):
+        targets = _routed_channels(config, category, None)
+        if targets == []:
+            continue
         if len(items) == 1:
             title = str(items[0]["title"])
             content = str(items[0]["content"])
@@ -811,7 +999,7 @@ def flush_window_aggregated_notifications(
             lines = [f"• {str(it['content']).splitlines()[0][:140]}" for it in items]
             content = "\n".join(lines)
         try:
-            _send_with_retry(title, content, merged=merged, channels=None, max_attempts=3)
+            _deliver(db, title, content, merged, targets)
             _write_notify_op_log(
                 db,
                 action="window_aggregate_flush",
@@ -865,10 +1053,12 @@ def send_runtime(
             )
             return []
         eff_title, eff_content = rendered
-
+    else:
+        eff_content = display_summary(eff_content)
     if not eff_content:
         return []
     config = get_runtime_notification_config(db)
+    category = legacy_notify.resolve_event_category(event_key, ctx)
 
     agg_window = max(0, int(templates.get("aggregate_window_s") or 0))
     if not bypass_quiet_hours:
@@ -879,6 +1069,8 @@ def send_runtime(
                     title=eff_title,
                     content=eff_content,
                     event_key=event_key,
+                    category=category,
+                    channels=channels,
                     at=at_dt,
                 )
                 logger.info("通知处于静默聚合窗口（%ds），已暂存待合并：%s", agg_window, eff_title[:60])
@@ -919,7 +1111,7 @@ def send_runtime(
 
         with _WINDOW_AGG_LOCK:
             bucket = _WINDOW_AGG_BUCKETS.setdefault(bkey, [])
-            bucket.append({"title": eff_title, "content": eff_content, "event_key": event_key, "at": time.monotonic()})
+            bucket.append({"title": eff_title, "content": eff_content, "category": category})
             # StaticPool 内存库严禁启动跨线程后台 Timer（防 Linux CI 下 C 层 SIGSEGV 或跨用例污染）
             if (not is_static_pool) and (bkey not in _WINDOW_AGG_TIMERS):
                 tm = threading.Timer(float(agg_window), _timer_flush)
@@ -928,7 +1120,10 @@ def send_runtime(
                 tm.start()
         return [{"channel": "aggregate_window", "ok": True, "queued": True, "window_s": agg_window, "bucket_key": list(bkey)}]
 
-    if not bypass_dedup and _should_dedup(eff_title, eff_content):
+    targets = _routed_channels(config, category, channels)
+    if targets == []:
+        return []
+    if not bypass_dedup and _should_dedup(eff_title, eff_content, targets=targets):
         logger.info("重复通知已自动去重跳过：%s", eff_title[:60])
         return []
 
@@ -943,27 +1138,7 @@ def send_runtime(
     if isinstance(tg_reply_markup, dict) and tg_reply_markup:
         merged["TG_REPLY_MARKUP"] = tg_reply_markup
     try:
-        want_webpush = channels is None or any(str(c).strip().lower() == "webpush" for c in channels)
-        legacy_channels = (
-            [c for c in channels if str(c).strip().lower() != "webpush"]
-            if channels is not None
-            else None
-        )
-        results: list[dict[str, Any]] = []
-        if legacy_channels is None or len(legacy_channels) > 0:
-            results.extend(
-                _send_with_retry(eff_title, eff_content, merged=merged, channels=legacy_channels, max_attempts=3)
-            )
-        if want_webpush:
-            try:
-                from app.services import webpush
-
-                wp_res = webpush.send_webpush_to_all(db, eff_title, eff_content)
-                if int(wp_res.get("total") or 0) > 0 or (channels is not None and "webpush" in [str(c).lower() for c in channels]):
-                    results.append(wp_res)
-            except Exception as wp_exc:
-                logger.warning("Web Push 通知发送异常: %s", wp_exc)
-                results.append({"channel": "webpush", "ok": False, "error": str(wp_exc)[:160]})
+        results = _deliver(db, eff_title, eff_content, merged, targets, explicit=channels is not None)
         ok_channels = [str(r.get("channel") or "unknown") for r in results if isinstance(r, dict) and r.get("ok")]
         fail_channels = [
             f"{r.get('channel') or 'unknown'}({str(r.get('error') or 'err')[:80]})"

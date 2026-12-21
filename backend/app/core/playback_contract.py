@@ -10,13 +10,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import hmac
+import ipaddress
+import json
 import logging
 import math
+import os
 import re
+import threading
+import time
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from app.core.net_safety import normalize_account_proxy_url as _core_normalize_account_proxy_url
+from app.core.net_safety import scrub_sensitive_text, validate_outbound_url
 from app.core.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -119,15 +125,26 @@ DL2_DRIVE_SPECS: dict[str, Dl2DriveSpec] = {
         default_ttl=600,
         note="支持真 302 直连与服务端 8 MiB 流式反代（auto 模式未限速走 302、检测 ms=1024 限速自动切 8 MiB 流代）",
     ),
+    "xunlei": Dl2DriveSpec(
+        drive_key="xunlei", drive_type="xunlei", label="迅雷网盘",
+        mode="proxy", ua_bound=True, follow_cdn_hop=False, default_ttl=600,
+        note="仅支持服务器中转播放，使用账号的下载 User-Agent",
+    ),
+    "baidu": Dl2DriveSpec(
+        drive_key="baidu", drive_type="baidu", label="百度网盘",
+        mode="proxy", ua_bound=True, follow_cdn_hop=False, default_ttl=600,
+        note="仅支持服务器中转播放，使用固定下载 User-Agent",
+    ),
 }
 
-# v3.2.0: 8 大网盘全接入（6 盘真 302 + 2 盘流式反代；光鸭默认 auto 按 ms=1024 自动切流代）
+# 10 个原生盘。迅雷、百度仅允许服务器中转，不能作为 CAS 源。
+DL2_PROXY_ONLY_DRIVES = frozenset({"xunlei", "baidu"})
 DL2_SUPPORTED: dict[str, str] = {spec.drive_key: spec.drive_type for spec in DL2_DRIVE_SPECS.values()}
 
 # 反向映射：DriveAccount.drive_type -> /dl2/{drive_key}
 DL2_DRIVE_TYPE_TO_KEY: dict[str, str] = {spec.drive_type: spec.drive_key for spec in DL2_DRIVE_SPECS.values()}
 
-# v3.2.0：可选边缘插件驱动规格（DL2_DRIVE_SPECS 严格保持 8 原生盘，零 DB 依赖）
+# 可选边缘插件驱动规格（与 10 个原生盘分开，零 DB 依赖）
 DL2_PLUGIN_DRIVE_SPECS: dict[str, Dl2DriveSpec] = {
     "openlist": Dl2DriveSpec(
         drive_key="openlist",
@@ -142,8 +159,17 @@ DL2_PLUGIN_DRIVE_SPECS: dict[str, Dl2DriveSpec] = {
 }
 
 
+DL2_DRIVE_TYPE_TO_KEY.update({s.drive_type: k for k, s in DL2_PLUGIN_DRIVE_SPECS.items()})
+
+
+def advisory_direct_headers(drive, metadata, headers):
+    return (drive == "guangya" and bool(metadata.get("redirect_safe") or metadata.get("direct_link"))
+            and metadata.get("redirect_safe") is not False and not metadata.get("headers_required")
+            and all(k.lower() in {"user-agent", "referer"} for k, _ in headers))
+
+
 def get_dl2_drive_spec(drive_key: str | None, *, include_plugins: bool = False) -> Dl2DriveSpec | None:
-    """按短键查询 /dl2/ 驱动规格（默认仅 8 原生盘；include_plugins=True 合并边缘插件）。"""
+    """按短键查询 /dl2/ 驱动规格（默认仅 10 个原生盘，include_plugins=True 合并边缘插件）。"""
     key = str(drive_key or "").strip().lower()
     spec = DL2_DRIVE_SPECS.get(key)
     if spec is not None:
@@ -166,8 +192,21 @@ DEFAULT_123_DOWNLOAD_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/122.0.0.0 Safari/537.36"
 )
-# v2.61.3 (WP-4.1): 123 云盘默认传输策略单一真相源（内网真 302 + 外网单跳流代防跨城 realc 1010 / Referer 403）
-DEFAULT_PAN123_TRANSPORT = "wan_proxy"
+# v3.3.0-beta.3: 123 云盘默认传输策略统一为真 302 直连（零服务器带宽；已内置纯 Web + 同 Token Android 双通道自愈）
+DEFAULT_PAN123_TRANSPORT = "redirect"
+# v3.3.0-beta.3: 8 盘风控等级排序单一真相源（数值越小风控越松，跨盘低风控卸载与 CAS 备源优先路由）
+DRIVE_RISK_PRIORITY: dict[str, int] = {
+    "139": 10,
+    "guangya": 20,
+    "189": 30,
+    "123": 40,
+    "uc": 60,
+    "quark": 65,
+    "aliyun": 85,
+    "115": 95,
+}
+HIGH_RISK_OFFLOAD_SOURCE_DRIVES: frozenset[str] = frozenset({"115", "aliyun", "quark"})
+CROSS_DRIVE_OFFLOAD_MODES: tuple[str, ...] = ("off", "wan_only", "always")
 # v3.2.0: 光鸭云盘传输策略与流代必需头单一真相源（signedURL 不绑 Cookie 支持客户端真 302；auto 按 ms=1024 限速自动分流）
 DEFAULT_GUANGYA_TRANSPORT = "auto"
 DEFAULT_GUANGYA_REFERER = "https://www.guangyapan.com/"
@@ -183,6 +222,9 @@ DEFAULT_QUARK_DOWNLOAD_UA = (
     "Chrome/131.0.0.0 Safari/537.36"
 )
 
+DEFAULT_XUNLEI_DOWNLOAD_UA = "Dalvik/2.1.0 (Linux; U; Android 12; M2004J7AC Build/SP1A.210812.016)"
+DEFAULT_BAIDU_DOWNLOAD_UA = "softxm;netdisk"
+
 # v3.1.0 / v3.2.0: 同网盘主/子号分流 + 纯秒传灾备盘角色单一真相源常量
 DRIVE_ACCOUNT_ROLES: tuple[str, ...] = ("standalone", "master", "sub_player", "cas_backup")
 NON_INGEST_DRIVE_ROLES: tuple[str, ...] = ("sub_player", "cas_backup")
@@ -192,7 +234,7 @@ MASTER_PLAYBACK_POLICIES: tuple[str, ...] = (
     "master_storage_only",
     "master_active",
 )
-OFFLOAD_MODES: tuple[str, ...] = ("auto", "post_ingest_mirror", "jit", "mirror_only")
+OFFLOAD_MODES: tuple[str, ...] = ("existing_only", "auto", "post_ingest_mirror", "jit", "mirror_only")
 DL2_STICKY_SCOPES: tuple[str, ...] = ("auto", "client_ip", "client_ip_path", "device_id")
 DEFAULT_REPLICA_CACHE_DIR = "/_cloudautostrm_play_cache"
 DEFAULT_REPLICA_QUOTA_GB = 200
@@ -289,13 +331,42 @@ def ensure_115_upstream_user_agent(
     return tuple(out)
 
 
+def proxy_only_download_info(
+    *, fid: str, url: str, size: int, ua: str, api_source: str, expires_at: int | None = None,
+) -> dict[str, Any]:
+    """仅交给 Go 流代。CDN 使用签链 UA，账号认证头不得离开控制面。"""
+    try:
+        # Go 在实际连接时校验 DNS。这里先拦截危险字面地址与 URL 内嵌凭据。
+        url = validate_outbound_url(url, allow_private_networks=False, allow_loopback=False, resolve_dns=False)
+        parsed = urlsplit(url)
+        if parsed.username is not None or not ua.isascii() or not ua.isprintable() or not ua.strip():
+            raise ValueError(scrub_sensitive_text("下载参数无效"))
+        deadlines = [] if expires_at is None else [expires_at]
+        for key, values in parse_qs(parsed.query, keep_blank_values=True).items():
+            if key.lower() in {"e", "exp", "expire", "expires"}:
+                for raw in values:
+                    timestamp = int(raw)
+                    deadlines.append(timestamp // 1000 if timestamp >= 1_000_000_000_000 else timestamp)
+        ttl = min(900, int(min(deadlines) - time.time() - 60)) if deadlines else 600
+        length = int(size or 0)
+    except (ValueError, TypeError, OverflowError):
+        raise ValueError(scrub_sensitive_text("下载地址、请求头或元数据无效")) from None
+    if ttl < 10:  # resolver 最短缓存 10 秒，不允许缓存至安全余量以内。
+        raise ValueError(scrub_sensitive_text("下载地址已过期或即将过期"))
+    return {
+        "fid": fid, "url": url, "size": max(0, length), "headers": {"User-Agent": ua},
+        "headers_required": True, "mode": "proxy", "redirect_safe": False, "direct_link": False,
+        "ttl_sec": ttl, "api_source": api_source,
+    }
+
+
 def ensure_upstream_playback_headers(
     headers: tuple[tuple[str, str], ...] | list[tuple[str, str]] | None,
     *,
     drive_key: str,
     user_agent: str = "",
 ) -> tuple[tuple[str, str], ...]:
-    """按网盘协议补齐服务端单跳流代必需头：115 补 User-Agent，123 补 Referer 与 User-Agent。"""
+    """按网盘协议补齐流代必需头。迅雷和百度仅向上游提供下载 UA。"""
     dk = str(drive_key or "").strip().lower()
     if dk == "115":
         return ensure_115_upstream_user_agent(headers, drive_key=dk, user_agent=user_agent)
@@ -314,12 +385,16 @@ def ensure_upstream_playback_headers(
     elif dk in ("quark", "uc"):
         if not any(k.lower() == "user-agent" for k, _ in out):
             out.append(("User-Agent", DEFAULT_QUARK_DOWNLOAD_UA))
+    elif dk in DL2_PROXY_ONLY_DRIVES:
+        default = DEFAULT_XUNLEI_DOWNLOAD_UA if dk == "xunlei" else DEFAULT_BAIDU_DOWNLOAD_UA
+        ua = next((v for k, v in out if k.lower() == "user-agent" and v.strip()), default)
+        return (("User-Agent", ua),)
     return tuple(out)
 
 
 # v2.61.3 (PB-06 / INV-15): 显式同厂商 CDN 信任域族（严格按完全匹配或 .suffix 判定，严禁裸 substring 匹配）
 _SAME_VENDOR_CDN_FAMILIES: tuple[tuple[str, ...], ...] = (
-    ("123pan.cn", "123pan.com", "123295.com", "cjjd19.com", "123684.com", "123865.com", "123912.com", "123592.com", "123242.com"),
+    ("123pan.cn", "123pan.com", "123295.com", "123773.com", "cjjd18.com", "cjjd19.com", "cjjd15.com", "123684.com", "123865.com", "123912.com", "123592.com", "123242.com"),
     ("quark.cn",),
     ("uc.cn", "ucweb.com"),
     ("115.com", "115cdn.net"),
@@ -327,6 +402,8 @@ _SAME_VENDOR_CDN_FAMILIES: tuple[tuple[str, ...], ...] = (
     ("cloud.189.cn", "189.cn", "ctfile.com", "ctyunxs.cn"),
     ("139.com", "mcloud.139.com"),
     ("guangyapan.com", "guangyacdn.com", "guangya.cn"),
+    ("xunlei.com",),
+    ("baidu.com", "baidupcs.com"),
 )
 
 
@@ -380,7 +457,8 @@ def strip_cross_origin_redirect_headers(
     next_origin, next_host = _normalized_origin_and_host(next_url)
     if init_origin and next_origin and init_origin == next_origin:
         return out
-    if init_host and next_host and _is_same_vendor_cdn_host(init_host, next_host):
+    downgrade = init_origin.startswith("https://") and not next_origin.startswith("https://")
+    if not downgrade and init_host and next_host and _is_same_vendor_cdn_host(init_host, next_host):
         return {k: v for k, v in out.items() if str(k).lower() != "authorization"}
     sensitive = {"authorization", "cookie", "referer"}
     return {k: v for k, v in out.items() if str(k).lower() not in sensitive}
@@ -397,6 +475,19 @@ class Dl2Error(Exception):
         self.message = message
         self.http_status = http_status
         self.detail = detail
+
+    @property
+    def reason_code(self):
+        if self.code == "DL2_PATH_NOT_FOUND":
+            return "not_found"
+        if self.code == "DL2_MASTER_PLAYBACK_BLOCKED" and self.detail == "replica_unavailable":
+            return "replica_unavailable"
+        if self.code in {"DL2_ADMISSION_DENIED", "DL2_NO_ACCOUNT", "DL2_DISABLED",
+                         "DL2_MASTER_PLAYBACK_BLOCKED", "EDGE_DRIVE_FORBIDDEN"}:
+            return "local_denied"
+        if self.http_status == 429 and self.code == "DL2_UPSTREAM_FAILED":
+            return "upstream_rate_limit"
+        return "upstream_error" if self.http_status == 502 else "local_denied"
 
 
 class Dl2DisabledError(Dl2Error):
@@ -426,7 +517,7 @@ class Dl2DriveUnsupportedError(Dl2Error):
         supported_text = " / ".join(sorted(DL2_SUPPORTED.keys()))
         super().__init__(
             "DL2_DRIVE_UNSUPPORTED",
-            f"自研 302 暂不支持驱动：{drive}（当前支持：{supported_text}）",
+            scrub_sensitive_text(f"/dl2/ 暂不支持驱动「{drive}」（已支持 {supported_text}）"),
             http_status=501,
         )
 
@@ -439,6 +530,29 @@ class Dl2InvalidPathError(Dl2Error):
 class Dl2PathNotFoundError(Dl2Error):
     def __init__(self, message: str = "目标路径不存在或为目录") -> None:
         super().__init__("DL2_PATH_NOT_FOUND", message, http_status=404)
+
+
+class Dl2AdmissionDeniedError(Dl2Error):
+    def __init__(self, reason: str):
+        from app.core.net_safety import scrub_sensitive_text
+
+        messages = {
+            "recent_ip_history": "115 账号处于 120 分钟跨 IP 保护窗内，暂拒新 IP 播放（家宽请在工作台切换「家里的 NAS」合槽，或等待冷却/增加子号）",
+            "max_egress_reached": "账号并发出口数已达上限，请稍后重试或增加播放子号",
+            "storage_master_blocked": "主号已设为纯存储禁播且子号暂无可用副本（可在工作台开启冷门片临时放行或等待后台铺片）",
+            "risk_freeze": "账号风控冷却中，请稍后重试",
+            "no_verified_backup": "原账号暂不可用，未找到内容已核验的可播放副本",
+            "write_budget_exceeded": "网盘写入次数已达上限，请稍后重试",
+            "resolve_budget": "账号解析次数已达上限，请稍后重试",
+            "daily_budget": "账号今日解析次数已达上限",
+            "always_proxy_edge_disabled": "该账号已开启「始终走服务器中转」，暂不允许通过外部边缘节点直连播放",
+        }
+        key = scrub_sensitive_text(reason).strip().lower().replace(" ", "_")
+        key = {"risk_frozen": "risk_freeze", "account_frozen": "risk_freeze",
+               "egress_capacity": "max_egress_reached", "write_budget": "write_budget_exceeded"}.get(key, key)
+        self.reason = key
+        super().__init__("DL2_ADMISSION_DENIED", messages.get(key, "播放请求暂未获准，请检查账号状态后重试"),
+                         http_status=503, detail=key)
 
 
 class Dl2NoAccountError(Dl2Error):
@@ -531,15 +645,27 @@ def resolve_dl2_drive_key(drive_type_or_key: str) -> str:
 
 
 def _get_dl2_anchor_hmac_key(url_token: str | None = None) -> bytes:
-    """v2.50.0 (B-01): 派生锚点 HMAC-SHA256 签名密钥（优先绑定 dl2_url_token，为空时派生自本机持久化服务端密钥）。"""
+    """Phase 4-3 (B-01 / dot §1.3): 使用独立物理 STRM 播放签名密钥派生锚点 HMAC-SHA256 密钥，与登录 JWT 解耦。"""
     tok = str(url_token or "").strip()
-    server_secret = (
-        str(getattr(settings, "jwt_secret_key", "") or "").strip()
-        or str(getattr(settings, "internal_runtime_notify_token", "") or "").strip()
-        or str(getattr(settings, "credential_encryption_key", "") or "").strip()
-        or "cloudautostrm-fallback-anchor-key"
-    )
+    server_secret = str(getattr(settings, "strm_signing_key", "") or "").strip()
+    if not server_secret:
+        raise RuntimeError("strm_signing_key 未初始化，拒绝签发或校验 STRM 锚点")
     material = f"dl2-anchor-v1|{tok}|{server_secret}".encode("utf-8")
+    return hashlib.sha256(material).digest()
+
+
+def _get_dl2_anchor_prev_hmac_key(url_token: str | None = None) -> bytes | None:
+    """仅用于播放验证路径限时验旧 STRM 锚点（绝不签新链、绝不恢复登录会话）；泄露撤旧或超期时立即返回 None。"""
+    import time
+
+    prev_secret = str(getattr(settings, "strm_signing_key_prev", "") or "").strip()
+    if not prev_secret:
+        return None
+    exp = int(getattr(settings, "strm_signing_key_prev_expires_at", 0) or 0)
+    if exp > 0 and time.time() >= exp:
+        return None
+    tok = str(url_token or "").strip()
+    material = f"dl2-anchor-v1|{tok}|{prev_secret}".encode("utf-8")
     return hashlib.sha256(material).digest()
 
 
@@ -553,7 +679,7 @@ def sign_dl2_anchor(
     file_size: int = 0,
     url_token: str | None = None,
 ) -> str:
-    """v2.50.0 (B-01/B-02/M-03/M-04): 对 (drive, path, aid, fid, pc, sz) 生成 20-hex 截断 HMAC-SHA256 签名。"""
+    """v2.50.0 (B-01/B-02/M-03/M-04): 对 (drive, path, aid, fid, pc, sz) 生成 20-hex 截断 HMAC-SHA256 签名（仅用当前主播放密钥）。"""
     dkey = resolve_dl2_drive_key(drive_key)
     norm_p = normalize_dl2_path(clean_path, decode=False)
     fid_s = str(fid or "").strip()
@@ -576,10 +702,7 @@ def verify_dl2_anchor(
     sig: str | None = None,
     url_token: str | None = None,
 ) -> tuple[str | None, str, int | None, int, bool]:
-    """v2.50.0 (B-01): 严格校验 URL 锚点 HMAC 签名；未签名或任何字段被篡改均静默丢弃并回退 DB 路径查表。
-
-    返回 (verified_fid, verified_pick_code, verified_account_id, verified_size, verified_ok)。
-    """
+    """v2.50.0 (B-01) / Phase 4-3: 严格校验 URL 锚点 HMAC 签名；先验当前播放密钥，若在过渡窗内再验旧播放/兼容密钥。"""
     fid_clean = sanitize_dl2_anchor_param(fid)
     sig_clean = str(sig or "").strip().lower()
     if not fid_clean or not sig_clean or not _ANCHOR_SIG_RE.match(sig_clean):
@@ -594,18 +717,17 @@ def verify_dl2_anchor(
         sz_i = max(0, int(file_size or 0))
     except (TypeError, ValueError):
         return None, "", None, 0, False
-    expected = sign_dl2_anchor(
-        drive_key=dkey,
-        clean_path=clean_path,
-        fid=fid_clean,
-        pick_code=pc_clean,
-        account_id=aid_i,
-        file_size=sz_i,
-        url_token=url_token,
-    )
-    if not hmac.compare_digest(sig_clean, expected):
-        return None, "", None, 0, False
-    return fid_clean, pc_clean, (aid_i if aid_i > 0 else None), sz_i, True
+    norm_p = normalize_dl2_path(clean_path, decode=False)
+    payload = f"v1|{dkey}|{norm_p}|{aid_i}|{fid_clean}|{pc_clean}|{sz_i}".encode("utf-8")
+    expected = hmac.new(_get_dl2_anchor_hmac_key(url_token), payload, hashlib.sha256).hexdigest()[:20]
+    if hmac.compare_digest(sig_clean, expected):
+        return fid_clean, pc_clean, (aid_i if aid_i > 0 else None), sz_i, True
+    prev_key = _get_dl2_anchor_prev_hmac_key(url_token)
+    if prev_key is not None:
+        prev_expected = hmac.new(prev_key, payload, hashlib.sha256).hexdigest()[:20]
+        if hmac.compare_digest(sig_clean, prev_expected):
+            return fid_clean, pc_clean, (aid_i if aid_i > 0 else None), sz_i, True
+    return None, "", None, 0, False
 
 
 # ---------------------------------------------------------------------------
@@ -678,12 +800,44 @@ def parse_proxy_target_listen_addr(target: dict[str, Any]) -> tuple[str, int]:
 # ---------------------------------------------------------------------------
 
 DEFAULT_ACCEL_CONFIG: dict[str, Any] = {
+    "multichunk_enabled": True,
+    "multichunk_lanes": 0,
+    "multichunk_chunk_mb": 0,
+    "shared_block_cache_enabled": False,
+    "shared_block_cache_dir": "",
+    "shared_block_cache_max_gb": 20,
     "head_cache_enabled": True,
     "head_cache_mb_per_file": 16,
     "head_cache_max_total_mb": 512,
     "prefetch_chunks": 1,
     "nginx_zero_buffering": True,
 }
+
+
+_BLOCK_CACHE_PROTECTED_DIRS = frozenset({
+    "", "/etc", "/bin", "/sbin", "/usr", "/lib", "/lib64", "/proc", "/sys", "/dev", "/run",
+    "/var/run", "/boot", "/root", "/strm", "/app", "/app/backend", "/app/backend/app",
+    "/app/backend/data", "/app/core", "/app/frontend",
+})
+
+
+def _normalize_shared_block_cache_dir(raw_val: Any, *, strict: bool) -> str:
+    if not isinstance(raw_val, str):
+        if strict:
+            raise ValueError("shared_block_cache_dir 必须是字符串路径")
+        return ""
+    path = raw_val.strip()
+    normalized = re.sub(r"[/\\]+", "/", path).rstrip("/").lower()
+    absolute = path.startswith("/") or (os.name == "nt" and re.match(r"^[a-zA-Z]:[/\\]", path) is not None)
+    unsafe = (
+        not absolute or normalized in _BLOCK_CACHE_PROTECTED_DIRS or re.fullmatch(r"[a-z]:", normalized)
+        or any(part in {".", ".."} for part in normalized.split("/"))
+    )
+    if len(raw_val) > 512 or any(ord(ch) < 32 for ch in raw_val) or (path and unsafe):
+        if strict:
+            raise ValueError("shared_block_cache_dir 必须是安全的独立缓存目录绝对路径")
+        return ""
+    return path
 
 
 def normalize_accel_config(raw: dict[str, Any] | None, *, strict: bool = False) -> dict[str, Any]:
@@ -718,7 +872,31 @@ def normalize_accel_config(raw: dict[str, Any] | None, *, strict: bool = False) 
             iv = default
         return max(lo, min(hi, iv))
 
+    def _choice(key: str, allowed: tuple[int, ...]) -> int:
+        value = data.get(key, 0)
+        if isinstance(value, int) and not isinstance(value, bool) and value in allowed:
+            return value
+        if strict:
+            raise ValueError(f"{key} 必须是以下整数之一 {allowed}")
+        return 0
+
+    enabled = (
+        _parse_bool("shared_block_cache_enabled", False) if strict
+        else data.get("shared_block_cache_enabled") is True
+    )
+    raw_dir = data.get("shared_block_cache_dir", "")
+    block_dir = _normalize_shared_block_cache_dir(raw_dir, strict=strict)
+    # Corrupt stored values must never turn on writes to the default directory.
+    if not block_dir and (not isinstance(raw_dir, str) or raw_dir.strip(" ") or len(raw_dir) > 512):
+        enabled = False
+
     return {
+        "shared_block_cache_enabled": enabled,
+        "shared_block_cache_dir": block_dir,
+        "shared_block_cache_max_gb": _parse_int("shared_block_cache_max_gb", 20, 1, 200),
+        "multichunk_enabled": _parse_bool("multichunk_enabled", True),
+        "multichunk_lanes": _choice("multichunk_lanes", (0, 2, 3, 4, 5, 6)),
+        "multichunk_chunk_mb": _choice("multichunk_chunk_mb", (0, 1, 2, 4)),
         "head_cache_enabled": _parse_bool("head_cache_enabled", True),
         "head_cache_mb_per_file": _parse_int("head_cache_mb_per_file", 16, 2, 64),
         "head_cache_max_total_mb": _parse_int("head_cache_max_total_mb", 512, 64, 8192),
@@ -732,7 +910,8 @@ def normalize_accel_config(raw: dict[str, Any] | None, *, strict: bool = False) 
 # ---------------------------------------------------------------------------
 
 DEFAULT_PLAYBACK_FIRST_PLAY_CONFIG: dict[str, Any] = {
-    "mediainfo_preprobe_enabled": True,
+    "mediainfo_preprobe_enabled": False,
+    "dl2_prewarm_enabled": False,
     "max_changed_strm_trigger": 50,
     "max_batch_items": 15,
     "delay_seconds": 10.0,
@@ -819,6 +998,7 @@ def normalize_playback_first_play_config(raw: Any, *, strict: bool = False) -> d
         return round(max(lo, min(hi, fv)), 2)
 
     out["mediainfo_preprobe_enabled"] = _parse_bool("mediainfo_preprobe_enabled")
+    out["dl2_prewarm_enabled"] = _parse_bool("dl2_prewarm_enabled")
     out["write_sidecar_json"] = _parse_bool("write_sidecar_json")
     out["max_changed_strm_trigger"] = _parse_int("max_changed_strm_trigger", 1, 500)
     out["max_batch_items"] = _parse_int("max_batch_items", 1, 30)
@@ -826,3 +1006,123 @@ def normalize_playback_first_play_config(raw: Any, *, strict: bool = False) -> d
     out["interval_115_seconds"] = _parse_float("interval_115_seconds", 3.0, 30.0)
     out["interval_other_seconds"] = _parse_float("interval_other_seconds", 2.0, 30.0)
     return out
+
+
+_HARD_POLICY_BLOCK_MARKERS: tuple[str, ...] = (
+    "DL2_MASTER_PLAYBACK_BLOCKED",
+    "EDGE_DRIVE_FORBIDDEN",
+    "DL2_ADMISSION_DENIED",
+    "master_storage_only",
+    "只存片，不播放",
+)
+
+
+def is_hard_policy_block_error(exc: Exception, resp_text: str = "") -> bool:
+    """判断异常或上游响应是否命中播放硬保护策略（主号仅存片不播放等），供后台预探测/预热快速跳过熔断。"""
+    code = str(getattr(exc, "code", "") or "").strip()
+    combined = f"{code} {exc} {resp_text}"
+    return any(marker in combined for marker in _HARD_POLICY_BLOCK_MARKERS)
+
+
+_PREWARM_CFG_LOCK = threading.Lock()
+_PREWARM_CFG_CACHED: tuple[float, bool] | None = None
+_PREWARM_CFG_TTL_SEC = 15.0
+
+
+def set_dl2_prewarm_runtime_cache(value: bool | None) -> None:
+    """更新或清空进程内直链预热开关缓存（避免 shell 直接导入 core 模块）。"""
+    global _PREWARM_CFG_CACHED
+    with _PREWARM_CFG_LOCK:
+        _PREWARM_CFG_CACHED = None if value is None else (time.monotonic() + _PREWARM_CFG_TTL_SEC, bool(value))
+
+
+def get_dl2_prewarm_runtime_cache() -> bool | None:
+    now = time.monotonic()
+    with _PREWARM_CFG_LOCK:
+        cached = _PREWARM_CFG_CACHED
+        if cached is not None and cached[0] > now:
+            return cached[1]
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 8. v3.3.0 Stage 1A: 三层网络身份、受管临时目录统一清单、范围缓冲预算与策略代次
+# ---------------------------------------------------------------------------
+
+MANAGED_PLAYBACK_TEMP_DIRS: tuple[str, ...] = (
+    "/_cloudautostrm_play_cache",
+    "/_cloudautostrm_play_tmp",
+    "/_cas_cache",
+)
+
+DEFAULT_RANGE_BUFFER_MAX_TOTAL_MB = 128
+MIN_RANGE_BUFFER_MAX_TOTAL_MB = 16
+MAX_RANGE_BUFFER_MAX_TOTAL_MB = 1024
+
+
+def is_managed_playback_temp_path(raw_path: str | None) -> bool:
+    """判断路径是否位于系统受管播放/临时/CAS 缓存目录内（统一供扫盘排除与 GC 安全边界使用）。"""
+    clean = "/" + str(raw_path or "").strip().replace("\\", "/").lstrip("/")
+    while "//" in clean:
+        clean = clean.replace("//", "/")
+    low = clean.rstrip("/").lower()
+    if not low:
+        return False
+    for prefix in MANAGED_PLAYBACK_TEMP_DIRS:
+        p = prefix.rstrip("/").lower()
+        if low == p or low.startswith(p + "/"):
+            return True
+    return False
+
+
+def normalize_network_identity(raw_ip: str | None) -> str:
+    """将客户端 IP 归一化为网络统计身份（与 Go NormalizeNetworkIdentity 保持 1:1 契约）：
+    - IPv4 返回精确 IP 字符串；
+    - IPv4-mapped IPv6（::ffff:1.2.3.4）解包为 IPv4；
+    - IPv6 归一化为规范 `/64` 网段（如 `2001:db8:1:2::/64`），防隐私临时地址漂移。
+    """
+    text = str(raw_ip or "").strip()
+    if not text:
+        return ""
+    if "," in text:
+        text = text.split(",", 1)[0].strip()
+    if text.startswith("["):
+        end = text.find("]")
+        if end > 1:
+            text = text[1:end].strip()
+    elif text.count(":") == 1 and "." in text:
+        host_part, port_part = text.rsplit(":", 1)
+        if port_part.isdigit():
+            text = host_part.strip()
+    if "%" in text:
+        text = text.split("%", 1)[0].strip()
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return text
+    if isinstance(addr, ipaddress.IPv6Address):
+        mapped = addr.ipv4_mapped
+        if mapped is not None:
+            return str(mapped)
+        net = ipaddress.IPv6Network(f"{addr}/64", strict=False)
+        return str(net)
+    return str(addr)
+
+
+def clamp_range_buffer_max_total_mb(raw: Any, *, default: int = DEFAULT_RANGE_BUFFER_MAX_TOTAL_MB) -> int:
+    """将 Go 有界 8 MiB 分片全局内存上限钳制到 [16, 1024] MiB。"""
+    if isinstance(raw, bool) or raw is None:
+        return int(default)
+    try:
+        iv = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return int(default)
+    if iv <= 0:
+        return int(default)
+    return max(MIN_RANGE_BUFFER_MAX_TOTAL_MB, min(MAX_RANGE_BUFFER_MAX_TOTAL_MB, iv))
+
+
+def compute_routing_revision_token(payload: dict[str, Any]) -> str:
+    """计算播放路由与策略状态的确定性短哈希（16-hex），用于 Python 与 Go 双端统一缓存代次隔离。"""
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]

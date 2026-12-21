@@ -161,6 +161,7 @@ describe('v3.3.2 Dl302RoutingPanel single-drive compact, anti-hiding & probe car
       '@/components/ui/setting-card': { SettingCard: StubBox },
       '@/components/ui/toggle-switch': { ToggleSwitch: StubBox },
       '@/components/business/playback/Dl2PlaybackProbeCard.vue': ProbeCardStub,
+      './Dl302BasicDeploymentCard.vue': StubBox,
       '@/composables/useDriveTopologyMode': {
         useDriveTopologyMode: () => ({
           isReady: ref(true),
@@ -245,22 +246,23 @@ describe('v3.3.2 Dl302RoutingPanel single-drive compact, anti-hiding & probe car
     return renderToString(createSSRApp(Comp))
   }
 
-  it('shows compact single-drive card while keeping /dl2/ Token and ProbeCard always visible (and moves 123 transport out of RoutingPanel)', async () => {
+  it('keeps /dl2/ Token and ProbeCard at top of right column while removing duplicate routing status card from RoutingPanel', async () => {
     const html = await renderRoutingPanel({ mode: 'single' })
-    expect(html).toContain('single-drive-routing-summary')
     expect(html).toContain('PROBE_CARD_ALWAYS_VISIBLE')
     expect(html).toContain('dl2-url-token-card')
     expect(html).toContain('dl302-scene-guide')
     expect(html).not.toContain('123 云盘播放传输策略')
+    expect(html).not.toContain('multi-drive-routing-card')
+    expect(html).not.toContain('single-drive-routing-summary')
   })
 
-  it('auto-expands full routing card when single drive has non-default QPS or strategy, and shows legacy <8 drive restore banner', async () => {
+  it('shows legacy <8 drive restore banner and keeps ProbeCard always visible', async () => {
     const htmlNonDefault = await renderRoutingPanel({
       mode: 'single',
       singleAccountOverrides: { dl2_max_qps: 5 },
       formOverrides: { dl2_strm_drives: ['115', 'quark'] },
     })
-    expect(htmlNonDefault).toContain('multi-drive-routing-card')
+    expect(htmlNonDefault).not.toContain('multi-drive-routing-card')
     expect(htmlNonDefault).toContain('legacy-partial-dl2-drives-banner')
     expect(htmlNonDefault).toContain('PROBE_CARD_ALWAYS_VISIBLE')
   })
@@ -276,7 +278,7 @@ describe('v3.2.0 Dl302QuarkPanel unified drive-specific playback strategies (123
     formOverrides?: Record<string, any>
   }) {
     const form = reactive({
-      pan123_transport: 'wan_proxy',
+      pan123_transport: 'redirect',
       guangya_transport: 'auto',
       quark_play_mode: 'download',
       quark_wan_streaming_enabled: false,
@@ -339,9 +341,14 @@ describe('v3.2.0 Dl302QuarkPanel unified drive-specific playback strategies (123
     const html = await renderDrivePoliciesPanel({ has123Account: true, hasQuarkAccount: true })
     expect(html).toContain('drive-policy-123-card')
     expect(html).toContain('drive-policy-quark-card')
-    expect(html).toContain('仅外网服务端中转（默认推荐）')
-    expect(html).toContain('保存 123 传输策略')
+    expect(html).toContain('302 直连（默认推荐 · 零服务器带宽）')
+    expect(html).toContain('保存传输兜底策略')
     expect(html).toContain('保存夸克播放策略')
+    expect(html).toContain('quark-mode-card-all_streaming')
+    expect(html).toContain('quark-mode-card-wan_streaming')
+    expect(html).toContain('quark-mode-card-download')
+    expect(html).toContain('当前选中')
+    expect(html).toContain('quark-advanced-toggle')
   })
 
   it('gently collapses unconnected drives when values are default, and auto-expands on non-default values (anti-hiding)', async () => {

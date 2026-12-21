@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import abc
-import base64
 from collections import deque
+from concurrent.futures import CancelledError
 import json
 import logging
 import os
@@ -10,10 +9,23 @@ import random
 import re
 import threading
 import time
-from dataclasses import dataclass, field
 from typing import Any
 
 import requests
+
+from app.core import net_safety
+from app.core.outbound import build_proxies
+from app.core.subscription_http import check_envelope, checked_list, needs_local_dns, safe_fetch
+from app.services.drive_type_aliases import (
+    KNOWN_DRIVE_TYPES as _KNOWN_DRIVE_TYPES,
+    SUPPORTED_CLOUD_TYPES,
+    detect_or_normalize_drive_type,
+    normalize_drive_type as _normalize_drive_type,
+)
+from app.services.outbound_probe_coordinator import OutboundBusyError
+from app.services.resource_search_builtin import (
+    MikanProvider, NetSearchProvider, ProviderResult, SearchProvider, TgWebProvider,
+)
 from app.services.resource_share_identity import boost_juying_tmdb_matches, build_re0_openapi_params, prioritize_re0_detail_paths
 
 
@@ -54,18 +66,66 @@ def reset_authenticated_site_rate_state() -> None:
         _SITE_HOURLY_HITS.clear()
 
 
-def _throttle_authenticated_site(site_key: str) -> tuple[bool, str]:
+_AUTHENTICATED_SITE_LABELS: dict[str, str] = {
+    "juying": "聚影",
+    "re0": "RE0 影巢",
+}
+
+
+def _check_budget(cfg: dict[str, Any] | None) -> None:
+    if not cfg:
+        return
+    ev = cfg.get("_cancel_event")
+    if ev is not None and ev.is_set():
+        raise CancelledError()
+    dl = cfg.get("_deadline")
+    if dl is not None:
+        try:
+            if time.monotonic() >= float(dl):
+                raise OutboundBusyError("本轮搜索总耗时已到上限，已跳过该源")
+        except (TypeError, ValueError) as exc:
+            logger.debug("invalid search _deadline=%r: %s", dl, exc)
+
+
+def _budget_sleep(wait_s: float, cfg: dict[str, Any] | None = None) -> None:
+    if wait_s <= 0:
+        return
+    if not cfg or (cfg.get("_cancel_event") is None and cfg.get("_deadline") is None):
+        time.sleep(wait_s)
+        return
+    end = time.monotonic() + wait_s
+    while True:
+        _check_budget(cfg)
+        rem = end - time.monotonic()
+        if rem <= 0:
+            break
+        time.sleep(min(0.05, rem))
+
+
+def _acquire_lock_bounded(lock: threading.Lock, cfg: dict[str, Any] | None = None) -> None:
+    if not cfg or (cfg.get("_cancel_event") is None and cfg.get("_deadline") is None):
+        lock.acquire()
+        return
+    while True:
+        _check_budget(cfg)
+        if lock.acquire(timeout=0.05):
+            return
+
+
+def _throttle_authenticated_site(site_key: str, cfg: dict[str, Any] | None = None) -> tuple[bool, str]:
     """对带登录态/配额的第三方站点施加进程级最小请求间隔与 1 小时滑动窗口软配额。"""
+    _check_budget(cfg)
     key = str(site_key or "").strip().lower()
-    cfg = _AUTHENTICATED_SITE_LIMITS.get(key)
-    if cfg is None:
+    site_cfg = _AUTHENTICATED_SITE_LIMITS.get(key)
+    if site_cfg is None:
         return True, ""
-    min_iv, max_iv, default_hourly_cap = cfg
+    min_iv, max_iv, default_hourly_cap = site_cfg
     try:
         hourly_cap = int(os.getenv(f"RESOURCE_SEARCH_{key.upper()}_HOURLY_LIMIT", str(default_hourly_cap)) or default_hourly_cap)
     except ValueError:
         hourly_cap = default_hourly_cap
     hourly_cap = max(1, hourly_cap)
+    label = _AUTHENTICATED_SITE_LABELS.get(key, key)
 
     skip_sleep = (os.getenv("XXM_TESTING") == "1") and (not _SITE_PACING_FORCE_IN_TEST)
     wait_s = 0.0
@@ -76,103 +136,75 @@ def _throttle_authenticated_site(site_key: str) -> tuple[bool, str]:
         while hits and hits[0] < cutoff:
             hits.popleft()
         if len(hits) >= hourly_cap:
-            return False, f"站点 {key} 请求已达本小时安全配额上限（{hourly_cap} 次/小时），已自动暂停以防掉 Cookie 或风控"
+            return False, f"{label} 请求已达本小时安全配额上限（{hourly_cap} 次/小时），已自动暂停以防掉登录态或风控"
         last_at = _SITE_LAST_REQUEST_AT.get(key, 0.0)
         if not skip_sleep and last_at > 0:
             interval = random.uniform(min_iv, max_iv)
             elapsed = now - last_at
             if elapsed < interval:
                 wait_s = interval - elapsed
-        # 先预占位，避免多线程同时通过检查后齐发请求
         scheduled_at = now + wait_s
         _SITE_LAST_REQUEST_AT[key] = scheduled_at
         hits.append(scheduled_at)
 
     if wait_s > 0:
-        time.sleep(wait_s)
+        _budget_sleep(wait_s, cfg)
     return True, ""
 
-
-SUPPORTED_CLOUD_TYPES = {
-    "quark",
-    "pan123",
-    "123",
-    "pan115",
-    "cloud115",
-    "115",
-    "uc",
-    "tianyi",
-    "cloud189",
-    "aliyun",
-    "xunlei",
-    "baidupan",
-    "baidu",
-    "yidong",
-    "mobile",
-    "guangya",
-}
-
-
-def _normalize_drive_type(value: str | None) -> str | None:
-    v = str(value or "").strip()
-    if not v:
-        return None
-    k = v.lower()
-    mapping = {
-        "pan115": "115",
-        "cloud115": "115",
-        "115": "115",
-        "pan123": "123pan",
-        "123pan": "123pan",
-        "123": "123pan",
-        "tianyi": "cloud189",
-        "cloud189": "cloud189",
-        "yidong": "cloud139",
-        "mobile": "cloud139",
-        "cloud139": "cloud139",
-        "baidupan": "baidu",
-        "baidu": "baidu",
-        "quark": "quark",
-        "uc": "uc",
-        "aliyun": "aliyun",
-        "alipan": "aliyun",
-        "ali": "aliyun",
-        "xunlei": "xunlei",
-        "guangya": "guangya",
-        "magnet": "magnet",
-    }
-    return mapping.get(k) or k
-
-
-_KNOWN_DRIVE_TYPES = {
-    "quark",
-    "115",
-    "123pan",
-    "cloud189",
-    "cloud139",
-    "baidu",
-    "uc",
-    "aliyun",
-    "xunlei",
-    "guangya",
-    "magnet",
-}
 
 _URL_OR_PWD_RE = re.compile(r"https?://\S+|[?&]pwd=[^&\s\"'\]}]+", re.I)
 
 
 def extract_net_search_items(data: Any) -> list[dict[str, Any]] | None:
-    """R2-61: 兼容内置聚合（net）三种真实返回形状。
+    """R2-61: 兼容内置聚合（net）四种真实返回形状。
 
     1. 顶层裸 JSON 数组：`[{taskname, shareurl, type, verify}, ...]`；
     2. 顶层 dict 且 `data`/`items`/`result`/`list` 为数组；
     3. 顶层 dict 含嵌套包装（如 `{"code": 0, "data": {"items": [...]}}`）。
-    仅当既不是 list 也不含任何列表字段时返回 None。
+    4. PanSou 按网盘合并的 data.merged_by_type。
     """
     raw_list: list[Any] | None = None
     if isinstance(data, list):
         raw_list = data
     elif isinstance(data, dict):
+        if data.get("success") is False or str(data.get("code", 0)) not in ("0", "200", "None"):
+            return None
+        nested = data.get("data")
+        if "data" in data and nested is None:
+            return []
+        if isinstance(nested, dict) and not nested:
+            return []
+        if isinstance(nested, dict) and (
+            "merged_by_type" in nested
+            or (nested.get("total") == 0 and not any(k in nested for k in ("items", "list", "data", "results")))
+        ):
+            mbt = nested.get("merged_by_type")
+            if mbt is None:
+                if nested.get("total") == 0 or (isinstance(nested.get("results"), list) and len(nested["results"]) == 0):
+                    return []
+                return None
+            if not isinstance(mbt, dict):
+                return None
+            from app.services.resource_share_identity import sanitize_share_url
+
+            items = []
+            for drive, entries in mbt.items():
+                if entries is None:
+                    continue
+                if not isinstance(entries, list):
+                    return None
+                for entry in entries:
+                    if not isinstance(entry, dict) or not entry.get("url"):
+                        continue
+                    link = sanitize_share_url(entry["url"])
+                    if entry.get("password"):
+                        link = sanitize_share_url(f"{link} 提取码：{entry['password']}")
+                    note = str(entry.get("note") or "")
+                    items.append(dict(shareurl=link, taskname=note.splitlines()[0] if note else "",
+                                      content=note, channel=str(entry.get("source") or ""),
+                                      datetime=_iso_to_cst(entry.get("datetime") or ""),
+                                      drive_type=_normalize_drive_type(drive)))
+            return items
         for key in ("data", "items", "result", "list", "results"):
             val = data.get(key)
             if isinstance(val, list):
@@ -215,11 +247,12 @@ def _sanitize_provider_error(
 ) -> tuple[str, str, str]:
     """R2-62: 将搜索源技术异常收敛为人话短句，绝不把上游响应体/URL/提取码拼进用户可见文案。"""
     import uuid as _uuid
-    from app.core.net_safety import humanize_adapter_error
+    from app.core.net_safety import humanize_adapter_error, scrub_sensitive_text
 
     rid = _uuid.uuid4().hex[:8]
     err_cls = error_class or (type(exc_or_msg).__name__ if isinstance(exc_or_msg, BaseException) else "SearchProviderError")
     raw_detail = (raw_snippet or str(exc_or_msg or "")).strip().replace("\r", " ").replace("\n", " ")[:400]
+    raw_detail = scrub_sensitive_text(raw_detail, max_len=400)
     logger.debug(
         "search_provider_error rid=%s source=%s error_class=%s detail=%s",
         rid,
@@ -279,11 +312,14 @@ def _pansou_cloud_type(value: str | None) -> str | None:
 
 
 _PANSOU_MERGED_KEY_ALIASES = {
-    "tianyi": ("tianyi", "cloud189"),
+    "tianyi": ("tianyi", "cloud189", "189"),
     "115": ("115", "pan115", "cloud115"),
     "123": ("123", "pan123", "123pan"),
-    "baidu": ("baidu", "baiduPan", "baidupan"),
-    "mobile": ("mobile", "cloud139"),
+    "baidu": ("baidu", "baiduPan", "baidupan", "bd"),
+    "mobile": ("mobile", "cloud139", "139", "yidong", "caiyun"),
+    "aliyun": ("aliyun", "alipan", "ali", "aliyundrive"),
+    "xunlei": ("xunlei", "xl"),
+    "guangya": ("guangya", "gy"),
 }
 
 
@@ -306,7 +342,7 @@ def _pansou_merged_keys(cloud_type: str) -> list[str]:
 
 
 # PanSou 默认覆盖的云盘类型（未指定网盘类型时使用）
-DEFAULT_PANSOU_CLOUD_TYPES = ("quark", "123", "115", "uc", "tianyi", "aliyun", "xunlei", "baidu", "mobile")
+DEFAULT_PANSOU_CLOUD_TYPES = ("quark", "123", "115", "uc", "tianyi", "aliyun", "xunlei", "baidu", "mobile", "guangya")
 
 
 def _debug_enabled() -> bool:
@@ -366,18 +402,47 @@ def _log_debug(label: str, payload: Any) -> None:
 
 
 def _iso_to_cst(iso_time_str: str) -> str:
-    from datetime import datetime
+    from datetime import datetime, timedelta, timezone
+    from email.utils import parsedate_to_datetime
 
+    raw = str(iso_time_str or "").strip()
+    if not raw:
+        return ""
     try:
-        dt = datetime.fromisoformat(str(iso_time_str))
-        dt_cst = dt if dt > datetime.now() else dt
-        return dt_cst.strftime("%Y-%m-%d %H:%M:%S") if dt_cst.year >= 1970 else ""
-    except Exception as exc:
-        logger.debug("format datetime failed: %s", exc)
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone(timedelta(hours=8)))
+        return dt.strftime("%Y-%m-%d %H:%M:%S") if dt.year >= 1970 else ""
+    except (ValueError, TypeError, OverflowError, IndexError) as exc:
+        logger.debug("Invalid search timestamp: %s", type(exc).__name__)
         return ""
 
 
 CLOUDSAVER_TIMEOUT = (3.05, 25.0)
+
+
+def _clamped_timeout(
+    default_timeout: tuple[float, float],
+    cfg: dict[str, Any] | None = None,
+    *,
+    max_read: float = 25.0,
+) -> tuple[float, float]:
+    """将搜索源 HTTP 超时收敛到调用方剩余 `_deadline`（到期或已取消立即短路，绝不保底 1s 续跑）。"""
+    _check_budget(cfg)
+    conn_t, read_t = float(default_timeout[0]), min(float(default_timeout[1]), float(max_read))
+    deadline = (cfg or {}).get("_deadline")
+    if deadline is not None:
+        try:
+            rem = float(deadline) - time.monotonic()
+            if rem <= 0.0:
+                raise OutboundBusyError("本轮搜索总耗时已到上限，已跳过该源")
+            return (max(0.05, min(conn_t, rem, 10.0)), max(0.05, min(read_t, rem)))
+        except (TypeError, ValueError) as exc:
+            logger.debug("invalid search _deadline=%r: %s", deadline, exc)
+    return (max(1.0, min(conn_t, 10.0)), max(1.0, read_t))
 
 
 def _get_cloudsaver_timeout() -> tuple[float, float]:
@@ -393,10 +458,28 @@ def _get_cloudsaver_timeout() -> tuple[float, float]:
     return CLOUDSAVER_TIMEOUT
 
 
+_transport = threading.local()
+
+
+def _search_session(proxies):
+    """Reuse bounded per-worker connections only, never cookies or credentials."""
+    signature = tuple(sorted((proxies or {}).items()))
+    if getattr(_transport, "signature", None) != signature:
+        if hasattr(_transport, "adapter"):
+            _transport.adapter.close()
+        _transport.adapter = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=2)
+        _transport.signature = signature
+    session = requests.Session()
+    session.proxies.update(proxies or {})
+    for scheme in ("https://", "http://"):
+        session.mount(scheme, _transport.adapter)
+    return session
+
+
 class CloudSaverClient:
-    def __init__(self, server: str):
+    def __init__(self, server: str, *, proxies: dict[str, str] | None = None):
         self.server = server.rstrip("/")
-        self.session = requests.Session()
+        self.session = _search_session(proxies)
         self.session.headers.update({"Content-Type": "application/json"})
 
     def set_auth(self, username: str, password: str, token: str = "") -> None:
@@ -408,52 +491,89 @@ class CloudSaverClient:
         else:
             self.session.headers.pop("Authorization", None)
 
-    def login(self) -> dict[str, Any]:
+    def login(self, *, timeout: tuple[float, float] | None = None, check_active: Any = None) -> dict[str, Any]:
         url = f"{self.server}/api/user/login"
+        self.session.headers.pop("Authorization", None)
         _log_debug("[cloudsaver.login] request", {"url": url, "username": self.username})
-        res = self.session.post(url, json={"username": self.username, "password": self.password}, timeout=_get_cloudsaver_timeout())
+        res = safe_fetch(
+            url, session=self.session, method="POST",
+            json={"username": self.username, "password": self.password},
+            timeout=timeout or _get_cloudsaver_timeout(), check_active=check_active,
+        )
+        if res.status_code in (401, 403):
+            return {"success": False, "auth_error": True, "message": "CloudSaver 用户名或密码错误"}
+        res.raise_for_status()
         data = res.json()
-        _log_debug("[cloudsaver.login] response", {"status_code": res.status_code, "json": data})
         if data.get("success"):
             token = ((data.get("data") or {}).get("token")) or ""
             self.token = token
             self.session.headers.update({"Authorization": f"Bearer {token}"})
             return {"success": True, "token": token}
-        return {"success": False, "message": data.get("message") or "CloudSaver 登录失败"}
+        return {"success": False, "auth_error": True, "message": data.get("message") or "CloudSaver 登录失败"}
 
-    def search(self, keyword: str, last_message_id: str = "") -> dict[str, Any]:
+    def search(
+        self,
+        keyword: str,
+        last_message_id: str = "",
+        *,
+        timeout: tuple[float, float] | None = None,
+        check_active: Any = None,
+    ) -> dict[str, Any]:
         url = f"{self.server}/api/search"
         _log_debug("[cloudsaver.search] request", {"url": url, "keyword": keyword, "lastMessageId": last_message_id})
-        res = self.session.get(
-            url,
+        res = safe_fetch(
+            url, session=self.session,
             params={"keyword": keyword, "lastMessageId": last_message_id},
-            timeout=_get_cloudsaver_timeout(),
+            timeout=timeout or _get_cloudsaver_timeout(), check_active=check_active,
         )
+        if res.status_code in (204, 304):
+            return {"success": True, "data": []}
+        if res.status_code in (401, 403):
+            return {"success": False, "auth_error": True, "message": "CloudSaver 认证已过期"}
+        if res.status_code >= 429:
+            res.raise_for_status()
         data = res.json()
-        _log_debug("[cloudsaver.search] response", {"status_code": res.status_code, "json": data})
         if data.get("success"):
-            return {"success": True, "data": data.get("data") or []}
+            if "data" in data and data.get("data") is None:
+                return {"success": True, "data": []}
+            return {"success": True, "data": checked_list(data, "data")}
         return {"success": False, "message": data.get("message") or "CloudSaver 搜索失败"}
 
-    def auto_login_search(self, keyword: str) -> dict[str, Any]:
+    def auto_login_search(
+        self,
+        keyword: str,
+        *,
+        timeout: tuple[float, float] | None = None,
+        cfg: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        max_r = max(25.0, _get_cloudsaver_timeout()[1])
+        chk = (lambda: _check_budget(cfg)) if cfg is not None else None
+
+        def _hop_to() -> tuple[float, float] | None:
+            if cfg is not None:
+                return _clamped_timeout(_get_cloudsaver_timeout(), cfg, max_read=max_r)
+            return timeout
+
         if not getattr(self, "token", None):
-            r = self.login()
+            r = self.login(timeout=_hop_to(), check_active=chk)
             if not r.get("success"):
                 return r
             token = r.get("token") or ""
-            search = self.search(keyword)
+            search = self.search(keyword, timeout=_hop_to(), check_active=chk)
             if search.get("success"):
                 search["new_token"] = token
             return search
 
-        search = self.search(keyword)
-        if search.get("success"):
+        search = self.search(keyword, timeout=_hop_to(), check_active=chk)
+        if search.get("success") or not search.get("auth_error"):
             return search
-        r = self.login()
+        if not (getattr(self, "username", "") and getattr(self, "password", "")):
+            return {"success": False, "auth_error": True, "message": "CloudSaver 令牌已失效，请更新令牌或填写账号密码"}
+        r = self.login(timeout=_hop_to(), check_active=chk)
         if not r.get("success"):
-            return search
+            return r
         token = r.get("token") or ""
-        search = self.search(keyword)
+        search = self.search(keyword, timeout=_hop_to(), check_active=chk)
         if search.get("success"):
             search["new_token"] = token
         return search
@@ -496,7 +616,7 @@ class CloudSaverClient:
                 if keyword and not _title_contains_keyword(title):
                     continue
                 desc = _strip_html(item.get("desc") or item.get("content") or "").strip() or ""
-                tm = item.get("datetime") or item.get("time") or ""
+                tm = item.get("datetime") or item.get("pubDate") or item.get("time") or ""
                 if tm:
                     tm = _iso_to_cst(str(tm))
                 cloud_links = item.get("cloudLinks") or item.get("cloud_links") or []
@@ -510,8 +630,9 @@ class CloudSaverClient:
                     url = sanitize_share_url(cl.get("url") or cl.get("link") or "")
                     if not url or url in link_set:
                         continue
-                    drive = str(cl.get("cloudType") or cl.get("type") or "").lower()
-                    if drive and drive not in SUPPORTED_CLOUD_TYPES:
+                    drive = str(cl.get("cloudType") or cl.get("type") or "").strip().lower()
+                    norm_dt = detect_or_normalize_drive_type(drive, url)
+                    if drive and norm_dt is None:
                         continue
                     link_set.add(url)
                     links.append(
@@ -522,6 +643,7 @@ class CloudSaverClient:
                             "datetime": tm,
                             "channel": str(channel),
                             "source": "CloudSaver",
+                            "drive_type": norm_dt,
                         }
                     )
         return links
@@ -561,9 +683,9 @@ def _extract_http_error_meta(exc: BaseException) -> tuple[int | None, float | No
 
 
 class PanSouClient:
-    def __init__(self, server: str):
+    def __init__(self, server: str, *, proxies: dict[str, str] | None = None):
         self.server = server.rstrip("/")
-        self.session = requests.Session()
+        self.session = _search_session(proxies)
 
     def search(
         self,
@@ -573,6 +695,8 @@ class PanSouClient:
         drive_type: str | None = None,
         drive_types: list[str] | None = None,
         raise_on_error: bool = False,
+        timeout: tuple[float, float] | None = None,
+        check_active: Any = None,
     ) -> list[dict[str, Any]]:
         """按指定网盘类型搜索。
 
@@ -590,7 +714,12 @@ class PanSouClient:
                 "res": "merge",
                 "refresh": bool(refresh),
             }
-            res = self.session.get(url, params=params, timeout=EXTERNAL_TIMEOUT)
+            res = safe_fetch(
+                url, session=self.session, params=params,
+                timeout=timeout or _clamped_timeout(EXTERNAL_TIMEOUT), check_active=check_active,
+            )
+            if getattr(res, "status_code", None) in (204, 304):
+                return []
             if raise_on_error:
                 res.raise_for_status()
             data = res.json()
@@ -599,15 +728,31 @@ class PanSouClient:
                     msg = str(data.get("message") or data.get("msg") or f"code={data.get('code')}")
                     raise RuntimeError(f"PanSou 返回异常: {msg}")
                 return []
-            merged = (data.get("data") or {}).get("merged_by_type") or {}
-            if not isinstance(merged, dict):
+            data_obj = data.get("data")
+            if not isinstance(data_obj, dict):
+                raise ValueError("PanSou 缺少有效的网盘分组")
+            if not data_obj:
                 return []
+            merged = data_obj.get("merged_by_type")
+            if merged is None:
+                total = data_obj.get("total")
+                results_list = data_obj.get("results")
+                if total == 0 or (isinstance(results_list, list) and len(results_list) == 0):
+                    return []
+                raise ValueError("PanSou 缺少有效的网盘分组")
+            if not isinstance(merged, dict) or not all(v is None or isinstance(v, list) for v in merged.values()):
+                raise ValueError("PanSou 缺少有效的网盘分组")
             items: list[Any] = []
-            # 按请求的每个类型汇总结果，避免只取单一类型遗漏其他可用网盘
+            # 按请求的每个类型汇总结果，并保留归一化 drive_type
             for ct in cloud_types:
+                norm_ct = _normalize_drive_type(ct)
                 for k in _pansou_merged_keys(ct):
                     if isinstance(merged.get(k), list):
-                        items.extend(merged.get(k) or [])
+                        for entry in (merged.get(k) or []):
+                            if isinstance(entry, dict):
+                                tagged = dict(entry)
+                                tagged.setdefault("drive_type", norm_ct)
+                                items.append(tagged)
                         break
             return self.format_search_results(items)
         except Exception as exc:
@@ -638,6 +783,7 @@ class PanSouClient:
             title = (m.group(1) if m else note).strip()
             content = (m.group(2) if m else "").strip()
             link_set.add(url)
+            norm_dt = detect_or_normalize_drive_type(item.get("drive_type") or item.get("type"), url)
             out.append(
                 {
                     "shareurl": url,
@@ -646,134 +792,10 @@ class PanSouClient:
                     "datetime": tm,
                     "channel": str(item.get("source") or ""),
                     "source": "PanSou",
+                    "drive_type": norm_dt,
                 }
             )
         return out
-
-
-@dataclass
-class ProviderResult:
-    items: list[dict[str, Any]] = field(default_factory=list)
-    new_token: str | None = None
-    error: str | None = None
-    error_class: str | None = None
-    detail_debug: str | None = None
-    elapsed_ms: int | None = None
-    status_code: int | None = None
-    retry_after_seconds: float | None = None
-
-
-class SearchProvider(abc.ABC):
-    """资源搜索源插件基类。
-
-    新增搜索源时实现本类并调用 register_provider 注册，
-    无需修改 fetch_task_suggestions 主流程。
-    """
-
-    key: str = ""
-    display_name: str = ""
-    default_enabled: bool = False
-    # 允许通过 update_source 写入的配置字段（明文字段）
-    config_fields: tuple[str, ...] = ()
-    # 仅在非空时写入且不通过 list_sources 回显的敏感字段
-    secret_fields: tuple[str, ...] = ()
-    # list_sources 对外回显的配置字段
-    public_fields: tuple[str, ...] = ()
-    # 默认适用网盘/能力范围（空元组表示全部网盘均生效；如 ("115", "magnet") 表示仅在涉及 115 或离线磁力时调用）
-    default_drive_scopes: tuple[str, ...] = ()
-
-    @abc.abstractmethod
-    def search(
-        self,
-        keyword: str,
-        deep: int,
-        *,
-        drive_type: str | None = None,
-        drive_types: list[str] | None = None,
-        config: dict[str, Any] | None = None,
-    ) -> ProviderResult:
-        """执行搜索。
-
-        drive_type：单一强制网盘类型（已指定账号或已知分享链接类型）。
-        drive_types：候选网盘类型集合（通常为当前可用网盘账号类型）。
-        不支持按类型检索的源可忽略这两个参数，结果会在汇总层统一过滤。
-        """
-        ...
-
-
-class NetSearchProvider(SearchProvider):
-    key = "net"
-    display_name = "内置聚合"
-    # R2-39: 外部聚合站点不稳定且可配置，默认关闭避免无感返回 0 条误导用户
-    default_enabled = False
-    config_fields = ("server",)
-    public_fields = ("server",)
-
-    def search(
-        self,
-        keyword: str,
-        deep: int,
-        *,
-        drive_type: str | None = None,
-        drive_types: list[str] | None = None,
-        config: dict[str, Any] | None = None,
-    ) -> ProviderResult:
-        import time as _t
-
-        started = _t.monotonic()
-        try:
-            cfg = config or {}
-            custom_server = str(cfg.get("server") or "").strip().rstrip("/")
-            base_url = custom_server or base64.b64decode("aHR0cHM6Ly9wYW5zZWFyY2guMTIzY2YudG9w").decode()
-            url = f"{base_url}/task_suggestions"
-            r = requests.get(url, params={"q": keyword.lower(), "d": str(deep)}, timeout=EXTERNAL_TIMEOUT)
-            r.raise_for_status()
-            try:
-                data = r.json()
-            except Exception as exc:
-                elapsed = int((_t.monotonic() - started) * 1000)
-                err_msg, err_cls, dbg = _sanitize_provider_error(
-                    self.display_name,
-                    f"{self.display_name}响应格式异常（非 JSON）",
-                    key=self.key,
-                    raw_snippet=(r.text or "")[:300] or str(exc),
-                    error_class="InvalidJsonResponse",
-                )
-                return ProviderResult(
-                    error=err_msg,
-                    error_class=err_cls,
-                    detail_debug=dbg,
-                    elapsed_ms=elapsed,
-                )
-            elapsed = int((_t.monotonic() - started) * 1000)
-            items = extract_net_search_items(data)
-            if items is not None:
-                return ProviderResult(items=items, elapsed_ms=elapsed)
-            err_msg, err_cls, dbg = _sanitize_provider_error(
-                self.display_name,
-                f"{self.display_name}响应格式异常",
-                key=self.key,
-                raw_snippet=(r.text or "")[:300] or type(data).__name__,
-                error_class="InvalidResponseSchema",
-            )
-            return ProviderResult(
-                error=err_msg,
-                error_class=err_cls,
-                detail_debug=dbg,
-                elapsed_ms=elapsed,
-            )
-        except Exception as exc:
-            elapsed = int((_t.monotonic() - started) * 1000)
-            sc, ra = _extract_http_error_meta(exc)
-            err_msg, err_cls, dbg = _sanitize_provider_error(self.display_name, exc, key=self.key)
-            return ProviderResult(
-                error=err_msg,
-                error_class=err_cls,
-                detail_debug=dbg,
-                elapsed_ms=elapsed,
-                status_code=sc,
-                retry_after_seconds=ra,
-            )
 
 
 class CloudSaverProvider(SearchProvider):
@@ -793,30 +815,41 @@ class CloudSaverProvider(SearchProvider):
         config: dict[str, Any] | None = None,
     ) -> ProviderResult:
         import time as _t
-        from app.core.net_safety import humanize_adapter_error
 
         started = _t.monotonic()
         try:
             cfg = config or {}
+            _check_budget(cfg)
             server = str(cfg.get("server") or "").strip()
             username = str(cfg.get("username") or "").strip()
             password = str(cfg.get("password") or "")
             token = str(cfg.get("token") or "")
-            if not (server and username and password):
-                return ProviderResult(error="未配置服务地址或账号密码", elapsed_ms=0)
-            cs = CloudSaverClient(server)
+            if not (server and (token or (username and password))):
+                return ProviderResult(error="未配置服务地址或账号密码/令牌", error_class="InvalidConfig", elapsed_ms=0)
+            proxies = build_proxies("subreq", target_url=server, override_cfg=cfg.get("_outbound_proxy_cfg"))
+            cs = CloudSaverClient(server, proxies=proxies)
             cs.set_auth(username=username, password=password, token=token)
-            search = cs.auto_login_search(keyword.lower())
+            search = cs.auto_login_search(keyword.lower(), cfg=cfg)
             elapsed = int((_t.monotonic() - started) * 1000)
             if not search.get("success"):
                 raw_err = str(search.get("message") or search.get("error") or "认证失败或服务不可用")
-                err_msg, err_cls, dbg = _sanitize_provider_error(self.display_name, raw_err, key=self.key, raw_snippet=raw_err)
+                is_auth = bool(search.get("auth_error")) or any(
+                    tok in raw_err.lower() for tok in ("密码", "用户名", "认证", "未授权", "登录失败", "unauthorized", "token")
+                )
+                err_msg, err_cls, dbg = _sanitize_provider_error(
+                    self.display_name, raw_err, key=self.key, raw_snippet=raw_err,
+                    error_class="AuthFailed" if is_auth else None,
+                )
                 return ProviderResult(error=err_msg, error_class=err_cls, detail_debug=dbg, elapsed_ms=elapsed)
             new_token = str(search.get("new_token") or "") or None
             _log_debug("[cloudsaver.search] raw_data", search.get("data"))
             results = cs.clean_search_results(search.get("data"), keyword=keyword.lower())
             _log_debug("[cloudsaver.search] cleaned_results", {"count": len(results), "items": results[:20]})
             return ProviderResult(items=results, new_token=new_token, elapsed_ms=elapsed)
+        except CancelledError:
+            raise
+        except OutboundBusyError:
+            return ProviderResult(error="本轮搜索总耗时已到上限，已跳过该源", error_class="Busy", elapsed_ms=int((_t.monotonic() - started) * 1000))
         except Exception as exc:
             elapsed = int((_t.monotonic() - started) * 1000)
             sc, ra = _extract_http_error_meta(exc)
@@ -847,24 +880,31 @@ class PanSouProvider(SearchProvider):
         config: dict[str, Any] | None = None,
     ) -> ProviderResult:
         import time as _t
-        from app.core.net_safety import humanize_adapter_error
 
         started = _t.monotonic()
         try:
             cfg = config or {}
+            _check_budget(cfg)
             server = str(cfg.get("server") or "").strip()
             if not server:
-                return ProviderResult(error="未配置 PanSou 服务地址", elapsed_ms=0)
-            ps = PanSouClient(server)
+                return ProviderResult(error="未配置 PanSou 服务地址", error_class="InvalidConfig", elapsed_ms=0)
+            proxies = build_proxies("subreq", target_url=server, override_cfg=cfg.get("_outbound_proxy_cfg"))
+            ps = PanSouClient(server, proxies=proxies)
             items = ps.search(
                 keyword.lower(),
                 refresh=deep == 1,
                 drive_type=drive_type,
                 drive_types=drive_types,
                 raise_on_error=True,
+                timeout=_clamped_timeout(EXTERNAL_TIMEOUT, cfg, max_read=25.0),
+                check_active=lambda: _check_budget(cfg),
             )
             elapsed = int((_t.monotonic() - started) * 1000)
             return ProviderResult(items=items, elapsed_ms=elapsed)
+        except CancelledError:
+            raise
+        except OutboundBusyError:
+            return ProviderResult(error="本轮搜索总耗时已到上限，已跳过该源", error_class="Busy", elapsed_ms=int((_t.monotonic() - started) * 1000))
         except Exception as exc:
             elapsed = int((_t.monotonic() - started) * 1000)
             sc, ra = _extract_http_error_meta(exc)
@@ -879,161 +919,37 @@ class PanSouProvider(SearchProvider):
             )
 
 
-_MAGNET_LINK_RE = re.compile(r"magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^\s\"'<>]*", re.IGNORECASE)
-_BTIH_HEX_RE = re.compile(r"\b([a-fA-F0-9]{40})\b")
-
-MAGNET_RSS_PRESETS: list[dict[str, str]] = [
-    {
-        "id": "dmhy",
-        "name": "动漫花园（DMHY 关键词 RSS）",
-        "url": "https://share.dmhy.org/topics/rss/rss.xml?keyword={q}",
-        "kind": "magnet_rss",
-        "note": "适合日番/国漫新番磁力搜索与自动追更",
-    },
-    {
-        "id": "nyaa",
-        "name": "Nyaa（动漫/日剧磁力 RSS）",
-        "url": "https://nyaa.si/?page=rss&q={q}&c=0_0&f=0",
-        "kind": "magnet_rss",
-        "note": "国际开源 BT 磁力源，需容器可访问外网或配置出站代理",
-    },
-    {
-        "id": "acgnx",
-        "name": "末日动漫（AcgnX 磁力 RSS）",
-        "url": "https://share.acgnx.se/rss.xml?keyword={q}",
-        "kind": "magnet_rss",
-        "note": "中文动画/字幕组磁力源",
-    },
-    {
-        "id": "prowlarr",
-        "name": "Prowlarr / Jackett Torznab 聚合",
-        "url": "http://127.0.0.1:9696/1/api",
-        "kind": "torznab",
-        "note": "对接自建 Prowlarr 或 Jackett，一协议通吃百余 BT/PT 磁力索引站",
-    },
-]
+from app.services.resource_search_xml import (  # noqa: F401
+    MAGNET_RSS_PRESETS,
+    _RE0_MEDIA_HREF_RE,
+    _RE0_PWD_NEAR_RE,
+    _RE0_SHARE_URL_RE,
+    _format_bytes_human,
+    append_extract_code as _append_extract_code,
+    extract_re0_links_from_html as _extract_re0_links_from_html_impl,
+    is_cloudflare_challenge_response,
+    juying_resource_to_item as _juying_resource_to_item_impl,
+    looks_like_cookie_header,
+    parse_xml_magnet_items as _parse_xml_magnet_items_impl,
+)
 
 
-def _format_bytes_human(size_bytes: int | None) -> str:
-    if not size_bytes or size_bytes <= 0:
-        return ""
-    val = float(size_bytes)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if val < 1024.0 or unit == "TB":
-            return f"{val:.2f} {unit}" if unit != "B" else f"{int(val)} B"
-        val /= 1024.0
-    return ""
+def _juying_resource_to_item(res: dict[str, Any], *, movie_title: str = "", source_label: str = "聚影（jying.top）") -> dict[str, Any] | None:
+    return _juying_resource_to_item_impl(res, movie_title=movie_title, source_label=source_label, iso_to_cst=_iso_to_cst)
+
+
+def _extract_re0_links_from_html(html_text: str, *, page_title: str = "", source_label: str = "RE0 / 影巢 (re0.me)") -> list[dict[str, Any]]:
+    return _extract_re0_links_from_html_impl(html_text, page_title=page_title, source_label=source_label, iso_to_cst=_iso_to_cst)
 
 
 def _parse_xml_magnet_items(xml_text: str, *, source_label: str, keyword: str = "", filter_by_keyword: bool = False) -> list[dict[str, Any]]:
-    """通用解析 Torznab / RSS 2.0 / Atom XML，提取磁力链接、体积、做种数与发布时间。"""
-    import xml.etree.ElementTree as ET
-    from urllib.parse import quote
-
-    root = ET.fromstring(xml_text)
-    entries = list(root.findall(".//item"))
-    if not entries:
-        entries = list(root.findall(".//{http://www.w3.org/2005/Atom}entry"))
-
-    kw_tokens = [tok.strip().lower() for tok in re.split(r"\s+", str(keyword or "").strip()) if tok.strip()]
-    out: list[dict[str, Any]] = []
-    seen_urls: set[str] = set()
-
-    for node in entries:
-        title = ""
-        link = ""
-        pub_date = ""
-        size_bytes = 0
-        seeders = ""
-        magnet_url = ""
-        info_hash = ""
-        desc_text = ""
-
-        for child in list(node):
-            tag = str(child.tag or "").split("}")[-1].lower()
-            text_val = str(child.text or "").strip()
-            if tag == "title" and text_val:
-                title = text_val
-            elif tag == "link":
-                href = str(child.attrib.get("href") or "").strip()
-                cand = href or text_val
-                if cand.lower().startswith("magnet:?"):
-                    magnet_url = cand
-                elif cand and not link:
-                    link = cand
-            elif tag in ("pubdate", "published", "updated") and text_val:
-                pub_date = text_val
-            elif tag == "size" and text_val.isdigit():
-                size_bytes = int(text_val)
-            elif tag == "enclosure":
-                enc_url = str(child.attrib.get("url") or "").strip()
-                enc_len = str(child.attrib.get("length") or "").strip()
-                if enc_url.lower().startswith("magnet:?"):
-                    magnet_url = enc_url
-                if enc_len.isdigit() and size_bytes <= 0:
-                    size_bytes = int(enc_len)
-            elif tag == "attr":
-                attr_name = str(child.attrib.get("name") or "").strip().lower()
-                attr_val = str(child.attrib.get("value") or "").strip()
-                if attr_name == "magneturl" and attr_val.lower().startswith("magnet:?"):
-                    magnet_url = attr_val
-                elif attr_name == "infohash" and attr_val:
-                    info_hash = attr_val
-                elif attr_name == "size" and attr_val.isdigit() and size_bytes <= 0:
-                    size_bytes = int(attr_val)
-                elif attr_name == "seeders" and attr_val:
-                    seeders = attr_val
-            elif tag in ("description", "summary", "guid") and text_val:
-                if not magnet_url:
-                    m = _MAGNET_LINK_RE.search(text_val)
-                    if m:
-                        magnet_url = m.group(0)
-                if tag in ("description", "summary") and not desc_text:
-                    desc_text = text_val[:200]
-
-        if not magnet_url and link.lower().startswith("magnet:?"):
-            magnet_url = link
-        if not magnet_url and info_hash:
-            dn = quote(title or info_hash, safe="")
-            magnet_url = f"magnet:?xt=urn:btih:{info_hash}&dn={dn}"
-        if not magnet_url:
-            m_hash = _BTIH_HEX_RE.search(f"{link} {desc_text}")
-            if m_hash:
-                ih = m_hash.group(1)
-                magnet_url = f"magnet:?xt=urn:btih:{ih}&dn={quote(title or ih, safe='')}"
-
-        if not magnet_url:
-            continue
-        if filter_by_keyword and kw_tokens:
-            hay = f"{title} {desc_text}".lower()
-            if not all(tok in hay for tok in kw_tokens):
-                continue
-
-        canon_key = magnet_url.split("&")[0].lower()
-        if canon_key in seen_urls:
-            continue
-        seen_urls.add(canon_key)
-
-        meta_parts: list[str] = []
-        if size_bytes > 0:
-            meta_parts.append(f"体积 {_format_bytes_human(size_bytes)}")
-        if seeders:
-            meta_parts.append(f"做种 {seeders}")
-        meta_parts.append("115 离线磁力")
-
-        out.append(
-            {
-                "taskname": title or "磁力资源",
-                "shareurl": magnet_url,
-                "content": " · ".join(meta_parts),
-                "datetime": _iso_to_cst(pub_date) or pub_date or None,
-                "channel": source_label,
-                "source": source_label,
-                "drive_type": "magnet",
-                "size_bytes": size_bytes,
-            }
-        )
-    return out
+    return _parse_xml_magnet_items_impl(
+        xml_text,
+        source_label=source_label,
+        keyword=keyword,
+        filter_by_keyword=filter_by_keyword,
+        iso_to_cst=_iso_to_cst,
+    )
 
 
 def _provider_drive_allowed(
@@ -1102,25 +1018,51 @@ class TorznabProvider(SearchProvider):
         if not server:
             return ProviderResult(error="未配置 Torznab 服务地址（如 Prowlarr/Jackett API）", elapsed_ms=0)
         try:
-            from app.core.net_safety import safe_http_request_bounded
-
+            _check_budget(cfg)
             params: dict[str, Any] = {"t": "search", "q": keyword, "limit": 50 if deep else 30}
             if apikey:
                 params["apikey"] = apikey
-            r, body_bytes = safe_http_request_bounded(
+            proxies = build_proxies("subreq", target_url=server, override_cfg=cfg.get("_outbound_proxy_cfg"))
+            r, body_bytes = net_safety.safe_http_request_bounded(
                 requests,
                 "GET",
                 server,
                 params=params,
-                timeout=(12, 25),
+                proxies=proxies,
+                timeout=_clamped_timeout((10.0, 25.0), cfg, max_read=25.0),
                 max_bytes=10 * 1024 * 1024,
                 max_redirects=0,
+                allow_loopback=None,
+                resolve_dns=needs_local_dns(server, proxies),
+                check_active=lambda: _check_budget(cfg),
             )
+            if r.status_code in (204, 304):
+                return ProviderResult(items=[], status_code=r.status_code)
+            if r.status_code in (401, 403):
+                return ProviderResult(
+                    error="Torznab API Key 无效或无权限",
+                    error_class="AuthFailed",
+                    elapsed_ms=int((_t.monotonic() - started) * 1000),
+                    status_code=r.status_code,
+                )
             r.raise_for_status()
             xml_text = body_bytes.decode(r.encoding or "utf-8", errors="replace")
+            m_err = re.search(r"<error\b[^>]*code=[\"']?(\d+)", xml_text[:2048], re.I)
+            if m_err:
+                err_code = int(m_err.group(1))
+                elapsed = int((_t.monotonic() - started) * 1000)
+                if 100 <= err_code < 200:
+                    return ProviderResult(error="Torznab API Key 无效或未授权", error_class="AuthFailed", elapsed_ms=elapsed, status_code=r.status_code)
+                if 200 <= err_code < 300:
+                    return ProviderResult(items=[], elapsed_ms=elapsed, status_code=r.status_code)
+                return ProviderResult(error="Torznab 接口返回异常响应", error_class="InvalidResponse", elapsed_ms=elapsed, status_code=r.status_code)
             items = _parse_xml_magnet_items(xml_text, source_label=self.display_name, keyword=keyword, filter_by_keyword=False)
             elapsed = int((_t.monotonic() - started) * 1000)
-            return ProviderResult(items=items, elapsed_ms=elapsed)
+            return ProviderResult(items=items, elapsed_ms=elapsed, status_code=r.status_code)
+        except CancelledError:
+            raise
+        except OutboundBusyError:
+            return ProviderResult(error="本轮搜索总耗时已到上限，已跳过该源", error_class="Busy", elapsed_ms=int((_t.monotonic() - started) * 1000))
         except Exception as exc:
             elapsed = int((_t.monotonic() - started) * 1000)
             sc, ra = _extract_http_error_meta(exc)
@@ -1168,27 +1110,42 @@ class MagnetRssProvider(SearchProvider):
             return ProviderResult(error="未配置磁力 RSS 地址（支持换行或逗号分隔多条地址）", elapsed_ms=0)
 
         merged: list[dict[str, Any]] = []
-        errors: list[str] = []
+        errors: list[Exception] = []
+        ok_feeds = 0
+        budget_hit = False
         last_status_code: int | None = None
         last_retry_after: float | None = None
         seen: set[str] = set()
         encoded_q = quote_plus(str(keyword or "").strip())
 
         for raw_url in feed_urls[:10]:
+            try:
+                _check_budget(cfg)
+            except OutboundBusyError:
+                budget_hit = True
+                break
             has_placeholder = "{q}" in raw_url
             target_url = raw_url.replace("{q}", encoded_q) if has_placeholder else raw_url
             try:
-                from app.core.net_safety import safe_http_request_bounded
-
-                r, body_bytes = safe_http_request_bounded(
+                proxies = build_proxies("subreq", target_url=target_url, override_cfg=cfg.get("_outbound_proxy_cfg"))
+                r, body_bytes = net_safety.safe_http_request_bounded(
                     requests,
                     "GET",
                     target_url,
                     headers={"User-Agent": "Mozilla/5.0 (compatible; cloudautostrm/2.36)"},
-                    timeout=(10, 20),
+                    proxies=proxies,
+                    timeout=_clamped_timeout((10.0, 20.0), cfg, max_read=20.0),
                     max_bytes=10 * 1024 * 1024,
                     max_redirects=0,
+                    allow_loopback=None,
+                    resolve_dns=needs_local_dns(target_url, proxies),
+                    check_active=lambda: _check_budget(cfg),
                 )
+                if r.status_code in (204, 304):
+                    last_status_code = r.status_code
+                    ok_feeds += 1
+                    continue
+                last_status_code = r.status_code
                 r.raise_for_status()
                 xml_text = body_bytes.decode(r.encoding or "utf-8", errors="replace")
                 parsed = _parse_xml_magnet_items(
@@ -1197,99 +1154,90 @@ class MagnetRssProvider(SearchProvider):
                     keyword=keyword,
                     filter_by_keyword=(not has_placeholder),
                 )
+                ok_feeds += 1
                 for it in parsed:
                     ck = str(it.get("shareurl") or "").split("&")[0].lower()
                     if ck and ck not in seen:
                         seen.add(ck)
                         merged.append(it)
+            except CancelledError:
+                raise
+            except OutboundBusyError:
+                budget_hit = True
+                break
             except Exception as exc:
                 sc, ra = _extract_http_error_meta(exc)
                 if sc is not None:
                     last_status_code = sc
                 if ra is not None:
                     last_retry_after = ra
-                errors.append(f"{target_url[:60]}: {type(exc).__name__}")
-                logger.debug("magnet_rss feed failed url=%s err=%s", target_url[:80], exc)
+                errors.append(exc)
+                logger.debug("magnet_rss feed failed: %s", type(exc).__name__)
 
         elapsed = int((_t.monotonic() - started) * 1000)
-        if not merged and errors:
+        if ok_feeds > 0:
+            return ProviderResult(items=merged, elapsed_ms=elapsed, status_code=200 if merged else (last_status_code or 200))
+        if budget_hit and not errors:
+            return ProviderResult(items=[], error="本轮搜索总耗时已到上限，已跳过该源", error_class="Busy", elapsed_ms=elapsed)
+        if errors:
+            err_msg, _cls, dbg = _sanitize_provider_error(self.display_name, errors[0], key=self.key)
             return ProviderResult(
                 items=[],
-                error=f"磁力 RSS 拉取失败（{len(errors)}/{len(feed_urls)}）：{errors[0]}",
+                error=f"磁力 RSS 全部拉取失败（{len(errors)}/{len(feed_urls)}）：{err_msg}",
                 error_class="FeedFetchError",
+                detail_debug=dbg,
                 elapsed_ms=elapsed,
                 status_code=last_status_code,
                 retry_after_seconds=last_retry_after,
             )
-        return ProviderResult(items=merged, elapsed_ms=elapsed)
+        return ProviderResult(items=merged, elapsed_ms=elapsed, status_code=last_status_code)
 
 
 DEFAULT_JUYING_SERVER = "https://www.jying.top"
 
 
-def _append_extract_code(share_link: str, code: str) -> str:
-    url = str(share_link or "").strip()
-    pwd = str(code or "").strip()
-    if not url or not pwd:
-        return url
-    if "pwd=" in url.lower() or "password=" in url.lower():
-        return url
-    sep = "&" if "?" in url else "?"
-    return f"{url}{sep}pwd={pwd}"
-
-
-def _juying_resource_to_item(res: dict[str, Any], *, movie_title: str = "", source_label: str = "聚影（jying.top）") -> dict[str, Any] | None:
-    if not isinstance(res, dict):
-        return None
-    raw_link = str(res.get("share_link") or res.get("url") or "").strip()
-    if not raw_link:
-        return None
-    pwd = str(res.get("extraction_code") or res.get("pwd") or res.get("password") or "").strip()
-    shareurl = _append_extract_code(raw_link, pwd)
-    title = str(res.get("movie_title") or movie_title or res.get("title") or "").strip()
-    desc = str(res.get("description") or "").strip()
-    file_size = str(res.get("file_size") or "").strip()
-    rtype = str(res.get("resource_type") or res.get("drive_type") or "").strip()
-    dt = _normalize_drive_type(rtype)
-    if not dt:
-        low_u = shareurl.lower()
-        if any(h in low_u for h in ("115.com", "115cdn.com", "anxia.com", "115vod.com")):
-            dt = "115"
-        elif "pan.quark.cn" in low_u:
-            dt = "quark"
-        elif "drive.uc.cn" in low_u or "fast.uc.cn" in low_u:
-            dt = "uc"
-        elif "cloud.189.cn" in low_u or "content.21cn.com" in low_u:
-            dt = "cloud189"
-        elif "pan.baidu.com" in low_u or "yun.baidu.com" in low_u:
-            dt = "baidu"
-        elif "alipan.com" in low_u or "alipan.cn" in low_u or "aliyundrive.com" in low_u or "aliyundrive.cn" in low_u:
-            dt = "aliyun"
-        elif any(h in low_u for h in ("123pan", "123684", "123685", "123865", "123864", "123912", "123952", "123592", "123565", "123242")):
-            dt = "123pan"
-        elif any(h in low_u for h in ("caiyun.139.com", "yun.139.com", "mcloud.139.com")):
-            dt = "cloud139"
-        elif "pan.xunlei.com" in low_u:
-            dt = "xunlei"
-        elif "guangyapan.com" in low_u or "guangya.cn" in low_u:
-            dt = "guangya"
-        elif low_u.startswith("magnet:?"):
-            dt = "magnet"
-    display_title = title or desc or shareurl
-    if desc and title and desc not in title:
-        display_title = f"{title} {desc}"[:220]
-    if file_size and file_size not in display_title:
-        display_title = f"{display_title} [{file_size}]"[:240]
-    return {
-        "taskname": display_title,
-        "shareurl": shareurl,
-        "content": desc or file_size or None,
-        "datetime": _iso_to_cst(res.get("added_at") or res.get("updated_at") or res.get("created_at")),
-        "channel": str(res.get("provider") or "juying").strip() or "juying",
-        "source": source_label,
-        "source_key": "juying",
-        "drive_type": dt,
-    }
+def _juying_fetch_detail_items(
+    movies: list[dict[str, Any]],
+    *,
+    url_tpl: str,
+    headers: dict[str, str],
+    proxies: dict[str, str] | None,
+    cfg: dict[str, Any],
+    append_fn: Any,
+) -> None:
+    """US-P0-01 / US-P0-03: 聚影详情扇出逐跳隔离，404 静默跳过，超时/429/预算到期中止但保留已获链接。"""
+    for mv in movies:
+        if not isinstance(mv, dict) or not mv.get("id"):
+            continue
+        try:
+            ok_sub, _ = _throttle_authenticated_site("juying", cfg=cfg)
+            if not ok_sub:
+                break
+            mid = mv["id"]
+            mtitle = str(mv.get("title") or "").strip()
+            rr = safe_fetch(
+                url_tpl.format(mid=mid),
+                headers=headers,
+                proxies=proxies,
+                timeout=_clamped_timeout((8.0, 12.0), cfg, max_read=12.0),
+                check_active=lambda: _check_budget(cfg),
+            )
+            if rr.status_code in (204, 304, 404):
+                continue
+            if rr.status_code in (401, 403, 429):
+                logger.warning("juying detail hit status=%s, aborting fan-out", rr.status_code)
+                break
+            rr.raise_for_status()
+            for res in _checked_search_list(rr.json(), "resources"):
+                append_fn(res, movie_title=mtitle)
+        except CancelledError:
+            raise
+        except OutboundBusyError as busy_exc:
+            logger.debug("juying detail budget reached mid=%s err=%s", mv.get("id"), busy_exc)
+            break
+        except Exception as sub_exc:
+            logger.debug("juying detail skipped mid=%s err=%s", mv.get("id"), type(sub_exc).__name__)
+            break
 
 
 class JuyingProvider(SearchProvider):
@@ -1326,9 +1274,8 @@ class JuyingProvider(SearchProvider):
         cfg = config or {}
         raw_server = str(cfg.get("server") or DEFAULT_JUYING_SERVER).strip().rstrip("/") or DEFAULT_JUYING_SERVER
         try:
-            from app.core.net_safety import validate_outbound_url
-
-            server = validate_outbound_url(raw_server, resolve_dns=True).rstrip("/")
+            proxies = resolve_juying_proxies(raw_server, override_cfg=cfg.get("_outbound_proxy_cfg"))
+            server = net_safety.validate_outbound_url(raw_server, resolve_dns=needs_local_dns(raw_server, proxies)).rstrip("/")
         except ValueError as exc:
             return ProviderResult(error=f"聚影站点地址不合法：{exc}", error_class="InvalidConfig", elapsed_ms=0)
         app_id = str(cfg.get("username") or "").strip()
@@ -1336,11 +1283,11 @@ class JuyingProvider(SearchProvider):
         if not api_key:
             return ProviderResult(
                 error="未配置聚影 API Key（请在「设置 → 资源搜索 → 聚影（jying.top）」填入个人 X-API-Key）",
+                error_class="InvalidConfig",
                 elapsed_ms=0,
             )
 
         base_headers = {"User-Agent": "Mozilla/5.0 (compatible; cloudautostrm/2.36)", "Accept": "application/json"}
-        proxies = _resolve_juying_proxies(server)
         items: list[dict[str, Any]] = []
         seen_urls: set[str] = set()
 
@@ -1354,11 +1301,11 @@ class JuyingProvider(SearchProvider):
                 items.append(it)
 
         try:
-            ok_quota, quota_err = _throttle_authenticated_site("juying")
+            ok_quota, quota_err = _throttle_authenticated_site("juying", cfg=cfg)
             if not ok_quota:
                 return ProviderResult(
                     error=quota_err,
-                    error_class="RateLimited",
+                    error_class="LocalQuotaPaused",
                     elapsed_ms=int((_t.monotonic() - started) * 1000),
                 )
             if app_id:
@@ -1366,49 +1313,37 @@ class JuyingProvider(SearchProvider):
                 agg_params = {"q": keyword, "source": "all", "fuzzy": "true", "local_limit": 12 if deep else 8, "pansou_limit": 30 if deep else 20}
                 if cfg.get("_tmdb_id"):
                     agg_params["tmdb_id"] = int(cfg["_tmdb_id"])
-                r = requests.get(f"{server}/api/dev/search/aggregate/", params=agg_params, headers=headers, proxies=proxies, timeout=EXTERNAL_TIMEOUT, allow_redirects=False)
+                r = safe_fetch(
+                    f"{server}/api/dev/search/aggregate/", params=agg_params, headers=headers,
+                    proxies=proxies, timeout=_clamped_timeout(EXTERNAL_TIMEOUT, cfg), check_active=lambda: _check_budget(cfg),
+                )
                 if r.status_code == 429:
                     ra = _extract_retry_after_from_response(r) or 60.0
                     return ProviderResult(error="聚影接口触发频率限制（HTTP 429），已自动暂停本次检索", error_class="RateLimited", elapsed_ms=int((_t.monotonic() - started) * 1000), status_code=429, retry_after_seconds=ra)
                 if r.status_code in (401, 403):
                     return ProviderResult(error="聚影开发者凭据（X-App-Id / X-App-Key）无效或已撤销", error_class="AuthFailed", elapsed_ms=int((_t.monotonic() - started) * 1000))
+                if r.status_code in (204, 304, 404):
+                    return ProviderResult(items=[], elapsed_ms=int((_t.monotonic() - started) * 1000), status_code=r.status_code)
                 r.raise_for_status()
-                body = r.json() if r.text.strip().startswith("{") else {}
+                body = r.json()
+                _checked_search_list(body, "resources", "movies")
                 for res in body.get("resources") or []:
                     _append_res(res)
                 if not items:
-                    for mv in boost_juying_tmdb_matches(body.get("movies") or [], cfg.get("_tmdb_id"))[: (4 if deep else 3)]:
-                        mid = mv.get("id")
-                        if not mid:
-                            continue
-                        ok_sub, _ = _throttle_authenticated_site("juying")
-                        if not ok_sub:
-                            break
-                        rr = requests.get(
-                            f"{server}/api/dev/movie/{mid}/resources/",
-                            headers=headers,
-                            proxies=proxies,
-                            timeout=(8, 12),
-                            allow_redirects=False,
-                        )
-                        if rr.status_code in (401, 403, 429):
-                            logger.warning("juying dev detail hit status=%s, aborting fan-out", rr.status_code)
-                            break
-                        if rr.status_code == 200 and rr.text.strip().startswith("{"):
-                            for res in (rr.json() or {}).get("resources") or []:
-                                _append_res(res, movie_title=str(mv.get("title") or ""))
+                    top_mvs = boost_juying_tmdb_matches(body.get("movies") or [], cfg.get("_tmdb_id"))[: (4 if deep else 3)]
+                    _juying_fetch_detail_items(top_mvs, url_tpl=f"{server}/api/dev/movie/{{mid}}/resources/", headers=headers, proxies=proxies, cfg=cfg, append_fn=_append_res)
             else:
-                # v2.37.11: 个人 API Key 模式全局单并发串行 + 严格收紧详情扇出（默认仅查最匹配 1 部 / 深度 2 部），防触发聚影风控
                 detail_limit = _juying_personal_detail_limit(deep)
                 headers = {**base_headers, "X-API-Key": api_key}
-                with _JUYING_PERSONAL_KEY_LOCK:
-                    r = requests.get(
+                _acquire_lock_bounded(_JUYING_PERSONAL_KEY_LOCK, cfg)
+                try:
+                    r = safe_fetch(
                         f"{server}/api/read/v1/movies/",
                         params={"q": keyword, "page_size": max(detail_limit + 1, 4 if deep else 2)},
                         headers=headers,
                         proxies=proxies,
-                        timeout=EXTERNAL_TIMEOUT,
-                        allow_redirects=False,
+                        timeout=_clamped_timeout(EXTERNAL_TIMEOUT, cfg),
+                        check_active=lambda: _check_budget(cfg),
                     )
                     if r.status_code == 429:
                         ra = _extract_retry_after_from_response(r) or 60.0
@@ -1437,89 +1372,45 @@ class JuyingProvider(SearchProvider):
                             error_class="RateLimited" if is_waf else "AuthFailed",
                             elapsed_ms=int((_t.monotonic() - started) * 1000),
                         )
+                    if r.status_code in (204, 304, 404):
+                        return ProviderResult(items=[], elapsed_ms=int((_t.monotonic() - started) * 1000), status_code=r.status_code)
                     r.raise_for_status()
-                    body = r.json() if r.text.strip().startswith("{") else {}
-                    movies = boost_juying_tmdb_matches(body.get("results") or body.get("movies") or [], cfg.get("_tmdb_id"))
-                    for mv in movies[:detail_limit]:
-                        if not isinstance(mv, dict) or not mv.get("id"):
-                            continue
-                        ok_sub, _ = _throttle_authenticated_site("juying")
-                        if not ok_sub:
-                            break
-                        mid = mv["id"]
-                        mtitle = str(mv.get("title") or "").strip()
-                        rr = requests.get(
-                            f"{server}/api/read/v1/movie/{mid}/resources/",
-                            headers=headers,
-                            proxies=proxies,
-                            timeout=(8, 12),
-                            allow_redirects=False,
-                        )
-                        if rr.status_code in (401, 403, 429):
-                            logger.warning("juying read detail hit status=%s, aborting fan-out", rr.status_code)
-                            break
-                        if rr.status_code == 200 and rr.text.strip().startswith("{"):
-                            for res in (rr.json() or {}).get("resources") or []:
-                                _append_res(res, movie_title=mtitle)
+                    movies = boost_juying_tmdb_matches(_checked_search_list(r.json(), "results", "movies"), cfg.get("_tmdb_id"))
+                    _juying_fetch_detail_items(
+                        movies[:detail_limit], url_tpl=f"{server}/api/read/v1/movie/{{mid}}/resources/",
+                        headers=headers, proxies=proxies, cfg=cfg, append_fn=_append_res,
+                    )
+                finally:
+                    _JUYING_PERSONAL_KEY_LOCK.release()
             elapsed = int((_t.monotonic() - started) * 1000)
             return ProviderResult(items=items, elapsed_ms=elapsed)
+        except CancelledError:
+            raise
+        except OutboundBusyError:
+            elapsed = int((_t.monotonic() - started) * 1000)
+            if items:
+                return ProviderResult(items=items, elapsed_ms=elapsed)
+            return ProviderResult(error="本轮搜索总耗时已到上限，已跳过该源", error_class="Busy", elapsed_ms=elapsed)
         except Exception as exc:
             elapsed = int((_t.monotonic() - started) * 1000)
+            if items:
+                return ProviderResult(items=items, elapsed_ms=elapsed)
+            sc, ra = _extract_http_error_meta(exc)
             err_msg, err_cls, dbg = _sanitize_provider_error(self.display_name, exc, key=self.key)
-            return ProviderResult(error=err_msg, error_class=err_cls, detail_debug=dbg, elapsed_ms=elapsed)
+            return ProviderResult(
+                error=err_msg, error_class=err_cls, detail_debug=dbg, elapsed_ms=elapsed,
+                status_code=sc, retry_after_seconds=ra,
+            )
 
 
 DEFAULT_RE0_SERVER = "https://re0.me"
-_RE0_SHARE_URL_RE = re.compile(
-    r"(?:"
-    r"https?://(?:pan\.quark\.cn|(?:drive|fast)\.uc\.cn|(?:pan|yun)\.baidu\.com|(?:www\.)?(?:alipan|aliyundrive)\.(?:com|cn)|(?:www\.)?(?:123pan|123684|123685|123865|123864|123912|123952|123592|123565|123242)\.(?:com|cn)|(?:[a-z0-9-]+\.)?(?:115|115cdn|anxia|115vod)\.com|pan\.xunlei\.com)/(?:s|t|ps)/[^\s\"'<>）)】]+"
-    r"|https?://(?:[a-zA-Z0-9\-]+\.)?share\.(?:123pan|123684|123685|123865|123864|123912|123952|123592|123565|123242)\.(?:com|cn)/123pan/[^\s\"'<>）)】]+"
-    r"|https?://(?:pan|yun)\.baidu\.com/(?:share|wap)/init\?[^\s\"'<>）)】]+"
-    r"|https?://(?:(?:[a-z0-9-]+\.)?cloud\.189\.cn/(?:t/|web/share\?|share\.html)|content\.21cn\.com/)[^\s\"'<>）)】]+"
-    r"|https?://(?:yun|caiyun|mcloud)\.139\.com/[^\s\"'<>）)】]+"
-    r"|https?://(?:www\.|app\.)?(?:guangyapan\.com|guangya\.cn)/(?:s|share|link|download)/[^\s\"'<>）)】]+"
-    r"|magnet:\?xt=urn:btih:[A-Za-z0-9]{32,40}[^\s\"'<>]*"
-    r")",
-    re.IGNORECASE,
-)
-_RE0_PWD_NEAR_RE = re.compile(r"(?:提取码|访问码|密码|pwd)\s*[:：=]\s*([A-Za-z0-9]{4,8})", re.IGNORECASE)
-_RE0_MEDIA_HREF_RE = re.compile(r"""href=["'](/(?:movie|tv)/[A-Za-z0-9_\-]{6,64})["']""", re.IGNORECASE)
 
 
-def is_cloudflare_challenge_response(resp: Any) -> bool:
-    """检测是否命中 Cloudflare Turnstile / 防护挑战页（绝不绕过，如实提示）。"""
-    status = int(getattr(resp, "status_code", 0) or 0)
-    hdrs = getattr(resp, "headers", None) or {}
-    cf_mit = str(hdrs.get("cf-mitigated") or hdrs.get("CF-Mitigated") or "").lower()
-    text = str(getattr(resp, "text", "") or "")[:4000].lower()
-    if "challenge" in cf_mit:
-        return True
-    if status in (403, 503) and any(
-        sig in text
-        for sig in (
-            "challenges.cloudflare.com",
-            "cf-turnstile",
-            "just a moment",
-            "正在进行安全验证",
-            "attention required! | cloudflare",
-        )
-    ):
-        return True
-    return False
-
-
-def looks_like_cookie_header(secret: str) -> bool:
-    s = str(secret or "").strip()
-    if not s:
-        return False
-    return ("=" in s and ";" in s) or any(k in s.lower() for k in ("cf_clearance=", "session=", "token=", "__secure-"))
-
-
-def resolve_juying_proxies(server: str) -> dict[str, str] | None:
+def resolve_juying_proxies(server: str, *, override_cfg: dict[str, Any] | None = None) -> dict[str, str] | None:
     try:
-        from app.core.outbound import build_proxies
-
-        return build_proxies("juying", target_url=server)
+        return build_proxies("juying", target_url=server, override_cfg=override_cfg) or build_proxies(
+            "subreq", target_url=server, override_cfg=override_cfg
+        )
     except Exception as exc:
         logger.debug("juying resolve outbound proxy skipped: %s", exc)
         return None
@@ -1528,45 +1419,194 @@ def resolve_juying_proxies(server: str) -> dict[str, str] | None:
 _resolve_juying_proxies = resolve_juying_proxies
 
 
-def _resolve_re0_proxies(server: str) -> dict[str, str] | None:
+def _resolve_re0_proxies(server: str, *, override_cfg: dict[str, Any] | None = None) -> dict[str, str] | None:
     try:
-        from app.core.outbound import build_proxies
-
-        return build_proxies("re0", target_url=server) or build_proxies("subreq", target_url=server)
+        return build_proxies("re0", target_url=server, override_cfg=override_cfg) or build_proxies(
+            "subreq", target_url=server, override_cfg=override_cfg
+        )
     except Exception as exc:
         logger.debug("re0 resolve outbound proxy skipped: %s", exc)
         return None
 
 
-def _extract_re0_links_from_html(html_text: str, *, page_title: str = "", source_label: str = "RE0 / 影巢 (re0.me)") -> list[dict[str, Any]]:
-    text = str(html_text or "")
-    if not text:
-        return []
-    out: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    from app.services.resource_share_identity import sanitize_share_url
+def _checked_search_list(data: Any, *keys: str) -> list[Any]:
+    """搜索源专用列表校验：保留缺键/坏类型报错，但容忍上游 0 结果时把已知列表键序列化为 null。"""
+    check_envelope(data)
+    for key in keys:
+        if isinstance(data.get(key), list):
+            return checked_list(data, key)
+    if any(key in data and data.get(key) is None for key in keys):
+        total = data.get("total", data.get("count"))
+        if total in (None, 0):
+            return []
+    return checked_list(data, *keys)
 
-    for m in _RE0_SHARE_URL_RE.finditer(text):
-        raw_url = sanitize_share_url(m.group(0))
-        if not raw_url:
-            continue
-        snippet = text[m.end() : min(len(text), m.end() + 80)]
-        pwd_m = _RE0_PWD_NEAR_RE.search(snippet)
-        pwd = pwd_m.group(1) if pwd_m else ""
-        full_url = _append_extract_code(raw_url, pwd)
-        if full_url in seen:
-            continue
-        seen.add(full_url)
-        item = _juying_resource_to_item(
-            {"share_link": full_url, "movie_title": page_title or "RE0 资源", "provider": "re0"},
-            movie_title=page_title,
-            source_label=source_label,
+
+def _re0_rows(response):
+    if response.status_code in (204, 304, 404):
+        return []
+    body = response.json()
+    check_envelope(body)
+    if isinstance(body.get("data"), dict):
+        return _checked_search_list(body["data"], "items", "resources", "results")
+    return _checked_search_list(body, "data", "resources", "results")
+
+
+def _re0_check_resp_error(r: Any, *, started: float, is_cookie: bool) -> ProviderResult | None:
+    elapsed = int((time.monotonic() - started) * 1000)
+    if is_cloudflare_challenge_response(r):
+        msg = (
+            "RE0 (re0.me) 触发 Cloudflare 安全验证或 cf_clearance 已过期，请配置海外出站代理并更新浏览器 Cookie"
+            if is_cookie
+            else "RE0 (re0.me) 触发 Cloudflare 安全验证或地区 IP 限制，请检查出站代理或使用开放网关"
         )
-        if item:
-            item["source_key"] = "re0"
-            item["channel"] = "re0"
-            out.append(item)
-    return out
+        return ProviderResult(error=msg, error_class="CloudflareChallenge", elapsed_ms=elapsed)
+    if r.status_code == 429:
+        ra = _extract_retry_after_from_response(r) or 60.0
+        return ProviderResult(error="RE0 接口触发频率限制（HTTP 429），已自动暂停本次检索", error_class="RateLimited", elapsed_ms=elapsed, status_code=429, retry_after_seconds=ra)
+    if r.status_code in (401, 403):
+        msg = "RE0 浏览器 Cookie 已失效或无权访问，请重新复制 Cookie" if is_cookie else "RE0 OpenAPI Key 无效或无权限"
+        return ProviderResult(error=msg, error_class="AuthFailed", elapsed_ms=elapsed)
+    return None
+
+
+def _re0_search_openapi(
+    *,
+    server: str,
+    cred: str,
+    keyword: str,
+    deep: int,
+    cfg: dict[str, Any],
+    base_headers: dict[str, str],
+    proxies: dict[str, str] | None,
+    display_name: str,
+    started: float,
+) -> ProviderResult:
+    headers = {**base_headers, "Accept": "application/json", "X-API-Key": cred, "Authorization": f"Bearer {cred}"}
+    req_params, used_tmdb = build_re0_openapi_params(keyword, deep, cfg)
+    r = safe_fetch(
+        f"{server}/api/open/search", params=req_params, headers=headers, proxies=proxies,
+        timeout=_clamped_timeout(EXTERNAL_TIMEOUT, cfg), check_active=lambda: _check_budget(cfg),
+    )
+    err = _re0_check_resp_error(r, started=started, is_cookie=False)
+    if err is not None:
+        return err
+    if r.status_code in (204, 304, 404):
+        return ProviderResult(items=[], elapsed_ms=int((time.monotonic() - started) * 1000), status_code=r.status_code)
+    r.raise_for_status()
+    raw_list = _re0_rows(r)
+    if not raw_list and used_tmdb:
+        try:
+            if _throttle_authenticated_site("re0", cfg=cfg)[0]:
+                fb_params = {k: v for k, v in req_params.items() if k not in ("tmdb_id", "media_type")}
+                r2 = safe_fetch(
+                    f"{server}/api/open/search", params=fb_params, headers=headers, proxies=proxies,
+                    timeout=_clamped_timeout(EXTERNAL_TIMEOUT, cfg), check_active=lambda: _check_budget(cfg),
+                )
+                err2 = _re0_check_resp_error(r2, started=started, is_cookie=False)
+                if err2 is not None:
+                    return err2
+                if r2.status_code not in (204, 304, 404):
+                    r2.raise_for_status()
+                    raw_list = _re0_rows(r2)
+        except CancelledError:
+            raise
+        except OutboundBusyError:
+            raw_list = []
+    items: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for entry in raw_list if isinstance(raw_list, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        it = _juying_resource_to_item(
+            {
+                "share_link": entry.get("url") or entry.get("share_link") or entry.get("share_url") or "",
+                "extraction_code": entry.get("unlock_code") or entry.get("access_code") or entry.get("pwd") or "",
+                "movie_title": entry.get("title") or entry.get("name") or keyword,
+                "resource_type": entry.get("pan_type") or entry.get("drive_type") or entry.get("resource_type") or "",
+                "description": entry.get("remark") or entry.get("description") or "",
+                "file_size": entry.get("share_size") or entry.get("file_size") or "",
+                "provider": "re0",
+            },
+            movie_title=str(entry.get("title") or keyword),
+            source_label=display_name,
+        )
+        if it and it["shareurl"] not in seen_urls:
+            seen_urls.add(it["shareurl"])
+            it["source_key"] = "re0"
+            items.append(it)
+    return ProviderResult(items=items, elapsed_ms=int((time.monotonic() - started) * 1000))
+
+
+def _re0_search_cookie(
+    *,
+    server: str,
+    cred: str,
+    keyword: str,
+    deep: int,
+    cfg: dict[str, Any],
+    base_headers: dict[str, str],
+    proxies: dict[str, str] | None,
+    display_name: str,
+    started: float,
+) -> ProviderResult:
+    headers = {**base_headers, "Cookie": cred, "Referer": f"{server}/"}
+    r = safe_fetch(
+        f"{server}/search",
+        params={"tab": "media", "query": keyword, "page": 1, "type": "multi"},
+        headers=headers, proxies=proxies,
+        timeout=_clamped_timeout(EXTERNAL_TIMEOUT, cfg), check_active=lambda: _check_budget(cfg),
+    )
+    err = _re0_check_resp_error(r, started=started, is_cookie=True)
+    if err is not None:
+        return err
+    if r.status_code in (204, 304, 404):
+        return ProviderResult(items=[], elapsed_ms=int((time.monotonic() - started) * 1000), status_code=r.status_code)
+    r.raise_for_status()
+    html_search = r.text or ""
+    items: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for it in _extract_re0_links_from_html(html_search, page_title=keyword, source_label=display_name):
+        if it["shareurl"] not in seen_urls:
+            seen_urls.add(it["shareurl"])
+            items.append(it)
+
+    detail_paths: list[str] = []
+    for m in _RE0_MEDIA_HREF_RE.finditer(html_search):
+        p = m.group(1)
+        if p not in detail_paths:
+            detail_paths.append(p)
+    detail_paths = prioritize_re0_detail_paths(html_search, detail_paths, tmdb_id=cfg.get("_tmdb_id"), keyword=keyword)
+    for dp in detail_paths[: (4 if deep else 2)]:
+        try:
+            ok_sub, _ = _throttle_authenticated_site("re0", cfg=cfg)
+            if not ok_sub:
+                break
+            dr = safe_fetch(
+                f"{server}{dp}", headers=headers, proxies=proxies,
+                timeout=_clamped_timeout((8.0, 12.0), cfg, max_read=12.0), check_active=lambda: _check_budget(cfg),
+            )
+            if is_cloudflare_challenge_response(dr) or dr.status_code in (401, 403, 429):
+                logger.warning("re0 detail hit status=%s/cf, aborting fan-out", getattr(dr, "status_code", 0))
+                break
+            if dr.status_code != 200:
+                continue
+            dhtml = dr.text or ""
+            title_m = re.search(r"<title[^>]*>(.*?)</title>", dhtml, re.IGNORECASE | re.DOTALL)
+            ptitle = re.sub(r"\s*[-|–]\s*RE0.*$", "", title_m.group(1).strip(), flags=re.IGNORECASE) if title_m else keyword
+            for it in _extract_re0_links_from_html(dhtml, page_title=ptitle or keyword, source_label=display_name):
+                if it["shareurl"] not in seen_urls:
+                    seen_urls.add(it["shareurl"])
+                    items.append(it)
+        except CancelledError:
+            raise
+        except OutboundBusyError as busy_exc:
+            logger.debug("re0 detail budget reached path=%s err=%s", dp, busy_exc)
+            break
+        except Exception as sub_exc:
+            logger.debug("re0 detail skipped path=%s err=%s", dp, type(sub_exc).__name__)
+            break
+    return ProviderResult(items=items, elapsed_ms=int((time.monotonic() - started) * 1000))
 
 
 class Re0Provider(SearchProvider):
@@ -1603,153 +1643,51 @@ class Re0Provider(SearchProvider):
         cfg = config or {}
         raw_server = str(cfg.get("server") or DEFAULT_RE0_SERVER).strip().rstrip("/") or DEFAULT_RE0_SERVER
         try:
-            from app.core.net_safety import validate_outbound_url
-
-            server = validate_outbound_url(raw_server, resolve_dns=True).rstrip("/")
+            proxies = _resolve_re0_proxies(raw_server, override_cfg=cfg.get("_outbound_proxy_cfg"))
+            server = net_safety.validate_outbound_url(raw_server, resolve_dns=needs_local_dns(raw_server, proxies)).rstrip("/")
         except ValueError as exc:
             return ProviderResult(error=f"RE0 站点地址不合法：{exc}", error_class="InvalidConfig", elapsed_ms=0)
         cred = str(cfg.get("token") or "").strip()
         if not cred:
             return ProviderResult(
                 error="未配置 RE0 (re0.me) Cookie 或 OpenAPI Key（请在「设置 → 资源搜索 → RE0」配置）",
+                error_class="InvalidConfig",
                 elapsed_ms=0,
             )
 
-        proxies = _resolve_re0_proxies(server)
         base_headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             "Accept-Language": "zh-CN,zh;q=0.9",
         }
-        items: list[dict[str, Any]] = []
-        seen_urls: set[str] = set()
-
         try:
-            ok_quota, quota_err = _throttle_authenticated_site("re0")
+            ok_quota, quota_err = _throttle_authenticated_site("re0", cfg=cfg)
             if not ok_quota:
                 return ProviderResult(
                     error=quota_err,
-                    error_class="RateLimited",
+                    error_class="LocalQuotaPaused",
                     elapsed_ms=int((_t.monotonic() - started) * 1000),
                 )
             if not looks_like_cookie_header(cred):
-                headers = {**base_headers, "Accept": "application/json", "X-API-Key": cred, "Authorization": f"Bearer {cred}"}
-                req_params, used_tmdb = build_re0_openapi_params(keyword, deep, cfg)
-                r = requests.get(f"{server}/api/open/search", params=req_params, headers=headers, proxies=proxies, timeout=EXTERNAL_TIMEOUT, allow_redirects=False)
-                if is_cloudflare_challenge_response(r):
-                    return ProviderResult(error="RE0 (re0.me) 触发 Cloudflare 安全验证或地区 IP 限制，请检查出站代理或使用开放网关", error_class="CloudflareChallenge", elapsed_ms=int((_t.monotonic() - started) * 1000))
-                if r.status_code == 429:
-                    ra = _extract_retry_after_from_response(r) or 60.0
-                    return ProviderResult(error="RE0 接口触发频率限制（HTTP 429），已自动暂停本次检索", error_class="RateLimited", elapsed_ms=int((_t.monotonic() - started) * 1000), status_code=429, retry_after_seconds=ra)
-                if r.status_code in (401, 403):
-                    return ProviderResult(error="RE0 OpenAPI Key 无效或无权限", error_class="AuthFailed", elapsed_ms=int((_t.monotonic() - started) * 1000))
-                r.raise_for_status()
-                body = r.json() if r.text.strip().startswith("{") else {}
-                raw_list = body.get("data") or body.get("resources") or body.get("results") or []
-                if isinstance(raw_list, dict):
-                    raw_list = raw_list.get("items") or raw_list.get("resources") or raw_list.get("results") or []
-                if not raw_list and used_tmdb and _throttle_authenticated_site("re0")[0]:
-                    fb_params = {k: v for k, v in req_params.items() if k not in ("tmdb_id", "media_type")}
-                    r2 = requests.get(f"{server}/api/open/search", params=fb_params, headers=headers, proxies=proxies, timeout=EXTERNAL_TIMEOUT, allow_redirects=False)
-                    if r2.status_code == 200 and r2.text.strip().startswith("{"):
-                        b2 = r2.json() or {}
-                        raw_list = b2.get("data") or b2.get("resources") or b2.get("results") or []
-                        if isinstance(raw_list, dict):
-                            raw_list = raw_list.get("items") or raw_list.get("resources") or raw_list.get("results") or []
-                for entry in raw_list if isinstance(raw_list, list) else []:
-                    if not isinstance(entry, dict):
-                        continue
-                    it = _juying_resource_to_item(
-                        {
-                            "share_link": entry.get("url") or entry.get("share_link") or entry.get("share_url") or "",
-                            "extraction_code": entry.get("unlock_code") or entry.get("access_code") or entry.get("pwd") or "",
-                            "movie_title": entry.get("title") or entry.get("name") or keyword,
-                            "resource_type": entry.get("pan_type") or entry.get("drive_type") or entry.get("resource_type") or "",
-                            "description": entry.get("remark") or entry.get("description") or "",
-                            "file_size": entry.get("share_size") or entry.get("file_size") or "",
-                            "provider": "re0",
-                        },
-                        movie_title=str(entry.get("title") or keyword),
-                        source_label=self.display_name,
-                    )
-                    if it and it["shareurl"] not in seen_urls:
-                        seen_urls.add(it["shareurl"])
-                        it["source_key"] = "re0"
-                        items.append(it)
-                return ProviderResult(items=items, elapsed_ms=int((_t.monotonic() - started) * 1000))
-
-            # 浏览器 Cookie Web 检索模式：GET /search?tab=media&query=... -> 详情页公开直链提取
-            headers = {**base_headers, "Cookie": cred, "Referer": f"{server}/"}
-            r = requests.get(
-                f"{server}/search",
-                params={"tab": "media", "query": keyword, "page": 1, "type": "multi"},
-                headers=headers,
-                proxies=proxies,
-                timeout=EXTERNAL_TIMEOUT,
-                allow_redirects=False,
+                return _re0_search_openapi(
+                    server=server, cred=cred, keyword=keyword, deep=deep, cfg=cfg,
+                    base_headers=base_headers, proxies=proxies, display_name=self.display_name, started=started,
+                )
+            return _re0_search_cookie(
+                server=server, cred=cred, keyword=keyword, deep=deep, cfg=cfg,
+                base_headers=base_headers, proxies=proxies, display_name=self.display_name, started=started,
             )
-            if is_cloudflare_challenge_response(r):
-                return ProviderResult(
-                    error="RE0 (re0.me) 触发 Cloudflare 安全验证或 cf_clearance 已过期，请配置海外出站代理并更新浏览器 Cookie",
-                    error_class="CloudflareChallenge",
-                    elapsed_ms=int((_t.monotonic() - started) * 1000),
-                )
-            if r.status_code == 429:
-                ra = _extract_retry_after_from_response(r) or 60.0
-                return ProviderResult(
-                    error="RE0 触发频率限制（HTTP 429），已自动暂停本次检索",
-                    error_class="RateLimited",
-                    elapsed_ms=int((_t.monotonic() - started) * 1000),
-                    status_code=429,
-                    retry_after_seconds=ra,
-                )
-            if r.status_code in (401, 403):
-                return ProviderResult(
-                    error="RE0 浏览器 Cookie 已失效或无权访问，请重新复制 Cookie",
-                    error_class="AuthFailed",
-                    elapsed_ms=int((_t.monotonic() - started) * 1000),
-                )
-            r.raise_for_status()
-            html_search = r.text or ""
-            for it in _extract_re0_links_from_html(html_search, page_title=keyword, source_label=self.display_name):
-                if it["shareurl"] not in seen_urls:
-                    seen_urls.add(it["shareurl"])
-                    items.append(it)
-
-            detail_paths: list[str] = []
-            for m in _RE0_MEDIA_HREF_RE.finditer(html_search):
-                p = m.group(1)
-                if p not in detail_paths:
-                    detail_paths.append(p)
-            detail_paths = prioritize_re0_detail_paths(html_search, detail_paths, tmdb_id=cfg.get("_tmdb_id"), keyword=keyword)
-            for dp in detail_paths[: (4 if deep else 2)]:
-                ok_sub, _ = _throttle_authenticated_site("re0")
-                if not ok_sub:
-                    break
-                dr = requests.get(
-                    f"{server}{dp}",
-                    headers=headers,
-                    proxies=proxies,
-                    timeout=(8, 12),
-                    allow_redirects=False,
-                )
-                if is_cloudflare_challenge_response(dr) or dr.status_code in (401, 403, 429):
-                    logger.warning("re0 detail hit status=%s/cf, aborting fan-out", getattr(dr, "status_code", 0))
-                    break
-                if dr.status_code != 200:
-                    continue
-                dhtml = dr.text or ""
-                title_m = re.search(r"<title[^>]*>(.*?)</title>", dhtml, re.IGNORECASE | re.DOTALL)
-                ptitle = re.sub(r"\s*[-|–]\s*RE0.*$", "", title_m.group(1).strip(), flags=re.IGNORECASE) if title_m else keyword
-                for it in _extract_re0_links_from_html(dhtml, page_title=ptitle or keyword, source_label=self.display_name):
-                    if it["shareurl"] not in seen_urls:
-                        seen_urls.add(it["shareurl"])
-                        items.append(it)
-
-            return ProviderResult(items=items, elapsed_ms=int((_t.monotonic() - started) * 1000))
+        except CancelledError:
+            raise
+        except OutboundBusyError:
+            return ProviderResult(error="本轮搜索总耗时已到上限，已跳过该源", error_class="Busy", elapsed_ms=int((_t.monotonic() - started) * 1000))
         except Exception as exc:
             elapsed = int((_t.monotonic() - started) * 1000)
+            sc, ra = _extract_http_error_meta(exc)
             err_msg, err_cls, dbg = _sanitize_provider_error(self.display_name, exc, key=self.key)
-            return ProviderResult(error=err_msg, error_class=err_cls, detail_debug=dbg, elapsed_ms=elapsed)
+            return ProviderResult(
+                error=err_msg, error_class=err_cls, detail_debug=dbg, elapsed_ms=elapsed,
+                status_code=sc, retry_after_seconds=ra,
+            )
 
 
 class TelegramUserSearchProvider(SearchProvider):
@@ -1775,19 +1713,26 @@ class TelegramUserSearchProvider(SearchProvider):
         raw_scope = str(cfg.get("server") or "monitored").strip().lower()
         scope = "all" if raw_scope == "all" else "monitored"
         try:
-            from app.db.session import SessionLocal
+            _check_budget(cfg)
             from app.services.telegram_user_monitor import search_user_messages
 
-            with SessionLocal() as db:
-                res = search_user_messages(
-                    db,
-                    keyword=keyword,
-                    limit=40 if deep else 25,
-                    scope=scope,
-                )
+            dl = cfg.get("_deadline")
+            rem_timeout = min(22.0, max(0.0, float(dl) - time.monotonic())) if dl is not None else 22.0
+            if rem_timeout <= 0.0:
+                return ProviderResult(error="本轮搜索总耗时已到上限，已跳过该源", error_class="Busy", elapsed_ms=0)
+            res = search_user_messages(
+                None,
+                keyword=keyword,
+                limit=40 if deep else 25,
+                scope=scope,
+                timeout=rem_timeout,
+                cancel_event=cfg.get("_cancel_event"),
+            )
             elapsed = int((time.monotonic() - started) * 1000)
             if not isinstance(res, dict) or not res.get("ok"):
                 err_msg = str((res or {}).get("error") or "Telegram 频道搜索失败")
+                if (res or {}).get("error_class") == "Busy":
+                    return ProviderResult(error=err_msg, error_class="Busy", elapsed_ms=elapsed)
                 flood_s = (res or {}).get("flood_wait_seconds")
                 if flood_s is not None:
                     return ProviderResult(
@@ -1796,7 +1741,9 @@ class TelegramUserSearchProvider(SearchProvider):
                         elapsed_ms=elapsed,
                         retry_after_seconds=float(flood_s),
                     )
-                if "未绑定" in err_msg or "尚未勾选" in err_msg:
+                if "会话已失效" in err_msg or "重新登录" in err_msg:
+                    return ProviderResult(error=err_msg, error_class="AuthFailed", elapsed_ms=elapsed)
+                if "未绑定" in err_msg or "尚未勾选" in err_msg or "未安装" in err_msg:
                     return ProviderResult(error=err_msg, error_class="InvalidConfig", elapsed_ms=elapsed)
                 return ProviderResult(error=err_msg, error_class="TelegramSearchError", elapsed_ms=elapsed)
 
@@ -1817,6 +1764,10 @@ class TelegramUserSearchProvider(SearchProvider):
                     continue
                 items_out.append(item)
             return ProviderResult(items=items_out, elapsed_ms=elapsed)
+        except CancelledError:
+            raise
+        except OutboundBusyError:
+            return ProviderResult(error="本轮搜索总耗时已到上限，已跳过该源", error_class="Busy", elapsed_ms=int((time.monotonic() - started) * 1000))
         except Exception as exc:
             elapsed = int((time.monotonic() - started) * 1000)
             err_msg, err_cls, dbg = _sanitize_provider_error(self.display_name, exc, key=self.key)
@@ -1846,6 +1797,8 @@ def provider_keys() -> tuple[str, ...]:
 
 
 register_provider(NetSearchProvider())
+register_provider(TgWebProvider())
+register_provider(MikanProvider())
 register_provider(CloudSaverProvider())
 register_provider(PanSouProvider())
 register_provider(JuyingProvider())

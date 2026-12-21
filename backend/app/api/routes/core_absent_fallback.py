@@ -38,6 +38,20 @@ _FALLBACK_BODY = {
 }
 
 
+external_router = APIRouter()
+
+
+def _external_proxy_required() -> JSONResponse:
+    return JSONResponse(status_code=503, content={
+        "code": "CORE_EXTERNAL_PROXY_REQUIRED", "core_mode": "external",
+        "message": "请在反向代理中将此路径转发至 CORE_BASE_URL 指向的外置核心。",
+    })
+
+
+for _path in ("/dl2/{path:path}", "/dl/{path:path}", "/dav", "/dav/{path:path}", "/api/dl2/{path:path}"):
+    external_router.add_api_route(_path, _external_proxy_required, methods=_FALLBACK_METHODS, include_in_schema=False)
+
+
 def _core_unavailable_response(_request: Request) -> JSONResponse:
     return JSONResponse(status_code=503, content=_FALLBACK_BODY)
 

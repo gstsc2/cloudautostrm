@@ -4,6 +4,7 @@ import json
 import logging
 from datetime import date, datetime, timedelta, timezone
 import threading
+import time
 from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
@@ -17,9 +18,11 @@ from app.models.task import Task
 from app.models.tmdb_media_cache import TMDBMediaCache
 from app.models.tmdb_setting import TMDBSetting
 from app.services.background_jobs import BackgroundJobExecutorProxy, background_job_manager
-from app.services.outbound_probe_coordinator import outbound_probe_coordinator
+from app.services.outbound_probe_coordinator import current_flight_cancel_event, outbound_probe_coordinator
 from app.services.tmdb_settings import DEFAULT_TMDB_SETTING_ID, get_or_create_tmdb_setting, get_tmdb_runtime_config
-from app.thirdparty.tmdb_client import TMDBClient
+from app.thirdparty.tmdb_client import (
+    TMDBClient, TmdbPartialRateLimit, _extract_upstream_status_and_retry, check_tmdb_active, tmdb_request_budget,
+)
 
 
 MediaType = Literal["movie", "tv"]
@@ -158,6 +161,8 @@ def _parse_date(value: Any) -> date | None:
 
 
 def compute_expires_at(details: dict[str, Any], *, media_type: MediaType, now: datetime, fail_count: int = 0) -> datetime:
+    if details.get("seasons_complete") is False:
+        return now + timedelta(minutes=15)
     if fail_count > 0:
         hours = min((2 ** max(0, fail_count - 1)), 24)
         return now + timedelta(hours=int(hours))
@@ -181,7 +186,7 @@ def compute_expires_at(details: dict[str, Any], *, media_type: MediaType, now: d
     return now + timedelta(hours=24)
 
 
-def _infer_weekdays_from_weekday_samples(weekdays: list[int]) -> list[int]:
+def _infer_weekdays_from_weekday_samples(weekdays: list[int], *, next_air: date | None = None) -> list[int]:
     samples = [int(x) for x in weekdays if 1 <= int(x) <= 7]
     if not samples:
         return []
@@ -198,21 +203,13 @@ def _infer_weekdays_from_weekday_samples(weekdays: list[int]) -> list[int]:
         raw_counts[int(day)] = int(raw_counts.get(int(day), 0)) + 1
         weighted_counts[int(day)] = float(weighted_counts.get(int(day), 0.0)) + w
 
-    most_day, most_weight = max(weighted_counts.items(), key=lambda x: x[1])
-    picked: list[int] = []
-    if total >= 4 and weighted_total > 0 and (most_weight / weighted_total) >= 0.6:
-        picked = [int(most_day)]
-    else:
-        for d, w in sorted(weighted_counts.items(), key=lambda x: x[1], reverse=True):
-            if int(raw_counts.get(int(d), 0)) >= 2 and weighted_total > 0 and (w / weighted_total) >= 0.2:
-                picked.append(int(d))
-        if not picked:
-            picked = list({int(x) for x in samples})
-
-    picked = sorted({int(x) for x in picked if 1 <= int(x) <= 7})
-    if total >= 7 and len(unique) >= 5 and weighted_total > 0 and (most_weight / weighted_total) <= 0.4:
-        return unique
-    return picked[:3]
+    most_weight = max(weighted_counts.values())
+    picked = {d for d, w in weighted_counts.items() if raw_counts[d] >= 2 and w / weighted_total >= 0.15}
+    if not picked or (total >= 7 and len(unique) >= 5 and most_weight / weighted_total <= 0.4):
+        picked.update(unique)
+    if next_air and next_air >= datetime.now(timezone(timedelta(hours=8))).date():
+        picked.add(next_air.isoweekday())
+    return sorted(picked)
 
 
 def infer_tv_episode_weekdays_from_details(details: dict[str, Any]) -> list[int]:
@@ -260,7 +257,7 @@ def infer_tv_episode_weekdays_from_details(details: dict[str, Any]) -> list[int]
         if len(out) > 100:
             out = out[-100:]
         weekdays = [d.isoweekday() for d in out]
-        return _infer_weekdays_from_weekday_samples(weekdays)
+        return _infer_weekdays_from_weekday_samples(weekdays, next_air=next_dt)
 
     last_ep = details.get("last_episode_to_air") if isinstance(details.get("last_episode_to_air"), dict) else None
     last_season_number = int(last_ep.get("season_number") or 0) if isinstance(last_ep, dict) else 0
@@ -277,7 +274,7 @@ def infer_tv_update_weekdays(tv_id: int, details: dict[str, Any], client: TMDBCl
         return dt.isoweekday() if dt is not None else None
 
     next_ep = details.get("next_episode_to_air") if isinstance(details.get("next_episode_to_air"), dict) else None
-    next_day = parse_weekday(next_ep.get("air_date") if isinstance(next_ep, dict) else None)
+    next_air = _parse_date(next_ep.get("air_date")) if next_ep else None
 
     last_ep = details.get("last_episode_to_air") if isinstance(details.get("last_episode_to_air"), dict) else None
     season_number = int(last_ep.get("season_number") or 0) if isinstance(last_ep, dict) else 0
@@ -312,7 +309,9 @@ def infer_tv_update_weekdays(tv_id: int, details: dict[str, Any], client: TMDBCl
                 picked = s
                 break
 
-        season = picked if isinstance(picked, dict) else (client.get_tv_season(tv_id, season_number) or {})
+        season = picked or {}
+        if not season and "seasons_full_meta" not in details:
+            season = client.get_tv_season(tv_id, season_number) or {}
         episodes = season.get("episodes") if isinstance(season.get("episodes"), list) else []
         air_dates: list[str] = []
         for ep in episodes:
@@ -327,10 +326,10 @@ def infer_tv_update_weekdays(tv_id: int, details: dict[str, Any], client: TMDBCl
             if d is not None:
                 weekdays.append(d)
 
-    if next_day is not None:
-        weekdays.append(next_day)
+    if next_air:
+        weekdays.append(next_air.isoweekday())
 
-    return _infer_weekdays_from_weekday_samples(weekdays)
+    return _infer_weekdays_from_weekday_samples(weekdays, next_air=next_air)
 
 
 def _extract_summary(details: dict[str, Any], *, media_type: MediaType) -> dict[str, Any]:
@@ -403,7 +402,61 @@ def _fetch_tmdb_detail_raw(
     tmdb_id: int,
     language: str,
     poster_language: str,
+    deadline: float | None = None,
 ) -> tuple[dict[str, Any] | None, list[int], list[int]]:
+    with tmdb_request_budget(12.0, deadline=deadline, cancel_event=current_flight_cancel_event()) as deadline:
+        return _fetch_detail_with_budget(client, media_type, tmdb_id, language, poster_language, deadline)
+
+
+def _rate_limit_delay(exc):
+    status, retry = _extract_upstream_status_and_retry(exc)
+    return (retry or 60.0) if status == 429 else None
+
+
+def _valid_season(data, sn, expected=None):
+    if not isinstance(data, dict) or type(data.get("season_number")) is not int or data["season_number"] != sn:
+        return False
+    episodes = data.get("episodes")
+    if not isinstance(episodes, list) or (expected is not None and len(episodes) != expected):
+        return False
+    numbers = set()
+    for ep in episodes:
+        if not isinstance(ep, dict) or ep.get("season_number", sn) != sn:
+            return False
+        number = ep.get("episode_number")
+        if type(number) is not int or number <= 0 or number in numbers:
+            return False
+        numbers.add(number)
+    return True
+
+
+def _merge_previous_seasons(details, row, client, tmdb_id, weekdays, episode_days):
+    if not row or "seasons_full_meta" not in details:
+        return details, weekdays, episode_days
+    old = _load_json(row.payload_json)
+    if not isinstance(old, dict) or not isinstance(old.get("seasons_full"), list):
+        return details, weekdays, episode_days
+    merged = {s["season_number"]: s for s in details["seasons_full"]}
+    stale = []
+    for season in old["seasons_full"]:
+        sn = season.get("season_number") if isinstance(season, dict) else None
+        if type(sn) is not int or not _valid_season(season, sn):
+            continue
+        if sn not in merged or len(merged[sn]["episodes"]) < len(season["episodes"]):
+            merged[sn] = season
+            stale.append(sn)
+    if stale:
+        # Single-flight 的结果可能由其他调用方共享，不就地改写。
+        failed = sorted(set(details["failed_seasons"]) | set(stale))
+        meta = dict(details["seasons_full_meta"], complete=False, failed=failed, stale=sorted(stale))
+        details = dict(details, seasons_full=[merged[n] for n in sorted(merged)], seasons_complete=False,
+                       failed_seasons=failed, stale_seasons=sorted(stale), seasons_full_meta=meta)
+        weekdays = infer_tv_update_weekdays(tmdb_id, details, client)
+        episode_days = infer_tv_episode_weekdays_from_details(details)
+    return details, weekdays, episode_days
+
+
+def _fetch_detail_with_budget(client, media_type, tmdb_id, language, poster_language, deadline):
     if media_type == "movie":
         details = client.get_movie_details(tmdb_id)
     else:
@@ -411,49 +464,67 @@ def _fetch_tmdb_detail_raw(
     if not details:
         return None, [], []
 
-    if poster_language == "original":
+    details = dict(details)
+    retry_after = None
+    if poster_language == "original" and time.monotonic() < deadline:
         original_language = str(details.get("original_language") or "")
         if original_language == "zh":
             original_language = "zh-CN"
         if original_language and original_language != language:
-            if media_type == "movie":
-                alt = client.get_movie_details(tmdb_id, language=original_language)
-            else:
-                alt = client.get_tv_details(tmdb_id, language=original_language)
-            if alt and alt.get("poster_path"):
-                details["poster_path"] = alt.get("poster_path")
+            try:
+                fetch = client.get_movie_details if media_type == "movie" else client.get_tv_details
+                alt = fetch(tmdb_id, language=original_language)
+                if alt and alt.get("poster_path"):
+                    details["poster_path"] = alt.get("poster_path")
+            except Exception as exc:
+                retry_after = _rate_limit_delay(exc)
+                logger.debug("TMDB 原语言海报获取失败: %s", type(exc).__name__)
 
     update_weekdays: list[int] = []
     episode_weekdays: list[int] = []
     if media_type == "tv":
         seasons = details.get("seasons") if isinstance(details.get("seasons"), list) else []
-        season_numbers: list[int] = []
-        for s in seasons:
-            if not isinstance(s, dict):
-                continue
-            try:
-                sn = int(s.get("season_number"))
-            except (TypeError, ValueError) as exc:
-                logger.debug("tmdb_cache parse season_numbers entry skipped: %s", exc)
-                continue
-            if sn >= 0:
-                season_numbers.append(sn)
-        season_numbers = sorted({int(x) for x in season_numbers})
+        expected_counts = {s["season_number"]: s.get("episode_count") for s in seasons
+                           if isinstance(s, dict) and type(s.get("season_number")) is int and s["season_number"] >= 0}
+        season_numbers = sorted(expected_counts)
 
         seasons_full: list[dict[str, Any]] = []
         failed: list[int] = []
-        for sn in season_numbers:
-            season = client.get_tv_season(tmdb_id, int(sn))
-            if isinstance(season, dict) and season:
+        for index, sn in enumerate(season_numbers):
+            if retry_after is not None or deadline - time.monotonic() < 1:
+                failed.extend(season_numbers[index:])
+                break
+            try:
+                check_tmdb_active(deadline)
+                season = client.get_tv_season(tmdb_id, sn)
+            except Exception as exc:
+                logger.warning("TMDB %s 第 %s 季拉取失败: %s", tmdb_id, sn, type(exc).__name__)
+                retry_after = _rate_limit_delay(exc)
+                season = None
+            if time.monotonic() <= deadline and _valid_season(season, sn, expected_counts[sn]):
                 seasons_full.append(season)
             else:
-                failed.append(int(sn))
-        if seasons_full:
-            details["seasons_full"] = seasons_full
-            details["seasons_full_meta"] = {"expected": len(season_numbers), "fetched": len(seasons_full), "failed": failed[:50]}
+                failed.append(sn)
+        expected = details.get("number_of_seasons")
+        complete = bool(season_numbers) and not failed and len(season_numbers) == len(seasons)
+        if isinstance(expected, int) and expected > sum(sn > 0 for sn in season_numbers):
+            complete = False
+        last_ep = details.get("last_episode_to_air")
+        if isinstance(last_ep, dict) and type(last_ep.get("season_number")) is int and last_ep["season_number"] > 0:
+            if last_ep["season_number"] not in expected_counts:
+                complete = False
+        details["seasons_full"] = seasons_full
+        details["failed_seasons"] = failed
+        details["seasons_complete"] = complete
+        details["seasons_full_meta"] = {
+            "expected": len(season_numbers), "fetched": len(seasons_full), "failed": failed, "complete": complete,
+        }
         update_weekdays = infer_tv_update_weekdays(tmdb_id, details, client)
         episode_weekdays = infer_tv_episode_weekdays_from_details(details)
-    return details, update_weekdays, episode_weekdays
+    result = details, update_weekdays, episode_weekdays
+    if retry_after is not None:
+        raise TmdbPartialRateLimit(result, retry_after)
+    return result
 
 
 def _fetch_tmdb_detail(
@@ -463,21 +534,24 @@ def _fetch_tmdb_detail(
     tmdb_id: int,
     language: str,
     poster_language: str,
+    deadline_mono: float | None = None,
 ) -> tuple[dict[str, Any] | None, list[int], list[int]]:
     req_key = f"detail:{media_type}:{int(tmdb_id)}:{language}:{poster_language}"
-    return outbound_probe_coordinator.execute(
-        domain="tmdb",
-        source_key="tmdb",
-        request_key=req_key,
-        single_flight=True,
-        fn=lambda: _fetch_tmdb_detail_raw(
-            client,
-            media_type=media_type,
-            tmdb_id=tmdb_id,
-            language=language,
-            poster_language=poster_language,
-        ),
-    )
+    deadline = time.monotonic() + 12.0
+    if deadline_mono is not None:
+        deadline = min(deadline, deadline_mono)
+        check_tmdb_active(deadline)
+    try:
+        return outbound_probe_coordinator.execute(
+            domain="tmdb", source_key="tmdb", request_key=req_key, single_flight=True,
+            timeout_seconds=deadline - time.monotonic(),
+            fn=lambda: _fetch_tmdb_detail_raw(
+                client, media_type=media_type, tmdb_id=tmdb_id, language=language,
+                poster_language=poster_language, deadline=deadline,
+            ),
+        )
+    except TmdbPartialRateLimit as exc:
+        return exc.partial_detail
 
 
 def _attach_detail_status(
@@ -665,7 +739,8 @@ def _fetch_detail_without_db_write(
     client = _new_tmdb_client(api_key=api_key, language=language)
     try:
         details, update_weekdays, episode_weekdays = _fetch_tmdb_detail(
-            client, media_type=media_type, tmdb_id=tmdb_id, language=language, poster_language=poster_language
+            client, media_type=media_type, tmdb_id=tmdb_id, language=language, poster_language=poster_language,
+            deadline_mono=db.info.get("identify_deadline_mono"),
         )
         if details is None:
             nf_row = _make_ephemeral_status_row(
@@ -678,6 +753,9 @@ def _fetch_detail_without_db_write(
                 fetched_at=now,
             )
             return nf_row, None, [], []
+        details, update_weekdays, episode_weekdays = _merge_previous_seasons(
+            details, existing_row, client, tmdb_id, update_weekdays, episode_weekdays
+        )
         summary = _extract_summary(details, media_type=media_type)
         ok_row = TMDBMediaCache(
             media_type=media_type,
@@ -875,15 +953,15 @@ def refresh_tmdb_detail_sync(
             return nf_row, None, [], []
 
         # 成功拿到详情：在单次 with_db_retry 闭包内以单条 UPDATE 原子写入 payload_json + 摘要 + 解锁
+        details, update_weekdays, episode_weekdays = _merge_previous_seasons(
+            details, row, client, tmdb_id, update_weekdays, episode_weekdays
+        )
         summary = _extract_summary(details, media_type=media_type)
-        payload_str = _dump_json(details)
-        uw_str = _dump_json(update_weekdays)
-        exp_ok = compute_expires_at(details, media_type=media_type, now=now, fail_count=0)
         update_values: dict[str, Any] = {
-            "payload_json": payload_str,
-            "update_weekdays_json": uw_str,
+            "payload_json": _dump_json(details),
+            "update_weekdays_json": _dump_json(update_weekdays),
             "fetched_at": now,
-            "expires_at": exp_ok,
+            "expires_at": compute_expires_at(details, media_type=media_type, now=now, fail_count=0),
             "fail_count": 0,
             "last_error": None,
             "refresh_in_progress": False,
@@ -1057,18 +1135,26 @@ def get_tmdb_detail_cached(
     media_type: MediaType,
     tmdb_id: int,
     force_refresh: bool = False,
+    read_only: bool = False,
 ) -> tuple[bool, dict[str, Any] | None, list[int], list[int], TMDBMediaCache | None]:
     configured, _, language, poster_language = _get_runtime_tmdb_config(db)
     if not configured:
         return False, None, [], [], None
 
     now = _now()
+    if read_only:
+        # 只读预览允许临时拉取详情，绝不触碰访问时间、刷新锁或后台队列。
+        row, details, weekdays, episode_days = _fetch_detail_without_db_write(
+            db, media_type=media_type, tmdb_id=tmdb_id, language=language,
+            poster_language=poster_language, force=force_refresh, now=now,
+        )
+        return True, details, weekdays, episode_days, row
     row: TMDBMediaCache | None = None
     with isolated_short_session(db) as read_db:
         row = _get_cache_row(read_db, media_type=media_type, tmdb_id=tmdb_id, language=language, poster_language=poster_language)
         if row is not None:
             read_db.expunge(row)
-    if row is None:
+    if row is None and not db.info.get("short_worker_reads"):
         row = _get_cache_row(db, media_type=media_type, tmdb_id=tmdb_id, language=language, poster_language=poster_language)
     if row is not None:
         should_touch = _should_schedule_last_accessed_touch(current_value=getattr(row, "last_accessed_at", None), accessed_at=now)

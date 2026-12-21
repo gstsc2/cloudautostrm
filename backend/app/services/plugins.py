@@ -116,28 +116,71 @@ def update_plugin(
                     urls_out.append(item)
             return urls_out
 
-        origin_changed = False
-        for key, val in config.items():
-            kl = str(key).lower()
-            if not _is_url_key(kl):
-                continue
-            new_urls = _extract_urls(kl, val)
-            old_urls = _extract_urls(kl, existing_dict.get(key))
-            if new_urls:
-                if not old_urls or any(not any(is_same_origin(nu, ou) for ou in old_urls) for nu in new_urls):
-                    origin_changed = True
-                    break
+        def _detect_url_changes_recursive(new_obj: Any, old_obj: Any) -> tuple[bool, bool]:
+            changed = False
+            cleared = False
+            if isinstance(new_obj, dict):
+                old_d = old_obj if isinstance(old_obj, dict) else {}
+                for k, v in new_obj.items():
+                    kl = str(k).lower()
+                    if isinstance(v, (dict, list)):
+                        c2, cl2 = _detect_url_changes_recursive(v, old_d.get(k))
+                        changed = changed or c2
+                        cleared = cleared or cl2
+                        continue
+                    if not _is_url_key(kl):
+                        continue
+                    new_urls = _extract_urls(kl, v)
+                    old_urls = _extract_urls(kl, old_d.get(k))
+                    if new_urls:
+                        if not old_urls or any(not any(is_same_origin(nu, ou) for ou in old_urls) for nu in new_urls):
+                            changed = True
+                    elif old_urls:
+                        cleared = True
+            elif isinstance(new_obj, list):
+                old_l = old_obj if isinstance(old_obj, list) else []
+                for idx, elem in enumerate(new_obj):
+                    c2, cl2 = _detect_url_changes_recursive(elem, old_l[idx] if idx < len(old_l) else None)
+                    changed = changed or c2
+                    cleared = cleared or cl2
+            return changed, cleared
+
+        def _assert_fresh_secrets_recursive(old_obj: Any, new_obj: Any) -> None:
+            if isinstance(old_obj, dict):
+                new_d = new_obj if isinstance(new_obj, dict) else {}
+                for sk, sv in old_obj.items():
+                    if isinstance(sv, (dict, list)):
+                        _assert_fresh_secrets_recursive(sv, new_d.get(sk))
+                        continue
+                    if not is_secret_key(str(sk)) or not str(sv or "").strip():
+                        continue
+                    in_val = new_d.get(sk)
+                    in_str = "" if in_val is None else str(in_val).strip()
+                    if sk not in new_d or not in_str or is_masked_secret_placeholder(in_str) or "****" in in_str:
+                        raise bad_request(
+                            "PLUGIN_CONFIG_URL_INVALID",
+                            "更换插件目标地址时必须重新填写认证凭据（安全策略禁止将已保存密钥发往其他主机）",
+                        )
+            elif isinstance(old_obj, list):
+                new_l = new_obj if isinstance(new_obj, list) else []
+                for idx, elem in enumerate(old_obj):
+                    _assert_fresh_secrets_recursive(elem, new_l[idx] if idx < len(new_l) else None)
+
+        def _clear_preserved_secrets_recursive(obj: Any) -> Any:
+            if isinstance(obj, dict):
+                return {
+                    k: ("" if (is_secret_key(str(k)) and (not str(v or "").strip() or is_masked_secret_placeholder(v) or "****" in str(v))) else _clear_preserved_secrets_recursive(v))
+                    for k, v in obj.items()
+                }
+            if isinstance(obj, list):
+                return [_clear_preserved_secrets_recursive(x) for x in obj]
+            return obj
+
+        origin_changed, url_cleared = _detect_url_changes_recursive(config, existing_dict)
         if origin_changed:
-            for sk, sv in existing_dict.items():
-                if not is_secret_key(str(sk)) or not str(sv or "").strip():
-                    continue
-                in_val = config.get(sk)
-                in_str = "" if in_val is None else str(in_val).strip()
-                if sk not in config or not in_str or is_masked_secret_placeholder(in_str) or "****" in in_str:
-                    raise bad_request(
-                        "PLUGIN_CONFIG_URL_INVALID",
-                        "更换插件目标地址时必须重新填写认证凭据（安全策略禁止将已保存密钥发往其他主机）",
-                    )
+            _assert_fresh_secrets_recursive(existing_dict, config)
+        if url_cleared and not origin_changed:
+            config = _clear_preserved_secrets_recursive(config)
 
         merged = merge_preserved_secrets(config, existing_dict)
         for key, val in merged.items():

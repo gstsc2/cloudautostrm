@@ -1,6 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { fetchTMDBConfig, type EpisodeOrder } from '@/api/tmdb'
+import type { TMDBConfig } from '@/types/tmdb'
+import { computed, defineAsyncComponent, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { useModalLeaveGuard } from '@/lib/useModalLeaveGuard'
 import { ChevronDown, ChevronRight, ChevronUp, Copy, Folder, FolderOpen, History, ListChecks, Loader2, Pencil, Play, Plus, Radar, RefreshCw, RotateCcw, Search, Sparkles, Trash2, TriangleAlert, X, Zap } from 'lucide-vue-next'
 import { browseStorageDir, fetchStorageSources } from '@/api/organizeHub'
 import type { StorageEntryItem, StorageSourceItem } from '@/types/organizeHub'
@@ -27,6 +30,8 @@ import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import BaseModal from '@/components/ui/BaseModal.vue'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
+import { useLicensePolicy } from '@/composables/useLicensePolicy'
+import ProFeatureBadge from '@/components/ui/pro-badge/ProFeatureBadge.vue'
 import { useDriveAccountsQuery } from '@/hooks/queries/extensions'
 import { useNamingCenterAdvancedQuery } from '@/hooks/queries/settings'
 import { DRIVE_ACCOUNT_READ, TASK_READ, TASK_RUN, TASK_WRITE } from '@/constants/permissions'
@@ -45,8 +50,10 @@ import {
   actionTypeText,
   formatTime,
   mediaTypeText,
+  dirLayoutText,
   normalizeDirLayout,
   normalizePostActions,
+  organizeErrorText,
   pollText,
 } from '@/lib/monitorOrganize'
 import { useAuthStore } from '@/stores/auth'
@@ -85,11 +92,22 @@ const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const canRun = computed(() => auth.permissions.includes(TASK_RUN))
 const canReadDriveAccounts = computed(() => auth.permissions.includes(DRIVE_ACCOUNT_READ))
 const { toast } = useToast()
+const { status: licenseStatus, isPro } = useLicensePolicy()
+const washPaused = computed(() => licenseStatus.value && !(licenseStatus.value.effective_policy?.allow_smart_wash ?? isPro.value))
 const { data: driveAccounts } = useDriveAccountsQuery(() => canReadDriveAccounts.value)
 const { data: namingCenterData } = useNamingCenterAdvancedQuery()
 const customNamingTemplates = computed(() => namingCenterData.value?.custom_naming_templates || [])
+
+function monitorAccountRestriction(account: { account_role?: string; role?: string; enabled?: boolean }) {
+  const role = String(account.account_role || account.role || '').trim().toLowerCase()
+  if (role === 'sub_player' || role === 'playback_only') return '仅用于播放子号，不可用于监控整理'
+  if (role === 'cas_backup') return '仅用于备份，不可用于监控整理'
+  if (role && role !== 'standalone' && role !== 'master') return '不可用于监控整理'
+  return account.enabled === false ? '已禁用' : ''
+}
+
 const availableDriveAccounts = computed(() =>
-  (driveAccounts.value || []).filter((acc) => acc.enabled !== false),
+  (driveAccounts.value || []).filter((acc) => !monitorAccountRestriction(acc)),
 )
 // v2.46.3: 仅支持离线下载功能的网盘才出现在「离线磁力目录」下拉列表（排除不支持离线的夸克 / UC / 阿里 / 光鸭 / 移动 139）
 const OFFLINE_CAPABLE_DRIVE_TYPES = new Set(['115', '123pan', 'baidu', 'xunlei', 'cloud189'])
@@ -330,7 +348,7 @@ function applyScenarioPreset(presetId: TaskScenarioPresetId) {
 }
 
 function renderSampleTemplate(rawTpl: string, fallbackTpl: string, vars: Record<string, string>): string {
-  const tpl = String(rawTpl || '').trim()
+  const tpl = rawTpl.trim() || fallbackTpl
   if (tpl.startsWith('$')) {
     if (tpl === '$AUTO_MEDIA_TAGS') {
       return vars.season
@@ -341,11 +359,12 @@ function renderSampleTemplate(rawTpl: string, fallbackTpl: string, vars: Record<
       ? `${vars.title}.S${vars.season}E${vars.episode}${vars.ext}（规则 ${tpl}）`
       : `${vars.title}.${vars.year}${vars.ext}（规则 ${tpl}）`
   }
-  const effective = tpl || fallbackTpl
-  return effective
+  return tpl
     .replace(/\{title_dot\}/g, vars.title_dot || vars.title)
     .replace(/\{title\}/g, vars.title)
     .replace(/\{year\}/g, vars.year)
+    .replace(/\{tmdb_id\}/g, vars.tmdb_id || '')
+    .replace(/\{tmdbid\}/g, vars.tmdbid || vars.tmdb_id || '')
     .replace(/\{season:02d\}/g, vars.season || '01')
     .replace(/\{season\}/g, vars.season || '01')
     .replace(/\{episode:02d\}/g, vars.episode || '01')
@@ -354,38 +373,64 @@ function renderSampleTemplate(rawTpl: string, fallbackTpl: string, vars: Record<
     .replace(/\{ext\}/g, vars.ext || '.mkv')
 }
 
+const tmdbConfig = ref<TMDBConfig | null>(null)
+const appendFolderTmdbId = computed(() => tmdbConfig.value?.append_folder_tmdb_id === true)
+const defaultDirTemplate = '{title} ({year})'
+const dirPlaceholder = computed(() =>
+  appendFolderTmdbId.value ? `${defaultDirTemplate} [tmdbid={tmdb_id}]` : defaultDirTemplate,
+)
+
+function renderSampleDirectory(template: string, vars: Record<string, string> & { tmdb_id: string }) {
+  const dir = renderSampleTemplate(template, defaultDirTemplate, vars)
+  return appendFolderTmdbId.value && !/tmdbid\s*=|tmdb_id\s*=/i.test(dir)
+    ? `${dir} [tmdbid=${vars.tmdb_id}]`
+    : dir
+}
+
 const sampleTreePreview = computed(() => {
   const rawRoot = String(taskDialog.form.target_root || taskDialog.sourceForm.dir_path || '/媒体库').trim().replace(/\/+$/, '') || '/媒体库'
   const layout = taskDialog.form.dir_layout
-  const movieDir = renderSampleTemplate(taskDialog.form.movie_dir_template, '{title} ({year})', {
+  const movieDir = renderSampleDirectory(taskDialog.form.movie_dir_template, {
     title: '沙丘2',
     title_dot: '沙丘2',
     year: '2024',
+    tmdb_id: '693134',
+    tmdbid: '693134',
   })
-  const tvDir = renderSampleTemplate(taskDialog.form.tv_dir_template, '{title} ({year})', {
+  const tvDir = renderSampleDirectory(taskDialog.form.tv_dir_template, {
     title: '三体',
     title_dot: '三体',
     year: '2023',
+    tmdb_id: '108545',
+    tmdbid: '108545',
   })
   const seasonDir = renderSampleTemplate(taskDialog.form.season_folder_template, 'Season {season:02d}', {
     title: '三体',
     title_dot: '三体',
     year: '2023',
     season: '01',
+    tmdb_id: '108545',
+    tmdbid: '108545',
   })
-  const movieFile = renderSampleTemplate(taskDialog.form.movie_rename_template, '{title}.{year}{ext}', {
+  const movieDefault = tmdbConfig.value?.guessit_tmdb_movie_rename_template?.trim() || '{title}.{year}{ext}'
+  const tvDefault = tmdbConfig.value?.guessit_tmdb_tv_rename_template?.trim() || '{title}.S{season}E{episode}{ext}'
+  const movieFile = renderSampleTemplate(taskDialog.form.movie_rename_template, movieDefault, {
     title: '沙丘2',
     title_dot: '沙丘2',
     year: '2024',
+    tmdb_id: '693134',
+    tmdbid: '693134',
     media_tags: '2160p.HDR.DV',
     ext: '.mkv',
   })
-  const tvFile = renderSampleTemplate(taskDialog.form.tv_rename_template, '{title}.S{season}E{episode}{ext}', {
+  const tvFile = renderSampleTemplate(taskDialog.form.tv_rename_template, tvDefault, {
     title: '三体',
     title_dot: '三体',
     year: '2023',
     season: '01',
     episode: '01',
+    tmdb_id: '108545',
+    tmdbid: '108545',
     media_tags: '1080p.WEB-DL',
     ext: '.mkv',
   })
@@ -453,9 +498,6 @@ function resolveQuickFixForError(msg: string): { fixLabel?: string; fixPath?: st
 
 function jumpToQuickFix(path?: string) {
   if (!path) return
-  taskDirtyConfirmOpen.value = false
-  taskDirPicker.open = false
-  taskDialog.visible = false
   void router.push(path)
 }
 
@@ -470,7 +512,9 @@ function requestCloseTaskDialog() {
 
 function confirmDiscardTaskDialog() {
   taskDirtyConfirmOpen.value = false
+  taskDirPicker.open = false
   taskDialog.visible = false
+  taskDialogSnapshot.value = ''
 }
 
 const { confirm: confirmDialog } = useConfirmDialog()
@@ -526,7 +570,7 @@ const VARIETY_MODE_DETAIL_MAP: Record<
     badge: '推荐综艺',
     title: 'Emby 槽位编号（slot · 期号 × 100 + 档位）',
     summary:
-      '同一期的上/中/下、沉浸版、抢先/抢鲜版、加更版、纯享/花絮各自落入固定 4 位槽位集号，乱序入库或事后补发绝不漂移；写 NFO 与 STRM 刮削时自动用「真实期号」拉取 TMDB 简介与剧照并写入 <lockdata>true</lockdata> 防止 Emby 覆盖。普通电视剧完全不受影响。',
+      '同一期的上/中/下、沉浸版、抢先/抢鲜版、加更版、纯享/花絮各自落入固定 4 位槽位集号，乱序入库或事后补发绝不错位；写 NFO 与 STRM 刮削时自动用「真实期号」拉取 TMDB 简介与剧照并写入 <lockdata>true</lockdata> 防止 Emby 覆盖。普通电视剧完全不受影响。',
     example: '第3期上 → S01E0301 · 第3期中 → S01E0305 · 第3期下 → S01E0310 · 抢鲜版 → S01E0330 · 加更版 → S01E0340 · 先导片 → S01E0001',
     tip: '建议同时保持「文件名输出第N期」开启，便于 Emby 刮削与存量重编精准提取真实期号。',
   },
@@ -534,7 +578,7 @@ const VARIETY_MODE_DETAIL_MAP: Record<
     badge: '独立集号',
     title: '每文件顺延（per_file · S01E01, E02, E03…）',
     summary:
-      '同季每个视频文件（含上/下、加更、花絮）按入库顺序各占一个连续集号，保证 Emby 独立展示不折叠；但若先入第 3 期后补第 2 期或事后补发加更，后续集号会顺延漂移且与 TMDB 集数错位（超过季总集数将无 TMDB 简介）。',
+      '同季每个视频文件（含上/下、加更、花絮）按入库顺序各占一个连续集号，保证 Emby 独立展示不折叠；但若先入第 3 期后补第 2 期或事后补发加更，后续集号会顺延错位并与 TMDB 集数对不上（超过季总集数将无 TMDB 简介）。',
     example: '第1期上 → S01E01 · 第1期下 → S01E02 · 第1期加更 → S01E03 · 第2期上 → S01E04',
     tip: '适合习惯老版连续集号且基本按播出顺序单次入库的存量习惯；新追更综艺更推荐 slot。',
   },
@@ -615,6 +659,15 @@ const applyConfirmNeedsReplaceWarn = computed(() => {
   return !row.last_run_at && row.conflict_policy === 'replace'
 })
 
+const TmdbEpisodeGroupSelect = defineAsyncComponent(() =>
+  import('../drama/createTask/TmdbAndNamingSection.vue').then(m => m.TmdbEpisodeGroupSelect),
+)
+type WorkOrder = { mode: EpisodeOrder['episode_order_mode']; group_id: string | null; group_name?: string }
+type WorkOrders = Record<string, WorkOrder>
+const groupLookupId = ref('')
+const orderLabels = { aired: '默认播出顺序', dvd: 'DVD 顺序', absolute: '绝对集数', episode_group: '专属剧集组' }
+const defaultOrder: EpisodeOrder = { episode_order_mode: 'aired', tmdb_episode_group_id: null }
+
 const taskDialog = reactive({
   visible: false,
   submitting: false,
@@ -651,6 +704,8 @@ const taskDialog = reactive({
     wash_max_size_mb: 0,
     action_type: 'move' as 'move' | 'rename',
     media_type: 'auto' as 'auto' | 'movie' | 'tv',
+    episodeOrder: { ...defaultOrder },
+    workOrders: {} as WorkOrders,
     dir_layout: 'auto' as MonitorDirLayout,
     clean_empty_dirs: false,
     dedupe_policy: 'off' as MonitorDedupePolicy,
@@ -677,8 +732,65 @@ const taskDialog = reactive({
   },
 })
 
+watch(() => taskDialog.visible, async (visible, _, onCleanup) => {
+  if (!visible) return
+  let active = true
+  onCleanup(() => { active = false })
+  const config = await fetchTMDBConfig().catch(() => null)
+  if (active) tmdbConfig.value = config
+})
+
+const lookupId = computed(() => {
+  const id = Number(groupLookupId.value)
+  return taskDialog.form.media_type === 'tv' && Number.isSafeInteger(id) && id > 0 ? id : 0
+})
+const perWork = computed(() => Boolean(taskDialog.form.workOrders[lookupId.value]))
+const selectedOrder = computed<EpisodeOrder>({
+  get() {
+    const entry = taskDialog.form.workOrders[lookupId.value]
+    return entry ? { episode_order_mode: entry.mode, tmdb_episode_group_id: entry.group_id ?? null } : taskDialog.form.episodeOrder
+  },
+  set(order) {
+    if (perWork.value && lookupId.value) {
+      taskDialog.form.workOrders[lookupId.value] = { mode: order.episode_order_mode, group_id: order.tmdb_episode_group_id }
+    } else taskDialog.form.episodeOrder = order
+  },
+})
+
+watch(lookupId, (id, previous) => {
+  if (!taskDialog.visible || taskDialog.form.workOrders[id]) return
+  if (previous && !taskDialog.form.workOrders[previous] && taskDialog.form.episodeOrder.episode_order_mode === 'episode_group') {
+    taskDialog.form.episodeOrder = { ...defaultOrder }
+  }
+}, { flush: 'sync' })
+
+function toggleWorkOrder() {
+  const id = lookupId.value
+  if (!id) return
+  if (perWork.value) {
+    delete taskDialog.form.workOrders[id]
+  } else {
+    const order = taskDialog.form.episodeOrder
+    taskDialog.form.workOrders[id] = { mode: order.episode_order_mode, group_id: order.tmdb_episode_group_id }
+    if (order.episode_order_mode === 'episode_group') taskDialog.form.episodeOrder = { ...defaultOrder }
+  }
+}
+
 const isLocalSourceForm = computed(() => taskDialog.sourceForm.source_type === 'local')
 const isOfflineSourceForm = computed(() => taskDialog.sourceForm.source_type === 'offline')
+const monitorAccountWarning = computed(() => {
+  if (isLocalSourceForm.value) return ''
+  const name = taskDialog.sourceForm.account_name.trim()
+  if (!name) return ''
+  const account = driveAccounts.value?.find(acc => acc.name === name)
+  if (!account) return canReadDriveAccounts.value ? '该网盘账号不可用，请改选其他账号。' : ''
+  const reason = monitorAccountRestriction(account)
+  if (reason) return `「${name}」${reason}，请改选其他账号。`
+  if (isOfflineSourceForm.value && !offlineCapableDriveAccounts.value.includes(account)) {
+    return '该网盘不支持离线下载，请改选其他账号。'
+  }
+  return ''
+})
 const isInline115NormalDrive = computed(() => {
   if (taskDialog.sourceForm.source_type !== 'account') return false
   const acc = (driveAccounts.value || []).find((a) => a.name === taskDialog.sourceForm.account_name)
@@ -929,8 +1041,8 @@ const storageFilterOptions = computed(() => {
 const filteredTasks = computed(() => {
   const keyword = taskKeyword.value.trim().toLowerCase()
   return tasks.value.filter((row) => {
+    const src = sourceById(row.source_id)
     if (taskStorageFilter.value !== 'all') {
-      const src = sourceById(row.source_id)
       if (taskStorageFilter.value === '__LOCAL__') {
         if (!src || src.source_type !== 'local') return false
       } else {
@@ -938,7 +1050,7 @@ const filteredTasks = computed(() => {
       }
     }
     if (!keyword) return true
-    return [row.name, row.target_root, sourceName(row.source_id)].some((item) =>
+    return [row.name, row.target_root, src?.name || '#' + row.source_id, src?.dir_path, src?.source_path, src?.watch_path].some((item) =>
       String(item || '').toLowerCase().includes(keyword),
     )
   })
@@ -952,10 +1064,11 @@ async function loadSources() {
   }
 }
 
-async function loadTasks() {
+async function loadTasks(manual = false) {
   tasksLoading.value = true
   try {
     tasks.value = await fetchOrganizeTasks()
+    if (manual === true) toast.success('已刷新')
   } catch (error) {
     toast.error(extractErrorMessage(error, '加载整理任务失败'))
   } finally {
@@ -996,7 +1109,7 @@ watch(
   },
 )
 
-function openTaskDialog(row?: OrganizeTaskItem) {
+function openTaskDialog(row?: OrganizeTaskItem & Partial<EpisodeOrder> & { work_episode_groups_json?: string | null }) {
   void loadRedundantSettingsSafe()
   taskDialog.isEdit = Boolean(row)
   taskDialog.id = row?.id || 0
@@ -1062,6 +1175,17 @@ function openTaskDialog(row?: OrganizeTaskItem) {
     ? normalizePostActions(row.post_actions)
     : ['strm', 'refresh']
   taskDialog.form.no_new_dirs = Boolean(row?.no_new_dirs)
+  groupLookupId.value = ''
+  try {
+    taskDialog.form.workOrders = row?.work_episode_groups_json ? JSON.parse(row.work_episode_groups_json) ?? {} : {}
+  } catch {
+    toast.error('无法读取已保存的剧集组，请刷新后重试')
+    return
+  }
+  taskDialog.form.episodeOrder = {
+    episode_order_mode: row?.episode_order_mode ?? 'aired',
+    tmdb_episode_group_id: row?.episode_order_mode === 'episode_group' ? row.tmdb_episode_group_id ?? null : null,
+  }
   taskDialog.form.use_tmdb = row ? Boolean(row.use_tmdb) : true
   taskDialog.form.max_works_per_run = row ? Number(row.max_works_per_run) : 0
   taskDialog.form.movie_dir_template = row?.movie_dir_template || ''
@@ -1093,6 +1217,10 @@ function openTaskDialog(row?: OrganizeTaskItem) {
 async function submitTask() {
   const form = taskDialog.form
   const sform = taskDialog.sourceForm
+  if (monitorAccountWarning.value) {
+    toast.info(monitorAccountWarning.value)
+    return
+  }
   if (!form.name.trim()) {
     toast.error('请填写任务名称')
     return
@@ -1159,7 +1287,7 @@ async function submitTask() {
         : ['target_name', 'size']
 
     // refresh_config 刻意不提交（后端 PATCH 用 exclude_unset，不传就保持原值）
-    const payload: OrganizeTaskPayload = {
+    const payload: OrganizeTaskPayload & EpisodeOrder & { work_episode_groups_json: string | null } = {
       name: form.name.trim(),
       source_id: resolvedSourceId,
       target_root: form.target_root.trim(),
@@ -1185,6 +1313,8 @@ async function submitTask() {
             : null,
       action_type: form.action_type,
       media_type: form.media_type,
+      ...(form.media_type === 'movie' || !form.use_tmdb ? defaultOrder : form.episodeOrder),
+      work_episode_groups_json: Object.keys(form.workOrders).length ? JSON.stringify(form.workOrders) : null,
       dir_layout: form.dir_layout,
       clean_empty_dirs: Boolean(form.clean_empty_dirs),
       dedupe_policy: form.conflict_policy === 'upgrade' ? 'keep_best' : 'off',
@@ -1337,6 +1467,8 @@ const taskDirPicker = reactive({
   fromCache: true,
 })
 
+useModalLeaveGuard(isTaskDialogDirty, confirmDiscardTaskDialog)
+
 const taskDirPickerBreadcrumbs = computed(() => {
   if (taskDirPicker.storageKind === 'local') {
     const root = taskDirPicker.rootPath.replace(/\/+$/, '') || '/'
@@ -1423,6 +1555,10 @@ async function switchTaskDirPickerLocalSource(sourceKey: string) {
 }
 
 async function openTaskDirPicker(field: 'source_dir' | 'target_root') {
+  if (monitorAccountWarning.value) {
+    toast.info(monitorAccountWarning.value)
+    return
+  }
   const ctx = resolveTaskPickerContext()
   if (ctx.storageKind === 'cloud' && !ctx.accountName) {
     toast.info('请先选择网盘账号，再打开目录选择器')
@@ -1631,7 +1767,7 @@ defineExpose({
           <ChevronDown v-else class="mr-1.5 h-3.5 w-3.5" />
           {{ allCardsExpanded ? '全部收起' : '全部展开' }}
         </Button>
-        <Button variant="outline" size="sm" class="h-9 rounded-xl text-xs" :disabled="tasksLoading" @click="loadTasks">
+        <Button variant="outline" size="sm" class="h-9 rounded-xl text-xs" :disabled="tasksLoading" @click="loadTasks(true)">
           <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="tasksLoading ? 'animate-spin' : ''" />
           刷新
         </Button>
@@ -1640,6 +1776,15 @@ defineExpose({
           新建监控目录
         </Button>
       </div>
+    </div>
+
+    <div
+      v-if="washPaused"
+      role="status"
+      class="flex items-center gap-2 rounded-xl border border-[#E5B869]/35 bg-[#E5B869]/10 px-3.5 py-2.5 text-xs leading-relaxed text-[hsl(var(--foreground))]"
+    >
+      <ProFeatureBadge hint="智能洗版与画质择优" />
+      <span>当前使用标准整理规则。智能洗版设置已保留，仍可查看和编辑，不影响日常整理。</span>
     </div>
 
     <!-- 追剧洗版 ↔ 监控整理联动体检提示 -->
@@ -1777,7 +1922,7 @@ defineExpose({
             </div>
             <div class="flex flex-wrap items-center gap-1.5 text-[10.5px]">
               <span class="rounded-md border border-[hsl(var(--border))] px-1.5 py-0.5 text-[hsl(var(--muted-foreground))]">
-                布局：{{ normalizeDirLayout(row.dir_layout) }}
+                布局：{{ dirLayoutText(row.dir_layout || 'auto') }}
               </span>
               <span
                 v-for="pa in normalizePostActions(row.post_actions)"
@@ -1789,7 +1934,7 @@ defineExpose({
             </div>
             <div class="flex items-center justify-between text-[11px] text-[hsl(var(--muted-foreground))]">
               <span>最近运行：{{ formatTime(row.last_run_at) }}</span>
-              <span v-if="row.last_error" class="inline-flex items-center gap-1 text-rose-500 font-medium" :title="row.last_error">
+              <span v-if="row.last_error" class="inline-flex items-center gap-1 text-rose-500 font-medium" :title="organizeErrorText(row.last_error)">
                 <TriangleAlert class="h-3 w-3" />
                 上次失败
               </span>
@@ -1939,10 +2084,10 @@ defineExpose({
         </div>
 
         <div
-          v-if="!isLocalSourceForm && availableDriveAccounts.length === 0"
+          v-if="!isLocalSourceForm && canReadDriveAccounts && availableDriveAccounts.length === 0"
           class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-200"
         >
-          <span>当前还没有可用的已启用网盘账号，请先绑定网盘或切换为「本地目录」。</span>
+          <span>没有可用于监控整理的网盘账号，请添加主号或独立账号，或切换为「本地目录」。</span>
           <Button
             type="button"
             size="sm"
@@ -2005,26 +2150,28 @@ defineExpose({
               <label v-if="!isLocalSourceForm" class="block sm:col-span-4">
                 <span class="field-label">{{ isOfflineSourceForm ? '支持离线的网盘账号' : '网盘账号' }}</span>
                 <select
-                  v-if="selectableDriveAccounts.length && (selectableDriveAccounts.some(a => a.name === taskDialog.sourceForm.account_name) || !taskDialog.sourceForm.account_name)"
+                  v-if="canReadDriveAccounts"
                   v-model="taskDialog.sourceForm.account_name"
+                  :disabled="!selectableDriveAccounts.length"
                   :class="selectClass"
                 >
                   <option value="" disabled>{{ isOfflineSourceForm ? '选择支持离线的网盘账号' : '选择网盘账号' }}</option>
+                  <option v-if="monitorAccountWarning" :value="taskDialog.sourceForm.account_name" disabled>
+                    {{ taskDialog.sourceForm.account_name }}（不可用）
+                  </option>
                   <option v-for="acc in selectableDriveAccounts" :key="acc.id" :value="acc.name">
                     {{ acc.name }}（{{ acc.drive_type }}）
                   </option>
                 </select>
-                <div
-                  v-else-if="isOfflineSourceForm && !selectableDriveAccounts.length"
-                  class="rounded-xl border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
-                >
-                  暂无支持离线下载的已启用网盘（支持 115 / 123 / 百度 / 迅雷 / 天翼；夸克 / UC / 阿里不支持离线）
-                </div>
                 <Input
                   v-else
                   v-model="taskDialog.sourceForm.account_name"
-                  placeholder="例如：115_main"
+                  placeholder="请填写网盘账号名称"
                 />
+                <span v-if="monitorAccountWarning" class="block text-xs text-amber-600 dark:text-amber-400">{{ monitorAccountWarning }}</span>
+                <span v-else-if="canReadDriveAccounts && isOfflineSourceForm && !selectableDriveAccounts.length" class="block text-xs text-amber-600 dark:text-amber-400">
+                  暂无支持离线下载的可用账号，请改选其他监控方式。
+                </span>
               </label>
 
               <label class="block" :class="isLocalSourceForm ? 'sm:col-span-12' : 'sm:col-span-8'">
@@ -2227,6 +2374,30 @@ defineExpose({
           </label>
         </div>
 
+        <div v-if="taskDialog.visible && taskDialog.form.use_tmdb && taskDialog.form.media_type !== 'movie'"
+          class="grid min-w-0 gap-3 sm:grid-cols-[1fr_2fr]">
+          <label v-if="taskDialog.form.media_type === 'tv'" class="block">
+            <span class="field-label">查找专属剧集组</span>
+            <Input v-model="groupLookupId" type="number" min="1" placeholder="输入剧集 TMDB ID" />
+          </label>
+          <TmdbEpisodeGroupSelect
+            v-model="selectedOrder" :tmdb-id="lookupId"
+          />
+          <div v-if="taskDialog.form.media_type === 'tv' && (lookupId || Object.keys(taskDialog.form.workOrders).length)"
+            class="flex flex-wrap items-center gap-2 text-xs sm:col-span-2">
+            <label v-if="lookupId" class="inline-flex items-center gap-1.5">
+              <input type="checkbox" :checked="perWork" @change="toggleWorkOrder" />单独设置此剧，优先于任务顺序
+            </label>
+            <button v-for="(entry, id) in taskDialog.form.workOrders" :key="id" type="button"
+              class="rounded-lg border px-2 py-1 hover:border-[#E5B869]" @click="groupLookupId = String(id)">
+              #{{ id }} · {{ entry.group_name || orderLabels[entry.mode] }}
+            </button>
+          </div>
+          <p v-if="taskDialog.form.episodeOrder.episode_order_mode === 'episode_group'" class="text-xs text-amber-700 dark:text-[#E5B869] sm:col-span-2">
+            此剧集组将用于整个任务，请确认监控目录只包含这部剧。
+          </p>
+        </div>
+
         <div
           v-if="showRedundantPanel"
           class="rounded-xl border border-[hsl(var(--primary)/0.35)] bg-[hsl(var(--primary)/0.06)] p-3.5 space-y-3"
@@ -2277,6 +2448,7 @@ defineExpose({
               <div class="flex items-center gap-1.5 text-xs font-semibold text-[hsl(var(--foreground))]">
                 <Sparkles class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
                 <span>可视化自定义洗版规则</span>
+                <ProFeatureBadge hint="智能洗版与画质择优" />
               </div>
               <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
                 按「排除黑名单 → 体积合规 → 清晰度顺序 → 片源顺序 → 加分标签/关键词 → 体积偏好」依次判优（同批去重与跨时间智能洗版共用）。
@@ -2657,14 +2829,20 @@ defineExpose({
                   </select>
                 </div>
               </div>
+              <p
+                v-if="isRename"
+                class="mb-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
+              >
+                当前整理方式为「原地重命名」，仅修改文件名不改动文件夹，因此目录模板已锁定；如需自定义目录名（如附加 <code class="font-mono">[tmdbid={tmdb_id}]</code>），请将上方「整理方式」切换为「移动到目标库」。
+              </p>
               <div class="grid gap-4 sm:grid-cols-3">
                 <label class="block">
                   <span class="field-label">电影目录模板</span>
-                  <Input v-model="taskDialog.form.movie_dir_template" :disabled="isRename" placeholder="{title} ({year})" />
+                  <Input v-model="taskDialog.form.movie_dir_template" :disabled="isRename" :placeholder="dirPlaceholder" />
                 </label>
                 <label class="block">
                   <span class="field-label">剧集目录模板</span>
-                  <Input v-model="taskDialog.form.tv_dir_template" :disabled="isRename" placeholder="{title} ({year})" />
+                  <Input v-model="taskDialog.form.tv_dir_template" :disabled="isRename" :placeholder="dirPlaceholder" />
                 </label>
                 <label class="block">
                   <span class="field-label">季目录模板</span>
@@ -2675,6 +2853,9 @@ defineExpose({
                   />
                 </label>
               </div>
+              <p v-if="appendFolderTmdbId" class="mt-1.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+                全站已开启自动追加 [tmdbid=ID]
+              </p>
               <div class="mt-4 grid gap-4 sm:grid-cols-2">
                 <div class="space-y-1.5">
                   <span class="field-label !mb-0 block">电影文件名模板</span>
@@ -2744,7 +2925,7 @@ defineExpose({
       </div>
       <template #footer>
         <Button variant="outline" size="sm" @click="requestCloseTaskDialog">取消</Button>
-        <Button size="sm" :disabled="!canWrite || taskDialog.submitting" @click="submitTask">
+        <Button size="sm" :disabled="!canWrite || taskDialog.submitting || !!monitorAccountWarning || (!isLocalSourceForm && !taskDialog.sourceForm.account_name.trim())" @click="submitTask">
           <Loader2 v-if="taskDialog.submitting" class="mr-1 h-4 w-4 animate-spin" />
           保存
         </Button>
@@ -2758,7 +2939,7 @@ defineExpose({
       :subtitle="applyConfirmModal.task ? `任务：${applyConfirmModal.task.name}` : undefined"
       :icon="Zap"
       size="sm"
-      z-class="z-[105]"
+      z-class="z-[95]"
       @close="closeApplyConfirm"
     >
       <div class="space-y-3 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
@@ -2809,7 +2990,7 @@ defineExpose({
       :open="taskDirtyConfirmOpen"
       title="放弃未保存的改动？"
       size="sm"
-      z-class="z-[105]"
+      z-class="z-[95]"
       @close="taskDirtyConfirmOpen = false"
     >
       <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
@@ -2886,7 +3067,7 @@ defineExpose({
       :task-name="runDrawer.taskName"
       :selected-run-id="runDrawer.selectedRunId"
       @close="closeRunDrawer"
-      @changed="loadTasks"
+      @changed="loadTasks()"
     />
 
     <!-- v2.45.5: 监控源目录 / 目标根目录 可视化目录树选择器（BaseModal 统一收口） -->

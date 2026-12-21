@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import logging
 import secrets
+from urllib.parse import quote
 
-from fastapi import APIRouter, Body, Depends, Query, Request
+from fastapi import APIRouter, Body, Depends, Query, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.deps.long_task import long_task
+from app.api.routes import dl302_maintenance, dl302_routing_workbench as workbench
 from app.core.deps import CurrentUser, get_current_user, get_current_user_scoped, require_permissions, require_permissions_scoped
 from app.core.net_safety import get_client_ip
-from app.core.errors import bad_request, unauthorized
-from app.core.permissions import DRIVE_ACCOUNT_WRITE, TASK_READ, TASK_WRITE
+from app.core.errors import bad_request, conflict, unauthorized
+from app.core.permissions import PLAYBACK_READ, TASK_READ, TASK_WRITE
+from app.core.playback_contract import Dl2InvalidPathError, normalize_dl2_path
 from app.core.settings import settings
 from app.db.session import get_db, session_scope
 from app.schemas.dl302_settings import (
@@ -51,6 +54,7 @@ from app.services.dl302_cas import (
 )
 from app.services.dl302_strm import (
     PreviewBusyError,
+    _append_dl2_url_token,
     audit_strm_prefixes_cached,
     cancel_strm_prefix_audit_job,
     cleanup_dl302_strm_outputs,
@@ -84,6 +88,59 @@ from app.services.dl302_settings import (
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+
+class BasicDeploymentUpdateIn(workbench.BasicDeploymentUpdateIn):
+    expected_revision: int | None = Field(default=None, strict=True, ge=0)
+
+
+def get_basic_deployment(request: Request, db: Session = Depends(get_db)) -> dict:
+    """读取基础部署设置及下次保存需要的版本。"""
+    state = workbench.get_basic_deployment_state(db, request=request)
+    return {**state, "expected_revision": state["saved_revision"]}
+
+
+def put_basic_deployment(
+    request: Request,
+    payload: BasicDeploymentUpdateIn,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """保存基础部署设置，拒绝覆盖其他窗口已保存的修改。"""
+    from app.services.routing_v2 import policy_store
+
+    with session_scope(bind=db.get_bind().engine, auto_commit=False) as writer:
+        if payload.expected_revision is not None:
+            # Keep the writer reservation through save_basic_deployment_state's commit.
+            row = policy_store.latest(writer, lock=True) or policy_store.ensure_policy_v2_initialized(writer)
+            if row.revision != payload.expected_revision:
+                raise conflict("ROUTING_REVISION_CONFLICT", "基础部署设置已变更，请刷新后核对并重新保存")
+        state = workbench.save_basic_deployment_state(
+            writer, **payload.model_dump(exclude={"expected_revision"}), request=request,
+        )
+    with session_scope(bind=db.get_bind().engine, auto_commit=True) as adb:
+        audit.write_audit_log(
+            adb, actor_user_id=current.user.id, action="dl302.basic_deployment.update",
+            target_type="dl302_deployment", target_id=state["environment"], ip=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"), success=True,
+            detail=f"env={state['environment']} home={state['verified_home_egress']} trusted={len(state['trusted_proxy_cidrs'])}",
+        )
+    return {**state, "expected_revision": state["saved_revision"]}
+
+
+def _register_basic_deployment():
+    # The workbench router owns both paths. Replace its two registrations
+    # before inclusion, keeping their permission and engine dependencies.
+    handlers = {workbench.get_basic_deployment: get_basic_deployment,
+                workbench.put_basic_deployment: put_basic_deployment}
+    for route in list(workbench.router.routes):
+        if route.endpoint in handlers:
+            workbench.router.add_api_route(route.path, handlers[route.endpoint], methods=route.methods,
+                                           dependencies=route.dependencies)
+            workbench.router.routes.remove(route)
+
+
+_register_basic_deployment()
 
 
 def _require_internal_runtime_token(request: Request) -> None:
@@ -316,6 +373,7 @@ def post_dl302_strm_generate(
 
 
 class DL302StrmHealthCheckIn(BaseModel):
+    account_id: int | None = Field(default=None, gt=0, strict=True)
     probe_http: bool = False
     auto_heal: bool = False
     limit: int = Field(default=500, ge=1, le=5000)
@@ -332,6 +390,7 @@ def post_dl302_strm_health_check(
     body = payload or DL302StrmHealthCheckIn()
     res = strm_health.run_strm_health_check(
         db,
+        account_id=body.account_id,
         probe_http=bool(body.probe_http),
         auto_heal=bool(body.auto_heal),
         limit=int(body.limit),
@@ -341,7 +400,7 @@ def post_dl302_strm_health_check(
         actor_user_id=current.user.id,
         action="dl302.strm.health_check",
         target_type="dl302_setting",
-        target_id="strm",
+        target_id=str(body.account_id) if body.account_id is not None else "strm",
         ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         success=bool(res.get("ok")),
@@ -663,37 +722,43 @@ def post_dl302_strm_migrate_rollback(
     return res
 
 
-@router.post("/strm/reconcile", dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.post("/strm/reconcile", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
 @long_task(module="strm_reconcile", action="reconcile", budget_s=180.0, task_name="孤儿 STRM 对账")
 def post_dl302_strm_reconcile(
     request: Request,
     dry_run: bool = Query(False),
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ):
     """R2-52: 手动触发孤儿 .strm 对账，孤儿移入 .trash/ 而非直接删除。"""
     from app.services.dl302_strm import reconcile_orphan_strm_files
 
     try:
-        res = reconcile_orphan_strm_files(db, dry_run=dry_run, trigger="manual")
+        with session_scope() as work:
+            work.info["reconcile_scope"] = True
+            res = reconcile_orphan_strm_files(work, dry_run=dry_run, trigger="manual")
     except ValueError as exc:
         raise bad_request("STRM_ROOT_OUT_OF_BOUNDS", str(exc)) from exc
-    audit.write_audit_log(
-        db,
-        actor_user_id=current.user.id,
-        action="dl302.strm.reconcile",
-        target_type="dl302_setting",
-        target_id="strm",
-        ip=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-        success=bool(res.get("ok")),
-        detail=f"dry_run={dry_run} orphans={res.get('orphan_count', 0)} trashed={res.get('trashed_count', 0)}",
-    )
-    db.commit()
+    try:
+        with session_scope() as db:
+            audit.write_audit_log(
+                db,
+                actor_user_id=current.user.id,
+                action="dl302.strm.reconcile",
+                target_type="dl302_setting",
+                target_id="strm",
+                ip=get_client_ip(request),
+                user_agent=request.headers.get("user-agent"),
+                success=bool(res.get("ok")),
+                detail=f"dry_run={dry_run} orphans={res.get('orphan_count', 0)} trashed={res.get('trashed_count', 0)}",
+            )
+    except Exception as exc:
+        logger.warning("STRM 操作已执行，审计失败 err=%s", type(exc).__name__)
     return res
 
 
-def _run_reconcile_with_optional_override(request: Request, *, sample_limit: int) -> dict:
+def _run_reconcile_with_optional_override(
+    request: Request, *, sample_limit: int, account_id: int | None = None
+) -> dict:
     """F-M12: 生产环境零长 DB 会话执行三方对账；若测试显式 override get_db 则透传测试会话。"""
     from app.services.three_way_reconcile import build_three_way_reconcile
 
@@ -704,11 +769,11 @@ def _run_reconcile_with_optional_override(request: Request, *, sample_limit: int
         if hasattr(res, "__next__"):
             test_db = next(res)
             try:
-                return build_three_way_reconcile(test_db, sample_limit=sample_limit)
+                return build_three_way_reconcile(test_db, sample_limit=sample_limit, account_id=account_id)
             finally:
                 next(res, None)
-        return build_three_way_reconcile(res, sample_limit=sample_limit)
-    return build_three_way_reconcile(None, sample_limit=sample_limit)
+        return build_three_way_reconcile(res, sample_limit=sample_limit, account_id=account_id)
+    return build_three_way_reconcile(None, sample_limit=sample_limit, account_id=account_id)
 
 
 @router.get("/reconcile/three-way", dependencies=[Depends(require_permissions_scoped(TASK_READ))])
@@ -717,15 +782,17 @@ def get_dl302_three_way_reconcile(
     sample_limit: int = Query(80, ge=10, le=5000),
     limit: int | None = Query(None, ge=10, le=5000),
     include_drive_scan: bool = Query(False),
+    account_id: int | None = Query(None, ge=1),
     job_id: str | None = Query(None),
+    graceful_limit: bool = Query(False),
 ):
     """v2.9.0 / F-070 / F-M12: 三方差集只读对账（短会话解耦，磁盘遍历零持 DB 连接）。
-    - 默认（include_drive_scan=false）：保持同步快速返回（缓存 ↔ STRM ↔ 外部媒体库，<1s）。
+    - 默认（include_drive_scan=false）：保持同步快速返回（缓存 ↔ STRM ↔ 外部媒体库，<1s）；支持按 account_id 单账号分批核对。
     - include_drive_scan=true：启动后台网盘实时列举任务并立即 HTTP 202 返回 job_id。
     - 传 job_id：查询指定后台对账任务的进度与报告。
     """
     from fastapi.responses import JSONResponse
-    from app.core.errors import not_found
+    from app.core.errors import ApiError, not_found
     from app.services.three_way_reconcile import (
         get_three_way_reconcile_job,
         start_three_way_drive_scan_job,
@@ -740,7 +807,24 @@ def get_dl302_three_way_reconcile(
     if include_drive_scan:
         queued = start_three_way_drive_scan_job(limit=effective_limit)
         return JSONResponse(status_code=202, content=queued)
-    return _run_reconcile_with_optional_override(request, sample_limit=effective_limit)
+    try:
+        return _run_reconcile_with_optional_override(
+            request, sample_limit=effective_limit, account_id=account_id
+        )
+    except ApiError as exc:
+        if not graceful_limit or exc.code != "LIBRARY_REPAIR_LIMIT_EXCEEDED":
+            raise
+        from app.services.dl302_strm import load_effective_strm_config
+
+        config = _run_with_short_db(request, load_effective_strm_config)
+        return {
+            "ok": False,
+            "limit_exceeded": True,
+            "code": exc.code,
+            "message": exc.message,
+            "strm_root_dir": str(config.get("strm_root_dir") or "/strm"),
+            "summary": {},
+        }
 
 
 @router.get("/reconcile/jobs/{job_id}", dependencies=[Depends(require_permissions_scoped(TASK_READ))])
@@ -760,6 +844,7 @@ def export_dl302_reconcile_report(
     request: Request,
     format: str = Query("csv", pattern="^(csv|json)$"),
     include_drive_scan: bool = Query(False),
+    account_id: int | None = Query(None, ge=1),
     job_id: str | None = Query(None),
 ):
     """F-070 / F-M12: 导出三方差集对账报告（CSV UTF-8 BOM / JSON 附件下载，零长 DB 会话）。"""
@@ -779,12 +864,10 @@ def export_dl302_reconcile_report(
         if job is None or not isinstance(job.get("report"), dict):
             raise not_found("RECONCILE_REPORT_NOT_READY", "指定对账任务不存在或尚未完成")
         report = job["report"]
-    elif include_drive_scan:
+    elif include_drive_scan and account_id is None:
         report = get_latest_drive_scan_report()
-        if report is None:
-            report = _run_reconcile_with_optional_override(request, sample_limit=5000)
-    else:
-        report = _run_reconcile_with_optional_override(request, sample_limit=5000)
+    if report is None:
+        report = _run_reconcile_with_optional_override(request, sample_limit=5000, account_id=account_id)
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     if format == "json":
@@ -806,68 +889,71 @@ class ThreeWayRepairIn(BaseModel):
     action: str = Field(..., pattern="^(generate_missing_strm|trash_orphans|refresh_targets)$")
 
 
-@router.post("/reconcile/repair", dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.post("/reconcile/repair", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
 def post_dl302_three_way_repair(
     request: Request,
     payload: ThreeWayRepairIn,
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ):
     """v2.9.0: 三方差集一键修复（补生成缺失 STRM / 孤儿移入 .trash/ / 刷新外部媒体库）。"""
     from app.services.three_way_reconcile import repair_three_way_reconcile
 
-    res = repair_three_way_reconcile(db, action=payload.action)
-    audit.write_audit_log(
-        db,
-        actor_user_id=current.user.id,
-        action=f"dl302.reconcile.{payload.action}",
-        target_type="dl302_setting",
-        target_id="strm",
-        ip=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-        success=bool(res.get("ok")),
-        detail=str(res.get("message") or "")[:200],
-    )
-    db.commit()
+    with session_scope() as work:
+        work.info["reconcile_scope"] = True
+        res = repair_three_way_reconcile(work, action=payload.action)
+    try:
+        with session_scope() as db:
+            audit.write_audit_log(
+                db,
+                actor_user_id=current.user.id,
+                action=f"dl302.reconcile.{payload.action}",
+                target_type="dl302_setting",
+                target_id="strm",
+                ip=get_client_ip(request),
+                user_agent=request.headers.get("user-agent"),
+                success=bool(res.get("ok")),
+                detail=str(res.get("message") or "")[:200],
+            )
+    except Exception as exc:
+        logger.warning("STRM 操作已执行，审计失败 err=%s", type(exc).__name__)
     return res
 
 
-@router.post("/strm/sync", dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.post("/strm/sync", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
 def post_dl302_strm_sync(
     request: Request,
     payload: DL302StrmSyncIn | None = Body(default=None),
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ):
     """F-060: 显式 STRM 全量同步（默认不删孤儿）或增量同步（合并 manifest 绝不删）。"""
     body = payload or DL302StrmSyncIn()
-    res = run_strm_sync(
-        db,
-        request=request,
-        mode=body.mode,
-        account_ids=body.account_ids,
-        dry_run=bool(body.dry_run),
-        prune_orphans=bool(body.prune_orphans),
-        refresh_first=bool(body.refresh_first),
-        include_staging=bool(body.include_staging),
-        request_interval_sec=body.request_interval_sec,
-        max_concurrency=body.max_concurrency,
-        skip_static_if_cached=body.skip_static_if_cached,
-        force_empty_overwrite=bool(body.force_empty_overwrite),
-        trigger="manual",
-    )
-    audit.write_audit_log(
-        db,
-        actor_user_id=current.user.id,
-        action=f"dl302.strm.sync.{body.mode}",
-        target_type="dl302_setting",
-        target_id="strm",
-        ip=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-        success=bool(res.get("ok")),
-        detail=f"mode={body.mode} added={res.get('added', 0)} updated={res.get('updated', 0)} pruned={res.get('pruned', 0)}",
-    )
-    db.commit()
+    with session_scope() as db:
+        res = run_strm_sync(
+            db,
+            request=request,
+            mode=body.mode,
+            account_ids=body.account_ids,
+            dry_run=bool(body.dry_run),
+            prune_orphans=bool(body.prune_orphans),
+            refresh_first=bool(body.refresh_first),
+            include_staging=bool(body.include_staging),
+            request_interval_sec=body.request_interval_sec,
+            max_concurrency=body.max_concurrency,
+            skip_static_if_cached=body.skip_static_if_cached,
+            force_empty_overwrite=bool(body.force_empty_overwrite),
+            trigger="manual",
+        )
+        audit.write_audit_log(
+            db,
+            actor_user_id=current.user.id,
+            action=f"dl302.strm.sync.{body.mode}",
+            target_type="dl302_setting",
+            target_id="strm",
+            ip=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+            success=bool(res.get("ok")),
+            detail=f"mode={body.mode} added={res.get('added', 0)} updated={res.get('updated', 0)} pruned={res.get('pruned', 0)}",
+        )
     return res
 
 
@@ -1203,7 +1289,7 @@ def post_dl302_cas_task_cancel(
     return DL302CASTaskOut(**task)
 
 
-from app.schemas.dl302_cas import CasAutomationConfigIn, CasAutomationRunIn, DL302CasAssetCleanupIn, DL302CasAssetDeleteIn, DL302CasLegacyMigrateIn, DL302CasRemoveAccountIn, DL302CasTaskPurgeIn
+from app.schemas.dl302_cas import DL302CasAssetCleanupIn, DL302CasAssetDeleteIn, DL302CasLegacyMigrateIn, DL302CasRemoveAccountIn, DL302CasTaskPurgeIn
 
 
 def _run_with_short_db(request: Request, fn, *, commit: bool = False):
@@ -1245,6 +1331,32 @@ def get_dl302_cas_assets(
             lambda db: core_client.list_cas_assets(db, filter_mode=filter_mode, q=q, limit=limit),
         )
     return core_client.list_cas_assets(filter_mode=filter_mode, q=q, limit=limit)
+
+
+@router.post("/cas/assets/playback-url", dependencies=[Depends(require_permissions_scoped(PLAYBACK_READ))])
+def post_dl302_cas_playback_url(
+    request: Request,
+    response: Response,
+    store_rel_path: str = Body(embed=True, min_length=1, max_length=2048),
+) -> dict[str, str]:
+    from app.services import core_client
+
+    if not core_client.is_dl2_enabled_runtime():
+        raise bad_request("DL2_DISABLED", "直链播放已关闭，请先开启直链播放")
+    try:
+        path = normalize_dl2_path(store_rel_path, decode=False)
+    except Dl2InvalidPathError as exc:
+        raise bad_request("DL302_CAS_ASSET_PARAM_INVALID", "文件路径无效，请刷新后重试") from exc
+    if not path.lower().endswith(".cas") or not core_client.has_playable_cas_manifest(path):
+        raise bad_request("DL302_CAS_ASSET_PARAM_INVALID", "未找到可播放的文件，请刷新后重试")
+
+    config = _run_with_short_db(request, lambda db: load_dl302_config(get_dl302_setting_readonly(db)))
+    token = config.get("dl2_url_token")
+    if not token:
+        raise bad_request("DL2_CONFIG_UNAVAILABLE", "暂时无法取得播放授权，请检查播放设置")
+    response.headers["Cache-Control"] = "private, no-store"
+    # Use the browser's public origin even when the control service is behind a proxy.
+    return {"url": _append_dl2_url_token("/dl2/cas/" + quote(path[:-4], safe="/"), token)}
 
 
 def _dispatch_cas_write(request: Request, current: CurrentUser, *, dry_run: bool, call_fn, audit_action: str, target_id: str, detail_fn) -> dict[str, object]:
@@ -1426,299 +1538,4 @@ def delete_dl302_cas_task_route(
     return result
 
 
-class StrmBackfillNfoIn(BaseModel):
-    dir_prefix: str | None = Field(default=None, max_length=500)
-    mode: str = Field(default="missing_only", pattern="^(missing_only|overwrite)$")
-    download_images: bool = True
-    download_episode_thumbs: bool = False
-    async_mode: bool = False
-    concurrency: int = Field(default=3, ge=1, le=6)
-    tmdb_qps: float = Field(default=5.0, ge=0.5, le=12.0)
-
-
-@router.post("/strm/backfill-nfo", dependencies=[Depends(require_permissions(TASK_WRITE))])
-def post_dl302_strm_backfill_nfo(
-    request: Request,
-    payload: StrmBackfillNfoIn | None = Body(default=None),
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """R2-90 / v2.52.0: 扫描本地 STRM 库并补齐缺失的 movie.nfo / tvshow.nfo / poster.jpg / fanart.jpg（支持异步后台进度与限速并发）。"""
-    from app.services.media_post.nfo import backfill_strm_nfo_and_artwork
-    from app.services.strm_scrape import scraper
-
-    body = payload or StrmBackfillNfoIn()
-    if body.async_mode:
-        res = scraper.submit_scrape_job(
-            dir_prefix=body.dir_prefix,
-            mode=body.mode,
-            download_images=body.download_images,
-            download_episode_thumbs=body.download_episode_thumbs,
-            auto_refresh_index=True,
-            concurrency=body.concurrency,
-            tmdb_qps=body.tmdb_qps,
-        )
-    else:
-        res = backfill_strm_nfo_and_artwork(
-            db,
-            dir_prefix=body.dir_prefix,
-            mode=body.mode,
-            download_images=body.download_images,
-            download_episode_thumbs=body.download_episode_thumbs,
-            concurrency=body.concurrency,
-            tmdb_qps=body.tmdb_qps,
-        )
-    audit.write_audit_log(
-        db,
-        actor_user_id=current.user.id,
-        action="dl302.strm.backfill_nfo",
-        target_type="strm",
-        target_id=body.dir_prefix or "all",
-        ip=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-        success=bool(res.get("ok", True)),
-    )
-    db.commit()
-    return res
-
-
-@router.get("/cas/automation", dependencies=[Depends(require_permissions(TASK_READ))])
-def get_dl302_cas_automation(db: Session = Depends(get_db)) -> dict[str, object]:
-    """v2.45.0: 查询 CAS 自动化配置与防抖队列/最近运行状态。"""
-    from app.services.cas_automation import get_cas_automation_status
-
-    return get_cas_automation_status(db)
-
-
-@router.put("/cas/automation", dependencies=[Depends(require_permissions(TASK_WRITE))])
-def put_dl302_cas_automation(
-    request: Request,
-    payload: CasAutomationConfigIn,
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
-) -> dict[str, object]:
-    """v2.45.0: 更新 CAS 自动化配置并热重载夜间低峰定时补漏任务。"""
-    from app.services.cas_automation import get_cas_automation_status, save_cas_automation_config
-
-    save_cas_automation_config(db, payload.model_dump())
-    audit.write_audit_log(
-        db,
-        actor_user_id=current.user.id,
-        action="dl302.cas.automation.update",
-        target_type="cas_automation",
-        target_id="global",
-        ip=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-        success=True,
-    )
-    db.commit()
-    return get_cas_automation_status(db)
-
-
-@router.post("/cas/automation/run", dependencies=[Depends(require_permissions(TASK_WRITE))])
-def post_dl302_cas_automation_run(
-    request: Request,
-    payload: CasAutomationRunIn | None = Body(default=None),
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
-) -> dict[str, object]:
-    """v2.45.0: 手动立即执行一次 CAS 自动化增量补漏。"""
-    from app.services.cas_automation import run_cas_auto_reconcile
-
-    body = payload or CasAutomationRunIn()
-    res = run_cas_auto_reconcile(
-        trigger="manual",
-        force_ignore_quiet=bool(body.force_ignore_quiet),
-        account_id=body.account_id,
-    )
-    audit.write_audit_log(
-        db,
-        actor_user_id=current.user.id,
-        action="dl302.cas.automation.run",
-        target_type="cas_automation",
-        target_id=str(body.account_id or "all"),
-        ip=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-        success=bool(res.get("ok", True)),
-    )
-    db.commit()
-    return res
-
-
-class StaticLibraryProbeConfigIn(BaseModel):
-    enabled: bool = False
-    interval_minutes: int = Field(default=360, ge=30, le=10080)
-    max_top_dirs_per_account: int = Field(default=30, ge=1, le=200)
-    account_ids: list[int] = Field(default_factory=list)
-    trigger_strm_sync: bool = True
-
-
-class StaticLibraryProbeRunIn(BaseModel):
-    account_ids: list[int] | None = None
-    dry_run: bool = False
-
-
-@router.get("/static-probe", dependencies=[Depends(require_permissions(TASK_READ))])
-def get_dl302_static_probe(db: Session = Depends(get_db)) -> dict[str, object]:
-    """v2.45.7: 查询静态大库父目录 mtime 低频轻探针配置与运行状态。"""
-    from app.services.static_library_probe import get_static_library_probe_status
-
-    return get_static_library_probe_status(db)
-
-
-@router.put("/static-probe", dependencies=[Depends(require_permissions(TASK_WRITE))])
-def put_dl302_static_probe(
-    request: Request,
-    payload: StaticLibraryProbeConfigIn,
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
-) -> dict[str, object]:
-    """v2.45.7: 更新静态大库父目录 mtime 轻探针配置并热重载定时任务。"""
-    from app.services.static_library_probe import get_static_library_probe_status, save_static_library_probe_config
-
-    save_static_library_probe_config(db, payload.model_dump())
-    audit.write_audit_log(
-        db,
-        actor_user_id=current.user.id,
-        action="dl302.static_probe.update",
-        target_type="static_library_probe",
-        target_id="global",
-        ip=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-        success=True,
-    )
-    db.commit()
-    return get_static_library_probe_status(db)
-
-
-@router.post("/static-probe/run", dependencies=[Depends(require_permissions(TASK_WRITE))])
-def post_dl302_static_probe_run(
-    request: Request,
-    payload: StaticLibraryProbeRunIn | None = Body(default=None),
-    current: CurrentUser = Depends(get_current_user),
-) -> dict[str, object]:
-    """v2.45.7: 手动触发一轮静态大库父目录 mtime 轻探针（网盘 I/O 期间不持 DB 长连接）。"""
-    from app.services.static_library_probe import run_static_library_mtime_probe, write_probe_run_audit
-
-    body = payload or StaticLibraryProbeRunIn()
-    res = run_static_library_mtime_probe(
-        None,
-        trigger="manual",
-        account_ids=body.account_ids,
-        dry_run=bool(body.dry_run),
-    )
-    write_probe_run_audit(
-        actor_user_id=current.user.id,
-        target_id=",".join(str(x) for x in (body.account_ids or [])) or "all",
-        ip=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-        success=bool(res.get("ok", True)),
-    )
-    return res
-
-
-class DL302SidecarMirrorRunIn(BaseModel):
-    account_id: int | None = None
-    dry_run: bool = False
-    max_files: int = Field(default=200, ge=1, le=2000)
-    sync: bool = False
-    categories: list[str] | None = None
-    overwrite_existing: bool = False
-
-
-@router.get("/strm/mirror-sidecars/status", dependencies=[Depends(require_permissions(TASK_READ))])
-def get_dl302_strm_mirror_sidecars_status() -> dict[str, object]:
-    """v2.52.1: 查询伴随元数据镜像后台实时进度（含百分比/ETA/当前文件）与最近执行结果。"""
-    from app.services.dl302_strm_parts.sidecar_mirror import get_sidecar_mirror_status
-
-    return get_sidecar_mirror_status()
-
-
-@router.post("/strm/mirror-sidecars/stop", dependencies=[Depends(require_permissions(TASK_WRITE))])
-def post_dl302_strm_mirror_sidecars_stop() -> dict[str, object]:
-    """v2.52.1: 协作式安全停止后台正在执行的伴随元数据镜像任务。"""
-    from app.services.dl302_strm_parts.sidecar_mirror import stop_sidecar_mirror
-
-    return stop_sidecar_mirror()
-
-
-@router.post("/strm/mirror-sidecars", dependencies=[Depends(require_permissions(TASK_WRITE))])
-def post_dl302_strm_mirror_sidecars(
-    request: Request,
-    payload: DL302SidecarMirrorRunIn | None = Body(default=None),
-    current: CurrentUser = Depends(get_current_user),
-) -> dict[str, object]:
-    """v2.52.1: 触发 STRM 伴随元数据镜像（支持类型筛选与本地非空文件保护；实拉默认后台直连限速异步）。"""
-    from app.services.dl302_strm_parts.sidecar_mirror import run_sidecar_mirror_for_api
-
-    body = payload or DL302SidecarMirrorRunIn()
-    return run_sidecar_mirror_for_api(
-        account_id=body.account_id,
-        dry_run=bool(body.dry_run),
-        max_files=int(body.max_files or 200),
-        sync=bool(body.sync),
-        categories=body.categories,
-        overwrite_existing=bool(body.overwrite_existing),
-        actor_user_id=current.user.id,
-        ip=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-    )
-
-
-class DL302StrmDeleteSyncQuickEnableIn(BaseModel):
-    enable_115_realtime: bool = True
-    enable_115_delete_sync: bool = True
-    interval_seconds: int = Field(default=30, ge=15, le=120)
-    enable_auto_refresh_media: bool = True
-    account_ids: list[int] | None = None
-
-
-@router.get("/strm/delete-sync/status", dependencies=[Depends(require_permissions(TASK_READ))])
-def get_dl302_strm_delete_sync_status(db: Session = Depends(get_db)) -> dict[str, object]:
-    """v2.55.0: 查询全栈「删源即时联动」就绪态（站内 0 秒直推 + 115 实时守护 + Emby/Jellyfin 局部刷新）。"""
-    from app.services.dl302_strm_parts.delete_sync import get_strm_delete_sync_status
-
-    return get_strm_delete_sync_status(db)
-
-
-@router.post(
-    "/strm/delete-sync/quick-enable",
-    dependencies=[Depends(require_permissions(TASK_WRITE, DRIVE_ACCOUNT_WRITE))],
-)
-def post_dl302_strm_delete_sync_quick_enable(
-    request: Request,
-    payload: DL302StrmDeleteSyncQuickEnableIn | None = Body(default=None),
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
-) -> dict[str, object]:
-    """v2.55.0: 一键开启/配置「删源即时联动」（115 实时守护 + 删除同步清理 STRM/空作品目录 + Emby 局部刷新）。"""
-    from app.services.dl302_strm_parts.delete_sync import quick_enable_strm_delete_sync
-    from app.services.lsdir_engine.life_115_daemon import life_115_realtime_daemon
-
-    body = payload or DL302StrmDeleteSyncQuickEnableIn()
-    res = quick_enable_strm_delete_sync(
-        db,
-        enable_115_realtime=bool(body.enable_115_realtime),
-        enable_115_delete_sync=bool(body.enable_115_delete_sync),
-        interval_seconds=int(body.interval_seconds or 30),
-        enable_auto_refresh_media=bool(body.enable_auto_refresh_media),
-        account_ids=body.account_ids,
-        defer_wake=True,
-    )
-    audit.write_audit_log(
-        db,
-        actor_user_id=current.user.id,
-        action="dl302.strm.delete_sync.quick_enable",
-        target_type="dl302_setting",
-        target_id="global",
-        ip=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-        success=bool(res.get("ok")),
-        detail=str(res.get("message") or "")[:200],
-    )
-    db.commit()
-    try:
-        life_115_realtime_daemon.notify_config_changed()
-    except Exception as wake_exc:
-        logger.debug("wake 115 realtime daemon after route commit skipped: %s", wake_exc)
-    return res
+router.include_router(dl302_maintenance.router)

@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.models.sync_execution import SyncExecution
 from app.models.sync_execution_file import SyncExecutionFile
 from app.models.sync_task import SyncTask
+from app.services.notifications.display import display_label, display_message
 from app.services.notifications.sender import send_runtime, send_runtime_async
 from app.services.notifications.task_notify import DRAMA_NOTIFY_TITLE
 import logging
@@ -107,7 +108,7 @@ def _build_sync_success_summary(task: SyncTask, execution: SyncExecution) -> tup
 
     parts: list[str] = [
         f"✅同步《{name}》完成",
-        f"模式: {mode}",
+        f"模式: {display_label(mode)}",
         f"源: {source}",
         f"目标: {target}",
         f"新增/更新: {copied_files}",
@@ -151,7 +152,7 @@ def build_sync_execution_section(task: SyncTask, execution: SyncExecution, files
 
     parts: list[str] = []
     parts.append(f"✅同步《{name}》完成")
-    parts.append(f"模式: {mode}")
+    parts.append(f"模式: {display_label(mode)}")
     parts.append(f"源: {source}")
     parts.append(f"目标: {target}")
     if copied:
@@ -210,13 +211,13 @@ def send_sync_execution_notification(
             message = str(getattr(execution, "message", "") or "").strip()
             parts = []
             parts.append(f"❌同步《{name}》失败")
-            parts.append(f"模式: {mode}")
+            parts.append(f"模式: {display_label(mode)}")
             parts.append(f"源: {source}")
             parts.append(f"目标: {target}")
             if stage:
-                parts.append(f"阶段: {stage}")
+                parts.append(f"阶段: {display_label(stage)}")
             if message:
-                parts.append(f"原因: {message}")
+                parts.append(f"原因: {display_message(message)}")
             _dispatch("\n".join([p for p in parts if p]))
             return
 

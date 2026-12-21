@@ -491,7 +491,7 @@ def capture_drive_protocol_diagnostic_snapshot(
     with session_scope(auto_commit=False) as rdb:
         account = rdb.get(DriveAccount, aid)
         if account is None:
-            raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "驱动账号不存在")
+            raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "网盘账号不存在")
         drive_type = str(account.drive_type or "").strip()
         account_name = str(account.name or "").strip()
         config_json = account.config_json

@@ -1,7 +1,9 @@
-export type ResourceSearchSourceKey = 'net' | 'cloudsaver' | 'pansou' | 'juying' | 're0' | 'torznab' | 'magnet_rss' | 'tg_user'
+export type ResourceSearchSourceKey = 'net' | 'tg_web' | 'mikan' | 'cloudsaver' | 'pansou' | 'juying' | 're0' | 'torznab' | 'magnet_rss' | 'tg_user'
 
 export const RESOURCE_SEARCH_SOURCE_LABELS: Record<string, string> = {
   net: '内置聚合',
+  tg_web: 'Telegram 公开频道',
+  mikan: '蜜柑动漫',
   cloudsaver: 'CloudSaver',
   pansou: 'PanSou',
   juying: '聚影（jying.top）',
@@ -31,6 +33,11 @@ export type ResourceSearchSourceItem = {
   tg_monitored_chats_count?: number | null
   tg_monitor_connected?: boolean | null
   tg_monitor_running?: boolean | null
+  default_channels?: string[]
+  default_channel_labels?: Record<string, string>
+  effective_channels_count?: number | null
+  proxy_mode?: string | null
+  proxy_summary?: string | null
 }
 
 export type ResourceSearchSourceCheckinResult = {
@@ -58,6 +65,8 @@ export type TaskSuggestionAlternative = {
 }
 
 export type TaskSuggestionItem = {
+  /** 用户已在预览中确认目录（含根目录），不要再次自动下钻。 */
+  directorySelected?: boolean
   taskname: string
   shareurl: string
   content?: string | null

@@ -1,5 +1,5 @@
 import { http } from '@/api/http'
-import type { AuditActionRegistry, AuditLogDetail, AuditLogListResponse } from '@/types/audit'
+import type { AuditActionRegistry, AuditLogDetail, AuditLogListResponse, AuditOutcome } from '@/types/audit'
 
 export async function fetchAuditLogs(params: {
   page: number
@@ -9,8 +9,12 @@ export async function fetchAuditLogs(params: {
   category?: string
   source?: string
   success?: boolean
+  outcome?: AuditOutcome
 }) {
-  const { data } = await http.get<AuditLogListResponse>('/audit-logs', { params })
+  // 由列表判断请求是否仍有效，再提示加载错误。
+  const { data } = await http.get<AuditLogListResponse>('/audit-logs', {
+    params, headers: { 'X-Silent-Toast': '1' },
+  })
   return data
 }
 

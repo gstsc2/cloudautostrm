@@ -4,8 +4,7 @@ import logging
 import os
 import random
 import time
-import re
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -14,22 +13,27 @@ from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.models.drive_account import DriveAccount
 from app.models.task import Task
 from app.schemas.task_browse import SharePreviewBatchIn
-from app.services import audit
+from app.services import audit, drama_link_stability as stability_log, drama_share_repair_gates as repair_gates, operation_logs
 from app.services.notifications.sender import send_runtime_async
 from app.services.notifications.task_notify import DRAMA_NOTIFY_TITLE
+from app.services.drama_share_expiry import (
+    is_invalid_share,
+    redact_share_url_for_log,
+    rewrite_share_subdir_url_preserving_code,
+    share_stability,
+    stability_key,
+)
 from app.services.invalid_share_links import list_invalid_shareurls
-from app.services.resource_search import fetch_task_suggestions
+from app.services.drama_update_progress import resolve_saved_task_progress
+from app.services.resource_share_identity import confirmed_special_episodes, extract_explicit_target_season
 from app.services.share_preview_batch import preview_share_batch
+from app.services.share_preview_outcome import is_preview_usable_for_binding, preview_link_status
 from app.services.task_share_links import (
     STATUS_INVALID,
     load_share_links,
     mark_link_status,
     replace_active_link,
 )
-from app.services.title_match import DEFAULT_MATCH_THRESHOLD, extract_progress, title_match_score, title_matches_names
-from app.services.title_vector_match import is_vector_fallback_enabled, vector_recall
-from app.services.tmdb_cache import get_tmdb_detail_cached
-
 
 logger = logging.getLogger(__name__)
 
@@ -38,104 +42,17 @@ def _debug_enabled() -> bool:
     return os.getenv("DEBUG", "0").strip().lower() in {"1", "true", "yes", "y", "on"}
 
 
-def _clean_keyword(value: str) -> str:
-    v = str(value or "").strip()
-    if not v:
-        return ""
-    v = v.replace("《", "").replace("》", "")
-    v = re.sub(r"[\[\]（）()]+", " ", v).strip()
-    v = re.sub(r"[\s\-_\.]+", " ", v).strip()
-    v = re.sub(r"(test|测试)\s*$", "", v, flags=re.IGNORECASE).strip()
-    v = re.sub(r"\s{2,}", " ", v).strip()
-    return v
-
-
-def _collect_tmdb_names(db: Session, task: Task) -> list[str]:
-    tmdb_media_type = str(getattr(task, "tmdb_media_type", "") or "").strip().lower()
-    tmdb_id = getattr(task, "tmdb_id", None)
-    if tmdb_media_type not in {"tv", "movie"} or tmdb_id is None:
-        return []
-    try:
-        configured, detail, _weekdays, _episode_weekdays, _row = get_tmdb_detail_cached(
-            db,
-            media_type=tmdb_media_type,  # type: ignore[arg-type]
-            tmdb_id=int(tmdb_id),
-            force_refresh=False,
-        )
-    except Exception as _exc:
-        logger.debug("handled exception at services/drama_share_repair.py:66: %s", _exc)
-        return []
-    if not configured or not isinstance(detail, dict):
-        return []
-    if tmdb_media_type == "tv":
-        raw_names = [detail.get("name"), detail.get("original_name")]
-    else:
-        raw_names = [detail.get("title"), detail.get("original_title")]
-    names: list[str] = []
-    for raw in raw_names:
-        value = str(raw or "").strip()
-        if value and value not in names:
-            names.append(value)
-    return names
-
-
-def _pick_match_names(db: Session, task: Task) -> list[str]:
-    names = _collect_tmdb_names(db, task)
-    if names:
-        return names
-    fallback = _clean_keyword(str(getattr(task, "taskname", "") or ""))
-    return [fallback] if len(fallback) >= 2 else []
-
-
-def _pick_search_keywords(db: Session, task: Task) -> list[str]:
-    keywords: list[str] = []
-    seen: set[str] = set()
-
-    def add(value: str) -> None:
-        v = _clean_keyword(value)
-        if len(v) < 2:
-            return
-        if v in seen:
-            return
-        seen.add(v)
-        keywords.append(v)
-
-    for name in _collect_tmdb_names(db, task):
-        add(name)
-    add(str(getattr(task, "taskname", "") or ""))
-    return keywords
-
-
 def _latest_get(latest: Any, key: str) -> Any:
     if isinstance(latest, dict):
         return latest.get(key)
     return getattr(latest, key, None)
 
 
-
-def _rewrite_shareurl_with_fid(shareurl: str, fid: str | None) -> str:
-    url = str(shareurl or "").strip()
-    f = str(fid or "").strip()
-    if any(h in url.lower() for h in ("yun.139.com", "caiyun.139.com", "mcloud.139.com")) or ("cloud.189.cn" in url.lower() and ("#/t/" in url or "#/s/" in url)):
-        parsed = urlsplit(url)
-        if parsed.fragment:
-            frag_path, frag_query = (parsed.fragment.split("?", 1) + [""])[:2]
-            frag_pairs = [(k, v) for k, v in parse_qsl(frag_query, keep_blank_values=True) if str(k).lower() != "fid"]
-            if f and f not in ("0", "root"):
-                frag_pairs.append(("fid", f))
-            rebuilt_fragment = frag_path if not frag_pairs else f"{frag_path}?{urlencode(frag_pairs)}"
-            return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, rebuilt_fragment)).strip()
-        query_pairs = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if str(k).lower() != "fid"]
-        if f and f not in ("0", "root"):
-            query_pairs.append(("fid", f))
-        return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query_pairs), parsed.fragment)).strip()
-    if not f or f == "0":
-        head = url.split("#")[0].strip()
-        return head
-    if f in url:
-        return url
-    base = url.split("#")[0].strip()
-    return f"{base}#/list/share/{f}"
+def _repair_url(row: Any) -> str:
+    url, _ = rewrite_share_subdir_url_preserving_code(
+        row.shareurl, getattr(row, "share_pwd", None), getattr(row, "resolved_pdir_fid", None),
+    )
+    return url
 
 
 def _pick_drive_type(db: Session, task: Task) -> str | None:
@@ -149,82 +66,203 @@ def _pick_drive_type(db: Session, task: Task) -> str | None:
     return None if not dt2 else str(dt2)
 
 
-def _try_activate_backup_link(db: Session, task: Task, *, debug: bool) -> tuple[dict | None, bool]:
+def undispatchable_backups(db, task, dispatch, reconcile):
+    """Filter before spending the external search preview budget on a known backup."""
+    from app.services.task_share_links import _landing_key
+
+    if dispatch is not None:
+        return ()
+    extra = repair_gates._parse_extra_json(getattr(task, "extra_json", None))
+    auto = extra.get("auto_search")
+    state = auto.get("repair_state") if isinstance(auto, dict) else None
+    if reconcile and isinstance(state, dict) and state.get("pending_transfer"):
+        return ()
+    current = str(getattr(task, "shareurl", "") or "")
+    drive = AdapterRegistry.detect_drive_type(current)
+    landed = db.info.get("backup_landing")
+    return tuple(link["url"] for link in load_share_links(task)
+                 if not stability_log.same_share(link["url"], current)
+                 and AdapterRegistry.detect_drive_type(link["url"]) == drive
+                 and not (landed and landed == (False, _landing_key(db, task, link["url"]))))
+
+
+def _try_activate_backup_link(
+    db: Session,
+    task: Task,
+    *,
+    debug: bool,
+    transfer_dispatch_fn: Any = None,
+    transfer_reconcile_fn: Any = None,
+) -> tuple[dict | None, bool]:
     """优先启用任务自身的健康备用链接（零外部搜索成本）；返回 (repaired_item, db_changed)。"""
+    from app.services.drama_share_autoupdate import (
+        evaluate_share_candidate_upgrade, extract_share_quality_metrics, get_auto_search_config,
+    )
+
+    from app.services import drama_variety as variety
+    from app.services.drama_candidate_log import CandidateLog
+    from app.services.drama_run_policy import drama_runner
+    runner = drama_runner(repair_gates._parse_extra_json(task.extra_json))
+    if repair_gates.manual_search_locked(task):
+        return None, False
+    if runner.selected or (get_auto_search_config(task).get("repair_state") or {}).get("pending_transfer"):
+        return None, False
     task_id = int(getattr(task, "id", 0) or 0)
     taskname = str(getattr(task, "taskname", "") or "")
     old_shareurl = str(getattr(task, "shareurl", "") or "").strip()
+    binding_snapshot = repair_gates.capture_binding_snapshot(task)
     ban = str(getattr(task, "shareurl_ban", "") or "").strip()
     db_changed = False
 
-    backups = [x for x in load_share_links(task) if x["url"] != old_shareurl and x["status"] != STATUS_INVALID]
-    if not backups:
-        return (None, False)
-    urls = [x["url"] for x in backups]
+    # 历史任务可能把其他盘的账号列为首选。预览直接提主只能比较两条链接本身。
+    drive = AdapterRegistry.detect_drive_type(old_shareurl)
+    if not drive:
+        return None, False
+    urls = [x["url"] for x in load_share_links(task)
+            if x["status"] != STATUS_INVALID and not stability_log.same_share(x["url"], old_shareurl)
+            and AdapterRegistry.detect_drive_type(x["url"]) == drive]
+    dead = list_invalid_shareurls(db, shareurls=[old_shareurl, *urls])
+    urls = [url for url in urls if url not in dead]
+    if not urls:
+        return None, False
+    failed = old_shareurl in dead or is_invalid_share(ban)
+    media_type = str(task.tmdb_media_type or "tv").strip().lower()
+    expected_season = (
+        repair_gates.resolve_effective_target_season(task, extract_explicit_target_season(task))
+        if media_type != "movie"
+        else None
+    )
+    season, episode = resolve_saved_task_progress(db, task)
+    current = extract_share_quality_metrics(None, shareurl=old_shareurl, fallback_title="" if runner.automatic else taskname,
+                                            season=season, episode=episode)
+    if runner.restore_quality(failed or ban):
+        stability_log.restore_bound_quality(current, get_auto_search_config(task))
     logger.info("[repair] try_backup task_id=%s candidates=%s", task_id, len(urls))
     batch_out, batch_changed = preview_share_batch(db, SharePreviewBatchIn(shareurls=urls, account_name=None))
-    if batch_changed:
-        db_changed = True
+    rows = {row.shareurl: row for row in batch_out.items or [] if row.shareurl in urls}
+    scores = stability_log.observe_previews(db, [{"shareurl": u} for u in urls], rows)
+    db_changed = bool(batch_changed or scores)
 
-    best = None
+    candidate_log = CandidateLog([{"shareurl": u} for u in urls])
+    dispositions = {}
+    best_candidate = None
     best_key = None
-    for row in batch_out.items or []:
+    for row in rows.values():
         url = str(getattr(row, "shareurl", "") or "").strip()
-        if not bool(getattr(row, "ok", False)):
-            if mark_link_status(db, task_id, url, status=STATUS_INVALID, reason=str(getattr(row, "message", "") or "").strip() or None):
+        candidate_log.preview(url, row)
+        if not is_preview_usable_for_binding(row):
+            reason = str(getattr(row, "message", "") or "").strip() or None
+            status = preview_link_status(row)
+            if mark_link_status(db, task_id, url, status=status, reason=reason):
                 db_changed = True
+            continue
+        if share_stability(row) < 0:
             continue
         latest = getattr(row, "latest_video", None)
         season = _latest_get(latest, "season") if latest is not None else None
         episode = _latest_get(latest, "episode") if latest is not None else None
         size = _latest_get(latest, "size") if latest is not None else None
-        key = (
-            1 if episode is not None else 0,
-            int(season or 0),
-            int(episode or 0),
-            int(size or 0),
+        periods = variety.preview_periods(row)
+        if expected_season == 0:
+            episode = max(confirmed_special_episodes(row).values(), default=None)
+            if episode is None:
+                logger.info("[repair] task_id=%s 未确认备用链接仅含目标特别篇（S00），未自动换链", task_id)
+                continue
+            season = 0
+        elif periods:
+            matches = variety.target_periods(periods, expected_season, variety.period_of(taskname), variety.part_of(taskname))
+            evidence = max(matches or periods, key=lambda r: r.episode)
+            season, episode = evidence.season, evidence.episode
+        metrics = extract_share_quality_metrics(row, season=season, episode=episode)
+        if not metrics["files"] or (media_type != "movie" and not metrics["episode"]):
+            continue
+        id_res = repair_gates.verify_commit_identity(
+            tmdb_names=[taskname], suggestion_title=taskname, preview=row,
+            expected_season=expected_season, candidate_season=metrics["season"],
+            candidate_episode=metrics["episode"], media_type=media_type,
         )
+        candidate_log.gate(url, id_res.season_source, id_res)
+        if not id_res.verified:
+            continue
+        accepted, _, _ = evaluate_share_candidate_upgrade(
+            current, metrics, recover_equivalent=failed or bool(ban), media_type=media_type,
+            expected_episodes=metrics["episode"], healthy_main=False,
+        )
+        dispositions[url] = {"disposition": "candidate_verified" if accepted else "not_higher"}
+        if not accepted:
+            continue
+        key = (int(metrics["season"]) if metrics["season"] is not None else -1, *stability_key(share_stability(row), metrics["episode"] or 0),
+               scores.get(url, 0), metrics["resolution_rank"], int(size or 0))
         if best_key is None or key > best_key:
             best_key = key
-            best = row
-    if best is None:
+            best_candidate = row, metrics
+    if best_candidate is None:
         logger.info("[repair] try_backup task_id=%s no_usable_backup", task_id)
         return (None, db_changed)
 
+    ok_lock, lock_reason = repair_gates.verify_binding_lock_before_switch(db, task, binding_snapshot, automatic=True)
+    if not ok_lock:
+        logger.info("[repair] try_backup task_id=%s aborted reason=%s", task_id, lock_reason)
+        return (None, db_changed)
+
+    best, best_metrics = best_candidate
     backup_url = str(best.shareurl or "").strip()
-    new_shareurl = _rewrite_shareurl_with_fid(backup_url, str(getattr(best, "resolved_pdir_fid", None) or ""))
+    new_shareurl = _repair_url(best)
+    if transfer_dispatch_fn is None:
+        # A preview alone cannot switch the primary. Let the caller try other sources.
+        return None, db_changed
+    tr_res = repair_gates.reconcile_or_dispatch_transfer(
+        db,
+        task,
+        candidate_url=new_shareurl,
+        target_path=str(getattr(task, "savepath", "") or ""),
+        dispatch_fn=transfer_dispatch_fn,
+        reconcile_fn=transfer_reconcile_fn or (lambda _pending: {"state": "in_progress"}),
+    )
+    if not bool(tr_res.get("resource_ready")):
+        return (None, True)
     replace_active_link(
         db,
         task,
         new_shareurl,
         replace_url=backup_url if backup_url != new_shareurl else None,
-        mark_old_invalid=True,
+        mark_old_invalid=failed,
         old_reason=ban or "分享链接失效",
         source="repair",
     )
+    if failed:
+        stability_log.record_link_confirmed_invalid(db, url=old_shareurl, reason="分享已失效")
+    stability_log.bind_preview(db, new_shareurl, best)
+    stage_state = repair_gates.build_repair_stage_state(
+        candidate_found=True, resource_ready=True, binding_switched=True, library_verified=False,
+        detail={"url_redacted": redact_share_url_for_log(new_shareurl), "used_backup": True,
+                "season": best_metrics["season"], "episode": best_metrics["episode"]},
+    )
+    repair_gates.update_task_repair_stage(task, stage_state)
     db_changed = True
     latest = best.latest_video
     if debug:
-        logger.debug(f"[repair] task_id={task_id} backup_activated new_shareurl={new_shareurl}")
-    logger.info("[repair] repaired_by_backup task_id=%s name=%s old=%s new=%s", task_id, taskname, old_shareurl, new_shareurl)
+        logger.debug("[repair] task_id=%s backup_activated new=%s", task_id, redact_share_url_for_log(new_shareurl))
+    logger.info(
+        "[repair] repaired_by_backup task_id=%s name=%s old=%s new=%s",
+        task_id, taskname, redact_share_url_for_log(old_shareurl), redact_share_url_for_log(new_shareurl),
+    )
     item = {
         "task_id": task_id,
         "taskname": taskname,
         "drive_type": _pick_drive_type(db, task),
-        "old_shareurl": old_shareurl,
-        "new_shareurl": new_shareurl,
-        "season": _latest_get(latest, "season") if latest is not None else None,
-        "episode": _latest_get(latest, "episode") if latest is not None else None,
+        "old_shareurl": redact_share_url_for_log(old_shareurl),
+        "new_shareurl": redact_share_url_for_log(new_shareurl),
+        "season": best_metrics["season"],
+        "episode": best_metrics["episode"],
         "size": _latest_get(latest, "size") if latest is not None else None,
         "used_backup": True,
+        "candidate_log": candidate_log.detail(dispositions),
+        "outcome_state": repair_gates.OUTCOME_REPLACEABLE_FOUND,
+        "stage": stage_state["stage"],
+        "library_verified": False,
     }
     return (item, db_changed)
-
-
-def _resolve_115_drama_update(db: Session, task: Task) -> dict:
-    from app.services.drama_share_autoupdate import resolve_drama_shareurl_update
-
-    return resolve_drama_shareurl_update(db, task, respect_toggle=False)
 
 
 def repair_banned_drama_tasks(
@@ -235,6 +273,8 @@ def repair_banned_drama_tasks(
     audit_source: str = audit.SOURCE_AUTO,
 ) -> dict:
     """修复封禁/失效的追剧任务分享链接。task_ids 非空时仅处理指定任务（单任务手动运行后触发）。"""
+    from app.services.drama_share_autoupdate import resolve_drama_shareurl_update
+
     debug = _debug_enabled()
     stmt = select(Task).where(Task.enabled.is_(True), Task.task_type == "drama")
     if task_ids:
@@ -258,51 +298,39 @@ def repair_banned_drama_tasks(
             if debug:
                 logger.debug(f"[repair] skip task_id={task_id} name={taskname} reason=no_ban_and_not_invalid")
             continue
-        tmdb_media_type = str(getattr(task, "tmdb_media_type", "") or "").strip().lower()
-        tmdb_id = getattr(task, "tmdb_id", None)
-        if tmdb_media_type != "tv":
-            if debug:
-                logger.debug(
-                    f"[repair] skip task_id={task_id} name={taskname} reason=tmdb_media_type_not_tv tmdb_media_type={tmdb_media_type}"
-                )
-            continue
-        if tmdb_id is None:
-            if debug:
-                logger.debug(f"[repair] skip task_id={task_id} name={taskname} reason=tmdb_id_missing")
-            continue
         if debug:
-            logger.debug(f"[repair] target task_id={task_id} name={taskname} ban={ban!s} is_invalid={is_invalid} shareurl={shareurl}")
+            logger.debug("[repair] target task_id=%s name=%s is_invalid=%s url=%s", task_id, taskname, is_invalid, redact_share_url_for_log(shareurl))
         targets.append(task)
 
     if not targets:
         if debug:
             logger.debug("[repair] no_targets")
         logger.info("[repair] done checked=0 repaired=0 targets=0")
-        return {"checked": 0, "repaired": 0, "items": []}
+        return {"checked": 0, "repaired": 0, "items": [], "skipped": []}
 
     logger.info("[repair] targets=%s", len(targets))
     repaired: list[dict] = []
+    skipped: list[dict] = []
     db_changed = False
 
     for task in targets:
         try:
             task_id = int(getattr(task, "id", 0) or 0)
             taskname = str(getattr(task, "taskname", "") or "")
+            if repair_gates.manual_search_locked(task) or repair_gates._parse_extra_json(task.extra_json).get("selected_fids"):
+                continue
             old_shareurl = str(getattr(task, "shareurl", "") or "").strip()
             drive_type = _pick_drive_type(db, task)
             if not drive_type:
                 if debug:
-                    logger.debug(f"[repair] skip task_id={task_id} name={taskname} reason=drive_type_unknown")
+                    logger.debug("[repair] skip task_id=%s name=%s reason=drive_type_unknown", task_id, taskname)
                 logger.info("[repair] skip task_id=%s name=%s reason=drive_type_unknown", task_id, taskname)
                 continue
             if debug:
-                logger.debug(f"[repair] task_id={task_id} name={taskname} drive_type={drive_type} old_shareurl={old_shareurl}")
+                logger.debug("[repair] task_id=%s name=%s drive_type=%s old=%s", task_id, taskname, drive_type, redact_share_url_for_log(old_shareurl))
             logger.info(
-                "[repair] process task_id=%s name=%s drive_type=%s ban=%s",
-                task_id,
-                taskname,
-                drive_type,
-                str(getattr(task, "shareurl_ban", "") or "").strip(),
+                "[repair] process task_id=%s name=%s drive_type=%s",
+                task_id, taskname, drive_type,
             )
             backup_item, backup_changed = _try_activate_backup_link(db, task, debug=debug)
             if backup_changed:
@@ -310,267 +338,64 @@ def repair_banned_drama_tasks(
             if backup_item is not None:
                 repaired.append(backup_item)
                 continue
-            if str(drive_type) == "115":
-                update_result = _resolve_115_drama_update(db, task)
-                if bool(update_result.get("db_changed")):
-                    db_changed = True
-                if not bool(update_result.get("updated")):
-                    if debug:
-                        logger.debug(
-                            f"[repair] task_id={task_id} skip_115_update reason={str(update_result.get('reason') or '')}"
-                        )
-                    logger.info(
-                        "[repair] skip task_id=%s name=%s reason=%s",
-                        task_id,
-                        taskname,
-                        str(update_result.get("reason") or "115_no_update"),
-                    )
-                    continue
+            from app.services.drama_cross_drive import backup_urls, targets as drive_targets
+            from app.services.drama_share_queue_policy import transfer_after_commit
+
+            urls = backup_urls(task)
+            dead = list_invalid_shareurls(db, shareurls=urls) if urls else set()
+            if any(drive_targets(db, task, url) for url in urls if url not in dead):
+                # 跨盘需真实试存，交给统一执行器，预览不能标记修复成功。
+                transfer_after_commit(db, [task_id])
                 db_changed = True
-                repaired.append(
-                    {
-                        "task_id": int(getattr(task, "id", 0) or 0),
-                        "taskname": str(getattr(task, "taskname", "") or ""),
-                        "drive_type": drive_type,
-                        "old_shareurl": str(update_result.get("old_shareurl") or old_shareurl),
-                        "new_shareurl": str(update_result.get("new_shareurl") or ""),
-                        "season": update_result.get("season"),
-                        "episode": update_result.get("episode"),
-                        "size": update_result.get("size"),
-                    }
-                )
-                logger.info(
-                    "[repair] repaired task_id=%s name=%s old=%s new=%s",
-                    task_id,
-                    taskname,
-                    old_shareurl,
-                    str(update_result.get("new_shareurl") or ""),
-                )
                 continue
-
-            match_names = _pick_match_names(db, task)
-            suggestions: list[dict] = []
-            candidate_urls: list[str] = []
-            candidate_titles: dict[str, str] = {}
-            seen: set[str] = set()
-            removed_same = 0
-            removed_mismatch = 0
-            removed_empty = 0
-            removed_title_mismatch = 0
-            mismatch_pool: list[dict] = []
-            last_kw = ""
-            last_msg = None
-            for kw in _pick_search_keywords(db, task):
-                last_kw = kw
-                # 搜索阶段即限定当前任务的网盘类型，修复只能换同盘链接
-                suggestions, changed, last_msg = fetch_task_suggestions(db, keyword=kw, deep=1, drive_type=drive_type)
-                if changed:
-                    db_changed = True
-                if debug:
-                    logger.debug(
-                        f"[repair] task_id={task_id} keyword={kw} suggestions_count={len(suggestions or [])} msg={str(last_msg or '')}"
-                    )
-                for item in suggestions or []:
-                    url = str((item or {}).get("shareurl") or "").strip()
-                    if not url:
-                        removed_empty += 1
-                        continue
-                    if url in seen:
-                        continue
-                    if old_shareurl and url == old_shareurl:
-                        if debug:
-                            logger.debug(f"[repair] task_id={task_id} skip_candidate reason=same_as_old url={url}")
-                        removed_same += 1
-                        continue
-                    dt = AdapterRegistry.detect_drive_type(url)
-                    if dt != drive_type:
-                        if debug:
-                            logger.debug(
-                                f"[repair] task_id={task_id} skip_candidate reason=drive_type_mismatch url={url} dt={dt} expected={drive_type}"
-                            )
-                        removed_mismatch += 1
-                        continue
-                    title = str((item or {}).get("taskname") or (item or {}).get("content") or "").strip()
-                    if match_names and not title_matches_names(title, match_names):
-                        if debug:
-                            logger.debug(
-                                f"[repair] task_id={task_id} skip_candidate reason=title_mismatch title={title} names={match_names}"
-                            )
-                        removed_title_mismatch += 1
-                        mismatch_pool.append(
-                            {"shareurl": url, "taskname": title, "score": title_match_score(title, match_names)}
-                        )
-                        continue
-                    seen.add(url)
-                    candidate_urls.append(url)
-                    candidate_titles[url] = title
-                    if len(candidate_urls) >= 25:
-                        break
-                if candidate_urls:
-                    break
-            if not candidate_urls and mismatch_pool and match_names and is_vector_fallback_enabled():
-                pool_titles = [str(x.get("taskname") or "") for x in mismatch_pool]
-                for index, score in vector_recall(pool_titles, match_names):
-                    _season, episode = extract_progress(pool_titles[index])
-                    if episode is None:
-                        continue
-                    url = str(mismatch_pool[index].get("shareurl") or "").strip()
-                    if not url or url in seen:
-                        continue
-                    seen.add(url)
-                    candidate_urls.append(url)
-                    candidate_titles[url] = pool_titles[index]
-                    logger.info(
-                        "[repair] vector_fallback task_id=%s score=%s title=%s url=%s",
-                        task_id,
-                        round(score, 4),
-                        pool_titles[index],
-                        url,
-                    )
-                    if len(candidate_urls) >= 25:
-                        break
-            logger.info(
-                "[repair] suggestions task_id=%s keyword=%s count=%s msg=%s",
-                task_id,
-                last_kw,
-                len(suggestions or []),
-                str(last_msg or ""),
+            result = resolve_drama_shareurl_update(
+                db, task, respect_toggle=False, repair_drive=drive_type, trigger="repair",
             )
-            if not candidate_urls:
-                if debug:
-                    logger.debug(f"[repair] task_id={task_id} no_candidate_urls")
-                logger.info(
-                    "[repair] skip task_id=%s name=%s reason=no_candidate_urls suggestions=%s removed_same=%s removed_mismatch=%s removed_empty=%s removed_title_mismatch=%s",
-                    task_id,
-                    taskname,
-                    len(suggestions or []),
-                    removed_same,
-                    removed_mismatch,
-                    removed_empty,
-                    removed_title_mismatch,
-                )
-                # 标题否决是修复失败的最常见原因，把被否决的标题与匹配分升到 WARNING，
-                # 否则只能看到 removed_title_mismatch 计数，无法判断否决是否正确
-                if mismatch_pool:
-                    logger.warning(
-                        "[repair] task_id=%s name=%s 全部候选被标题否决 names=%s threshold=%s vector_fallback=%s rejected=%s",
-                        task_id,
-                        taskname,
-                        match_names,
-                        DEFAULT_MATCH_THRESHOLD,
-                        "on" if is_vector_fallback_enabled() else "off(DRAMA_VECTOR_FALLBACK)",
-                        " | ".join(
-                            f"{round(float(x.get('score') or 0.0), 3)}:{str(x.get('taskname') or '')[:60]}"
-                            for x in mismatch_pool[:10]
-                        ),
-                    )
-                continue
-            if debug:
-                logger.debug(f"[repair] task_id={task_id} candidate_urls={candidate_urls}")
-            logger.info("[repair] candidate_urls task_id=%s count=%s", task_id, len(candidate_urls))
-
-            batch_out, batch_changed = preview_share_batch(db, SharePreviewBatchIn(shareurls=candidate_urls, account_name=None))
-            if batch_changed:
+            db_changed |= bool(result.get("db_changed"))
+            if result.get("queued"):
+                transfer_after_commit(db, [task_id])
                 db_changed = True
-            if debug:
-                ok_count = sum(1 for x in (batch_out.items or []) if bool(getattr(x, "ok", False)))
-                logger.debug(f"[repair] task_id={task_id} preview_items={len(batch_out.items or [])} ok={ok_count}")
-                for x in batch_out.items or []:
-                    latest = getattr(x, "latest_video", None)
-                    season = _latest_get(latest, "season") if latest is not None else None
-                    episode = _latest_get(latest, "episode") if latest is not None else None
-                    size = _latest_get(latest, "size") if latest is not None else None
-                    logger.debug(
-                        f"[repair] preview ok={bool(getattr(x,'ok',False))} url={str(getattr(x,'shareurl','') or '')} "
-                        f"msg={str(getattr(x,'message', '') or '')} resolved_pdir_fid={str(getattr(x,'resolved_pdir_fid','') or '')} "
-                        f"latest=S{season}E{episode} size={size}"
-                    )
-            ok_count = sum(1 for x in (batch_out.items or []) if bool(getattr(x, "ok", False)))
-            fail_messages = []
-            for x in batch_out.items or []:
-                if bool(getattr(x, "ok", False)):
-                    continue
-                msg = str(getattr(x, "message", "") or "").strip()
-                if msg:
-                    fail_messages.append(msg)
-                if len(fail_messages) >= 3:
-                    break
-            logger.info(
-                "[repair] preview task_id=%s items=%s ok=%s sample_errors=%s",
-                task_id,
-                len(batch_out.items or []),
-                ok_count,
-                " | ".join(fail_messages),
-            )
-
-            best = None
-            best_key = None
-            for row in batch_out.items or []:
-                if not bool(getattr(row, "ok", False)):
-                    continue
-                latest = getattr(row, "latest_video", None)
-                season = _latest_get(latest, "season") if latest is not None else None
-                episode = _latest_get(latest, "episode") if latest is not None else None
-                size = _latest_get(latest, "size") if latest is not None else None
-                # 部分网盘（如百度）预览不返回季/集，用候选标题解析出的进度兵底，避免退化为任意选一条
-                if season is None or episode is None:
-                    title_season, title_episode = extract_progress(
-                        candidate_titles.get(str(getattr(row, "shareurl", "") or "").strip(), "")
-                    )
-                    season = season if season is not None else title_season
-                    episode = episode if episode is not None else title_episode
-                if latest is None and episode is None:
-                    continue
-                key = (
-                    1 if episode is not None else 0,
-                    int(season or 0),
-                    int(episode or 0),
-                    int(size or 0),
-                )
-                if best_key is None or key > best_key:
-                    best_key = key
-                    best = row
-
-            if best is None or best_key is None:
-                if debug:
-                    logger.debug(f"[repair] task_id={task_id} no_best_match")
-                logger.info("[repair] skip task_id=%s name=%s reason=no_best_match", task_id, taskname)
                 continue
-
-            latest = best.latest_video
-            new_shareurl = _rewrite_shareurl_with_fid(str(best.shareurl or ""), str(getattr(best, "resolved_pdir_fid", None) or ""))
-            if debug:
-                logger.debug(f"[repair] task_id={task_id} picked best_key={best_key} new_shareurl={new_shareurl}")
-            ban_reason = str(getattr(task, "shareurl_ban", "") or "").strip()
-            replace_active_link(
-                db,
-                task,
-                new_shareurl,
-                replace_url=str(best.shareurl or "").strip() if str(best.shareurl or "").strip() != new_shareurl else None,
-                mark_old_invalid=True,
-                old_reason=ban_reason or "分享链接失效",
-                source="repair",
-            )
-            db_changed = True
-            logger.info("[repair] repaired task_id=%s name=%s old=%s new=%s", task_id, taskname, old_shareurl, new_shareurl)
-
-            repaired.append(
-                {
-                    "task_id": int(getattr(task, "id", 0) or 0),
-                    "taskname": str(getattr(task, "taskname", "") or ""),
-                    "drive_type": drive_type,
-                    "old_shareurl": old_shareurl,
-                    "new_shareurl": new_shareurl,
-                    "season": _latest_get(latest, "season"),
-                    "episode": _latest_get(latest, "episode"),
-                    "size": _latest_get(latest, "size"),
-                }
-            )
+            if not result.get("updated"):
+                outcome_state = result.get("outcome_state")
+                report = result.get("repair_report")
+                logger.info("[repair] skip task_id=%s reason=%s outcome=%s", task_id, result.get("reason"), outcome_state)
+                skipped.append({
+                    "task_id": task_id, "taskname": taskname, "reason": result.get("reason"),
+                    "outcome_state": outcome_state,
+                    "has_unpreviewed_candidates": bool(result.get("has_unpreviewed_candidates")),
+                })
+                operation_logs.write_operation_log(
+                    db, module="drama_share_repair", action="replace", status="skipped", trigger=audit_source,
+                    target_type="task", target_id=str(task_id), target_name=taskname,
+                    summary=str((report or {}).get("user_message") or "原分享链接已失效，暂未找到可替换的链接"),
+                    detail={**(result.get("candidate_log") or {}), "reason": result.get("reason"), "outcome_state": outcome_state, "stage_counts": (report or {}).get("stage_counts")},
+                )
+                db_changed = True
+                continue
+            repaired.append({
+                "task_id": task_id, "taskname": taskname, "drive_type": drive_type,
+                "old_shareurl": redact_share_url_for_log(old_shareurl),
+                "new_shareurl": redact_share_url_for_log(result["new_shareurl"]),
+                "season": result.get("season"), "episode": result.get("episode"), "size": result.get("size"),
+                "outcome_state": result.get("outcome_state") or repair_gates.OUTCOME_REPLACEABLE_FOUND,
+                "stage": result.get("stage") or "binding_switched",
+                "library_verified": bool(result.get("library_verified", False)),
+                "candidate_log": result.get("candidate_log"),
+            })
         except Exception as e:
             logger.warning("[repair] error task_id=%s name=%s err=%s", int(getattr(task, "id", 0) or 0), str(getattr(task, "taskname", "") or ""), str(e))
             continue
         finally:
             time.sleep(random.uniform(0.2, 0.6))
+
+    for item in repaired:
+        operation_logs.write_operation_log(
+            db, module="drama_share_repair", action="replace", status="success", trigger=audit_source,
+            target_type="task", target_id=str(item["task_id"]), target_name=item["taskname"],
+            summary="原分享链接已失效，已换用可用的新链接",
+            detail={**(item.get("candidate_log") or {}), "used_backup": bool(item.get("used_backup")), "drive_type": item["drive_type"]},
+        )
 
     if not repaired:
         if db_changed:
@@ -578,7 +403,7 @@ def repair_banned_drama_tasks(
         if debug:
             logger.debug(f"[repair] done checked={len(targets)} repaired=0 db_changed={db_changed}")
         logger.info("[repair] done checked=%s repaired=0 db_changed=%s", len(targets), db_changed)
-        return {"checked": len(targets), "repaired": 0, "items": []}
+        return {"checked": len(targets), "repaired": 0, "items": [], "skipped": skipped}
 
     db.commit()
     if debug:
@@ -594,23 +419,23 @@ def repair_banned_drama_tasks(
         size = item.get("size")
         size_text = f" size={int(size)}" if size is not None else ""
         backup_text = "（启用备用链接）" if item.get("used_backup") else ""
-        lines.append(f"✅《{item.get('taskname')}》 {se}{size_text}{backup_text}\n{item.get('new_shareurl')}")
+        lines.append(f"✅《{item.get('taskname')}》 {se}{size_text}{backup_text}\n{redact_share_url_for_log(item.get('new_shareurl'))}")
     content = "🔧自动修复封禁分享链接：\n\n" + "\n\n".join(lines)
     try:
         send_runtime_async(DRAMA_NOTIFY_TITLE, content, event_key="drama_share_repaired", ctx={"count": len(repaired), "summary": content}, bind=db.get_bind(), job_name="自动换链修复通知")
     except Exception as _exc:
         logger.warning("handled exception at services/drama_share_repair.py:595: %s", _exc)
     _audit_repair_items(repaired, actor=audit_actor, source=audit_source)
-    return {"checked": len(targets), "repaired": len(repaired), "items": repaired}
+    return {"checked": len(targets), "repaired": len(repaired), "items": repaired, "skipped": skipped}
 
 
 def _audit_repair_items(repaired: list[dict], *, actor: object = None, source: str = audit.SOURCE_AUTO) -> None:
-    """为每个成功修复的任务写一条自动换链审计。"""
+    """为每个成功修复的任务写一条自动换链审计（严禁落完整链接/提取码）。"""
     for item in repaired or []:
         try:
             taskname = str(item.get("taskname") or "")
             drive_type = str(item.get("drive_type") or "").strip()
-            new_url = str(item.get("new_shareurl") or "")
+            new_url_red = redact_share_url_for_log(item.get("new_shareurl"))
             suffix = f"（{drive_type}）" if drive_type else ""
             audit.audit_log_standalone(
                 actor=audit.actor_for_source(actor, source),
@@ -620,7 +445,7 @@ def _audit_repair_items(repaired: list[dict], *, actor: object = None, source: s
                 target_id=item.get("task_id"),
                 target_name=taskname,
                 source=source,
-                detail=(f"新分享链接：{new_url}" if new_url else None),
+                detail=(f"新分享链接：{new_url_red}" if new_url_red else None),
                 success=True,
             )
         except Exception as e:

@@ -43,7 +43,7 @@ class ExternalMediaTarget(Base):
     password: Mapped[str | None] = mapped_column(EncryptedText("external_media_targets", "password"), nullable=True)
     secret: Mapped[str | None] = mapped_column(EncryptedText("external_media_targets", "secret"), nullable=True)
     api_key: Mapped[str | None] = mapped_column(EncryptedText("external_media_targets", "api_key"), nullable=True)
-    extra_config_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    extra_config_json: Mapped[str | None] = mapped_column(EncryptedText("external_media_targets", "extra_config_json"), nullable=True)
     # Emby: 要刷新的 item id（支持逗号分隔多库，留空=整库）；Plex: 要刷新的目录；fnv: 媒体库 guid/名称
     library_id_or_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     # 可选路径前缀：把本地/网盘路径映射到媒体服务器视角的目录（Plex 常用于此）

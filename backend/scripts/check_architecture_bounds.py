@@ -1,6 +1,6 @@
 """Batch A4: 后端分层与架构边界静态棘轮门禁。
 
-4 条强制规则：
+主要规则：
 1. NO_SERVICE_IMPORT_API（棘轮基线，Batch C 目标清零至 0）：
    app/services/** 与 app/extensions/** 严禁新增 import app.api.*（含函数内导入）。
 2. NO_ROUTE_RAW_THREAD（棘轮基线）：
@@ -9,6 +9,7 @@
    app/api/routes/** 严禁新增裸 SessionLocal(...)。
 4. NO_EAGER_GRPC_IMPORT（硬红线，上限 0）：
    全仓 app/** 严禁在模块顶层（含顶层 if/try）import grpc。
+5. GATE-1：禁止第三方模拟数据、Task 未映射写入、业务裸线程与新增直接构造 Task。
 
 用法：
 - python scripts/check_architecture_bounds.py                  # 按默认基线校验
@@ -21,7 +22,9 @@ import argparse
 import ast
 import json
 import pathlib
+import re
 import sys
+from time import perf_counter
 from collections import defaultdict
 from typing import Iterable
 
@@ -34,9 +37,35 @@ HARD_ZERO_RULES = (
     "NO_CORE_IMPORT_SERVICE",
     "NO_SHELL_IMPORT_CORE",
     "NO_CYTHON_UNSAFE_ASYNC_HANDLER",
+    "NO_THIRDPARTY_MOCK_DATA",
+    "NO_TASK_DYNAMIC_ATTRIBUTE",
+    "NO_RAW_THREAD",
+    "NO_DIRECT_TASK",
 )
 RATCHET_RULES = ("NO_SERVICE_IMPORT_API", "NO_ROUTE_RAW_THREAD", "NO_ROUTE_RAW_SESSION")
 DEFAULT_CORE_MANIFEST_PATH = pathlib.Path(__file__).resolve().parents[2] / "core" / "core_manifest.json"
+
+# Existing non-factory constructors: offline submission and transient run-once payload.
+TASK_CONSTRUCTOR_BASELINE = {
+    ("services/drama_magnet_fallback.py", "try_submit_drama_magnet_fallback"): 1,
+    ("services/task_stream_runner.py", "_materialize_payload_task"): 1,
+}
+MANAGED_DAEMONS = {
+    "services/telegram_user_monitor.py": "tg-user-monitor",
+    "services/lsdir_engine/life_115_daemon.py": "cloud115-life-realtime",
+    "services/playback_replica/lifecycle.py": "playback-replica-maint",
+}
+_TASK_MODEL = re.compile(r"\bTask\b")
+_TASK_WRITE = re.compile(r"\btask\.\w+\s*=(?!=)")
+_TASK_HINTS = ("create_task(", "get_task(", "ensure_drama_task_for_media(")
+_RUNTIME_TASK_FIELDS = {
+    "extensions/runtime/task_executor_parts/drama_links_runner.py": {
+        "_runtime_invalid_links", "_runtime_link_total", "_runtime_link_ok_count",
+    },
+    "extensions/runtime/task_executor_parts/task_body_runner.py": {
+        "_runtime_tree", "_runtime_task_data", "_runtime_adapter", "_runtime_has_new_files",
+    },
+}
 
 CORE_PROTECTED_MODULES = frozenset(
     {
@@ -47,6 +76,7 @@ CORE_PROTECTED_MODULES = frozenset(
         "cas_rapid_upload",
         "edge_gateway",
         "playback_replica",
+        "pro_engine",
         "uds_control_service",
     }
 )
@@ -68,6 +98,7 @@ _CORE_IMPORT_ALLOWED_FILES = frozenset(
         "services/uds_control_service.py",
         # 显式桥接与启动装配
         "services/core_client.py",
+        "services/pro_engine_bridge.py",
         "services/playback_sync.py",
         "main.py",
     }
@@ -86,6 +117,7 @@ def _is_shell_import_core_allowed(rel_posix: str) -> bool:
         or rel_posix.startswith("services/native_cas/")
         or rel_posix.startswith("services/edge_gateway/")
         or rel_posix.startswith("services/playback_replica/")
+        or rel_posix.startswith("services/pro_engine/")
     )
 
 
@@ -165,6 +197,166 @@ def _call_name(node: ast.Call) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _task_fields(root: pathlib.Path) -> set[str]:
+    """Read the ORM declarations without importing the app or initializing settings."""
+    path = root / "models/task.py"
+    if not path.is_file():
+        path = DEFAULT_APP_ROOT / "models/task.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    model = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Task")
+    fields = set()
+    for stmt in model.body:
+        if not isinstance(stmt, (ast.Assign, ast.AnnAssign)) or not isinstance(stmt.value, ast.Call):
+            continue
+        if _call_name(stmt.value)[0] in {"mapped_column", "Column", "relationship"}:
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            fields.update(t.id for t in targets if isinstance(t, ast.Name))
+    return fields
+
+
+def _may_use_task(source: str) -> bool:
+    return (
+        ("Task" in source and _TASK_MODEL.search(source) is not None)
+        or any(hint in source for hint in _TASK_HINTS)
+        or ("task." in source and _TASK_WRITE.search(source) is not None)
+    )
+
+
+def _needs_task_check(nodes: list[ast.AST], imports: list[ast.AST], fields: set[str]) -> bool:
+    """Only resolve variable scopes in files with a constructor or a possible unmapped write."""
+    names = {"Task"}
+    for node in imports:
+        if isinstance(node, ast.ImportFrom):
+            names.update(a.asname for a in node.names if a.name == "Task" and a.asname)
+    for node in nodes:
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store) and node.attr not in fields:
+            if not isinstance(node.value, ast.Name) or node.value.id != "self":
+                return True
+        if isinstance(node, ast.Call):
+            name, parent = _call_name(node)
+            if name in names and parent != "asyncio":
+                return True
+            if name == "setattr" and len(node.args) >= 3 and isinstance(node.args[1], ast.Constant):
+                return True
+    return False
+
+
+class _TaskGate(ast.NodeVisitor):
+    def __init__(self, rel: str, fields: set[str], findings: list[dict[str, object]]):
+        self.rel, self.fields, self.findings = rel, fields, findings
+        self.models = {"Task"}
+        self.instances: set[str] = {"task"}
+        self.function = ""
+        self.remaining = TASK_CONSTRUCTOR_BASELINE.copy()
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        if node.module in {"app.models.task", "app.models", "models.task", "task"}:
+            self.models.update(a.asname or a.name for a in node.names if a.name == "Task")
+
+    def _typed(self, hint: ast.expr | None) -> bool:
+        if hint is None:
+            return False
+        if isinstance(hint, ast.Constant):
+            return hint.value in self.models
+        return any(
+            (isinstance(n, ast.Name) and n.id in self.models) or (isinstance(n, ast.Attribute) and n.attr == "Task")
+            for n in ast.walk(hint)
+        )
+
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        outer = self.function, self.instances
+        self.function, self.instances = node.name, self.instances.copy()
+        for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+            if self._typed(arg.annotation) or (arg.arg == "task" and arg.annotation is None):
+                self.instances.add(arg.arg)
+            else:
+                self.instances.discard(arg.arg)
+        self.generic_visit(node)
+        self.function, self.instances = outer
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def _is_task(self, value: ast.expr | None) -> bool:
+        if isinstance(value, ast.Name):
+            return value.id in self.instances
+        if not isinstance(value, ast.Call):
+            return False
+        name, parent = _call_name(value)
+        if parent == "asyncio":
+            return False
+        if name in self.models or name in {"create_task", "get_task"}:
+            return True
+        if name == "get" and value.args and self._typed(value.args[0]):
+            return True
+        if name in {"first", "one", "one_or_none", "scalar_one_or_none", "scalar", "scalars"}:
+            return any(isinstance(n, ast.Call) and _call_name(n)[0] in {"select", "query"}
+                       and n.args and self._typed(n.args[0]) for n in ast.walk(value))
+        return False
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                if self._is_task(node.value):
+                    self.instances.add(target.id)
+                else:
+                    self.instances.discard(target.id)
+            if isinstance(target, (ast.Tuple, ast.List)) and target.elts and isinstance(target.elts[0], ast.Name):
+                if isinstance(node.value, ast.Call) and _call_name(node.value)[0] == "ensure_drama_task_for_media":
+                    self.instances.add(target.elts[0].id)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if isinstance(node.target, ast.Name):
+            if self._typed(node.annotation) or self._is_task(node.value):
+                self.instances.add(node.target.id)
+            else:
+                self.instances.discard(node.target.id)
+        self.generic_visit(node)
+
+    def _check_write(self, node: ast.expr, owner: ast.expr, field: str) -> None:
+        if field not in self.fields and self._is_task(owner):
+            self.findings.append({"rule": "NO_TASK_DYNAMIC_ATTRIBUTE", "file": self.rel,
+                                  "line": node.lineno, "detail": f"unmapped Task.{field}"})
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if isinstance(node.ctx, ast.Store):
+            self._check_write(node, node.value, node.attr)
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        name, parent = _call_name(node)
+        if name in self.models and parent != "asyncio" and self.rel != "services/tasks.py":
+            key = (self.rel, self.function)
+            if self.remaining.get(key, 0):
+                self.remaining[key] -= 1
+            else:
+                self.findings.append({"rule": "NO_DIRECT_TASK", "file": self.rel,
+                                      "line": node.lineno, "detail": "use services.tasks.create_task"})
+        if name == "setattr" and len(node.args) >= 3 and isinstance(node.args[1], ast.Constant):
+            field = node.args[1].value
+            if isinstance(field, str) and field not in _RUNTIME_TASK_FIELDS.get(self.rel, ()):
+                self._check_write(node, node.args[0], field)
+        self.generic_visit(node)
+
+
+def _managed_daemon(rel: str, node: ast.Call) -> bool:
+    if rel not in MANAGED_DAEMONS:
+        return False
+    options = {kw.arg: kw.value.value for kw in node.keywords if isinstance(kw.value, ast.Constant)}
+    return options.get("daemon") is True and options.get("name") == MANAGED_DAEMONS[rel]
+
+
+def _mock_data_keys(tree: ast.AST) -> Iterable[ast.AST]:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            yield from (key for key in node.keys if isinstance(key, ast.Constant) and key.value == "is_mock_data")
+        elif isinstance(node, ast.keyword) and node.arg == "is_mock_data":
+            yield node
+        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
+            if isinstance(node.slice, ast.Constant) and node.slice.value == "is_mock_data":
+                yield node
+
+
 def load_cython_compiled_app_relpaths(manifest_path: pathlib.Path | None = None) -> set[str]:
     """读取 core/core_manifest.json 中 18 个后端编译模块（相对 app/ 的 POSIX 路径）。"""
     path = manifest_path or DEFAULT_CORE_MANIFEST_PATH
@@ -230,6 +422,73 @@ def scan_cython_unsafe_async_handlers(tree: ast.AST, rel: str) -> list[dict[str,
     return findings
 
 
+def _check_threads_and_sessions(
+    rel: str, imports: list[ast.AST], nodes: list[ast.AST], findings: list[dict[str, object]],
+) -> None:
+    is_route = rel.startswith("api/routes/")
+    # 记录从 threading/concurrent.futures/app.db.session 导入的模块与局部别名
+    thread_names: set[str] = {"Thread", "ThreadPoolExecutor"}
+    threading_mod_aliases: set[str] = {"threading"}
+    futures_mod_aliases: set[str] = {"futures"}
+    session_local_names: set[str] = {"SessionLocal"}
+    for node in imports:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mod = str(alias.name or "")
+                if mod == "threading":
+                    threading_mod_aliases.add(alias.asname or "threading")
+                elif mod == "concurrent.futures":
+                    if alias.asname:
+                        futures_mod_aliases.add(alias.asname)
+        elif isinstance(node, ast.ImportFrom):
+            mod = str(node.module or "")
+            if mod == "threading":
+                for alias in node.names:
+                    if alias.name == "Thread":
+                        thread_names.add(alias.asname or alias.name)
+            elif mod == "concurrent.futures":
+                for alias in node.names:
+                    if alias.name == "ThreadPoolExecutor":
+                        thread_names.add(alias.asname or alias.name)
+            elif mod == "concurrent":
+                for alias in node.names:
+                    if alias.name == "futures":
+                        futures_mod_aliases.add(alias.asname or alias.name)
+            elif mod in {"app.db.session", "app.db.runtime"}:
+                for alias in node.names:
+                    if alias.name == "SessionLocal":
+                        session_local_names.add(alias.asname or alias.name)
+
+    for node in nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        name, parent = _call_name(node)
+        if is_route and (name == "SessionLocal" or (parent is None and name in session_local_names)):
+            findings.append(
+                {
+                    "rule": "NO_ROUTE_RAW_SESSION",
+                    "file": rel,
+                    "line": int(getattr(node, "lineno", 1)),
+                    "detail": f"{parent + '.' if parent else ''}{name}(...)",
+                }
+            )
+        elif (
+            (name == "Thread" and (parent in threading_mod_aliases or (parent is None and "Thread" in thread_names)))
+            or (name == "ThreadPoolExecutor" and (parent is None or parent in futures_mod_aliases))
+            or (parent is None and name in thread_names)
+        ):
+            if _managed_daemon(rel, node):
+                continue
+            findings.append(
+                {
+                    "rule": "NO_ROUTE_RAW_THREAD" if is_route else "NO_RAW_THREAD",
+                    "file": rel,
+                    "line": int(getattr(node, "lineno", 1)),
+                    "detail": f"{parent + '.' if parent else ''}{name}(...)",
+                }
+            )
+
+
 def scan_architecture_bounds(
     root: pathlib.Path,
     *,
@@ -239,6 +498,9 @@ def scan_architecture_bounds(
     root_resolved = root.resolve()
     files: Iterable[pathlib.Path] = [root_resolved] if root_resolved.is_file() else sorted(root_resolved.rglob("*.py"))
     eff_compiled = compiled_relpaths if compiled_relpaths is not None else load_cython_compiled_app_relpaths()
+    start = perf_counter()
+    task_fields = _task_fields(root_resolved)
+    gate_time = perf_counter() - start
 
     for path in files:
         try:
@@ -257,10 +519,33 @@ def scan_architecture_bounds(
 
         rel = path.name if root_resolved.is_file() else path.relative_to(root_resolved).as_posix()
 
+        start = perf_counter()
+        if rel.startswith("thirdparty/") and "is_mock_data" in source:
+            for key in _mock_data_keys(tree):
+                findings.append({"rule": "NO_THIRDPARTY_MOCK_DATA", "file": rel,
+                                 "line": key.lineno, "detail": "is_mock_data"})
+        scan_tasks = _may_use_task(source)
+        gate_time += perf_counter() - start
+
+        # Reuse the layer checks' traversal for constructor and assignment candidates.
+        import_types = (ast.Import, ast.ImportFrom)
+        is_route = rel.startswith("api/routes/")
+        check_threads = is_route or rel == "services/task_stream_runner.py" or rel in MANAGED_DAEMONS
+        if scan_tasks or check_threads:
+            interesting = {ast.Import, ast.ImportFrom, ast.Call, ast.Attribute}
+            nodes = [node for node in ast.walk(tree) if type(node) in interesting]
+            start = perf_counter()
+            imports = [n for n in nodes if isinstance(n, import_types)]
+            if scan_tasks and _needs_task_check(nodes, imports, task_fields):
+                _TaskGate(rel, task_fields, findings).visit(tree)
+            if scan_tasks:
+                gate_time += perf_counter() - start
+        else:
+            imports = [node for node in ast.walk(tree) if isinstance(node, import_types)]
         # Rule 1: NO_SERVICE_IMPORT_API (services/** & extensions/**)
         if rel.startswith(("services/", "extensions/")):
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.Import, ast.ImportFrom)) and _imports_target(node, "app.api"):
+            for node in imports:
+                if _imports_target(node, "app.api"):
                     findings.append(
                         {
                             "rule": "NO_SERVICE_IMPORT_API",
@@ -271,66 +556,11 @@ def scan_architecture_bounds(
                     )
 
         # Rule 2 & 3: NO_ROUTE_RAW_THREAD & NO_ROUTE_RAW_SESSION (api/routes/**)
-        if rel.startswith("api/routes/"):
-            # 记录从 threading/concurrent.futures/app.db.session 导入的模块与局部别名
-            thread_names: set[str] = {"ThreadPoolExecutor"}
-            threading_mod_aliases: set[str] = {"threading"}
-            futures_mod_aliases: set[str] = {"futures"}
-            session_local_names: set[str] = {"SessionLocal"}
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        mod = str(alias.name or "")
-                        if mod == "threading":
-                            threading_mod_aliases.add(alias.asname or "threading")
-                        elif mod == "concurrent.futures":
-                            if alias.asname:
-                                futures_mod_aliases.add(alias.asname)
-                elif isinstance(node, ast.ImportFrom):
-                    mod = str(node.module or "")
-                    if mod == "threading":
-                        for alias in node.names:
-                            if alias.name == "Thread":
-                                thread_names.add(alias.asname or alias.name)
-                    elif mod == "concurrent.futures":
-                        for alias in node.names:
-                            if alias.name == "ThreadPoolExecutor":
-                                thread_names.add(alias.asname or alias.name)
-                    elif mod == "concurrent":
-                        for alias in node.names:
-                            if alias.name == "futures":
-                                futures_mod_aliases.add(alias.asname or alias.name)
-                    elif mod in {"app.db.session", "app.db.runtime"}:
-                        for alias in node.names:
-                            if alias.name == "SessionLocal":
-                                session_local_names.add(alias.asname or alias.name)
-
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.Call):
-                    continue
-                name, parent = _call_name(node)
-                if name == "SessionLocal" or (parent is None and name in session_local_names):
-                    findings.append(
-                        {
-                            "rule": "NO_ROUTE_RAW_SESSION",
-                            "file": rel,
-                            "line": int(getattr(node, "lineno", 1)),
-                            "detail": f"{parent + '.' if parent else ''}{name}(...)",
-                        }
-                    )
-                elif (
-                    (name == "Thread" and (parent in threading_mod_aliases or (parent is None and "Thread" in thread_names)))
-                    or (name == "ThreadPoolExecutor" and (parent is None or parent in futures_mod_aliases))
-                    or (parent is None and name in thread_names)
-                ):
-                    findings.append(
-                        {
-                            "rule": "NO_ROUTE_RAW_THREAD",
-                            "file": rel,
-                            "line": int(getattr(node, "lineno", 1)),
-                            "detail": f"{parent + '.' if parent else ''}{name}(...)",
-                        }
-                    )
+        if check_threads:
+            start = perf_counter()
+            _check_threads_and_sessions(rel, imports, nodes, findings)
+            if not is_route:
+                gate_time += perf_counter() - start
 
         # Rule 4: NO_EAGER_GRPC_IMPORT (module top-level anywhere except allowlist)
         if not _is_grpc_allowed_path(rel):
@@ -347,8 +577,8 @@ def scan_architecture_bounds(
 
         # Rule 5: NO_CORE_IMPORT_SERVICE (core/**, hard zero)
         if rel.startswith("core/"):
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.Import, ast.ImportFrom)) and _imports_target(node, "app.services"):
+            for node in imports:
+                if _imports_target(node, "app.services"):
                     findings.append(
                         {
                             "rule": "NO_CORE_IMPORT_SERVICE",
@@ -360,8 +590,8 @@ def scan_architecture_bounds(
 
         # Rule 6: NO_SHELL_IMPORT_CORE (v2.61.0 Batch A3, hard zero outside core/bridge allowlist)
         if not _is_shell_import_core_allowed(rel):
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.Import, ast.ImportFrom)) and _imports_protected_core(node, rel_posix=rel):
+            for node in imports:
+                if _imports_protected_core(node, rel_posix=rel):
                     findings.append(
                         {
                             "rule": "NO_SHELL_IMPORT_CORE",
@@ -375,6 +605,8 @@ def scan_architecture_bounds(
         if rel in eff_compiled:
             findings.extend(scan_cython_unsafe_async_handlers(tree, rel))
 
+    if __name__ == "__main__":
+        print(f"GATE-1 checks excluding shared AST parsing and traversal: {gate_time:.3f}s")
     findings.sort(key=lambda item: (str(item["rule"]), str(item["file"]), int(item["line"])))
     return findings
 
@@ -437,6 +669,7 @@ def check_against_baseline(
 
     print(
         "ARCHITECTURE_BOUNDS_OK "
+        "(GATE-1: thirdparty_mock=0, task_dynamic_attribute=0, raw_thread=0, new_direct_task=0) "
         f"(eager_grpc=0, core_import_service=0, shell_import_core=0, cython_unsafe_async=0, "
         f"service_import_api={totals.get('NO_SERVICE_IMPORT_API', 0)}, "
         f"route_raw_thread={totals.get('NO_ROUTE_RAW_THREAD', 0)}, "

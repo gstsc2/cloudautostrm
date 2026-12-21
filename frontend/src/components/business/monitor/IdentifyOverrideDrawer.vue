@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import BaseModal from '@/components/ui/BaseModal.vue'
-import { computed, reactive, ref, watch } from 'vue'
+import { episodeOrder, type EpisodeOrder } from '@/api/tmdb'
+import { computed, defineAsyncComponent, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { AlertTriangle, Check, Eye, FileSearch, Loader2, Search, Sparkles, X } from 'lucide-vue-next'
 
@@ -24,7 +25,12 @@ import type {
   VisionIdentifyResult,
 } from '@/types/monitorOrganize'
 
+const TmdbEpisodeGroupSelect = defineAsyncComponent(() =>
+  import('../drama/createTask/TmdbAndNamingSection.vue').then(m => m.TmdbEpisodeGroupSelect),
+)
+
 const props = defineProps<{
+  initialOrder?: EpisodeOrder
   open: boolean
   item: OrganizePlanItem | null
 }>()
@@ -44,6 +50,7 @@ const form = reactive({
   season: '' as string | number,
   episode: '' as string | number,
   tmdb_id: '' as string | number,
+  episodeOrder: episodeOrder(),
   save_as_identify_word: false,
   identify_word_pattern: '',
   archive_unindexed_as_is: false,
@@ -70,6 +77,10 @@ function defaultPatternFromItem(item: OrganizePlanItem | null): string {
   return String(item.origin_name || '').replace(/\.[^.]+$/, '')
 }
 
+watch([() => form.media_type, () => form.tmdb_id], () => {
+  form.episodeOrder = episodeOrder()
+}, { flush: 'sync' })
+
 watch(
   () => [props.open, props.item] as const,
   ([open, item]) => {
@@ -80,6 +91,7 @@ watch(
     form.season = item.season ?? (form.media_type === 'tv' ? 1 : '')
     form.episode = item.episode ?? ''
     form.tmdb_id = item.tmdb_id ?? ''
+    form.episodeOrder = episodeOrder(form.media_type === 'tv' ? props.initialOrder : undefined)
     form.save_as_identify_word = false
     form.identify_word_pattern = defaultPatternFromItem(item)
     form.archive_unindexed_as_is = false
@@ -258,6 +270,7 @@ async function handleSave() {
     const updated = await identifyOverridePlanItem(props.item.id, {
       title,
       year: toOptInt(form.year) ?? null,
+      ...(form.archive_unindexed_as_is ? episodeOrder() : form.episodeOrder),
       tmdb_id: form.archive_unindexed_as_is ? null : (toOptInt(form.tmdb_id) ?? null),
       media_type: form.media_type,
       season: form.media_type === 'tv' ? toOptInt(form.season) ?? null : null,
@@ -426,6 +439,11 @@ function goAiSettings() {
           <Input v-model="form.tmdb_id" type="number" placeholder="如 197067" :disabled="form.archive_unindexed_as_is" class="mt-1" />
         </label>
       </div>
+
+      <TmdbEpisodeGroupSelect
+        v-if="props.open && !form.archive_unindexed_as_is && form.media_type === 'tv' && Number(form.tmdb_id) > 0"
+        v-model="form.episodeOrder" :tmdb-id="Number(form.tmdb_id)"
+      />
 
       <div class="flex items-center justify-between gap-2 pt-1">
         <span class="text-[11px] text-[hsl(var(--muted-foreground))]">

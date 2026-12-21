@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { driveTypeLabel } from '@/utils/driveType'
 import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
@@ -154,6 +155,17 @@ let previewPollInFlight = false
 let previewPollAbort: AbortController | null = null
 let lastPreviewNotifiedId = ''
 let disposed = false
+let previewRevision = 0
+
+function invalidatePreview() {
+  previewRevision++
+  rewritePreview.value = null
+  importPreview.value = null
+  unmatchedPanelOpen.value = false
+  if (activePreviewJob.value?.finished) activePreviewJob.value = null
+}
+
+watch([scenario, rewriteForm, importForm, () => props.defaultStrmRootDir], invalidatePreview, { flush: 'sync' })
 
 function stopPolling() {
   if (pollTimer !== null) {
@@ -177,33 +189,24 @@ function stopPreviewPolling() {
   }
 }
 
-function hydrateFormFromPreviewJob(job: StrmPlatformMigratePreviewJob, forceFill = false) {
+function hydrateFormFromPreviewJob(job: StrmPlatformMigratePreviewJob) {
   const p = job.params
-  if (!p) return
+  if (!p?.target_dir) return
+  const form = job.mode === 'rewrite_strm' ? rewriteForm : importForm
+  form.target_dir = p.target_dir
+  form.strip_prefix = p.strip_prefix || ''
+  form.prepend_prefix = p.prepend_prefix || ''
+  form.auto_queue_missing_nfo = p.auto_queue_missing_nfo ?? true
+  form.prune_orphan_strm = p.prune_orphan_strm ?? false
   if (job.mode === 'rewrite_strm') {
-    if (p.target_dir && (forceFill || !rewriteForm.target_dir)) rewriteForm.target_dir = p.target_dir
-    if (forceFill) {
-      rewriteForm.strip_prefix = p.strip_prefix || ''
-      rewriteForm.prepend_prefix = p.prepend_prefix || ''
-      if (typeof p.auto_queue_missing_nfo === 'boolean') rewriteForm.auto_queue_missing_nfo = p.auto_queue_missing_nfo
-      if (typeof p.prune_orphan_strm === 'boolean') rewriteForm.prune_orphan_strm = p.prune_orphan_strm
-      if (p.account_ids?.length) rewriteForm.account_id = String(p.account_ids[0])
-    }
-  } else if (job.mode === 'import_metadata') {
-    if (p.source_dir && (forceFill || !importForm.source_dir)) importForm.source_dir = p.source_dir
-    if (p.target_dir && (forceFill || !importForm.target_dir || importForm.target_dir === (props.defaultStrmRootDir || '/strm'))) {
-      importForm.target_dir = p.target_dir
-    }
-    if (forceFill) {
-      importForm.strip_prefix = p.strip_prefix || ''
-      importForm.prepend_prefix = p.prepend_prefix || ''
-      if (p.strip_prefix || p.prepend_prefix) importAdvancedOpen.value = true
-      if (typeof p.only_matched_strm_dirs === 'boolean') importForm.only_matched_strm_dirs = p.only_matched_strm_dirs
-      if (typeof p.overwrite_existing === 'boolean') importForm.overwrite_existing = p.overwrite_existing
-      if (p.transfer_mode === 'auto' || p.transfer_mode === 'copy') importForm.transfer_mode = p.transfer_mode
-      if (typeof p.auto_queue_missing_nfo === 'boolean') importForm.auto_queue_missing_nfo = p.auto_queue_missing_nfo
-      if (typeof p.prune_orphan_strm === 'boolean') importForm.prune_orphan_strm = p.prune_orphan_strm
-    }
+    rewriteForm.account_id = p.account_ids?.length ? String(p.account_ids[0]) : ''
+    rewriteAdvancedOpen.value = Boolean(p.strip_prefix || p.prepend_prefix)
+  } else {
+    importForm.source_dir = p.source_dir || ''
+    importForm.only_matched_strm_dirs = p.only_matched_strm_dirs ?? true
+    importForm.overwrite_existing = p.overwrite_existing ?? false
+    importForm.transfer_mode = p.transfer_mode ?? 'auto'
+    importAdvancedOpen.value = Boolean(p.strip_prefix || p.prepend_prefix)
   }
 }
 
@@ -228,7 +231,7 @@ function applyFinishedPreviewJob(job: StrmPlatformMigratePreviewJob, notifyToast
   }
 }
 
-async function pollPreviewJob(jobId: string, silentOnInit = false) {
+async function pollPreviewJob(jobId: string, revision: number) {
   if (disposed || previewPollInFlight) return
   previewPollInFlight = true
   previewPollAbort = new AbortController()
@@ -237,12 +240,12 @@ async function pollPreviewJob(jobId: string, silentOnInit = false) {
     const res = await fetchStrmPlatformMigratePreviewJob(jobId, previewPollAbort.signal)
     if (disposed) return
     const job = res.job
-    activePreviewJob.value = job
+    activePreviewJob.value = job.finished && revision !== previewRevision ? null : job
     if (!job.finished) {
       scheduleNext = true
     } else {
       previewRestoredFromRefresh.value = false
-      applyFinishedPreviewJob(job, !silentOnInit)
+      if (revision === previewRevision) applyFinishedPreviewJob(job, true)
     }
   } catch (e: any) {
     if (!disposed && e?.name !== 'CanceledError' && e?.name !== 'AbortError') {
@@ -257,7 +260,7 @@ async function pollPreviewJob(jobId: string, silentOnInit = false) {
     previewPollInFlight = false
     if (scheduleNext && !disposed) {
       previewPollTimer = window.setTimeout(() => {
-        void pollPreviewJob(jobId, false)
+        void pollPreviewJob(jobId, revision)
       }, 600)
     }
   }
@@ -265,28 +268,21 @@ async function pollPreviewJob(jobId: string, silentOnInit = false) {
 
 async function resumeActivePreviewState() {
   if (disposed) return
+  const revision = previewRevision
   try {
     const res = await fetchActiveStrmPlatformMigratePreviewJob()
-    if (disposed) return
-    const latestRewrite = res.latest_by_mode?.rewrite_strm
-    const latestImport = res.latest_by_mode?.import_metadata
-    if (latestRewrite?.result) {
-      rewritePreview.value = latestRewrite.result
-      hydrateFormFromPreviewJob(latestRewrite, false)
-    }
-    if (latestImport?.result) {
-      importPreview.value = latestImport.result
-      hydrateFormFromPreviewJob(latestImport, false)
-    }
-    if (res.job && !res.job.finished) {
-      activePreviewJob.value = res.job
+    if (disposed || revision !== previewRevision) return
+    const job = res.job
+    if (job && !job.finished) {
+      if (!job.params?.target_dir || (job.params.account_ids?.length ?? 0) > 1) return
+      hydrateFormFromPreviewJob(job)
+      scenario.value = job.mode
+      activePreviewJob.value = job
       previewRestoredFromRefresh.value = true
-      hydrateFormFromPreviewJob(res.job, true)
-      if (res.job.mode === 'rewrite_strm' || res.job.mode === 'import_metadata') {
-        scenario.value = res.job.mode
-      }
-      stopPreviewPolling()
-      void pollPreviewJob(res.job.job_id, false)
+      void pollPreviewJob(job.job_id, previewRevision)
+    } else if (scenario.value !== 'prefix_only') {
+      const latest = res.latest_by_mode?.[scenario.value]
+      if (latest && matchesPreviewInputs(latest)) applyFinishedPreviewJob(latest, false)
     }
   } catch {
     // 刷新恢复静默失败不打扰用户
@@ -372,66 +368,70 @@ function previewStageLabel(job: StrmPlatformMigratePreviewJob): string {
   return '预演准备中...'
 }
 
-// --- Async preview handlers ---
-async function handlePreviewRewrite() {
-  rewriteSubmittingPreview.value = true
-  previewRestoredFromRefresh.value = false
-  try {
-    const accIds = rewriteForm.account_id ? [Number(rewriteForm.account_id)] : undefined
-    const res = await submitStrmPlatformMigratePreviewJob({
+type PreviewParams = NonNullable<StrmPlatformMigratePreviewJob['params']>
+
+function previewPayload(mode: StrmPlatformMigratePreviewJob['mode']): PreviewParams & { mode: typeof mode } {
+  if (mode === 'rewrite_strm') {
+    return {
       mode: 'rewrite_strm',
       target_dir: rewriteForm.target_dir.trim() || props.defaultStrmRootDir || '/strm',
-      account_ids: accIds,
+      account_ids: rewriteForm.account_id ? [Number(rewriteForm.account_id)] : undefined,
       strip_prefix: rewriteForm.strip_prefix.trim() || undefined,
       prepend_prefix: rewriteForm.prepend_prefix.trim() || undefined,
       auto_queue_missing_nfo: rewriteForm.auto_queue_missing_nfo,
       prune_orphan_strm: rewriteForm.prune_orphan_strm,
-    })
-    activePreviewJob.value = res.job
-    stopPreviewPolling()
-    if (res.job.finished) {
-      applyFinishedPreviewJob(res.job, true)
-    } else {
-      void pollPreviewJob(res.job.job_id, false)
     }
-  } catch (e: any) {
-    toast.error(e?.response?.data?.message || e?.message || '启动预演匹配失败')
-  } finally {
-    rewriteSubmittingPreview.value = false
+  }
+  return {
+    mode: 'import_metadata',
+    source_dir: importForm.source_dir.trim(),
+    target_dir: importForm.target_dir.trim() || props.defaultStrmRootDir || '/strm',
+    only_matched_strm_dirs: importForm.only_matched_strm_dirs,
+    overwrite_existing: importForm.overwrite_existing,
+    transfer_mode: importForm.transfer_mode,
+    strip_prefix: importForm.strip_prefix.trim() || undefined,
+    prepend_prefix: importForm.prepend_prefix.trim() || undefined,
+    auto_queue_missing_nfo: importForm.auto_queue_missing_nfo,
+    prune_orphan_strm: importForm.prune_orphan_strm,
   }
 }
 
-async function handlePreviewImport() {
-  if (!importForm.source_dir.trim()) {
+function matchesPreviewInputs(job: StrmPlatformMigratePreviewJob) {
+  const params = job.params
+  if (!params || job.mode !== scenario.value) return false
+  const payload = previewPayload(job.mode)
+  return (Object.keys(payload) as Array<keyof PreviewParams>).every((key) => {
+    if (key === 'mode') return true
+    if (key === 'account_ids') return JSON.stringify(params.account_ids ?? []) === JSON.stringify(payload.account_ids ?? [])
+    return (params[key] ?? '') === (payload[key] ?? '')
+  })
+}
+
+// --- Async preview handlers ---
+async function handlePreview(mode: StrmPlatformMigratePreviewJob['mode']) {
+  if (rewritePreviewing.value || importPreviewing.value || isJobRunning.value) return
+  if (mode === 'import_metadata' && !importForm.source_dir.trim()) {
     toast.error('请先选择旧平台源目录（例如 /media/115）')
     return
   }
-  importSubmittingPreview.value = true
+  invalidatePreview()
+  const revision = previewRevision
+  const pending = mode === 'rewrite_strm' ? rewriteSubmittingPreview : importSubmittingPreview
+  pending.value = true
   previewRestoredFromRefresh.value = false
   try {
-    const res = await submitStrmPlatformMigratePreviewJob({
-      mode: 'import_metadata',
-      source_dir: importForm.source_dir.trim(),
-      target_dir: importForm.target_dir.trim() || props.defaultStrmRootDir || '/strm',
-      only_matched_strm_dirs: importForm.only_matched_strm_dirs,
-      overwrite_existing: importForm.overwrite_existing,
-      transfer_mode: importForm.transfer_mode,
-      strip_prefix: importForm.strip_prefix.trim() || undefined,
-      prepend_prefix: importForm.prepend_prefix.trim() || undefined,
-      auto_queue_missing_nfo: importForm.auto_queue_missing_nfo,
-      prune_orphan_strm: importForm.prune_orphan_strm,
-    })
-    activePreviewJob.value = res.job
+    const { job } = await submitStrmPlatformMigratePreviewJob(previewPayload(mode))
+    if (disposed || (job.finished && revision !== previewRevision)) return
+    activePreviewJob.value = job
     stopPreviewPolling()
-    if (res.job.finished) {
-      applyFinishedPreviewJob(res.job, true)
-    } else {
-      void pollPreviewJob(res.job.job_id, false)
-    }
+    if (job.finished) applyFinishedPreviewJob(job, true)
+    else void pollPreviewJob(job.job_id, revision)
   } catch (e: any) {
-    toast.error(e?.response?.data?.message || e?.message || '启动目录对齐预演失败')
+    if (disposed || revision !== previewRevision) return
+    const fallback = mode === 'rewrite_strm' ? '启动预演匹配失败' : '启动目录对齐预演失败'
+    toast.error(e?.response?.data?.message || e?.message || fallback)
   } finally {
-    importSubmittingPreview.value = false
+    pending.value = false
   }
 }
 
@@ -454,20 +454,21 @@ function applyUnmatchedStripPrefix(prefix: string) {
   importAdvancedOpen.value = true
   importForm.strip_prefix = prefix
   toast.info(`已填入剥离前缀「${prefix}」，正在重新预演目录对齐...`)
-  void handlePreviewImport()
+  void handlePreview('import_metadata')
 }
 
 // --- Start async jobs ---
 async function handleStartRewrite() {
-  if (!props.canWrite) return
-  const willCount = rewritePreview.value?.counts?.will_rewrite ?? 0
-  const orphanCount = rewritePreview.value?.counts?.orphan_strm_count ?? 0
-  const missingNfoCount = rewritePreview.value?.counts?.missing_nfo_dirs ?? 0
+  const preview = rewritePreview.value
+  if (!props.canWrite || !preview?.writable || submitting.value || isJobRunning.value) return
+  const willCount = preview.counts.will_rewrite ?? 0
+  const orphanCount = preview.counts.orphan_strm_count ?? 0
+  const missingNfoCount = preview.counts.missing_nfo_dirs ?? 0
   const ok = await confirm({
     title: '确认原地改写存量 .strm 播放地址？',
     description:
       `目标目录：${rewriteForm.target_dir || props.defaultStrmRootDir}\n` +
-      (rewritePreview.value ? `预计改写 ${willCount} 个 .strm（命中率 ${rewritePreview.value.hit_rate_percent ?? 0}%）。\n` : '') +
+      `预计改写 ${willCount} 个 .strm（命中率 ${preview.hit_rate_percent ?? 0}%）。\n` +
       (rewriteForm.prune_orphan_strm
         ? `已勾选清理失联孤儿 .strm（预计 ${orphanCount} 个）及空作品文件夹，删前自动 ZIP 备份支持回滚。\n`
         : '系统仅修改匹配成功的 .strm 首行，绝不删除任何 .nfo、海报、字幕或未匹配文件。\n') +
@@ -476,21 +477,11 @@ async function handleStartRewrite() {
         : ''),
     confirmText: '开始原地改写',
   })
-  if (!ok) return
+  if (!ok || disposed || preview !== rewritePreview.value) return
 
   submitting.value = true
   try {
-    const accIds = rewriteForm.account_id ? [Number(rewriteForm.account_id)] : undefined
-    const res = await submitStrmPlatformMigrateJob({
-      mode: 'rewrite_strm',
-      target_dir: rewriteForm.target_dir.trim() || props.defaultStrmRootDir || '/strm',
-      account_ids: accIds,
-      strip_prefix: rewriteForm.strip_prefix.trim() || undefined,
-      prepend_prefix: rewriteForm.prepend_prefix.trim() || undefined,
-      backup: rewriteForm.backup,
-      auto_queue_missing_nfo: rewriteForm.auto_queue_missing_nfo,
-      prune_orphan_strm: rewriteForm.prune_orphan_strm,
-    })
+    const res = await submitStrmPlatformMigrateJob({ ...previewPayload('rewrite_strm'), backup: rewriteForm.backup })
     activeJob.value = res.job
     toast.info(res.message || '跨平台原地改写已启动')
     stopPolling()
@@ -503,42 +494,31 @@ async function handleStartRewrite() {
 }
 
 async function handleStartImport() {
-  if (!props.canWrite) return
+  const preview = importPreview.value
+  if (!props.canWrite || !preview?.writable || submitting.value || isJobRunning.value) return
   if (!importForm.source_dir.trim()) {
     toast.error('请先选择旧平台源目录（例如 /media/115）')
     return
   }
-  const willCount = importPreview.value?.counts?.will_import
-  const orphanCount = importPreview.value?.counts?.orphan_strm_count ?? 0
-  const missingNfoCount = importPreview.value?.counts?.missing_nfo_dirs ?? 0
+  const willCount = preview.counts.will_import
+  const orphanCount = preview.counts.orphan_strm_count ?? 0
+  const missingNfoCount = preview.counts.missing_nfo_dirs ?? 0
   const ok = await confirm({
     title: '确认导入旧平台本地 NFO / 海报 / 字幕？',
     description:
       `源目录（严格只读）：${importForm.source_dir}\n` +
       `目标目录：${importForm.target_dir || props.defaultStrmRootDir}\n` +
-      (typeof willCount === 'number' ? `待导入 ${willCount} 个元数据文件（${formatBytes(importPreview.value?.counts?.total_bytes || 0)}）。\n` : '') +
+      (typeof willCount === 'number' ? `待导入 ${willCount} 个元数据文件（${formatBytes(preview.counts.total_bytes || 0)}）。\n` : '') +
       '源目录严格只读零修改；' +
       (importForm.prune_orphan_strm ? `将同步备份并清理目标目录失联孤儿 .strm（预计 ${orphanCount} 个）及空作品目录；` : '绝不删除目标已有 .strm；') +
       (importForm.auto_queue_missing_nfo ? `导入后自动排队 TMDB 补全缺 NFO 作品${missingNfoCount ? `（约 ${missingNfoCount} 个目录）` : ''}。` : ''),
     confirmText: '开始一键导入',
   })
-  if (!ok) return
+  if (!ok || disposed || preview !== importPreview.value) return
 
   submitting.value = true
   try {
-    const res = await submitStrmPlatformMigrateJob({
-      mode: 'import_metadata',
-      source_dir: importForm.source_dir.trim(),
-      target_dir: importForm.target_dir.trim() || props.defaultStrmRootDir || '/strm',
-      only_matched_strm_dirs: importForm.only_matched_strm_dirs,
-      overwrite_existing: importForm.overwrite_existing,
-      transfer_mode: importForm.transfer_mode,
-      strip_prefix: importForm.strip_prefix.trim() || undefined,
-      prepend_prefix: importForm.prepend_prefix.trim() || undefined,
-      backup: true,
-      auto_queue_missing_nfo: importForm.auto_queue_missing_nfo,
-      prune_orphan_strm: importForm.prune_orphan_strm,
-    })
+    const res = await submitStrmPlatformMigrateJob({ ...previewPayload('import_metadata'), backup: true })
     activeJob.value = res.job
     toast.info(res.message || '本地元数据导入任务已启动')
     stopPolling()
@@ -639,13 +619,10 @@ function confirmPickDir(chosenPath: string) {
   if (!chosenPath) return
   if (dirPicker.targetField === 'rewrite_target') {
     rewriteForm.target_dir = chosenPath
-    rewritePreview.value = null
   } else if (dirPicker.targetField === 'import_source') {
     importForm.source_dir = chosenPath
-    importPreview.value = null
   } else {
     importForm.target_dir = chosenPath
-    importPreview.value = null
   }
   dirPicker.open = false
 }
@@ -968,7 +945,7 @@ const strategyLabel = (key: string): string => {
           >
             <option value="">全部已启用网盘账号（自动匹配）</option>
             <option v-for="acc in accounts" :key="acc.id" :value="String(acc.id)">
-              {{ acc.name }}（{{ acc.drive_type }}）
+              {{ acc.name }}（{{ driveTypeLabel(acc.drive_type) }}）
             </option>
           </select>
         </label>
@@ -1127,14 +1104,14 @@ const strategyLabel = (key: string): string => {
       </div>
 
       <div class="flex flex-wrap items-center gap-2 border-t border-[hsl(var(--border)/0.6)] pt-3">
-        <Button type="button" size="sm" variant="outline" :disabled="rewritePreviewing || isJobRunning" @click="handlePreviewRewrite">
+        <Button type="button" size="sm" variant="outline" :disabled="rewritePreviewing || importPreviewing || isJobRunning" @click="handlePreview('rewrite_strm')">
           <Search class="mr-1 h-3.5 w-3.5" :class="{ 'animate-pulse': rewritePreviewing }" />
           {{ rewritePreviewing ? '正在预演分析...' : '步骤 1 · 预演匹配（不写盘）' }}
         </Button>
         <Button
           type="button"
           size="sm"
-          :disabled="!canWrite || submitting || isJobRunning || (rewritePreview !== null && !rewritePreview.writable)"
+          :disabled="!canWrite || submitting || isJobRunning || !rewritePreview?.writable"
           @click="handleStartRewrite"
         >
           <Play class="mr-1 h-3.5 w-3.5" />
@@ -1407,14 +1384,14 @@ const strategyLabel = (key: string): string => {
       </div>
 
       <div class="flex flex-wrap items-center gap-2 border-t border-[hsl(var(--border)/0.6)] pt-3">
-        <Button type="button" size="sm" variant="outline" :disabled="importPreviewing || isJobRunning" @click="handlePreviewImport">
+        <Button type="button" size="sm" variant="outline" :disabled="rewritePreviewing || importPreviewing || isJobRunning" @click="handlePreview('import_metadata')">
           <Search class="mr-1 h-3.5 w-3.5" :class="{ 'animate-pulse': importPreviewing }" />
           {{ importPreviewing ? '正在统计目录...' : '步骤 1 · 预演目录对齐与体积' }}
         </Button>
         <Button
           type="button"
           size="sm"
-          :disabled="!canWrite || submitting || isJobRunning || (importPreview !== null && !importPreview.writable)"
+          :disabled="!canWrite || submitting || isJobRunning || !importPreview?.writable"
           @click="handleStartImport"
         >
           <Play class="mr-1 h-3.5 w-3.5" />

@@ -2,7 +2,11 @@
 import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, reactive, ref, watch } from 'vue'
 import { BarChart3, Flame, FolderOpen, Loader2, Magnet, Plus, Radio, Rss, X } from 'lucide-vue-next'
-import { http } from '@/api/http'
+import { useSearchRequest } from '@/lib/searchRequest'
+import { useModalLeaveGuard } from '@/lib/useModalLeaveGuard'
+import { fetchResourceSearchSources, enableBuiltinSources } from '@/api/resourceSearch'
+import { useAuthStore } from '@/stores/auth'
+import { TASK_WRITE } from '@/constants/permissions'
 import { createDoubanSub, pullMoviePilotSubs } from '@/api/extensionsHub'
 import { createKeywordSub, createRssSub, createTmdbSub, fetchOfflineTasks, type OfflineCapableAccount } from '@/api/opsCenter'
 import { createMagnetSubscription } from '@/api/magnetTelegram'
@@ -49,6 +53,9 @@ const DOUBAN_SOURCE_OPTIONS = [
 const DOUBAN_SOURCE_MAP = Object.fromEntries(DOUBAN_SOURCE_OPTIONS.map((o) => [o.value, o]))
 
 const MAGNET_SOURCE_OPTIONS: Array<{ key: string; label: string }> = [
+  { key: 'mikan', label: '蜜柑动漫（内置免配）' },
+  { key: 'tg_web', label: 'Telegram 公开频道' },
+  { key: 'net', label: '内置聚合' },
   { key: 'torznab', label: 'Torznab' },
   { key: 'magnet_rss', label: '磁力 RSS' },
   { key: 'pansou', label: 'PanSou' },
@@ -61,7 +68,15 @@ const selectedSource = ref<SubscriptionSourceType>('douban')
 const submitting = ref(false)
 const offlineAccounts = ref<OfflineCapableAccount[]>([])
 const sourceStatusMap = ref<Record<string, { enabled: boolean; configured: boolean; monitoredCount: number }>>({})
-const magnetMetaLoaded = ref(false)
+const auth = useAuthStore()
+const directNetwork = ref(false)
+const loadingSources = ref(false)
+const sourceRequest = useSearchRequest(() => { loadingSources.value = false })
+
+function closeModal() {
+  sourceRequest.cancel()
+  emit('close')
+}
 
 const doubanForm = reactive({
   name: '',
@@ -160,25 +175,21 @@ function toggleMagnetSource(key: string) {
   else magnetForm.source_keys.push(key)
 }
 
-async function ensureMagnetMeta() {
-  if (magnetMetaLoaded.value) return
+async function ensureMagnetMeta(enable = false) {
+  const req = sourceRequest.start()
+  loadingSources.value = true
   try {
-    const [srcResp, offlineResp] = await Promise.all([
-      http.get<{
-        sources: Array<{
-          key: string
-          enabled: boolean
-          configured?: boolean
-          server?: string | null
-          token?: string | null
-          tg_monitored_chats_count?: number | null
-        }>
-      }>('/resource-search/sources'),
-      fetchOfflineTasks().catch(() => ({ items: [], accounts: [] })),
+    const [result, offlineResp] = await Promise.all([
+      enable ? enableBuiltinSources(req.signal) : fetchResourceSearchSources(req.signal).then(data => ({ data, keys: [] })),
+      fetchOfflineTasks(req.signal).catch(() => ({ items: [], accounts: [] })),
     ])
+    if (!req.current() || !props.open || selectedSource.value !== 'magnet') return
+    const srcResp = result.data
+    directNetwork.value = srcResp.sources.some(s => s.key === 'tg_web' && s.proxy_mode === 'direct')
+    if (enable) magnetForm.source_keys = [...new Set([...magnetForm.source_keys, ...result.keys])]
     offlineAccounts.value = offlineResp.accounts || []
     const stMap: Record<string, { enabled: boolean; configured: boolean; monitoredCount: number }> = {}
-    for (const s of srcResp.data?.sources || []) {
+    for (const s of srcResp.sources || []) {
       stMap[s.key] = {
         enabled: Boolean(s.enabled),
         configured: s.configured !== undefined ? Boolean(s.configured) : Boolean(s.server || s.token),
@@ -186,9 +197,10 @@ async function ensureMagnetMeta() {
       }
     }
     sourceStatusMap.value = stMap
-    magnetMetaLoaded.value = true
-  } catch {
-    // 非阻断
+  } catch (err) {
+    if (!req.ignore(err) && enable) toast.error('未能启用全部搜索源，请检查设置')
+  } finally {
+    if (req.current()) loadingSources.value = false
   }
 }
 
@@ -238,7 +250,7 @@ async function handleSubmit() {
       }
       toast.success('已创建豆瓣订阅')
     } else if (selectedSource.value === 'keyword') {
-      const keywords = keywordForm.keywordsText.split(/[,，\n]+/).map((s) => s.trim()).filter(Boolean)
+      const keywords = keywordForm.keywordsText.split(/[\r\n,，、]+/).map((s) => s.trim()).filter(Boolean)
       if (!keywordForm.name.trim() || !keywords.length) {
         toast.error('请填写订阅名称和至少一个关键词')
         return
@@ -338,7 +350,7 @@ async function handleSubmit() {
     }
 
     emit('created', selectedSource.value)
-    emit('close')
+    closeModal()
   } catch (e) {
     toast.error(extractErrorMessage(e, '操作失败'))
   } finally {
@@ -346,26 +358,24 @@ async function handleSubmit() {
   }
 }
 
-watch(
-  () => props.open,
-  (isOpen) => {
-    if (isOpen) {
-      if (props.initialSource && props.initialSource !== 'all') {
-        selectedSource.value = props.initialSource
-      }
-      if (selectedSource.value === 'magnet') {
-        void ensureMagnetMeta()
-      }
-    }
-  },
-  { immediate: true },
-)
+// 切换来源不会清空其他页的填写内容，所有来源一起比较。
+const snapshot = () => JSON.stringify({ doubanForm, keywordForm, rssForm, tmdbForm, magnetForm, mpForm })
+const initialForm = ref('')
+const isDirty = computed(() => props.open && snapshot() !== initialForm.value)
 
-watch(selectedSource, (next) => {
-  if (props.open && next === 'magnet') {
-    void ensureMagnetMeta()
-  }
-})
+watch(() => props.open, (open) => {
+  initialForm.value = open ? snapshot() : ''
+  if (open && props.initialSource && props.initialSource !== 'all') selectedSource.value = props.initialSource
+}, { immediate: true, flush: 'sync' })
+
+const requestClose = useModalLeaveGuard(isDirty, closeModal)
+
+watch([() => props.open, selectedSource], ([open, source]) => {
+  sourceRequest.cancel()
+  sourceStatusMap.value = {}
+  directNetwork.value = false
+  if (open && source === 'magnet') void ensureMagnetMeta()
+}, { immediate: true, flush: 'sync' })
 </script>
 
 <template>
@@ -373,9 +383,8 @@ watch(selectedSource, (next) => {
     :open="open"
     hide-header
     width="max-w-2xl"
-    z-class="z-50"
     aria-label="新建订阅"
-    @close="emit('close')"
+    @close="requestClose"
   >
         <!-- 顶栏 -->
         <div class="modal-header flex items-center justify-between gap-3 px-5 py-4 sm:px-6">
@@ -394,7 +403,7 @@ watch(selectedSource, (next) => {
             type="button"
             class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[hsl(var(--muted-foreground))] transition hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))] cursor-pointer"
             aria-label="关闭"
-            @click="emit('close')"
+            @click="requestClose"
           >
             <X class="h-4 w-4" />
           </button>
@@ -471,7 +480,13 @@ watch(selectedSource, (next) => {
               </div>
               <div class="space-y-1">
                 <label class="text-[11px] font-medium text-[hsl(var(--muted-foreground))]">关键词（逗号或换行分隔）</label>
-                <Input v-model="keywordForm.keywordsText" placeholder="如：沙丘, 三体" />
+                <textarea
+                  v-model="keywordForm.keywordsText"
+                  rows="2"
+                  aria-label="关键词"
+                  placeholder="如：沙丘, 三体"
+                  class="min-h-15 max-h-40 w-full resize-y field-sizing-content rounded-xl border border-[hsl(var(--input))] bg-[hsl(var(--background)/0.82)] px-3.5 py-2 text-sm focus-visible:outline-[hsl(var(--ring))]"
+                />
               </div>
               <div class="space-y-1">
                 <label class="text-[11px] font-medium text-[hsl(var(--muted-foreground))]">排除词（可选）</label>
@@ -613,15 +628,20 @@ watch(selectedSource, (next) => {
                   <span>{{ opt.label }}</span>
                 </button>
               </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <Button v-if="auth.permissions.includes(TASK_WRITE)" type="button" size="sm" variant="outline"
+                  :disabled="loadingSources" @click="ensureMagnetMeta(true)">一键启用内置免配源</Button>
+                <span>{{ directNetwork ? '启用蜜柑和内置聚合' : '启用蜜柑和 Telegram 公开频道' }}</span>
+                <RouterLink v-if="directNetwork" class="underline" to="/settings?section=system&sub=network">去配置出站代理 →</RouterLink>
+              </div>
               <div
                 v-if="unreadySelectedSources.length"
                 class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200"
               >
                 <span>尚未启用或未配凭据：{{ unreadySelectedSources.join('、') }}（执行时自动跳过）。</span>
                 <RouterLink
-                  to="/settings?section=resource_search"
+                  to="/settings?section=engines&sub=search"
                   class="shrink-0 font-semibold underline underline-offset-2"
-                  @click="emit('close')"
                 >
                   去启用配置 →
                 </RouterLink>
@@ -649,7 +669,7 @@ watch(selectedSource, (next) => {
 
         <!-- 底栏 -->
         <div class="modal-footer flex items-center justify-end gap-2 px-5 py-3.5 sm:px-6">
-          <Button variant="outline" size="sm" class="rounded-full" @click="emit('close')">取消</Button>
+          <Button variant="outline" size="sm" class="rounded-full" @click="requestClose">取消</Button>
           <Button size="sm" class="rounded-full" :disabled="submitting" @click="handleSubmit">
             <Loader2 v-if="submitting" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
             <Plus v-else class="mr-1.5 h-3.5 w-3.5" />

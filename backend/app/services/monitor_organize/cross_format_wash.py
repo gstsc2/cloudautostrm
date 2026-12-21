@@ -9,7 +9,11 @@
 
 from __future__ import annotations
 
+from app.services import pro_engine_bridge as _pro
+
 import logging
+
+from app.services.drive_account_lsdir_cache import compact_lsdir_cache_fid
 import os
 import posixpath
 import re
@@ -20,6 +24,7 @@ from sqlalchemy.orm import Session
 
 from app.models.drive_account import DriveAccount
 from app.models.monitor_file_record import MonitorFileRecord
+from app.models.monitor_source import MonitorSource
 from app.services import drive_trash, operation_logs
 from app.services.drama_episode_slot import (
     WashSlotKey,
@@ -159,48 +164,18 @@ def find_cross_format_wash_target(
     entry_name_fn: Callable[[dict[str, Any]], str],
     entry_is_dir_fn: Callable[[dict[str, Any]], bool],
 ) -> dict[str, Any] | None:
-    """在目标目录 `entries` 中查找与新文件同 `WashSlotKey` 且同作品的异名/跨扩展名旧视频文件。"""
-    if not is_video_filename(final_name) or is_sample_filename(incoming_origin_name):
-        return None
-    in_slot = resolve_unified_episode_slot(
-        incoming_origin_name,
-        planned_target_name=final_name,
-        parent_dir=target_dir,
+    return _pro.call("quality",
+        "find_cross_format_wash_target",
+        None,
+        entries,
+        incoming_origin_name=incoming_origin_name,
+        final_name=final_name,
+        source_fid=source_fid,
+        target_dir=target_dir,
+        in_place=in_place,
         allow_hdr_variants_coexist=allow_hdr_variants_coexist,
-    )
-    if in_slot.is_special_protected:
-        return None
-    if in_slot.media_type == "tv" and not in_slot.ep_span:
-        return None
-
-    for entry in entries:
-        if entry_is_dir_fn(entry):
-            continue
-        ename = entry_name_fn(entry)
-        efid = _entry_fid(entry)
-        if not ename or not efid or efid == str(source_fid) or ename == final_name:
-            continue
-        if not is_video_filename(ename) or is_sample_filename(ename):
-            continue
-        if not _same_work_identity(
-            final_name,
-            ename,
-            parent_dir=target_dir,
-            in_place=in_place,
-            is_movie=(in_slot.media_type == "movie"),
-        ):
-            continue
-        ex_slot = resolve_unified_episode_slot(
-            ename,
-            planned_target_name=ename,
-            parent_dir=target_dir,
-            work_id=in_slot.work_id,
-            media_type=in_slot.media_type,
-            allow_hdr_variants_coexist=allow_hdr_variants_coexist,
-        )
-        if slots_can_wash(in_slot, ex_slot):
-            return entry
-    return None
+        entry_name_fn=entry_name_fn,
+        entry_is_dir_fn=entry_is_dir_fn)
 
 
 def prepare_same_name_upgrade(
@@ -227,83 +202,33 @@ def prepare_same_name_upgrade(
     move_to_redundant_fn: Callable[..., Any],
     outcome_cls: Any,
 ) -> tuple[Any | None, dict[str, Any] | None, str]:
-    """处理同名 `conflict_policy == 'upgrade'`（从 `applier.execute_item` 抽薄）。"""
-    from app.services.monitor_organize import wash_rules as wash_rules_mod
-
-    if is_sample_filename(origin_name):
-        red_out = move_to_redundant_fn(
-            adapter, fid=fid, origin_name=origin_name, final_name=final_name, rel_dir=rel_dir,
-            redundant_root=redundant_root, layout=redundant_layout, task_name=redundant_task_name,
-            dir_cache=cache, retries=retries,
-        )
-        if red_out.status == "redundant":
-            red_out.message = f"洗版安全拦截：样片禁止覆盖正片，已移入冗余区：{red_out.dest_path}"
-        return red_out, None, ""
-
-    matched_entries = [e for e in entries if not entry_is_dir_fn(e) and entry_name_fn(e) == final_name and _entry_fid(e)]
-    old_entries = [e for e in matched_entries if _entry_fid(e) != str(fid)]
-    if not old_entries:
-        if matched_entries:
-            return (
-                outcome_cls(
-                    status="applied",
-                    dest_path=dest_path,
-                    dest_fid=dir_fid,
-                    applied_file_fid=str(fid),
-                    message=f"源文件已在目标位置且同名，无需重复洗版：{dest_path}",
-                ),
-                None,
-                "",
-            )
-        return None, None, ""
-
-    primary_old = old_entries[0]
-    old_fid = _entry_fid(primary_old)
-    old_size = entry_size_fn(primary_old)
-    old_label_name = str(existing_origin_name or "").strip() or final_name
-    should_upgrade, upgrade_cmp_detail = wash_rules_mod.compare_for_upgrade(
-        incoming_name=origin_name,
-        incoming_size=source_size,
-        existing_name=old_label_name,
-        existing_size=old_size,
-        rules=wash_rules,
-    )
-    if not should_upgrade:
-        red_out = move_to_redundant_fn(
-            adapter, fid=fid, origin_name=origin_name, final_name=final_name, rel_dir=rel_dir,
-            redundant_root=redundant_root, layout=redundant_layout, task_name=redundant_task_name,
-            dir_cache=cache, retries=retries,
-        )
-        if red_out.status == "redundant":
-            red_out.message = f"智能洗版保留库内旧版（{upgrade_cmp_detail}），新文件已移入冗余区：{red_out.dest_path}"
-        return red_out, None, ""
-
-    old_red = move_to_redundant_fn(
-        adapter, fid=old_fid, origin_name=final_name, final_name=final_name, rel_dir=rel_dir,
-        redundant_root=redundant_root, layout=redundant_layout, task_name=redundant_task_name,
-        dir_cache=cache, retries=retries,
-    )
-    if old_red.status != "redundant":
-        return (
-            outcome_cls(
-                status="skipped",
-                dest_path=dest_path,
-                message=f"智能洗版移走旧版失败（已保留原状）：{old_red.message}",
-            ),
-            None,
-            "",
-        )
-    backup = {
-        "red_fid": str(old_red.dest_fid or old_fid),
-        "red_path": old_red.dest_path,
-        "orig_name": final_name,
-        "orig_label": old_label_name,
-        "orig_dir_fid": dir_fid,
-        "old_dest_path": dest_path,
-        "replaced_old_fid": old_fid,
-        "size": old_size,
-    }
-    return None, backup, upgrade_cmp_detail
+    return _pro.call("quality",
+        "prepare_same_name_upgrade",
+        (outcome_cls(status="skipped",
+        message="已保留同名文件"),
+        None,
+        ""),
+        adapter,
+        fid=fid,
+        origin_name=origin_name,
+        final_name=final_name,
+        dest_path=dest_path,
+        dir_fid=dir_fid,
+        entries=entries,
+        source_size=source_size,
+        existing_origin_name=existing_origin_name,
+        wash_rules=wash_rules,
+        rel_dir=rel_dir,
+        redundant_root=redundant_root,
+        redundant_layout=redundant_layout,
+        redundant_task_name=redundant_task_name,
+        cache=cache,
+        retries=retries,
+        entry_name_fn=entry_name_fn,
+        entry_is_dir_fn=entry_is_dir_fn,
+        entry_size_fn=entry_size_fn,
+        move_to_redundant_fn=move_to_redundant_fn,
+        outcome_cls=outcome_cls)
 
 
 def inherit_unique_subtitles_for_wash(
@@ -347,7 +272,7 @@ def inherit_unique_subtitles_for_wash(
             continue
         try:
             resp = call_with_retry_fn(adapter.rename, sfid, target_sub, retries=1)
-            if not isinstance(resp, dict) or resp.get("code") in (None, 0):
+            if not isinstance(resp, dict) or resp.get("code") in (None, 0, "0"):
                 existing_lower.add(target_sub.lower())
                 inherited += 1
         except Exception as exc:
@@ -459,56 +384,21 @@ def preselect_batch_wash_winners(
     wash_rules: Any,
     allow_hdr_variants_coexist: bool,
 ) -> None:
-    """[P0-5] 批前按 `(target_dir, WashSlotKey)` 预选唯一胜出，败者标记 `action='redundant'` 防同批互相踩踏。"""
-    from app.services.monitor_organize import wash_rules as wash_rules_mod
+    return _pro.call("quality",
+        "preselect_batch_wash_winners",
+        None,
+        items,
+        db=db,
+        wash_rules=wash_rules,
+        allow_hdr_variants_coexist=allow_hdr_variants_coexist)
 
-    groups: dict[tuple[str, WashSlotKey], list[tuple[Any, int]]] = {}
-    for it in items:
-        if getattr(it, "status", "") != "planned" or getattr(it, "action", "") == "redundant":
-            continue
-        tname = str(getattr(it, "target_name", "") or getattr(it, "origin_name", "") or "")
-        oname = str(getattr(it, "origin_name", "") or "")
-        tdir = str(getattr(it, "target_dir", "") or "").strip("/")
-        if not is_video_filename(tname):
-            continue
-        slot = resolve_unified_episode_slot(
-            oname,
-            planned_target_name=tname,
-            parent_dir=tdir,
-            media_type=str(getattr(it, "media_type", "") or ""),
-            allow_hdr_variants_coexist=allow_hdr_variants_coexist,
-        )
-        if slot.is_special_protected or (slot.media_type == "tv" and not slot.ep_span):
-            continue
-        rec = db.get(MonitorFileRecord, it.file_record_id) if getattr(it, "file_record_id", None) else None
-        sz = int(getattr(rec, "size", 0) or 0) if rec is not None else 0
-        groups.setdefault((tdir.lower(), slot), []).append((it, sz))
 
-    for grp in groups.values():
-        if len(grp) <= 1:
-            continue
-        winner_it, winner_sz = grp[0]
-        for cand_it, cand_sz in grp[1:]:
-            if is_sample_filename(cand_it.origin_name):
-                continue
-            if is_sample_filename(winner_it.origin_name):
-                winner_it, winner_sz = cand_it, cand_sz
-                continue
-            better, _detail = wash_rules_mod.compare_for_upgrade(
-                incoming_name=str(cand_it.origin_name or ""),
-                incoming_size=cand_sz,
-                existing_name=str(winner_it.origin_name or ""),
-                existing_size=winner_sz,
-                rules=wash_rules,
-            )
-            if better:
-                winner_it, winner_sz = cand_it, cand_sz
-        for cand_it, _sz in grp:
-            if cand_it is not winner_it:
-                cand_it.action = "redundant"
-                cand_it.reason = "；".join(
-                    filter(None, (cand_it.reason, f"同批同槽位择优保留 {winner_it.origin_name}，本文件移入冗余区"))
-                )
+def _source_scope(db, source_id):
+    source = db.get(MonitorSource, source_id)
+    if not source or not source.account_name or source.source_type == "local":
+        return MonitorFileRecord.source_id == source_id
+    return MonitorFileRecord.source_id.in_(select(MonitorSource.id).where(
+        MonitorSource.account_name == source.account_name, MonitorSource.source_type != "local"))
 
 
 def lookup_existing_record_origin_name(
@@ -523,7 +413,7 @@ def lookup_existing_record_origin_name(
         rec = db.scalars(
             select(MonitorFileRecord)
             .where(
-                MonitorFileRecord.source_id == int(source_id),
+                _source_scope(db, int(source_id)),
                 MonitorFileRecord.dest_path == old_dest_path,
                 MonitorFileRecord.status == "applied",
             )
@@ -536,8 +426,8 @@ def lookup_existing_record_origin_name(
         rec2 = db.scalars(
             select(MonitorFileRecord)
             .where(
-                MonitorFileRecord.source_id == int(source_id),
-                MonitorFileRecord.fid == str(old_fid),
+                _source_scope(db, int(source_id)),
+                MonitorFileRecord.fid == compact_lsdir_cache_fid(old_fid),
             )
             .order_by(MonitorFileRecord.id.desc())
             .limit(1)
@@ -564,13 +454,13 @@ def finalize_runner_wash_outcome(
     old_actual = str(getattr(result, "old_actual_name", "") or result.old_origin_name or os.path.basename(old_dest))
     replaced_fid = str(getattr(result, "replaced_old_fid", "") or "")
     if replaced_fid:
-        superseded_fids.add(replaced_fid)
+        superseded_fids.add(compact_lsdir_cache_fid(replaced_fid))
 
     # 1. 归档被替换旧文件的 MonitorFileRecord
     if old_dest or replaced_fid:
-        q = select(MonitorFileRecord).where(MonitorFileRecord.source_id == int(ctx.source.id))
+        q = select(MonitorFileRecord).where(_source_scope(db, int(ctx.source.id)))
         if replaced_fid:
-            old_recs = list(db.scalars(q.where((MonitorFileRecord.fid == replaced_fid) | (MonitorFileRecord.dest_path == old_dest))).all())
+            old_recs = list(db.scalars(q.where((MonitorFileRecord.fid == compact_lsdir_cache_fid(replaced_fid)) | (MonitorFileRecord.dest_path == old_dest))).all())
         else:
             old_recs = list(db.scalars(q.where(MonitorFileRecord.dest_path == old_dest)).all())
         for orec in old_recs:
@@ -605,22 +495,22 @@ def finalize_runner_wash_outcome(
         )
     except Exception:
         logger.warning("写入智能洗版旧版冗余台账失败", exc_info=True)
+        raise
 
     # 3. 云盘：CAS 标记旧路径孤儿 + .strm 双模同步 + cache_freshness_coordinator
     if not ctx.is_local and acc_id_meta > 0:
-        from app.services import core_client
         from app.services.cache_freshness_coordinator import notify_mutation
 
-        if old_dest:
-            core_client.mark_media_replicas_orphaned(db, account_id=acc_id_meta, rel_paths=[old_dest])
-            if old_dest not in cas_upgraded_paths:
-                cas_upgraded_paths.append(old_dest)
+        if old_dest and old_dest not in cas_upgraded_paths:
+            cas_upgraded_paths.append(old_dest)
         acc_row = db.get(DriveAccount, int(acc_id_meta))
         if acc_row is not None and old_dest and result.dest_path:
             applied_fid = str(getattr(result, "applied_file_fid", "") or item.fid or "")
             try:
+                record = db.get(MonitorFileRecord, item.file_record_id) if getattr(item, "file_record_id", None) else None
                 sync_strm_after_cross_format_wash(
                     db,
+                    updated_at_remote=record.updated_at_raw if record else None,
                     account=acc_row,
                     old_full_path=old_dest,
                     old_fid=replaced_fid,
@@ -636,7 +526,7 @@ def finalize_runner_wash_outcome(
                     acc_row,
                     [posixpath.dirname(str(result.dest_path)) or "/"],
                     write_through_done=True,
-                    invalidate_adapter_cache=False,
+                    invalidate_adapter_cache=True,
                     source=f"monitor_organize_wash:task={ctx.task.id}",
                     wake_monitor=False,
                 )
@@ -669,42 +559,33 @@ def prepare_cross_format_upgrade(
     entry_size_fn: Callable[[dict[str, Any]], int],
     move_to_redundant_fn: Callable[..., Any],
 ) -> tuple[Any | None, dict[str, Any] | None, str]:
-    """跨格式/异名同槽位洗版预检：命中更优旧版则直接移新入冗余区，新片更优则返回待后置移旧目标。"""
-    from app.services.monitor_organize import wash_rules as wash_rules_mod
-
-    if is_sample_filename(origin_name):
-        red_out = move_to_redundant_fn(
-            adapter, fid=fid, origin_name=origin_name, final_name=final_name, rel_dir=rel_dir,
-            redundant_root=redundant_root, layout=redundant_layout, task_name=redundant_task_name, dir_cache=cache, retries=retries,
-        )
-        if red_out.status == "redundant":
-            red_out.message = f"洗版安全拦截：样片禁止覆盖或混入正片目录，已移入冗余区：{red_out.dest_path}"
-        return red_out, None, ""
-
-    cf_old = find_cross_format_wash_target(
-        entries, incoming_origin_name=origin_name, final_name=final_name, source_fid=str(fid),
-        target_dir=target_dir, in_place=in_place, allow_hdr_variants_coexist=allow_hdr_variants_coexist,
-        entry_name_fn=entry_name_fn, entry_is_dir_fn=entry_is_dir_fn,
-    )
-    if cf_old is None:
-        return None, None, ""
-    cf_actual = entry_name_fn(cf_old)
-    cf_old_fid = _entry_fid(cf_old)
-    cf_old_dest = norm_join_fn(target_dir, cf_actual)
-    cf_old_size = entry_size_fn(cf_old)
-    cf_label = (lookup_origin_name_fn(cf_old_dest, cf_old_fid) if callable(lookup_origin_name_fn) else None) or cf_actual
-    should_upg, detail = wash_rules_mod.compare_for_upgrade(
-        incoming_name=origin_name, incoming_size=source_size, existing_name=cf_label, existing_size=cf_old_size, rules=wash_rules,
-    )
-    if not should_upg:
-        red_out = move_to_redundant_fn(
-            adapter, fid=fid, origin_name=origin_name, final_name=final_name, rel_dir=rel_dir,
-            redundant_root=redundant_root, layout=redundant_layout, task_name=redundant_task_name, dir_cache=cache, retries=retries,
-        )
-        if red_out.status == "redundant":
-            red_out.message = f"智能洗版保留库内既有版本（{detail}），新文件已移入冗余区：{red_out.dest_path}"
-        return red_out, None, ""
-    return None, {"entry": cf_old, "actual_name": cf_actual, "label_name": cf_label, "old_dest_path": cf_old_dest, "size": cf_old_size}, detail
+    return _pro.call("quality",
+        "prepare_cross_format_upgrade",
+        (None,
+        None,
+        ""),
+        adapter,
+        fid=fid,
+        origin_name=origin_name,
+        final_name=final_name,
+        target_dir=target_dir,
+        in_place=in_place,
+        entries=entries,
+        source_size=source_size,
+        wash_rules=wash_rules,
+        rel_dir=rel_dir,
+        redundant_root=redundant_root,
+        redundant_layout=redundant_layout,
+        redundant_task_name=redundant_task_name,
+        cache=cache,
+        retries=retries,
+        allow_hdr_variants_coexist=allow_hdr_variants_coexist,
+        lookup_origin_name_fn=lookup_origin_name_fn,
+        norm_join_fn=norm_join_fn,
+        entry_name_fn=entry_name_fn,
+        entry_is_dir_fn=entry_is_dir_fn,
+        entry_size_fn=entry_size_fn,
+        move_to_redundant_fn=move_to_redundant_fn)
 
 
 def restore_upgrade_backup_best_effort(
@@ -723,7 +604,7 @@ def restore_upgrade_backup_best_effort(
         rb_name = str(upgraded_old_backup["orig_name"])
         r_ren = call_with_retry_fn(adapter.rename, rb_fid, rb_name, retries=1)
         ren_code = r_ren.get("code") if isinstance(r_ren, dict) else None
-        if ren_code not in (None, 0):
+        if ren_code not in (None, 0, "0"):
             rmsg = (r_ren or {}).get("message") if isinstance(r_ren, dict) else ""
             errs.append(f"旧版改回原名失败（code={ren_code} {rmsg}）")
         else:
@@ -731,7 +612,7 @@ def restore_upgrade_backup_best_effort(
             rb_move_fid = derive_renamed_fid_fn(rb_fid, rb_name, r_data)
             r_mv = call_with_retry_fn(adapter.move_files, [rb_move_fid], upgraded_old_backup["orig_dir_fid"], retries=1)
             mv_code = r_mv.get("code") if isinstance(r_mv, dict) else None
-            if mv_code not in (None, 0):
+            if mv_code not in (None, 0, "0"):
                 mmsg = (r_mv or {}).get("message") if isinstance(r_mv, dict) else ""
                 errs.append(f"旧版移回原目录失败（code={mv_code} {mmsg}）")
     except Exception as rb_upg_exc:

@@ -285,8 +285,6 @@ def _run_preview_ai_fallback_inner(
     truncated_works = max(0, len(all_groups) - safe_max)
     target_groups = all_groups[:safe_max]
 
-    ai_provider.reset_ai_circuit_breaker()
-
     def _eval_one_group(idx: int, grp: Any) -> tuple[int, dict[str, Any]]:
         t0 = time.perf_counter()
         rep = grp.items[0]

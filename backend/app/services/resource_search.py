@@ -6,27 +6,42 @@ import math
 import re
 import threading
 import time
+from concurrent.futures import CancelledError
+from contextlib import nullcontext
 from datetime import datetime
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 from cachetools import TTLCache
 import requests  # noqa: F401  测试与旧代码通过 rs.requests 打桩，保留导入
 from sqlalchemy import or_, select
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, SessionTransactionOrigin
 
 from app.core.errors import bad_request
-from app.db.session import engine
+from app.core.outbound import load_outbound_proxy_config
+from app.services.resource_search_builtin import (
+    clear_tg_web_dead_channels, normalize_builtin_server, probe_builtin_or_feed_provider_health, tg_web_metadata,
+)
+from app.db.session import engine, sqlite_session_holds_write_lock
 from app.extensions.adapters.adapter_factory import AdapterFactory
 from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.models.drive_account import DriveAccount
 from app.models.resource_search_source import ResourceSearchSource
-from app.services.invalid_share_links import list_invalid_shareurls
 from app.services.outbound_probe_coordinator import (
     CircuitOpenError,
+    NeutralProbeError,
     outbound_probe_coordinator,
 )
-from app.services.resource_grouping import group_suggestions
+from app.services.resource_search_dispatch import (
+    DEFAULT_DEEP_SEARCH_DEADLINE_SEC,
+    DEFAULT_SEARCH_DEADLINE_SEC,
+    circuit_skip_result as _circuit_skip,
+    dispatch_provider_search,
+    extract_provider_failure_meta as _extract_provider_failure_meta,
+    is_non_circuit_provider_error as _is_non_circuit_provider_error,
+)
+from app.services.resource_grouping import filter_cached_groups, group_suggestions
+from app.services.drama_link_stability import run_search_providers
 from app.services.resource_share_identity import (
     apply_suggestion_title_filter, dedupe_search_results, sanitize_share_url, score_and_annotate_suggestions,
 )
@@ -51,6 +66,9 @@ from app.services.resource_search_providers import (  # noqa: F401  向后兼容
 )
 
 
+if TYPE_CHECKING:
+    from app.services.subscription_discovery import SearchReport
+
 logger = logging.getLogger(__name__)
 
 # 搜索源 key 列表由插件注册表驱动，新增搜索源只需注册 SearchProvider 插件
@@ -66,6 +84,17 @@ _CIRCUIT_OPEN_SECONDS = 180.0
 _SELF_HOSTED_PROVIDER_KEYS = {"cloudsaver", "pansou", "tg_user"}
 _SELF_HOSTED_CIRCUIT_OPEN_SECONDS = 60.0
 _LAST_HEALTH_SNAPSHOT: dict[str, Any] | None = None
+
+
+class _SearchWaiter(threading.Event):
+    """A local deadline or an upstream disconnect detaches only this caller."""
+
+    def __init__(self, parent):
+        super().__init__()
+        self.parent = parent
+
+    def is_set(self):
+        return super().is_set() or (self.parent is not None and self.parent.is_set())
 
 
 class _SearchProbeFailure(RuntimeError):
@@ -84,36 +113,12 @@ class _SearchProbeFailure(RuntimeError):
         self.retry_after_seconds = retry_after_seconds
 
 
-def _extract_provider_failure_meta(result: ProviderResult) -> tuple[int | None, float | None]:
-    sc = getattr(result, "status_code", None)
-    ra = getattr(result, "retry_after_seconds", None)
-    err_txt = str(result.error or "")
-    err_cls = str(result.error_class or "")
-    if ra is None and (err_cls == "RateLimited" or "429" in err_txt or "FloodWait" in err_txt):
-        m = re.search(r"(\d+)\s*s", err_txt)
-        if m:
-            try:
-                ra = float(m.group(1))
-            except (TypeError, ValueError):
-                ra = 60.0
-        else:
-            ra = 60.0
-    if sc is None and "429" in err_txt:
-        sc = 429
-    return sc, ra
-
-
-def _is_non_circuit_provider_error(result: ProviderResult) -> bool:
-    err_cls = str(result.error_class or "")
-    err_txt = str(result.error or "")
-    if err_cls in {"InvalidConfig", "AuthFailed"}:
-        return True
-    if any(tok in err_txt for tok in ("未配置", "尚未勾选", "未绑定", "站点地址不合法")):
-        return True
-    return False
-
-
 def clear_suggestions_cache() -> None:
+    from app.services.resource_search_health import clear_health_cache
+
+    global _LAST_HEALTH_SNAPSHOT
+    clear_health_cache()
+    _LAST_HEALTH_SNAPSHOT = None
     with _SUGGESTIONS_CACHE_LOCK:
         _SUGGESTIONS_CACHE.clear()
 
@@ -142,7 +147,7 @@ def _dumps(value: dict[str, Any]) -> str:
     return json.dumps(value or {}, ensure_ascii=False)
 
 
-def ensure_default_sources(db: Session) -> dict[str, ResourceSearchSource]:
+def ensure_default_sources(db: Session, *, persist=True) -> dict[str, ResourceSearchSource]:
     try:
         existing = {r.key: r for r in db.execute(select(ResourceSearchSource)).scalars().all()}
     except OperationalError as e:
@@ -150,7 +155,13 @@ def ensure_default_sources(db: Session) -> dict[str, ResourceSearchSource]:
             raise
         ResourceSearchSource.__table__.create(bind=engine, checkfirst=True)
         existing = {r.key: r for r in db.execute(select(ResourceSearchSource)).scalars().all()}
-    changed = False
+    setup_tx = None
+    if persist and db.get_bind().dialect.name == "sqlite":
+        tx = db.get_transaction()
+        if (tx is not None and tx.origin is SessionTransactionOrigin.AUTOBEGIN
+                and not (db.new or db.dirty or db.deleted or db.in_nested_transaction())
+                and not sqlite_session_holds_write_lock(db)):
+            setup_tx = tx
     for provider in iter_providers():
         key = provider.key
         if key in existing:
@@ -163,12 +174,12 @@ def ensure_default_sources(db: Session) -> dict[str, ResourceSearchSource]:
         elif key == "tg_user":
             default_cfg["server"] = "monitored"
         row = ResourceSearchSource(key=key, enabled=bool(provider.default_enabled), config_json=_dumps(default_cfg))
-        db.add(row)
-        db.flush()
+        if persist:
+            db.add(row)
+            db.flush()
+            if setup_tx is not None:
+                db.info["resource_source_setup_tx"] = setup_tx
         existing[key] = row
-        changed = True
-    if changed:
-        db.flush()
     return existing
 
 
@@ -199,7 +210,7 @@ def _source_configured(key: str, cfg: dict[str, Any], db: Session | None = None)
         from app.services.telegram_user_monitor import is_user_monitor_logged_in
 
         return is_user_monitor_logged_in(db)
-    if key == "net":
+    if key in ("net", "tg_web", "mikan"):
         return True
     return bool(server)
 
@@ -222,7 +233,7 @@ def _resolve_source_drive_scopes(provider: SearchProvider, cfg: dict[str, Any]) 
 
 
 def list_sources(db: Session) -> list[dict[str, Any]]:
-    rows = ensure_default_sources(db)
+    rows = ensure_default_sources(db, persist=False)
     out: list[dict[str, Any]] = []
     for provider in iter_providers():
         row = rows[provider.key]
@@ -262,6 +273,8 @@ def list_sources(db: Session) -> list[dict[str, Any]]:
             item["server"] = "https://www.jying.top"
         elif row.key == "re0" and not item.get("server"):
             item["server"] = "https://re0.me"
+        elif row.key == "tg_web":
+            item.update(tg_web_metadata(item.get("server"), load_outbound_proxy_config(db)))
         elif row.key == "tg_user":
             if not item.get("server"):
                 item["server"] = "monitored"
@@ -325,7 +338,9 @@ def update_source(db: Session, key: str, payload: dict[str, Any]) -> ResourceSea
             old_val = str(cfg.get(f) or "").strip()
             cleaned = str(payload[f] or "").strip()
             if f in ("server", "rss_url") and cleaned:
-                if key == "tg_user":
+                if key in ("net", "tg_web", "mikan"):
+                    cleaned = normalize_builtin_server(key, cleaned)
+                elif key == "tg_user":
                     norm_scope = cleaned.lower()
                     if norm_scope not in {"monitored", "all"}:
                         raise bad_request("RESOURCE_SEARCH_SOURCE_INVALID", "tg_user 搜索范围仅支持 monitored（已选监控频道）或 all（全部对话）")
@@ -343,20 +358,43 @@ def update_source(db: Session, key: str, payload: dict[str, Any]) -> ResourceSea
                             validate_outbound_url(fu.replace("{q}", "1080p"))
                         except ValueError as exc:
                             raise bad_request("RESOURCE_SEARCH_SOURCE_INVALID", f"{key} 站点地址不合法：{exc}") from exc
+                    if provider.secret_fields:
+                        old_feeds = [
+                            u.strip()
+                            for u in old_val.replace(",", "\n").replace(";", "\n").splitlines()
+                            if u.strip()
+                        ]
+                        if not old_feeds or any(not any(is_same_origin(nf, of) for of in old_feeds) for nf in feed_urls):
+                            origin_changed = True
                 else:
                     try:
-                        cleaned = validate_outbound_url(
-                            cleaned,
-                            resolve_dns=True if key in ("juying", "re0") else None,
-                        ).rstrip("/")
+                        resolve_dns_val: bool | None = None
+                        if key in ("juying", "re0"):
+                            from app.core.subscription_http import needs_local_dns
+                            from app.services.resource_search_providers import _resolve_re0_proxies, resolve_juying_proxies
+
+                            ob_cfg = load_outbound_proxy_config(db)
+                            proxies = (
+                                resolve_juying_proxies(cleaned, override_cfg=ob_cfg)
+                                if key == "juying"
+                                else _resolve_re0_proxies(cleaned, override_cfg=ob_cfg)
+                            )
+                            resolve_dns_val = needs_local_dns(cleaned, proxies)
+                        cleaned = validate_outbound_url(cleaned, resolve_dns=resolve_dns_val).rstrip("/")
                     except ValueError as exc:
                         raise bad_request("RESOURCE_SEARCH_SOURCE_INVALID", f"{key} 站点地址不合法：{exc}") from exc
-                if old_val and key not in ("magnet_rss", "tg_user") and not is_same_origin(cleaned, old_val):
-                    origin_changed = True
+                if provider.secret_fields and key not in ("magnet_rss", "tg_user"):
+                    if not old_val or not is_same_origin(cleaned, old_val):
+                        origin_changed = True
             if cleaned:
                 cfg[f] = cleaned
             else:
                 cfg.pop(f, None)
+                # Phase 4-3 (D-03): 清空站点地址时同步清空旧密钥，封堵“先清空再改新主机”两步绕过
+                if f in ("server", "rss_url") and provider.secret_fields and key != "tg_user":
+                    for sf in provider.secret_fields:
+                        if sf not in payload or not str(payload.get(sf) or "").strip() or _is_secret_mask(str(payload.get(sf) or "")):
+                            cfg.pop(sf, None)
             if old_val != cleaned:
                 non_secret_changed = True
 
@@ -397,6 +435,8 @@ def update_source(db: Session, key: str, payload: dict[str, Any]) -> ResourceSea
 
     row.config_json = _dumps(cfg)
     db.flush()
+    if key == "tg_web":
+        clear_tg_web_dead_channels()
     clear_suggestions_cache()
     return row
 
@@ -430,43 +470,24 @@ def _normalize_drive_types(values: list[str] | str | None) -> list[str]:
     return out
 
 
+def _active_accounts():
+    return (DriveAccount.enabled.is_(True), or_(
+        DriveAccount.runtime_status == "active", DriveAccount.runtime_status.is_(None),
+        DriveAccount.runtime_status == "",
+    ))
+
+
 def list_available_drive_types(db: Session) -> list[str]:
     """当前可用（enabled 且 runtime_status 非异常）的网盘账号类型集合。"""
-    raw = (
-        db.execute(
-            select(DriveAccount.drive_type).where(
-                DriveAccount.enabled.is_(True),
-                or_(
-                    DriveAccount.runtime_status == "active",
-                    DriveAccount.runtime_status.is_(None),
-                    DriveAccount.runtime_status == "",
-                ),
-            )
-        )
-        .scalars()
-        .all()
-    )
+    raw = db.scalars(select(DriveAccount.drive_type).where(*_active_accounts()))
     return sorted({dt for dt in (_normalize_drive_type(x) for x in raw) if dt})
 
 
 def _list_active_accounts_by_drive_type(db: Session) -> tuple[dict[str, dict[str, Any]], list[dict[str, str]]]:
-    """F-066 / F-067: 读取每个网盘类型按 priority 排序的首选活跃账号 + 支持磁力离线的账号列表。"""
-    rows = (
-        db.execute(
-            select(DriveAccount)
-            .where(
-                DriveAccount.enabled.is_(True),
-                or_(
-                    DriveAccount.runtime_status == "active",
-                    DriveAccount.runtime_status.is_(None),
-                    DriveAccount.runtime_status == "",
-                ),
-            )
-            .order_by(DriveAccount.priority.asc(), DriveAccount.is_default.desc(), DriveAccount.id.asc())
-        )
-        .scalars()
-        .all()
-    )
+    """读取每个网盘的首选活跃账号和支持离线磁力的账号。"""
+    rows = db.scalars(select(DriveAccount).where(*_active_accounts()).order_by(
+        DriveAccount.priority.asc(), DriveAccount.is_default.desc(), DriveAccount.id.asc(),
+    ))
     from app.services.drama_source_reputation import is_sub_player_account
 
     by_type: dict[str, dict[str, Any]] = {}
@@ -491,49 +512,16 @@ def _list_active_accounts_by_drive_type(db: Session) -> tuple[dict[str, dict[str
     return by_type, offline_targets
 
 
-def fetch_task_suggestions(
-    db: Session | None,
-    keyword: str,
-    deep: int,
-    *,
-    filter_invalid: bool = True,
-    drive_type: str | None = None,
-    drive_types: list[str] | str | None = None,
-    sources: list[str] | str | None = None,
-    refresh: bool = False,
-    force: bool = False,
-    tmdb_id: int | None = None,
-    media_type: str | None = None,
-    season: int | None = None,
-    session_factory: Any = None,
-    persist_tokens: bool = True,
-) -> tuple[list[dict[str, Any]], bool, str | None]:
-    """聚合多渠道资源搜索（含 R2-51 缓存与熔断、F-066 同内容优先级聚合、F-067 磁力离线保留；支持 db=None 零连接出网）。"""
-    keyword = str(keyword or "").strip()
-    if len(keyword) < 2:
-        return ([], False, None)
-    deep = deep or 0
-    dt_filter = _normalize_drive_type(drive_type)
-    source_filter = _normalize_source_keys(sources)
-    from contextlib import nullcontext
-    from app.db.session import SessionLocal as _DefaultSL
+def _check_cancel(event):
+    if event is not None and event.is_set():
+        raise CancelledError()
 
-    _open_db = (lambda: nullcontext(db)) if db is not None else (session_factory or _DefaultSL)
-    with _open_db() as _rdb:
-        accounts_by_type, offline_targets = _list_active_accounts_by_drive_type(_rdb)
-        _rrows = ensure_default_sources(_rdb)
-        enabled_map = {p.key: bool(_rrows[p.key].enabled) for p in iter_providers()}
-        configs = {p.key: _loads(_rrows[p.key].config_json or "") for p in iter_providers()}
-        rows = _rrows if db is not None else {}
-    enabled_drive_types = sorted(accounts_by_type.keys())
-    if not enabled_drive_types:
-        return ([], False, "没有可用的网盘账号（enabled=true 且 runtime_status=active），已隐藏不支持的资源")
-    if dt_filter == "magnet":
-        if not offline_targets:
-            return ([], False, "没有支持离线磁力的可用网盘账号（如 115）")
-    elif dt_filter and dt_filter not in enabled_drive_types:
-        return ([], False, f"指定网盘类型没有可用账号：{dt_filter}")
 
+def _resolve_search_drives(
+    dt_filter: str | None, drive_types: list[str] | str | None,
+    enabled_drive_types: list[str], offline_targets: list[dict[str, str]],
+) -> tuple[list[str], set[str]]:
+    """Include magnet searches when the requested drives support offline downloads."""
     requested_types = _normalize_drive_types(drive_types)
     if dt_filter:
         search_drive_types = [dt_filter]
@@ -542,163 +530,68 @@ def fetch_task_suggestions(
         search_drive_types = valid_req or list(enabled_drive_types)
     else:
         search_drive_types = list(enabled_drive_types)
-    allowed_drive_types = set(search_drive_types)
 
     offline_drive_types = {str(t.get("drive_type") or "") for t in offline_targets if t.get("drive_type")}
     effective_target_drives: set[str] = set(search_drive_types)
-    if offline_targets:
-        if dt_filter:
-            if dt_filter == "magnet" or dt_filter in offline_drive_types:
-                effective_target_drives.add("magnet")
-        elif requested_types:
-            if "magnet" in requested_types or bool(set(requested_types) & offline_drive_types):
-                effective_target_drives.add("magnet")
-        else:
-            effective_target_drives.add("magnet")
+    requested = {dt_filter} if dt_filter else set(requested_types)
+    if offline_targets and (not requested or "magnet" in requested or requested & offline_drive_types):
+        effective_target_drives.add("magnet")
+    return search_drive_types, effective_target_drives
 
-    candidate_providers = [
-        p for p in iter_providers() if enabled_map.get(p.key) and (source_filter is None or p.key in source_filter)
-    ]
-    active_providers: list[SearchProvider] = []
-    skipped_by_scope: list[str] = []
-    explicit_skipped_by_scope: list[str] = []
-    force_bypass_scopes = bool(force)
-    for p in candidate_providers:
-        scopes = _resolve_source_drive_scopes(p, configs.get(p.key) or {})
-        if not force_bypass_scopes and scopes and not (set(scopes) & effective_target_drives):
-            label = f"{p.display_name}（仅适用 {'/'.join(scopes)}）"
-            skipped_by_scope.append(label)
-            if source_filter is not None and p.key in source_filter:
-                explicit_skipped_by_scope.append(label)
-            continue
-        active_providers.append(p)
 
-    tmdb_id_val = int(tmdb_id) if (tmdb_id is not None and int(tmdb_id) > 0) else None
-    media_type_val = str(media_type or "").strip().lower() or None
-    season_val = int(season) if (season is not None and int(season) > 0) else None
-    priority_sig = tuple((dt, meta["priority"], meta["name"]) for dt, meta in sorted(accounts_by_type.items()))
-    cache_key = (
-        keyword.lower(), int(deep), tuple(sorted(effective_target_drives)),
-        tuple(p.key for p in active_providers), priority_sig, bool(filter_invalid),
-        force_bypass_scopes, tmdb_id_val, media_type_val, season_val,
-    )
-    if not refresh and int(deep) == 0:
-        with _SUGGESTIONS_CACHE_LOCK:
-            hit = _SUGGESTIONS_CACHE.get(cache_key)
-        if hit is not None:
-            cached_items, cached_msg, cached_hhmm = hit
-            suffix = f"（缓存 {cached_hhmm}）"
-            msg_out = f"{cached_msg} {suffix}".strip() if cached_msg else f"命中缓存 {suffix}"
-            return ([dict(x) for x in cached_items], False, msg_out)
+def _item_drive(item: dict[str, Any]) -> str | None:
+    hint = _normalize_drive_type(str(item.get("drive_type") or item.get("type") or ""))
+    return hint if hint in _KNOWN_DRIVE_TYPES else AdapterRegistry.detect_drive_type(item["shareurl"])
 
-    _log_debug("[suggestions] request", {"keyword": keyword, "deep": deep, "drive_type": dt_filter, "search_drive_types": search_drive_types, "effective_target_drives": sorted(effective_target_drives), "sources": sorted(source_filter) if source_filter else None, "skipped_by_scope": skipped_by_scope})
 
-    def _run_provider(provider: SearchProvider) -> tuple[str, ProviderResult]:
-        from app.core.net_safety import humanize_adapter_error
-
-        req_key = (
-            f"q={keyword.lower()}&d={int(deep)}&dt={dt_filter or ''}"
-            f"&dts={','.join(sorted(effective_target_drives))}&f={int(force_bypass_scopes)}"
-            f"&tid={tmdb_id_val or ''}&mt={media_type_val or ''}&s={season_val or ''}"
-        )
-        result_box: dict[str, ProviderResult] = {}
-
-        def _invoke() -> ProviderResult:
-            call_cfg = dict(configs.get(provider.key) or {})
-            if force_bypass_scopes:
-                call_cfg["drive_scopes"] = []
-            if tmdb_id_val is not None:
-                call_cfg["_tmdb_id"] = tmdb_id_val
-            if media_type_val:
-                call_cfg["_media_type"] = media_type_val
-            res = provider.search(
-                keyword, deep, drive_type=dt_filter, drive_types=sorted(effective_target_drives), config=call_cfg
-            )
-            result_box["res"] = res
-            if res.error and not _is_non_circuit_provider_error(res):
-                sc, ra = _extract_provider_failure_meta(res)
-                raise _SearchProbeFailure(res, status_code=sc, retry_after_seconds=ra)
-            return res
-
-        try:
-            res = outbound_probe_coordinator.execute(
-                domain="search_provider",
-                source_key=provider.key,
-                request_key=req_key,
-                single_flight=True,
-                failure_threshold=_CIRCUIT_FAIL_THRESHOLD,
-                force_half_open=bool(force),
-                fn=_invoke,
-            )
-            return (provider.key, res)
-        except CircuitOpenError as ce:
-            remain_sec = max(1.0, ce.remaining_seconds)
-            if remain_sec < 60.0:
-                msg = f"连续失败已熔断跳过（约 {int(round(remain_sec))} 秒后重试）"
-            else:
-                remain_min = max(1, int(remain_sec / 60) + 1)
-                msg = f"连续失败已熔断跳过（约 {remain_min} 分钟后重试）"
-            return (provider.key, ProviderResult(error=msg, error_class="CircuitOpen"))
-        except _SearchProbeFailure as pf:
-            return (provider.key, result_box.get("res") or pf.result)
-        except Exception as exc:
-            return (provider.key, ProviderResult(error=humanize_adapter_error(exc)))
-
+def _collect_provider_results(
+    outcomes: list[tuple[int, tuple[str, ProviderResult] | None, Exception | None]],
+    keyword: str,
+    source_report: SearchReport | None,
+) -> tuple[list[dict[str, Any]], dict[str, str], list[str]]:
     search_results: list[dict[str, Any]] = []
     new_tokens: dict[str, str] = {}
     provider_errors_by_source: dict[str, str] = {}
-    if active_providers:
-        outcomes = outbound_probe_coordinator.map_bounded(
-            domain="search_provider",
-            tasks=[(p.key, lambda prov=p: _run_provider(prov)) for p in active_providers],
-            wrap_execute=False,
-        )
-        for _idx, val, fut_exc in outcomes:
-            if fut_exc is not None or val is None:
-                logger.debug("资源搜索并发任务异常跳过: %s", fut_exc)
+    for _idx, val, fut_exc in outcomes:
+        if fut_exc is not None or val is None:
+            if source_report is not None:
+                source_report.failed = True
+            logger.debug("资源搜索并发任务异常跳过: %s", fut_exc)
+            continue
+        key, result = val
+        provider = get_provider(key)
+        if source_report is not None:
+            source_report.observe(result)
+        if result.error:
+            label = provider.display_name if provider else key
+            # R2-62: 同一来源合并归并，仅保留干净人话短句；技术细节仅打 debug/warning 日志
+            clean_err = str(result.error).strip()
+            entry_err = clean_err if clean_err.startswith(label) else f"{label} 失败（{clean_err}）"
+            provider_errors_by_source.setdefault(label, entry_err)
+            logger.warning("资源搜索源异常 source=%s keyword=%s error_class=%s err=%s", key, keyword, result.error_class or "", clean_err)
+            if result.detail_debug:
+                logger.debug("资源搜索源调试详情 source=%s %s", key, result.detail_debug)
+        if result.new_token:
+            new_tokens[key] = str(result.new_token)
+        for item in result.items:
+            if not isinstance(item, dict):
                 continue
-            key, result = val
-            provider = get_provider(key)
-            if result.error:
-                label = provider.display_name if provider else key
-                # R2-62: 同一来源合并归并，仅保留干净人话短句；技术细节仅打 debug/warning 日志
-                clean_err = str(result.error).strip()
-                if clean_err.startswith(label):
-                    entry_err = clean_err
-                else:
-                    entry_err = f"{label} 失败（{clean_err}）"
-                provider_errors_by_source.setdefault(label, entry_err)
-                logger.warning("资源搜索源异常 source=%s keyword=%s error_class=%s err=%s", key, keyword, result.error_class or "", clean_err)
-                if result.detail_debug:
-                    logger.debug("资源搜索源调试详情 source=%s %s", key, result.detail_debug)
-            if result.new_token:
-                new_tokens[key] = str(result.new_token)
-            for item in result.items:
-                if not isinstance(item, dict):
-                    continue
-                if item.get("shareurl"):
-                    item["shareurl"] = sanitize_share_url(item.get("shareurl"))
-                item.setdefault("source", provider.display_name if provider else key)
-                item["source_key"] = key
-                search_results.append(item)
+            item = dict(item)
+            if item.get("shareurl"):
+                item["shareurl"] = sanitize_share_url(item.get("shareurl"))
+            item.setdefault("source", provider.display_name if provider else key)
+            item["source_key"] = key
+            search_results.append(item)
 
     provider_errors = list(provider_errors_by_source.values())
     results = dedupe_search_results(search_results)
+    return results, new_tokens, provider_errors
 
-    token_updated = False
-    if persist_tokens and new_tokens:
-        with _open_db() as _wdb:
-            _wrows = rows if db is not None else ensure_default_sources(_wdb)
-            for key, token in new_tokens.items():
-                cfg = configs.get(key) or {}
-                cfg["token"] = token
-                _wrows[key].config_json = _dumps(cfg)
-            if db is not None:
-                _wdb.flush()
-            else:
-                _wdb.commit()
-            token_updated = True
 
+def _filter_suggestions_by_drive(
+    results: list[dict[str, Any]], *, enabled_drive_types: list[str], allowed_drive_types: set[str],
+    offline_targets: list[dict[str, str]], effective_target_drives: set[str],
+) -> tuple[list[dict[str, Any]], int, int]:
     filtered: list[dict[str, Any]] = []
     removed_by_accounts = 0
     removed_by_drive_type = 0
@@ -707,9 +600,7 @@ def fetch_task_suggestions(
         if not url:
             continue
         # R2-61: 优先复用上游已归一化 type（如 baidupan → baidu）做预过滤，再回退 URL 识别
-        raw_hint = item.get("drive_type") or item.get("type")
-        hint_dt = _normalize_drive_type(str(raw_hint)) if raw_hint else None
-        dt = hint_dt if (hint_dt and hint_dt in _KNOWN_DRIVE_TYPES) else AdapterRegistry.detect_drive_type(url)
+        dt = _item_drive(item)
         # F-067: 存在支持离线的活跃账号且本次搜索包含离线磁力能力时，保留磁力链接并标注 requires_offline + offline_targets
         if dt == "magnet" and offline_targets and "magnet" in effective_target_drives:
             item["drive_type"] = "magnet"
@@ -728,14 +619,219 @@ def fetch_task_suggestions(
         item["taskname"] = name
         item["drive_type"] = str(dt)
         filtered.append(item)
+    return filtered, removed_by_accounts, removed_by_drive_type
+
+
+def fetch_task_suggestions(
+    db: Session | None,
+    keyword: str,
+    deep: int,
+    *,
+    filter_invalid: bool = True,
+    drive_type: str | None = None,
+    drive_types: list[str] | str | None = None,
+    sources: list[str] | str | None = None,
+    refresh: bool = False,
+    force: bool = False,
+    tmdb_id: int | None = None,
+    media_type: str | None = None,
+    season: int | None = None,
+    session_factory: Any = None,
+    persist_tokens: bool = True,
+    cancel_event: threading.Event | None = None,
+    deadline_sec: float | None = None,
+    timeout_sec: float | None = None,
+    source_report: SearchReport | None = None,
+) -> tuple[list[dict[str, Any]], bool, str | None]:
+    """聚合多渠道资源搜索（含 R2-51 缓存与熔断、F-066 同内容优先级聚合、F-067 磁力离线保留；支持 db=None 零连接出网）。"""
+    budgets = [float(x) for x in (deadline_sec, timeout_sec) if x is not None]
+    default_budget = DEFAULT_DEEP_SEARCH_DEADLINE_SEC if (deep or 0) > 0 else DEFAULT_SEARCH_DEADLINE_SEC
+    eff_budget = max(0.0, min(budgets)) if budgets else default_budget
+    search_start = time.monotonic()
+    deadline = search_start + eff_budget
+    keyword = str(keyword or "").strip()
+    if len(keyword) < 2:
+        return ([], False, None)
+    deep = deep or 0
+    dt_filter = _normalize_drive_type(drive_type)
+    source_filter = _normalize_source_keys(sources)
+    from app.db.session import SessionLocal as _DefaultSL
+    from app.services.organize_records_query import DRIVE_TYPE_LABELS
+
+    labels = {**DRIVE_TYPE_LABELS, "openlist": "OpenList 边缘网盘", "magnet": "磁力链接", "123": "123云盘"}
+    # A worker factory always owns its collectors, including late token writes.
+    if session_factory is not None:
+        db = None
+    _open_db = (lambda: nullcontext(db)) if db is not None else (session_factory or _DefaultSL)
+    with _open_db() as _rdb, _rdb.no_autoflush:
+        outbound_cfg = load_outbound_proxy_config(_rdb)
+        accounts_by_type, offline_targets = _list_active_accounts_by_drive_type(_rdb)
+        _rrows = ensure_default_sources(_rdb, persist=False)
+        enabled_map = {p.key: bool(_rrows[p.key].enabled) for p in iter_providers()}
+        configs = {p.key: _loads(_rrows[p.key].config_json or "") for p in iter_providers()}
+    enabled_drive_types = sorted(accounts_by_type.keys())
+    if not enabled_drive_types:
+        if source_report is not None:
+            source_report.account_unavailable = True
+        return ([], False, "没有可用的网盘账号，请先启用账号并检查登录状态")
+    if dt_filter == "magnet":
+        if not offline_targets:
+            if source_report is not None:
+                source_report.account_unavailable = True
+            return ([], False, "没有支持离线磁力的可用网盘账号（如 115）")
+    elif dt_filter and dt_filter not in enabled_drive_types:
+        if source_report is not None:
+            source_report.account_unavailable = True
+        return ([], False, f"指定网盘类型没有可用账号：{labels.get(dt_filter, '所选网盘')}")
+
+    search_drive_types, effective_target_drives = _resolve_search_drives(
+        dt_filter, drive_types, enabled_drive_types, offline_targets,
+    )
+    allowed_drive_types = set(search_drive_types)
+
+    candidate_providers = [
+        p for p in iter_providers() if enabled_map.get(p.key) and (source_filter is None or p.key in source_filter)
+    ]
+    active_providers: list[SearchProvider] = []
+    skipped_by_scope: list[str] = []
+    explicit_skipped_by_scope: list[str] = []
+    force_bypass_scopes = bool(force)
+    for p in candidate_providers:
+        scopes = _resolve_source_drive_scopes(p, configs.get(p.key) or {})
+        if not force_bypass_scopes and scopes and not (set(scopes) & effective_target_drives):
+            label = f"{p.display_name}（仅适用 {'、'.join(labels.get(d, '其他网盘') for d in scopes)}）"
+            skipped_by_scope.append(label)
+            if source_filter is not None and p.key in source_filter:
+                explicit_skipped_by_scope.append(label)
+            continue
+        active_providers.append(p)
+
+    tmdb_id_val = int(tmdb_id) if (tmdb_id is not None and int(tmdb_id) > 0) else None
+    media_type_val = str(media_type or "").strip().lower() or None
+    season_val = int(season) if (season is not None and int(season) > 0) else None
+    priority_sig = tuple((dt, meta["priority"], meta["name"]) for dt, meta in sorted(accounts_by_type.items()))
+    cache_key = (
+        keyword.lower(), int(deep), tuple(sorted(effective_target_drives)),
+        tuple(p.key for p in active_providers), priority_sig, bool(filter_invalid),
+        force_bypass_scopes, tmdb_id_val, media_type_val, season_val,
+    )
+    if source_report is not None:
+        source_report.active_count = len(active_providers)
+        source_report.scope_skipped = bool(skipped_by_scope and not active_providers)
+    if not refresh and int(deep) == 0:
+        with _SUGGESTIONS_CACHE_LOCK:
+            hit = _SUGGESTIONS_CACHE.get(cache_key)
+        if hit is not None:
+            if source_report is not None:
+                source_report.succeeded_count = len(active_providers)
+            cached_items, cached_msg, cached_hhmm = hit
+            suffix = f"（缓存 {cached_hhmm}）"
+            msg_out = f"{cached_msg} {suffix}".strip() if cached_msg else f"命中缓存 {suffix}"
+            if filter_invalid:
+                with _open_db() as cache_db:
+                    return filter_cached_groups(cache_db, cached_items), False, msg_out
+            return ([dict(x) for x in cached_items], False, msg_out)
+
+    _log_debug("[suggestions] request", {"keyword": keyword, "deep": deep, "drive_type": dt_filter, "search_drive_types": search_drive_types, "effective_target_drives": sorted(effective_target_drives), "sources": sorted(source_filter) if source_filter else None, "skipped_by_scope": skipped_by_scope})
+
+    started = {}
+    # Detach this caller's waiters on early return. Other callers of the same
+    # single-flight search retain their original deadline and cancellation.
+    interactive = deep == 0 and len(active_providers) > 1 and source_report is None
+    local_stop = _SearchWaiter(cancel_event) if interactive else None
+
+    def _usable_items(items):
+        # Do not shorten a search for duplicates, unavailable drives or
+        # unrelated titles. Annotate copies, as another caller may share them.
+        candidates = []
+        for item in items:
+            if not isinstance(item, dict) or not item.get("shareurl"):
+                continue
+            url = sanitize_share_url(item["shareurl"])
+            if url and _item_drive(item) in effective_target_drives:
+                candidates.append(dict(item, shareurl=url))
+        candidates = dedupe_search_results(candidates)
+        if len(candidates) < 10:
+            return []
+        for item in candidates:
+            item["taskname"] = item.get("taskname") or item.get("content", "")
+        return apply_suggestion_title_filter(
+            candidates, open_db=_open_db, keyword=keyword, tmdb_id=tmdb_id_val,
+            media_type=media_type_val, message=None,
+        )[0]
+
+    def _run_provider(provider: SearchProvider) -> tuple[str, ProviderResult]:
+        return dispatch_provider_search(
+            provider,
+            keyword=keyword,
+            deep=deep,
+            dt_filter=dt_filter,
+            effective_target_drives=effective_target_drives,
+            force_bypass_scopes=force_bypass_scopes,
+            force=force,
+            tmdb_id_val=tmdb_id_val,
+            media_type_val=media_type_val,
+            season_val=season_val,
+            cfg=configs[provider.key],
+            outbound_cfg=outbound_cfg,
+            deadline=deadline,
+            default_budget=default_budget,
+            eff_budget=eff_budget,
+            cancel_event=local_stop or cancel_event,
+            started=started,
+            circuit_fail_threshold=_CIRCUIT_FAIL_THRESHOLD,
+            probe_failure_cls=_SearchProbeFailure,
+        )
+
+    outcomes = []
+    invalid = set()
+    partial = metrics_changed = False
+    if source_report is not None and not active_providers:
+        return [], False, "搜索源异常：没有启用的可用渠道"
+    if active_providers:
+        # Release flushed source setup writes without committing unrelated caller work.
+        if db is not None and sqlite_session_holds_write_lock(db):
+            tx = db.get_transaction()
+            if (tx is db.info.get("resource_source_setup_tx") and not db.in_nested_transaction()
+                    and not (db.new or db.dirty or db.deleted or tx._deleted)
+                    and all(state.class_ is ResourceSearchSource for state in (*tx._new, *tx._dirty))):
+                db.commit()
+        outcomes, partial, metrics_changed, invalid = run_search_providers(
+            _open_db, active_providers, _run_provider, started, deadline, own_session=db is None,
+            persist=persist_tokens, cancel_event=cancel_event, deep=deep, interactive=interactive,
+            search_start=search_start, usable=_usable_items,
+            local_stop=local_stop,
+        )
+
+    results, new_tokens, provider_errors = _collect_provider_results(outcomes, keyword, source_report)
+
+    token_updated = False
+    if persist_tokens and new_tokens and time.monotonic() < deadline and not (cancel_event and cancel_event.is_set()):
+        with _open_db() as _wdb:
+            _wrows = ensure_default_sources(_wdb)
+            for key, token in new_tokens.items():
+                cfg = configs.get(key) or {}
+                cfg["token"] = token
+                _wrows[key].config_json = _dumps(cfg)
+            if db is not None:
+                _wdb.flush()
+            else:
+                _wdb.commit()
+            token_updated = True
+
+    filtered, removed_by_accounts, removed_by_drive_type = _filter_suggestions_by_drive(
+        results, enabled_drive_types=enabled_drive_types, allowed_drive_types=allowed_drive_types,
+        offline_targets=offline_targets, effective_target_drives=effective_target_drives,
+    )
 
     message = None
     msg_parts: list[str] = []
     if source_filter:
-        msg_parts.append(f"已限定搜索渠道：{', '.join(sorted(source_filter))}")
+        names = [p.display_name for p in iter_providers() if p.key in source_filter]
+        if names:
+            msg_parts.append(f"已限定搜索渠道：{'、'.join(names)}")
     if dt_filter:
-        from app.services.organize_records_query import DRIVE_TYPE_LABELS
-        dt_label = DRIVE_TYPE_LABELS.get(str(dt_filter).strip().lower(), str(dt_filter))
+        dt_label = labels.get(dt_filter, "所选网盘")
         msg_parts.append(f"已限定网盘类型：{dt_label}")
     if explicit_skipped_by_scope:
         msg_parts.append(
@@ -750,19 +846,17 @@ def fetch_task_suggestions(
         msg_parts.append(f"已按网盘类型过滤 {removed_by_drive_type} 条")
     # R2-37 / R2-62: 将去重收敛后的搜索源异常摘要暴露给前端（控长 <= 180 字）
     if provider_errors:
-        err_summary = "；".join(provider_errors)
+        err_summary = "；".join(sorted(provider_errors, key=lambda s: "出站代理" not in s))
         if len(err_summary) > 160:
             err_summary = err_summary[:157].rstrip() + "..."
         msg_parts.append("搜索源异常：" + err_summary)
     if msg_parts:
         message = "; ".join(msg_parts)
 
-    if filter_invalid and filtered:
-        share_urls = [str(x.get("shareurl") or "").strip() for x in filtered]
-        with _open_db() as _idb:
-            invalid = list_invalid_shareurls(_idb, shareurls=share_urls)
+    if filter_invalid and invalid:
+        invalid.intersection_update(x["shareurl"] for x in filtered)
         if invalid:
-            filtered = [x for x in filtered if str(x.get("shareurl") or "").strip() not in invalid]
+            filtered = [x for x in filtered if x["shareurl"] not in invalid]
             extra = f"已过滤失效链接：{len(invalid)}"
             message = f"{message}; {extra}" if message else extra
 
@@ -772,12 +866,18 @@ def fetch_task_suggestions(
     score_and_annotate_suggestions(filtered, target_season=season_val)
     grouped = group_suggestions(filtered, accounts_by_type, offline_targets=offline_targets)
 
-    if not provider_errors or grouped:
+    if partial:
+        if source_report is not None:
+            source_report.timed_out = True
+        early = any(isinstance(exc, NeutralProbeError) for _, _, exc in outcomes)
+        hint = "部分渠道仍在搜索，先显示已有结果" if early else "部分搜索源超时"
+        message = f"{message}；{hint}" if message else hint
+    elif not provider_errors and not (cancel_event and cancel_event.is_set()):
         hhmm = datetime.now().strftime("%H:%M")
         with _SUGGESTIONS_CACHE_LOCK:
             _SUGGESTIONS_CACHE[cache_key] = ([dict(x) for x in grouped], message, hhmm)
 
-    return (grouped, token_updated, message)
+    return (grouped, token_updated or (metrics_changed and db is not None), message)
 
 
 def _attach_circuit_fields(entry: dict[str, Any], source_key: str) -> None:
@@ -800,321 +900,20 @@ def _probe_retry_after(resp: Any) -> float:
     return 60.0
 
 
-def probe_resource_search_health(db: Session, *, force: bool = False) -> dict[str, Any]:
-    """R2-37 / P2: 逐源探活资源搜索渠道，默认观察真实熔断冷却并 <5ms 快速跳过，传 force=True 触发半开恢复试探。"""
-    import base64 as _b64
-    import time as _t
-    from app.core.net_safety import validate_outbound_url
+def probe_resource_search_health(db: Session | None, *, force: bool = False, cancel_event=None) -> dict[str, Any]:
+    """R2-37 / P2 / US-P1-07: 有界并发逐源探活（默认快速跳过冷却源，传 force=True 触发半开恢复试探，严禁伪绿与洗白熔断）。"""
+    from app.services.resource_search_health import probe_resource_search_health_impl
 
-    rows = ensure_default_sources(db)
-    items: list[dict[str, Any]] = []
-    for provider in iter_providers():
-        row = rows[provider.key]
-        cfg = _loads(row.config_json or "")
-        enabled = bool(row.enabled)
-        entry: dict[str, Any] = {
-            "key": provider.key,
-            "display_name": provider.display_name,
-            "enabled": enabled,
-            "configured": True,
-            "ok": False,
-            "latency_ms": None,
-            "error": None,
-        }
-        if not enabled:
-            entry["error"] = "已停用"
-            _attach_circuit_fields(entry, provider.key)
-            items.append(entry)
-            continue
-
-        # 缺失配置项在进入熔断/探测前先行快速返回
-        if provider.key in ("cloudsaver", "pansou") and not str(cfg.get("server") or "").strip().rstrip("/"):
-            entry["configured"] = False
-            entry["error"] = "未配置服务地址"
-            _attach_circuit_fields(entry, provider.key)
-            items.append(entry)
-            continue
-        if provider.key == "juying" and not str(cfg.get("token") or "").strip():
-            entry["configured"] = False
-            entry["error"] = "未配置聚影 API Key"
-            _attach_circuit_fields(entry, provider.key)
-            items.append(entry)
-            continue
-        if provider.key == "re0" and not str(cfg.get("token") or "").strip():
-            entry["configured"] = False
-            entry["error"] = "未配置 RE0 Cookie 或 API Key"
-            _attach_circuit_fields(entry, provider.key)
-            items.append(entry)
-            continue
-        if provider.key == "torznab" and not str(cfg.get("server") or "").strip().rstrip("/"):
-            entry["configured"] = False
-            entry["error"] = "未配置 Torznab 服务地址"
-            _attach_circuit_fields(entry, provider.key)
-            items.append(entry)
-            continue
-        if provider.key == "magnet_rss":
-            raw_feeds = str(cfg.get("server") or "").strip()
-            first_url = next(
-                (u.strip() for u in raw_feeds.replace(",", "\n").splitlines() if u.strip().lower().startswith(("http://", "https://"))),
-                "",
-            )
-            if not first_url:
-                entry["configured"] = False
-                entry["error"] = "未配置磁力 RSS 地址"
-                _attach_circuit_fields(entry, provider.key)
-                items.append(entry)
-                continue
-
-        def _probe_one() -> None:
-            if provider.key == "cloudsaver":
-                server = str(cfg.get("server") or "").strip().rstrip("/")
-                from app.core.net_safety import safe_http_request_bounded
-
-                resp, _ = safe_http_request_bounded(requests, "GET", f"{server}/api/health", max_bytes=10 * 1024 * 1024, max_redirects=0, timeout=5)
-                if resp.status_code == 429:
-                    raise _SearchProbeFailure(
-                        ProviderResult(error="CloudSaver 触发频率限制（HTTP 429）", error_class="RateLimited"),
-                        status_code=429,
-                        retry_after_seconds=_probe_retry_after(resp),
-                    )
-                if resp.status_code >= 500:
-                    resp.raise_for_status()
-                entry["ok"] = True
-            elif provider.key == "pansou":
-                server = str(cfg.get("server") or "").strip().rstrip("/")
-                from app.core.net_safety import safe_http_request_bounded
-
-                resp, _ = safe_http_request_bounded(requests, "GET", f"{server}/", max_bytes=10 * 1024 * 1024, max_redirects=0, timeout=5)
-                if resp.status_code == 429:
-                    raise _SearchProbeFailure(
-                        ProviderResult(error="PanSou 触发频率限制（HTTP 429）", error_class="RateLimited"),
-                        status_code=429,
-                        retry_after_seconds=_probe_retry_after(resp),
-                    )
-                if resp.status_code >= 500:
-                    resp.raise_for_status()
-                entry["ok"] = True
-            elif provider.key == "juying":
-                server = str(cfg.get("server") or "https://www.jying.top").strip().rstrip("/") or "https://www.jying.top"
-                token = str(cfg.get("token") or "").strip()
-                app_id = str(cfg.get("username") or "").strip()
-                validate_outbound_url(server, resolve_dns=True)
-                hdrs = (
-                    {"X-App-Id": app_id, "X-App-Key": token}
-                    if app_id
-                    else {"X-API-Key": token}
-                )
-                probe_url = f"{server}/api/dev/movies/" if app_id else f"{server}/api/read/v1/movies/"
-                from app.services.resource_search_providers import resolve_juying_proxies
-
-                resp = requests.get(
-                    probe_url,
-                    params={"q": "沙丘", "page_size": 1},
-                    headers=hdrs,
-                    proxies=resolve_juying_proxies(server),
-                    timeout=6,
-                    allow_redirects=False,
-                )
-                if resp.status_code in (401, 403):
-                    entry["ok"] = False
-                    entry["error"] = "聚影 API Key 无效或已撤销"
-                elif resp.status_code == 429:
-                    raise _SearchProbeFailure(
-                        ProviderResult(error="聚影触发频率限制（HTTP 429）", error_class="RateLimited"),
-                        status_code=429,
-                        retry_after_seconds=_probe_retry_after(resp),
-                    )
-                elif resp.status_code >= 500:
-                    resp.raise_for_status()
-                else:
-                    entry["ok"] = True
-                    entry["message"] = "连接正常"
-            elif provider.key == "re0":
-                from app.services.resource_search_providers import (
-                    _resolve_re0_proxies,
-                    is_cloudflare_challenge_response,
-                    looks_like_cookie_header,
-                )
-
-                server = str(cfg.get("server") or "https://re0.me").strip().rstrip("/") or "https://re0.me"
-                token = str(cfg.get("token") or "").strip()
-                validate_outbound_url(server, resolve_dns=True)
-                proxies = _resolve_re0_proxies(server)
-                hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-                if looks_like_cookie_header(token):
-                    hdrs["Cookie"] = token
-                    resp = requests.get(f"{server}/search?tab=media&query=test&page=1", headers=hdrs, proxies=proxies, timeout=8, allow_redirects=False)
-                else:
-                    hdrs["X-API-Key"] = token
-                    hdrs["Authorization"] = f"Bearer {token}"
-                    resp = requests.get(f"{server}/api/open/ping", headers=hdrs, proxies=proxies, timeout=8, allow_redirects=False)
-                if is_cloudflare_challenge_response(resp):
-                    entry["ok"] = False
-                    entry["error"] = "触发 Cloudflare 安全验证或地区 IP 限制，请配置代理并更新 Cookie"
-                elif resp.status_code in (401, 403):
-                    entry["ok"] = False
-                    entry["error"] = "RE0 凭据无效或已过期"
-                elif resp.status_code == 429:
-                    raise _SearchProbeFailure(
-                        ProviderResult(error="RE0 触发频率限制（HTTP 429）", error_class="RateLimited"),
-                        status_code=429,
-                        retry_after_seconds=_probe_retry_after(resp),
-                    )
-                elif resp.status_code >= 500:
-                    resp.raise_for_status()
-                else:
-                    entry["ok"] = True
-                    entry["message"] = "连接正常"
-            elif provider.key == "torznab":
-                server = str(cfg.get("server") or "").strip().rstrip("/")
-                from app.core.net_safety import safe_http_request_bounded
-
-                params = {"t": "caps"}
-                if str(cfg.get("token") or "").strip():
-                    params["apikey"] = str(cfg.get("token") or "").strip()
-                resp, _ = safe_http_request_bounded(requests, "GET", server, max_bytes=10 * 1024 * 1024, max_redirects=0, params=params, timeout=6)
-                if resp.status_code == 429:
-                    raise _SearchProbeFailure(
-                        ProviderResult(error="Torznab 触发频率限制（HTTP 429）", error_class="RateLimited"),
-                        status_code=429,
-                        retry_after_seconds=_probe_retry_after(resp),
-                    )
-                if resp.status_code >= 500:
-                    resp.raise_for_status()
-                entry["ok"] = True
-                entry["message"] = "连接正常"
-            elif provider.key == "magnet_rss":
-                raw_feeds = str(cfg.get("server") or "").strip()
-                first_url = next(
-                    (u.strip() for u in raw_feeds.replace(",", "\n").splitlines() if u.strip().lower().startswith(("http://", "https://"))),
-                    "",
-                )
-                from app.core.net_safety import safe_http_request_bounded
-
-                test_url = first_url.replace("{q}", "1080p")
-                resp, _ = safe_http_request_bounded(requests, "GET", test_url, max_bytes=10 * 1024 * 1024, max_redirects=0, timeout=6)
-                if resp.status_code == 429:
-                    raise _SearchProbeFailure(
-                        ProviderResult(error="磁力 RSS 触发频率限制（HTTP 429）", error_class="RateLimited"),
-                        status_code=429,
-                        retry_after_seconds=_probe_retry_after(resp),
-                    )
-                if resp.status_code >= 500:
-                    resp.raise_for_status()
-                entry["ok"] = True
-                entry["message"] = "连接正常"
-            elif provider.key == "tg_user":
-                from app.services.telegram_user_monitor import probe_user_monitor_connectivity
-
-                scope_mode = str(cfg.get("server") or "monitored").strip().lower()
-                probe_res = probe_user_monitor_connectivity(db, scope=scope_mode, force=bool(force))
-                entry["configured"] = bool(probe_res.get("configured", True))
-                entry["ok"] = bool(probe_res.get("ok"))
-                entry["mode"] = probe_res.get("mode")
-                entry["monitored_count"] = int(probe_res.get("monitored_count") or 0)
-                if entry["ok"]:
-                    entry["message"] = str(probe_res.get("message") or "已就绪")
-                else:
-                    mode_val = str(probe_res.get("mode") or "")
-                    err_val = str(probe_res.get("error") or "Telegram 个人号检索不可用")
-                    if mode_val == "flood_wait":
-                        raise _SearchProbeFailure(
-                            ProviderResult(error=err_val, error_class="RateLimited"),
-                            retry_after_seconds=float(probe_res.get("flood_wait_seconds") or 60.0),
-                        )
-                    if mode_val == "connect_error":
-                        raise _SearchProbeFailure(
-                            ProviderResult(error=err_val, error_class="TelegramConnectError"),
-                        )
-                    entry["error"] = err_val
-            else:
-                # R2-41 / R2-61 / R2-62: 内置聚合兼容裸数组及常见包装列表，校验真实 JSON 结构，不把响应体泄露进 UI
-                from app.core.net_safety import safe_http_request_bounded
-
-                server = str(cfg.get("server") or "").strip().rstrip("/") or _b64.b64decode("aHR0cHM6Ly9wYW5zZWFyY2guMTIzY2YudG9w").decode()
-                resp, raw_body = safe_http_request_bounded(
-                    requests,
-                    "GET",
-                    f"{server}/task_suggestions",
-                    max_bytes=10 * 1024 * 1024,
-                    max_redirects=0,
-                    params={"q": "沙丘", "d": "0"},
-                    timeout=5,
-                )
-                if resp.status_code == 429:
-                    raise _SearchProbeFailure(
-                        ProviderResult(error=f"{provider.display_name}触发频率限制（HTTP 429）", error_class="RateLimited"),
-                        status_code=429,
-                        retry_after_seconds=_probe_retry_after(resp),
-                    )
-                resp.raise_for_status()
-                body_text = raw_body.decode("utf-8", errors="replace")
-                try:
-                    body = json.loads(body_text) if body_text else resp.json()
-                except Exception as exc:
-                    err_msg, err_cls, _dbg = _sanitize_provider_error(
-                        provider.display_name,
-                        f"{provider.display_name}响应格式异常（非 JSON）",
-                        key=provider.key,
-                        raw_snippet=body_text[:300] or str(exc),
-                        error_class="InvalidJsonResponse",
-                    )
-                    raise _SearchProbeFailure(ProviderResult(error=err_msg, error_class=err_cls)) from exc
-                parsed_items = extract_net_search_items(body)
-                if parsed_items is None:
-                    err_msg, err_cls, _dbg = _sanitize_provider_error(
-                        provider.display_name,
-                        f"{provider.display_name}响应格式异常",
-                        key=provider.key,
-                        raw_snippet=body_text[:300] or type(body).__name__,
-                        error_class="InvalidResponseSchema",
-                    )
-                    raise _SearchProbeFailure(ProviderResult(error=err_msg, error_class=err_cls))
-                entry["ok"] = True
-                entry["item_count"] = len(parsed_items)
-                entry["message"] = f"连接正常（{len(parsed_items)} 条）"
-
-        started = _t.monotonic()
-        try:
-            outbound_probe_coordinator.execute(
-                domain="search_provider",
-                source_key=provider.key,
-                request_key=f"health:{provider.key}",
-                single_flight=False,
-                failure_threshold=_CIRCUIT_FAIL_THRESHOLD,
-                force_half_open=bool(force),
-                fn=_probe_one,
-            )
-        except CircuitOpenError as ce:
-            rem_s = max(1, int(math.ceil(ce.remaining_seconds)))
-            entry["ok"] = False
-            entry["error"] = f"熔断冷却中 · 剩余 {rem_s}s"
-            entry["message"] = f"熔断冷却中 · 剩余 {rem_s}s"
-            entry["error_class"] = "CircuitOpen"
-        except _SearchProbeFailure as pf:
-            entry["ok"] = False
-            entry["error"] = pf.result.error
-            if pf.result.error_class:
-                entry["error_class"] = pf.result.error_class
-        except Exception as exc:
-            entry["ok"] = False
-            err_msg, err_cls, _dbg = _sanitize_provider_error(provider.display_name, exc, key=provider.key)
-            entry["error"] = err_msg
-            entry["error_class"] = err_cls
-        entry["latency_ms"] = int((_t.monotonic() - started) * 1000)
-        entry.setdefault("message", entry.get("error") or ("连接正常" if entry["ok"] else "不可用"))
-        _attach_circuit_fields(entry, provider.key)
-        items.append(entry)
-    for it in items:
-        it.setdefault("message", it.get("error") or ("连接正常" if it.get("ok") else "未启用"))
     global _LAST_HEALTH_SNAPSHOT
-    snapshot = {
-        "sources": items,
-        "items": items,
-        "enabled_count": sum(1 for x in items if x.get("enabled")),
-        "healthy_count": sum(1 for x in items if x.get("enabled") and x.get("ok")),
-        "outbound_probes": outbound_probe_coordinator.stats(),
-    }
+    snapshot = probe_resource_search_health_impl(
+        db,
+        force=force,
+        cancel_event=cancel_event,
+        ensure_default_sources_fn=lambda session: ensure_default_sources(session, persist=False),
+        loads_fn=_loads,
+        circuit_fail_threshold=_CIRCUIT_FAIL_THRESHOLD,
+        probe_failure_cls=_SearchProbeFailure,
+    )
     _LAST_HEALTH_SNAPSHOT = snapshot
     return snapshot
 
@@ -1124,6 +923,7 @@ def test_tg_user_search_for_api(
     keyword: str,
     limit: int = 15,
     scope: str | None = None,
+    cancel_event=None,
 ) -> dict[str, Any]:
     """v2.50.0 (UX-08): 供设置页测试 TG 个人号频道关键词检索的独立短会话封装（不持 FastAPI Depends(get_db) 跨 MTProto I/O）。"""
     import time as _t
@@ -1132,17 +932,14 @@ def test_tg_user_search_for_api(
 
     t0 = _t.monotonic()
     eff_scope = str(scope or "").strip().lower()
-    with SessionLocal() as db:
-        if not eff_scope:
+    if not eff_scope:
+        with SessionLocal() as db:
             sources = list_sources(db)
             tg_src = next((s for s in sources if str(s.get("key") or "") == "tg_user"), None)
             eff_scope = str((tg_src or {}).get("server") or "monitored").strip().lower()
-        res = search_user_messages(
-            db,
-            keyword=keyword,
-            limit=max(1, min(int(limit or 15), 50)),
-            scope=eff_scope or "monitored",
-        )
+    _check_cancel(cancel_event)
+    res = search_user_messages(None, keyword=keyword, limit=max(1, min(int(limit or 15), 50)),
+                               scope=eff_scope or "monitored")
     return {
         "ok": bool(res.get("ok")),
         "error": res.get("error"),
@@ -1163,19 +960,15 @@ def verify_task_suggestions(
     *,
     account_name: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """验证搜索结果分享链接的有效性。
-
-    复用 preview_share_batch（内部按网盘类型分组逐个探测并带随机延迟防限流），
-    并在此基础上汇总最大视频大小标记与有效/失效统计。
-    失效链接会由 preview_share_batch 落库，后续搜索自动过滤。
-    """
+    """分批核验分享，未完成或超时单独计为未知。"""
     from app.schemas.task_browse import SharePreviewBatchIn
     from app.services.share_preview_batch import preview_share_batch
+    from app.services.share_preview_outcome import is_preview_usable_for_binding, preview_link_status
 
     urls = [str(x or "").strip() for x in (shareurls or [])]
     urls = list(dict.fromkeys(x for x in urls if x))
     if not urls:
-        return ({"items": [], "total": 0, "valid": 0, "invalid": 0}, False)
+        return ({"items": [], "total": 0, "valid": 0, "invalid": 0, "unknown": 0}, False)
 
     changed = False
     items: list[dict[str, Any]] = []
@@ -1185,13 +978,13 @@ def verify_task_suggestions(
         out, batch_changed = preview_share_batch(db, SharePreviewBatchIn(shareurls=batch, account_name=account_name))
         changed = changed or batch_changed
         for row in out.items:
-            latest = row.latest_video.model_dump() if row.latest_video is not None else None
+            latest = row.latest_video.model_dump() if hasattr(row.latest_video, "model_dump") else row.latest_video
             size = int(latest.get("size") or 0) if latest else 0
             items.append(
                 {
                     "shareurl": row.shareurl,
                     "drive_type": row.drive_type,
-                    "ok": bool(row.ok),
+                    "ok": is_preview_usable_for_binding(row), "status": preview_link_status(row),
                     "message": row.message,
                     "pdir_fid": row.pdir_fid or row.resolved_pdir_fid or None,
                     "max_file_size": size or None,
@@ -1206,7 +999,8 @@ def verify_task_suggestions(
             x["is_largest"] = int(x.get("max_file_size") or 0) == max_size
 
     valid = sum(1 for x in items if x["ok"])
-    return ({"items": items, "total": len(items), "valid": valid, "invalid": len(items) - valid}, changed)
+    invalid = sum(x["status"] == "invalid" for x in items)
+    return dict(items=items, total=len(items), valid=valid, invalid=invalid, unknown=len(items) - valid - invalid), changed
 
 
 def _safe_resp_json(resp: Any, raw_text: str = "") -> dict[str, Any]:
@@ -1449,11 +1243,11 @@ def execute_re0_checkin_request(
     """执行 RE0 / HDHive（re0.me）每日签到请求（绝不绕过 Cloudflare Turnstile）。
 
     支持两种模式：
-    1. 浏览器 Cookie + Next.js Server Action 模式（`credential` 含 Cookie 键值对，`next_action` 填签到 action ID）；
+    1. 浏览器 Cookie + Next.js Server Action 模式（签到 ID 留空或失效时自动查找）；
     2. OpenAPI / 兼容代理网关模式（`credential` 为 API Key / Bearer Token，调用 `/api/v1/user/checkin`）。
     """
-    import re as _re
-    from app.core.net_safety import validate_outbound_url
+    from app.core.net_safety import scrub_sensitive_text, validate_outbound_url
+    from app.services.re0_checkin import execute_cookie_checkin
     from app.services.resource_search_providers import (
         _resolve_re0_proxies,
         is_cloudflare_challenge_response,
@@ -1473,69 +1267,7 @@ def execute_re0_checkin_request(
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     if looks_like_cookie_header(cred):
-        action_id = str(next_action or "").strip()
-        if not action_id:
-            return {
-                "ok": False,
-                "checked_today": False,
-                "points_awarded": 0,
-                "message": (
-                    "RE0 (re0.me) 网页签到走 Next.js Server Action：请在「Next-Action ID」填入浏览器 F12 点击一次「每日签到」"
-                    "请求头里的 next-action 值（并在「出站代理」启用海外代理以避开地区限制与 Cloudflare 验证）"
-                ),
-            }
-        headers = {
-            "User-Agent": ua,
-            "Accept": "text/x-component",
-            "Content-Type": "text/plain;charset=UTF-8",
-            "Origin": safe_base,
-            "Referer": f"{safe_base}/",
-            "Cookie": cred,
-            "Next-Action": action_id,
-            "Next-Router-State-Tree": "%5B%22%22%2C%7B%22children%22%3A%5B%22__PAGE__%22%2C%7B%7D%2Cnull%2Cnull%5D%7D%2Cnull%2Cnull%2Ctrue%5D",
-        }
-        payload_text = json.dumps([bool(is_gambler)])
-        try:
-            resp = requests.post(
-                f"{safe_base}/",
-                headers=headers,
-                data=payload_text.encode("utf-8"),
-                proxies=proxies,
-                timeout=15,
-                allow_redirects=False,
-            )
-        except Exception as exc:
-            return {"ok": False, "checked_today": False, "points_awarded": 0, "message": f"RE0 签到请求失败：{type(exc).__name__}: {exc}"[:300]}
-
-        if is_cloudflare_challenge_response(resp):
-            return {
-                "ok": False,
-                "checked_today": False,
-                "points_awarded": 0,
-                "message": "RE0 (re0.me) 触发 Cloudflare 安全验证或 cf_clearance 已过期，请刷新浏览器 Cookie 并检查海外出站代理",
-            }
-        if resp.status_code in (401, 403):
-            return {"ok": False, "checked_today": False, "points_awarded": 0, "auth_error": True, "message": "RE0 浏览器 Cookie 已失效或无权访问"}
-        if resp.status_code >= 400:
-            return {"ok": False, "checked_today": False, "points_awarded": 0, "message": f"RE0 签到失败（HTTP {resp.status_code}，若站点刚发版请更新 Next-Action ID）"}
-
-        text = str(resp.text or "")
-        if "已经签到过" in text or "已签到" in text:
-            return {"ok": True, "checked_today": True, "points_awarded": 0, "message": "今日已签到（明天再来吧）"}
-        if "签到成功" in text or "获得" in text:
-            pts_m = _re.search(r"获得\s*(-?\d+)\s*积分", text)
-            pts = int(pts_m.group(1)) if pts_m else 0
-            return {
-                "ok": True,
-                "checked_today": True,
-                "points_awarded": pts,
-                "message": f"签到成功！获得 {pts} 积分" if pts_m else "RE0 签到成功",
-            }
-        if "未登录" in text or "Unauthorized" in text:
-            return {"ok": False, "checked_today": False, "points_awarded": 0, "auth_error": True, "message": "RE0 签到未通过（未登录或 Cookie 已过期）"}
-        if "签到失败" in text:
-            return {"ok": False, "checked_today": False, "points_awarded": 0, "message": "RE0 签到未通过（可能 Cookie 过期或 Next-Action ID 变更）"}
-        return {"ok": True, "checked_today": True, "points_awarded": 0, "message": "RE0 签到请求已受理"}
+        return execute_cookie_checkin(safe_base, cred, str(next_action or "").strip(), is_gambler, ua, proxies)
 
     # OpenAPI / 第三方兼容网关模式（Bearer / X-API-Key -> /api/v1/user/checkin）
     headers = {
@@ -1557,7 +1289,7 @@ def execute_re0_checkin_request(
             allow_redirects=False,
         )
     except Exception as exc:
-        return {"ok": False, "checked_today": False, "points_awarded": 0, "message": f"RE0/HDHive 签到请求失败：{type(exc).__name__}: {exc}"[:300]}
+        return {"ok": False, "checked_today": False, "points_awarded": 0, "message": f"RE0/HDHive 签到请求失败：{type(exc).__name__}"}
 
     if is_cloudflare_challenge_response(resp):
         return {
@@ -1573,6 +1305,9 @@ def execute_re0_checkin_request(
     status_code = int(getattr(resp, "status_code", 200) or 200)
     data = body.get("data") if isinstance(body.get("data"), dict) else {}
     raw_msg = str(body.get("message") or data.get("message") or "").strip()
+    if status_code >= 400:
+        raw_msg = raw_msg or raw_text[:4096]
+    raw_msg = scrub_sensitive_text(raw_msg.replace(cred, "***"))
     if status_code in (401, 403):
         return {"ok": False, "checked_today": False, "points_awarded": 0, "auth_error": True, "message": raw_msg or "RE0/HDHive API 凭据无效或无权访问"}
     if status_code >= 400:
@@ -1609,6 +1344,8 @@ def checkin_re0_source(db: Session, *, trigger: str = "manual", is_gambler: bool
 
     res = execute_re0_checkin_request(server, credential=cred, next_action=action_id, is_gambler=gambler_flag)
     ok = bool(res.get("ok"))
+    if ok and res.get("discovered_next_action"):
+        cfg["username"] = res["discovered_next_action"]
     checked_today = bool(res.get("checked_today"))
     auth_error = bool(res.get("auth_error"))
     msg = str(res.get("message") or "")

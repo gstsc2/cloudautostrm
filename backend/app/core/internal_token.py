@@ -2,9 +2,7 @@
 
 规则：
 1. 强制校验 TCP 对端地址属于本机回环（127.0.0.1 / ::1 / localhost / testclient）；
-2. 若环境变量 CORE_INTERNAL_TOKEN 非空，强制校验请求头 X-Core-Internal-Token
-   并使用 hmac.compare_digest 恒定时间比对；
-3. 若 CORE_INTERNAL_TOKEN 为空（本地开发或未配置 token 的历史单测），仅校验回环来源放行。
+2. 回环与 UDS 均强制使用非空 CORE_INTERNAL_TOKEN。
 """
 
 from __future__ import annotations
@@ -36,7 +34,7 @@ def build_internal_auth_headers(extra: dict[str, str] | None = None) -> dict[str
 
 
 def verify_internal_loopback_request(request: Request) -> None:
-    """校验内部协同请求来自本机回环或本机 UDS，并校验 X-Core-Internal-Token（UDS 分支强制非空 Token Fail-Closed）。"""
+    """校验内部协同请求来自本机回环或本机 UDS，并校验 X-Core-Internal-Token。"""
     host = str(getattr(getattr(request, "client", None), "host", "") or "").strip().lower()
     is_loopback = host in _LOOPBACK_HOSTS
     is_uds = (not is_loopback) and is_verified_local_uds_scope(getattr(request, "scope", None))
@@ -44,15 +42,14 @@ def verify_internal_loopback_request(request: Request) -> None:
         raise forbidden("AUTH_FORBIDDEN", "仅允许本机回环调用")
 
     expected = get_core_internal_token()
-    if is_uds and not expected:
-        raise forbidden("AUTH_FORBIDDEN", "UDS 内部协同缺少有效令牌")
-    if expected:
-        raw_headers = getattr(request, "headers", None)
-        provided = ""
-        if raw_headers is not None:
-            val = raw_headers.get(CORE_INTERNAL_TOKEN_HEADER)
-            if val is None:
-                val = raw_headers.get(CORE_INTERNAL_TOKEN_HEADER.lower())
-            provided = str(val or "").strip()
-        if not provided or not hmac.compare_digest(provided, expected):
-            raise forbidden("AUTH_FORBIDDEN", "内部协同令牌无效")
+    if not expected:
+        raise forbidden("AUTH_FORBIDDEN", "内部协同缺少有效令牌")
+    raw_headers = getattr(request, "headers", None)
+    provided = ""
+    if raw_headers is not None:
+        val = raw_headers.get(CORE_INTERNAL_TOKEN_HEADER)
+        if val is None:
+            val = raw_headers.get(CORE_INTERNAL_TOKEN_HEADER.lower())
+        provided = str(val or "").strip()
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise forbidden("AUTH_FORBIDDEN", "内部协同令牌无效")

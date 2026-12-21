@@ -18,6 +18,7 @@ services:
       dockerfile: Dockerfile
     container_name: cloudautostrm
     restart: unless-stopped
+    stop_grace_period: 75s
     ports:
       # 管理后台 + API + /dl2/ 302 直链 + /dav/ 只读 WebDAV
       - "${WEB_PORT:-5115}:5115"
@@ -54,7 +55,7 @@ services:
       # - ${MEDIA_DIR:-./media}:/media:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5115/api/health', timeout=4)"]
-      interval: 30s
+      interval: 60s
       timeout: 5s
       retries: 3
       start_period: 25s

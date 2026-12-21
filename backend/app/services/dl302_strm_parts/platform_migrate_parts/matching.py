@@ -206,7 +206,7 @@ def _check_dir_writable(path: Path) -> bool:
         return False
     probe = path / f".cloudautostrm_wprobe_{os.getpid()}_{threading.get_ident()}"
     try:
-        probe.write_text("ok", encoding="utf-8")
+        probe.write_text("ok", encoding="utf-8")  # media-fs-perm: allowed-private-data
         probe.unlink()
         return True
     except OSError as exc:

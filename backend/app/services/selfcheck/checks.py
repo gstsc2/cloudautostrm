@@ -98,7 +98,7 @@ def _run_subprocess_check(
                 title=title,
                 status="pass",
                 duration_ms=dur,
-                message=out.splitlines()[-1] if out else "静态检查通过",
+                message="检查通过",
                 evidence={"returncode": 0, "output": combined},
             )
         return _make_result(
@@ -107,7 +107,7 @@ def _run_subprocess_check(
             title=title,
             status="fail",
             duration_ms=dur,
-            message=(out.splitlines()[0] if out else (err.splitlines()[0] if err else f"exit={proc.returncode}"))[:200],
+            message="检查未通过，请查看诊断报告",
             evidence={"returncode": proc.returncode, "output": combined},
             recommendation=f"修复 {title} 报告的违规项后重新验证",
             priority=2,
@@ -120,7 +120,7 @@ def _run_subprocess_check(
             title=title,
             status="warn",
             duration_ms=dur,
-            message=f"静态检查超时（>{timeout_s:g}s）",
+            message=f"检查耗时超过 {timeout_s:g} 秒",
             evidence={"timeout_s": timeout_s},
             recommendation=f"检查 {title} 脚本执行环境或手动在容器内运行",
             priority=2,
@@ -145,15 +145,15 @@ def check_static_f823(remaining_s: float = 60.0) -> dict[str, Any]:
         return _make_result(
             group="static",
             name="static.f823",
-            title="静态检查（F823 + 裸 datetime）",
+            title="程序运行检查",
             status="skip",
             duration_ms=0,
-            message="未找到 scripts/check_static_f823.py",
+            message="缺少程序检查文件",
         )
     return _run_subprocess_check(
         group="static",
         name="static.f823",
-        title="静态检查（F823 + 裸 datetime）",
+        title="程序运行检查",
         cmd=[sys.executable, str(script), "--f823-only", str(_BACKEND_DIR / "app")],
         timeout_s=min(60.0, max(5.0, remaining_s)),
     )
@@ -166,15 +166,15 @@ def check_static_swallow(remaining_s: float = 60.0) -> dict[str, Any]:
         return _make_result(
             group="static",
             name="static.swallow",
-            title="静默 except 基线检查",
+            title="异常处理检查",
             status="skip",
             duration_ms=0,
-            message="未找到 check_swallow.py 或 swallow_baseline.json",
+            message="缺少异常检查文件",
         )
     return _run_subprocess_check(
         group="static",
         name="static.swallow",
-        title="静默 except 基线检查",
+        title="异常处理检查",
         cmd=[sys.executable, str(script), "--baseline", str(baseline)],
         timeout_s=min(60.0, max(5.0, remaining_s)),
     )
@@ -239,10 +239,10 @@ def check_api_openapi_smoke(db: Session, *, remaining_s: float = 45.0) -> dict[s
             return _make_result(
                 group="api",
                 name="api.openapi_get_smoke",
-                title="OpenAPI 全量 GET 只读冒烟",
+                title="服务可用性检查",
                 status="skip",
                 duration_ms=int((time.monotonic() - t0) * 1000),
-                message="未注册 API 路由提供器，已跳过 OpenAPI GET 冒烟",
+                message="无法获取检查清单，已跳过服务检查",
                 evidence={"tested": 0, "skipped": len(get_paths), "reason": "router_provider_unregistered"},
             )
 
@@ -341,29 +341,27 @@ def check_api_openapi_smoke(db: Session, *, remaining_s: float = 45.0) -> dict[s
             return _make_result(
                 group="api",
                 name="api.openapi_get_smoke",
-                title=f"全量接口 GET 冒烟（{len(all_paths)} 路径）",
+                title=f"服务可用性检查（{len(all_paths)} 路径）",
                 status="fail",
                 duration_ms=dur,
-                message=f"抽测 {tested}/{len(get_paths)} 条 GET 路由发现 {len(server_errors)} 处 5xx 异常",
+                message=f"已检查 {tested}/{len(get_paths)} 项服务，发现 {len(server_errors)} 项服务异常",
                 evidence=evidence,
-                recommendation="优先排查报错路由的 5xx 堆栈与空值边界处理",
+                recommendation="请先查看异常服务的运行日志",
                 priority=1,
             )
         status_val = "warn" if timed_out else "pass"
         busy_note = (
-            f"；期间 {db_busy} 条路由命中文档锁保护 503 DB_BUSY（已重试，其中 {db_busy_recovered} 条恢复），不计为 5xx"
+            f"；其中 {db_busy} 项检查遇到数据库繁忙，重试后恢复了 {db_busy_recovered} 项"
             if db_busy
             else ""
         )
-        msg = (
-            f"全量 OpenAPI {len(all_paths)} 条路径中冒烟 {tested} 条 GET 路由，0 个 5xx（预算截断）{busy_note}"
-            if timed_out
-            else f"全量 OpenAPI {len(all_paths)} 条路径中冒烟 {tested} 条 GET 路由，0 个 5xx{busy_note}"
-        )
+        msg = f"已检查 {tested} 项服务，未发现服务端错误{busy_note}"
+        if timed_out:
+            msg += "，达到时限后已停止检查"
         return _make_result(
             group="api",
             name="api.openapi_get_smoke",
-            title=f"全量接口 GET 冒烟（{len(all_paths)} 路径）",
+            title=f"服务可用性检查（{len(all_paths)} 路径）",
             status=status_val,
             duration_ms=dur,
             message=msg,
@@ -374,13 +372,27 @@ def check_api_openapi_smoke(db: Session, *, remaining_s: float = 45.0) -> dict[s
         return _make_result(
             group="api",
             name="api.openapi_get_smoke",
-            title="全量接口 GET 冒烟",
+            title="服务可用性检查",
             status="warn",
             duration_ms=dur,
-            message=f"接口冒烟执行异常：{exc}",
+            message="服务检查未完成，请查看诊断报告",
             evidence={"error": str(exc)},
             priority=2,
         )
+
+
+def check_data_webdav(db: Session) -> dict[str, Any]:
+    from app.services import core_client
+
+    started = time.monotonic()
+    result = core_client.webdav_self_test(db) if core_client.get_core_mode() != "absent" else {
+        "ok": False, "status": "unavailable", "reason": "WebDAV engine unavailable"}
+    disabled = result.get("status") == "disabled"
+    status = "skip" if disabled else ("pass" if result.get("ok") is True else "fail")
+    msg = {"skip": "未启用", "pass": "文件访问正常", "fail": "文件访问异常，请检查服务设置"}[status]
+    return _make_result(group="data", name="data.webdav", title="WebDAV", status=status,
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                        message=msg, evidence=result)
 
 
 def check_data_accounts(db: Session) -> dict[str, Any]:
@@ -561,11 +573,28 @@ def check_data_strm(db: Session | None) -> dict[str, Any]:
 
 def check_data_three_way_reconcile(db: Session, *, include_drive_scan: bool = False) -> dict[str, Any]:
     t0 = time.monotonic()
+    from app.core.errors import ApiError
     from app.services.three_way_reconcile import build_three_way_reconcile, get_latest_drive_scan_report
 
     # R2-113: 自检只走同步快速路径（<1s），避免几十秒网盘列举撞 180s 预算；
     # 若请求 include_drive_scan，仅复用最近一次已完成的网盘扫描缓存并在 evidence 明确标注 drive_scan_source
-    report = build_three_way_reconcile(db, sample_limit=200)
+    try:
+        report = build_three_way_reconcile(db, sample_limit=200)
+    except ApiError as exc:
+        if exc.code == "LIBRARY_REPAIR_LIMIT_EXCEEDED":
+            dur = int((time.monotonic() - t0) * 1000)
+            return _make_result(
+                group="data",
+                name="data.three_way_reconcile",
+                title="三方差集对账（缓存 ↔ STRM ↔ 媒体库）",
+                status="warn",
+                duration_ms=dur,
+                message=f"大媒体库已自动跳过全库内存对账以保护系统内存（{exc.message}），其余体检项正常执行",
+                evidence={"skipped_reason": "memory_guard", "code": exc.code, "detail": exc.message},
+                recommendation="前往「网盘 → STRM 同步 → 媒体库对账与修复」按单个网盘账号分批核对缺漏",
+                priority=2,
+            )
+        raise
     cached = get_latest_drive_scan_report() or {}
     drive = report.get("drive_scan") or {}
     drive_scan_hint: str | None = None
@@ -622,7 +651,7 @@ def check_data_three_way_reconcile(db: Session, *, include_drive_scan: bool = Fa
             title="三方差集对账（缓存 ↔ STRM ↔ 媒体库）",
             status="warn",
             duration_ms=dur,
-            message=f"发现差异：{' / '.join(diff_parts)}（drive_scan_source={drive_scan_source}）",
+            message=f"发现差异：{' / '.join(diff_parts)}",
             evidence=evidence,
             recommendation="前往「网盘 → STRM 同步」一键补生成缺失 STRM、刷新目录缓存或核查跳过账号",
             priority=2,
@@ -633,7 +662,7 @@ def check_data_three_way_reconcile(db: Session, *, include_drive_scan: bool = Fa
         title="三方差集对账（缓存 ↔ STRM ↔ 媒体库）",
         status="pass",
         duration_ms=dur,
-        message=f"三方对账一致（synced={summary.get('synced_count', 0)}, pending_refresh={pending}, drive_scan_source={drive_scan_source}）",
+        message=f"三方对账一致，已同步 {summary.get('synced_count', 0)} 个，待更新 {pending} 个",
         evidence=evidence,
     )
 
@@ -698,7 +727,7 @@ def check_data_library_health(db: Session) -> dict[str, Any]:
                 duration_ms=dur,
                 message=f"媒体库扫描：需处理 {severe_cnt} 项 / 仅提示 {info_cnt} 项（内容本身如此）",
                 evidence=evidence,
-                recommendation="前往「媒体库健康」优先处理 severe 项（重复/严重低码率/确认无字幕/无封面/命名不规范）",
+                recommendation="前往「媒体库健康」优先处理严重问题（重复/严重低码率/确认无字幕/无封面/命名不规范）",
                 priority=3,
             )
         return _make_result(
@@ -762,10 +791,10 @@ def check_resources_db_integrity(db: Session) -> dict[str, Any]:
             return _make_result(
                 group="resources",
                 name="resources.db_integrity",
-                title="数据库体量、WAL 与完整性校验",
+                title="数据库完整性检查",
                 status="fail",
                 duration_ms=dur,
-                message=f"SQLite 完整性异常：integrity={integrity_rows[:1]} foreign_key_violations={len(fk_rows)}",
+                message=f"数据库完整性检查未通过，发现 {len(fk_rows)} 处关联异常",
                 evidence=evidence,
                 recommendation="立即创建完整备份并修复外键/页损坏问题",
                 priority=1,
@@ -776,21 +805,21 @@ def check_resources_db_integrity(db: Session) -> dict[str, Any]:
             return _make_result(
                 group="resources",
                 name="resources.db_integrity",
-                title="数据库体量、WAL 与完整性校验",
+                title="数据库完整性检查",
                 status="warn",
                 duration_ms=dur,
-                message=f"integrity_check=ok，foreign_key_check=0 行，但 WAL 较大（{wal_mb} MB）",
+                message=f"数据库检查通过，写入日志占用空间较大（{wal_mb} 兆字节）",
                 evidence=evidence,
-                recommendation="建议执行一次维护清理并确认无长读事务阻塞 WAL checkpoint",
+                recommendation="建议在空闲时执行一次维护清理",
                 priority=2,
             )
         return _make_result(
             group="resources",
             name="resources.db_integrity",
-            title="数据库体量、WAL 与完整性校验",
+            title="数据库完整性检查",
             status="pass",
             duration_ms=dur,
-            message=f"integrity_check=ok，foreign_key_check=0 行（DB {db_mb} MB / WAL {wal_mb} MB）",
+            message=f"数据库检查通过（数据 {db_mb} 兆字节，写入日志 {wal_mb} 兆字节）",
             evidence=evidence,
         )
 
@@ -937,7 +966,7 @@ def check_data_emby_drift(db: Session) -> dict[str, Any]:
         return _make_result(
             group="data",
             name="data.emby_drift",
-            title="Emby 反向对账（条目 vs 本地 STRM）",
+            title="Emby 媒体库与本地播放文件核对",
             status=status,
             duration_ms=int((_time.monotonic() - t0) * 1000),
             message=message,
@@ -947,7 +976,7 @@ def check_data_emby_drift(db: Session) -> dict[str, Any]:
         )
 
     try:
-        report = build_emby_drift_report(db, sample_limit=10, timeout=8)
+        report = build_emby_drift_report(db, sample_limit=10)
     except Exception as exc:
         return _mk("warn", f"Emby 对账执行异常：{exc}", {"error": str(exc)[:300]})
     if not report.get("targets"):
@@ -958,7 +987,7 @@ def check_data_emby_drift(db: Session) -> dict[str, Any]:
             "warn",
             "；".join(f"{t.get('name')}: {t.get('message')}" for t in broken)[:300],
             {"targets": report["targets"]},
-            recommendation="检查 Emby 目标地址与 API Key 是否仍有效",
+            recommendation="检查 Emby 地址和访问密钥是否有效",
         )
     total = int(report.get("strm_only_total") or 0) + int(report.get("emby_only_total") or 0)
     evidence = {

@@ -1,5 +1,11 @@
-import type { RouteRecordRaw } from 'vue-router'
+import type { NavigationGuard, RouteRecordRaw } from 'vue-router'
 import { TASK_READ, SYNC_READ, USER_READ, DRIVE_ACCOUNT_READ } from '@/constants/permissions'
+
+export const redirectLegacyRouting: NavigationGuard = to => {
+  if (to.name === 'settings' && to.query.section === 'dl302' && to.query.sub === 'routing') {
+    return { name: 'DrivesRoutingRisk', replace: true }
+  }
+}
 
 export const appRoutes: RouteRecordRaw[] = [
   {
@@ -34,7 +40,7 @@ export const appRoutes: RouteRecordRaw[] = [
         path: 'organize/directories',
         name: 'OrganizeDirectories',
         component: () => import('@/pages/OrganizeDirectoriesPage.vue'),
-        meta: { title: '监控与整理目录', permission: TASK_READ },
+        meta: { title: '监控整理', permission: TASK_READ },
       },
       {
         path: 'organize-hub',
@@ -45,9 +51,10 @@ export const appRoutes: RouteRecordRaw[] = [
         redirect: '/organize/records',
       },
       {
-        // v2.41.6: 工作流编排已从前端下线，旧书签平滑跳转至「整理 → 监控与整理目录」
         path: 'workflows',
-        redirect: '/organize/directories',
+        name: 'Workflows',
+        component: () => import('@/pages/WorkflowsPage.vue'),
+        meta: { title: '可视化工作流', permission: TASK_READ },
       },
       {
         // v2.39.0: 调度日历已并入「运维与日志 → 调度管理」Tab，旧书签自动跳转
@@ -117,6 +124,12 @@ export const appRoutes: RouteRecordRaw[] = [
         meta: { title: '网盘账号', permission: DRIVE_ACCOUNT_READ },
       },
       {
+        path: 'drives/routing',
+        name: 'DrivesRoutingRisk',
+        component: () => import('@/pages/DrivesRoutingRiskPage.vue'),
+        meta: { title: '分流与风控', permission: TASK_READ },
+      },
+      {
         path: 'drives/strm',
         name: 'StrmSync',
         component: () => import('@/pages/StrmSyncPage.vue'),
@@ -133,7 +146,7 @@ export const appRoutes: RouteRecordRaw[] = [
         name: 'MediaTargets',
         redirect: (to) => ({
           path: '/settings',
-          query: { section: 'media_library', sub: String(to.query.tab || 'scrape') },
+          query: { section: 'media_library', sub: String(to.query.tab || 'targets') },
         }),
       },
       {
@@ -141,7 +154,7 @@ export const appRoutes: RouteRecordRaw[] = [
         path: 'media-targets',
         redirect: (to) => ({
           path: '/settings',
-          query: { section: 'media_library', sub: String(to.query.tab || 'scrape') },
+          query: { section: 'media_library', sub: String(to.query.tab || 'targets') },
         }),
       },
       {

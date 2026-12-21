@@ -25,6 +25,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import IntEnum
 import logging
+from app.core.net_safety import scrub_sensitive_text
 import threading
 import time
 from typing import Any, Callable, Iterator
@@ -78,11 +79,10 @@ def coalesce_dirty_paths(paths: list[str] | set[str] | tuple[str, ...]) -> list[
     cleaned = sorted({_norm_path(p) for p in paths if str(p or "").strip()}, key=lambda s: (len(s), s))
     if not cleaned:
         return []
-    if "/" in cleaned:
-        return ["/"]
+    # 根目录只刷新一层，不能吞掉显式指定的子目录；其他父目录会递归补刷。
     merged: list[str] = []
     for cand in cleaned:
-        if any(cand == parent or cand.startswith(parent + "/") for parent in merged):
+        if any(parent != "/" and cand.startswith(parent + "/") for parent in merged):
             continue
         merged.append(cand)
     return merged
@@ -106,6 +106,10 @@ _BG_INFLIGHT: set[tuple[int, str]] = set()
 _LAST_REFRESH_AT: OrderedDict[tuple[int, str], float] = OrderedDict()
 _LAST_HEAL_AT: OrderedDict[tuple[int, str], float] = OrderedDict()
 _PARENT_MTIME_TOKENS: OrderedDict[tuple[int, str], str] = OrderedDict()
+_DRAINING: dict[int, dict[str, int]] = {}
+_QUARANTINED: OrderedDict[tuple[int, str], float] = OrderedDict()
+_QUARANTINE_TTL = 3600.0
+_DELETED_PARENTS: set[tuple[int, str]] = set()
 _DIRTY_DIRS: dict[int, set[str]] = {}
 _DIRTY_RETRY_COUNTS: dict[tuple[int, str], int] = {}
 _DIRTY_ACCOUNT_META: dict[int, tuple[str, str]] = {}
@@ -221,6 +225,7 @@ def schedule_account_cache_op(
     if is_p0:
         with _P0_COND:
             _P0_PENDING_COUNTS[aid] = int(_P0_PENDING_COUNTS.get(aid, 0)) + 1
+        with _LOCK:
             _STATS["p0_preemptions"] += 1
             _STATS["priority_dispatches"] += 1
     else:
@@ -260,7 +265,7 @@ class ChangeEvent:
 
 _MONITOR_WAKEUP_IGNORED_PREFIXES = (
     "monitor_organize",
-    "library_repair",
+    "library_repair", "library_dedup:",
     "variety_renumber",
     "redundant_",
     "manual_organize",
@@ -329,6 +334,9 @@ def reset_coordinator_state() -> None:
         _LAST_HEAL_AT.clear()
         _PARENT_MTIME_TOKENS.clear()
         _DIRTY_DIRS.clear()
+        _DRAINING.clear()
+        _QUARANTINED.clear()
+        _DELETED_PARENTS.clear()
         _DIRTY_RETRY_COUNTS.clear()
         _DIRTY_ACCOUNT_META.clear()
         for key in _STATS:
@@ -343,6 +351,12 @@ def reset_coordinator_state() -> None:
         reset_internal_hook_state()
     except Exception as exc:
         logger.debug("reset internal_hook via hub ignored: %s", exc)
+
+
+def _expire_quarantine():
+    now = time.monotonic()
+    while _QUARANTINED and next(iter(_QUARANTINED.values())) <= now:
+        _QUARANTINED.popitem(last=False)
 
 
 def _requeue_failed_dirty_paths(account_id: int, failed_paths: list[str], source: str) -> None:
@@ -361,7 +375,11 @@ def _requeue_failed_dirty_paths(account_id: int, failed_paths: list[str], source
                 if cnt > max_attempt:
                     max_attempt = cnt
             else:
-                _DIRTY_RETRY_COUNTS.pop((account_id, np), None)
+                key = (account_id, np)
+                _DIRTY_RETRY_COUNTS.pop(key, None)
+                _DELETED_PARENTS.discard(key)
+                _expire_quarantine()
+                _lru_set(_QUARANTINED, key, time.monotonic() + _QUARANTINE_TTL, max_size=512)
                 logger.warning("cache_freshness dirty drain reached max retries account_id=%s path=%s", account_id, np)
         if not to_retry:
             return
@@ -378,17 +396,26 @@ def _requeue_failed_dirty_paths(account_id: int, failed_paths: list[str], source
             timer.start()
 
 
-def _default_dirty_drain(account_id: int, paths: list[str], source: str) -> None:
+def has_pending_dirty_dirs(account_id: int, path: str = "/") -> bool:
+    with _LOCK:
+        _expire_quarantine()
+        return any(paths_overlap(p, path) for bucket in (_DRAINING, _DIRTY_DIRS)
+                   for p in bucket.get(account_id, ()))
+
+
+def _default_dirty_drain(account_id: int, paths: list[str], source: str) -> list[str]:
     from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
 
     failed_paths: list[str] = []
     for p in paths:
         try:
-            refresh_drive_account_lsdir_paths(
+            with _LOCK:
+                deleted = (account_id, _norm_path(p)) in _DELETED_PARENTS
+            stats = refresh_drive_account_lsdir_paths(
                 int(account_id),
                 savepath=p,
                 relative_dir_paths=None,
-                source=source,
+                source="sync_executor:delete_source" if deleted else source,
                 recursive_savepath=(p != "/"),
                 # v2.66.0: 业务显式脏目录自动透传 allow_static_path_rescan=True，彻底修复静态大库脏目录被静默丢弃 Bug
                 allow_static_path_rescan=True,
@@ -397,13 +424,20 @@ def _default_dirty_drain(account_id: int, paths: list[str], source: str) -> None
                 max_wait_seconds=15.0,
                 trigger_strm=False,
             )
+            from app.services.drive_account_lsdir_scan import scan_is_complete
+            if _norm_path(p) in getattr(stats, "missing_roots", ()):
+                continue
+            if not stats or not scan_is_complete(stats) or not getattr(stats, "scanned_dirs", 0):
+                failed_paths.append(p)
+                continue
             with _LOCK:
                 _DIRTY_RETRY_COUNTS.pop((int(account_id), _norm_path(p)), None)
         except Exception as exc:
-            logger.warning("cache_freshness dirty drain failed account_id=%s path=%s err=%s", account_id, p, exc)
+            if getattr(getattr(exc, "response", exc), "status_code", None) == 404:
+                continue
+            logger.warning("cache_freshness dirty drain failed account_id=%s path=%s err=%s", account_id, p, scrub_sensitive_text(str(exc)))
             failed_paths.append(p)
-    if failed_paths:
-        _requeue_failed_dirty_paths(int(account_id), failed_paths, source)
+    return [p for p in paths if p not in failed_paths]
 
 
 def _invalidate_process_adapter_cache(*, drive_type: str, account_name: str) -> int:
@@ -434,6 +468,13 @@ def _invalidate_process_adapter_cache(*, drive_type: str, account_name: str) -> 
             exc,
         )
         return 0
+
+
+def _refresh_failed(result: Any) -> bool:
+    get = result.get if isinstance(result, dict) else lambda k: getattr(result, k, None)
+    return result is False or get("ok") is False or any(get(k) for k in (
+        "failed_dirs", "cliff_frozen_dirs", "aba_skipped_dirs", "protocol_drift_events", "paused"
+    ))
 
 
 def _run_single_flight(
@@ -487,7 +528,8 @@ def _run_single_flight(
     try:
         res = fn()
         with _LOCK:
-            _lru_set(_LAST_REFRESH_AT, key, time.monotonic())
+            if not _refresh_failed(res):
+                _lru_set(_LAST_REFRESH_AT, key, time.monotonic())
             if box is not None:
                 box["result"] = res
         return res, False, False, False
@@ -541,9 +583,11 @@ def ensure_fresh(
 
     # 1. 下游衍生消费（strm_sync / cas）：先等活跃写锁释放，再消化脏目录；无脏标记 0 请求直读缓存
     if eff_intent in {"strm_sync", "cas"}:
-        if acc_name:
-            wait_until_writes_clear(acc_key, paths=norm, timeout_seconds=15.0)
+        if acc_name and not wait_until_writes_clear(acc_key, paths=norm, timeout_seconds=15.0):
+            return FreshnessDecision(action="write_timeout", path=norm, intent=eff_intent, write_epoch=epoch)
         drained = flush_dirty_dirs_now(acc_id, path_filter=norm, source=f"coordinator.{eff_intent}")
+        if has_pending_dirty_dirs(acc_id, norm):
+            return FreshnessDecision(action="drain_failed", path=norm, intent=eff_intent, write_epoch=epoch, dirty_paths_drained=drained)
         if drained:
             return FreshnessDecision(
                 action="drained_dirty",
@@ -575,7 +619,7 @@ def ensure_fresh(
             bypass_cooldown=bool(force or cache_empty),
             cooldown_seconds=eff_cooldown,
         )
-        if timed_out:
+        if timed_out or _refresh_failed(res):
             return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, refreshed=False, write_epoch=epoch)
         if skipped:
             return FreshnessDecision(action="cooldown_skip", path=norm, intent=eff_intent, write_epoch=epoch)
@@ -598,7 +642,7 @@ def ensure_fresh(
             bypass_cooldown=bool(force),
             cooldown_seconds=eff_cooldown,
         )
-        if timed_out:
+        if timed_out or _refresh_failed(res):
             return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, refreshed=False, write_epoch=epoch)
         if skipped:
             return FreshnessDecision(action="cooldown_skip", path=norm, intent=eff_intent, write_epoch=epoch)
@@ -621,7 +665,7 @@ def ensure_fresh(
             bypass_cooldown=bool(force or cache_empty),
             cooldown_seconds=eff_cooldown,
         )
-        if timed_out:
+        if timed_out or _refresh_failed(res):
             return FreshnessDecision(action="use_cache", path=norm, intent=eff_intent, refreshed=False, write_epoch=epoch)
         if skipped:
             return FreshnessDecision(action="cooldown_skip", path=norm, intent=eff_intent, write_epoch=epoch)
@@ -655,7 +699,7 @@ def ensure_fresh(
                     cooldown_seconds=eff_cooldown,
                 )
             except Exception as exc:
-                logger.debug("cache_freshness bg refresh skipped account_id=%s path=%s err=%s", acc_id, norm, exc)
+                logger.debug("cache_freshness bg refresh skipped account_id=%s path=%s err=%s", acc_id, norm, scrub_sensitive_text(str(exc)))
             finally:
                 with _LOCK:
                     _BG_INFLIGHT.discard(bg_key)
@@ -692,7 +736,7 @@ def flush_dirty_dirs_now(
                 try:
                     timer.cancel()
                 except Exception as exc:
-                    logger.debug("cancel debounce timer on empty flush ignored account_id=%s err=%s", acc_id, exc)
+                    logger.debug("cancel debounce timer on empty flush ignored account_id=%s err=%s", acc_id, scrub_sensitive_text(str(exc)))
             return []
         if path_filter:
             nf = _norm_path(path_filter)
@@ -707,7 +751,7 @@ def flush_dirty_dirs_now(
                     try:
                         timer.cancel()
                     except Exception as exc:
-                        logger.debug("cancel debounce timer on drained flush ignored account_id=%s err=%s", acc_id, exc)
+                        logger.debug("cancel debounce timer on drained flush ignored account_id=%s err=%s", acc_id, scrub_sensitive_text(str(exc)))
             else:
                 # 仍有未消费脏目录：确保防抖定时器存在且活跃
                 existing_timer = _DEBOUNCE_TIMERS.get(acc_id)
@@ -729,16 +773,41 @@ def flush_dirty_dirs_now(
                 try:
                     timer.cancel()
                 except Exception as exc:
-                    logger.debug("cancel debounce timer on full flush ignored account_id=%s err=%s", acc_id, exc)
+                    logger.debug("cancel debounce timer on full flush ignored account_id=%s err=%s", acc_id, scrub_sensitive_text(str(exc)))
         acc_meta = _DIRTY_ACCOUNT_META.get(acc_id)
         handler = _DIRTY_DRAIN_HANDLER or _default_dirty_drain
         _STATS["dirty_flushes"] += 1
 
-    if acc_meta and acc_meta[0]:
-        wait_until_writes_clear(normalize_account_key(acc_meta[0]), paths=to_drain, timeout_seconds=15.0)
-
-    handler(acc_id, to_drain, source)
-    return to_drain
+        active = _DRAINING.setdefault(acc_id, {})
+        for path in to_drain:
+            active[path] = active.get(path, 0) + 1
+    completed = []
+    try:
+        if acc_meta and acc_meta[0] and not wait_until_writes_clear(
+                normalize_account_key(acc_meta[0]), paths=to_drain, timeout_seconds=15.0):
+            return []
+        result = handler(acc_id, to_drain, source)
+        # Registered legacy callbacks complete by normal return, or raise on failure.
+        if result is None or result is True:
+            completed = to_drain
+        elif isinstance(result, (set, list, tuple)):
+            completed = [p for p in to_drain if p in result]
+        return completed
+    except Exception as exc:
+        logger.warning("dirty flush failed account=%s err=%s", acc_id, scrub_sensitive_text(str(exc)))
+        return []
+    finally:
+        _requeue_failed_dirty_paths(acc_id, [p for p in to_drain if p not in completed], source)
+        with _LOCK:
+            for path in to_drain:
+                active[path] -= 1
+                if not active[path]:
+                    del active[path]
+                if path in completed:
+                    _DIRTY_RETRY_COUNTS.pop((acc_id, path), None)
+                    _DELETED_PARENTS.discard((acc_id, path))
+            if not active and _DRAINING.get(acc_id) is active:
+                del _DRAINING[acc_id]
 
 
 def emit_change_event(event: ChangeEvent) -> dict[str, Any]:
@@ -773,7 +842,7 @@ def emit_change_event(event: ChangeEvent) -> dict[str, Any]:
             clear_all=False,
         )
     except Exception as edge_exc:
-        logger.debug("edge webhook emit_change_event skipped err=%s", edge_exc)
+        logger.debug("edge webhook emit_change_event skipped err=%s", scrub_sensitive_text(str(edge_exc)))
 
     woken_sources: list[int] = []
     src_low = source.lower()
@@ -786,7 +855,7 @@ def emit_change_event(event: ChangeEvent) -> dict[str, Any]:
                 with _LOCK:
                     _STATS["monitor_wakeups"] += len(woken_sources)
         except Exception as hook_exc:
-            logger.debug("monitor internal hook skipped account=%s err=%s", acc_name, hook_exc)
+            logger.debug("monitor internal hook skipped account=%s err=%s", acc_name, scrub_sensitive_text(str(hook_exc)))
 
     if event.write_through_done or acc_id <= 0:
         return {
@@ -803,6 +872,17 @@ def emit_change_event(event: ChangeEvent) -> dict[str, Any]:
         bucket.update(merged)
         collapsed = coalesce_dirty_paths(bucket)
         _DIRTY_DIRS[acc_id] = set(collapsed)
+        for p in bucket:
+            key = (acc_id, p)
+            if p not in _DIRTY_DIRS[acc_id]:
+                _DELETED_PARENTS.discard(key)
+                _DIRTY_RETRY_COUNTS.pop(key, None)
+            elif p in merged:
+                _QUARANTINED.pop(key, None)
+                if event.source == "sync_executor:delete_source":
+                    _DELETED_PARENTS.add(key)
+                else:
+                    _DELETED_PARENTS.discard(key)
         if len(collapsed) < before_cnt:
             _STATS["coalesced_count"] += max(0, before_cnt - len(collapsed))
         _DIRTY_ACCOUNT_META[acc_id] = (acc_name, drive_type)
@@ -812,7 +892,7 @@ def emit_change_event(event: ChangeEvent) -> dict[str, Any]:
             try:
                 prev_timer.cancel()
             except Exception as exc:
-                logger.debug("cancel prev debounce timer ignored account_id=%s err=%s", acc_id, exc)
+                logger.debug("cancel prev debounce timer ignored account_id=%s err=%s", acc_id, scrub_sensitive_text(str(exc)))
         delay = max(0.05, float(event.debounce_seconds))
         timer = threading.Timer(delay, flush_dirty_dirs_now, kwargs={"account_id": acc_id, "source": source})
         timer.daemon = True
@@ -936,7 +1016,7 @@ def report_cache_miss_and_heal(
             clear_all=False,
         )
     except Exception as edge_exc:
-        logger.debug("edge webhook report_cache_miss_and_heal skipped err=%s", edge_exc)
+        logger.debug("edge webhook report_cache_miss_and_heal skipped err=%s", scrub_sensitive_text(str(edge_exc)))
 
     if refresh_fn is None:
         return {

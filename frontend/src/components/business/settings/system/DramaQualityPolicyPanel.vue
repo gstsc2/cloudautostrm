@@ -84,10 +84,10 @@ const OLD_ACTION_OPTIONS: Array<{ value: DramaQualityOldFileAction; label: strin
 ]
 
 const PROFILE_META: Array<{ key: DramaQualityProfileKey; label: string; hint: string }> = [
-  { key: 'tv', label: '电视剧（tv）', hint: '连载追更主力，推荐先等高画质（19:30 兜底）+ 后续洗版' },
-  { key: 'movie', label: '电影（movie）', hint: '单片更新周期长，推荐直接入库后有 4K 自动洗版' },
-  { key: 'anime', label: '动漫（anime）', hint: '多为 1080p 字幕组源，默认极速直存，可按需单独开启' },
-  { key: 'variety', label: '综艺（variety）', hint: '更看重时效，默认极速直存，可按需开启短窗口等待' },
+  { key: 'tv', label: '电视剧', hint: '连载追更主力，推荐先等高画质（19:30 兜底）+ 后续洗版' },
+  { key: 'movie', label: '电影', hint: '单片更新周期长，推荐直接入库后有 4K 自动洗版' },
+  { key: 'anime', label: '动漫', hint: '多为 1080p 字幕组源，默认极速直存，可按需单独开启' },
+  { key: 'variety', label: '综艺', hint: '更看重时效，默认极速直存，可按需开启短窗口等待' },
 ]
 
 function makeDefaultConfig(): DramaQualityPolicyConfig {
@@ -430,7 +430,7 @@ onMounted(() => {
 
           <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.18)] p-3.5 space-y-1.5">
             <label class="block text-xs">
-              <span class="font-semibold text-[hsl(var(--foreground))]">全局生效范围（scope）</span>
+              <span class="font-semibold text-[hsl(var(--foreground))]">全局生效范围</span>
               <select
                 v-model="form.scope"
                 :disabled="!canWrite"
@@ -593,7 +593,7 @@ onMounted(() => {
             </label>
 
             <label class="block text-xs">
-              <span class="text-[11px] text-[hsl(var(--muted-foreground))]">目标画质（target）</span>
+              <span class="text-[11px] text-[hsl(var(--muted-foreground))]">目标画质</span>
               <select
                 v-model="form.profiles[meta.key].target_quality"
                 :disabled="!canWrite"
@@ -606,7 +606,7 @@ onMounted(() => {
             </label>
 
             <label class="block text-xs">
-              <span class="text-[11px] text-[hsl(var(--muted-foreground))]">洗版封顶（cutoff）</span>
+              <span class="text-[11px] text-[hsl(var(--muted-foreground))]">洗版封顶画质</span>
               <select
                 v-model="form.profiles[meta.key].cutoff_quality"
                 :disabled="!canWrite"

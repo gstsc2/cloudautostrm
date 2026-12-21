@@ -6,9 +6,9 @@ import json
 import logging
 import re
 import traceback
-from datetime import datetime, timezone
+from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -20,15 +20,15 @@ from app.extensions.runtime.plugin_hooks import PluginHookRunner, plugin_key_fro
 from app.extensions.runtime.plugin_loader import sync_plugin_definitions
 from app.extensions.runtime.plugin_registry import PluginRegistry
 from app.extensions.runtime.task_executor_parts.drama_links_runner import SHARE_LINK_STAGES
+from app.extensions.runtime.task_executor_parts.cross_drive_runner import transfer_with_backups
 from app.extensions.runtime.task_executor_parts.history_and_state import (
     ExecutionPayload,
     _plugin_meta_value,
     _truncate,
 )
-from app.models.drive_account import DriveAccount
 from app.models.task import Task
 from app.models.task_execution import TaskExecution
-from app.services import audit
+from app.services import audit, drama_autosource_ephemeral as ephemeral
 from app.services.drama_share_autoupdate import is_115_auto_update_task, resolve_drama_shareurl_update
 
 logger = logging.getLogger(__name__)
@@ -38,6 +38,79 @@ def _te_mod():
     from app.extensions.runtime import task_executor
 
     return task_executor
+
+
+def _can_search_after_transfer(task_data: dict, task: Task) -> bool:
+    if "selected_fids" in (task_data.get("extra") or {}):
+        return False
+    if task_data.get("task_type") != "drama" or task_data.get("_autoupdate_searched_in_prep"):
+        return False
+    if not str(getattr(task, "shareurl", "") or "").strip() or getattr(task, "shareurl_ban", None):
+        return True
+    extra = task_data.get("extra") or {}
+    cfg = extra.get("auto_search")
+    if not isinstance(cfg, dict):
+        return True
+    trigger = str(cfg.get("trigger") or "").strip().lower()
+    if trigger == "on_missing":
+        return False
+    return bool(not cfg.get("keep_manual") or extra.get("dynamic_search_each_run")
+                or trigger in {"when_outdated", "both"})
+
+
+def _same_drive_backups(task: Task) -> list[dict]:
+    from app.services.drama_link_stability import same_share
+    from app.services.task_share_links import STATUS_INVALID, load_share_links
+
+    if task.task_type != "drama":
+        return []
+    drive = AdapterRegistry.detect_drive_type(task.shareurl)
+    return [link for link in load_share_links(task)
+            if drive and link["status"] != STATUS_INVALID and not same_share(link["url"], task.shareurl)
+            and AdapterRegistry.detect_drive_type(link["url"]) == drive]
+
+
+def _promote_confirmed_backup(db: Session, task_id: int, banned_url: str, started_at: datetime, data=None, snapshot_id=None):
+    """Only promote a file identified in this run, the destination and a complete preview."""
+    from app.services.drama_landing_proof import backup_landed_names
+    from app.services._parts_b7_fix2.binding import verified_preview
+    from app.services.task_share_links import promote_link, remember_landing
+
+    row = db.get(Task, task_id)
+    from app.schemas.task_browse import SharePreviewBatchIn
+    from app.services.drama_share_repair_gates import (
+        capture_binding_snapshot, manual_search_locked, verify_binding_lock_before_switch, resolve_effective_target_season,
+    )
+    from app.services.share_preview_batch import preview_share_batch
+    from app.services.drama_start_anchor import task_extra
+
+    if not row or not row.shareurl_ban or row.shareurl != banned_url or manual_search_locked(row) or not snapshot_id:
+        return None
+    snapshot = capture_binding_snapshot(row)
+    extra = task_extra(row)
+    season = resolve_effective_target_season(row, extra.get("target_season", extra.get("season")))
+    for link in _same_drive_backups(row):
+        url = link["url"]
+        names = backup_landed_names(db, row, data or {}, snapshot_id, url, started_at)
+        if names:
+            out, _ = preview_share_batch(db, SharePreviewBatchIn(shareurls=[url], account_name=row.account_name))
+            if not any(item.shareurl == url and verified_preview(
+                    item, row.taskname, media_type=row.tmdb_media_type or "tv", season=season,
+                    tmdb_id=row.tmdb_id, landed=names) for item in out.items):
+                continue
+            if not verify_binding_lock_before_switch(db, row, snapshot, automatic=True)[0]:
+                return None
+            remember_landing(db, row, url)
+            if promote_link(db, task_id, url, source="repair"):
+                from app.services.drama_share_repair_gates import build_repair_stage_state, update_task_repair_stage
+
+                state = build_repair_stage_state(candidate_found=True, resource_ready=True, binding_switched=True,
+                                                 detail={"used_backup": True})
+                state.update(cloud_saved=True, strm_generated=False, library_confirmed=False)
+                update_task_repair_stage(row, state)
+                db.flush()
+                return row.shareurl, row.shareurl_list_json
+    return None
 
 
 class TaskBodyRunnerMixin:
@@ -51,68 +124,26 @@ class TaskBodyRunnerMixin:
         persist_execution: bool,
         quality_now_utc: datetime,
     ) -> tuple[str, Any]:
-        if not getattr(active_adapter, 'is_active', False):
-            active_adapter.init()
-        active_acc_name = str(
-            getattr(active_adapter, "account_name", None)
-            or task_data.get("account_name")
-            or ""
-        ).strip()
+        from app.services.ingest_account_guard import verify_ingest_account
+
+        active_acc_name = str(getattr(active_adapter, "account_name", "") or "").strip()
         active_drive_type = str(getattr(active_adapter, "DRIVE_TYPE", "") or "").strip().lower()
         if active_drive_type == "189":
             active_drive_type = "cloud189"
-        if not active_drive_type:
-            raw_share = str(task_data.get("shareurl") or "").strip()
-            if raw_share:
-                detected_dt = str(AdapterRegistry.detect_drive_type(raw_share) or "").strip().lower()
-                active_drive_type = "cloud189" if detected_dt == "189" else detected_dt
-        active_acc_id: int | None = None
 
-        def _resolve_runtime_account(db: Session) -> tuple[int | None, str, str]:
-            from app.services.drive_accounts import account_sort_key
+        def _resolve_runtime_account(db: Session) -> int:
+            return verify_ingest_account(
+                db, active_adapter, task_data.get("_runtime_account_name") or active_acc_name,
+                task_data.get("_runtime_drive_type") or active_drive_type, task_data.get("_account_generation")
+            )
 
-            if active_acc_name:
-                if active_drive_type:
-                    row = db.execute(
-                        select(DriveAccount.id, DriveAccount.name, DriveAccount.drive_type).where(
-                            DriveAccount.name == active_acc_name,
-                            DriveAccount.drive_type == active_drive_type,
-                        )
-                    ).first()
-                    if row is not None:
-                        return int(row[0]), str(row[1] or active_acc_name).strip(), str(row[2] or active_drive_type).strip().lower()
-                row = db.execute(
-                    select(DriveAccount.id, DriveAccount.name, DriveAccount.drive_type).where(
-                        DriveAccount.name == active_acc_name
-                    )
-                ).first()
-                if row is not None:
-                    return int(row[0]), str(row[1] or active_acc_name).strip(), str(row[2] or active_drive_type).strip().lower()
-            if active_drive_type:
-                candidates = (
-                    db.execute(
-                        select(DriveAccount).where(
-                            DriveAccount.drive_type == active_drive_type,
-                            DriveAccount.enabled.is_(True),
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-                if candidates:
-                    candidates.sort(key=account_sort_key)
-                    chosen = candidates[0]
-                    return (
-                        int(chosen.id),
-                        str(chosen.name or active_acc_name).strip(),
-                        str(chosen.drive_type or active_drive_type).strip().lower(),
-                    )
-            return None, active_acc_name, active_drive_type
-
-        try:
-            active_acc_id, active_acc_name, active_drive_type = self._read_with_session(_resolve_runtime_account)
-        except Exception as acc_id_exc:
-            logger.debug("task_executor resolve runtime account id skipped acc=%s: %s", active_acc_name, acc_id_exc)
+        # 等待写锁期间账号可能已停用或改为播放/灾备角色，必须重读，不能借同盘其他行授权。
+        active_acc_id = self._read_with_session(_resolve_runtime_account)
+        if not getattr(active_adapter, "is_active", False):
+            if not active_adapter.init() or not active_adapter.is_active:
+                raise RuntimeError(f"账号「{active_acc_name}」登录失效，请重新登录。")
+            active_acc_id = self._read_with_session(_resolve_runtime_account)
+        task_data["task_id"] = int(getattr(task, "id", 0) or 0)
         task_data["_runtime_account_id"] = active_acc_id
         task_data["_runtime_account_name"] = active_acc_name
         task_data["_runtime_drive_type"] = active_drive_type
@@ -123,15 +154,19 @@ class TaskBodyRunnerMixin:
         if tt_norm in ("drama", "generic", ""):
             log.set_stage("execute_drama" if tt_norm == "drama" else "execute_generic")
             log.section("转存任务")
-            res_tree = self._execute_drama_all_links(
-                task=task,
-                task_data=task_data,
-                adapter=active_adapter,
-                log=log,
-                persist_execution=persist_execution,
-            )
-            self._persist_transferred_history(task=task, tree=res_tree)
-            self._sync_drama_progress_index_from_tree(task=task, tree=res_tree, account_id=active_acc_id)
+            from app.services.drama_start_anchor import binding_version
+            task_data["_transfer_binding"] = (task.task_uid, task.shareurl, binding_version(task),
+                                              active_acc_name, task_data["savepath"])
+            from app.services.drama_writer_scope import transfer_sequence
+            with transfer_sequence(task.id, active_adapter) as guarded:
+                res_tree = self._execute_drama_all_links(
+                    task=task, task_data=task_data, adapter=guarded, log=log, persist_execution=persist_execution,
+                )
+            if task_data.get("_linkless"):
+                ephemeral.persist_history(self, task, res_tree, active_acc_id, task_data)
+            else:
+                self._persist_transferred_history(task=task, tree=res_tree, account_id=active_acc_id)
+
             if persist_execution:
                 self._persist_quality_state(task=task, tree=res_tree, now_utc=quality_now_utc)
         else:
@@ -197,7 +232,7 @@ class TaskBodyRunnerMixin:
             has_new_files=has_new_files,
             log=log,
         )
-        if str(task_data.get("task_type") or "") == "drama" and self._read_with_session(
+        if _can_search_after_transfer(task_data, task) and self._read_with_session(
             lambda db: is_115_auto_update_task(db, db.get(Task, task_id), respect_toggle=True) if db.get(Task, task_id) is not None else False
         ):
             log.set_stage("shareurl_autoupdate_after")
@@ -214,10 +249,12 @@ class TaskBodyRunnerMixin:
                     se = ""
                     if season is not None and episode is not None:
                         se = f" S{int(season):02d}E{int(episode):02d}"
+                    from app.services.drama_share_expiry import redact_share_url_for_log
+
                     log.line(
                         "OK: 自动换链成功"
-                        f"{se} old={str(update_result.get('old_shareurl') or '').strip()}"
-                        f" new={str(update_result.get('new_shareurl') or '').strip()}"
+                        f"{se} old={redact_share_url_for_log(update_result.get('old_shareurl'))}"
+                        f" new={redact_share_url_for_log(update_result.get('new_shareurl'))}"
                     )
                 elif bool(update_result.get("checked")):
                     reason = str(update_result.get("reason") or "未找到更高集数链接")
@@ -244,17 +281,24 @@ class TaskBodyRunnerMixin:
                     adapter=adapter,
                     log=log,
                 )
-            except Exception:
+            except Exception as exc:
+                from app.services.operation_logs import write_operation_log
+                log.line(f"保存路径快照刷新失败（{type(exc).__name__}）")
+                self._write_with_session(lambda db: write_operation_log(
+                    db, module="drama", action="savepath_scan", status="failed", trigger="scheduler",
+                    target_type="task", target_id=str(task_id), summary="转存目录扫描失败，保留历史快照"))
                 snapshot_row_id = None
+        scan_ok = False
         if has_new_files:
             try:
-                self._trigger_targeted_lsdir_refresh(
+                scan_result = self._trigger_targeted_lsdir_refresh(
                     task=task,
                     task_data=task_data,
                     adapter=adapter,
                     tree=tree,
                     log=log,
                 )
+                scan_ok = scan_result is True or (isinstance(scan_result, dict) and scan_result.get("ok") is True)
             except Exception as exc:
                 logger.warning(
                     "任务执行后触发 ls_dir 缓存增量刷新失败 task_id=%s task_uid=%s err=%s",
@@ -263,6 +307,22 @@ class TaskBodyRunnerMixin:
                     str(exc),
                 )
                 log.line(f"WARN: ls_dir 缓存增量刷新触发失败 err={str(exc).strip() or type(exc).__name__}")
+        if persist_execution and task_id > 0 and is_drama_task and not task_data.get("_linkless"):
+            try:
+                from app.services.drama_landing_proof import verify_replacement
+                if (snapshot_row_id and has_new_files and task.shareurl_ban
+                        and "selected_fids" not in (task_data.get("extra") or {})):
+                    backup = self._write_with_session(lambda db: _promote_confirmed_backup(
+                        db, task_id, task.shareurl, log.started_at, task_data, snapshot_row_id))
+                    if backup:
+                        task.shareurl, task.shareurl_list_json = backup
+                        task.shareurl_ban = task.startfid = task_data["startfid"] = None
+                        task_data["shareurl"] = task.shareurl
+                self._write_with_session(lambda db: verify_replacement(
+                    db, task_id, task_data, snapshot_row_id, has_new_files=has_new_files, scan_ok=scan_ok,
+                ))
+            except Exception as exc:
+                logger.debug("更新换链媒体库验证阶段跳过 task_id=%s err=%s", task_id, exc)
         return has_new_files, snapshot_row_id
 
     def _run_post_transfer_unarchive_and_plugins(
@@ -341,7 +401,7 @@ class TaskBodyRunnerMixin:
                 log.line(f"INFO: {key}（无 task_after）")
                 continue
             log.line(f"RUN: {key}（task_after）")
-        PluginHookRunner.task_after(plugins, [task_data], default_adapter or adapter, emit_line=log.line)
+        PluginHookRunner.task_after(plugins, [task_data], adapter or default_adapter, emit_line=log.line)
         return task_data, plugins
 
 
@@ -349,6 +409,7 @@ class TaskBodyRunnerMixin:
     def _run_transfer_with_account_failover(
         self,
         *,
+        write_lease: ExitStack,
         task: Task,
         task_data: dict[str, Any],
         adapter: Any,
@@ -359,22 +420,57 @@ class TaskBodyRunnerMixin:
         quality_now_utc: datetime,
     ) -> tuple[str, Any, Any, str]:
         from app.services import account_selector
+        from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
 
-        try:
-            with account_selector.acquire_inflight(selected_account_name):
-                task_type_norm, tree = self._run_transfer_with_adapter_core(
-                    active_adapter=adapter,
+        original_path = str(task_data.get("savepath") or getattr(task, "savepath", "") or "/")
+        original_meta = (task_data.get("extra") or {}).get("savepath_auto")
+
+        def transfer(active_adapter: Any, name: str):
+            drive_type = str(
+                getattr(active_adapter, "DRIVE_TYPE", "") or task_data.get("drive_type") or ""
+            ).strip().lower()
+            if drive_type == "189":
+                drive_type = "cloud189"
+            generations = getattr(account_manager, "account_generations", None)
+            if generations is not None:
+                if name not in generations:
+                    raise RuntimeError("转存账号不匹配，请重新选择账号。")
+                task_data["_account_generation"] = generations[name]
+            else:
+                from app.models.drive_account import DriveAccount
+
+                task_data["_account_generation"] = self._read_with_session(lambda db: db.execute(
+                    select(DriveAccount.id, DriveAccount.credential_epoch).where(DriveAccount.name == name)
+                ).first())
+            self._prepare_runtime_destination(task, task_data, log, name, drive_type, original_path, original_meta)
+            paths = [task_data["savepath"]]
+            if drive_type == "uc":
+                paths.append("/来自：分享")
+            write_lease.enter_context(acquire_account_write(
+                normalize_account_key(name or task_data.get("account_name") or getattr(task, "account_name", None)),
+                paths=paths,
+                owner=f"drama:{getattr(task, 'taskname', '') or getattr(task, 'id', '')}",
+                wait_seconds=120.0,
+            ))
+            with account_selector.acquire_inflight(name):
+                return self._run_transfer_with_adapter_core(
+                    active_adapter=active_adapter,
                     task=task,
                     task_data=task_data,
                     log=log,
                     persist_execution=persist_execution,
                     quality_now_utc=quality_now_utc,
                 )
+
+        try:
+            task_type_norm, tree = transfer(adapter, selected_account_name)
             account_selector.record_outcome(selected_account_name, ok=True)
             return task_type_norm, tree, adapter, selected_account_name
         except Exception as first_exc:
+            # 切号前释放主账号，避免两个任务交叉切换时互等。
+            write_lease.close()
             err_kind = account_selector.is_account_level_error(first_exc)
-            if not err_kind or isinstance(first_exc, SkipTask):
+            if not err_kind or isinstance(first_exc, SkipTask) or "selected_fids" in (task_data.get("extra") or {}):
                 raise
             account_selector.record_outcome(selected_account_name, ok=False, error_kind=err_kind)
             backup_adapter = None
@@ -392,15 +488,7 @@ class TaskBodyRunnerMixin:
             adapter = backup_adapter
             selected_account_name = backup_name
             try:
-                with account_selector.acquire_inflight(selected_account_name):
-                    task_type_norm, tree = self._run_transfer_with_adapter_core(
-                        active_adapter=adapter,
-                        task=task,
-                        task_data=task_data,
-                        log=log,
-                        persist_execution=persist_execution,
-                        quality_now_utc=quality_now_utc,
-                    )
+                task_type_norm, tree = transfer(adapter, selected_account_name)
                 account_selector.record_outcome(selected_account_name, ok=True)
                 return task_type_norm, tree, adapter, selected_account_name
             except Exception as second_exc:
@@ -413,6 +501,7 @@ class TaskBodyRunnerMixin:
         self,
         task: Task,
         *,
+        write_lease: ExitStack,
         account_manager: Any = None,
         init_account_for_task: bool = True,
         log: ExecutionLog | None = None,
@@ -430,9 +519,12 @@ class TaskBodyRunnerMixin:
         log = log or ExecutionLog()
         log.set_stage("init")
         log.section("程序开始")
-        log.line(f"执行时间: {log.started_at.strftime('%Y-%m-%d %H:%M:%S')}")
+        started = log.started_at
+        local_start = (started if started.tzinfo else started.replace(tzinfo=timezone.utc)).astimezone(timezone(timedelta(hours=8)))
+        log.line(f"执行时间: {local_start.strftime('%Y-%m-%d %H:%M:%S')}")
         log.line(f"任务名称: {task.taskname}")
-        log.line(f"分享链接: {task.shareurl}")
+        from app.services.drama_candidate_log import safe_log
+        log.line("全自动无主链追更" if ephemeral.is_linkless_autosource(task) else f"分享链接: {safe_log(task.shareurl)}")
         log.line(f"保存路径: {task.savepath}")
         log.line("")
 
@@ -443,12 +535,7 @@ class TaskBodyRunnerMixin:
                 logger.warning("同步插件定义失败，将继续使用数据库已有插件配置: %s", exc)
         external_manager = account_manager is not None
         if account_manager is None:
-            if self.db is not None:
-                account_manager = _te_mod().DatabaseAccountManager(self.db)
-            else:
-                account_manager = self._read_with_session(
-                    lambda db: _te_mod().DatabaseAccountManager(db)
-                )
+            account_manager = self._read_with_session(lambda db: _te_mod().DatabaseAccountManager(db))
         quality_now_utc = quality_now_utc or datetime.now(timezone.utc)
         task_data, extra_cfg, preloaded_quality_policy, preloaded_tmdb_genres = self._prepare_task_data_and_rules(
             task=task,
@@ -467,6 +554,7 @@ class TaskBodyRunnerMixin:
             persist_execution=persist_execution,
             keep_runtime_tree=keep_runtime_tree,
             quality_now_utc=quality_now_utc, force_bypass_quality_wait=force_bypass_quality_wait, bypass_runweek=bypass_runweek,
+            manual_trigger=(audit_source == audit.SOURCE_MANUAL),
         )
         if early_exec is not None:
             return early_exec
@@ -486,20 +574,16 @@ class TaskBodyRunnerMixin:
         if no_adapter_exec is not None:
             return no_adapter_exec
 
-        from app.services import account_selector
-
         task_id = int(getattr(task, "id", 0) or 0)
         snapshot_row_id: int | None = None
         selected_account_name = str(getattr(adapter, "account_name", None) or getattr(adapter, "nickname", "") or "").strip()
         try:
-            if getattr(task, "shareurl_ban", None):
-                log.set_stage("shareurl_ban")
-                log.section("任务封禁")
-                log.line(f"跳过: {str(getattr(task, 'shareurl_ban', '') or '').strip()}")
-                raise SkipTask(f"分享链接异常已封禁：{str(getattr(task, 'shareurl_ban', '') or '').strip()}")
             log.set_stage("validate_account")
             log.section("验证账户")
-            task_type_norm, tree, adapter, selected_account_name = self._run_transfer_with_account_failover(
+            transfer = ephemeral.transfer if task_data.get("_linkless") else transfer_with_backups
+            task_type_norm, tree, adapter, selected_account_name = transfer(
+                self, banned=bool(not task_data.get("_linkless") and task.shareurl_ban and not _same_drive_backups(task)),
+                write_lease=write_lease,
                 task=task,
                 task_data=task_data,
                 adapter=adapter,
@@ -546,7 +630,7 @@ class TaskBodyRunnerMixin:
                 plugins=plugins,
                 persist_execution=persist_execution,
                 log=log,
-                repair_banned_after=repair_banned_after,
+                repair_banned_after=repair_banned_after and not task_data.get("_cross_drive_attempted"),
                 audit_enabled=audit_enabled,
                 audit_actor=audit_actor,
                 audit_source=audit_source,
@@ -558,9 +642,9 @@ class TaskBodyRunnerMixin:
             started_at=started_at,
             finished_at=datetime.now(timezone.utc).replace(tzinfo=None),
             tree_summary=payload.tree_summary,
-            message=payload.message,
+            message=safe_log(payload.message),
             stage=payload.stage,
-            run_log=payload.run_log,
+            run_log=safe_log(payload.run_log),
             adapter_snapshot=json.dumps(payload.adapter_snapshot, ensure_ascii=False),
             plugins_snapshot=json.dumps(payload.plugins_snapshot, ensure_ascii=False),
         )

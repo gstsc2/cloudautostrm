@@ -10,17 +10,16 @@ import re
 from typing import Any
 import xml.etree.ElementTree as ET
 
-import requests
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request, not_found
-from app.core.net_safety import humanize_adapter_error, validate_outbound_url
-from app.extensions.runtime.adapter_registry import AdapterRegistry
+from app.core.subscription_http import count_raw
 from app.models.extended_subscriptions import KeywordSubscription, RssItem, RssSubscription, TmdbSubscription
 from app.models.task import Task
-from app.services import operation_logs, resource_search, subscription_task_linker
-from app.services.tmdb_settings import get_or_create_tmdb_setting, get_tmdb_runtime_config
+from app.services import audit, operation_logs, resource_search, subscription_task_linker
+from app.services.subscription_source_health import run_sync, scope
+from app.services import subscription_discovery, subscription_rss, subscription_tmdb
 from app.thirdparty.tmdb_client import TMDBClient
 
 logger = logging.getLogger(__name__)
@@ -87,7 +86,7 @@ def list_keyword_subscriptions(db: Session) -> list[dict[str, Any]]:
     return [serialize_keyword_sub(r) for r in rows]
 
 
-def create_keyword_subscription(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+def create_keyword_subscription(db: Session, payload: dict[str, Any], *, actor=None, ip=None) -> dict[str, Any]:
     name = str(payload.get("name") or "").strip()
     keywords = [str(x).strip() for x in (payload.get("keywords") or []) if str(x).strip()]
     if not name:
@@ -111,10 +110,12 @@ def create_keyword_subscription(db: Session, payload: dict[str, Any]) -> dict[st
     )
     db.add(row)
     db.flush()
+    audit.audit_log(db, actor=actor, action="keyword_subscription.create", target_type="keyword_subscription",
+                    target_id=row.id, target_name=row.name, ip=ip)
     return serialize_keyword_sub(row)
 
 
-def update_keyword_subscription(db: Session, sub_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+def update_keyword_subscription(db: Session, sub_id: int, payload: dict[str, Any], *, actor=None, ip=None) -> dict[str, Any]:
     row = db.get(KeywordSubscription, int(sub_id))
     if row is None:
         raise not_found("KEYWORD_SUB_NOT_FOUND", "关键词订阅不存在")
@@ -147,74 +148,41 @@ def update_keyword_subscription(db: Session, sub_id: int, payload: dict[str, Any
         row.auto_create_task = bool(payload["auto_create_task"])
     if "task_defaults" in payload and payload["task_defaults"] is not None:
         row.task_defaults_json = _dumps_json(payload["task_defaults"])
+    toggle = payload.keys() == {"enabled"} and payload["enabled"] is not None
+    action = "keyword_subscription.toggle" if toggle else "keyword_subscription.update"
     db.flush()
+    audit.audit_log(db, actor=actor, action=action, target_type="keyword_subscription",
+                    target_id=row.id, target_name=row.name, enabled=row.enabled, ip=ip)
     return serialize_keyword_sub(row)
 
 
-def delete_keyword_subscription(db: Session, sub_id: int) -> None:
+def delete_keyword_subscription(db: Session, sub_id: int, *, actor=None, ip=None) -> None:
     row = db.get(KeywordSubscription, int(sub_id))
     if row is None:
         raise not_found("KEYWORD_SUB_NOT_FOUND", "关键词订阅不存在")
     db.delete(row)
     db.flush()
+    audit.audit_log(db, actor=actor, action="keyword_subscription.delete", target_type="keyword_subscription",
+                    target_id=row.id, target_name=row.name, ip=ip)
 
 
-def run_keyword_subscription(db: Session, sub_id: int, *, trigger: str = "manual") -> dict[str, Any]:
-    row = db.get(KeywordSubscription, int(sub_id))
-    if row is None:
-        raise not_found("KEYWORD_SUB_NOT_FOUND", "关键词订阅不存在")
+def run_keyword_subscription(db: Session | None, sub_id: int, *, trigger: str = "manual") -> dict[str, Any]:
+    return run_sync(
+        db,
+        KeywordSubscription,
+        sub_id,
+        "keyword",
+        "关键词",
+        lambda row, batch: subscription_task_linker.prepare_keywords(db, row, batch, subscription_discovery.fetch_keywords, resource_search.fetch_task_suggestions),
+        lambda writer, row, batch: _apply_keywords(writer, row, batch, trigger),
+        force_half_open=(str(trigger or "").strip().lower() == "manual"),
+    )
 
-    keywords: list[str] = _loads_json(row.keywords_json, [])
-    excludes: list[str] = [x.lower() for x in _loads_json(row.exclude_json, [])]
-    drive_types: list[str] = [x.lower() for x in _loads_json(row.drive_types_json, [])]
-    qualities: list[str] = [x.lower() for x in _loads_json(row.quality_json, [])]
-    defaults: dict[str, Any] = _loads_json(row.task_defaults_json, {})
 
+def _apply_keywords(db, row, batch, trigger):
     row.last_run_at = _utc_naive_now()
-    raw_pool: dict[str, dict[str, Any]] = {}
-    source_errors: list[str] = []
-
-    for kw in keywords:
-        items, _changed, msg = resource_search.fetch_task_suggestions(
-            db,
-            keyword=kw,
-            deep=1,
-            drive_types=drive_types or None,
-        )
-        if msg and "搜索源异常" in str(msg):
-            source_errors.append(str(msg))
-        for item in items or []:
-            url = str(item.get("shareurl") or "").strip()
-            if not url:
-                continue
-            raw_pool.setdefault(url, dict(item))
-
-    matched: list[dict[str, Any]] = []
-    for url, item in raw_pool.items():
-        title = str(item.get("taskname") or item.get("content") or "").strip()
-        hay = f"{title} {item.get('content') or ''}".lower()
-        if row.match_mode == "all" and not all(k.lower() in hay for k in keywords):
-            continue
-        if excludes and any(ex in hay for ex in excludes):
-            continue
-        if qualities and not any(q in hay for q in qualities):
-            continue
-        if drive_types:
-            dt = str(AdapterRegistry.detect_drive_type(url) or "").lower()
-            if dt and dt not in drive_types:
-                continue
-        matched.append(
-            {
-                "shareurl": url,
-                "taskname": title or keywords[0],
-                "source": item.get("source") or item.get("source_key") or "",
-                "datetime": str(item.get("datetime") or ""),
-            }
-        )
-
-    matched.sort(key=lambda x: x.get("datetime") or "", reverse=True)
-    matched = matched[: max(1, int(row.top_n or 5))]
-
+    defaults = _loads_json(row.task_defaults_json, {})
+    matched = batch.items
     created_tasks = 0
     if row.auto_create_task:
         for cand in matched:
@@ -227,27 +195,27 @@ def run_keyword_subscription(db: Session, sub_id: int, *, trigger: str = "manual
                 db,
                 title=cand["taskname"],
                 media_type="tv",
-                shareurl=url,
+                shareurl=batch.shares.get(url, (None, None))[0],
                 savepath=defaults.get("savepath"),
                 account_name=defaults.get("account_name"),
-                auto_search_share=False,
+                auto_search_share=True, share_prepared=True,
+                event_key=f"kw_sub:{row.id}:{cand['taskname']}",
+                preferred_delivery_mode=defaults.get("preferred_delivery_mode") or ("direct" if defaults.get("savepath") else "staging"),
+                staging_root=defaults.get("staging_root"),
+                category_matched=bool(defaults.get("category_matched")) if "category_matched" in defaults else False,
+                library_root=defaults.get("library_root") or defaults.get("savepath"),
             )
             if task is not None and action == "created":
                 extra = {"task_origin": f"keyword_sub:{row.id}"}
-                task.addition = _dumps_json(extra)
+                task.extra_json = _dumps_json({**_loads_json(task.extra_json, {}), **extra})
                 created_tasks += 1
                 cand["task_id"] = int(task.id)
 
-    row.last_matches_json = _dumps_json(matched)
-    if source_errors and not matched:
-        row.last_error = "；".join(dict.fromkeys(source_errors))[:1000]
-        row.consecutive_failures = int(row.consecutive_failures or 0) + 1
-        op_status = "failed"
-    else:
-        row.last_error = "；".join(dict.fromkeys(source_errors))[:1000] if source_errors else None
+    op_status = "failed" if batch.error else ("partial" if batch.warning else "success")
+    if not batch.error:
+        if batch.status != 304:
+            row.last_matches_json = _dumps_json(matched)
         row.last_success_at = _utc_naive_now()
-        row.consecutive_failures = 0
-        op_status = "success" if not source_errors else "partial"
 
     operation_logs.write_operation_log(
         db,
@@ -259,12 +227,14 @@ def run_keyword_subscription(db: Session, sub_id: int, *, trigger: str = "manual
         target_id=str(row.id),
         target_name=row.name,
         summary=f"关键词订阅「{row.name}」：命中 {len(matched)} 条，新建任务 {created_tasks} 个",
-        detail={"keywords": keywords, "matched": len(matched), "created_tasks": created_tasks, "errors": source_errors[:5]},
+        detail={"keywords": _loads_json(row.keywords_json, []), "matched": len(matched), "created_tasks": created_tasks,
+                "errors": [row.last_error] if row.last_error else []},
         error_message=row.last_error if op_status == "failed" else None,
     )
     db.flush()
     return {
         "ok": op_status != "failed",
+        "partial": op_status == "partial",
         "subscription": serialize_keyword_sub(row),
         "matched": len(matched),
         "created_tasks": created_tasks,
@@ -273,21 +243,18 @@ def run_keyword_subscription(db: Session, sub_id: int, *, trigger: str = "manual
     }
 
 
-def run_due_keyword_subscriptions(db: Session) -> dict[str, Any]:
-    rows = db.scalars(select(KeywordSubscription).where(KeywordSubscription.enabled.is_(True))).all()
-    checked = 0
-    ok_cnt = 0
-    failed_cnt = 0
-    for row in rows:
-        if not _is_due(row.last_run_at, row.interval_minutes):
-            continue
-        checked += 1
-        res = run_keyword_subscription(db, int(row.id), trigger="schedule")
-        if res.get("ok"):
-            ok_cnt += 1
-        else:
-            failed_cnt += 1
-    return {"checked": checked, "ok": ok_cnt, "failed": failed_cnt}
+def _run_due(db, model, last_at, sync):
+    from app.services.subscriptions import sync_due_source
+
+    with scope(db) as reader:
+        rows = reader.execute(select(model.id, last_at, model.interval_minutes).where(model.enabled.is_(True))).all()
+    due = [sub_id for sub_id, last, interval in rows if _is_due(last, interval)]
+    ok = sum(sync_due_source(db, sync, sub_id) for sub_id in due)
+    return {"checked": len(due), "ok": ok, "failed": len(due) - ok}
+
+
+def run_due_keyword_subscriptions(db: Session | None = None) -> dict[str, Any]:
+    return _run_due(db, KeywordSubscription, KeywordSubscription.last_run_at, run_keyword_subscription)
 
 
 # =============================================================================
@@ -367,7 +334,7 @@ def create_rss_subscription(db: Session, payload: dict[str, Any]) -> dict[str, A
     if not name:
         raise bad_request("RSS_SUB_NAME_REQUIRED", "请填写 RSS 订阅名称")
     try:
-        validate_outbound_url(feed_url)
+        subscription_rss.validate_feed_url(feed_url)
     except ValueError as exc:
         raise bad_request("RSS_FEED_URL_INVALID", str(exc))
     row = RssSubscription(
@@ -396,9 +363,11 @@ def update_rss_subscription(db: Session, sub_id: int, payload: dict[str, Any]) -
         row.enabled = bool(payload["enabled"])
     if "feed_url" in payload and payload["feed_url"] is not None:
         try:
-            validate_outbound_url(str(payload["feed_url"]))
+            subscription_rss.validate_feed_url(str(payload["feed_url"]).strip())
         except ValueError as exc:
             raise bad_request("RSS_FEED_URL_INVALID", str(exc))
+        if row.feed_url != str(payload["feed_url"]).strip()[:512]:
+            row.etag = row.last_modified = None
         row.feed_url = str(payload["feed_url"]).strip()[:512]
     if "include_regex" in payload:
         row.include_regex = _validate_safe_regex(payload.get("include_regex"))
@@ -426,6 +395,8 @@ def delete_rss_subscription(db: Session, sub_id: int) -> None:
 
 def parse_rss_or_atom(xml_text: str) -> list[dict[str, str]]:
     """使用 Python 标准库 xml.etree.ElementTree 解析 RSS 2.0 与 Atom Feed（零新增依赖）。"""
+    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)", xml_text, re.I):
+        raise ValueError("订阅源含不安全的文档声明")
     root = ET.fromstring(xml_text.strip())
     entries: list[dict[str, str]] = []
 
@@ -433,198 +404,119 @@ def parse_rss_or_atom(xml_text: str) -> list[dict[str, str]]:
         return tag.split("}", 1)[-1].lower() if "}" in tag else tag.lower()
 
     root_tag = _strip_ns(root.tag)
-    if root_tag == "feed":
-        # Atom
-        for elem in list(root):
-            if _strip_ns(elem.tag) != "entry":
-                continue
-            title = ""
-            link = ""
-            guid = ""
-            published = ""
-            for child in list(elem):
-                ct = _strip_ns(child.tag)
-                if ct == "title":
-                    title = (child.text or "").strip()
-                elif ct == "id":
-                    guid = (child.text or "").strip()
-                elif ct in ("updated", "published") and not published:
-                    published = (child.text or "").strip()
-                elif ct == "link":
-                    rel = (child.attrib.get("rel") or "alternate").lower()
-                    href = (child.attrib.get("href") or "").strip()
-                    if href and (rel == "alternate" or not link):
-                        link = href
-            if title:
-                guid = guid or link or hashlib.sha1(title.encode("utf-8")).hexdigest()[:32]
-                entries.append({"guid": guid[:255], "title": title[:512], "link": link[:512], "published_at": published[:64]})
-    else:
-        # RSS 2.0 / 1.0
-        for item in root.iter():
-            if _strip_ns(item.tag) != "item":
-                continue
-            title = ""
-            link = ""
-            guid = ""
-            published = ""
-            for child in list(item):
-                ct = _strip_ns(child.tag)
-                if ct == "title":
-                    title = (child.text or "").strip()
-                elif ct == "link":
-                    link = (child.text or "").strip()
-                elif ct == "guid":
-                    guid = (child.text or "").strip()
-                elif ct in ("pubdate", "date"):
-                    published = (child.text or "").strip()
-            if title:
-                guid = guid or link or hashlib.sha1(title.encode("utf-8")).hexdigest()[:32]
-                entries.append({"guid": guid[:255], "title": title[:512], "link": link[:512], "published_at": published[:64]})
+    if root_tag not in ("rss", "rdf", "feed") or (root_tag != "feed" and not any(
+            _strip_ns(node.tag) == "channel" for node in root)):
+        raise ValueError("返回内容不是有效的 RSS 或 Atom 订阅")
+    atom = root_tag == "feed"
+    tag, id_tag = ("entry", "id") if atom else ("item", "guid")
+    dates = ("updated", "published") if atom else ("pubdate", "date")
+    nodes = [node for node in (root if atom else root.iter()) if _strip_ns(node.tag) == tag]
+    count_raw(nodes)
+    for node in nodes:
+        title = link = guid = published = ""
+        for child in node:
+            ct = _strip_ns(child.tag)
+            text = (child.text or "").strip()
+            if ct == "title":
+                title = text
+            elif ct == id_tag:
+                guid = text
+            elif ct in dates and (not atom or not published):
+                published = text
+            elif ct == "link" and atom:
+                rel = (child.attrib.get("rel") or "alternate").lower()
+                href = (child.attrib.get("href") or "").strip()
+                if href and (rel == "alternate" or not link):
+                    link = href
+            elif ct == "link":
+                link = text
+        if not title:
+            continue
+        guid = guid or link or hashlib.sha1(title.encode("utf-8")).hexdigest()[:32]
+        entries.append({"guid": guid[:255], "title": title[:512], "link": link[:512], "published_at": published[:64]})
+    if nodes and not entries:
+        raise ValueError("订阅条目均缺少标题")
     return entries
 
 
-def sync_rss_subscription(db: Session, sub_id: int, *, trigger: str = "manual", xml_override: str | None = None) -> dict[str, Any]:
-    row = db.get(RssSubscription, int(sub_id))
-    if row is None:
-        raise not_found("RSS_SUB_NOT_FOUND", "RSS 订阅不存在")
-
-    row.last_fetched_at = _utc_naive_now()
-    defaults: dict[str, Any] = _loads_json(row.task_defaults_json, {})
-
-    try:
-        if xml_override is not None:
-            xml_text = xml_override
-            not_modified = False
-        else:
-            from app.core.net_safety import safe_http_request_bounded
-
-            headers = {"User-Agent": "cloudautostrm/2.7"}
-            if row.etag:
-                headers["If-None-Match"] = row.etag
-            if row.last_modified:
-                headers["If-Modified-Since"] = row.last_modified
-            resp, body_bytes = safe_http_request_bounded(
-                requests,
-                "GET",
-                row.feed_url,
-                headers=headers,
-                timeout=15,
-                max_bytes=10 * 1024 * 1024,
-                max_redirects=0,
-            )
-            if resp.status_code == 304:
-                not_modified = True
-                xml_text = ""
-            else:
-                resp.raise_for_status()
-                not_modified = False
-                xml_text = body_bytes.decode(resp.encoding or "utf-8", errors="replace")
-                if resp.headers.get("ETag"):
-                    row.etag = resp.headers["ETag"][:255]
-                if resp.headers.get("Last-Modified"):
-                    row.last_modified = resp.headers["Last-Modified"][:255]
-
-        if not_modified:
-            row.last_error = None
-            row.consecutive_failures = 0
-            db.flush()
-            return {"ok": True, "not_modified": True, "added": 0, "created_tasks": 0, "subscription": serialize_rss_sub(row)}
-
-        parsed_entries = parse_rss_or_atom(xml_text)
-    except Exception as exc:
-        err = humanize_adapter_error(exc)
-        row.last_error = err[:1000]
-        row.consecutive_failures = int(row.consecutive_failures or 0) + 1
-        operation_logs.write_operation_log(
-            db,
-            module="rss_sub",
-            action="sync",
-            status="failed",
-            trigger=trigger,
-            target_type="rss_subscription",
-            target_id=str(row.id),
-            target_name=row.name,
-            summary=f"RSS 订阅「{row.name}」抓取失败：{err}",
-            error_message=err,
-        )
-        db.flush()
-        return {"ok": False, "error": err, "added": 0, "created_tasks": 0, "subscription": serialize_rss_sub(row)}
-
-    from app.core.net_safety import safe_compile_regex, safe_regex_search
-
-    try:
-        inc_re = safe_compile_regex(row.include_regex, re.I, max_length=2048) if row.include_regex else None
-        exc_re = safe_compile_regex(row.exclude_regex, re.I, max_length=2048) if row.exclude_regex else None
-        tpl_re = safe_compile_regex(row.title_template, re.I, max_length=2048) if row.title_template else None
-    except (ValueError, re.error) as exc:
-        logger.warning("RSS 订阅 #%s 正则编译失败（已拦截）：%s", row.id, exc)
-        err = f"订阅正则规则不安全或非法：{exc}"
-        row.last_error = err[:1000]
-        row.consecutive_failures = int(row.consecutive_failures or 0) + 1
-        operation_logs.write_operation_log(
-            db,
-            module="rss_sub",
-            action="sync",
-            status="failed",
-            trigger=trigger,
-            target_type="rss_subscription",
-            target_id=str(row.id),
-            target_name=row.name,
-            summary=f"RSS 订阅「{row.name}」规则校验失败：{err}",
-            error_message=err,
-        )
-        db.flush()
-        return {"ok": False, "error": err, "added": 0, "created_tasks": 0, "subscription": serialize_rss_sub(row)}
-
-    existing_guids = set(
-        db.scalars(select(RssItem.guid).where(RssItem.subscription_id == int(row.id))).all()
+def sync_rss_subscription(db: Session | None, sub_id: int, *, trigger: str = "manual", xml_override: str | None = None) -> dict[str, Any]:
+    return run_sync(
+        db,
+        RssSubscription,
+        sub_id,
+        "rss",
+        "RSS ",
+        lambda row, batch: subscription_rss.fetch(db, row, batch, xml_override, parse_rss_or_atom),
+        lambda writer, row, batch: _apply_rss(writer, row, batch, trigger),
+        force_half_open=(str(trigger or "").strip().lower() == "manual"),
     )
+
+
+def _apply_rss(db, row, batch, trigger):
+    row.last_fetched_at = _utc_naive_now()
+    defaults = _loads_json(row.task_defaults_json, {})
+    if batch.error:
+        _log_failed(db, row, trigger, "rss", batch.error)
+        return {"ok": False, "error": batch.error, "added": 0, "created_tasks": 0, "subscription": serialize_rss_sub(row)}
+    if batch.status == 304:
+        return {"ok": True, "not_modified": True, "added": 0, "created_tasks": 0, "subscription": serialize_rss_sub(row)}
+
+    existing_rows = {
+        r.guid: r
+        for r in db.scalars(select(RssItem).where(RssItem.subscription_id == int(row.id))).all()
+    }
     added = 0
     created_tasks = 0
+    search_failed_count = 0
+    search_errors: list[str] = []
 
-    for entry in parsed_entries:
+    for entry in batch.items:
         guid = entry["guid"]
         title = entry["title"]
-        if guid in existing_guids:
+        prev_row = existing_rows.get(guid)
+        if prev_row is not None and (prev_row.status != "search_failed" or prev_row.task_id is not None):
             continue
-        if inc_re and not safe_regex_search(inc_re, title):
-            continue
-        if exc_re and safe_regex_search(exc_re, title):
-            continue
-
-        extracted = title
-        if tpl_re:
-            m = safe_regex_search(tpl_re, title)
-            if m:
-                extracted = (m.groupdict().get("name") or (m.group(1) if m.groups() else title) or title).strip()
-        from app.services.monitor_organize import identify
-
-        parsed_media = identify.parse_media_name(extracted)
-        media_title = parsed_media.title or extracted
-        media_type = parsed_media.media_type or "tv"
-
+        media_title, media_type = entry["media_title"], entry["media_type"]
         task_id: int | None = None
         status = "discovered"
         item_err: str | None = None
         if row.auto_create_task:
+            shareurl, search_error = batch.shares.get(media_title, (None, None))
             task, action = subscription_task_linker.ensure_drama_task_for_media(
                 db,
                 title=media_title,
                 media_type=media_type,
                 savepath=defaults.get("savepath"),
                 account_name=defaults.get("account_name"),
-                auto_search_share=True,
+                shareurl=shareurl,
+                auto_search_share=True, share_prepared=True,
+                event_key=f"rss_sub:{row.id}:{guid}",
+                preferred_delivery_mode=defaults.get("preferred_delivery_mode") or ("direct" if defaults.get("savepath") else "staging"),
+                staging_root=defaults.get("staging_root"),
+                category_matched=bool(defaults.get("category_matched")) if "category_matched" in defaults else False,
+                library_root=defaults.get("library_root") or defaults.get("savepath"),
             )
             if task is not None:
                 task_id = int(task.id)
                 status = "task_created" if action == "created" else "task_reused"
                 if action == "created":
                     created_tasks += 1
-            elif str(action).startswith("search_error:"):
-                status = "search_failed"
-                item_err = str(action)[len("search_error:") :]
+            elif search_error or action.startswith("search_error:"):
+                search_error = search_error or action.partition(":")[2]
+                search_failed_count += 1
+                search_errors.append(str(search_error))
+                if prev_row is not None:
+                    prev_row.error_message = str(search_error)[:500]
+                continue
             else:
                 status = "no_shareurl"
+
+        if prev_row is not None:
+            prev_row.task_id = task_id
+            prev_row.status = status
+            prev_row.error_message = item_err
+            added += 1
+            continue
 
         item_row = RssItem(
             subscription_id=int(row.id),
@@ -637,48 +529,59 @@ def sync_rss_subscription(db: Session, sub_id: int, *, trigger: str = "manual", 
             error_message=item_err,
         )
         db.add(item_row)
-        existing_guids.add(guid)
+        existing_rows[guid] = item_row
         added += 1
 
-    row.last_error = None
-    row.consecutive_failures = 0
+    if search_failed_count > 0:
+        batch.cursor = None
+        warn_msg = "；".join(dict.fromkeys(e.strip() for e in search_errors if e.strip()))[:2000]
+        batch.warning = warn_msg or "部分条目搜源失败，已保留待下轮重试"
+        row.last_error = batch.warning
+    else:
+        subscription_rss.defer_cursor(db, row, batch)
+
+    log_status = "partial" if search_failed_count > 0 else "success"
+    summary_msg = f"RSS 订阅「{row.name}」同步完成：解析 {batch.raw} 条，新增 {added} 条，新建任务 {created_tasks} 个"
+    if search_failed_count > 0:
+        summary_msg += f"，搜源暂失败 {search_failed_count} 条（待下轮重试）"
     operation_logs.write_operation_log(
         db,
         module="rss_sub",
         action="sync",
-        status="success",
+        status=log_status,
         trigger=trigger,
         target_type="rss_subscription",
         target_id=str(row.id),
         target_name=row.name,
-        summary=f"RSS 订阅「{row.name}」同步完成：解析 {len(parsed_entries)} 条，新增 {added} 条，新建任务 {created_tasks} 个",
-        detail={"parsed": len(parsed_entries), "added": added, "created_tasks": created_tasks},
+        summary=summary_msg,
+        detail={
+            "parsed": batch.raw,
+            "added": added,
+            "created_tasks": created_tasks,
+            "search_failed": search_failed_count,
+        },
+        error_message=batch.warning if search_failed_count > 0 else None,
     )
     db.flush()
-    return {
-        "ok": True,
-        "parsed": len(parsed_entries),
+    all_search_failed = search_failed_count > 0 and added == 0 and created_tasks == 0
+    out: dict[str, Any] = {
+        "ok": not all_search_failed,
+        "partial": bool(search_failed_count > 0),
+        "parsed": batch.raw,
         "added": added,
         "created_tasks": created_tasks,
+        "search_failed": search_failed_count,
         "subscription": serialize_rss_sub(row),
     }
+    if search_failed_count > 0:
+        out["warning"] = batch.warning
+        if all_search_failed:
+            out["error"] = batch.warning
+    return out
 
 
-def run_due_rss_subscriptions(db: Session) -> dict[str, Any]:
-    rows = db.scalars(select(RssSubscription).where(RssSubscription.enabled.is_(True))).all()
-    checked = 0
-    ok_cnt = 0
-    failed_cnt = 0
-    for row in rows:
-        if not _is_due(row.last_fetched_at, row.interval_minutes):
-            continue
-        checked += 1
-        res = sync_rss_subscription(db, int(row.id), trigger="schedule")
-        if res.get("ok"):
-            ok_cnt += 1
-        else:
-            failed_cnt += 1
-    return {"checked": checked, "ok": ok_cnt, "failed": failed_cnt}
+def run_due_rss_subscriptions(db: Session | None = None) -> dict[str, Any]:
+    return _run_due(db, RssSubscription, RssSubscription.last_fetched_at, sync_rss_subscription)
 
 
 # =============================================================================
@@ -770,97 +673,41 @@ def delete_tmdb_subscription(db: Session, sub_id: int) -> None:
     db.flush()
 
 
-def sync_tmdb_subscription(db: Session, sub_id: int, *, trigger: str = "manual", client_override: TMDBClient | None = None) -> dict[str, Any]:
-    row = db.get(TmdbSubscription, int(sub_id))
-    if row is None:
-        raise not_found("TMDB_SUB_NOT_FOUND", "TMDB 订阅不存在")
+def _log_failed(db, row, trigger, kind, error):
+    operation_logs.write_operation_log(
+        db, module=f"{kind}_sub", action="sync", status="failed", trigger=trigger,
+        target_type=f"{kind}_subscription", target_id=str(row.id), target_name=row.name,
+        summary=f"订阅「{row.name}」同步失败：{error}", error_message=error,
+    )
+    db.flush()
 
+
+def sync_tmdb_subscription(db: Session | None, sub_id: int, *, trigger: str = "manual", client_override: TMDBClient | None = None) -> dict[str, Any]:
+    return run_sync(
+        db,
+        TmdbSubscription,
+        sub_id,
+        "tmdb",
+        "TMDB ",
+        lambda row, batch: subscription_tmdb.fetch(db, row, batch, client_override),
+        lambda writer, row, batch: _apply_tmdb(writer, row, batch, trigger),
+        force_half_open=(str(trigger or "").strip().lower() == "manual"),
+    )
+
+
+def _apply_tmdb(db, row, batch, trigger):
     row.last_synced_at = _utc_naive_now()
-    params: dict[str, Any] = _loads_json(row.params_json, {})
-    defaults: dict[str, Any] = _loads_json(row.task_defaults_json, {})
-
-    if client_override is not None:
-        client = client_override
-    else:
-        setting = get_or_create_tmdb_setting(db)
-        cfg = get_tmdb_runtime_config(setting)
-        api_key = str(cfg.get("api_key") or "").strip()
-        language = str(cfg.get("language") or "zh-CN")
-        client = TMDBClient(api_key=api_key, language=language)
-    if not str(getattr(client, "api_key", "") or "").strip():
-        err = "未配置 TMDB API Key，请先在「系统设置 → TMDB 设置」填写"
-        row.last_error = err
-        row.consecutive_failures = int(row.consecutive_failures or 0) + 1
-        db.flush()
-        return {"ok": False, "error": err, "items": [], "created_tasks": 0, "subscription": serialize_tmdb_sub(row)}
-
-    try:
-        raw_items: list[dict[str, Any]] = []
-        if row.kind == "list":
-            list_id = str(params.get("list_id") or "").strip()
-            if not list_id:
-                raise ValueError("缺少 list_id")
-            data = client.get_list(list_id) or {}
-            raw_items = list(data.get("items") or [])
-        elif row.kind == "person":
-            person_id = int(params.get("person_id") or 0)
-            if person_id <= 0:
-                raise ValueError("缺少有效的 person_id")
-            raw_items = client.get_person_credits(person_id, media_type=row.media_type or "all")
-        else:
-            filters: dict[str, Any] = {"sort_by": row.sort_by or "popularity.desc"}
-            if row.min_vote and row.min_vote > 0:
-                filters["vote_average.gte"] = row.min_vote
-            if row.min_vote_count and row.min_vote_count > 0:
-                filters["vote_count.gte"] = row.min_vote_count
-            if row.year_from:
-                date_key = "primary_release_date.gte" if row.media_type == "movie" else "first_air_date.gte"
-                filters[date_key] = f"{int(row.year_from)}-01-01"
-            if row.year_to:
-                date_key = "primary_release_date.lte" if row.media_type == "movie" else "first_air_date.lte"
-                filters[date_key] = f"{int(row.year_to)}-12-31"
-            if isinstance(params.get("filters"), dict):
-                filters.update(params["filters"])
-            raw_items = client.discover(row.media_type or "tv", **filters)
-    except Exception as exc:
-        err = humanize_adapter_error(exc)
-        row.last_error = err[:1000]
-        row.consecutive_failures = int(row.consecutive_failures or 0) + 1
-        operation_logs.write_operation_log(
-            db,
-            module="tmdb_sub",
-            action="sync",
-            status="failed",
-            trigger=trigger,
-            target_type="tmdb_subscription",
-            target_id=str(row.id),
-            target_name=row.name,
-            summary=f"TMDB 订阅「{row.name}」同步失败：{err}",
-            error_message=err,
-        )
-        db.flush()
-        return {"ok": False, "error": err, "items": [], "created_tasks": 0, "subscription": serialize_tmdb_sub(row)}
-
-    normalized: list[dict[str, Any]] = []
+    defaults = _loads_json(row.task_defaults_json, {})
+    if batch.error:
+        _log_failed(db, row, trigger, "tmdb", batch.error)
+        return {"ok": False, "error": batch.error, "items": [], "created_tasks": 0, "subscription": serialize_tmdb_sub(row)}
+    normalized = batch.items
     created_tasks = 0
-    for item in raw_items[: max(1, int(row.top_n or 10))]:
-        tid = int(item.get("id") or 0)
-        if tid <= 0:
-            continue
-        mt = str(item.get("media_type") or (row.media_type if row.media_type in ("movie", "tv") else "tv")).lower()
-        title = str(item.get("title") or item.get("name") or item.get("original_title") or item.get("original_name") or "").strip()
-        if not title:
-            continue
-        date_val = str(item.get("release_date") or item.get("first_air_date") or "")
-        entry: dict[str, Any] = {
-            "tmdb_id": tid,
-            "media_type": mt,
-            "title": title,
-            "year": date_val[:4] if len(date_val) >= 4 else "",
-            "vote_average": float(item.get("vote_average") or 0.0),
-            "poster_path": item.get("poster_path"),
-        }
+    share_errors: list[str] = []
+    for entry in normalized:
+        title, mt, tid = entry["title"], entry["media_type"], entry["tmdb_id"]
         if row.auto_create_task:
+            share_val, share_err = batch.shares.get(title, (None, None))
             task, action = subscription_task_linker.ensure_drama_task_for_media(
                 db,
                 title=title,
@@ -868,29 +715,38 @@ def sync_tmdb_subscription(db: Session, sub_id: int, *, trigger: str = "manual",
                 tmdb_id=tid,
                 savepath=defaults.get("savepath"),
                 account_name=defaults.get("account_name"),
-                auto_search_share=True,
+                shareurl=share_val,
+                auto_search_share=True, share_prepared=True,
+                event_key=f"tmdb_sub:{row.id}:{tid}",
+                preferred_delivery_mode=defaults.get("preferred_delivery_mode") or ("direct" if defaults.get("savepath") else "staging"),
+                staging_root=defaults.get("staging_root"),
+                category_matched=bool(tid),
+                library_root=defaults.get("library_root") or defaults.get("savepath"),
             )
             if task is not None:
                 entry["task_id"] = int(task.id)
                 entry["task_action"] = action
                 if action == "created":
                     created_tasks += 1
-        normalized.append(entry)
-
-    row.last_items_json = _dumps_json(normalized)
-    row.last_error = None
-    row.consecutive_failures = 0
+            elif share_err:
+                share_errors.append(str(share_err))
+    if share_errors:
+        batch.warning = "；".join(dict.fromkeys(e.strip() for e in share_errors if e.strip()))[:2000]
+        row.last_error = batch.warning
+    if batch.status != 304:
+        row.last_items_json = _dumps_json(normalized)
     operation_logs.write_operation_log(
         db,
         module="tmdb_sub",
         action="sync",
-        status="success",
+        status="partial" if share_errors else "success",
         trigger=trigger,
         target_type="tmdb_subscription",
         target_id=str(row.id),
         target_name=row.name,
         summary=f"TMDB 订阅「{row.name}」同步完成：获取 {len(normalized)} 条，新建任务 {created_tasks} 个",
-        detail={"kind": row.kind, "count": len(normalized), "created_tasks": created_tasks},
+        detail={"kind": row.kind, "count": len(normalized), "created_tasks": created_tasks, "search_failed": len(share_errors)},
+        error_message=batch.warning if share_errors else None,
     )
     db.flush()
     return {
@@ -902,21 +758,8 @@ def sync_tmdb_subscription(db: Session, sub_id: int, *, trigger: str = "manual",
     }
 
 
-def run_due_tmdb_subscriptions(db: Session) -> dict[str, Any]:
-    rows = db.scalars(select(TmdbSubscription).where(TmdbSubscription.enabled.is_(True))).all()
-    checked = 0
-    ok_cnt = 0
-    failed_cnt = 0
-    for row in rows:
-        if not _is_due(row.last_synced_at, row.interval_minutes):
-            continue
-        checked += 1
-        res = sync_tmdb_subscription(db, int(row.id), trigger="schedule")
-        if res.get("ok"):
-            ok_cnt += 1
-        else:
-            failed_cnt += 1
-    return {"checked": checked, "ok": ok_cnt, "failed": failed_cnt}
+def run_due_tmdb_subscriptions(db: Session | None = None) -> dict[str, Any]:
+    return _run_due(db, TmdbSubscription, TmdbSubscription.last_synced_at, sync_tmdb_subscription)
 
 
 def create_task_for_extended_sub_item(
@@ -978,6 +821,11 @@ def create_task_for_extended_sub_item(
         savepath=defaults.get("savepath"),
         account_name=defaults.get("account_name"),
         auto_search_share=clean_share is None,
+        event_key=f"ext_sub:{src}:{subscription_id}:{clean_title}",
+        preferred_delivery_mode=defaults.get("preferred_delivery_mode") or ("direct" if defaults.get("savepath") else "staging"),
+        staging_root=defaults.get("staging_root"),
+        category_matched=bool(tmdb_id),
+        library_root=defaults.get("library_root") or defaults.get("savepath"),
     )
     if task is None:
         return {"ok": False, "task_id": None, "action": action, "message": f"未能创建追剧任务（{action}）"}

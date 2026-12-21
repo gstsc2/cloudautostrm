@@ -288,7 +288,11 @@ async function handleLogout() {
             @click="child.path && navigate(child.path)"
           >
             <component :is="child.icon" :size="15" class="flex-shrink-0" />
-            <span class="truncate">{{ child.label }}</span>
+            <span class="flex-1 truncate text-left">{{ child.label }}</span>
+            <span
+              v-if="child.proOnly"
+              class="shrink-0 rounded-full border border-[#E5B869]/50 bg-[#E5B869]/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[#795018] dark:text-[#E5B869]"
+            >Pro</span>
           </button>
         </div>
       </div>

@@ -29,6 +29,7 @@ from app.services.telegram_bot.handlers_helpers import (
     get_nested,
     parse_scalar,
     prune_draft_backup_links,
+    reconcile_share_autofill,
     set_nested,
     setting_display_values,
     setting_field_meta,
@@ -233,6 +234,21 @@ class EditorHandlerMixin:
             return
         self._show_home(db, chat_id, message_id=message_id)
 
+    def _editor_card_expired(self, session, chat_id: int, message_id: int, kind: str) -> bool:
+        if kind not in {"task", "sync", "account"}:
+            return False
+        if (
+            session.scene == f"{kind}_editor"
+            and (session.context or {}).get("draft")
+            and (not session.last_message_id or session.last_message_id == message_id)
+        ):
+            return False
+        self._edit_or_send(
+            chat_id, "这条编辑卡片已过期，请使用最新消息或返回首页重新操作。",
+            message_id=message_id, reply_markup=keyboard([[button("🏠 返回首页", "home")]]),
+        )
+        return True
+
     def _handle_editor_field_click(
         self,
         db: Session,
@@ -245,6 +261,8 @@ class EditorHandlerMixin:
         field: str,
     ) -> None:
         session = load_session_data(db, chat_id=chat_id, user_id=self.config.user_id)
+        if self._editor_card_expired(session, chat_id, message_id, kind):
+            return
         ctx = dict(session.context or {})
         draft = dict(ctx.get("draft") or {})
         if kind == "task" and field == "account_name":
@@ -356,12 +374,22 @@ class EditorHandlerMixin:
 
     def _handle_editor_save(self, db: Session, chat_id: int, message_id: int, *, kind: str, fields: list[dict[str, Any]], target_id: int | None) -> None:
         session = load_session_data(db, chat_id=chat_id, user_id=self.config.user_id)
+        if self._editor_card_expired(session, chat_id, message_id, kind):
+            return
         ctx = dict(session.context or {})
         draft = dict(ctx.get("draft") or {})
         if kind == "task":
-            set_nested(draft, "task_type", "drama")
+            reconcile_share_autofill(draft)
+            raw_url = str(get_nested(draft, "shareurl") or "").strip().lower()
+            cur_type = str(get_nested(draft, "task_type") or "").strip().lower()
+            if raw_url.startswith("magnet:?") or cur_type == "offline":
+                set_nested(draft, "task_type", "offline")
+                if not str(get_nested(draft, "savepath") or "").strip():
+                    set_nested(draft, "savepath", "/离线下载")
+            else:
+                set_nested(draft, "task_type", "drama")
         payload = collapse_payload(fields, draft)
-        if kind == "task":
+        if kind == "task" and payload.get("task_type") != "offline":
             # 草稿是链接列表的唯一来源：必须总是下发 shareurls，否则删除备用链接不会生效
             share_urls = draft_share_urls(draft)
             if share_urls:
@@ -421,9 +449,17 @@ class EditorHandlerMixin:
         except Exception as exc:
             self._send(chat_id, f"输入无效: {exc}")
             return
+        if kind == "task" and field in ("taskname", "savepath"):
+            auto = draft.get("__share_auto__", {})
+            auto.pop(field, None)
+            if field == "taskname" and value != draft.get(field) and auto.get("tmdb_id") == draft.get("tmdb_id"):
+                for key in ("tmdb_id", "tmdb_media_type", "__tmdb_title__", "savepath"):
+                    if key in auto and draft.get(key) == auto[key]:
+                        draft[key] = None if key == "tmdb_id" else ""
+                    auto.pop(key, None)
         set_nested(draft, field, value)
         if kind == "task" and field == "shareurl":
-            draft, _message = self._apply_task_share_autofill(db, draft)
+            draft, _message = self._apply_task_share_autofill(db, draft, editing=bool(target_id))
             # 主链接换盘后残留的异盘备用链接会让保存直接失败，这里直接丢弃
             dropped = prune_draft_backup_links(draft)
             if dropped:

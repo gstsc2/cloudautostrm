@@ -28,6 +28,14 @@ def _alembic_version(engine) -> str | None:
             return None
 
 
+def rotate_destination_identity(engine) -> None:
+    from sqlalchemy.orm import Session
+    from app.services.strm_v2.identity import rotate_restore_generation
+
+    with Session(engine) as db:
+        rotate_restore_generation(db, rotate_instance=True, reason="db_switch")
+
+
 def migrate(source_path: str, dest_url: str, *, wipe: bool, dry_run: bool, allow_skips: bool = False) -> None:
     src_file = Path(source_path)
     if not src_file.exists():
@@ -100,7 +108,11 @@ def migrate(source_path: str, dest_url: str, *, wipe: bool, dry_run: bool, allow
                         return ok, bad
 
                 for row in rows_iter:
-                    batch.append(dict(row))
+                    values = dict(row)
+                    if tname == "drive_account_lsdir_cache" and len(values["full_path"]) > 750:
+                        from app.services.lsdir_engine.cache_versions import path_fields
+                        values.update(path_fields(values["full_path"], mysql=True))
+                    batch.append(values)
                     if len(batch) >= BATCH_SIZE:
                         ok, bad = flush(batch)
                         copied += ok
@@ -139,7 +151,8 @@ def migrate(source_path: str, dest_url: str, *, wipe: bool, dry_run: bool, allow
             print(f"[FAILED] 共复制 {total_copied} 行，跳过 {total_skipped} 行，行数不一致表 {mismatch} 个")
             if not allow_skips:
                 sys.exit(2)
-        else:
+        rotate_destination_identity(dst_engine)
+        if not total_skipped and not mismatch:
             print(f"[DONE] 共复制 {total_copied} 行，跳过 0 行，全部表行数一致 ✔")
 
 

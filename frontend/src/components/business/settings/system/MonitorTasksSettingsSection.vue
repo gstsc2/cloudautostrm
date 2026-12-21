@@ -9,11 +9,11 @@ const router = useRouter()
 
 <template>
   <div class="space-y-4">
-    <!-- 聚焦主区：监控与整理目录 -->
+    <!-- 聚焦主区：监控整理 -->
     <section class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 shadow-sm space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 class="text-sm font-semibold text-[hsl(var(--foreground))]">监控与整理目录</h2>
+          <h2 class="text-sm font-semibold text-[hsl(var(--foreground))]">监控整理</h2>
           <p class="text-xs text-[hsl(var(--muted-foreground))]">
             每个目录卡一体化配置源路径、入库目标库、整理动作与后处理（删除目录卡会自动清理未被其他任务共用的监控源）
           </p>

@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.services.notifications.display import display_label, display_message
 from app.services.telegram_bot.formatters import (
     account_detail_keyboard,
     account_detail_message,
@@ -183,9 +184,9 @@ class SyncAccountHandlerMixin:
         lines = [f"账号 #{account_id} 认证", f"方式: {method or '-'}"]
         if method == "qrcode":
             lines.append(f"二维码链接: {payload.get('qrcode_url') or '-'}")
-            lines.append(f"状态: {payload.get('status') or 'NEW'}")
+            lines.append(f"状态: {display_label(payload.get('status') or 'NEW')}")
             if payload.get("message"):
-                lines.append(f"说明: {payload.get('message')}")
+                lines.append(f"说明: {display_message(payload.get('message'))}")
             rows.append([button("🔄 轮询状态", "auth", "poll"), button("🔁 重新开始", "auth", "restart")])
         elif method == "sms":
             lines.append(f"手机号: {payload.get('mobile') or '-'}")
@@ -275,7 +276,7 @@ class SyncAccountHandlerMixin:
             rows = self._actions(db).list_sync_executions(sync_task_id, limit=5)
             lines = [f"同步 #{sync_task_id} 最近执行"]
             for item in rows:
-                lines.append(f"#{item.get('id')} {item.get('status')} {item.get('message') or '-'}")
+                lines.append(f"#{item.get('id')} {display_label(item.get('status'))} {display_message(item.get('message') or '-')}")
             self._edit_or_send(chat_id, "\n".join(lines), message_id=message_id, reply_markup=keyboard([[button("🔄 返回同步详情", "syn", "detail", sync_task_id)], [button("🏠 首页", "home")]]))
         elif action == "delete":
             sync_task_id = int(parts[1])

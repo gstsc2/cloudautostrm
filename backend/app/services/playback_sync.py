@@ -51,6 +51,15 @@ DL302_SNAPSHOT_ONLY_KEYS: frozenset[str] = frozenset(
 )
 
 
+def routing_preview_pool():
+    """Only local playback engines can provide a live router snapshot."""
+    from app.services import core_client
+    if not core_client.is_local_core_available():
+        core_client.raise_core_unavailable("本机路由预演")
+    from app.services.dl2_redirect_parts import preview_pool
+    return preview_pool
+
+
 def get_app_role() -> str:
     raw = str(os.getenv("APP_ROLE") or getattr(settings, "app_role", "all") or "all").strip().lower()
     if raw in {"control", "all"}:
@@ -74,6 +83,19 @@ def is_control_with_split_playback() -> bool:
 def get_playback_internal_url() -> str:
     raw = str(os.getenv("CORE_BASE_URL") or os.getenv("DATAPLANE_UDS_ADDR") or "").strip()
     return raw.rstrip("/")
+
+
+def has_active_dataplane_gateway() -> bool:
+    """Return True when an external or UDS Go dataplane gateway is configured."""
+    if str(os.getenv("CORE_BASE_URL") or "").strip() or is_control_with_split_playback():
+        return True
+    try:
+        from app.services import uds_control_service
+
+        return bool(uds_control_service.get_dataplane_admin_addr())
+    except Exception as exc:
+        logger.debug("playback_sync has_active_dataplane_gateway skipped: %s", exc)
+        return False
 
 
 def _is_local_core_available_lazy() -> bool:
@@ -218,17 +240,49 @@ def apply_local_playback_invalidation(
                 )
 
     rp_reloaded = False
+    snapshot_ack: dict[str, Any] = {}
     if reload_reverse_proxy or clear_dl2_cache or invalidate_accounts or account_deleted or account_id is not None or batch_items:
         push_res = uds_svc.push_dataplane_snapshot()
-        rp_reloaded = bool(isinstance(push_res, dict) and push_res.get("ok"))
+        rp_reloaded = isinstance(push_res, dict) and push_res.get("ok") is True
+        if clear_dl2_cache and invalidate_accounts and uds_svc.get_dataplane_admin_addr():
+            # /internal/sync returns this result directly. Only the serving
+            # Core has access to its Go admin socket after a remote restore.
+            applied = rp_reloaded and push_res.get("applied") is True
+            metrics = uds_svc.fetch_dataplane_metrics(timeout=1.5) if applied else {}
+            confirmed = metrics.get("ok") is True and all(
+                key in push_res and metrics.get(key) == push_res[key] for key in ("boot_id", "version")
+            )
+            snapshot_ack = {
+                "applied": applied,
+                "license_policy": metrics.get("license_policy") if confirmed else None,
+            }
 
     return {
         "ok": True,
         "role": get_app_role(),
         "reverse_proxy_reloaded": rp_reloaded,
+        **snapshot_ack,
         **({"head_cache_cleared": head_cache_cleared} if head_cache_cleared is not None else {}),
         **({"diagnostic_sync": diag_sync_res} if diag_sync_res is not None else {}),
     }
+
+
+def dataplane_configured():
+    if is_control_with_split_playback() or os.getenv("CORE_BASE_URL"):
+        return True
+    if not _is_local_core_available_lazy():
+        return False
+    from app.services.uds_control_service import get_dataplane_admin_addr
+    return bool(get_dataplane_admin_addr())
+
+
+def clear_router_cooldown(db, account_id, *, clear_share=False):
+    if _is_local_core_available_lazy():
+        from app.services.dl2_redirect_parts.router import dl2_account_router
+        dl2_account_router.clear_account(account_id, db=db)
+        if clear_share:
+            from app.services.playback_replica.share_pool import clear_share_cooldown
+            clear_share_cooldown(db, account_id)
 
 
 def clear_account_error_cooldown_on_probe_ok(
@@ -257,7 +311,8 @@ def clear_account_error_cooldown_on_probe_ok(
             )
 
             dkey = DL2_DRIVE_TYPE_TO_KEY.get(clean_dt, clean_dt)
-            dl2_account_router.record_outcome(int(account_id), clean_name, dkey, ok=True)
+            from app.db.session import engine
+            dl2_account_router.record_outcome(int(account_id), clean_name, dkey, ok=True, session_bind=engine)
             record_dl2_auth_success(int(account_id))
         except Exception as exc:
             logger.debug("clear dl2_account_router cooldown skipped account_id=%s err=%s", account_id, exc)
@@ -331,7 +386,21 @@ def notify_playback_sync(
 
 
 def probe_playback_process(*, timeout: float = 2.0) -> dict[str, Any]:
-    """探测 Go 数据面 `dataplane.sock` `/go-admin/v1/metrics` 实时存活与反代状态。"""
+    """探测实际负责播放的外置 Core 或本机 Go 数据面。"""
+    from app.services import core_client
+
+    if core_client.get_core_mode() == "external":
+        probe = core_client.probe_core_health(timeout=timeout)
+        data = probe.get("data")
+        if probe.get("ok") is not True or not isinstance(data, dict):
+            return {**probe, "ok": False}
+        # The sidecar's Python license.effective_policy alone cannot
+        # confirm what its Go process is currently enforcing.
+        dp = data.get("dataplane")
+        if "license_policy" not in data and isinstance(dp, dict):
+            return {**probe, "data": {**data, "license_policy": dp.get("license_policy")}}
+        return probe
+
     t0 = time.monotonic()
     if not _is_local_core_available_lazy():
         return {"ok": False, "reachable": False, "latency_ms": 0, "error": "CORE_ENGINE_UNAVAILABLE"}
@@ -347,27 +416,82 @@ def probe_playback_process(*, timeout: float = 2.0) -> dict[str, Any]:
         "ok": False,
         "reachable": False,
         "latency_ms": latency_ms,
-        "mode": "go_dataplane",
+        "mode": "go_dataplane", "status": "unavailable", "available": False, "data": res,
         "error": str(res.get("error") or "dataplane_unreachable"),
     }
 
 
 def fetch_playback_stats_snapshot(*, timeout: float = 1.5) -> dict[str, Any]:
-    _ = timeout
     if not _is_local_core_available_lazy():
-        return {"source": "absent", "available": False}
+        return {"source": "absent", "available": False, "status": "unavailable", "ok": False}
     from app.services.dl2_playback_probe import build_internal_playback_stats_snapshot
 
-    snap = build_internal_playback_stats_snapshot()
-    return {**snap, "source": "go_dataplane", "available": True}
+    snap = build_internal_playback_stats_snapshot(timeout=timeout)
+    return {"available": True, **snap, "source": "go_dataplane"}
 
 
-def get_playback_account_runtime_overlay(account_id: int) -> dict[str, Any]:
+def get_playback_account_runtime_overlay(account_id: int, *, db=None) -> dict[str, Any]:
     if not _is_local_core_available_lazy():
         return {}
     from app.services.dl2_redirect_parts.router import dl2_account_router
 
+    if db is not None:
+        dl2_account_router.hydrate_persisted_cooldowns(db)
     return dl2_account_router.get_account_runtime_overlay(int(account_id or 0))
+
+
+def playback_account_limits(config):
+    def limit(key, maximum, default=0, parse=int):
+        try:
+            value = parse(config.get(key, default))
+        except (TypeError, ValueError, OverflowError):
+            return default
+        return max(0, min(maximum, value))
+
+    return {
+        "dl2_weight": limit("dl2_weight", 100, default=100),
+        "dl2_max_qps": limit("dl2_max_qps", 50.0, default=0.0, parse=float),
+        "dl2_daily_redirect_limit": limit("dl2_daily_redirect_limit", 1_000_000),
+    }
+
+
+_PLAYBACK_FIELDS = {
+    "in_cooldown": False, "cooldown_remaining_s": 0, "quota_exhausted": False,
+    "last_error": "", "vip_limited": False, "daily_redirects": 0,
+    "daily_streamed_bytes": 0, "throttled": False, "throttle_detail": "",
+}
+
+
+def local_playback_overlays(db, account_ids):
+    return {str(aid): get_playback_account_runtime_overlay(aid, db=db) for aid in account_ids}
+
+
+def playback_account_fields(db, account_ids):
+    """Read the owning router once per page, including split control deployments."""
+    from app.core.errors import ApiError
+    from app.core.net_safety import scrub_sensitive_text
+    from app.services import core_client
+
+    if not account_ids:
+        return {}
+    if core_client.get_core_mode() == "external":
+        try:
+            overlays = core_client.routing_rpc("GET", "accounts/playback-runtime", ids=account_ids)
+        except ApiError as exc:
+            logger.warning("Playback status unavailable status=%s", exc.http_status)
+            overlays = {}
+    else:
+        overlays = local_playback_overlays(db, account_ids)
+    result = {}
+    for aid in account_ids:
+        item = overlays.get(str(aid)) or {}
+        fields = {"dl2_" + key: item.get(key, default) for key, default in _PLAYBACK_FIELDS.items()}
+        if fields["dl2_last_error"] == "code=5113":
+            fields["dl2_last_error"] = "账号今日播放流量已用完（5113）"
+        else:
+            fields["dl2_last_error"] = scrub_sensitive_text(fields["dl2_last_error"], max_len=160)
+        result[aid] = fields
+    return result
 
 
 def sync_dl302_config_change(
@@ -440,3 +564,31 @@ class _NoOpPlaybackStateWatcher:
 
 
 playback_state_watcher = _NoOpPlaybackStateWatcher()
+
+
+def invalidate_runtime_generation():
+    from app.services.uds_control_service import invalidate_generation
+    invalidate_generation()
+
+
+def runtime_generation():
+    from app.services.uds_control_service import runtime_generation as generation
+    return generation()
+
+
+def push_storage_snapshot(*, db):
+    from app.services.uds_control_service import push_dataplane_snapshot
+
+    return push_dataplane_snapshot(db=db)
+
+
+def evict_storage_account(*, account_id):
+    from app.services.uds_control_service import evict_dataplane_cache
+
+    return evict_dataplane_cache(account_id=account_id)
+
+
+def dispatch_storage_edge(**kwargs):
+    from app.services.edge_gateway import dispatch_edge_invalidation
+
+    return dispatch_edge_invalidation(**kwargs)

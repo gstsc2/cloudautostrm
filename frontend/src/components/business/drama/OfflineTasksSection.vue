@@ -547,7 +547,7 @@ onMounted(() => {
         to="/organize/directories"
         class="mx-0.5 font-medium text-[hsl(var(--foreground))] underline decoration-[hsl(var(--border))] underline-offset-4 transition hover:text-[hsl(var(--primary))]"
       >
-        「整理 → 监控与整理目录」
+        「整理 → 监控整理」
       </RouterLink>
       为同账号对应保存目录配置监控整理任务（支持普通网盘源或离线目录源，下载完成后自动唤醒即时扫描，不依赖 115 生活事件）。
     </div>

@@ -11,8 +11,12 @@
 
 from __future__ import annotations
 
+from app.services import pro_engine_bridge as _pro
+
 from collections import Counter
+import copy
 import logging
+import math
 import posixpath
 import re
 from typing import Any
@@ -104,14 +108,85 @@ def _extract_valid_episode_no(item: Any, origin_name: str) -> int | None:
     return None
 
 
+def _safe_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        logger.debug("dir_consensus ignore non-float confidence=%r: %s", raw, exc)
+        return None
+    if math.isnan(val) or math.isinf(val):
+        return None
+    return val
+
+
+_CN_NUM_MAP: dict[str, int] = {
+    "零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+}
+
+
+def _parse_cn_or_int_season(token: str) -> int | None:
+    s = str(token or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        val = int(s)
+        return val if val >= 0 else None
+    if s in _CN_NUM_MAP:
+        return _CN_NUM_MAP[s]
+    if s.startswith("十") and len(s) == 2 and s[1] in _CN_NUM_MAP:
+        return 10 + _CN_NUM_MAP[s[1]]
+    if len(s) == 2 and s[0] in _CN_NUM_MAP and s[1] == "十":
+        return _CN_NUM_MAP[s[0]] * 10
+    if len(s) == 3 and s[0] in _CN_NUM_MAP and s[1] == "十" and s[2] in _CN_NUM_MAP:
+        return _CN_NUM_MAP[s[0]] * 10 + _CN_NUM_MAP[s[2]]
+    return None
+
+
 _RE_SEASON_TAIL_STRIP = re.compile(
-    r"(?:第\s*[0-9一二两三四五六七八九十]{1,3}\s*季|Season\s*0*\d{1,2}|S0*\d{1,2})\s*$",
+    r"(?:第\s*([0-9一二两三四五六七八九十]{1,3})\s*季|Season\s*0*(\d{1,2})|(?<![A-Za-z0-9])S0*(\d{1,2}))\s*$",
+    re.IGNORECASE,
+)
+_RE_SEASON_EXPLICIT = re.compile(
+    r"(?:第\s*([0-9一二两三四五六七八九十]{1,3})\s*季|Season\s*0*(\d{1,2})|(?<![A-Za-z0-9])S0*(\d{1,2})(?=E\d|[^A-Za-z0-9]|$))",
     re.IGNORECASE,
 )
 
 
-def _has_conflicting_foreign_title(origin_name: str, win_title_keys: set[str]) -> bool:
-    """仅看文件名自身清洗出的片名：若明确指向另一部非空非残渣剧名，严禁被目录共识覆写。"""
+def _extract_explicit_season_no(item: Any, origin_name: str) -> int | None:
+    sv = _safe_int(_get_field(item, "season", None))
+    if sv is not None and sv >= 0:
+        return sv
+    ir = parse_media_path(origin_name, parent_dir="", treat_as_path=False)
+    if ir.season is not None:
+        s_ir = _safe_int(ir.season)
+        if s_ir is not None and s_ir >= 0:
+            return s_ir
+    for candidate_txt in (str(ir.clean_title or ""), str(origin_name or "")):
+        m = _RE_SEASON_EXPLICIT.search(candidate_txt)
+        if m:
+            tok = next((g for g in m.groups() if g), "")
+            parsed_sn = _parse_cn_or_int_season(tok)
+            if parsed_sn is not None and parsed_sn >= 0:
+                return parsed_sn
+    return None
+
+
+_CONFLICT_LOCK_MARKERS = (
+    "冲突",
+    "conflict",
+    "占用",
+    "已存在",
+    "防覆盖",
+    "target exists",
+    "duplicate",
+    "applied",
+)
+
+
+def _has_conflicting_foreign_title(origin_name: str, win_title_keys: set[str], *, win_season: int | None = None) -> bool:
+    """仅看文件名自身清洗出的片名：若明确指向另一部非空非残渣剧名，或带有与共识季不同的显式季标，严禁被目录共识覆写。"""
     if not win_title_keys:
         return False
     ir = parse_media_path(origin_name, parent_dir="", treat_as_path=False)
@@ -123,11 +198,18 @@ def _has_conflicting_foreign_title(origin_name: str, win_title_keys: set[str]) -
         return False
     if ck in win_title_keys:
         return False
-    ct_no_season = _RE_SEASON_TAIL_STRIP.sub("", ct).strip()
-    if ct_no_season and ct_no_season != ct:
-        ck_base = normalize_title_key(ct_no_season)
-        if ck_base and ck_base in win_title_keys:
-            return False
+    m_tail = _RE_SEASON_TAIL_STRIP.search(ct)
+    if m_tail:
+        tok = next((g for g in m_tail.groups() if g), "")
+        tail_sn = _parse_cn_or_int_season(tok)
+        # F-09: 带第二季/S02 等不同季标记时绝不剥离后放行（日漫/国漫续作常见独立 TMDB ID）
+        if tail_sn is not None and (win_season is None or tail_sn != win_season):
+            return True
+        ct_no_season = _RE_SEASON_TAIL_STRIP.sub("", ct).strip()
+        if ct_no_season and ct_no_season != ct:
+            ck_base = normalize_title_key(ct_no_season)
+            if ck_base and ck_base in win_title_keys:
+                return False
     return True
 
 
@@ -168,7 +250,9 @@ def apply_directory_consensus_voting(
             tid = _safe_int(raw_tid)
             if tid is None or tid <= 0:
                 continue
-            if conf is not None and float(conf) > 0.0 and float(conf) < 0.70:
+            # GLM 5.4 P1-2: 0 / 缺失 / 非法浮点置信度绝不计入高置信投票且不崩溃整批
+            conf_val = _safe_float(conf)
+            if conf_val is None or conf_val < 0.70:
                 continue
             key = (mt, tid)
             votes[key] += 1
@@ -183,7 +267,11 @@ def apply_directory_consensus_voting(
         win_members = exemplars[(win_mt, win_tid)]
         win_title = next((str(_get_field(m, "title", "") or "").strip() for m in win_members if _get_field(m, "title", "")), "")
         win_year = next((_get_field(m, "year", None) for m in win_members if _get_field(m, "year", None)), None)
-        win_seasons = {int(_get_field(m, "season")) for m in win_members if _get_field(m, "season", None) is not None}
+        win_seasons: set[int] = set()
+        for m in win_members:
+            sn_val = _safe_int(_get_field(m, "season", None))
+            if sn_val is not None:
+                win_seasons.add(sn_val)
         win_season = next(iter(win_seasons)) if len(win_seasons) == 1 else None
         win_title_keys = {
             normalize_title_key(str(_get_field(m, k, "") or ""))
@@ -192,6 +280,18 @@ def apply_directory_consensus_voting(
             if str(_get_field(m, k, "") or "").strip()
         }
         win_title_keys.discard("")
+
+        # F-09 + GLM 5.4 P1-1: 统计同批已占用的 (tmdb_id, season, episode) 槽位，禁止共识撞号
+        occupied_slots: set[tuple[int, int, int]] = set()
+        for m in grp:
+            m_tid = _safe_int(_get_field(m, "tmdb_id", None))
+            m_status = str(_get_field(m, "status", "") or "").strip().lower()
+            m_confirm = bool(_get_field(m, "needs_confirm", False)) or m_status == "needs_confirm"
+            if m_tid == win_tid and not m_confirm:
+                m_sn = _safe_int(_get_field(m, "season", None))
+                m_ep = _safe_int(_get_field(m, "episode", None))
+                if m_ep is not None and m_ep > 0:
+                    occupied_slots.add((win_tid, m_sn if m_sn is not None else (win_season if win_season is not None else 1), m_ep))
 
         for it in grp:
             cur_status = str(_get_field(it, "status", "") or "").strip().lower()
@@ -212,13 +312,20 @@ def apply_directory_consensus_voting(
             if cur_tid_int == win_tid and cur_confirm:
                 continue
             cur_reason_l = str(_get_field(it, "reason", "") or "").lower()
-            if "冲突" in cur_reason_l or "conflict" in cur_reason_l:
+            if bool(_get_field(it, "applied_conflict", False)) or any(tok in cur_reason_l for tok in _CONFLICT_LOCK_MARKERS):
                 continue
             oname = str(_get_field(it, "origin_name", "") or _get_field(it, "name", "") or "").strip()
             ep_no = _extract_valid_episode_no(it, oname)
             if ep_no is None:
                 continue
-            if _has_conflicting_foreign_title(oname, win_title_keys):
+            # F-09: 待救援条目自带显式季号（如 第二季 / S02 / Season 2）且与共识季不一致时，严禁跨季覆写
+            explicit_sn = _extract_explicit_season_no(it, oname)
+            if explicit_sn is not None and (win_season is None or explicit_sn != win_season):
+                continue
+            if _has_conflicting_foreign_title(oname, win_title_keys, win_season=win_season):
+                continue
+            target_season = explicit_sn if explicit_sn is not None else (win_season if win_season is not None else 1)
+            if (win_tid, target_season, ep_no) in occupied_slots:
                 continue
 
             _set_field(it, "media_type", win_mt)
@@ -228,11 +335,12 @@ def apply_directory_consensus_voting(
             if win_year and not _get_field(it, "year", None):
                 _set_field(it, "year", win_year)
             if _get_field(it, "season", None) is None:
-                _set_field(it, "season", win_season if win_season is not None else 1)
+                _set_field(it, "season", target_season)
             if _get_field(it, "episode", None) is None:
                 _set_field(it, "episode", ep_no)
             _set_field(it, "needs_confirm", False)
             _set_field(it, "consensus_inherited", True)
+            occupied_slots.add((win_tid, target_season, ep_no))
             cur_reason = str(_get_field(it, "reason", "") or "").strip()
             note = f"目录共识投票继承 TMDB:{win_tid}"
             if note not in cur_reason:
@@ -315,7 +423,7 @@ def apply_prepared_directory_consensus(
         if not isinstance(state, dict):
             state = {}
             entry["state"] = state
-        win_mt = "tv" if proxy.get("media_type") == "anime" else str(proxy.get("media_type") or "tv")
+        win_mt = str(proxy.get("media_type") or "tv").strip().lower() or "tv"
         win_tid = _safe_int(proxy.get("tmdb_id"))
         win_title = str(proxy.get("title") or "").strip()
         entry["media_type"] = win_mt
@@ -335,16 +443,16 @@ def apply_prepared_directory_consensus(
         state["reason"] = str(proxy.get("reason") or "")
         if not state.get("stage") or state.get("stage") == "rule":
             state["stage"] = "tmdb"
-        donor = donors_by_dir_tid.get((str(proxy.get("parent_dir") or "").lower(), win_tid or 0))
+        donor = donors_by_dir_tid.get((str(proxy.get("parent_dir") or "").lower(), win_tid)) if (win_tid and win_tid > 0) else None
         if donor is not None:
             if donor.get("details") and not entry.get("details"):
-                entry["details"] = donor["details"]
+                entry["details"] = copy.deepcopy(donor["details"])
             d_cat = donor.get("category")
             if d_cat and d_cat != "未分类" and (not entry.get("category") or entry.get("category") == "未分类"):
                 entry["category"] = d_cat
                 entry["category_dir"] = donor.get("category_dir") or d_cat
-        if win_title:
-            entry["work_key"] = f"{win_mt}|{win_title}"
+        if win_title or win_tid:
+            entry["work_key"] = f"{win_mt}|{win_tid}|{win_title}" if win_tid else f"{win_mt}|{win_title}"
 
     if log is not None:
         log.append(f"目录共识投票：为 {inherited} 个未确认文件继承同目录高置信作品身份")
@@ -375,34 +483,11 @@ def compute_episode_structure_tiebreak_delta(
     *,
     dir_episode_count: int | None,
 ) -> float:
-    """思路 3：同名多 TMDB 候选分差接近时，按目录真实视频集数与候选类型/总集数计算温和决胜微调 `[-0.08, +0.08]`。"""
-    if dir_episode_count is None or int(dir_episode_count) < 2:
-        return 0.0
-    d = int(dir_episode_count)
-    mt = str(candidate.get("media_type") or "").strip().lower()
-    if mt == "movie":
-        if d >= 5:
-            return -_TIEBREAK_CAP
-        if d >= 3:
-            return -0.04
-        return 0.0
-    if mt == "tv":
-        ep_cnt = _extract_candidate_episode_count(candidate)
-        if ep_cnt is None:
-            return 0.03 if d >= 5 else 0.0
-        if d >= 15:
-            if ep_cnt >= int(d * 0.75):
-                return _TIEBREAK_CAP
-            if ep_cnt <= max(10, int(d * 0.45)):
-                return -_TIEBREAK_CAP
-            return 0.04 if abs(ep_cnt - d) <= 6 else 0.0
-        if abs(ep_cnt - d) <= 4:
-            return 0.05
-        if ep_cnt >= d:
-            return 0.02
-        if ep_cnt < max(2, int(d * 0.5)):
-            return -0.05
-    return 0.0
+    return _pro.call("identify",
+        "compute_episode_structure_tiebreak_delta",
+        0.0,
+        candidate,
+        dir_episode_count=dir_episode_count)
 
 
 def apply_episode_structure_tiebreak(
@@ -410,21 +495,7 @@ def apply_episode_structure_tiebreak(
     *,
     dir_episode_count: int | None,
 ) -> list[tuple[float, dict[str, Any]]]:
-    """仅当候选数 >= 2、目录集数 >= 2 且榜首与次席分差 `<= 0.16` 时，对接近候选叠加集数结构微调并重排。"""
-    if len(scored) < 2 or dir_episode_count is None or int(dir_episode_count) < 2:
-        return scored
-    top_score = scored[0][0]
-    if (top_score - scored[1][0]) > _TIEBREAK_CLOSE_GAP:
-        return scored
-    adjusted: list[tuple[float, dict[str, Any]]] = []
-    for sc, cand in scored:
-        if (top_score - sc) <= _TIEBREAK_CLOSE_GAP:
-            delta = compute_episode_structure_tiebreak_delta(cand, dir_episode_count=dir_episode_count)
-            adjusted.append((sc + delta, cand))
-        else:
-            adjusted.append((sc, cand))
-    adjusted.sort(key=lambda pair: pair[0], reverse=True)
-    return adjusted
+    return _pro.call("identify", "apply_episode_structure_tiebreak", scored, scored, dir_episode_count=dir_episode_count)
 
 
 __all__ = [

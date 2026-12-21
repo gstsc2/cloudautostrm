@@ -8,6 +8,7 @@ import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
 import { TASK_WRITE } from '@/constants/permissions'
 import { parseServerDate } from '@/lib/datetime'
+import { getDriveTypeLabel } from '@/utils/driveType'
 import { useAuthStore } from '@/stores/auth'
 import {
   clearInvalidShareLinks,
@@ -336,9 +337,9 @@ onMounted(() => {
             <tr v-else-if="cache.items.length === 0"><td colspan="7" class="px-3 py-8 text-center text-[hsl(var(--muted-foreground))]">暂无缓存数据</td></tr>
             <tr v-for="row in cache.items" :key="row.shareurl" class="border-b border-[hsl(var(--border))] last:border-b-0 hover:bg-[hsl(var(--muted))]/30">
               <td class="max-w-[280px] truncate px-3 py-2 font-mono text-xs text-[hsl(var(--foreground))]" :title="row.shareurl">{{ row.shareurl }}</td>
-              <td class="px-3 py-2 text-[hsl(var(--foreground))]">{{ row.drive_type || '-' }}</td>
+              <td class="px-3 py-2 text-[hsl(var(--foreground))]">{{ row.drive_type ? getDriveTypeLabel(row.drive_type) : '-' }}</td>
               <td class="px-3 py-2">
-                <Badge :variant="row.ok ? 'default' : 'destructive'" class="text-[10px]">{{ row.ok ? 'OK' : 'FAIL' }}</Badge>
+                <Badge :variant="row.ok ? 'default' : 'destructive'" class="text-[10px]">{{ row.ok ? '成功' : '失败' }}</Badge>
               </td>
               <td class="max-w-[220px] truncate px-3 py-2 text-[hsl(var(--muted-foreground))]" :title="row.message || ''">{{ row.message || '-' }}</td>
               <td class="whitespace-nowrap px-3 py-2 text-[hsl(var(--muted-foreground))]">{{ fmtTime(row.expires_at) }}</td>
@@ -392,11 +393,11 @@ onMounted(() => {
         <table class="w-full min-w-[760px] text-sm">
           <thead>
             <tr class="border-b border-[hsl(var(--border))] bg-[hsl(var(--muted))]">
-              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">shareurl</th>
-              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">drive_type</th>
-              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">message</th>
-              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">hit</th>
-              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">updated_at</th>
+              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">分享链接</th>
+              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">网盘类型</th>
+              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">异常原因</th>
+              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">命中次数</th>
+              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">更新时间</th>
               <th class="px-3 py-2 text-right font-medium text-[hsl(var(--muted-foreground))]">操作</th>
             </tr>
           </thead>
@@ -405,7 +406,7 @@ onMounted(() => {
             <tr v-else-if="invalid.items.length === 0"><td colspan="6" class="px-3 py-8 text-center text-[hsl(var(--muted-foreground))]">暂无异常记录</td></tr>
             <tr v-for="row in invalid.items" :key="row.shareurl" class="border-b border-[hsl(var(--border))] last:border-b-0 hover:bg-[hsl(var(--muted))]/30">
               <td class="max-w-[300px] truncate px-3 py-2 font-mono text-xs text-[hsl(var(--foreground))]" :title="row.shareurl">{{ row.shareurl }}</td>
-              <td class="px-3 py-2 text-[hsl(var(--foreground))]">{{ row.drive_type || '-' }}</td>
+              <td class="px-3 py-2 text-[hsl(var(--foreground))]">{{ row.drive_type ? getDriveTypeLabel(row.drive_type) : '-' }}</td>
               <td class="max-w-[240px] truncate px-3 py-2 text-[hsl(var(--muted-foreground))]" :title="row.message || ''">{{ row.message || '-' }}</td>
               <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">{{ row.hit_count ?? 0 }}</td>
               <td class="whitespace-nowrap px-3 py-2 text-[hsl(var(--muted-foreground))]">{{ fmtTime(row.updated_at) }}</td>

@@ -24,8 +24,11 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
+from app.extensions.adapters.adapter_pagination import stalled_page, truncated_listing
 from app.extensions.adapters.base_adapter import BaseCloudDriveAdapter
 from app.extensions.adapters.drive_auth import DriveAuthRequired
+from ._parts_a1a import cloud139 as contract
+from ._parts_a1b.ownership import complete_rows
 
 
 logger = logging.getLogger(__name__)
@@ -40,7 +43,9 @@ def set_config_saver(saver: Optional[Callable[[dict[str, Any] | str, Optional[st
 
 class Cloud139Adapter(BaseCloudDriveAdapter):
     DRIVE_TYPE = "cloud139"
+    trash_listing_root = "/"
     DRIVE_NAME = "移动云盘"
+    supports_move: bool = True
     delete_semantics = "recycle"
     CONFIG_FORMAT = "kv"
     default_config = {
@@ -94,7 +99,7 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         {
             "key": "lsdir_cache_path",
             "label": "缓存路径",
-            "description": "lsdir 缓存刷新与网盘同步默认范围使用的根目录（网盘内路径）。",
+            "description": "目录缓存刷新与网盘同步默认范围使用的根目录（网盘内路径）。",
             "input_type": "text",
             "required": False,
             "secret": False,
@@ -103,7 +108,7 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         {
             "key": "static_lsdir_cache_path",
             "label": "静态缓存路径",
-            "description": "只做一次首扫并生成 lsdir 缓存的静态目录，适合完结类资源；仅在首次成功扫描或修改此配置后重扫，若位于缓存路径子树内会被普通扫描自动忽略。",
+            "description": "只做一次首扫并生成目录缓存的静态目录，适合完结类资源；仅在首次成功扫描或修改此配置后重扫，若位于缓存路径子树内会被普通扫描自动忽略。",
             "input_type": "text",
             "required": False,
             "secret": False,
@@ -880,11 +885,16 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             except Exception as exc:
                 logger.debug("[cloud139] 持久化刷新 authorization 失败: %s", exc)
 
+    _REFRESH_LOCK_INIT_GUARD = threading.Lock()
+
     def _refresh_authorization_token(self, *, force: bool = False) -> str:
         lock = getattr(self, "_refresh_lock", None)
         if lock is None:
-            lock = threading.Lock()
-            self._refresh_lock = lock
+            with self._REFRESH_LOCK_INIT_GUARD:
+                lock = getattr(self, "_refresh_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._refresh_lock = lock
         with lock:
             return self._refresh_authorization_token_unlocked(force=force)
 
@@ -1171,10 +1181,7 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             "mcloud-channel": "1000101",
         }
         payload = self._request_json("POST", f"{self.SHARE_KD_NJS_URL}{path}", headers=headers, json_body=body)
-        code = str((payload or {}).get("code") or "")
-        if code not in ("", "0", "0000"):
-            raise RuntimeError((payload or {}).get("desc") or (payload or {}).get("message") or f"share 接口错误: {code}")
-        return (payload or {}).get("data") if isinstance(payload, dict) and "data" in payload else payload
+        return contract.checked_payload(payload, writing=path.endswith("createOuterLinkBatchOprTask"))
 
     def _personal_kd_post(self, path: str, body: dict[str, Any], sign_catalog_id: str = "/") -> Any:
         headers = {
@@ -1200,19 +1207,14 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             "CMS-DEVICE": "default",
         }
         payload = self._request_json("POST", f"{self.PERSONAL_KD_NJS_URL}{path}", headers=headers, json_body=body)
-        code = str((payload or {}).get("code") or "")
-        success = bool((payload or {}).get("success"))
-        if not success and code not in ("", "0", "0000"):
-            msg = str((payload or {}).get("desc") or (payload or {}).get("message") or "").strip()
-            if code:
-                err_text = f"[code={code}] {msg}" if msg else f"[code={code}] hcy 接口错误"
-            else:
-                err_text = msg or "hcy 接口错误"
-            low = err_text.lower()
-            if any(k in low for k in ("401", "403", "token", "session", "unauthorized", "auth", "登录", "鉴权")):
+        try:
+            return contract.checked_payload(payload, writing=path in {
+                "/hcy/file/update", "/hcy/file/create", "/hcy/file/batchMove", "/hcy/recyclebin/batchTrash",
+            })
+        except RuntimeError as exc:
+            if any(k in str(exc).lower() for k in ("401", "403", "token", "session", "unauthorized", "auth", "登录", "鉴权")):
                 self._invalidate_dir_fid_cache()
-            raise RuntimeError(err_text)
-        return (payload or {}).get("data") if isinstance(payload, dict) and "data" in payload else payload
+            raise
 
     def personal_kd_post(self, path: str, body: dict[str, Any], sign_catalog_id: str = "/") -> Any:
         return self._personal_kd_post(path, body, sign_catalog_id)
@@ -1903,7 +1905,7 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
     def _create_cloud_file(self, prefix: str) -> dict[str, Any] | None:
         now = datetime.now(timezone(timedelta(hours=8)))
         file_size = len(self.CLOUD_FILE_DUMMY_CONTENT)
-        file_name = f"{prefix}{now.strftime('%Y%m%d_%H%M%S')}.txt"
+        file_name = f"{prefix}{uuid.uuid4().hex}.txt"
         payload = {
             "contentHash": self.CLOUD_FILE_DUMMY_HASH,
             "contentHashAlgorithm": "SHA256",
@@ -1924,45 +1926,7 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             json_body=payload,
             timeout=30,
         )
-        if not isinstance(data, dict) or not bool(data.get("success")):
-            return None
-        payload_data = data.get("data") or {}
-        return {"fileId": payload_data.get("fileId"), "fileName": payload_data.get("fileName") or file_name}
-
-    def _list_cloud_root_files(self) -> list[dict[str, Any]]:
-        items: list[dict[str, Any]] = []
-        page_cursor = ""
-        while True:
-            response = self._request_json(
-                "POST",
-                f"{self.PERSONAL_KD_NJS_URL}/hcy/file/list",
-                headers=self._build_cloud_file_headers(),
-                json_body={
-                    "imageThumbnailStyleList": ["Small", "Large"],
-                    "orderBy": "updated_at",
-                    "orderDirection": "DESC",
-                    "pageInfo": {"pageCursor": page_cursor, "pageSize": 100},
-                    "parentFileId": "/",
-                },
-                timeout=30,
-            )
-            if not isinstance(response, dict) or not bool(response.get("success")):
-                return items
-            data = response.get("data") or {}
-            items.extend(data.get("items") or [])
-            page_cursor = str(data.get("nextPageCursor") or "")
-            if not page_cursor:
-                return items
-
-    def _is_cleanup_upload_file(self, item: dict[str, Any]) -> bool:
-        if item.get("type") != "file" or item.get("parentFileId") != "/":
-            return False
-        name = str(item.get("name") or "")
-        if not (name.endswith(".txt") and (name.startswith("auto_upload_") or name.startswith("auto_share_"))):
-            return False
-        size = item.get("size")
-        content_hash = item.get("contentHash")
-        return size in (0, 1, None) or content_hash == self.CLOUD_FILE_DUMMY_HASH
+        return contract.created_marker(self, data, payload)
 
     def _trash_cloud_files(self, file_ids: list[str]) -> bool:
         if not file_ids:
@@ -1974,29 +1938,24 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             json_body={"fileIds": file_ids},
             timeout=30,
         )
-        return isinstance(response, dict) and bool(response.get("success"))
+        result = contract.checked_payload(response, writing=True)
+        task_id = result.get("taskId") or result.get("taskID")
+        if task_id:
+            self._wait_hcy_batch_task(task_id, action_label="清理签到文件")
+        return True
 
     def _cleanup_uploaded_files(self, current_file: dict[str, Any] | None = None) -> bool:
-        file_ids: list[str] = []
-        if current_file and current_file.get("fileId"):
-            file_ids.append(str(current_file["fileId"]))
-        for item in self._list_cloud_root_files():
-            if self._is_cleanup_upload_file(item):
-                file_ids.append(str(item.get("fileId") or ""))
-        unique = [item for item in dict.fromkeys(file_ids) if item]
-        if not unique:
-            return True
-        return self._trash_cloud_files(unique)
+        return contract.cleanup_marker(self, current_file)
 
     def _upload_dummy_file(self) -> dict[str, Any] | None:
         created = self._create_cloud_file("auto_upload_")
-        if created:
-            self._cleanup_uploaded_files(created)
+        if not self._cleanup_uploaded_files(created):
+            raise RuntimeError("无法确认本次签到文件，已停止清理")
         return created
 
     def _complete_share_file_task(self, task: dict[str, Any]) -> dict[str, Any] | None:
         share_file = self._create_cloud_file("auto_share_")
-        if not share_file:
+        if not contract.owns_marker(self, share_file):
             return None
         try:
             response = self._request_json(
@@ -2020,9 +1979,9 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                 timeout=30,
             )
         finally:
-            self._trash_cloud_files([str(share_file.get("fileId") or "")])
+            self._cleanup_uploaded_files(share_file)
         result = ((response or {}).get("data") or {}).get("result") or {}
-        if not isinstance(response, dict) or not bool(response.get("success")) or str(result.get("resultCode") or "") != "0":
+        if not isinstance(response, dict) or response.get("success") is not True or str(result.get("resultCode")) != "0":
             return None
         return self._query_cloud_task(int(task.get("id") or 434), "month") or task
 
@@ -2327,7 +2286,6 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                 handled.append({"group": group, **self._handle_cloud_v2_task(group, task)})
         revival = self._claim_revival_reward()
         multiple = self._claim_multiple_clouds()
-        self._cleanup_uploaded_files()
         return self._build_sign_stage_result(
             ok=failures == 0,
             message="云朵中心任务处理完成" if failures == 0 else f"云朵中心任务处理完成，{failures} 个分组获取失败",
@@ -3125,18 +3083,16 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         passwd = str(token.get("passwd") or "")
         pdir = str(pdir_fid or "root")
         try:
-            info = self._get_share_info(pwd_id, passwd, pdir, 1, 200)
-        except Exception as exc:
-            return {"code": 1, "message": str(exc), "data": {"list": []}}
-        if not info:
-            return {"code": 1, "message": "获取分享目录失败", "data": {"list": []}}
+            info = contract.share_pages(self, pwd_id, passwd, pdir)
+        except Exception:
+            return {"code": 1, "truncated": True, "message": "分享目录不完整，请稍后重试", "data": {"list": []}}
 
         data_list: list[dict[str, Any]] = []
         for folder in info.get("caLst") or []:
             fid = str(folder.get("catalogID") or folder.get("caID") or "")
             name = str(folder.get("catalogName") or folder.get("caName") or "")
             if not fid or not name:
-                continue
+                return {"code": 1, "message": "分享文件信息不完整", "data": {"list": []}}
             share_token = json.dumps(
                 {
                     "path": str(folder.get("path") or ""),
@@ -3162,7 +3118,7 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             fid = str(file_item.get("contentID") or file_item.get("coID") or "")
             name = str(file_item.get("contentName") or file_item.get("coName") or "")
             if not fid or not name:
-                continue
+                return {"code": 1, "message": "分享文件信息不完整", "data": {"list": []}}
             share_token = json.dumps(
                 {
                     "path": str(file_item.get("path") or ""),
@@ -3248,31 +3204,14 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                     }
                 batch = raw_batch
                 added_in_page = 0
+                from ._parts_a1b.native_pages import mobile_identity
                 for item in batch:
-                    file_type = item.get("fileType")
-                    if file_type is None:
-                        file_type = item.get("category")
-                    if file_type is None:
-                        file_type = item.get("type")
-                    if file_type is not None and not isinstance(file_type, bool) and str(file_type).strip() != "":
-                        # P1-R3: 严禁使用 str(file_type or "")，否则整数 fileType=0（目录）会被短路成空串误判为文件
-                        normalized_type = str(file_type).strip().lower()
-                        if normalized_type.isdigit():
-                            is_dir = int(normalized_type) == 0
-                        else:
-                            is_dir = normalized_type in {"folder", "dir", "directory", "d"}
-                    elif "isFolder" in item and item.get("isFolder") is not None:
-                        # P1-4 (M-28): isFolder 布尔/0-1 语义为 1/True=目录、0/False=文件，不可混入 fileType==0 逻辑反转
-                        raw_isf = item.get("isFolder")
-                        is_dir = raw_isf if isinstance(raw_isf, bool) else str(raw_isf).strip().lower() in {"1", "true", "yes"}
-                    else:
-                        is_dir = False
+                    fid_key, is_dir, unknown = mobile_identity(item)
                     size = item.get("size")
                     try:
                         size = int(size) if size is not None else 0
                     except Exception:
                         size = 0
-                    fid_key = str(item.get("fileId") or item.get("id") or "")
                     if fid_key and fid_key in seen_fids:
                         continue
                     if fid_key:
@@ -3289,6 +3228,8 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                     items.append(
                         {
                             "fid": fid_key,
+                            "parent_fid": item.get("parentFileId", item.get("parent_fid")),
+                            "type_unknown": unknown,
                             "file_name": str(item.get("name") or item.get("fileName") or ""),
                             "dir": is_dir,
                             "size": size,
@@ -3300,8 +3241,15 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                     added_in_page += 1
                     if max_items > 0 and len(items) >= max_items:
                         return {"code": 0, "message": "success", "data": {"list": items[:max_items]}}
-                next_cursor = payload.get("nextPageCursor") or ((payload.get("pageInfo") or {}).get("nextPageCursor"))
-                if not next_cursor or str(next_cursor) in seen_cursors or not batch or added_in_page == 0:
+                page_info = payload.get("pageInfo") or {}
+                next_cursor = payload.get("nextPageCursor") or page_info.get("nextPageCursor")
+                if not next_cursor and any(int(layer.get("total") or layer.get("totalCount") or 0) > len(items)
+                                           or str(layer.get("hasMore") or layer.get("has_more")).lower() in ("1", "true")
+                                           or layer.get("truncated") for layer in (payload, page_info)):
+                    return truncated_listing()
+                if stalled_page(added_in_page, continued=bool(seen_cursors), cursor=str(next_cursor or ""), seen=seen_cursors):
+                    return truncated_listing()
+                if not next_cursor:
                     break
                 if page_idx >= max_pages:
                     return {
@@ -3443,12 +3391,17 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             code = (listing or {}).get("code")
             msg = str((listing or {}).get("message") or "ls_dir failed")
             raise RuntimeError(f"ls_dir failed code={code}: {msg}")
-        for item in (((listing or {}).get("data") or {}).get("list") or []):
-            if not item.get("dir"):
-                continue
-            if str(item.get("file_name") or "") == str(folder_name):
-                return str(item.get("fid") or "")
-        return ""
+        rows = complete_rows(listing)
+        matches = [row for row in rows or () if row.get("file_name") == folder_name]
+        if rows is None or len(matches) > 1:
+            raise RuntimeError("无法确认上级文件夹")
+        if not matches:
+            return ""
+        item = matches[0]
+        if (item.get("type_unknown") or not contract.valid_id(item.get("fid"))
+                or (item.get("parent_fid") is not None and str(item["parent_fid"]) != parent_id)):
+            raise RuntimeError("无法确认上级文件夹")
+        return str(item["fid"]) if item.get("dir") is True else ""
 
     def _mkdir_walk_from(self, segments: list[str], start_idx: int, start_parent_id: str) -> str:
         parent_id = start_parent_id
@@ -3462,8 +3415,9 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                 continue
             body = {"parentFileId": parent_id or "/", "name": name, "type": "folder"}
             data = self._personal_kd_post("/hcy/file/create", body, parent_id or "/")
-            new_fid = str((data or {}).get("fileId") or (data or {}).get("id") or "")
-            if not new_fid:
+            contract.check_write(data)
+            new_fid = str(data.get("fileId") or data.get("id") or "")
+            if not contract.valid_id(new_fid):
                 raise RuntimeError("创建目录失败")
             self._set_cached_dir_fid(cur_path, new_fid)
             parent_id = new_fid
@@ -3492,27 +3446,67 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
 
     def rename(self, fid: str, file_name: str) -> Dict:
         try:
+            if not contract.valid_id(fid) or not str(file_name or "").strip():
+                raise ValueError("请确认要改名的文件和新名称")
             data = self._personal_kd_post("/hcy/file/update", {"fileId": str(fid), "name": str(file_name)}, "/")
+            contract.check_write(data)
+            if str(data.get("fileId", fid)) != str(fid):
+                raise RuntimeError("改名后的文件与原文件不一致")
             self._invalidate_dir_fid_cache()
             return {"code": 0, "message": "success", "data": data or {}}
         except Exception as exc:
             return {"code": 1, "message": str(exc), "data": {}}
 
+    def _wait_hcy_batch_task(self, task_id: str, *, action_label: str, max_polls: int = 15, interval_sec: float = 1.0) -> None:
+        tid = str(task_id or "").strip()
+        if not tid:
+            return
+        for _ in range(max_polls):
+            time.sleep(interval_sec)
+            task = self._personal_kd_post("/hcy/task/get", {"taskId": tid}, "/")
+            contract.check_write(task)
+            status = str(task.get("status") or task.get("taskStatus") or "").strip().lower()
+            if status in ("success", "succeeded", "finish", "finished", "done", "2"):
+                return
+        raise RuntimeError(f"{action_label}任务超时，请核对网盘文件")
+
+    def move_files(self, fids: List[str], to_pdir_fid: str) -> Dict:
+        """批量移动文件/目录（对齐 OpenList 139 personal_new -> /hcy/file/batchMove）。"""
+        try:
+            clean_fids = list(dict.fromkeys(str(x).strip() for x in (fids or []) if str(x or "").strip()))
+            if not clean_fids or not all(contract.valid_id(fid) for fid in fids):
+                return {"code": 1, "message": "请确认要移动的文件"}
+            raw_dst = str(to_pdir_fid or "").strip()
+            target_parent = "/" if raw_dst in ("", "0", "/", "root") else raw_dst
+            if target_parent != "/" and target_parent in clean_fids:
+                return {"code": 1, "message": "不能将目录移动到自身", "data": {}}
+            last_data: Any = {}
+            for start in range(0, len(clean_fids), 50):
+                chunk = clean_fids[start : start + 50]
+                data = self._personal_kd_post(
+                    "/hcy/file/batchMove",
+                    {"fileIds": chunk, "toParentFileId": target_parent},
+                    "/",
+                )
+                contract.check_write(data)
+                last_data = data
+                task_id = str(last_data.get("taskId") or last_data.get("taskID") or "").strip()
+                if task_id:
+                    self._wait_hcy_batch_task(task_id, action_label="移动")
+            self._invalidate_dir_fid_cache()
+            return {"code": 0, "message": "success", "data": last_data}
+        except Exception as exc:
+            return {"code": 1, "message": str(exc), "data": {}}
+
     def delete(self, filelist: List[str]) -> Dict:
         try:
-            if not filelist:
-                return {"code": 0, "message": "success", "data": {}}
-            data = self._personal_kd_post("/hcy/recyclebin/batchTrash", {"fileIds": [str(x) for x in filelist if str(x).strip()]}, "/")
+            if not isinstance(filelist, list) or not filelist or not all(contract.valid_id(fid) for fid in filelist):
+                return {"code": 1, "message": "无法确认要回收的文件，已停止删除"}
+            data = self._personal_kd_post("/hcy/recyclebin/batchTrash", {"fileIds": [str(x) for x in filelist]}, "/")
+            contract.check_write(data)
             task_id = str((data or {}).get("taskId") or (data or {}).get("taskID") or "")
             if task_id:
-                for _ in range(10):
-                    time.sleep(1)
-                    task = self._personal_kd_post("/hcy/task/get", {"taskId": task_id}, "/")
-                    status = str((task or {}).get("status") or (task or {}).get("taskStatus") or "")
-                    if status in ("success", "2"):
-                        break
-                    if status in ("failed", "3"):
-                        raise RuntimeError("删除任务失败")
+                self._wait_hcy_batch_task(task_id, action_label="删除", max_polls=10, interval_sec=1.0)
             self._invalidate_dir_fid_cache()
             return {"code": 0, "message": "success", "data": {}}
         except Exception as exc:
@@ -3521,27 +3515,23 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
     def _get_fids_walk(self, segments: list[str], start_idx: int, start_parent_id: str) -> tuple[bool, str]:
         parent_id = start_parent_id
         for idx in range(start_idx, len(segments)):
-            name = segments[idx]
             cur_path = "/" + "/".join(segments[: idx + 1])
-            found = self._find_child_folder(parent_id, name)
+            found = self._find_child_folder(parent_id, segments[idx])
             if not found:
                 return False, ""
             self._set_cached_dir_fid(cur_path, found)
             parent_id = found
         return True, parent_id
 
-    def get_fids(self, file_paths: List[str]) -> List[Dict]:
+    def get_fids(self, file_paths: List[str], *, live_dirs_only: bool = False) -> List[Dict]:
         result: list[dict[str, str]] = []
         for path in file_paths or []:
             normalized = self._normalize_dir_cache_path(path)
             if normalized in ("", "/"):
                 result.append({"file_path": "/", "fid": "0"})
                 continue
-            segments = [seg for seg in normalized.split("/") if seg]
-            start_idx, start_parent_id = self._resolve_longest_cached_ancestor(segments)
-            if start_idx == len(segments):
-                result.append({"file_path": normalized, "fid": str(start_parent_id if start_parent_id != "/" else "0")})
-                continue
+            segments = normalized[1:].split("/")
+            start_idx, start_parent_id = (0, "/") if live_dirs_only else self._resolve_longest_cached_ancestor(segments)
             try:
                 ok, parent_id = self._get_fids_walk(segments, start_idx, start_parent_id)
             except Exception as exc:
@@ -3556,7 +3546,7 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                     logger.debug("[cloud139] get_fids failed path=%s err=%s", normalized, exc)
                     ok, parent_id = False, ""
             if ok:
-                result.append({"file_path": normalized, "fid": str(parent_id if parent_id != "/" else "0")})
+                result.append({"file_path": normalized, "fid": str(parent_id), "dir": True})
         return result
 
     def get_download_url_by_fid(self, file_id: str, user_agent: str = "") -> str:
@@ -3576,6 +3566,9 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                 if direct_url:
                     return direct_url
         except Exception as primary_exc:
+            if (getattr(getattr(primary_exc, "response", None), "status_code", None) == 429
+                    or any(token in str(primary_exc).lower() for token in ("429", "限流", "频繁", "too many requests"))):
+                raise
             if self._is_not_found_error(primary_exc):
                 raise FileNotFoundError(str(primary_exc)) from primary_exc
             logger.debug("[139] /hcy/file/getDownloadUrl failed fid=%s err=%s, trying legacy downloadRequest", fid, primary_exc)
@@ -3636,6 +3629,12 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             "size": int(target_item.get("size") or 0),
         }
 
+    def snapshot_dest_dir_items(self, pdir_fid: str, *, max_items: int = 1000) -> dict[str, str]:
+        listing = self.ls_dir(pdir_fid, max_items=max_items)
+        if listing.get("code") != 0 or listing.get("truncated"):
+            raise RuntimeError("无法读取转存目录，请稍后重试")
+        return {item["fid"]: item["file_name"] for item in listing["data"]["list"]}
+
     def save_file(
         self,
         fid_list: List[str],
@@ -3646,13 +3645,14 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         file_names: List[str] | None = None,
     ) -> Dict:
         try:
-            if not fid_list:
-                return {"code": 0, "message": "success", "data": {"task_id": "", "save_as_top_fids": [], "_sync": True}}
+            if not fid_list or not to_pdir_fid:
+                return {"code": 1, "message": "请选择要转存的文件和目标目录", "data": {}}
 
             token = self._parse_share_token(stoken)
             passwd = str(token.get("passwd") or "")
             co_path_list: list[str] = []
             ca_path_list: list[str] = []
+            token_names = []
             for idx, fid in enumerate(fid_list):
                 fid_token = str(fid_token_list[idx] or "") if idx < len(fid_token_list or []) else ""
                 try:
@@ -3661,18 +3661,18 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                     payload = {}
                 path = str(payload.get("path") or fid or "").strip()
                 if not path:
-                    continue
+                    raise ValueError("分享文件路径不完整")
+                token_names.append(payload.get("name") or path.rsplit("/", 1)[-1])
                 if int(payload.get("dir") or 0):
                     ca_path_list.append(path)
                 else:
                     co_path_list.append(path)
             need_password = bool(passwd)
             target_catalog_id = "/" if str(to_pdir_fid or "") in ("", "0", "/", "root") else str(to_pdir_fid)
-            # v2.41.4: 必须在提交转存请求之前拍目标目录快照（与其余 8 个网盘对齐），
-            # 否则移动云盘秒传落地的文件会被拍进 before_items 当成旧文件过滤，导致空等 60 秒并丢失 saved_fids
-            before_items: dict[str, str] = {}
-            if file_names:
-                before_items = self.snapshot_dest_dir_items(target_catalog_id, max_items=1000)
+            file_names = file_names or token_names
+            if len(file_names) != len(fid_list) or not all(file_names):
+                raise ValueError("无法确认要保存的文件名称")
+            before_items = self.snapshot_dest_dir_items(target_catalog_id, max_items=0)
 
             data = self._share_kd_post(
                 "/yun-share/richlifeApp/devapp/IBatchOprTask/createOuterLinkBatchOprTask",
@@ -3693,17 +3693,24 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                     }
                 },
             )
-            task_id = str((data or {}).get("taskID") or (data or {}).get("taskId") or "")
+            contract.check_write(data)
+            task_id = str(data.get("taskID") or data.get("taskId") or "").strip()
+            if not contract.valid_id(task_id):
+                raise RuntimeError("移动云盘未确认转存任务")
 
             aligned_fids = self.align_saved_fids_from_dir(
                 target_catalog_id,
                 file_names,
                 before_items=before_items,
-                max_items=1000,
+                max_items=0,
                 timeout_seconds=60,
                 interval_seconds=1.5,
-                accept_partial_best=True,
+                accept_partial_best=False,
             )
+            # 外链任务不属于个人盘任务接口。只有全部新文件落地才能确认成功。
+            if (len(aligned_fids) != len(fid_list) or len(set(aligned_fids)) != len(fid_list)
+                    or any(not contract.valid_id(f) or f in before_items for f in aligned_fids)):
+                return {"code": 1, "message": "尚未确认全部文件已保存，请核对目标目录", "data": {"outer_task_id": task_id}}
 
             return {
                 "code": 0,
@@ -3720,9 +3727,10 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
 
     def query_task(self, task_id: str) -> Dict:
         if not str(task_id or "").strip():
-            return {"code": 0, "message": "ok", "data": {"status": 2, "save_as": {"save_as_top_fids": []}}}
+            return {"code": 1, "message": "无法确认要查询的任务", "data": {"status": 3}}
         try:
             payload = self._personal_kd_post("/hcy/task/get", {"taskId": str(task_id)}, "/")
+            contract.check_write(payload)
         except Exception as exc:
             # P1-4 (M-28): 查询任务异常严禁吞错伪装成 status=2/code=0 假成功
             logger.warning("[cloud139] query_task failed task_id=%s err=%s", task_id, exc)

@@ -14,6 +14,10 @@ import {
   Save,
   Settings2,
 } from 'lucide-vue-next'
+import { useQuery } from '@tanstack/vue-query'
+import { fetchRuntimeMemoryProfile } from '@/api/systemSettings'
+import { useAuthStore } from '@/stores/auth'
+import { TASK_READ } from '@/constants/permissions'
 import { useDriveAccountsQuery } from '@/hooks/queries/extensions'
 import { useDl302Context } from './useDl302State'
 import { normalizeOriginUrl } from './strmSyncGuard'
@@ -52,6 +56,13 @@ const {
   handleGenerateStrm,
 } = useDl302Context()
 
+const auth = useAuthStore()
+const { data: dbDriver } = useQuery({
+  queryKey: ['strm', 'db-driver'],
+  queryFn: async () => (await fetchRuntimeMemoryProfile()).db_driver,
+  enabled: computed(() => props.expanded && auth.permissions.includes(TASK_READ)),
+  retry: false,
+})
 const savingAll = ref(false)
 let autoExpandedOnce = false
 
@@ -111,6 +122,7 @@ const isStrategyDirty = computed(() => strmStrategy.value !== savedStrmStrategy.
 function selectStrmStrategy(next: StrmStrategyKey) {
   if (!canWrite.value || !configLoaded.value || savingAll.value || savingStrm.value) return
   if (next === 'auto') {
+    if (savedStrmStrategy.value !== 'auto') return
     form.strm_mode = 'auto'
     if (savedStrmSnapshot.strm_mode === 'auto') {
       form.strm_layout = savedStrmSnapshot.strm_layout
@@ -350,7 +362,7 @@ function goMediaTargets() {
         v-if="savedStrmStrategy === 'auto' && strmStrategy === 'auto'"
         class="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
       >
-        当前仍在使用旧版「跨盘自动」模式（不支持文件 ID 锚点秒开）。建议切换至上方「按账号分目录（推荐）」或「扁平合并」，保存后点击「按本地缓存快速重写」即可无痛升级；现有 <code>/dl/auto/</code> 存量链接持续兼容播放。
+        当前使用旧版「跨盘自动」模式。原有链接可继续播放，新增或移动文件时会自动更新，无需更改设置。
       </div>
 
       <!-- 收起态切换方式时的防误触内联确认条（展开态直接复用底栏保存按钮，不重复） -->
@@ -396,6 +408,10 @@ function goMediaTargets() {
           <ArrowRight class="ml-1 h-3 w-3" />
         </Button>
       </div>
+
+      <p v-if="/^sqlite3?$/i.test(dbDriver || '')" class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+        当前使用 SQLite。单个媒体库超过 20 万个文件，或网盘容量达到百 TB、PB 级时，建议接入外置 MySQL 8.0，减少全量同步时因排队写入而出现的「数据库繁忙」提示。
+      </p>
 
       <!-- 核心路径与前缀：STRM 生成目录 + 前缀 URL -->
       <div class="grid grid-cols-1 gap-3.5 sm:grid-cols-2">

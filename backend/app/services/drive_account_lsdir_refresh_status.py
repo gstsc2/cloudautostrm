@@ -39,7 +39,7 @@ def _now_text() -> str:
 
 def _state_path(account_id: int) -> str:
     directory = resolve_drive_account_lsdir_refresh_state_dir()
-    os.makedirs(directory, exist_ok=True)
+    os.makedirs(directory, exist_ok=True)  # media-fs-perm: allowed-private-data
     return os.path.join(directory, f"account_{int(account_id)}.json")
 
 
@@ -51,7 +51,7 @@ def _persist(state: dict[str, Any]) -> None:
     path = _state_path(account_id)
     tmp_path = f"{path}.tmp"
     try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
+        with open(tmp_path, "w", encoding="utf-8") as fh:  # media-fs-perm: allowed-private-data
             json.dump(state, fh, ensure_ascii=False, indent=2)
         os.replace(tmp_path, path)
     except OSError as exc:
@@ -183,6 +183,16 @@ def mark_waiting(account_id: int, *, waiting: bool = True) -> None:
         state["updated_at"] = _now_text()
 
 
+def set_targeted_queue_depth(account_id: int, depth: int) -> None:
+    """由账号队列在互斥区内发布真实待刷数量；合并、拒绝不增加计数。"""
+    with _lock:
+        state = _state_locked(account_id)
+        state["pending_count"] = max(0, int(depth))
+        state["updated_at"] = _now_text()
+        snapshot = dict(state)
+    _persist(snapshot)
+
+
 def mark_running(
     account_id: int,
     *,
@@ -191,6 +201,7 @@ def mark_running(
     source: str = "",
     savepath: str = "",
     target_dirs: int | None = None,
+    consume_pending: bool = True,
 ) -> None:
     with _lock:
         state = _state_locked(account_id)
@@ -206,7 +217,7 @@ def mark_running(
                 "finished_at": None,
                 "waiting": False,
                 "last_error": None,
-                "pending_count": max(0, int(state.get("pending_count") or 0) - 1),
+                "pending_count": max(0, int(state.get("pending_count") or 0) - int(consume_pending)),
             }
         )
         if target_dirs is not None:

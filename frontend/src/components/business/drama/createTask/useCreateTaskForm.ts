@@ -1,3 +1,4 @@
+import { episodeOrder, fetchTMDBConfig, type EpisodeOrder } from '@/api/tmdb'
 import { ref, reactive, computed, watch, nextTick, onBeforeUnmount, inject, type InjectionKey } from 'vue'
 import { previewShare, previewShareBatch, browseDrive } from '@/api/tasks'
 import { fetchCategoryRules, fetchEpisodeMode, fetchMonitorSources, fetchOrganizeTasks } from '@/api/monitorOrganize'
@@ -9,22 +10,24 @@ import { searchTMDB, fetchTMDBDetail } from '@/api/media'
 import { fetchDramaQualityPolicy } from '@/api/systemSettings'
 import { useToast } from '@/composables/useToast'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
+import { useUiPreferences } from '@/composables/useUiPreferences'
 import { useCreateTaskMutation, useUpdateTaskMutation, useCheckTaskShareUrlsMutation, useActivateTaskShareUrlMutation } from '@/hooks/mutations/tasks'
 import { useDriveAccountsQuery, usePluginsQuery } from '@/hooks/queries/extensions'
 import { useSyncTasksQuery } from '@/hooks/queries/sync'
 import { useMagicRegexQuery } from '@/hooks/queries/tasks'
 import { useNamingCenterAdvancedQuery } from '@/hooks/queries/settings'
-import { detectDriveTypeByUrl } from '@/utils/driveType'
-import { buildSubdirShareurl } from '@/utils/shareUrl'
+import { detectDriveTypeByUrl, DRIVE_TYPE_LABELS } from '@/utils/driveType'
+import { buildSubdirShareurl, hasShareDirectory } from '@/utils/shareUrl'
 import { parseServerDate } from '@/lib/datetime'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import type { DramaTaskPreset } from '@/types/dramaLauncher'
-import type { TaskItem, SharePreviewItem, DriveBrowseItem, TaskShareUrlItem } from '@/types/tasks'
+import type { TaskItem, SharePreviewItem, SharePreviewBatchItem, DriveBrowseItem, TaskShareUrlItem } from '@/types/tasks'
 import type { TMDBBrief } from '@/types/media'
 import {
   buildSavepathAutoMeta,
   normalizeSavepath,
   recommendDramaSavepaths,
+  resolveEffectiveSavepathMode,
   type SavepathAutoMeta,
   type SavepathCandidate,
   type SavepathRecommendMode,
@@ -46,7 +49,7 @@ export { computeEffectiveDriveOrderPills, type EffectiveDriveOrderPill }
 
 export interface CreateTaskSheetProps {
   open: boolean
-  editTask?: TaskItem
+  editTask?: TaskItem & Partial<EpisodeOrder>
   presetTmdb?: DramaTaskPreset | null
 }
 
@@ -58,6 +61,7 @@ export type CreateTaskSheetEmit = {
 export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskSheetEmit) {
   const { toast } = useToast()
   const { confirm: confirmDialog } = useConfirmDialog()
+  const { prefs: uiPrefs, patchPrefs: patchUiPrefs } = useUiPreferences()
   const createMutation = useCreateTaskMutation()
   const updateMutation = useUpdateTaskMutation()
   const checkShareUrlsMutation = useCheckTaskShareUrlsMutation()
@@ -113,6 +117,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     auto_unarchive_clean: true,
     auto_unarchive_clean_zipdir: true,
     tmdb_id: null as number | null,
+    episodeOrder: episodeOrder(),
     tmdb_media_type: 'tv' as 'tv' | 'movie',
     pattern: '',
     replace: '',
@@ -128,12 +133,16 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     enabled: true,
     auto_update_115_shareurl: true,
     auto_search_enabled: true,
-    auto_search_keep_manual: true,
+    auto_search_keep_manual: false,
     auto_search_trigger: 'when_outdated' as 'both' | 'on_missing' | 'scheduled' | 'when_outdated',
     auto_search_min_interval_minutes: 180,
     dynamic_search_each_run: true,
     magnet_fallback_enabled: true,
     dedup_library_episodes: true,
+    allow_multi_version_coexist: false,
+    multi_version_label: '',
+    auto_season_subdir: false,
+    season_folder_template: '',
     only_after_season: null as number | null,
     only_after_episode: null as number | null,
     auto_delete_on_complete: false,
@@ -153,6 +162,10 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     quality_max_file_size_gb: 0,
     addition: {} as Record<string, Record<string, any>>,
   })
+
+  watch([() => state.tmdb_id, () => state.tmdb_media_type], () => {
+    state.episodeOrder = episodeOrder()
+  }, { flush: 'sync' })
 
   // Preview state
   const previewing = ref(false)
@@ -180,6 +193,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   const startfidItems = ref<SharePreviewItem[]>([])
   const startfidLoading = ref(false)
   const startfidError = ref('')
+  let startfidRequest = 0
 
   // UI state
   const advancedOpen = ref(false)
@@ -241,12 +255,14 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     sourceMode.value = mode
     if (mode === 'manual') {
       state.dynamic_search_each_run = false
-      if (state.auto_search_trigger !== 'on_missing') {
-        state.auto_search_trigger = 'on_missing'
-      }
+      state.auto_update_115_shareurl = false
+      state.auto_search_keep_manual = true
+      state.auto_search_trigger = 'on_missing'
     } else {
       state.dynamic_search_each_run = true
+      state.auto_search_keep_manual = false
       state.auto_search_enabled = true
+      state.auto_update_115_shareurl = true
       if (state.auto_search_trigger === 'on_missing') {
         state.auto_search_trigger = 'when_outdated'
       }
@@ -285,9 +301,42 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
 
   // Auto-preview state
   const previewHint = ref('')
+  const mainBatchPreview = ref<SharePreviewBatchItem | null>(null)
   const autoPreviewTimer = ref<any>(null)
   const autoLocateRunId = ref(0)
-  const skipNextShareurlAutoLocate = ref(false)
+  // 完整链接保留各网盘的目录定位（hash、路径或查询参数），同一分享的不同目录独立识别。
+  const mainShare = computed(() => extractShareUrlFromPastedText(state.shareurl))
+  const previewAccount = computed(() => state.account_choice === '__AUTO__' ? null : state.account_choice)
+  type MainShareSource = { shareurl: string; account_name: string | null }
+  type AutoTitlePriority = 'preview' | 'resource' | 'identified'
+  let autoIdentifiedSource: (MainShareSource & {
+    title?: string
+    autoTitlePriority?: AutoTitlePriority
+    tmdb_id?: number
+    media_type?: 'movie' | 'tv'
+    savepath?: string
+  }) | null = null
+  let suppressedAutoIdentifyUrl = ''
+  let runweekRequest = 0
+  const savepathRecommendRunId = ref(0)
+  const recommendingSavepath = ref(false)
+  let pinnedMainUrl = ''
+  function invalidateMainPreview() {
+    autoLocateRunId.value++
+    backupChecking.value = false
+    previewHint.value = ''
+    mainBatchPreview.value = null
+  }
+
+  function setMainUrl(url: string, selected = true) {
+    // 手选目录（含回根）必须取消自动下钻。重复选中同一资源则继续等待原来的识别。
+    if (selected || url !== mainShare.value) {
+      if (autoPreviewTimer.value) clearTimeout(autoPreviewTimer.value)
+      invalidateMainPreview()
+    }
+    pinnedMainUrl = selected ? url : ''
+    state.shareurl = url
+  }
   const savepathTouched = ref(false)
   const savepathLastApplied = ref('')
   const tmdbDetailCache = ref<Record<string, any>>({})
@@ -310,6 +359,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     last_checked_at?: string | null
     /** 正在自动定位实际文件夹 */
     locating?: boolean
+    directorySelected?: boolean
   }
   const backupLinks = ref<BackupLinkRow[]>([])
   /** 链接列表上限（与后端 MAX_SHARE_LINKS 一致）：主链接 + 备用链接合计 */
@@ -474,7 +524,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     slot: {
       title: 'Emby 槽位编号（slot · 推荐综艺）',
       example: '第3期上 → S01E0301 · 第3期下 → S01E0310 · 抢鲜版 → S01E0330 · 加更版 → S01E0340 · 先导片 → S01E0001',
-      desc: '期号 × 100 + 档位偏移，与监控整理使用完全相同的 4 位槽位公式，乱序补发永不漂移、Emby 独立展示不折叠。',
+      desc: '期号 × 100 + 档位偏移，与监控整理使用完全相同的 4 位槽位公式，乱序补发绝不错位、Emby 独立展示不折叠。',
     },
     per_file: {
       title: '每文件顺延（per_file · S01E01, E02…）',
@@ -493,7 +543,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   function parseExcludeKeywordsText(raw: string): string[] {
     const out: string[] = []
     const seen = new Set<string>()
-    for (const part of String(raw || '').split(/[,，\r\n]+/)) {
+    for (const part of String(raw || '').split(/[\r\n,，、]+/)) {
       const cleaned = part.trim().slice(0, 64).trim()
       if (!cleaned) continue
       const key = cleaned.toLowerCase()
@@ -695,51 +745,61 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
    * invalidateQueries 后新的 editTask 对象）重新初始化表单，把尚未保存的备用链接与链接状态覆盖掉。
    */
   const initializedFormKey = ref('')
+  const initialFormSnapshot = ref('')
 
-  // v2.41.3 / v2.61.2: 保存路径双推荐胶囊状态（落转存目录优先 vs 直达媒体库）与跨盘自动重锚元数据
+  // v2.41.3 / v2.61.2 / Phase 5-2: 保存路径双策略（优先级：本次手选 > 后端用户偏好 > 智能初值；智能初值绝不写入持久化偏好）
   const SAVEPATH_PREF_STORAGE_KEY = 'casx:drama_savepath_mode'
-  function loadSavepathModePref(): SavepathRecommendMode {
+  function loadStoredSavepathModePref(): SavepathRecommendMode | null {
+    const serverPref = uiPrefs.drama_savepath_mode
+    if (serverPref === 'transfer' || serverPref === 'library') return serverPref
     try {
-      return localStorage.getItem(SAVEPATH_PREF_STORAGE_KEY) === 'library' ? 'library' : 'transfer'
+      const raw = localStorage.getItem(SAVEPATH_PREF_STORAGE_KEY)
+      if (raw === 'library' || raw === 'transfer') return raw
     } catch {
-      return 'transfer'
+      // ignore
     }
+    return null
   }
-  const savepathModePref = ref<SavepathRecommendMode>(loadSavepathModePref())
+  const manualSavepathMode = ref<SavepathRecommendMode | null>(null)
+  const savepathModePref = ref<SavepathRecommendMode>(loadStoredSavepathModePref() || 'transfer')
+  const savepathFallbackReason = ref('')
   const savepathCandidates = ref<{
     transfer: SavepathCandidate | null
     library: SavepathCandidate | null
   }>({ transfer: null, library: null })
-  const appliedSavepathAuto = ref<SavepathAutoMeta | null>(null)
+  const appliedSavepathAuto = ref<(SavepathAutoMeta & { preferred_mode?: SavepathRecommendMode }) | null>(null)
 
   function clearTransientDialogState() {
+    autoIdentifiedSource = null
+    suppressedAutoIdentifyUrl = ''
+    runweekRequest++
+    resetStartfidPicker()
+    invalidateMainPreview()
     if (autoPreviewTimer.value) {
       clearTimeout(autoPreviewTimer.value)
       autoPreviewTimer.value = null
     }
-    autoLocateRunId.value += 1
-    previewHint.value = ''
-    skipNextShareurlAutoLocate.value = false
+    savepathRecommendRunId.value += 1
+    recommendingSavepath.value = false
+    pinnedMainUrl = ''
     backupPreviewVisible.value = false
     backupPreviewRow.value = null
     backupPreviewUrl.value = ''
     expandedPlugins.value = new Set()
+    manualSavepathMode.value = null
+    savepathFallbackReason.value = ''
     savepathCandidates.value = { transfer: null, library: null }
     appliedSavepathAuto.value = null
   }
 
-  onBeforeUnmount(() => {
-    if (autoPreviewTimer.value) {
-      clearTimeout(autoPreviewTimer.value)
-      autoPreviewTimer.value = null
-    }
-  })
+  onBeforeUnmount(clearTransientDialogState)
 
   watch(
     () => [props.open, props.editTask, props.presetTmdb] as const,
     ([open, task, preset]) => {
       if (!open) {
         initializedFormKey.value = ''
+        initialFormSnapshot.value = ''
         clearTransientDialogState()
         return
       }
@@ -770,6 +830,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
           : ((task.extra as any)?.auto_unzip_clean_dir !== undefined ? Boolean((task.extra as any)?.auto_unzip_clean_dir) : true)
         state.tmdb_id = task.tmdb_id ?? null
         state.tmdb_media_type = (task.tmdb_media_type as 'tv' | 'movie') || 'tv'
+        if (state.tmdb_id && state.tmdb_media_type === 'tv') state.episodeOrder = episodeOrder(task)
         state.pattern = task.pattern || ''
         state.replace = task.replace || ''
         state.ignore_extension = task.ignore_extension
@@ -778,22 +839,31 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
         state.update_subdir = task.update_subdir || ''
         state.enddate = task.enddate || ''
         state.enabled = task.enabled
-        state.auto_update_115_shareurl = Boolean(task.extra?.auto_update_115_shareurl ?? true)
+        const hasExistingLinks = Boolean(String(task.shareurl || '').trim() || (task.shareurls && task.shareurls.length > 0))
+        // 编辑存量老任务默认 false，严禁擅自篡改存量语义
+        state.dynamic_search_each_run = Boolean((task.extra as any)?.dynamic_search_each_run)
+        state.magnet_fallback_enabled = Boolean((task.extra as any)?.magnet_fallback_enabled)
         const autoSearchRaw = (task.extra as any)?.auto_search || {}
+        const legacyAutoUpdate = Boolean(autoSearchRaw.enabled) && Boolean(autoSearchRaw.trigger) && autoSearchRaw.trigger !== 'on_missing'
         state.auto_search_enabled = Boolean(autoSearchRaw.enabled)
-        state.auto_search_keep_manual = autoSearchRaw.keep_manual !== false
-        state.auto_search_trigger = (autoSearchRaw.trigger || 'both') as any
+        state.auto_search_keep_manual = Boolean((autoSearchRaw.keep_manual ?? (task.shareurl && !('dynamic_search_each_run' in (task.extra || {})))) || (task.extra && 'selected_fids' in task.extra))
+        state.auto_search_trigger = (
+          autoSearchRaw.trigger || (hasExistingLinks && !state.dynamic_search_each_run ? 'on_missing' : 'both')
+        ) as any
+        state.auto_update_115_shareurl = Boolean(
+          task.extra?.auto_update_115_shareurl ?? (state.dynamic_search_each_run || !hasExistingLinks || legacyAutoUpdate),
+        )
         state.auto_search_min_interval_minutes =
           autoSearchRaw.min_interval_minutes !== undefined && autoSearchRaw.min_interval_minutes !== null
             ? Number(autoSearchRaw.min_interval_minutes)
             : 180
-        // 编辑存量老任务默认 false，严禁擅自篡改存量语义
-        state.dynamic_search_each_run = Boolean((task.extra as any)?.dynamic_search_each_run)
-        state.magnet_fallback_enabled = Boolean((task.extra as any)?.magnet_fallback_enabled)
-        const hasExistingLinks = Boolean(String(task.shareurl || '').trim() || (task.shareurls && task.shareurls.length > 0))
         fixedShareLinkOpen.value = hasExistingLinks
-        sourceMode.value = state.dynamic_search_each_run ? 'auto' : (hasExistingLinks ? 'manual' : 'auto')
+        sourceMode.value = !state.auto_search_keep_manual && (state.dynamic_search_each_run || state.auto_search_enabled || !hasExistingLinks) ? 'auto' : 'manual'
         state.dedup_library_episodes = (task.extra as any)?.dedup_library_episodes !== false
+        state.allow_multi_version_coexist = Boolean((task.extra as any)?.allow_multi_version_coexist)
+        state.multi_version_label = String((task.extra as any)?.multi_version_label || '').trim()
+        state.auto_season_subdir = Boolean((task.extra as any)?.auto_season_subdir)
+        state.season_folder_template = String((task.extra as any)?.season_folder_template || '').trim()
         state.variety_episode_mode = (String((task.extra as any)?.variety_episode_mode || '') as any) || ''
         state.variety_extra_policy = (String((task.extra as any)?.variety_extra_policy || '') as any) || ''
         const rawExcludeKws = (task.extra as any)?.exclude_keywords
@@ -869,9 +939,10 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
         // Load addition from task
         initAdditionFromTask(task.addition)
         initShareLinksFromTask(task.shareurls, task.shareurl || '')
+        backupInput.value = ''
+        preferredAccountPicker.value = ''
         nextTick(() => {
           isInitializing.value = false
-          captureInitialFormSnapshot()
         })
       } else {
         resetForm()
@@ -895,12 +966,15 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
         }
         initAdditionDefaults()
         nextTick(() => {
-          captureInitialFormSnapshot()
+          if (preset && (preset.tmdb_id || String(preset.taskname || '').trim())) {
+            triggerAutoFillSavepath(false)
+          }
         })
       }
       previewItems.value = []
       previewError.value = ''
       previewTotal.value = 0
+      mainBatchPreview.value = null
       showPathBrowser.value = false
       showTmdbSearch.value = shouldOpenTmdbSearch
       tmdbQuery.value = nextTmdbQuery
@@ -911,6 +985,8 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       savepathTouched.value = Boolean(task)
       savepathLastApplied.value = ''
       autoLocateRunId.value += 1
+      syncUnifiedNamingChoice()
+      initialFormSnapshot.value = buildTaskFormSnapshot()
       // 关闭资源搜索弹窗
       showResourceSearch.value = false
       if (shouldOpenTmdbSearch && nextTmdbQuery) {
@@ -935,6 +1011,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     preferredAccountPicker.value = ''
     state.tmdb_id = null
     state.tmdb_media_type = 'tv'
+    state.episodeOrder = episodeOrder()
     state.pattern = ''
     state.replace = ''
     state.custom_naming_template_id = ''
@@ -945,7 +1022,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     state.enabled = true
     state.auto_update_115_shareurl = true
     state.auto_search_enabled = true
-    state.auto_search_keep_manual = true
+    state.auto_search_keep_manual = false
     state.auto_search_trigger = 'when_outdated'
     state.auto_search_min_interval_minutes = 180
     state.dynamic_search_each_run = true
@@ -953,6 +1030,10 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     fixedShareLinkOpen.value = false
     sourceMode.value = 'auto'
     state.dedup_library_episodes = true
+    state.allow_multi_version_coexist = false
+    state.multi_version_label = ''
+    state.auto_season_subdir = false
+    state.season_folder_template = ''
     state.variety_episode_mode = ''
     state.variety_extra_policy = ''
     state.exclude_keywords_text = ''
@@ -1008,21 +1089,10 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     return set
   }
 
-  /** 同盘校验：备用链接必须与主链接同网盘类型 */
-  function isSameDriveAsMain(url: string): boolean {
-    const main = String(state.shareurl || '').trim()
-    if (!main) return true
-    const mainDt = detectDriveTypeByUrl(main)
-    const dt = detectDriveTypeByUrl(url)
-    if (!mainDt || !dt) return false
-    return String(mainDt) === String(dt)
-  }
-
-  function appendBackupLinks(urls: string[]): number {
+  function appendBackupLinks(urls: string[], selected = new Set<string>()): number {
     const used = usedLinkSet()
     let added = 0
     let skippedDup = 0
-    let skippedDrive = 0
     let skippedLimit = 0
     const addedRows: BackupLinkRow[] = []
     for (const raw of urls) {
@@ -1030,10 +1100,6 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       if (!url) continue
       if (used.has(url)) {
         skippedDup += 1
-        continue
-      }
-      if (!isSameDriveAsMain(url)) {
-        skippedDrive += 1
         continue
       }
       if (backupLinks.value.length >= MAX_BACKUP_LINKS) {
@@ -1047,14 +1113,13 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       added += 1
     }
     if (skippedDup) toast.error(`已跳过 ${skippedDup} 个重复链接`)
-    if (skippedDrive) toast.error(`已跳过 ${skippedDrive} 个不同网盘类型的链接`)
     if (skippedLimit) toast.error(`备用链接最多 ${MAX_BACKUP_LINKS} 个，已跳过 ${skippedLimit} 个`)
     if (added) {
       backupOpen.value = true
       toast.success(`已添加 ${added} 个备用链接`)
       // 与主链接一致：新增后自动定位到实际文件夹（若用户在预览详情已手动选定子目录则尊重所选目录）
       for (const row of addedRows) {
-        if (!/[?&#]fid=/i.test(row.url) && !/#\/list\/share\//i.test(row.url)) {
+        if (!selected.has(row.url) && !hasShareDirectory(row.url)) {
           locateBackupLink(row).catch(() => {})
         }
       }
@@ -1071,14 +1136,9 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     try {
       const batchRes = await previewShareBatch({ shareurls: [url], account_name: accountName })
       const row = (batchRes.items || []).find((x) => String(x.shareurl || '').trim() === url)
-      if (row && row.ok) {
-        const fid = String((row as any).pdir_fid || (row as any).resolved_pdir_fid || '').trim()
-        // 排除根目录与路径型 fid（如百度的 '/'）：无需/无法重写链接
-        if (fid && fid !== '0' && fid !== 'root' && !fid.includes('/')) {
-          const next = getShareurl(url, { fid })
-          if (next) resolved = next
-        }
-      }
+      if (!usablePreview(row)) return url
+      const fid = autoDrillSubdirFid(row)
+      if (fid) resolved = getShareurl(url, { fid })
     } catch {
       return resolved
     }
@@ -1101,11 +1161,12 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   async function locateBackupLink(row: BackupLinkRow) {
     if (!row || !row.url.trim()) return
     const origin = row.url
+    row.directorySelected = false
     row.locating = true
     try {
       const resolved = await resolveShareurlFolder(origin)
       // 定位期间该行可能已被删除或链接被改，仅在仍存在且未变时写回
-      if (!backupLinks.value.includes(row) || row.url !== origin) return
+      if (!backupLinks.value.includes(row) || row.url !== origin || row.directorySelected) return
       if (resolved && resolved !== origin) {
         const used = usedLinkSet()
         used.delete(origin)
@@ -1123,7 +1184,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     }
   }
 
-  /** 备用链接手工编辑完成：同盘/去重校验后重置状态并自动定位 */
+  /** 备用链接手工编辑完成：去重校验后重置状态 */
   function onBackupUrlEdited(index: number, previous: string) {
     const row = backupLinks.value[index]
     if (!row) return
@@ -1139,11 +1200,6 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       .includes(url)
     if (duplicated) {
       toast.error('该链接已存在')
-      row.url = previous
-      return
-    }
-    if (!isSameDriveAsMain(url)) {
-      toast.error('备用链接必须与主链接同网盘类型')
       row.url = previous
       return
     }
@@ -1190,8 +1246,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     const oldMain = String(state.shareurl || '').trim()
     const oldStatus = mainLinkStatus.value
     const oldReason = mainLinkReason.value
-    skipNextShareurlAutoLocate.value = true
-    state.shareurl = row.url
+    setMainUrl(row.url)
     // startfid 是旧主链接内的文件 fid，换主链接后已失效
     state.startfid = ''
     mainLinkStatus.value = row.status
@@ -1211,7 +1266,8 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     if (!row) return
     const taskId = Number(props.editTask?.id) || 0
     const persisted = (props.editTask?.shareurls || []).some((x) => x.url === row.url)
-    if (taskId > 0 && persisted) {
+    if (!checkShareDrive(row.url)) return
+    if (taskId > 0 && persisted && !driveMismatch(row.url, props.editTask?.account_name || '__AUTO__')) {
       promotingIndex.value = index
       try {
         await activateShareUrlMutation.mutateAsync({ taskId, shareurl: row.url })
@@ -1238,17 +1294,16 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   }
 
   /** 备用链接预览弹窗“使用当前文件夹”：将选中目录写回该条备用链接 */
-  function onPickBackupFolder(payload: { root: boolean; pdir_fid?: string; name?: string }) {
+  function onPickBackupFolder(payload: { shareurl?: string; root: boolean; pdir_fid?: string; name?: string }) {
     const row = backupPreviewRow.value
     if (!row || !backupLinks.value.includes(row)) {
       backupPreviewVisible.value = false
       return
     }
     const baseUrl = row.url.trim()
-    const nextUrl = payload.root
-      ? stripShareurlSubdir(baseUrl)
-      : (String(payload.pdir_fid || '').trim() ? getShareurl(baseUrl, { fid: String(payload.pdir_fid), name: payload.name }) : baseUrl)
+    const nextUrl = payload.shareurl || selectedDirectoryUrl(baseUrl, payload)
     if (!nextUrl) return
+    row.directorySelected = true
     if (nextUrl !== baseUrl) {
       const duplicated = [String(state.shareurl || '').trim(), ...backupLinks.value.filter((x) => x !== row).map((x) => x.url)]
         .filter(Boolean)
@@ -1279,6 +1334,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     startfid: state.startfid || null,
     tmdb_id: state.tmdb_id ?? null,
     tmdb_media_type: state.tmdb_media_type || null,
+    ...state.episodeOrder,
     account_name: state.account_choice !== '__AUTO__' ? state.account_choice : null,
     variety_episode_mode: state.variety_episode_mode || null,
     variety_extra_policy: state.variety_extra_policy || null,
@@ -1289,17 +1345,116 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     allow_archives: Boolean(state.auto_unarchive_enable),
   }))
 
+  function matchesMainShare(source: MainShareSource) {
+    return source.shareurl === mainShare.value && source.account_name === previewAccount.value
+  }
+
+  function canAutoIdentify() {
+    return sourceMode.value === 'manual' && !isEditing.value && !state.tmdb_id
+      && mainShare.value !== suppressedAutoIdentifyUrl
+  }
+
+  function currentShareSource(): MainShareSource {
+    return { shareurl: mainShare.value, account_name: previewAccount.value }
+  }
+
+  function mainPreviewRun() {
+    const runId = autoLocateRunId.value
+    const source = currentShareSource()
+    const current = () => props.open && runId === autoLocateRunId.value && matchesMainShare(source)
+    return { source, current, identify: canAutoIdentify(), mediaType: state.tmdb_media_type }
+  }
+
+  function clearIdentifiedSavepath() {
+    if (autoIdentifiedSource?.savepath && state.savepath === autoIdentifiedSource.savepath) {
+      state.savepath = ''
+      savepathTouched.value = false
+    }
+    savepathLastApplied.value = ''
+    appliedSavepathAuto.value = null
+    savepathCandidates.value = { transfer: null, library: null }
+    savepathFallbackReason.value = ''
+  }
+
+  function discardForeignIdentification() {
+    const source = autoIdentifiedSource
+    if (!source || matchesMainShare(source)) return
+    clearIdentifiedSavepath()
+    autoIdentifiedSource = null
+    if (source.title && state.taskname === source.title) state.taskname = ''
+    if (source.title && tmdbQuery.value === source.title) {
+      tmdbQuery.value = ''
+      tmdbResults.value = []
+      showTmdbSearch.value = false
+    }
+    if (source.tmdb_id && state.tmdb_id === source.tmdb_id) {
+      state.tmdb_id = null
+      if (state.tmdb_media_type === source.media_type) state.tmdb_media_type = 'tv'
+      runweekRequest++
+      if (state.runweek_mode === 'auto') {
+        state.runweek_mode = 'manual'
+        state.runweek = []
+      }
+    }
+  }
+
+  function usablePreview(item?: SharePreviewBatchItem): item is SharePreviewBatchItem {
+    return !!item?.ok && item.preview_complete === true && item.preview_state === 'complete'
+      && (item.video_count ?? 0) > 0
+  }
+
+  function autoDrillSubdirFid(row: SharePreviewBatchItem) {
+    const fid = String(row.pdir_fid || row.resolved_pdir_fid || '').trim()
+    // 排除根目录与路径型 fid（如百度的 '/'）。
+    return fid !== '0' && fid !== 'root' && !fid.includes('/') ? fid : ''
+  }
+
+  function fillShareTitle(title: string | null | undefined, priority: AutoTitlePriority) {
+    if (!title) return
+    const previous = autoIdentifiedSource
+    const upgrade = priority === 'identified' && previous?.title === state.taskname
+      && (previous.autoTitlePriority === 'preview' || previous.autoTitlePriority === 'resource')
+    if (state.taskname.trim() && !upgrade) return
+    state.taskname = title
+    if (!isEditing.value && mainShare.value) {
+      autoIdentifiedSource ??= currentShareSource()
+      autoIdentifiedSource.title = title
+      autoIdentifiedSource.autoTitlePriority = priority
+    }
+  }
+
+  function applyMainIdentification(run: ReturnType<typeof mainPreviewRun>, item?: SharePreviewBatchItem) {
+    if (!run.current() || !run.identify || !canAutoIdentify() || !usablePreview(item)) return
+    const title = item.identified_title?.trim()
+    const id = item.identified_tmdb_id
+    if (!title || !id || id <= 0 || run.mediaType !== state.tmdb_media_type) return
+    autoIdentifiedSource ??= run.source
+    autoIdentifiedSource.tmdb_id = id
+    state.tmdb_id = id
+    if (item.identified_media_type === 'movie' || item.identified_media_type === 'tv') {
+      state.tmdb_media_type = item.identified_media_type
+      autoIdentifiedSource.media_type = item.identified_media_type
+    }
+    fillShareTitle(title, 'identified')
+    if (state.tmdb_media_type === 'tv') void applyAutoRunweekFromTmdb(id, state.tmdb_media_type)
+    triggerAutoFillSavepath(false)
+    return autoIdentifiedSource
+  }
+
   /** 验证全部链接：编辑态走后端接口落库，新建态仅前端展示 */
   async function checkAllShareLinks() {
-    const main = String(state.shareurl || '').trim()
+    const main = extractShareUrlFromPastedText(state.shareurl)
     if (!main) {
       toast.error('请先填写主分享链接')
       return
     }
+    invalidateMainPreview()
+    const run = mainPreviewRun()
     backupChecking.value = true
     try {
       const urls = [main, ...backupLinks.value.map((x) => x.url).filter(Boolean)]
       const applyResults = (rows: { url: string; ok: boolean; message?: string | null }[]) => {
+        if (!run.current()) return
         const map = new Map(rows.map((x) => [String(x.url || '').trim(), x]))
         const mainRow = map.get(main)
         if (mainRow) {
@@ -1317,30 +1472,36 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
         const res = await checkShareUrlsMutation.mutateAsync({ taskId: props.editTask.id, shareurls: urls })
         applyResults((res.items || []).map((x) => ({ url: x.url, ok: x.ok, message: x.message })))
       } else {
-        const res = await previewShareBatch({ shareurls: urls, account_name: state.account_choice !== '__AUTO__' ? state.account_choice : null })
-        applyResults((res.items || []).map((x) => ({ url: String(x.shareurl || '').trim(), ok: Boolean(x.ok), message: x.message })))
+        const { identify, source: { account_name } } = run
+        const batches = [previewShareBatch({ shareurls: identify ? [main] : urls, account_name, identify })]
+        if (identify && urls.length > 1) batches.push(previewShareBatch({ shareurls: urls.slice(1), account_name }))
+        const rows = (await Promise.all(batches)).flatMap(res => res.items || [])
+        const mainBatchRow = rows.find(x => x.shareurl.trim() === main) || null
+        if (run.current()) {
+          mainBatchPreview.value = (Boolean(pinnedMainUrl) || hasShareDirectory(main)) ? null : mainBatchRow
+        }
+        applyMainIdentification(run, mainBatchRow ?? undefined)
+        applyResults(rows.map((x) => ({ url: String(x.shareurl || '').trim(), ok: Boolean(x.ok), message: x.message })))
       }
-      toast.success('链接验证完成')
+      if (run.current()) toast.success('链接验证完成')
     } catch (e: any) {
-      toast.error(e?.message || '链接验证失败')
+      if (run.current()) toast.error(e?.message || '链接验证失败')
     } finally {
-      backupChecking.value = false
+      if (run.current()) backupChecking.value = false
     }
   }
 
   async function applyAutoRunweekFromTmdb(tmdbId: number, mediaType: 'tv' | 'movie') {
+    const request = ++runweekRequest
     if (mediaType !== 'tv' || tmdbId <= 0) {
       state.runweek_mode = 'manual'
       state.runweek = []
       return
     }
     state.runweek_mode = 'auto'
-    try {
-      const detail = await fetchTMDBDetail('tv', tmdbId)
-      state.runweek = extractRunweekFromTmdbDetail(detail)
-    } catch {
-      state.runweek = []
-    }
+    const detail = await fetchTMDBDetail('tv', tmdbId).catch(() => null)
+    if (request !== runweekRequest || state.tmdb_id !== tmdbId || state.tmdb_media_type !== 'tv' || state.runweek_mode !== 'auto') return
+    state.runweek = extractRunweekFromTmdbDetail(detail)
   }
 
   function initAdditionDefaults() {
@@ -1375,13 +1536,17 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     return buildSubdirShareurl(shareurl, dir)
   }
 
+  function selectedDirectoryUrl(base: string, dir: { root: boolean; pdir_fid?: string }) {
+    if (dir.root) return stripShareurlSubdir(base)
+    return dir.pdir_fid ? getShareurl(base, { fid: dir.pdir_fid }) : base
+  }
+
   function onMainPasscodeApplied(passcode: string) {
     const current = String(state.shareurl || '').trim()
     if (!current || !passcode) return
     const merged = mergeShareurlPasscode(current, passcode)
     if (merged !== current) {
-      skipNextShareurlAutoLocate.value = true
-      state.shareurl = merged
+      setMainUrl(merged)
       toast.success(`已自动将提取码写入分享链接，转存时将直接携带`)
     }
   }
@@ -1405,6 +1570,41 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   function accountDriveType(name: string): string {
     const acc = (accountsData.value || []).find((a) => String(a.name) === String(name))
     return String(acc?.drive_type || '').trim()
+  }
+
+  function driveMismatch(url: string, account = state.account_choice) {
+    if (!account || account === '__AUTO__') return null
+    const linkDrive = detectDriveTypeByUrl(extractShareUrlFromPastedText(url))
+    const chosen = accountDriveType(account).toLowerCase()
+    if (!linkDrive || !chosen || chosen === linkDrive || !Object.hasOwn(DRIVE_TYPE_LABELS, chosen)) return null
+    const label = (code: string) => {
+      const name = DRIVE_TYPE_LABELS[code]
+      return name.endsWith('盘') ? name : name + '网盘'
+    }
+    return {
+      message: `当前分享链接属于${label(linkDrive)}，与所选账号（${label(chosen)}）不一致`,
+      account: activeAccounts.value.find(a => String(a.drive_type || '').trim().toLowerCase() === linkDrive)?.name,
+    }
+  }
+
+  const shareUrls = computed(() => sourceMode.value === 'auto' ? [] : [state.shareurl, ...backupLinks.value.map(row => row.url)]
+    .map(extractShareUrlFromPastedText).filter(Boolean))
+  const effectiveMain = computed(() => shareUrls.value[0] || '')
+  const shareMismatch = computed(() => driveMismatch(effectiveMain.value))
+
+  function switchShareAccount() {
+    const account = shareMismatch.value?.account
+    if (!account) return
+    state.account_choice = account
+    state.startfid = ''
+    toast.info('已切换网盘账号，请确认保存路径是否合适')
+  }
+
+  function checkShareDrive(url = effectiveMain.value) {
+    const mismatch = driveMismatch(url)
+    if (!mismatch) return true
+    toast.error(mismatch.message + '，请先切换账号或更换链接')
+    return false
   }
 
   function addPreferredAccount(name?: string) {
@@ -1434,7 +1634,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       const acc = (accountsData.value || []).find(a => String(a.name) === state.account_choice)
       if (acc) return String(acc.drive_type || '').trim() || null
     }
-    const dt = detectDriveTypeByUrl(state.shareurl)
+    const dt = detectDriveTypeByUrl(effectiveMain.value)
     if (dt) return String(dt)
     if (state.preferred_accounts.length > 0) {
       for (const pname of state.preferred_accounts) {
@@ -1492,76 +1692,135 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   function applySavepathCandidate(mode: SavepathRecommendMode, showToast = false) {
     const picked = mode === 'transfer' ? savepathCandidates.value.transfer : savepathCandidates.value.library
     if (!picked?.path) return
+    manualSavepathMode.value = mode
     savepathModePref.value = mode
+    savepathFallbackReason.value = ''
     try {
       localStorage.setItem(SAVEPATH_PREF_STORAGE_KEY, mode)
     } catch {
       // ignore storage quota errors
     }
+    void patchUiPrefs({ drama_savepath_mode: mode })
     state.savepath = picked.path
+    if (autoIdentifiedSource) autoIdentifiedSource.savepath = picked.path
     savepathLastApplied.value = picked.path
     savepathTouched.value = false
-    appliedSavepathAuto.value = buildSavepathAutoMeta(picked, false)
+    appliedSavepathAuto.value = buildSavepathAutoMeta(picked, false, mode)
     if (showToast) {
-      toast.success(`已切换为${mode === 'transfer' ? '落转存目录' : '直达媒体库'}：${picked.path}`)
+      toast.success(`已切换为${mode === 'transfer' ? '落转存目录' : '直达媒体库（首选）'}：${picked.path}`)
+    }
+  }
+
+  async function loadAppendFolderTmdbId(): Promise<boolean> {
+    try {
+      const cfg = await fetchTMDBConfig()
+      return cfg?.append_folder_tmdb_id === true
+    } catch {
+      return false
     }
   }
 
   async function autoFillSavepath(runId: number, opts: { force?: boolean } = {}) {
     const force = Boolean(opts.force)
+    const { tmdb_id, tmdb_media_type } = state
     const dt = currentDriveType()
-    if (!dt && !state.tmdb_id && !state.taskname.trim()) return
-
-    const [detail, rules, monitorCtx] = await Promise.all([
-      getTmdbDetailForCurrent(),
-      loadCategoryRulesCached(),
-      loadMonitorContextCached(),
-    ])
-    if (runId !== autoLocateRunId.value) return
-
-    const rec = recommendDramaSavepaths({
-      accounts: accountsData.value || [],
-      accountChoice: state.account_choice,
-      preferredAccounts: state.preferred_accounts,
-      driveType: dt,
-      mediaType: String(state.tmdb_media_type || '').toLowerCase(),
-      taskname: state.taskname,
-      tmdbDetail: detail,
-      categoryRules: rules,
-      monitorSources: monitorCtx.sources,
-      organizeTasks: monitorCtx.jobs,
-      modePref: savepathModePref.value,
-    })
-    if (!rec.nameSeg) return
-
-    savepathCandidates.value = {
-      transfer: rec.transfer,
-      library: rec.library,
+    if (!dt && !state.tmdb_id && !state.taskname.trim()) {
+      if (force) {
+        toast.info('请先填写任务名称或选择 TMDB 影视信息后再推荐路径')
+      }
+      return
     }
 
-    // 编辑已有任务或用户已手改路径时，仅刷新下方双胶囊备选，不强行覆盖输入框（除非用户主动点「推荐路径」）
-    if (!force) {
-      if (isEditing.value) return
-      if (savepathTouched.value) return
-      const currentSave = String(state.savepath || '').trim()
-      if (currentSave && currentSave !== savepathLastApplied.value) return
-    }
+    if (force) recommendingSavepath.value = true
+    try {
+      const [detail, rules, monitorCtx, appendFolderTmdbId] = await Promise.all([
+        getTmdbDetailForCurrent(),
+        loadCategoryRulesCached(),
+        loadMonitorContextCached(),
+        loadAppendFolderTmdbId(),
+      ])
+      if (runId !== savepathRecommendRunId.value || tmdb_id !== state.tmdb_id || tmdb_media_type !== state.tmdb_media_type) return
 
-    const chosen = rec.chosen
-    if (!chosen?.path) return
+      const hasActiveMonitor = Boolean(
+        monitorCtx.sources.some((s) => s.enabled !== false && s.source_type !== 'local')
+        || monitorCtx.jobs.some((j) => j.enabled !== false),
+      )
+      const effective = resolveEffectiveSavepathMode({
+        manualChoice: manualSavepathMode.value,
+        userPref: loadStoredSavepathModePref(),
+        hasActiveMonitorOrganize: hasActiveMonitor,
+      })
+      savepathModePref.value = effective.mode
 
-    state.savepath = chosen.path
-    savepathLastApplied.value = chosen.path
-    savepathTouched.value = false
-    appliedSavepathAuto.value = buildSavepathAutoMeta(chosen, false)
-    if (force) {
-      toast.success(`已推荐保存路径（${chosen.source}）：${chosen.path}`)
+      const rec = recommendDramaSavepaths({
+        accounts: accountsData.value || [],
+        accountChoice: state.account_choice,
+        preferredAccounts: state.preferred_accounts,
+        driveType: dt,
+        mediaType: String(state.tmdb_media_type || '').toLowerCase(),
+        taskname: state.taskname,
+        tmdbId: state.tmdb_id,
+        tmdbDetail: detail,
+        appendFolderTmdbId,
+        categoryRules: rules,
+        monitorSources: monitorCtx.sources,
+        organizeTasks: monitorCtx.jobs,
+        modePref: effective.mode,
+        enforceDirectGate: true,
+      })
+      if (!rec.nameSeg) {
+        if (force) {
+          toast.info('请先填写任务名称或匹配 TMDB 影片名称后再推荐路径')
+        }
+        return
+      }
+
+      savepathCandidates.value = {
+        transfer: rec.transfer,
+        library: rec.library,
+      }
+      savepathFallbackReason.value = rec.directFallbackReason || ''
+
+      // 编辑已有任务或用户已手改路径时，仅刷新下方双胶囊备选，不强行覆盖输入框（除非用户主动点「推荐路径」）
+      if (!force) {
+        if (isEditing.value) return
+        if (savepathTouched.value) return
+        const currentSave = String(state.savepath || '').trim()
+        if (currentSave && currentSave !== savepathLastApplied.value) return
+      }
+
+      const chosen = rec.chosen
+      if (!chosen?.path) {
+        if (force) {
+          toast.info('未生成可用推荐路径，请先在「网盘账号」中配置默认转存目录或点击右侧「浏览」手动选择')
+        }
+        return
+      }
+
+      const initialSuggestion = !force && !isDirty.value
+      state.savepath = chosen.path
+      if (autoIdentifiedSource && matchesMainShare(autoIdentifiedSource)) autoIdentifiedSource.savepath = chosen.path
+      if (initialSuggestion) initialFormSnapshot.value = buildTaskFormSnapshot()
+      savepathLastApplied.value = chosen.path
+      savepathTouched.value = false
+      appliedSavepathAuto.value = buildSavepathAutoMeta(chosen, false, effective.mode)
+      if (force) {
+        toast.success(`已推荐保存路径（${chosen.source}）：${chosen.path}`)
+      }
+    } catch (err) {
+      if (force && runId === savepathRecommendRunId.value) {
+        toast.error(extractErrorMessage(err, '计算推荐路径失败，请稍后重试'))
+      }
+    } finally {
+      if (runId === savepathRecommendRunId.value) {
+        recommendingSavepath.value = false
+      }
     }
   }
 
   function triggerAutoFillSavepath(force = false) {
-    autoLocateRunId.value += 1
-    const runId = autoLocateRunId.value
+    savepathRecommendRunId.value += 1
+    const runId = savepathRecommendRunId.value
     autoFillSavepath(runId, { force }).catch(() => {})
   }
 
@@ -1576,51 +1835,71 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   )
 
   // Auto-preview: watch shareurl changes with debounce
-  watch(() => state.shareurl, (newUrl, oldUrl) => {
+  watch([
+    mainShare,
+    () => Boolean(shareMismatch.value),
+    previewAccount,
+    sourceMode,
+  ], ([newUrl, mismatch, account, mode], [oldUrl, , oldAccount]) => {
     if (isInitializing.value) return
     if (autoPreviewTimer.value) clearTimeout(autoPreviewTimer.value)
-    if (!newUrl?.trim()) {
-      previewHint.value = ''
-      return
+    invalidateMainPreview()
+    const sameShare = newUrl === oldUrl && account === oldAccount
+    if (!sameShare) {
+      state.startfid = ''
+      resetStartfidPicker()
+      discardForeignIdentification()
+      if (mainShare.value !== suppressedAutoIdentifyUrl) suppressedAutoIdentifyUrl = ''
+      mainLinkStatus.value = 'unknown'
+      mainLinkReason.value = null
     }
-    if (newUrl === oldUrl) return
-    if (skipNextShareurlAutoLocate.value) {
-      skipNextShareurlAutoLocate.value = false
-      return
-    }
+    // 仅同一批次已将识别来源更新到目标目录时，保留正在计算的路径。
+    if (mismatch || (!sameShare && !autoIdentifiedSource)) savepathRecommendRunId.value += 1
+    recommendingSavepath.value = false
+    previewError.value = ''
+    previewItems.value = []
+    previewTotal.value = 0
+    if (newUrl !== pinnedMainUrl) pinnedMainUrl = ''
+    const directorySelected = Boolean(pinnedMainUrl) || hasShareDirectory(newUrl)
+    if (mode !== 'manual' || !newUrl || mismatch) return
+    if (directorySelected && !canAutoIdentify()) return
 
     autoPreviewTimer.value = setTimeout(async () => {
-      autoLocateRunId.value += 1
-      const runId = autoLocateRunId.value
+      const run = mainPreviewRun()
       previewHint.value = '正在自动定位...'
 
       try {
         const url = newUrl.trim()
 
         // Step 1: Use previewShareBatch to get pdir_fid
-        const batchRes = await previewShareBatch({ shareurls: [url], account_name: state.account_choice !== '__AUTO__' ? state.account_choice : null })
-        if (runId !== autoLocateRunId.value) return
+        const batchRes = await previewShareBatch({
+          shareurls: [url], account_name: run.source.account_name, identify: run.identify,
+        })
+        if (!run.current()) return
 
         const row = (batchRes.items || []).find(x => String(x.shareurl || '').trim() === url)
-        if (row && row.ok) {
-          const fid = String((row as any).pdir_fid || (row as any).resolved_pdir_fid || '').trim()
-          // 排除根目录与路径型 fid（如百度的 '/'）：无需/无法重写链接，保持用户输入不变
-          if (fid && fid !== '0' && fid !== 'root' && !fid.includes('/')) {
-            // Auto deep-in: rewrite shareurl with resolved pdir_fid
-            const resolved = getShareurl(url, { fid })
-            if (resolved !== url) {
-              state.shareurl = resolved
-              state.startfid = ''
-              // The watch will re-trigger, so return here
-              previewHint.value = '已自动定位到实际文件夹'
-              return
-            }
+        mainBatchPreview.value = directorySelected ? null : (row || null)
+        const identified = applyMainIdentification(run, row)
+        if (directorySelected) {
+          previewHint.value = ''
+          return
+        }
+        const usable = usablePreview(row)
+        const fid = usable ? autoDrillSubdirFid(row) : ''
+        if (fid) {
+          const resolved = getShareurl(url, { fid })
+          if (resolved !== url) {
+            // 同步 watcher 执行前，只迁移本行刚写入的识别结果，不能沿用先前校验的结果。
+            if (identified) autoIdentifiedSource = { ...identified, shareurl: resolved }
+            state.shareurl = resolved
+            previewHint.value = '已自动定位到实际文件夹'
+            return
           }
         }
 
         // Step 2: Preview share to get file list
-        const res = await previewShare(buildPreviewParams())
-        if (runId !== autoLocateRunId.value) return
+        const res = await previewShare(buildPreviewParams({ shareurl: url }))
+        if (!run.current()) return
 
         if (res?.items?.length) {
           previewItems.value = res.items
@@ -1628,15 +1907,15 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
 
           // If there's only one directory, try auto-drilling
           const dirs = res.items.filter((i: any) => i.is_dir)
-          if (dirs.length === 1 && res.items.length === 1) {
-            const deepRes = await previewShare(buildPreviewParams({ pdir_fid: dirs[0].fid }))
-            if (runId !== autoLocateRunId.value) return
-            if (deepRes?.items?.length) {
+          if (usable && dirs.length === 1 && res.items.length === 1) {
+            const deepRes = await previewShare(buildPreviewParams({ shareurl: url, pdir_fid: dirs[0].fid }))
+            if (!run.current()) return
+            if (deepRes?.items?.length && (deepRes.pdir_fid ?? dirs[0].fid) === dirs[0].fid) {
               previewItems.value = deepRes.items
               previewTotal.value = deepRes.items.length
               // Rewrite shareurl to deep path
-              const deepUrl = getShareurl(state.shareurl.trim(), { fid: dirs[0].fid })
-              if (deepUrl !== state.shareurl.trim()) {
+              const deepUrl = getShareurl(url, { fid: dirs[0].fid })
+              if (deepUrl !== url) {
                 state.shareurl = deepUrl
                 previewHint.value = `已自动进入: ${dirs[0].name}`
                 return
@@ -1645,10 +1924,10 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
           }
 
           // Step 3: Auto-fill task name
-          if (!state.taskname && res.items.length > 0) {
+          if (usable && !state.taskname && !state.tmdb_id) {
             // Use first item name or share name from response
             const firstDir = res.items.find((i: any) => i.is_dir)
-            state.taskname = firstDir?.name || res.items[0]?.name || ''
+            fillShareTitle(firstDir?.name || res.items[0]?.name, 'preview')
           }
 
           previewHint.value = `已预览 ${previewTotal.value} 个文件`
@@ -1657,15 +1936,13 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
         }
 
         // Step 4: Auto-fill savepath
-        if (runId === autoLocateRunId.value) {
-          autoFillSavepath(runId).catch(() => {})
-        }
+        if (run.current() && usable && (!run.identify || !state.tmdb_id)) triggerAutoFillSavepath(false)
       } catch (e: any) {
-        if (runId !== autoLocateRunId.value) return
+        if (!run.current()) return
         previewHint.value = '预览失败: ' + (e?.message || '网络错误')
       }
     }, 800)
-  })
+  }, { flush: 'sync' })
 
   // ===== Preview =====
   function buildPreviewParams(overrides: Record<string, any> = {}) {
@@ -1684,6 +1961,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       startfid: state.startfid || undefined,
       tmdb_id: state.tmdb_id ?? undefined,
       tmdb_media_type: state.tmdb_media_type || undefined,
+      ...state.episodeOrder,
       custom_naming_template_id: state.custom_naming_template_id.trim() || undefined,
       allow_archives: Boolean(state.auto_unarchive_enable),
       ...overrides,
@@ -1692,7 +1970,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
 
   async function handlePreview() {
     const url = state.shareurl.trim()
-    if (!url) return
+    if (!url || !checkShareDrive(url)) return
     previewError.value = ''
     previewItems.value = []
     previewTotal.value = 0
@@ -1704,38 +1982,19 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   function onMainPreviewLoaded(items: SharePreviewItem[]) {
     previewItems.value = items
     previewTotal.value = items.length
-    if (!state.taskname && items.length > 0) {
-      state.taskname = items[0].name || ''
-    }
+    fillShareTitle(items[0]?.name, 'preview')
     previewHint.value = items.length ? `已预览 ${items.length} 个文件` : '链接无效或无文件'
   }
 
   /** 预览弹窗“使用当前文件夹”：根目录则剥除子目录定位，否则将 fid 写回 shareurl */
-  function onPickShareFolder(payload: { root: boolean; pdir_fid?: string; name?: string }) {
-    if (payload.root) {
-      const baseUrl = state.shareurl.trim()
-      const nextShareurl = stripShareurlSubdir(baseUrl)
-      if (nextShareurl !== baseUrl) {
-        skipNextShareurlAutoLocate.value = true
-        state.shareurl = nextShareurl
-      }
-      state.startfid = ''
-      previewHint.value = '已使用分享根目录'
-      toast.success('已选择分享根目录')
-      showPreviewModal.value = false
-      return
-    }
-    const fid = String(payload.pdir_fid || '').trim()
-    if (!fid) return
+  function onPickShareFolder(payload: { shareurl?: string; root: boolean; pdir_fid?: string; name?: string }) {
+    const target = selectedDirectoryUrl(payload.shareurl || mainShare.value, payload)
+    if (!target) return
+    setMainUrl(target)
     state.startfid = ''
-    const baseUrl = state.shareurl.trim()
-    const nextShareurl = getShareurl(baseUrl, { fid, name: payload.name })
-    if (nextShareurl !== baseUrl) {
-      skipNextShareurlAutoLocate.value = true
-      state.shareurl = nextShareurl
-    }
-    previewHint.value = `已使用当前文件夹: ${payload.name || ''}`
-    toast.success(`已选择当前目录: ${payload.name || ''}`)
+    const label = payload.root ? '分享根目录' : payload.name || '当前文件夹'
+    previewHint.value = '已使用' + label
+    toast.success('已选择' + label)
     showPreviewModal.value = false
   }
 
@@ -1831,6 +2090,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     tmdbResults.value = []
     try {
       const data = await searchTMDB({ q, type: 'multi' })
+      if (q !== tmdbQuery.value.trim()) return
       tmdbSearchConfigured.value = Boolean(data.configured)
       tmdbResults.value = data.items || []
     } catch (e: any) {
@@ -1841,12 +2101,20 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   }
 
   async function selectTmdb(item: TMDBBrief) {
+    if (autoIdentifiedSource && (item.id !== autoIdentifiedSource.tmdb_id || item.media_type !== autoIdentifiedSource.media_type)) {
+      if (state.taskname === autoIdentifiedSource.title) state.taskname = ''
+      clearIdentifiedSavepath()
+    }
+    autoIdentifiedSource = null
+    savepathRecommendRunId.value++
+    recommendingSavepath.value = false
     state.tmdb_id = item.id || null
     state.tmdb_media_type = (item.media_type as 'tv' | 'movie') || state.tmdb_media_type
     if (!state.taskname) {
       state.taskname = item.title || item.name || ''
     }
     await applyAutoRunweekFromTmdb(Number(item.id) || 0, state.tmdb_media_type)
+    if (state.tmdb_id !== item.id) return
     showTmdbSearch.value = false
     toast.success(`已关联: ${item.title || item.name} (${item.id})`)
     // 绑定 TMDB 后立即根据选择的网盘/链接和分类规则自动填充保存路径
@@ -1854,26 +2122,48 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   }
 
   function clearTmdbSelection() {
+    invalidateMainPreview()
+    suppressedAutoIdentifyUrl = mainShare.value
+    savepathRecommendRunId.value++
+    recommendingSavepath.value = false
+    runweekRequest++
+    if (autoIdentifiedSource) {
+      clearIdentifiedSavepath()
+      if (state.tmdb_media_type === autoIdentifiedSource.media_type) state.tmdb_media_type = 'tv'
+      const { title, autoTitlePriority } = autoIdentifiedSource
+      autoIdentifiedSource = { ...currentShareSource(), title, autoTitlePriority }
+    }
     state.tmdb_id = null
     state.runweek_mode = 'manual'
     state.runweek = []
+    tmdbQuery.value = ''
     tmdbResults.value = []
     showTmdbSearch.value = false
     toast.success('已清除 TMDB 关联')
   }
 
   // ===== StartFID Picker =====
+  function resetStartfidPicker() {
+    startfidRequest++
+    showStartfidPicker.value = false
+    startfidLoading.value = false
+    startfidItems.value = []
+    startfidError.value = ''
+  }
+
   async function openStartfidPicker() {
     if (!state.shareurl.trim()) {
       toast.error('请先填写分享链接')
       return
     }
+    const request = ++startfidRequest
     showStartfidPicker.value = true
     startfidLoading.value = true
     startfidError.value = ''
     startfidItems.value = []
     try {
       const data = await previewShare(buildPreviewParams({ max_items: 500, startfid: null }))
+      if (request !== startfidRequest) return
       // Filter non-dir files and sort by date descending (newest first)
       const files = (data.items || []).filter((item) => !item.is_dir)
       files.sort((a, b) => {
@@ -1883,9 +2173,9 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       })
       startfidItems.value = files
     } catch (e: any) {
-      startfidError.value = e?.message || '获取文件列表失败'
+      if (request === startfidRequest) startfidError.value = e?.message || '获取文件列表失败'
     } finally {
-      startfidLoading.value = false
+      if (request === startfidRequest) startfidLoading.value = false
     }
   }
 
@@ -1948,15 +2238,25 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   // ===== Build Payload =====
   function buildPayload() {
     const accountName = state.account_choice !== '__AUTO__' ? state.account_choice : null
-    const shareurlTrim = extractShareUrlFromPastedText(state.shareurl)
-    const effectiveAutoSearch = Boolean(state.auto_search_enabled) || Boolean(state.dynamic_search_each_run) || !shareurlTrim
+    const shareurlTrim = effectiveMain.value
+    const isManualWithLink = sourceMode.value === 'manual' && Boolean(shareurlTrim)
+    const effectiveTrigger =
+      isManualWithLink && (!isEditing.value || state.auto_search_trigger === 'on_missing')
+        ? 'on_missing'
+        : state.auto_search_trigger
+    const effectiveAutoSearch = isManualWithLink
+      ? Boolean(state.auto_search_enabled)
+      : Boolean(state.auto_search_enabled) || Boolean(state.dynamic_search_each_run) || !shareurlTrim
+    const effectiveAutoUpdate115 = isManualWithLink
+      ? (effectiveTrigger !== 'on_missing' && Boolean(state.auto_update_115_shareurl) && effectiveAutoSearch)
+      : Boolean(effectiveAutoSearch)
     // 强制红线：编辑保存 extra 时完整保留后端存量 quality_state / manual_full_upgrade / ended / auto_search 运行态等未触碰键
     const preservedExtra: Record<string, any> =
       isEditing.value && props.editTask?.extra && typeof props.editTask.extra === 'object'
         ? JSON.parse(JSON.stringify(props.editTask.extra))
         : {}
-    const preservedAutoSearch =
-      preservedExtra.auto_search && typeof preservedExtra.auto_search === 'object'
+    if (sourceMode.value === 'auto') delete preservedExtra.selected_fids
+    const preservedAutoSearch = preservedExtra.auto_search && typeof preservedExtra.auto_search === 'object'
         ? { ...preservedExtra.auto_search }
         : {}
     const preservedQualityPolicy =
@@ -1969,10 +2269,12 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       runweek_mode: state.runweek_mode,
       runweek: state.runweek_mode === 'auto' ? [] : [...state.runweek],
       update_subdir_resave_mode: state.update_subdir_resave_mode,
-      auto_update_115_shareurl: Boolean(effectiveAutoSearch),
-      dynamic_search_each_run: Boolean(state.dynamic_search_each_run),
+      auto_update_115_shareurl: effectiveAutoUpdate115,
+      dynamic_search_each_run: sourceMode.value === 'auto',
       magnet_fallback_enabled: Boolean(state.magnet_fallback_enabled),
       dedup_library_episodes: Boolean(state.dedup_library_episodes),
+      allow_multi_version_coexist: Boolean(state.allow_multi_version_coexist),
+      auto_season_subdir: Boolean(state.auto_season_subdir),
       auto_delete_on_complete: Boolean(state.auto_delete_on_complete),
       ai_fallback_enabled: Boolean(state.ai_fallback_enabled),
       auto_unzip: Boolean(state.auto_unarchive_enable),
@@ -1981,8 +2283,8 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       auto_search: {
         ...preservedAutoSearch,
         enabled: effectiveAutoSearch,
-        keep_manual: Boolean(state.auto_search_keep_manual),
-        trigger: state.auto_search_trigger,
+        keep_manual: sourceMode.value === 'manual',
+        trigger: effectiveTrigger,
         min_interval_minutes: Number(state.auto_search_min_interval_minutes),
       },
     }
@@ -1991,6 +2293,18 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       extra.preferred_accounts = [...state.preferred_accounts]
     } else {
       delete extra.preferred_accounts
+    }
+    const mvLabel = String(state.multi_version_label || '').trim()
+    if (state.allow_multi_version_coexist && mvLabel) {
+      extra.multi_version_label = mvLabel
+    } else {
+      delete extra.multi_version_label
+    }
+    const seasonTpl = String(state.season_folder_template || '').trim()
+    if (state.auto_season_subdir && seasonTpl) {
+      extra.season_folder_template = seasonTpl
+    } else {
+      delete extra.season_folder_template
     }
     // v2.61.2 (INV-08): 写入 savepath_auto 元数据供后端跨盘切源时安全重锚（用户手改路径时显式标记 user_customized=true）
     const normCurrentSavepath = normalizeSavepath(state.savepath)
@@ -2091,7 +2405,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       task_type: 'drama',
       taskname: state.taskname.trim() || '未命名任务',
       shareurl: shareurlTrim,
-      shareurls: [shareurlTrim, ...backupLinks.value.map((x) => extractShareUrlFromPastedText(x.url))].filter(Boolean),
+      shareurls: [...shareUrls.value],
       savepath: state.savepath.trim(),
       sync_task_uids: syncTasksLoaded.value
         ? state.sync_task_uids.filter((uid) => validSyncTaskUidSet.value.has(uid))
@@ -2101,11 +2415,12 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       enddate: state.enddate.trim() || null,
       ignore_extension: state.ignore_extension,
       sort_index: state.sort_index,
-      startfid: state.startfid.trim() || null,
+      ...(sourceMode.value === 'auto' ? { startfid: null } : !isEditing.value || state.startfid.trim() !== (props.editTask?.startfid || '') ? { startfid: state.startfid.trim() || null } : {}),
       account_name: accountName,
       update_subdir: state.update_subdir.trim() || null,
       tmdb_id: state.tmdb_id,
       tmdb_media_type: state.tmdb_id ? state.tmdb_media_type : null,
+      ...state.episodeOrder,
       enabled: state.enabled,
       addition: {
         ...state.addition,
@@ -2122,7 +2437,9 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   // ===== Submit =====
   async function handleSubmit() {
     normalizeMainShareurlInput()
-    const hasUrl = Boolean(state.shareurl.trim())
+    discardForeignIdentification()
+    if (!checkShareDrive()) return
+    const hasUrl = Boolean(effectiveMain.value)
     if (sourceMode.value === 'manual' && !hasUrl) {
       toast.error('自定义链接模式下请至少填写 1 条分享链接，或切回「全自动托管」')
       return
@@ -2143,10 +2460,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
         return
       }
     }
-    if (!hasUrl) {
-      state.auto_search_enabled = true
-    }
-
+    if (!hasUrl) state.auto_search_enabled = true
     const payload = buildPayload()
     submitting.value = true
     try {
@@ -2159,7 +2473,9 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
         }
       } else {
         await createMutation.mutateAsync(payload)
-        toast.success(hasUrl ? '保存成功' : '已创建零链接追剧任务，后台正在自动搜源回填链接')
+        toast.success(!payload.enabled ? '已保存，追剧已暂停' : hasUrl
+          ? '已添加追剧，将自动开始首次转存'
+          : '已添加追剧，找到可用链接后将自动转存')
       }
       resetAndClose()
     } catch (e: any) {
@@ -2171,7 +2487,8 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
 
   // ===== Run Once =====
   function handleRunOnce() {
-    if (!state.shareurl.trim() && !state.taskname.trim()) {
+    if (!checkShareDrive()) return
+    if (!effectiveMain.value && !state.taskname.trim()) {
       toast.error('请填写分享链接或任务名称')
       return
     }
@@ -2208,16 +2525,13 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       return
     }
     const rawBaseUrl = String(sel.shareurl || state.shareurl || '').trim()
+    if (!checkShareDrive(rawBaseUrl)) return
     const baseUrl = sel.passcode ? mergeShareurlPasscode(rawBaseUrl, sel.passcode) : rawBaseUrl
     if (!baseUrl) {
       toast.error('缺少有效的分享链接')
       return
     }
-    const targetShareurl = sel.root
-      ? stripShareurlSubdir(baseUrl)
-      : (String(sel.pdir_fid || '').trim()
-          ? getShareurl(baseUrl, { fid: String(sel.pdir_fid), name: sel.dir_name })
-          : baseUrl)
+    const targetShareurl = selectedDirectoryUrl(baseUrl, sel)
 
     const payload: Record<string, any> = buildPayload()
     payload.shareurl = targetShareurl
@@ -2251,47 +2565,17 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     if (prev && !val) lastSubModalClosedAt.value = Date.now()
   })
 
-  const initialFormSnapshot = ref('')
-
   function buildTaskFormSnapshot(): string {
-    try {
-      return JSON.stringify({
-        taskname: state.taskname,
-        shareurl: state.shareurl,
-        savepath: state.savepath,
-        account_choice: state.account_choice,
-        preferred_accounts: state.preferred_accounts,
-        tmdb_id: state.tmdb_id,
-        tmdb_media_type: state.tmdb_media_type,
-        pattern: state.pattern,
-        replace: state.replace,
-        ignore_extension: state.ignore_extension,
-        sort_index: state.sort_index,
-        startfid: state.startfid,
-        update_subdir: state.update_subdir,
-        enddate: state.enddate,
-        enabled: state.enabled,
-        runweek_mode: state.runweek_mode,
-        runweek: [...state.runweek].sort((a, b) => a - b),
-        sync_task_uids: state.sync_task_uids,
-        auto_search_enabled: state.auto_search_enabled,
-        dynamic_search_each_run: state.dynamic_search_each_run,
-        magnet_fallback_enabled: state.magnet_fallback_enabled,
-        auto_unarchive_enable: state.auto_unarchive_enable,
-        quality_override: state.quality_override,
-        quality_mode: state.quality_mode,
-        only_after_season: state.only_after_season,
-        only_after_episode: state.only_after_episode,
-        exclude_keywords_text: state.exclude_keywords_text,
-        backupLinks: backupLinks.value.map((l) => l.url),
-      })
-    } catch {
-      return ''
-    }
-  }
-
-  function captureInitialFormSnapshot() {
-    initialFormSnapshot.value = buildTaskFormSnapshot()
+    // 提交时会合并或省略部分字段。直接比较输入值，忽略自动更新日和链接检测结果。
+    return JSON.stringify({
+      ...state,
+      runweek: state.runweek_mode === 'auto' ? [] : [...state.runweek].sort(),
+      sourceMode: sourceMode.value,
+      namingChoice: hasCustomNamingOverride.value ? undefined : unifiedNamingChoice.value,
+      preferredAccountPicker: preferredAccountPicker.value,
+      backupInput: backupInput.value,
+      backupLinks: backupLinks.value.map(link => link.url),
+    })
   }
 
   const isDirty = computed(() => {
@@ -2324,12 +2608,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     if (Date.now() - lastSubModalClosedAt.value < 350) {
       return
     }
-    // 统一创建/编辑两模式 isDirty 遮罩拦截
-    if (isDirty.value) {
-      void requestClose()
-      return
-    }
-    resetAndClose()
+    void requestClose()
   }
 
   function resetAndClose() {
@@ -2385,30 +2664,30 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   }
 
   function onResourceSelected(item: TaskSuggestionItem) {
-    state.shareurl = extractShareUrlFromPastedText(item.shareurl) // 填充分享链接，会触发自动定位
+    const url = extractShareUrlFromPastedText(item.shareurl)
+    setMainUrl(url, !!item.directorySelected)
     switchSourceMode('manual')
-    if (!state.taskname?.trim() && item.taskname) state.taskname = item.taskname
+    fillShareTitle(item.taskname, 'resource')
   }
 
   /** 多选搜索动作：替换主链接 / 追加备用 / 替换指定备用链接 */
   function onResourceAction(key: string, items: TaskSuggestionItem[]) {
     const urls = items.map((x) => extractShareUrlFromPastedText(String(x.shareurl || ''))).filter(Boolean)
     if (!urls.length) return
+    const selected = new Set(items.filter(item => item.directorySelected)
+      .map(item => extractShareUrlFromPastedText(item.shareurl)))
     switchSourceMode('manual')
     if (key === 'replace_main') {
       const first = items[0]
       const url = urls[0]
-      // 旧主链接降为备用（同盘时），避免直接丢弃已配置链接
+      // 旧主链接降为备用，避免直接丢弃已配置链接
       const oldMain = String(state.shareurl || '').trim()
-      if (/[?&#]fid=/i.test(url) || /#\/list\/share\//i.test(url)) {
-        skipNextShareurlAutoLocate.value = true
-      }
-      state.shareurl = url
+      setMainUrl(url, selected.has(url))
       // 换主链接后原链接内的起始文件已失效
       state.startfid = ''
       mainLinkStatus.value = 'unknown'
       mainLinkReason.value = null
-      if (oldMain && oldMain !== url && detectDriveTypeByUrl(oldMain) === detectDriveTypeByUrl(url)) {
+      if (oldMain && oldMain !== url) {
         const kept = backupLinks.value.filter((x) => x.url !== oldMain && x.url !== url)
         // 旧主链接降为备用时也遵守上限，超限则丢弃最后一条
         backupLinks.value = [
@@ -2416,22 +2695,22 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
           ...kept,
         ].slice(0, MAX_BACKUP_LINKS)
       } else {
-        backupLinks.value = backupLinks.value.filter((x) => x.url !== url && isSameDriveAsMain(x.url))
+        backupLinks.value = backupLinks.value.filter((x) => x.url !== url)
       }
-      if (!state.taskname?.trim() && first?.taskname) state.taskname = first.taskname
+      fillShareTitle(first?.taskname, 'resource')
       toast.success('已替换主链接')
       return
     }
     if (key === 'append_backup') {
       if (!state.shareurl.trim()) {
         // 无主链接时首条作为主链接，其余作备用
-        state.shareurl = urls[0]
+        setMainUrl(urls[0], selected.has(urls[0]))
         mainLinkStatus.value = 'unknown'
         mainLinkReason.value = null
-        appendBackupLinks(urls.slice(1))
+        appendBackupLinks(urls.slice(1), selected)
         return
       }
-      appendBackupLinks(urls)
+      appendBackupLinks(urls, selected)
       return
     }
     if (key === 'replace_one') {
@@ -2439,10 +2718,6 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       const index = origin.startsWith('replace:') ? Number(origin.split(':')[1]) : -1
       const url = urls[0]
       if (index < 0 || index >= backupLinks.value.length) return
-      if (!isSameDriveAsMain(url)) {
-        toast.error('备用链接必须与主链接同网盘类型')
-        return
-      }
       const used = usedLinkSet()
       used.delete(backupLinks.value[index].url)
       if (used.has(url)) {
@@ -2450,7 +2725,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
         return
       }
       backupLinks.value[index] = { url, status: 'unknown', reason: null, last_checked_at: null }
-      locateBackupLink(backupLinks.value[index]).catch(() => {})
+      if (!selected.has(url) && !hasShareDirectory(url)) locateBackupLink(backupLinks.value[index]).catch(() => {})
       toast.success('已替换备用链接')
     }
   }
@@ -2466,6 +2741,8 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     props,
     plugins,
     activeAccounts,
+    shareMismatch,
+    switchShareAccount,
     syncTasks,
     syncTasksLoaded,
     isSyncTaskMissing,
@@ -2506,6 +2783,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     clearLegacyShareLinks,
     submitting,
     previewHint,
+    mainBatchPreview,
     preferredAccountPicker,
     showResourceSearch,
     resourceSearchOpening,
@@ -2536,6 +2814,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     formatSize,
     formatTime,
     savepathCandidates,
+    savepathFallbackReason,
     locateBackupLink,
     onBackupUrlEdited,
     addBackupFromInput,
@@ -2559,6 +2838,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     currentDriveType,
     applySavepathCandidate,
     triggerAutoFillSavepath,
+    recommendingSavepath,
     handlePreview,
     onMainPreviewLoaded,
     onPickShareFolder,

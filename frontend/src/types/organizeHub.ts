@@ -75,6 +75,7 @@ export interface OrganizeRecordsCounts {
   failed: number
   skipped?: number
   today: number
+  today_success?: number
   ai_fallback?: number
   ai_hit?: number
   ai_miss?: number

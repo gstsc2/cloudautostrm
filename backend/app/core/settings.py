@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import threading
+import time
 from urllib.parse import quote_plus
 
 from pydantic import AnyUrl, Field
@@ -19,7 +20,24 @@ _REQUIRED_SECRET_KEYS = (
     "refresh_token_pepper",
     "internal_runtime_notify_token",
     "credential_encryption_key",
+    "strm_signing_key",
 )
+_OPTIONAL_SECRET_KEYS = (
+    "strm_signing_key_prev",
+    "strm_signing_key_prev_expires_at",
+    "strm_signing_key_generation",
+    "jwt_secret_key_generation",
+    "credential_encryption_key_prev",
+    "secrets_generation",
+)
+
+
+class SecretsFileCorruptedError(RuntimeError):
+    """Raised fail-closed when secrets.json exists but cannot be read or parsed."""
+
+
+class SecretsEnvConflictError(RuntimeError):
+    """Raised fail-closed when env secret overrides conflict with an already-persisted secrets.json."""
 
 
 def secrets_file_path() -> Path:
@@ -36,17 +54,31 @@ def secrets_file_path() -> Path:
 _secrets_file_path = secrets_file_path
 
 
-def _read_secrets_file(path: Path) -> dict[str, str]:
+def _read_secrets_file(path: Path, *, strict: bool = True) -> dict[str, str]:
+    """Read secrets.json fail-closed (Phase 4-3 B-02): never swallow corruption and regenerate keys."""
     data: dict[str, str] = {}
     if not path.exists():
         return data
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            for k, v in raw.items():
-                if isinstance(k, str) and isinstance(v, str):
-                    data[k] = v
+        raw_text = path.read_text(encoding="utf-8")
+        raw = json.loads(raw_text)
+        if not isinstance(raw, dict):
+            raise ValueError("secrets.json 顶层必须为 JSON 对象")
+        for k, v in raw.items():
+            if isinstance(k, str) and isinstance(v, str):
+                data[k] = v
+            elif isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool):
+                data[k] = str(v)
     except Exception as exc:
+        if strict:
+            _logger.critical(
+                "secrets.json 损坏或无法解析，已保留现场并拒绝自动重建覆写 path=%s err=%s",
+                path,
+                exc,
+            )
+            raise SecretsFileCorruptedError(
+                f"secrets.json 损坏或无法解析（{type(exc).__name__}），已保留原文件拒绝覆盖，请从安全备份恢复：{path}"
+            ) from exc
         _logger.debug("read secrets.json failed path=%s err=%s", path, exc)
         return {}
     return data
@@ -54,7 +86,7 @@ def _read_secrets_file(path: Path) -> dict[str, str]:
 
 @contextmanager
 def secrets_file_lock(path: Path):
-    """跨进程 + 进程内互斥锁，保护 secrets.json 初始化与轮换免受 :8000 / :8001 双进程冷启竞态。"""
+    """跨进程 + 进程内互斥锁，保护 secrets.json 初始化与轮换免受并发冷启竞态。"""
     lock_path = path.parent / ".secrets.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     with _SECRETS_THREAD_LOCK:
@@ -140,24 +172,45 @@ def _load_or_init_secrets(overrides: dict[str, str] | None = None) -> dict[str, 
         for k, v in (overrides or {}).items()
         if k in _REQUIRED_SECRET_KEYS and str(v or "").strip()
     }
+    allow_env_overwrite = str(os.environ.get("ALLOW_ENV_SECRETS_OVERWRITE") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
 
-    # 热启动快路径：文件已存在、4 键齐全且与显式环境变量覆盖一致时 0 写盘、0 建锁文件
+    # 热启动快路径：文件已存在、5 键齐全且与显式环境变量覆盖一致时 0 写盘、0 建锁文件
     if path.exists():
-        fast_data = _read_secrets_file(path)
+        fast_data = _read_secrets_file(path, strict=True)
+        for k, v in clean_overrides.items():
+            persisted = str(fast_data.get(k) or "").strip()
+            if persisted and persisted != v and not allow_env_overwrite:
+                raise SecretsEnvConflictError(
+                    f"环境变量覆盖 {k.upper()} 与已落盘 secrets.json 中的密钥冲突，已拒绝静默回滚覆写"
+                    "（请移除冲突的环境变量或恢复匹配的安全备份）"
+                )
         if all(fast_data.get(k) for k in _REQUIRED_SECRET_KEYS) and all(
             fast_data.get(k) == v for k, v in clean_overrides.items()
         ):
             return fast_data
 
-    # 慢路径（首启/补键/覆盖）：跨进程文件锁内双检再原子写，确保双进程共享同一组密钥且零竞态
+    # 慢路径（首启/补键/升级拆分 strm_signing_key）：跨进程文件锁内双检再原子写
     with secrets_file_lock(path):
-        data = _read_secrets_file(path)
-        changed = not path.exists()
+        existed = path.exists()
+        data = _read_secrets_file(path, strict=True) if existed else {}
+        changed = not existed
 
         for k, v in clean_overrides.items():
+            persisted = str(data.get(k) or "").strip()
+            if existed and persisted and persisted != v and not allow_env_overwrite:
+                raise SecretsEnvConflictError(
+                    f"环境变量覆盖 {k.upper()} 与已落盘 secrets.json 中的密钥冲突，已拒绝静默回滚覆写"
+                    "（请移除冲突的环境变量或恢复匹配的安全备份）"
+                )
             if data.get(k) != v:
                 data[k] = v
                 changed = True
+
+        had_legacy_jwt = bool(existed and data.get("jwt_secret_key"))
 
         if not data.get("jwt_secret_key"):
             data["jwt_secret_key"] = secrets.token_urlsafe(48)
@@ -177,10 +230,71 @@ def _load_or_init_secrets(overrides: dict[str, str] | None = None) -> dict[str, 
             data["credential_encryption_key"] = Fernet.generate_key().decode("ascii")
             changed = True
 
+        if not data.get("strm_signing_key"):
+            # Phase 4-3 (B-01 / dot §1.3): 物理拆分 STRM 播放签名密钥；
+            # 若从旧版升级（已有 jwt_secret_key），仅在播放验证路径保留限时旧键过渡，绝不用于签新链或恢复登录会话。
+            data["strm_signing_key"] = secrets.token_urlsafe(48)
+            if had_legacy_jwt and not data.get("strm_signing_key_prev"):
+                data["strm_signing_key_prev"] = data["jwt_secret_key"]
+                data["strm_signing_key_prev_expires_at"] = str(int(time.time()) + 30 * 86400)
+            data.setdefault("strm_signing_key_generation", "1")
+            changed = True
+
+        if not data.get("strm_signing_key_generation"):
+            data["strm_signing_key_generation"] = "1"
+            changed = True
+        if not data.get("jwt_secret_key_generation"):
+            data["jwt_secret_key_generation"] = "1"
+            changed = True
+        if not data.get("secrets_generation"):
+            data["secrets_generation"] = "1"
+            changed = True
+
         if changed:
             write_secrets_atomic(path, data)
 
         return data
+
+
+def _apply_secrets_dict_to_settings(target: Settings, secrets_data: dict[str, str]) -> None:
+    target.jwt_secret_key = secrets_data["jwt_secret_key"]
+    target.refresh_token_pepper = secrets_data["refresh_token_pepper"]
+    target.internal_runtime_notify_token = secrets_data["internal_runtime_notify_token"]
+    target.credential_encryption_key = secrets_data["credential_encryption_key"]
+    target.strm_signing_key = secrets_data["strm_signing_key"]
+    target.strm_signing_key_prev = str(secrets_data.get("strm_signing_key_prev") or "")
+    try:
+        target.strm_signing_key_prev_expires_at = int(float(secrets_data.get("strm_signing_key_prev_expires_at") or 0))
+    except (TypeError, ValueError):
+        target.strm_signing_key_prev_expires_at = 0
+    try:
+        target.strm_signing_key_generation = max(1, int(float(secrets_data.get("strm_signing_key_generation") or 1)))
+    except (TypeError, ValueError):
+        target.strm_signing_key_generation = 1
+    try:
+        target.jwt_secret_key_generation = max(1, int(float(secrets_data.get("jwt_secret_key_generation") or 1)))
+    except (TypeError, ValueError):
+        target.jwt_secret_key_generation = 1
+    target.credential_encryption_key_prev = str(secrets_data.get("credential_encryption_key_prev") or "")
+
+
+def reload_secrets_into_settings(path: Path | None = None, *, target_settings: Settings | None = None) -> dict[str, str]:
+    """Atomically reload persisted secrets.json into in-memory Settings (used after restore/rotation)."""
+    sec_path = path or secrets_file_path()
+    with secrets_file_lock(sec_path):
+        data = _read_secrets_file(sec_path, strict=True)
+        missing = [k for k in ("jwt_secret_key", "refresh_token_pepper", "internal_runtime_notify_token", "credential_encryption_key") if not data.get(k)]
+        if missing:
+            raise SecretsFileCorruptedError(f"secrets.json 缺少必需密钥：{', '.join(missing)}")
+        if not data.get("strm_signing_key"):
+            data["strm_signing_key"] = secrets.token_urlsafe(48)
+            if not data.get("strm_signing_key_prev"):
+                data["strm_signing_key_prev"] = data["jwt_secret_key"]
+                data["strm_signing_key_prev_expires_at"] = str(int(time.time()) + 30 * 86400)
+            data.setdefault("strm_signing_key_generation", "1")
+            write_secrets_atomic(sec_path, data)
+    _apply_secrets_dict_to_settings(target_settings or settings, data)
+    return data
 
 
 class Settings(BaseSettings):
@@ -244,12 +358,13 @@ class Settings(BaseSettings):
         default="all",
         validation_alias="APP_ROLE",
     )
+    # Compatibility fields only. Go connects via CONTROL_UDS_ADDR.
     dual_process_playback: bool = Field(
-        default=True,
+        default=False,
         validation_alias="DUAL_PROCESS_PLAYBACK",
     )
     playback_internal_url: str = Field(
-        default="http://127.0.0.1:8001",
+        default="",
         validation_alias="PLAYBACK_INTERNAL_URL",
     )
 
@@ -274,6 +389,12 @@ class Settings(BaseSettings):
     refresh_token_pepper: str | None = None
     internal_runtime_notify_token: str | None = None
     credential_encryption_key: str | None = None
+    credential_encryption_key_prev: str = ""
+    strm_signing_key: str | None = None
+    strm_signing_key_prev: str = ""
+    strm_signing_key_prev_expires_at: int = 0
+    strm_signing_key_generation: int = 1
+    jwt_secret_key_generation: int = 1
 
     # 安全与网络边界配置
     trusted_proxies: str = Field(default="127.0.0.1/32,::1/128", validation_alias="TRUSTED_PROXIES")
@@ -295,7 +416,7 @@ class Settings(BaseSettings):
     dl2_enabled: bool = Field(default=True, validation_alias="DL2_ENABLED")
     dl2_cache_ttl: int = Field(default=1800, validation_alias="DL2_CACHE_TTL")
     dl2_timeout: int = Field(default=15, validation_alias="DL2_TIMEOUT")
-    dl2_prewarm_enabled: bool = Field(default=True, validation_alias="DL2_PREWARM_ENABLED")
+    dl2_prewarm_enabled: bool = Field(default=False, validation_alias="DL2_PREWARM_ENABLED")
     dl2_prewarm_limit: int = Field(default=50, validation_alias="DL2_PREWARM_LIMIT")
     # v2.20 Q4: 夸克 HTTP 超时配置（普通请求默认 15s，ls_dir / query_task 默认 30s）
     quark_http_timeout: float = Field(default=15.0, validation_alias="QUARK_HTTP_TIMEOUT")
@@ -307,7 +428,7 @@ class Settings(BaseSettings):
         default=None,
         validation_alias="WORKFLOW_LSDIR_WAIT_MAX_SECONDS",
     )
-    # v2.25 R2-152: 永久删除类驱动软删除保留天数（默认 30 天，到期定时真删）
+    # v2.25 R2-152: 直接删除类驱动软删除保留天数（默认 30 天，到期定时真删）
     soft_delete_keep_days: int = Field(default=30, validation_alias="SOFT_DELETE_KEEP_DAYS")
     drama_initial_search_min_bytes: int = Field(
         default=5 * 1024 * 1024 * 1024,
@@ -356,7 +477,7 @@ class Settings(BaseSettings):
         validation_alias="OUTBOUND_ALLOW_LOOPBACK",
     )
     enable_openlist_drive_plugin: bool = Field(
-        default=False,
+        default=True,
         validation_alias="ENABLE_OPENLIST_DRIVE_PLUGIN",
     )
 
@@ -406,12 +527,10 @@ class Settings(BaseSettings):
             "refresh_token_pepper": (self.refresh_token_pepper or "").strip(),
             "internal_runtime_notify_token": (self.internal_runtime_notify_token or "").strip(),
             "credential_encryption_key": (self.credential_encryption_key or "").strip(),
+            "strm_signing_key": (self.strm_signing_key or "").strip(),
         }
         secrets_data = _load_or_init_secrets(overrides=overrides)
-        self.jwt_secret_key = secrets_data["jwt_secret_key"]
-        self.refresh_token_pepper = secrets_data["refresh_token_pepper"]
-        self.internal_runtime_notify_token = secrets_data["internal_runtime_notify_token"]
-        self.credential_encryption_key = secrets_data["credential_encryption_key"]
+        _apply_secrets_dict_to_settings(self, secrets_data)
 
 
 settings = Settings()

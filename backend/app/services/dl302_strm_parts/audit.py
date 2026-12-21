@@ -397,74 +397,76 @@ def rewrite_strm_prefix(
             "message": f"STRM 目录不存在：{eff_root}",
         }
 
-    planned_changes: list[tuple[Path, str, str, str]] = []
+    from app.core.path_utils import write_world_readable_text
+
+    samples: list[dict[str, str]] = []
     skipped: list[dict[str, str]] = []
-    scanned = 0
-    unchanged = 0
-    for fpath, rel in _iter_safe_strm_files(eff_root):
-        scanned += 1
-        try:
-            raw_text = fpath.read_text(encoding="utf-8")
-        except OSError as exc:
-            skipped.append({"path": rel, "reason": f"read_error: {exc}"})
-            continue
-        if not raw_text.strip():
-            skipped.append({"path": rel, "reason": "empty_file"})
-            continue
-        lines = raw_text.splitlines(keepends=True)
-        first = lines[0]
-        ending = "\r\n" if first.endswith("\r\n") else ("\n" if first.endswith("\n") else "")
-        first_stripped = first.rstrip("\r\n").strip()
-        m = _STRM_BASE_RE.match(first_stripped)
-        if not m:
-            skipped.append({"path": rel, "reason": "invalid_url"})
-            continue
-        cur_base = m.group("base")
-        rest = m.group("rest")
-        if old_base and cur_base != old_base:
-            unchanged += 1
-            continue
-        if cur_base == new_base:
-            unchanged += 1
-            continue
-        after_first = f"{new_base}{rest}"
-        after_full = after_first + ending + "".join(lines[1:])
-        planned_changes.append((fpath, rel, first_stripped, after_first if dry_run else after_full))
-
+    scanned = changed = unchanged = skipped_count = 0
     backup_path: str | None = None
-    changed = len(planned_changes)
-    samples = [
-        {"path": rel, "before": before, "after": (after.splitlines()[0] if after else "")}
-        for _, rel, before, after in planned_changes[:5]
-    ]
+    zf: zipfile.ZipFile | None = None
 
-    if not dry_run and changed > 0:
-        if backup:
-            backup_dir = Path(settings.resolved_app_data_dir) / "backups"
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-            zip_file = backup_dir / f"strm-backup-{ts}.zip"
-            with zipfile.ZipFile(zip_file, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                for fpath, rel, _, _ in planned_changes:
-                    zf.write(fpath, arcname=rel)
-            backup_path = str(zip_file)
+    def record_skip(path: str, reason: str) -> None:
+        nonlocal skipped_count
+        skipped_count += 1
+        if len(skipped) < 50:
+            skipped.append({"path": path, "reason": reason})
 
-        from app.core.path_utils import ensure_world_readable_file
-
-        for fpath, rel, _, new_content in planned_changes:
+    try:
+        for fpath, rel in _iter_safe_strm_files(eff_root):
+            scanned += 1
             try:
-                fpath.write_text(new_content, encoding="utf-8")
-                ensure_world_readable_file(fpath)
+                raw_text = fpath.read_text(encoding="utf-8")
             except OSError as exc:
-                skipped.append({"path": rel, "reason": f"write_error: {exc}"})
-                changed -= 1
+                record_skip(rel, f"read_error: {exc}")
+                continue
+            if not raw_text.strip():
+                record_skip(rel, "empty_file")
+                continue
+            lines = raw_text.splitlines(keepends=True)
+            first = lines[0]
+            first_stripped = first.rstrip("\r\n").strip()
+            m = _STRM_BASE_RE.match(first_stripped)
+            if not m:
+                record_skip(rel, "invalid_url")
+                continue
+            cur_base = m.group("base")
+            if (old_base and cur_base != old_base) or cur_base == new_base:
+                unchanged += 1
+                continue
+            after_first = f"{new_base}{m.group('rest')}"
+            if len(samples) < 5:
+                samples.append({"path": rel, "before": first_stripped, "after": after_first})
+            if dry_run:
+                changed += 1
+                continue
+
+            ending = "\r\n" if first.endswith("\r\n") else ("\n" if first.endswith("\n") else "")
+            after_full = after_first + ending + "".join(lines[1:])
+            if backup:
+                if zf is None:
+                    backup_dir = Path(settings.resolved_app_data_dir) / "backups"
+                    backup_dir.mkdir(parents=True, exist_ok=True)  # media-fs-perm: allowed-private-data
+                    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+                    zip_file = backup_dir / f"strm-backup-{ts}.zip"
+                    zf = zipfile.ZipFile(zip_file, "w", compression=zipfile.ZIP_DEFLATED)
+                    backup_path = str(zip_file)
+                zf.write(fpath, arcname=rel)
+            try:
+                write_world_readable_text(fpath, after_full)
+            except OSError as exc:
+                record_skip(rel, f"write_error: {exc}")
+                continue
+            changed += 1
+    finally:
+        if zf is not None:
+            zf.close()
 
     if not dry_run and apply_to_config:
         _facade().update_dl302_setting(db, payload={"strm_prefix_url": new_base})
 
     summary = (
         f"{'[预览] ' if dry_run else ''}替换 {changed}/{scanned} 个 .strm 播放地址前缀 → {new_base}"
-        + (f"（未变 {unchanged}，跳过 {len(skipped)}）" if unchanged or skipped else "")
+        + (f"（未变 {unchanged}，跳过 {skipped_count}）" if unchanged or skipped_count else "")
     )
     try:
         from app.services import operation_logs
@@ -484,7 +486,7 @@ def rewrite_strm_prefix(
                 "scanned": scanned,
                 "changed": changed,
                 "unchanged": unchanged,
-                "skipped_count": len(skipped),
+                "skipped_count": skipped_count,
                 "backup_path": backup_path,
                 "apply_to_config": bool(apply_to_config),
             },
@@ -501,7 +503,7 @@ def rewrite_strm_prefix(
         "scanned": scanned,
         "changed": changed,
         "unchanged": unchanged,
-        "skipped": skipped[:50],
+        "skipped": skipped,
         "samples": samples,
         "backup_path": backup_path,
         "applied_to_config": bool(not dry_run and apply_to_config),

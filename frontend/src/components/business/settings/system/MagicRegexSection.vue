@@ -149,11 +149,11 @@ function testRegex() {
           <table class="mp-table w-full min-w-[640px] text-sm">
             <thead class="bg-[hsl(var(--muted))]/60">
               <tr>
-                <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">Key</th>
+                <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">变量名</th>
                 <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">名称</th>
                 <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">启用</th>
-                <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">Pattern</th>
-                <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">Replace</th>
+                <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">匹配正则</th>
+                <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">替换模板</th>
                 <th class="px-3 py-2 text-right font-medium text-[hsl(var(--muted-foreground))]">操作</th>
               </tr>
             </thead>
@@ -199,11 +199,11 @@ function testRegex() {
             <table class="w-full min-w-[640px] text-sm">
               <thead class="bg-[hsl(var(--muted))]/60">
                 <tr>
-                  <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">Key</th>
+                  <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">变量名</th>
                   <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">名称</th>
                   <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">状态</th>
-                  <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">Pattern</th>
-                  <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">Replace</th>
+                  <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">匹配正则</th>
+                  <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">替换模板</th>
                   <th class="px-3 py-2 text-right font-medium text-[hsl(var(--muted-foreground))]">操作</th>
                 </tr>
               </thead>
@@ -243,7 +243,7 @@ function testRegex() {
           <h3 class="mb-4 text-base font-semibold text-[hsl(var(--foreground))]">{{ ruleDialog.isEdit ? '编辑规则' : '新增规则' }}</h3>
           <div class="space-y-3">
             <div>
-              <label class="mb-1 block text-sm font-medium text-[hsl(var(--foreground))]">Key</label>
+              <label class="mb-1 block text-sm font-medium text-[hsl(var(--foreground))]">变量名</label>
               <Input v-model="ruleDialog.form.key" :disabled="ruleDialog.isEdit" placeholder="$MY_RULE" />
             </div>
             <div>
@@ -255,11 +255,11 @@ function testRegex() {
               <ToggleSwitch v-model="ruleDialog.form.enabled" />
             </div>
             <div>
-              <label class="mb-1 block text-sm font-medium text-[hsl(var(--foreground))]">Pattern (正则)</label>
+              <label class="mb-1 block text-sm font-medium text-[hsl(var(--foreground))]">匹配正则</label>
               <Input v-model="ruleDialog.form.pattern" placeholder="正则表达式" />
             </div>
             <div>
-              <label class="mb-1 block text-sm font-medium text-[hsl(var(--foreground))]">Replace (替换)</label>
+              <label class="mb-1 block text-sm font-medium text-[hsl(var(--foreground))]">替换模板</label>
               <Input v-model="ruleDialog.form.replace" placeholder="替换模板" />
             </div>
             <div class="mt-3 border-t border-[hsl(var(--border))] pt-3">

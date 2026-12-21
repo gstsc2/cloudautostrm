@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { Columns2, Minimize2, Move, Palette, RotateCcw, Sparkles } from 'lucide-vue-next'
 import { useAgentDrawer } from '@/composables/useAgentDrawer'
-import AgentWorkspace from './AgentWorkspace.vue'
+
+const AgentWorkspace = defineAsyncComponent(() => import('./AgentWorkspace.vue'))
 
 const POS_STORAGE_KEY = 'cloudautostrm_agent_bubble_pos_v1'
 const SIZE_STORAGE_KEY = 'cloudautostrm_agent_bubble_wide_v1'
@@ -19,17 +20,6 @@ const {
 
 // 懒挂载 + v-show：打开后跨页切换、临时收起均保留当前对话与输入草稿
 const hasEverOpened = ref(false)
-watch(
-  drawerOpen,
-  (open) => {
-    if (open) {
-      hasEverOpened.value = true
-      clampPositionToViewport()
-    }
-  },
-  { immediate: true },
-)
-
 const isVisible = computed(() => drawerOpen.value && route.path !== '/agent')
 
 function loadStoredWide(): boolean {
@@ -110,6 +100,17 @@ function clampPositionToViewport() {
     y: Math.max(minY, Math.min(8, offset.value.y)),
   }
 }
+
+watch(
+  drawerOpen,
+  (open) => {
+    if (open) {
+      hasEverOpened.value = true
+      clampPositionToViewport()
+    }
+  },
+  { immediate: true },
+)
 
 function onDragPointerDown(e: PointerEvent) {
   if (typeof window !== 'undefined' && window.innerWidth < 640) return

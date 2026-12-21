@@ -1,3 +1,5 @@
+import { detectDriveTypeByUrl } from './driveType'
+
 /**
  * 分享链接子目录定位工具（主链接预览、备用链接预览、搜索结果详情预览共用）。
  */
@@ -11,39 +13,56 @@ export function isCloud139HashShareurl(shareurl: string): boolean {
   )
 }
 
+const locationKey = /^(?:fid|cid|pid|pdir_fid|parent_?id|parent_?file_?id|folder_?id|file_?id|catalogid|path|dir)$/i
+
+function splitLocation(part: string) {
+  const [path, query = ''] = part.split('?', 2)
+  const params = query.split('&').filter(p => p && !locationKey.test(p.split('=', 1)[0]))
+  return { path, params }
+}
+
+function joinLocation(path: string, params: string[]) {
+  return params.length ? path + '?' + params.join('&') : path
+}
+
+export function normalizeDirectory(fid: string | null | undefined) {
+  const value = String(fid ?? '').trim()
+  return ['0', 'root', '/'].includes(value) ? '' : value
+}
+
 export function buildSubdirShareurl(shareurl: string, dir?: { fid?: string | null; name?: string | null }): string {
   const raw = String(shareurl || '').trim()
-  const fid = String(dir?.fid || '').trim()
-  // 路径型 fid（如百度网盘的 '/'、'/我的资源'）无法嵌入 URL 定位，直接返回原链接，避免正则拼接把链接截断成裸域名
-  if (fid.includes('/')) return raw
-  if (isCloud139HashShareurl(raw)) {
-    const [head, fragment = ''] = raw.split('#', 2)
-    if (fragment) {
-      const [fragPath, fragQuery = ''] = fragment.split('?', 2)
-      const parts = fragQuery
-        .split('&')
-        .map((x) => String(x || '').trim())
-        .filter((x) => x && !x.startsWith('fid='))
-      if (fid && !['0', 'root'].includes(fid)) parts.push(`fid=${encodeURIComponent(fid)}`)
-      return `${head}#${parts.length ? `${fragPath}?${parts.join('&')}` : fragPath}`
-    }
-    let nextHead = head.replace(/([?&])fid=[^&#]*/g, '$1').replace(/[?&]+$/, '').replace('?&', '?')
-    if (fid && !['0', 'root'].includes(fid)) {
-      nextHead = `${nextHead}${nextHead.includes('?') ? '&' : '?'}fid=${encodeURIComponent(fid)}`
-    }
-    return nextHead
+  if (!raw) return raw
+  const fid = normalizeDirectory(dir?.fid)
+  const [head, fragment = ''] = raw.split('#', 2)
+  const base = splitLocation(head)
+  const hash = splitLocation(fragment)
+  const drive = detectDriveTypeByUrl(raw)
+  const encoded = encodeURIComponent(fid)
+  // 保留移动、天翼的分享路由和原始分享码（可能是无键参数）。
+  if (isCloud139HashShareurl(raw) && hash.path && !hash.path.startsWith('/list/share/')) {
+    if (fid) hash.params.push('fid=' + encoded)
+    return joinLocation(base.path, base.params) + '#' + joinLocation(hash.path, hash.params)
   }
-  if (!fid || fid === '0') {
-    const match = raw.match(/.*s\/[a-zA-Z0-9\-_]+(\?[^#]*)?/)
-    return (match ? match[0] : raw.split('#')[0]).trim()
+
+  // 原目录 hash 中也可能携带访问码。
+  base.params.push(...hash.params)
+  if (/^(?:pwd|password|passcode|code)=/i.test(hash.path)) base.params.push(hash.path)
+  if (/^(?:115|baidu|cloud189)$/.test(drive || '') && /^[a-z0-9]{4,8}$/i.test(hash.path)) {
+    base.params.push('pwd=' + hash.path)
   }
-  if (raw.includes(fid)) {
-    const escapedFid = fid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const m = raw.match(new RegExp(`.*/${escapedFid}[^/]*`))
-    if (m?.[0]) return m[0]
+  if (drive === 'aliyun') {
+    base.path = base.path.replace(/\/folder\/.*$/i, '').replace(/\/$/, '')
+    if (fid) base.path += '/folder/' + encoded
+  } else if (fid && (isCloud139HashShareurl(raw) || drive === 'cloud189' || drive === 'baidu')) {
+    base.params.push((drive === 'baidu' && fid.startsWith('/') ? 'path=' : 'fid=') + encoded)
+  } else if (fid) {
+    return joinLocation(base.path, base.params) + '#/list/share/' + encoded
   }
-  if (raw.includes('#/list/share')) {
-    return `${raw.split('#')[0]}#/list/share/${fid}`
-  }
-  return `${raw.split('#')[0]}#/list/share/${fid}`
+  return joinLocation(base.path, base.params)
+}
+
+export function hasShareDirectory(shareurl: string) {
+  return /\/folder\/[^/?#]+|#\/list\/share\//i.test(shareurl)
+    || shareurl.split(/[?&#]/).slice(1).some(part => locationKey.test(part.split('=', 1)[0]))
 }

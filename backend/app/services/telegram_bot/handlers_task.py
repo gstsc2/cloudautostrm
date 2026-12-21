@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import logging
+import re
+import time
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.extensions.runtime.adapter_registry import AdapterRegistry
+from app.services.notifications.display import display_label, display_message
+from app.services.savepath_reanchor import find_account_managed_root
+from app.services.share_preview_outcome import is_preview_usable_for_binding
+from app.services.telegram_capture import TG_PREVIEW_SECONDS, bounded_preview, preview_cancel
 from app.services.telegram_bot.actions import MAX_BACKUP_LINKS, share_sort_timestamp
 from app.services.telegram_bot.formatters import (
     button,
@@ -21,6 +29,8 @@ from app.services.telegram_bot.formatters import (
 )
 from app.services.telegram_bot.handlers_helpers import (
     TASK_FIELDS,
+    clean_share_title,
+    clear_share_autofill,
     display_datetime,
     draft_backup_links,
     draft_share_urls,
@@ -35,11 +45,13 @@ from app.services.telegram_bot.handlers_helpers import (
     normalize_task_save_subdir,
     preferred_task_id_from_session,
     prune_draft_backup_links,
+    reconcile_share_autofill,
     same_drive_type,
     seed_task_draft,
     set_draft_backup_links,
     set_nested,
     share_folder_label,
+    share_binding,
     share_links_label,
     short_link_text,
     suggest_taskname_from_share_text,
@@ -170,6 +182,7 @@ class TaskHandlerMixin:
 
     def _apply_task_savepath_browser_selection(self, db: Session, chat_id: int, *, ctx: dict[str, Any], savepath: str, message_id: int) -> None:
         draft = dict(ctx.get("draft") or {})
+        draft.get("__share_auto__", {}).pop("savepath", None)
         set_nested(draft, "savepath", savepath)
         ctx["draft"] = draft
         ctx.pop("browse_path", None)
@@ -265,7 +278,7 @@ class TaskHandlerMixin:
             lines.append(f"#{idx + 1} {share_link_status_icon(row.get('status'))} {short_link_text(row.get('url'), 68)}")
             reason = str(row.get("reason") or "").strip()
             if reason:
-                lines.append(f"   ⚠️ {short_link_text(reason, 64)}")
+                lines.append(f"   ⚠️ {short_link_text(display_message(reason), 64)}")
         lines.append("")
         lines.append("顺序即转存优先级：靠前的链接先转存，同一集在靠后链接会因去重自动跳过。")
         lines.append("备用链接必须与主链接同网盘类型；主链接失效时任务会自动改用其余健康链接。")
@@ -295,7 +308,7 @@ class TaskHandlerMixin:
         ]
         reason = str(row.get("reason") or "").strip()
         if reason:
-            lines.append(f"失效说明: {short_link_text(reason, 72)}")
+            lines.append(f"失效说明: {short_link_text(display_message(reason), 72)}")
         lines.append("")
         lines.append(str(row.get("url") or "-"))
         rows = [
@@ -348,16 +361,16 @@ class TaskHandlerMixin:
         db.commit()
         self._show_back_cancel_home(chat_id, "\n".join(lines), message_id=message_id or session.last_message_id)
 
-    def _resolve_backup_link(self, db: Session, draft: dict[str, Any], url: str) -> str:
+    def _resolve_backup_link(self, db: Session, draft: dict[str, Any], url: str, *, deadline: float) -> str:
         """与主链接一致：自动定位到实际视频目录，定位失败时保留原链接。"""
         raw = str(url or "").strip()
         if not raw:
             return raw
         probe = {"shareurl": raw, "account_name": get_nested(draft, "account_name") or ""}
         try:
-            return self._auto_resolve_task_share_folder(db, probe) or raw
+            return bounded_preview(db, deadline, lambda reader: self._auto_resolve_task_share_folder(reader, probe)) or raw
         except Exception:
-            logger.warning("telegram 备用链接自动定位失败 url=%s", raw, exc_info=True)
+            logger.warning("读取备用链接目录失败", exc_info=True)
             return raw
 
     def _check_draft_share_links(self, db: Session, chat_id: int, *, message_id: int | None = None) -> None:
@@ -432,9 +445,12 @@ class TaskHandlerMixin:
 
     def _decorate_task_draft(self, draft: dict[str, Any], *, ctx: dict[str, Any] | None = None) -> dict[str, Any]:
         payload = dict(draft or {})
+        reconcile_share_autofill(payload)
         shareurl = str(get_nested(payload, "shareurl") or "").strip()
         stack = list((ctx or {}).get("share_browse_stack") or [])
-        set_nested(payload, "__share_folder_label__", share_folder_label(shareurl, stack))
+        payload["__share_folder_label__"] = share_folder_label(
+            shareurl, stack, folder_path=get_nested(payload, "__share_folder_path__"),
+        )
         set_nested(payload, "__share_links_label__", share_links_label(payload))
         set_nested(payload, "__magic_rule_label__", magic_rule_binding_label(payload))
         set_nested(payload, "__tmdb_label__", tmdb_binding_label(payload))
@@ -454,7 +470,7 @@ class TaskHandlerMixin:
         current_shareurl = shareurl
         chosen_account = str(get_nested(draft, "account_name") or "").strip() or None
         preview_kwargs = self._task_preview_kwargs(draft)
-        last_items: list[dict[str, Any]] = []
+        names: list[str] = []
         for _depth in range(12):
             current_fid = extract_task_share_fid(current_shareurl)
             payload = self._actions(db).preview_task_share(
@@ -465,22 +481,88 @@ class TaskHandlerMixin:
                 **preview_kwargs,
             )
             items = list(payload.get("items") or [])
-            last_items = items
             files = [x for x in items if not bool(x.get("is_dir"))]
             dirs = [x for x in items if bool(x.get("is_dir"))]
             if any(is_video_preview_item(x) for x in files):
+                if names:
+                    draft["__share_folder_path__"] = "/" + "/".join(names)
+                    if not str(draft.get("taskname") or "").strip():
+                        draft["taskname"] = suggest_taskname_from_share_text(names[0], "") or names[0][:120]
                 return str(payload.get("resolved_shareurl") or current_shareurl).strip() or current_shareurl
-            if len(dirs) == 1 and not files:
-                current_shareurl = task_shareurl(root_shareurl, str(dirs[0].get("fid") or ""))
-                continue
-            if len(dirs) > 1 and not files:
-                picked = sorted(dirs, key=lambda x: share_sort_timestamp(x.get("updated_at")), reverse=True)[0]
-                current_shareurl = task_shareurl(root_shareurl, str(picked.get("fid") or ""))
-                continue
-            break
-        if any(is_video_preview_item(x) for x in last_items if not bool(x.get("is_dir"))):
-            return current_shareurl
+            if files or not dirs:
+                break
+            picked = max(dirs, key=lambda x: share_sort_timestamp(x.get("updated_at")))
+            fid = str(picked.get("fid") or "").strip()
+            if not fid or fid == current_fid:
+                break
+            name = str(picked.get("name") or picked.get("file_name") or "").strip()
+            if name and name != fid:
+                names.append(name)
+            current_shareurl = task_shareurl(root_shareurl, fid)
         return None
+
+    def _resolve_unscoped_folder(self, db, draft, info):
+        # 预览已经确定范围时，禁止再进入其他子目录。
+        if (info.get("resolved_pdir_fid") is not None or info.get("identified_tmdb_id")
+                or not info.get("preview_ok") or extract_task_share_fid(draft["shareurl"])):
+            return
+        probe = dict(draft)
+        deadline = info.get("preview_deadline") or time.monotonic() + TG_PREVIEW_SECONDS
+        try:
+            resolved = bounded_preview(db, deadline, lambda reader: self._auto_resolve_task_share_folder(reader, probe))
+        except Exception:
+            logger.warning("读取分享目录失败", exc_info=True)
+            return
+        if resolved:
+            draft.update(probe, shareurl=resolved)
+
+    def _fill_share_details(self, db, draft, info, text, picked, editing):
+        given = suggest_taskname_from_share_text(text, picked)
+        roots = [str(name).strip() for name in info.get("root_dir_names") or [] if name and str(name).strip()]
+        root_name = roots[0] if len(roots) == 1 else ""
+        if info.get("suggested_account_name"):
+            draft["account_name"] = info["suggested_account_name"]
+        path = str(draft.get("savepath") or "").strip()
+        root = ""
+        if not path or not editing:
+            root, _ = find_account_managed_root(
+                db, account_name=draft.get("account_name") or None, drive_type=info.get("drive_type") or None,
+                mode="transfer",
+            )
+        item = SimpleNamespace(ok=info.get("preview_ok") and info.get("ok", True),
+                               preview_complete=info.get("preview_complete"),
+                               preview_state=info.get("preview_state"), video_count=info.get("video_count"))
+        usable = is_preview_usable_for_binding(item)
+        fallback = given or str(info.get("share_title") or "").strip()
+        if root_name and extract_task_share_fid(draft["shareurl"]) and not extract_task_share_fid(picked):
+            draft["__share_folder_path__"] = "/" + root_name
+        if not usable:
+            if not draft.get("taskname") and fallback:
+                draft["taskname"] = clean_share_title(fallback)
+            if not path and root:
+                draft["savepath"] = root
+            return
+        if not editing and not draft.get("tmdb_id"):
+            name = str(info.get("identified_title") or "").strip()
+            binding = share_binding(
+                db, draft.get("taskname") or given, path or root or "", post_title=given,
+                managed=bool(root and root != "/" and (not path or path == root)),
+                name=name, year=info.get("identified_year"), tmdb_id=info.get("identified_tmdb_id"),
+                media_type=info.get("identified_media_type"), aliases=info.get("identified_aliases"),
+            )
+            if binding:
+                draft.update(binding, __tmdb_title__=clean_share_title(name))
+        fallback = fallback or root_name
+        if not draft.get("taskname") and fallback:
+            draft["taskname"] = clean_share_title(fallback)
+        self._resolve_unscoped_folder(db, draft, info)
+        latest = (info.get("latest_video") or {}).get("name")
+        if not draft.get("taskname") and latest:
+            draft["taskname"] = clean_share_title(suggest_taskname_from_share_text("", "", latest))
+        if not draft.get("savepath") and root and root != "/":
+            name = clean_share_title(str(draft.get("taskname") or ""))
+            segment = re.sub(r"[/\\\x00-\x1f\x7f-\x9f]", "", name).strip(" .")
+            draft["savepath"] = f"{root.rstrip('/')}/{segment}" if segment and "[tmdbid=" not in root.lower() else root
 
     def _apply_task_share_autofill(
         self,
@@ -489,31 +571,37 @@ class TaskHandlerMixin:
         *,
         raw_text: str | None = None,
         selected_shareurl: str | None = None,
+        info: dict[str, Any] | None = None,
+        editing: bool = False,
     ) -> tuple[dict[str, Any], str | None]:
-        shareurl = str(get_nested(draft, "shareurl") or "").strip()
+        editing = editing or bool(draft.get("id"))
+        shareurl = str(draft.get("shareurl") or "").strip()
+        if not editing:
+            clear_share_autofill(draft)
+        draft.pop("__share_folder_path__", None)
         if not shareurl:
             return draft, None
+        before = dict(draft)
         parsed_text = str(raw_text or shareurl).strip() or shareurl
-        picked_shareurl = str(selected_shareurl or shareurl).strip() or shareurl
-        info = self._actions(db).inspect_share_candidate(parsed_text, picked_shareurl)
-        if not info or not bool(info.get("parsed")):
-            return draft, str(info.get("preview_message") or "无法解析分享链接") if info else "无法解析分享链接"
-        resolved_shareurl = str(info.get("resolved_shareurl") or info.get("shareurl") or shareurl).strip() or shareurl
-        suggested_account_name = str(info.get("suggested_account_name") or "").strip()
-        latest_video = dict(info.get("latest_video") or {})
-        suggested_taskname = suggest_taskname_from_share_text(parsed_text, resolved_shareurl, str(latest_video.get("name") or ""))
-        if suggested_account_name:
-            set_nested(draft, "account_name", suggested_account_name)
-        if suggested_taskname and not str(get_nested(draft, "taskname") or "").strip():
-            set_nested(draft, "taskname", suggested_taskname)
-        set_nested(draft, "shareurl", resolved_shareurl)
-        auto_resolved_shareurl = self._auto_resolve_task_share_folder(db, draft) or resolved_shareurl
-        set_nested(draft, "shareurl", auto_resolved_shareurl)
+        picked = str(selected_shareurl or shareurl).strip() or shareurl
+        if info is None:
+            db.commit()
+            info = self._actions(db).inspect_share_candidate(parsed_text, picked, editing=editing)
+        if not info or not info.get("parsed"):
+            return draft, (info or {}).get("preview_message") or "无法解析分享链接"
+        draft["shareurl"] = str(info.get("resolved_shareurl") or info.get("shareurl") or picked).strip()
+        self._fill_share_details(db, draft, info, parsed_text, picked, editing)
+        if not editing:
+            keys = ("taskname", "savepath", "tmdb_id", "tmdb_media_type", "__tmdb_title__")
+            auto = {k: draft[k] for k in keys if draft.get(k) and draft.get(k) != before.get(k)}
+            draft["__share_auto__"] = {**auto, "shareurl": draft["shareurl"]}
         set_nested(draft, "startfid", "")
         set_nested(draft, "__startfid_label__", "-")
         set_nested(draft, "__main_link_status__", "unknown")
         set_nested(draft, "__main_link_reason__", None)
-        set_nested(draft, "__share_folder_label__", share_folder_label(auto_resolved_shareurl))
+        draft["__share_folder_label__"] = share_folder_label(
+            draft["shareurl"], folder_path=draft.get("__share_folder_path__"),
+        )
         return draft, str(info.get("preview_message") or "").strip() or None
 
     def _show_task_sync_selector(self, db: Session, chat_id: int, *, message_id: int | None = None) -> None:
@@ -579,12 +667,15 @@ class TaskHandlerMixin:
         ]
         for idx, item in enumerate(candidates):
             shareurl = str(item.get("shareurl") or "").strip()
-            drive_type = str(item.get("drive_type") or "-").strip() or "-"
-            lines.append(f"#{idx + 1} {drive_type} · {short_link_text(shareurl, 72)}")
-            rows.append([button(f"#{idx + 1} {drive_type} · {short_link_text(shareurl, 28)}", "shr", "pick", idx)])
+            drive_type = str(item.get("drive_type") or "").strip()
+            name = "磁力链接" if drive_type == "magnet" else AdapterRegistry.get_drive_type_meta(drive_type).get("drive_name")
+            label = name if name and name != drive_type else "网盘链接"
+            lines.append(f"#{idx + 1} {label} · {short_link_text(shareurl, 72)}")
+            rows.append([button(f"#{idx + 1} {label} · {short_link_text(shareurl, 28)}", "shr", "pick", idx)])
         rows.append([button("✖️ 取消", "cancel"), button("🏠 首页", "home")])
-        mid = self._edit_or_send(chat_id, "\n".join(lines), message_id=message_id or session.last_message_id, reply_markup=keyboard(rows))
+        mid = self._edit_or_send(chat_id, "\n".join(lines), message_id=message_id, reply_markup=keyboard(rows))
         ctx = dict(session.context or {})
+        ctx["share_target_id"] = preferred_task_id_from_session(session.scene, ctx)
         ctx["share_text"] = text
         ctx["share_candidates"] = candidates
         save_session_data(
@@ -604,86 +695,77 @@ class TaskHandlerMixin:
         if not candidates:
             return False
         if not shareurl_hint and len(candidates) > 1:
-            self._show_share_candidate_picker(db, chat_id, text=text, candidates=candidates, session=session)
+            self._show_share_candidate_picker(db, chat_id, text=text, candidates=candidates, session=session, message_id=None)
             return True
         picked_shareurl = shareurl_hint or str(candidates[0].get("shareurl") or "")
+        ctx = dict(session.context or {})
+        scene = str(getattr(session, "scene", "") or "")
+        preferred_task_id = preferred_task_id_from_session(scene, ctx)
+        if scene == "share_picker":
+            preferred_task_id = ctx.get("share_target_id")
+        db.commit()
+        picker_mid = session.last_message_id if shareurl_hint else None
         loading_mid = self._edit_or_send(
             chat_id,
-            "⏳ 正在解析分享链接并准备任务草稿...\n\n识别到消息中包含网盘链接，正在自动进入任务流程。",
-            message_id=session.last_message_id,
+            "⏳ 正在读取分享链接，请稍候…",
+            message_id=picker_mid,
             reply_markup=keyboard([[button("✖️ 取消", "cancel"), button("🏠 首页", "home")]]),
         )
-        info = self._actions(db).inspect_share_candidate(text, picked_shareurl)
+        info = self._actions(db).inspect_share_candidate(text, picked_shareurl, editing=bool(preferred_task_id))
+        cancel = preview_cancel.get()
+        if cancel and cancel.is_set():
+            self._edit_or_send(chat_id, "已取消读取分享链接", message_id=loading_mid)
+            return True
         if not info or not bool(info.get("parsed")):
             self._edit_or_send(
                 chat_id,
                 "未能解析这条网盘分享链接，请检查链接或提取码后重试。",
-                message_id=loading_mid or session.last_message_id,
+                message_id=loading_mid or picker_mid,
                 reply_markup=keyboard([[button("🏠 首页", "home")]]),
             )
             return True
-        ctx = dict(session.context or {})
-        scene = str(getattr(session, "scene", "") or "")
-        preferred_task_id = preferred_task_id_from_session(scene, ctx)
         matched_task = dict(info.get("matched_task") or {})
         target_task_id = preferred_task_id or (int(matched_task.get("id") or 0) or None)
         shareurl = str(info.get("resolved_shareurl") or info.get("shareurl") or text).strip()
-        preview_message = str(info.get("preview_message") or "").strip()
-
-        if target_task_id:
-            item = self._actions(db).get_task_detail(target_task_id)
-            current_shareurl = str(item.get("shareurl") or "").strip()
-            if shareurl and shareurl != current_shareurl:
-                item["shareurl"] = shareurl
-                item["startfid"] = ""
-            item, preview_message = self._apply_task_share_autofill(
-                db,
-                item,
-                raw_text=text,
-                selected_shareurl=picked_shareurl,
+        extras = None
+        if info.get("drive_type") == "magnet" or shareurl.lower().startswith("magnet:?"):
+            target_task_id = None
+            title = "基于磁力链接新建离线任务"
+            seed = {
+                "task_type": "offline", "shareurl": shareurl, "enabled": True,
+                "taskname": info.get("suggested_taskname") or "",
+                "account_name": info.get("suggested_account_name") or "",
+                "savepath": info.get("suggested_savepath") or "/离线下载",
+            }
+        else:
+            if target_task_id:
+                seed = self._actions(db).get_task_detail(target_task_id)
+                if shareurl and shareurl != str(seed.get("shareurl") or "").strip():
+                    seed["shareurl"] = shareurl
+                    seed["startfid"] = ""
+                title = f"基于分享链接修改任务 #{target_task_id}"
+            else:
+                seed = dict(ctx.get("draft") or {}) if ctx.get("kind") == "task" else {}
+                seed.update(task_type="drama", shareurl=shareurl, startfid="")
+                seed.setdefault("enabled", True)
+                title = "基于分享链接新建任务"
+            seed, preview_message = self._apply_task_share_autofill(
+                db, seed, raw_text=text, selected_shareurl=picked_shareurl, info=info, editing=bool(target_task_id),
             )
-            title = f"基于分享链接修改任务 #{target_task_id}"
             if preview_message and not bool(info.get("preview_ok")):
-                title += f"\n⚠️ 预检: {preview_message}"
-            self._start_editor(
-                db,
-                chat_id,
-                kind="task",
-                title=title,
-                fields=TASK_FIELDS,
-                draft=seed_task_draft(TASK_FIELDS, item),
-                target_id=target_task_id,
-                message_id=loading_mid or session.last_message_id,
-                extras={"page": int(ctx.get("page") or 1), "task_type": str(ctx.get("task_type") or item.get("task_type") or "")},
-            )
-            return True
+                title += f"\n⚠️ {preview_message}"
+            extras = {"page": int(ctx.get("page") or 1), "task_type": str(ctx.get("task_type") or seed.get("task_type") or "")}
 
-        seed: dict[str, Any] = {
-            "task_type": "drama",
-            "shareurl": shareurl,
-            "enabled": True,
-            "startfid": "",
-        }
-        seed, preview_message = self._apply_task_share_autofill(
-            db,
-            seed,
-            raw_text=text,
-            selected_shareurl=picked_shareurl,
-        )
-        title = "基于分享链接新建任务"
-        if preview_message and not bool(info.get("preview_ok")):
-            title += f"\n⚠️ 预检: {preview_message}"
         self._start_editor(
-            db,
-            chat_id,
-            kind="task",
-            title=title,
-            fields=TASK_FIELDS,
-            draft=seed_task_draft(TASK_FIELDS, seed),
-            target_id=None,
-            message_id=loading_mid or session.last_message_id,
-            extras={"page": int(ctx.get("page") or 1), "task_type": str(ctx.get("task_type") or "")},
+            db, chat_id, kind="task", title=title, fields=TASK_FIELDS,
+            draft=seed_task_draft(TASK_FIELDS, seed), target_id=target_task_id,
+            message_id=(loading_mid or picker_mid) if shareurl_hint else None, extras=extras,
         )
+        if not shareurl_hint and loading_mid:
+            try:
+                self.client.delete_message(chat_id=chat_id, message_id=loading_mid)
+            except Exception:
+                logger.debug("清理分享链接等待提示失败", exc_info=True)
         return True
 
     def _handle_share_text(self, db: Session, chat_id: int, text: str, session) -> bool:
@@ -836,7 +918,7 @@ class TaskHandlerMixin:
             rows = self._actions(db).list_task_executions(task_id, limit=5)
             lines = [f"任务 #{task_id} 最近执行"]
             for item in rows:
-                lines.append(f"#{item.get('id')} {item.get('status')} {item.get('message') or '-'}")
+                lines.append(f"#{item.get('id')} {display_label(item.get('status'))} {display_message(item.get('message') or '-')}")
             self._edit_or_send(chat_id, "\n".join(lines), message_id=message_id, reply_markup=keyboard([[button("📌 返回任务详情", "tsk", "detail", task_id)], [button("🏠 首页", "home")]]))
         elif action == "checklinks":
             task_id = int(parts[1])
@@ -1005,7 +1087,10 @@ class TaskHandlerMixin:
             if url in persisted:
                 self._actions(db).promote_task_share_link(target_id, url)
                 activated = True
+        if not target_id and old_main != url:
+            clear_share_autofill(draft)
         set_nested(draft, "shareurl", url)
+        draft.pop("__share_folder_path__", None)
         set_nested(draft, "__main_link_status__", "ok" if activated else str(row.get("status") or "unknown"))
         set_nested(draft, "__main_link_reason__", None if activated else (row.get("reason") or None))
         # startfid 是旧主链接内的文件 fid，换主链接后已失效
@@ -1039,11 +1124,12 @@ class TaskHandlerMixin:
         backups = draft_backup_links(draft)
         index = int(ctx.get("link_index") if ctx.get("link_index") is not None else -1)
         notes: list[str] = []
+        deadline = time.monotonic() + TG_PREVIEW_SECONDS
         if replace:
             if index < 0 or index >= len(backups):
                 self._send(chat_id, "备用链接不存在")
                 return
-            url = self._resolve_backup_link(db, draft, candidates[0])
+            url = self._resolve_backup_link(db, draft, candidates[0], deadline=deadline)
             if not same_drive_type(main, url):
                 self._send(chat_id, "备用链接必须与主链接同网盘类型")
                 return
@@ -1065,7 +1151,7 @@ class TaskHandlerMixin:
                 if not same_drive_type(main, raw):
                     skipped_drive_type += 1
                     continue
-                url = self._resolve_backup_link(db, draft, raw)
+                url = self._resolve_backup_link(db, draft, raw, deadline=deadline)
                 if url in used:
                     skipped_duplicate += 1
                     continue

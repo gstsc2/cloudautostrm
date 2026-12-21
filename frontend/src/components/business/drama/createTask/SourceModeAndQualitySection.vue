@@ -17,18 +17,22 @@ import {
   Trash2,
 } from 'lucide-vue-next'
 import { useCreateTaskFormContext } from './useCreateTaskForm'
+import { getMultiFolderPackHint } from './sharePackHint'
 
 const {
   state,
   sourceMode,
   switchSourceMode,
   normalizeMainShareurlInput,
+  shareMismatch,
+  switchShareAccount,
   previewing,
   previewError,
   previewItems,
   previewTotal,
   showPreviewModal,
   previewHint,
+  mainBatchPreview,
   backupLinks,
   MAX_BACKUP_LINKS,
   backupInput,
@@ -59,6 +63,15 @@ const totalCustomLinkCount = computed(() => {
   const main = state.shareurl.trim() ? 1 : 0
   return main + backupLinks.value.length
 })
+
+const multiFolderPackHint = computed(() =>
+  getMultiFolderPackHint({
+    batchPreview: mainBatchPreview.value,
+    shareurl: state.shareurl,
+    previewError: previewError.value,
+    mainLinkStatus: mainLinkStatus.value,
+  }),
+)
 </script>
 
 <template>
@@ -110,7 +123,7 @@ const totalCustomLinkCount = computed(() => {
             </span>
           </span>
           <span class="mt-0.5 block text-[11px] leading-snug text-[hsl(var(--muted-foreground))]">
-            自动跨盘搜源、择优换主链、失效自愈，无需手动找链接。
+            根据缺集和画质要求自动查找资源，无需填写链接。
           </span>
         </span>
       </button>
@@ -149,21 +162,24 @@ const totalCustomLinkCount = computed(() => {
       </button>
     </div>
 
+    <div
+      v-if="shareMismatch"
+      role="alert"
+      class="flex flex-wrap items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-200"
+    >
+      <span>{{ shareMismatch.message }}</span>
+      <Button v-if="shareMismatch.account" type="button" size="sm" variant="outline" @click="switchShareAccount">
+        切换到「{{ shareMismatch.account }}」
+      </Button>
+      <span v-else>暂无可用的同网盘账号。可以更换链接，或切到「全自动托管」让系统查找资源。</span>
+    </div>
+
     <!-- ===== 模式 A：全自动托管 ===== -->
     <div v-if="sourceMode === 'auto'" class="space-y-2.5 pt-0.5">
-      <label class="flex items-start gap-2.5 text-sm font-medium text-[hsl(var(--foreground))] cursor-pointer">
-        <input
-          v-model="state.dynamic_search_each_run"
-          type="checkbox"
-          class="mt-0.5 h-4 w-4 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]"
-        />
-        <span class="min-w-0">
-          <span class="block">动态按缺集搜源并真校验</span>
-          <span class="block text-[11px] font-normal text-[hsl(var(--muted-foreground))]">
-            每次追更先核对本地与媒体库进度：已追平直接 0 请求秒过；仅缺集或待洗版时自动跨盘搜源并校验真包内容。
-          </span>
-        </span>
-      </label>
+      <p class="text-sm font-medium">全自动无主链追更</p>
+      <p class="text-xs text-[hsl(var(--muted-foreground))]">
+        先核对已保存的剧集。需要补集或提升画质时，优先查看最近用过的文件夹，没有合适的文件再去其他网盘查找。
+      </p>
 
       <label
         v-if="hasEnabled115Account"
@@ -175,83 +191,56 @@ const totalCustomLinkCount = computed(() => {
           class="mt-0.5 h-4 w-4 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]"
         />
         <span class="min-w-0">
-          <span class="block">115 磁力 / RSS 离线兜底</span>
+          <span class="block">使用 115 离线下载</span>
           <span class="block text-[11px] font-normal text-[hsl(var(--muted-foreground))]">
-            当全网盘分享链暂未命中新集或高画质源时，自动经 115 离线下载落盘至受监控离线目录并衔接整理入库（单剧并发上限 1 个）。
+            找不到合适的分享时，尝试用 115 下载后自动整理。每部剧同时只下载一项。
           </span>
         </span>
       </label>
 
       <div class="space-y-2 border-t border-[hsl(var(--border)/0.75)] pt-2.5">
-        <label class="flex items-center gap-2 text-xs font-medium text-[hsl(var(--foreground))] cursor-pointer">
-          <input v-model="state.auto_search_enabled" type="checkbox" class="h-3.5 w-3.5 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]" />
-          定时后台巡检补源（与上方动态搜源协同）
-        </label>
-        <div v-if="state.auto_search_enabled" class="flex flex-wrap items-center gap-2 pl-5 text-xs text-[hsl(var(--muted-foreground))]">
+        <div class="flex flex-wrap items-center gap-2 text-xs text-[hsl(var(--muted-foreground))]">
+          查找时机
           <select
             v-model="state.auto_search_trigger"
             class="h-7 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
           >
             <option value="when_outdated">落后新集时触发（推荐 · 对比 TMDB）</option>
-            <option value="both">定时 + 缺源/封禁时均触发</option>
-            <option value="on_missing">仅缺源或封禁时触发（最省配额）</option>
-            <option value="scheduled">按周期定时巡检新集</option>
+            <option value="both">有新集或需要提升画质时查找</option>
+            <option value="on_missing">需要补充资源时查找</option>
+            <option value="scheduled">按间隔查找</option>
           </select>
           <select
-            v-if="state.auto_search_trigger !== 'on_missing'"
             v-model.number="state.auto_search_min_interval_minutes"
-            title="已有正常链接时的最小巡检冷却间隔"
+            title="两次自动查找之间至少间隔"
             class="h-7 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
           >
-            <option :value="0">冷却：15 分钟</option>
-            <option :value="60">冷却：1 小时</option>
-            <option :value="180">冷却：3 小时（推荐）</option>
-            <option :value="360">冷却：6 小时</option>
-            <option :value="720">冷却：12 小时</option>
-            <option :value="1440">冷却：24 小时</option>
+            <option :value="0">间隔 15 分钟</option>
+            <option :value="60">间隔 1 小时</option>
+            <option :value="180">间隔 3 小时（推荐）</option>
+            <option :value="360">间隔 6 小时</option>
+            <option :value="720">间隔 12 小时</option>
+            <option :value="1440">间隔 24 小时</option>
           </select>
         </div>
       </div>
 
-      <!-- 若当前任务已有系统托管或历史链接，一行轻量展示并可随时接管或清空 -->
-      <div
-        v-if="state.shareurl.trim() || backupLinks.length > 0"
-        class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--background)/0.65)] px-2.5 py-2 text-[11px]"
-      >
-        <div class="flex min-w-0 flex-1 items-center gap-1.5">
-          <span class="shrink-0 font-medium text-[hsl(var(--muted-foreground))]">当前生效链接：</span>
-          <span class="truncate font-mono text-[hsl(var(--foreground))]" :title="state.shareurl">
-            {{ state.shareurl.trim() || `${backupLinks.length} 条历史备链` }}
-          </span>
-          <span
-            v-if="backupLinks.length > 0"
-            class="shrink-0 rounded-full bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]"
-          >
-            +{{ backupLinks.length }} 备链
-          </span>
-        </div>
-        <div class="flex shrink-0 items-center gap-1.5">
-          <button
-            v-if="state.shareurl.trim()"
-            type="button"
-            class="rounded px-1.5 py-0.5 text-[11px] font-medium text-[hsl(var(--primary))] hover:bg-[hsl(var(--primary)/0.1)] cursor-pointer"
-            @click="handlePreview"
-          >
-            预览
-          </button>
+      <div v-if="state.shareurl.trim() || backupLinks.length" class="rounded-xl bg-amber-500/10 p-3 text-xs">
+        保存后将清空原来的主链接和备用链接。想保留这些链接，可以切回自定义模式。
+        <div class="mt-1 flex gap-2">
           <button
             type="button"
             class="rounded px-1.5 py-0.5 text-[11px] font-medium text-[hsl(var(--primary))] hover:bg-[hsl(var(--primary)/0.1)] cursor-pointer"
             @click="switchSourceMode('manual')"
           >
-            接管编辑
+            切回自定义模式
           </button>
           <button
             type="button"
             class="rounded px-1.5 py-0.5 text-[11px] font-medium text-rose-600 hover:bg-rose-500/10 cursor-pointer"
             @click="clearLegacyShareLinks"
           >
-            清空旧链
+            现在清空
           </button>
         </div>
       </div>
@@ -299,12 +288,15 @@ const totalCustomLinkCount = computed(() => {
           <Button
             variant="outline"
             size="sm"
+            class="shrink-0 whitespace-nowrap"
             :disabled="!state.shareurl.trim() || previewing"
-            title="预览主链接内容 / 选子目录"
+            title="预览选目录（查看主链接内容 / 勾选目标剧集子目录）"
+            aria-label="预览选目录"
             @click="handlePreview"
           >
-            <Loader2 v-if="previewing" class="h-4 w-4 animate-spin" />
-            <Eye v-else class="h-4 w-4" />
+            <Loader2 v-if="previewing" class="mr-1 h-4 w-4 animate-spin" />
+            <Eye v-else class="mr-1 h-4 w-4" />
+            <span class="text-xs">预览选目录</span>
           </Button>
         </div>
         <p v-if="mainLinkStatus === 'invalid' && mainLinkReason" class="text-[11px] text-rose-500">
@@ -321,13 +313,27 @@ const totalCustomLinkCount = computed(() => {
             查看详情
           </button>
         </div>
+        <div
+          v-if="multiFolderPackHint"
+          data-testid="multi-folder-pack-hint"
+          class="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-800 dark:text-amber-300"
+        >
+          <span class="min-w-0 flex-1">{{ multiFolderPackHint }}</span>
+          <button
+            type="button"
+            class="shrink-0 font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+            @click="handlePreview"
+          >
+            立即选目录
+          </button>
+        </div>
       </div>
 
       <!-- 备用链接列表 #2 ~ #10 -->
       <div class="space-y-2 rounded-xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--background)/0.6)] p-2.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="text-xs font-medium text-[hsl(var(--foreground))]">
-            备用链接（同网盘按序顺延 · {{ backupLinks.length }}/{{ MAX_BACKUP_LINKS }}）
+            备用链接（支持跨网盘 · {{ backupLinks.length }}/{{ MAX_BACKUP_LINKS }}）
           </span>
           <div class="flex flex-wrap items-center gap-1.5">
             <Button
@@ -358,7 +364,7 @@ const totalCustomLinkCount = computed(() => {
         <div class="flex gap-1.5">
           <Input
             v-model="backupInput"
-            placeholder="粘贴同网盘备用分享链接或分享文案，回车或点添加..."
+            placeholder="粘贴备用分享链接或分享文案，回车或点添加..."
             class="h-8 flex-1 text-xs"
             @keydown.enter.prevent="addBackupFromInput"
           />
@@ -451,7 +457,7 @@ const totalCustomLinkCount = computed(() => {
           </div>
         </div>
         <p v-else class="text-[11px] text-[hsl(var(--muted-foreground))]">
-          暂未添加备用链接（可选）；也可点上方「搜索添加」一键挑同盘备链。
+          暂未添加备用链接（可选）；也可点上方「搜索添加」选择备用链接。
         </p>
       </div>
 
@@ -477,6 +483,55 @@ const totalCustomLinkCount = computed(() => {
         <input v-model="state.dedup_library_episodes" type="checkbox" class="h-3.5 w-3.5 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]" />
         按「作品 + 集/期号」比对媒体库跳过已有集（含关联同步目标盘/本地目录，防删源重存）
       </label>
+
+      <!-- Issue #25: 追剧转存按季自动建 Season NN 子目录 -->
+      <div class="space-y-1.5 pt-0.5">
+        <label class="flex items-center gap-2 text-xs font-medium text-[hsl(var(--foreground))] cursor-pointer">
+          <input
+            v-model="state.auto_season_subdir"
+            type="checkbox"
+            data-testid="drama-auto-season-subdir"
+            class="h-3.5 w-3.5 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]"
+          />
+          按季自动生成「Season 01」子目录（电影不受影响）
+        </label>
+        <p class="pl-5 text-[11px] text-[hsl(var(--muted-foreground))]">
+          开启后自动按季归档进季文件夹；若目标目录已存在「Season 1」或保存路径本身已是季目录，会自动复用绝不套娃。
+        </p>
+        <div v-if="state.auto_season_subdir" class="flex flex-wrap items-center gap-2 pl-5 text-xs text-[hsl(var(--muted-foreground))]">
+          <span class="shrink-0">季目录格式（留空默认 Season 01）</span>
+          <Input
+            v-model="state.season_folder_template"
+            placeholder="Season {season:02d}"
+            class="h-7 w-44 text-xs"
+          />
+        </div>
+      </div>
+
+      <!-- Issue #24: 追剧任务同目录多版本并存 -->
+      <div class="space-y-1.5 pt-0.5">
+        <label class="flex items-center gap-2 text-xs font-medium text-[hsl(var(--foreground))] cursor-pointer">
+          <input
+            v-model="state.allow_multi_version_coexist"
+            type="checkbox"
+            data-testid="drama-allow-multi-version-coexist"
+            class="h-3.5 w-3.5 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]"
+          />
+          允许同目录多版本并存（如 4K 杜比与轻量 1080p/AAC 共存，绝不删旧版）
+        </label>
+        <p class="pl-5 text-[11px] text-[hsl(var(--muted-foreground))]">
+          开启后同一集的不同画质/版本可直接落入同目录供 Emby 识别多版本；重复执行仅跳过已有同版本，不会删除或覆盖旧文件。
+        </p>
+        <div v-if="state.allow_multi_version_coexist" class="flex flex-wrap items-center gap-2 pl-5 text-xs text-[hsl(var(--muted-foreground))]">
+          <span class="shrink-0">版本标签（可选，自动按 Emby 规范拼在片尾）</span>
+          <Input
+            v-model="state.multi_version_label"
+            maxlength="32"
+            placeholder="例如：轻量版、高码版（留空按原清晰度区分）"
+            class="h-7 w-64 text-xs"
+          />
+        </div>
+      </div>
       <div class="flex flex-wrap items-center gap-2 pl-5 text-xs text-[hsl(var(--muted-foreground))]">
         <span class="shrink-0">仅转存此集之后</span>
         <span class="inline-flex items-center gap-1">

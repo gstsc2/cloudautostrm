@@ -44,6 +44,7 @@ from app.services.dl302_strm_parts.incremental_ops import IncrementalStrmOp, app
 from app.services.drive_account_lsdir_cache import (
     _escape_like,
     _normalize_parent_path,
+    compact_lsdir_cache_fid,
     relocate_lsdir_cache_entry,
 )
 from app.services.media_parser.types import VIDEO_EXTS as _VIDEO_EXTS
@@ -480,8 +481,8 @@ def _ensure_dir_chain_in_lsdir_cache(
             DriveAccountLsdirCache(
                 account_id=int(account_id),
                 drive_type=str(drive_type or "").strip() or None,
-                parent_fid=parent_fid,
-                fid=seg_fid,
+                parent_fid=compact_lsdir_cache_fid(parent_fid, drive_type),
+                fid=compact_lsdir_cache_fid(seg_fid, drive_type),
                 full_path=cur_path,
                 name=seg_name,
                 is_dir=True,
@@ -503,9 +504,9 @@ def _load_adapter_for_move(account: DriveAccount) -> Any:
     cfg = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
     adapter = AdapterFactory.create_adapter(
         account.drive_type,
-        cookie=account.cookie or "",
-        config=cfg,
+        cookie=account.cookie or "", config=cfg,
         account_name=str(account.name or ""),
+        generation=(account.id, account.credential_epoch),
     )
     if adapter is None:
         raise bad_request("DRIVE_ADAPTER_UNSUPPORTED", f"不支持的网盘类型：{account.drive_type}")
@@ -1387,7 +1388,7 @@ def _move_matching_sidecars_after_video(
         retries=1,
     )
     code = resp.get("code") if isinstance(resp, dict) else None
-    if code not in (None, 0):
+    if code not in (None, 0, "0"):
         logger.warning(
             "bluray_migrate matching sidecar move skipped video=%s count=%s code=%s msg=%s",
             src_video_path,
@@ -1402,7 +1403,7 @@ def _move_matching_sidecars_after_video(
         sc_ok, sc_err = applier.verify_move_landed(
             adapter,
             dest_parent_fid,
-            moved_fid=sc_fid,
+            moved_fid=applier.derive_moved_fid(sc_fid, f"{dest_parent}/{sc_name}", {}),
             expected_name=sc_name,
             expect_dir=False,
         )
@@ -1460,6 +1461,7 @@ def _execute_bluray_job(
                 continue
             acc_name = str(acc.name or f"account-{acc_id}")
             drive_type = str(acc.drive_type or "").lower()
+            path_fids = drive_type in ("openlist", "baidu")
             lock_key = normalize_account_key(acc_name)
             pace_sec = 0.0 if testing_fast else (1.0 if drive_type == "115" else 0.5)
             try:
@@ -1529,14 +1531,14 @@ def _execute_bluray_job(
                     # 4) 执行云端原子移动 + 落盘核验
                     resp = applier._call_with_retry(adapter.move_files, [src_fid], dest_parent_fid, retries=2)
                     code = resp.get("code") if isinstance(resp, dict) else None
-                    if code not in (None, 0):
+                    if code not in (None, 0, "0"):
                         msg = (resp or {}).get("message") if isinstance(resp, dict) else ""
                         raise RuntimeError(f"云盘移动失败：code={code} {msg}")
 
                     verified, verify_err = applier.verify_move_landed(
                         adapter,
                         dest_parent_fid,
-                        moved_fid=src_fid,
+                        moved_fid=applier.derive_moved_fid(src_fid, dest_path, resp),
                         expected_name=item_name,
                         expect_dir=is_dir,
                     )
@@ -1602,7 +1604,7 @@ def _execute_bluray_job(
                                         old_path=sc_old,
                                         full_path=sc_new,
                                         is_dir=False,
-                                        fid=sc_fid,
+                                        fid=sc_new if path_fids else sc_fid,
                                     )
                                     for sc_old, sc_new, sc_fid in moved_sidecars_for_item
                                 ]
@@ -1612,7 +1614,7 @@ def _execute_bluray_job(
                                         old_path=src_path,
                                         full_path=dest_path,
                                         is_dir=is_dir,
-                                        fid=src_fid,
+                                        fid=dest_path if path_fids else src_fid,
                                         file_size=int(it.get("size_bytes") or 0),
                                     )
                                 )
@@ -1623,14 +1625,9 @@ def _execute_bluray_job(
                                     allow_delete=True,
                                     trigger="bluray_migrate.execute",
                                 )
-                                strm_updated += (
-                                    int(inc.get("added") or 0)
-                                    + int(inc.get("updated") or 0)
-                                    + int(inc.get("removed") or 0)
-                                )
+                                strm_updated += int(inc.get("added") or 0) + int(inc.get("updated") or 0) + int(inc.get("removed") or 0)
                                 media_refreshed = media_refreshed or bool(inc.get("media_refresh_triggered"))
-                                if inc.get("needs_full_rebuild"):
-                                    needs_full_rebuild = True
+                                needs_full_rebuild = needs_full_rebuild or bool(inc.get("needs_full_rebuild"))
                                 write_db.commit()
 
                             if write_acc is not None:

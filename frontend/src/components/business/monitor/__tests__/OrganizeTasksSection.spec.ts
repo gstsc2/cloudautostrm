@@ -170,6 +170,7 @@ describe('OrganizeTasksSection (v2.63.0 WP-2.1)', () => {
   const mockFetchEpisodeMode = vi.fn()
   const mockFetchRedundantSettings = vi.fn()
   const mockFetchDramaQualityPolicy = vi.fn()
+  const licenseStatus = ref({ effective_policy: { allow_smart_wash: false } })
   const mountedHooks: Array<() => unknown> = []
   const unmountedHooks: Array<() => unknown> = []
   const originalWindow = (globalThis as any).window
@@ -179,7 +180,9 @@ describe('OrganizeTasksSection (v2.63.0 WP-2.1)', () => {
       SFC_PATH,
       {
         'vue-router': { useRouter: () => ({ push: vi.fn(), replace: vi.fn() }) },
+        '@/lib/useModalLeaveGuard': { useModalLeaveGuard: vi.fn() },
         '@/api/organizeHub': { browseStorageDir: vi.fn(), fetchStorageSources: vi.fn() },
+        '@/api/tmdb': { fetchTMDBConfig: vi.fn().mockResolvedValue({}) },
         '@/api/monitorOrganize': {
           applyOrganizeTask: vi.fn(),
           cloneOrganizeTask: vi.fn(),
@@ -251,6 +254,8 @@ describe('OrganizeTasksSection (v2.63.0 WP-2.1)', () => {
           },
         }),
         '@/composables/useConfirmDialog': { useConfirmDialog: () => ({ confirm: vi.fn().mockResolvedValue(true) }) },
+        '@/composables/useLicensePolicy': { useLicensePolicy: () => ({ status: licenseStatus, isPro: ref(false) }) },
+        '@/components/ui/pro-badge/ProFeatureBadge.vue': defineComponent(() => () => h('a', 'Pro')),
         '@/composables/useToast': {
           useToast: () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() } }),
         },
@@ -305,6 +310,7 @@ describe('OrganizeTasksSection (v2.63.0 WP-2.1)', () => {
   }
 
   beforeEach(() => {
+    licenseStatus.value.effective_policy.allow_smart_wash = false
     mountedHooks.length = 0
     unmountedHooks.length = 0
     ;(globalThis as any).window = {
@@ -340,6 +346,10 @@ describe('OrganizeTasksSection (v2.63.0 WP-2.1)', () => {
     await nextTick()
 
     const initialHtml = await renderHtml()
+    expect(initialHtml).toContain('智能洗版设置已保留')
+    licenseStatus.value.effective_policy.allow_smart_wash = true
+    await nextTick()
+    expect(await renderHtml()).not.toContain('智能洗版设置已保留')
     // 1. 3-column grid uses items-start so collapsed cards do not leave vertical blank holes
     expect(initialHtml).toContain('grid items-start gap-3.5 sm:grid-cols-2 xl:grid-cols-3')
     // 1b. v3.2.0: 模式筛选下拉已移除

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { episodeOrder, type EpisodeOrder } from '@/api/tmdb'
+import { computed, defineAsyncComponent, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import {
   AlertTriangle,
   LayoutGrid,
@@ -36,6 +37,8 @@ import { extractErrorMessage } from '@/lib/driveAuth'
 import {
   formatDuration,
   formatTime,
+  isEmptyOrganizeRun,
+  organizeRunError,
   mediaTypeText,
   modeText,
   parseRunStats,
@@ -82,23 +85,38 @@ const detail = ref<OrganizeRunDetail | null>(null)
 const board = ref<RunBoardResult | null>(null)
 const overrides = ref<MonitorOverrideItem[]>([])
 const loading = ref(false)
-const detailLoading = ref(false)
+const loadingRunId = ref<number | null>(null)
 const stopping = ref(false)
 const applyingNow = ref(false)
 const polling = ref(false)
 const viewMode = ref<'board' | 'table' | 'overrides'>('board')
 const hideZeroChangeRuns = ref(false)
-const visibleRuns = computed(() => {
-  if (!hideZeroChangeRuns.value) return runs.value
-  return runs.value.filter((r) => {
-    if (detail.value?.id === r.id) return true
-    const msg = String(r.message || '')
-    return !(msg.includes('成功 0 / 跳过 0 / 失败 0') && r.status === 'success')
-  })
-})
+const visibleRuns = computed(() => hideZeroChangeRuns.value
+  ? runs.value.filter(run => !isEmptyOrganizeRun(run))
+  : runs.value)
+const detailHidden = computed(() => hideZeroChangeRuns.value && detail.value
+  && !visibleRuns.value.some(run => run.id === detail.value?.id))
+
+function runSummary(run: OrganizeRunItem) {
+  const error = organizeRunError(run)
+  return error ? '运行异常 · ' + error : run.message || '—'
+}
 const filterFlag = ref<'all' | 'needs_confirm' | 'unmatched' | 'ambiguous' | 'mismatch' | 'override'>('all')
 const selectedIds = ref<number[]>([])
+const batchConfirming = ref(false)
+watch(filterFlag, () => { selectedIds.value = [] })
 const inspectItemsRequested = ref(false)
+const TmdbEpisodeGroupSelect = defineAsyncComponent(() =>
+  import('../drama/createTask/TmdbAndNamingSection.vue').then(m => m.TmdbEpisodeGroupSelect),
+)
+
+function savedOrder(item: OrganizePlanItem & Partial<EpisodeOrder>) {
+  const locked = overrides.value.find(o => o.locked && (
+    (item.file_record_id && o.file_record_id === item.file_record_id) || (item.fid && o.fid === item.fid)
+  )) as (MonitorOverrideItem & Partial<EpisodeOrder> & { episode_group_id?: string }) | undefined
+  return episodeOrder(locked?.tmdb_id === item.tmdb_id ? locked : item)
+}
+
 const overrideDrawer = reactive({
   open: false,
   item: null as OrganizePlanItem | null,
@@ -127,6 +145,7 @@ const editModal = reactive({
     season: '' as string | number,
     episode: '' as string | number,
     tmdb_id: '' as string | number,
+    episodeOrder: episodeOrder(),
     category: '',
     skip: false,
     locked: true,
@@ -144,16 +163,24 @@ const batchModal = reactive({
     year: '' as string | number,
     season: '' as string | number,
     tmdb_id: '' as string | number,
+    episodeOrder: episodeOrder(),
     category: '',
     skip: '' as '' | 'true' | 'false',
     note: '',
   },
 })
 
+for (const modal of [editModal, batchModal]) {
+  watch([() => modal.form.media_type, () => modal.form.tmdb_id], () => {
+    modal.form.episodeOrder = episodeOrder()
+  }, { flush: 'sync' })
+}
+
 let runTimer: ReturnType<typeof setInterval> | null = null
 
 const hasRunning = computed(() => runs.value.some((item) => item.status === 'running'))
 const runStats = computed(() => parseRunStats(detail.value?.stats_json))
+const runError = computed(() => detail.value && organizeRunError(detail.value))
 const statsTiles = computed(() => runStatsTiles(runStats.value))
 const planItems = computed<OrganizePlanItem[]>(() => detail.value?.items || [])
 
@@ -175,39 +202,60 @@ const recentProgressLogs = computed(() => {
   return lines.slice(-8).join('\n')
 })
 
-const filteredItems = computed(() => {
-  const list = planItems.value
-  switch (filterFlag.value) {
-    case 'needs_confirm':
-      return list.filter((i) => i.status === 'needs_confirm')
-    case 'unmatched':
-      return list.filter((i) => i.quality_flag === 'unmatched')
-    case 'ambiguous':
-      return list.filter((i) => i.quality_flag === 'ambiguous')
-    case 'mismatch':
-      return list.filter((i) => i.quality_flag === 'mismatch')
-    case 'override':
-      return list.filter((i) => i.is_override)
-    default:
-      return list
-  }
-})
+const filteredItems = computed(() => filterFlag.value === 'all' ? planItems.value : planItems.value.filter(matchesFilter))
+
+function isSelectable(item: OrganizePlanItem) {
+  return item.status !== 'applied'
+}
 
 const filteredWorks = computed(() => {
   const works = board.value?.works || []
-  if (filterFlag.value === 'all') return works
+  // 看板提供分组，使用最新明细，避免轮询后仍选中已移除或不再符合筛选条件的项目。
+  const currentItems = new Map(filteredItems.value.map(item => [item.id, item]))
   return works
-    .map((w) => ({
-      ...w,
-      seasons: w.seasons
-        .map((s) => ({
-          ...s,
-          items: s.items.filter((i) => matchesFilter(i)),
+    .map(work => {
+      const seasons = work.seasons
+        .map(season => ({
+          ...season,
+          items: season.items.flatMap(item => currentItems.get(item.id) ?? []),
         }))
-        .filter((s) => s.items.length > 0),
-    }))
-    .filter((w) => w.seasons.length > 0)
+        .filter(season => season.items.length > 0)
+      return { ...work, seasons, selectableItems: seasons.flatMap(season => season.items).filter(isSelectable) }
+    })
+    .filter(work => work.seasons.length > 0)
 })
+
+const selectableVisibleItems = computed(() => viewMode.value === 'board'
+  ? filteredWorks.value.flatMap(work => work.selectableItems)
+  : filteredItems.value.filter(isSelectable))
+const selectedIdSet = computed(() => new Set(selectedIds.value))
+const allVisibleSelected = computed(() => allSelected(selectableVisibleItems.value))
+const someVisibleSelected = computed(() => partlySelected(selectableVisibleItems.value))
+const batchBusy = computed(() => batchConfirming.value || batchModal.saving || loadingRunId.value !== null || loading.value)
+
+watch(selectableVisibleItems, items => {
+  if (!selectedIds.value.length) return
+  const ids = new Set(items.map(item => item.id))
+  selectedIds.value = selectedIds.value.filter(id => ids.has(id))
+})
+
+function allSelected(items: OrganizePlanItem[]) {
+  return items.length > 0 && items.every(item => selectedIdSet.value.has(item.id))
+}
+
+function partlySelected(items: OrganizePlanItem[]) {
+  return !allSelected(items) && items.some(item => selectedIdSet.value.has(item.id))
+}
+
+function toggleItems(items: OrganizePlanItem[]) {
+  const clear = allSelected(items)
+  const ids = new Set(selectedIds.value)
+  for (const item of items) {
+    if (clear) ids.delete(item.id)
+    else ids.add(item.id)
+  }
+  selectedIds.value = [...ids]
+}
 
 function matchesFilter(item: OrganizePlanItem): boolean {
   switch (filterFlag.value) {
@@ -315,12 +363,12 @@ async function loadRunDetail(runId: number, opts?: { forceFull?: boolean }) {
   const reqSeq = ++detailReqSeq
   const controller = new AbortController()
   detailAbort = controller
-  detailLoading.value = true
-  selectedIds.value = []
+  loadingRunId.value = runId
+  if (detail.value?.id !== runId) selectedIds.value = []
   try {
     const knownRunning = runs.value.find((item) => item.id === runId)?.status === 'running'
     const useLight = knownRunning && !opts?.forceFull && !inspectItemsRequested.value
-    const d = await fetchOrganizeRunDetail(
+    let d = await fetchOrganizeRunDetail(
       props.taskId,
       runId,
       useLight ? { include_items: false, log_tail: 20 } : undefined,
@@ -328,24 +376,22 @@ async function loadRunDetail(runId: number, opts?: { forceFull?: boolean }) {
     )
     if (drawerDisposed || !props.open || reqSeq !== detailReqSeq) return
     if (useLight && d.status !== 'running') {
-      const full = await fetchOrganizeRunDetail(props.taskId, runId, undefined, controller.signal)
+      d = await fetchOrganizeRunDetail(props.taskId, runId, undefined, controller.signal)
       if (drawerDisposed || !props.open || reqSeq !== detailReqSeq) return
-      detail.value = full
-      board.value = await fetchOrganizeRunBoard(props.taskId, runId, controller.signal).catch(() => null)
-    } else {
-      detail.value = d
-      if (d.status === 'running') {
-        board.value = null
-      } else {
-        board.value = await fetchOrganizeRunBoard(props.taskId, runId, controller.signal).catch(() => null)
-      }
+    }
+    if (detail.value?.id !== runId || d.status === 'running') board.value = null
+    detail.value = d
+    if (d.status !== 'running') {
+      const nextBoard = await fetchOrganizeRunBoard(props.taskId, runId, controller.signal).catch(() => null)
+      if (drawerDisposed || !props.open || reqSeq !== detailReqSeq) return
+      board.value = nextBoard
     }
   } catch (error: any) {
     if (drawerDisposed || controller.signal.aborted || error?.code === 'ERR_CANCELED' || reqSeq !== detailReqSeq) return
     toast.error(extractErrorMessage(error, '加载运行详情失败'))
   } finally {
     if (detailAbort === controller) detailAbort = null
-    if (reqSeq === detailReqSeq) detailLoading.value = false
+    if (reqSeq === detailReqSeq) loadingRunId.value = null
   }
 }
 
@@ -435,7 +481,7 @@ async function pollRuns() {
           loadOverrides(),
         ])
         if (drawerDisposed || !props.open) return
-        if (detail.value?.id === targetId) {
+        if (detail.value?.id === targetId && detailSeqAtStart === detailReqSeq) {
           board.value = nextBoard
         }
       }
@@ -483,7 +529,9 @@ async function handleApplyNowFromDrawer() {
   }
 }
 
-function toggleSelect(id: number) {
+function toggleSelect(item: OrganizePlanItem) {
+  if (!isSelectable(item)) return
+  const id = item.id
   const idx = selectedIds.value.indexOf(id)
   if (idx >= 0) selectedIds.value.splice(idx, 1)
   else selectedIds.value.push(id)
@@ -498,6 +546,7 @@ function openEditModal(item: OrganizePlanItem) {
   editModal.form.season = item.season ?? ''
   editModal.form.episode = item.episode ?? ''
   editModal.form.tmdb_id = item.tmdb_id ?? ''
+  editModal.form.episodeOrder = editModal.form.media_type === 'tv' ? savedOrder(item) : episodeOrder()
   editModal.form.category = item.category || ''
   editModal.form.skip = item.status === 'skipped'
   editModal.form.locked = true
@@ -531,6 +580,7 @@ async function submitEditOverride() {
       season: toOptInt(editModal.form.season),
       episode: toOptInt(editModal.form.episode),
       tmdb_id: toOptInt(editModal.form.tmdb_id),
+      ...editModal.form.episodeOrder,
       category: editModal.form.category.trim() || null,
       skip: editModal.form.skip,
       locked: editModal.form.locked,
@@ -547,6 +597,49 @@ async function submitEditOverride() {
   }
 }
 
+async function refreshAfterBatch(taskId: number, runId: number) {
+  if (!drawerDisposed && props.open && props.taskId === taskId) {
+    // 提交期间切换运行时，只更新任务的锁定记录，不跳回原运行。
+    if ((loadingRunId.value ?? detail.value?.id) === runId) {
+      selectedIds.value = []
+      await Promise.all([loadRunDetail(runId), loadOverrides()])
+    } else {
+      await loadOverrides()
+    }
+  }
+  emit('changed')
+}
+
+async function confirmSelected() {
+  const taskId = props.taskId
+  const targetRunId = detail.value?.id
+  if (!canWrite.value || !taskId || !targetRunId || !selectedIds.value.length || batchBusy.value) return
+  batchConfirming.value = true
+  try {
+    const res = await batchOverridePlanItems(taskId, targetRunId, {
+      item_ids: [...selectedIds.value],
+      locked: true,
+      skip: false,
+    })
+    const plannedCount = res.items.filter(it => it.status === 'planned').length
+    const stillNeedsConfirmCount = res.items.filter(it => it.status === 'needs_confirm').length
+    if (!res.updated || (!plannedCount && !stillNeedsConfirmCount)) {
+      toast.info('没有可批量确认的待处理计划项')
+    } else if (!stillNeedsConfirmCount) {
+      toast.success(`已批量确认并锁定 ${plannedCount} 条计划项，可点右上角「立即执行」整理`)
+    } else if (plannedCount) {
+      toast.info(`已确认 ${plannedCount} 条；另有 ${stillNeedsConfirmCount} 条缺少片名/季集信息，仍需点「纠正」补充`)
+    } else {
+      toast.info(`选中的 ${stillNeedsConfirmCount} 条均缺少片名或季集信息，请先点「纠正」补全后再确认`)
+    }
+    await refreshAfterBatch(taskId, targetRunId)
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '批量确认失败'))
+  } finally {
+    batchConfirming.value = false
+  }
+}
+
 function openBatchModal() {
   if (!selectedIds.value.length) {
     toast.info('请先勾选至少一条计划项')
@@ -558,6 +651,7 @@ function openBatchModal() {
   batchModal.form.year = ''
   batchModal.form.season = ''
   batchModal.form.tmdb_id = ''
+  batchModal.form.episodeOrder = episodeOrder()
   batchModal.form.category = ''
   batchModal.form.skip = ''
   batchModal.form.note = ''
@@ -570,8 +664,9 @@ function closeBatchModal() {
 }
 
 async function submitBatchOverride() {
+  const taskId = props.taskId
   const targetRunId = batchModal.runId ?? detail.value?.id ?? null
-  if (!props.taskId || !targetRunId || !selectedIds.value.length) {
+  if (!taskId || !targetRunId || targetRunId !== detail.value?.id || !selectedIds.value.length) {
     toast.error('当前运行上下文已失效，请重新打开运行记录')
     return
   }
@@ -581,6 +676,9 @@ async function submitBatchOverride() {
   if (batchModal.form.year !== '') payload.year = toOptInt(batchModal.form.year)
   if (batchModal.form.season !== '') payload.season = toOptInt(batchModal.form.season)
   if (batchModal.form.tmdb_id !== '') payload.tmdb_id = toOptInt(batchModal.form.tmdb_id)
+  if (batchModal.form.media_type === 'tv' && Number(batchModal.form.tmdb_id) > 0) {
+    Object.assign(payload, batchModal.form.episodeOrder)
+  }
   if (batchModal.form.category.trim()) payload.category = batchModal.form.category.trim()
   if (batchModal.form.skip === 'true') payload.skip = true
   if (batchModal.form.skip === 'false') payload.skip = false
@@ -588,12 +686,10 @@ async function submitBatchOverride() {
 
   batchModal.saving = true
   try {
-    const res = await batchOverridePlanItems(props.taskId, targetRunId, payload as any)
+    const res = await batchOverridePlanItems(taskId, targetRunId, payload as any)
     toast.success(`已批量校对 ${res.updated} 条计划项`)
     batchModal.open = false
-    selectedIds.value = []
-    await Promise.all([loadRunDetail(targetRunId), loadOverrides()])
-    emit('changed')
+    await refreshAfterBatch(taskId, targetRunId)
   } catch (error) {
     toast.error(extractErrorMessage(error, '批量校对失败'))
   } finally {
@@ -622,7 +718,7 @@ function reset() {
   selectedIds.value = []
   inspectItemsRequested.value = false
   loading.value = false
-  detailLoading.value = false
+  loadingRunId.value = null
   editModal.open = false
   editModal.saving = false
   editModal.item = null
@@ -644,10 +740,8 @@ watch(
     const taskChanged = previous?.[1] !== taskId
     const selectionChanged = Boolean(selectedRunId) && previous?.[2] !== selectedRunId
     if (!runs.value.length || taskChanged || selectionChanged) {
-      if (taskChanged) {
-        detail.value = null
-        board.value = null
-      }
+      if (taskChanged) reset()
+      if (selectionChanged) selectedIds.value = []
       void loadRuns(selectedRunId ?? null)
     }
   },
@@ -705,7 +799,7 @@ onBeforeUnmount(() => {
     </template>
           <!-- 运行列表（独立限高滚动 + 吸顶表头 + 水平可滚动防硬裁切） -->
           <div class="space-y-1.5">
-            <div v-if="runs.length > 3" class="flex items-center justify-between gap-2 text-[11px] text-[hsl(var(--muted-foreground))]">
+            <div v-if="runs.length" class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[hsl(var(--muted-foreground))]">
               <span>最近运行记录（共 {{ runs.length }} 条，当前显示 {{ visibleRuns.length }} 条）</span>
               <label class="inline-flex cursor-pointer items-center gap-1.5 select-none">
                 <input v-model="hideZeroChangeRuns" type="checkbox" class="rounded border-[hsl(var(--border))]" />
@@ -751,8 +845,8 @@ onBeforeUnmount(() => {
                     <td class="whitespace-nowrap px-3 py-2">{{ triggerText(run.trigger) }}</td>
                     <td class="whitespace-nowrap px-3 py-2">{{ formatTime(run.started_at) }}</td>
                     <td class="whitespace-nowrap px-3 py-2">{{ formatDuration(run.started_at, run.finished_at) }}</td>
-                    <td class="max-w-[320px] truncate px-3 py-2" :title="run.message || ''">
-                      {{ run.message || '—' }}
+                    <td class="max-w-[320px] truncate px-3 py-2" :title="runSummary(run)">
+                      {{ runSummary(run) }}
                     </td>
                   </tr>
                 </tbody>
@@ -761,12 +855,12 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- 运行详情 -->
-          <div v-if="detailLoading && !detail" class="space-y-2">
+          <div v-if="loadingRunId && !detail" class="space-y-2">
             <Skeleton class="h-6 w-1/3" />
             <Skeleton class="h-24 w-full" />
           </div>
 
-          <template v-else-if="detail">
+          <template v-else-if="detail && !detailHidden">
             <div class="flex flex-wrap items-center justify-between gap-2 text-sm">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="font-semibold">运行 #{{ detail.id }}</span>
@@ -860,7 +954,10 @@ onBeforeUnmount(() => {
               </ul>
             </div>
 
-            <div class="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
+            <div v-if="runError" role="alert" class="rounded-lg bg-rose-500/10 p-3 text-sm text-rose-700 dark:text-rose-300">
+              <strong>运行异常</strong> · {{ runError }}
+            </div>
+            <div v-else class="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
               <div
                 v-for="item in statsTiles"
                 :key="item.label"
@@ -896,11 +993,26 @@ onBeforeUnmount(() => {
                   {{ opt.label }}
                 </button>
               </div>
-              <div v-if="canWrite" class="flex items-center gap-2">
+              <div v-if="canWrite" class="flex flex-wrap items-center gap-2 text-xs">
+                <label v-if="selectableVisibleItems.length" class="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap py-1.5 select-none">
+                  <input
+                    type="checkbox"
+                    class="h-3.5 w-3.5 rounded"
+                    :checked="allVisibleSelected"
+                    :indeterminate="someVisibleSelected"
+                    :disabled="batchBusy"
+                    @change="toggleItems(selectableVisibleItems)"
+                  />
+                  全选当前 ({{ selectableVisibleItems.length }})
+                </label>
                 <span v-if="selectedIds.length" class="text-xs text-[hsl(var(--muted-foreground))]">
                   已选 {{ selectedIds.length }} 项
                 </span>
-                <Button variant="outline" size="sm" :disabled="!selectedIds.length" @click="openBatchModal">
+                <Button size="sm" :disabled="!selectedIds.length || batchBusy" @click="confirmSelected">
+                  <Loader2 v-if="batchConfirming" class="mr-1 h-3.5 w-3.5 animate-spin" />
+                  {{ batchConfirming ? '确认中…' : '批量确认通过' }}
+                </Button>
+                <Button variant="outline" size="sm" :disabled="!selectedIds.length || batchBusy" @click="openBatchModal">
                   批量换绑 / 改季 / 跳过
                 </Button>
               </div>
@@ -921,6 +1033,18 @@ onBeforeUnmount(() => {
               >
                 <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] bg-[hsl(var(--muted))]/40 px-3 py-2 text-xs">
                   <div class="flex flex-wrap items-center gap-2">
+                    <label v-if="canWrite" class="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap py-1 select-none" title="全选本作品">
+                      <input
+                        type="checkbox"
+                        class="h-3.5 w-3.5 rounded"
+                        :aria-label="`全选本作品：${work.title}`"
+                        :checked="allSelected(work.selectableItems)"
+                        :indeterminate="partlySelected(work.selectableItems)"
+                        :disabled="batchBusy || !work.selectableItems.length"
+                        @change="toggleItems(work.selectableItems)"
+                      />
+                      全选
+                    </label>
                     <span class="pill pill--info">{{ mediaTypeText(work.media_type) }}</span>
                     <span class="text-sm font-semibold">{{ work.title }}</span>
                     <span v-if="work.year" class="text-[hsl(var(--muted-foreground))]">({{ work.year }})</span>
@@ -949,9 +1073,12 @@ onBeforeUnmount(() => {
                       <input
                         v-if="canWrite"
                         type="checkbox"
-                        :checked="selectedIds.includes(item.id)"
+                        :checked="selectedIdSet.has(item.id)"
+                        :disabled="batchBusy || !isSelectable(item)"
+                        :title="isSelectable(item) ? undefined : '已执行完成，无需重复校对'"
+                        :aria-label="`选择 ${item.origin_name}`"
                         class="h-3.5 w-3.5 rounded"
-                        @change="toggleSelect(item.id)"
+                        @change="toggleSelect(item)"
                       />
                       <div class="min-w-0 flex-1">
                         <div class="flex flex-wrap items-center gap-1.5">
@@ -970,7 +1097,7 @@ onBeforeUnmount(() => {
                         </div>
                       </div>
                     </div>
-                    <div v-if="canWrite" class="flex shrink-0 items-center gap-1">
+                    <div v-if="canWrite && isSelectable(item)" class="flex shrink-0 items-center gap-1">
                       <Button
                         v-if="item.status === 'needs_confirm'"
                         variant="outline"
@@ -997,7 +1124,18 @@ onBeforeUnmount(() => {
                 <table class="mp-table-lg w-full text-xs">
                   <thead class="sticky top-0 bg-[hsl(var(--muted))]/80 text-left text-[hsl(var(--muted-foreground))]">
                     <tr>
-                      <th v-if="canWrite" class="px-2 py-2">选</th>
+                      <th v-if="canWrite" class="px-2 py-2">
+                        <input
+                          type="checkbox"
+                          class="h-3.5 w-3.5 rounded"
+                          aria-label="全选当前明细"
+                          title="全选当前明细"
+                          :checked="allVisibleSelected"
+                          :indeterminate="someVisibleSelected"
+                          :disabled="!selectableVisibleItems.length || batchBusy"
+                          @change="toggleItems(selectableVisibleItems)"
+                        />
+                      </th>
                       <th class="px-3 py-2 font-medium">原文件名</th>
                       <th class="px-3 py-2 font-medium">状态</th>
                       <th class="px-3 py-2 font-medium">标题 / 季集</th>
@@ -1012,9 +1150,12 @@ onBeforeUnmount(() => {
                       <td v-if="canWrite" class="px-2 py-1.5">
                         <input
                           type="checkbox"
-                          :checked="selectedIds.includes(item.id)"
+                          :checked="selectedIdSet.has(item.id)"
+                          :disabled="batchBusy || !isSelectable(item)"
+                          :title="isSelectable(item) ? undefined : '已执行完成，无需重复校对'"
+                          :aria-label="`选择 ${item.origin_name}`"
                           class="h-3.5 w-3.5 rounded"
-                          @change="toggleSelect(item.id)"
+                          @change="toggleSelect(item)"
                         />
                       </td>
                       <td class="max-w-[220px] truncate px-3 py-1.5 font-mono" :title="item.origin_name">
@@ -1038,7 +1179,7 @@ onBeforeUnmount(() => {
                       </td>
                       <td class="px-3 py-1.5">{{ stageText(item.identify_stage) }}</td>
                       <td class="px-3 py-1.5">
-                        <div v-if="canWrite" class="flex items-center gap-1">
+                        <div v-if="canWrite && isSelectable(item)" class="flex items-center gap-1">
                           <Button
                             v-if="item.status === 'needs_confirm'"
                             variant="outline"
@@ -1106,7 +1247,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <div>
+            <div v-if="!runError">
               <div class="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                 <span class="text-xs font-semibold uppercase tracking-wide text-[hsl(var(--muted-foreground))]">
                   日志
@@ -1126,7 +1267,7 @@ onBeforeUnmount(() => {
             </div>
           </template>
 
-          <div v-else class="py-10 text-center text-sm text-[hsl(var(--muted-foreground))]">
+          <div v-else-if="visibleRuns.length" class="py-10 text-center text-sm text-[hsl(var(--muted-foreground))]">
             点上方任意一条运行记录查看详情
           </div>
   </BaseModal>
@@ -1154,6 +1295,10 @@ onBeforeUnmount(() => {
             <Input v-model="editModal.form.tmdb_id" type="number" placeholder="如 66732" />
           </label>
         </div>
+        <TmdbEpisodeGroupSelect
+          v-if="editModal.open && editModal.form.media_type === 'tv' && Number(editModal.form.tmdb_id) > 0"
+          v-model="editModal.form.episodeOrder" :tmdb-id="Number(editModal.form.tmdb_id)"
+        />
         <div class="grid gap-3 sm:grid-cols-3">
           <label class="block sm:col-span-2">
             <span class="field-label">标题</span>
@@ -1228,6 +1373,10 @@ onBeforeUnmount(() => {
             <Input v-model="batchModal.form.tmdb_id" type="number" placeholder="留空不修改" />
           </label>
         </div>
+        <TmdbEpisodeGroupSelect
+          v-if="batchModal.open && batchModal.form.media_type === 'tv' && Number(batchModal.form.tmdb_id) > 0"
+          v-model="batchModal.form.episodeOrder" :tmdb-id="Number(batchModal.form.tmdb_id)"
+        />
         <div class="grid gap-3 sm:grid-cols-3">
           <label class="block sm:col-span-2">
             <span class="field-label">统一标题</span>
@@ -1269,6 +1418,7 @@ onBeforeUnmount(() => {
     <IdentifyOverrideDrawer
       :open="overrideDrawer.open"
       :item="overrideDrawer.item"
+      :initial-order="overrideDrawer.item ? savedOrder(overrideDrawer.item) : undefined"
       @close="overrideDrawer.open = false"
       @saved="handleIdentifySaved"
     />

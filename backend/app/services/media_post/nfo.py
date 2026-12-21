@@ -701,11 +701,9 @@ def _download_image(url: str, dest: Path, *, overwrite: bool = False, timeout: i
                 return "failed"
             if dest.is_symlink():
                 return "failed"
-            from app.core.path_utils import ensure_world_readable_dir, ensure_world_readable_file
+            from app.core.path_utils import write_world_readable_bytes
 
-            ensure_world_readable_dir(dest.parent)
-            dest.write_bytes(data)
-            ensure_world_readable_file(dest)
+            write_world_readable_bytes(dest, data)
             return "downloaded"
 
         return "failed"
@@ -899,11 +897,9 @@ def _write_if_changed(path: Path, payload: bytes) -> str:
                     return "unchanged"
             except OSError as exc:
                 logger.debug("nfo read existing bytes failed path=%s: %s", path, exc)
-        from app.core.path_utils import ensure_world_readable_dir, ensure_world_readable_file
+        from app.core.path_utils import write_world_readable_bytes
 
-        ensure_world_readable_dir(path.parent)
-        path.write_bytes(payload)
-        ensure_world_readable_file(path)
+        write_world_readable_bytes(path, payload)
         return "written"
     except OSError as exc:
         logger.warning("写 NFO 失败 path=%s: %s", path, exc)
@@ -919,15 +915,9 @@ def _resolve_items(db: Session, items: Any, *, run: Any) -> list[Any]:
     run_id = getattr(run, "id", None) if run is not None else None
     if run_id is None:
         return []
-    return list(
-        db.execute(
-            select(MonitorOrganizePlanItem)
-            .where(MonitorOrganizePlanItem.run_id == int(run_id))
-            .order_by(MonitorOrganizePlanItem.id.asc())
-        )
-        .scalars()
-        .all()
-    )
+    return list(db.scalars(select(MonitorOrganizePlanItem)
+                           .where(MonitorOrganizePlanItem.run_id == int(run_id))
+                           .order_by(MonitorOrganizePlanItem.id.asc())))
 
 
 def _media_type_of(item: Any) -> str | None:
@@ -943,7 +933,7 @@ def _safe_local_dir(target_dir: Any) -> Path | None:
     from app.core.net_safety import validate_local_organize_path
 
     raw = str(target_dir or "").strip()
-    if not raw:
+    if not Path(raw).is_absolute():
         return None
     norm = raw.replace("\\", "/")
     if any(seg == ".." for seg in norm.split("/")):
@@ -1095,6 +1085,7 @@ def write_nfo_for_items(
         except Exception as exc:
             logger.debug("lookup strm_output_subdir for nfo skipped account=%s err=%s", account_name, exc)
 
+    targets = []
     for item in rows:
         status = str(getattr(item, "status", None) or "").strip().lower()
         action = str(getattr(item, "action", None) or "").strip().lower()
@@ -1105,6 +1096,10 @@ def write_nfo_for_items(
         tmdb_id = _as_int(getattr(item, "tmdb_id", None))
         target_dir = getattr(item, "target_dir", None)
         target_name = getattr(item, "target_name", None)
+        if is_local and target_root and not Path(target_dir or "").is_absolute():
+            target_dir = str(Path(target_root) / (target_dir or ""))
+        outcome = {"directory": target_dir, "name": target_name, "ok": False, "status": "skipped"}
+        targets.append(outcome)
         if media_type is None or tmdb_id is None or not _normalize_rel(target_dir):
             stats["skipped"] += 1
             log.append(f"NFO 跳过：缺少类型/TMDB/目标目录（{getattr(item, 'origin_name', '') or target_name or '?'}）")
@@ -1115,7 +1110,8 @@ def write_nfo_for_items(
         if is_local:
             local_dir = _safe_local_dir(target_dir)
             if local_dir is None:
-                stats["skipped"] += 1
+                outcome["status"] = "failed"
+                stats["failed"] += 1
                 log.append(f"NFO 跳过：本地目标目录不安全（{target_dir}）")
                 continue
         else:
@@ -1149,25 +1145,19 @@ def write_nfo_for_items(
             log.append(f"NFO 跳过：TMDB 无数据或未配置（{media_type} #{tmdb_id}）")
             continue
 
+        previous = stats.copy()
         try:
             _write_nfo_for_single_item(
-                item,
-                details=details,
-                media_type=media_type,
-                tmdb_id=tmdb_id,
-                is_local=is_local,
-                local_dir=local_dir,
-                root=root,
-                rel_dir=rel_dir,
-                target_dir=target_dir,
-                target_name=target_name,
-                download_images=download_images,
-                written_tvshow=written_tvshow,
-                stats=stats,
-                log=log,
+                item, details=details, media_type=media_type, tmdb_id=tmdb_id,
+                is_local=is_local, local_dir=local_dir, root=root, rel_dir=rel_dir,
+                target_dir=target_dir, target_name=target_name, download_images=download_images,
+                written_tvshow=written_tvshow, stats=stats, log=log,
             )
+            state = next((key for key in ("failed", "written", "unchanged") if stats[key] > previous[key]), "skipped")
+            outcome.update(status=state, ok=state in ("written", "unchanged"))
         except Exception as exc:  # 单条目异常不影响其它条目
             stats["failed"] += 1
+            outcome["status"] = "failed"
             logger.warning("NFO 写入异常 item=%s: %s", getattr(item, "id", None), exc, exc_info=True)
             log.append(f"NFO 写入失败：{exc}")
 
@@ -1175,7 +1165,7 @@ def write_nfo_for_items(
         f"NFO 完成：写入 {stats['written']} / 未变 {stats['unchanged']} / "
         f"封面 {stats['images_downloaded']} / 跳过 {stats['skipped']} / 失败 {stats['failed']}"
     )
-    return {"ok": stats["failed"] == 0, **stats}
+    return {"ok": stats["failed"] == 0, "targets": targets, **stats}
 
 
 _BACKFILL_LOCK = None

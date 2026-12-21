@@ -2,13 +2,14 @@
 import { computed, onBeforeUnmount, ref } from 'vue'
 import BaseModal from '@/components/ui/BaseModal.vue'
 import type { TaskItem } from '@/types/tasks'
+import { eventSummary, safeLogText, searchHint } from './taskActivity'
 import type { ResolvedTaskAccount } from '@/utils/taskAccount'
 import { getDriveTypeLabel } from '@/utils/driveType'
 import { previewTaskTransferPlan, triggerTaskAutoSearch, type DramaProgressItem, type TaskTransferPlanResult } from '@/api/opsCenter'
 import { flushTaskPendingQualityWait } from '@/api/tasks'
 import { formatBytes } from '@/lib/capacity'
 import { useToast } from '@/composables/useToast'
-import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
+import { TASK_READ, TASK_RUN, TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import { useQueryClient } from '@tanstack/vue-query'
 import { Play, Pencil, Copy, Trash2, Power, Link2, FolderClosed, History, ShieldAlert, Camera, Search, Loader2, Eye, RefreshCw, Zap, Clock, Sparkles, MoreHorizontal } from 'lucide-vue-next'
@@ -31,6 +32,7 @@ const emit = defineEmits<{
   'toggle-select': [task: TaskItem, ev: MouseEvent]
   'replace-link': [task: TaskItem]
   'view-logs': [task: TaskItem]
+  'check-records': [task: TaskItem]
   'quality-flushed': [task: TaskItem]
 }>()
 
@@ -80,55 +82,36 @@ function truncate(str: string | undefined | null, len = 40) {
 }
 
 import { parseServerDate } from '@/lib/datetime'
+import {
+  EXEC_STATUS_LABEL,
+  computeDramaProgressDisplay,
+  scheduledCheckHint,
+  formatTaskTime as formatTime,
+} from './dramaProgressDisplay'
 
-function formatTime(dateStr: string | undefined | null) {
-  if (!dateStr) return '-'
-  try {
-    const d = parseServerDate(dateStr)
-    if (!d) return dateStr
-    return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
-  } catch {
-    return dateStr
-  }
-}
-
-/** 季集编号格式化：普通剧集 S01E08，综艺日期/槽位编码（如 120440 / 20261204）自动转人类可读期号 */
-function formatEpisode(season?: number | null, episode?: number | null) {
-  const sn = Number(season)
-  const ep = Number(episode)
-  if (!Number.isFinite(sn) || sn <= 0 || !Number.isFinite(ep) || ep <= 0) return '-'
-  if (ep >= 10000000 && ep <= 29991231) {
-    const y = Math.floor(ep / 10000)
-    const m = Math.floor((ep % 10000) / 100)
-    const d = ep % 100
-    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-      return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`
-    }
-  }
-  if (ep >= 10100 && ep <= 123199) {
-    const m = Math.floor(ep / 10000)
-    const d = Math.floor((ep % 10000) / 100)
-    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-      return `S${String(sn).padStart(2, '0')} · ${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}期`
-    }
-  }
-  return `S${String(sn).padStart(2, '0')}E${String(ep).padStart(2, '0')}`
-}
-
+const isLinkless = computed(() => {
+  const e = props.task.extra as Record<string, any> | undefined
+  return Boolean(e && !('selected_fids' in e) && !(e.auto_search?.keep_manual ?? (props.task.shareurl && !('dynamic_search_each_run' in e))) && (e.dynamic_search_each_run || e.auto_search?.enabled))
+})
+const linkBanned = computed(() => !isLinkless.value && props.task.shareurl_ban)
+const recentDrive = computed(() => {
+  const hint = (props.task.extra as any)?.auto_source_state?.warm_folder_hint
+  const age = Date.now() - Date.parse(hint?.updated_at)
+  return hint?.multi_file && age >= 0 && age < 7 * 86400000 ? getDriveTypeLabel(hint.drive_type) : ''
+})
 const statusLabel = computed(() => {
   if (!props.task.enabled) return '暂停'
-  if (props.task.shareurl_ban) return '错误'
+  if (linkBanned.value) return '错误'
   return '运行中'
 })
 
 const statusTone = computed(() => {
   if (!props.task.enabled) return 'muted'
-  if (props.task.shareurl_ban) return 'danger'
+  if (linkBanned.value) return 'danger'
   return 'success'
 })
 
 const isEnded = computed(() => props.task.tmdb_is_ended === true || props.task.extra?.ended === true)
-
 const isMovie = computed(() => {
   const mediaType = String(
     props.task.tmdb_media_type || props.task.extra?.media_type || props.task.extra?.tmdb_media_type || '',
@@ -145,8 +128,7 @@ const backupLinkCount = computed(() => {
 })
 
 const banLabel = computed(() => {
-  const ban = String(props.task.shareurl_ban || '')
-  if (!ban) return ''
+  const ban = safeLogText(props.task.shareurl_ban) || '分享链接不可用'
   return backupLinkCount.value ? `${ban}（共 ${backupLinkCount.value + 1} 条链接，已全部尝试）` : ban
 })
 
@@ -165,51 +147,12 @@ const airStatusLabel = computed(() => {
   return ''
 })
 
-/** 更新进度：对齐旧版「最新 / 落后 N 集 / 未知」语义，并补充进度条与季集明细 */
-const progress = computed(() => {
-  const task = props.task
-  if (!(task.tmdb_id && task.tmdb_media_type === 'tv')) return null
-  const p = task.drama_update_progress
-  let tone: 'latest' | 'behind' | 'unknown' = 'unknown'
-  let label = '未知'
-  if (p?.available && p.is_latest) {
-    tone = 'latest'
-    label = '已是最新'
-  } else if (p?.available && typeof p.behind_episodes === 'number') {
-    const behind = p.behind_episodes
-    tone = behind > 0 ? 'behind' : 'latest'
-    label = behind > 0 ? `落后 ${behind} 集` : '已是最新'
-  }
-  const saved = Number(p?.saved_episode) || 0
-  const latest = Number(p?.tmdb_episode) || 0
-  return {
-    tone,
-    label,
-    pill: tone === 'behind' ? 'warning' : tone === 'latest' ? 'success' : 'muted',
-    savedText: formatEpisode(p?.saved_season, p?.saved_episode),
-    latestText: formatEpisode(p?.tmdb_season, p?.tmdb_episode),
-    hasBar: latest > 0,
-    percent: latest > 0 ? Math.min(100, Math.max(0, Math.round((saved / latest) * 100))) : 0,
-    snapshot: formatTime(p?.snapshot_captured_at),
-    reason: p?.reason || '',
-  }
-})
+/** 更新进度：与列表行同源计算（对齐「最新 / 落后 N 集 / 缺 N 集 / 未知」与实际已存百分比） */
+const progress = computed(() => computeDramaProgressDisplay(props.task, props.progressInfo))
+const checkHint = computed(() => scheduledCheckHint(props.task))
 
-/** 进度悬浮详情：已存 / 最新 / 快照时间 / 失败原因 */
-const progressTitle = computed(() => {
-  const p = progress.value
-  if (!p) return ''
-  const lines = [`已存：${p.savedText}`, `最新：${p.latestText}`, `快照：${p.snapshot}`]
-  if (p.reason) lines.push(`原因：${p.reason}`)
-  return lines.join('\n')
-})
-
-const EXEC_STATUS_LABEL: Record<string, string> = {
-  success: '成功',
-  failed: '失败',
-  skipped: '跳过',
-  running: '运行中',
-}
+/** 进度悬浮详情：已存 / 最新 / 缺集范围 / 上次扫描时间 / 失败原因 */
+const progressTitle = computed(() => progress.value?.tooltip || '')
 
 /** 最近一次执行：后端按 started_at 倒序返回，取首项 */
 const lastExec = computed(() => {
@@ -219,9 +162,9 @@ const lastExec = computed(() => {
 
 const lastExecLabel = computed(() => {
   const exec = lastExec.value
-  if (!exec) return '尚未执行'
+  if (!exec) return searchingNow.value ? '搜源中…' : searchHint(props.task)
   const status = String(exec.status || '').toLowerCase()
-  return `${EXEC_STATUS_LABEL[status] || exec.status} · ${formatTime(exec.started_at)}`
+  return `${EXEC_STATUS_LABEL[status] || '未知'} · ${formatTime(exec.started_at)}`
 })
 
 const lastExecTone = computed(() => {
@@ -233,11 +176,11 @@ const lastExecTone = computed(() => {
 
 const lastExecTitle = computed(() => {
   const exec = lastExec.value
-  if (!exec) return '暂无执行记录'
+  if (!exec) return lastExecLabel.value
   const status = String(exec.status || '').toLowerCase()
-  const lines = [`状态：${EXEC_STATUS_LABEL[status] || exec.status}`, `开始：${formatTime(exec.started_at)}`]
+  const lines = [`状态：${EXEC_STATUS_LABEL[status] || '未知'}`, `开始：${formatTime(exec.started_at)}`]
   if (exec.finished_at) lines.push(`结束：${formatTime(exec.finished_at)}`)
-  if (exec.message) lines.push(`信息：${exec.message}`)
+  if (exec.message || exec.event_kind) lines.push(`信息：${eventSummary(exec)}`)
   return lines.join('\n')
 })
 
@@ -271,7 +214,6 @@ const preferredAccountsTitle = computed(() =>
 const syncCount = computed(() => (props.task.sync_task_uids || []).length)
 const autoSearchEnabled = computed(() => Boolean(props.task.extra?.auto_search?.enabled))
 const isZeroLinkPending = computed(() => !String(props.task.shareurl || '').trim())
-const isDynamicSearchTask = computed(() => Boolean((props.task.extra as any)?.dynamic_search_each_run))
 const hasMagnetFallback = computed(() => Boolean((props.task.extra as any)?.magnet_fallback_enabled))
 const searchingNow = ref(false)
 const flushingQuality = ref(false)
@@ -279,6 +221,8 @@ const planningTransfer = ref(false)
 const transferPlanResult = ref<TaskTransferPlanResult | null>(null)
 const { toast } = useToast()
 const auth = useAuthStore()
+const canCheckRecords = computed(() => !props.batchMode && !isMovie.value
+  && props.task.task_type === 'drama' && auth.permissions.includes(TASK_READ))
 const canWriteTask = computed(() => auth.permissions.includes(TASK_WRITE))
 const canRunTask = computed(() => auth.permissions.includes(TASK_RUN))
 const queryClient = useQueryClient()
@@ -394,10 +338,10 @@ async function handleAutoSearchNow() {
     if (res.queued || res.already_running) {
       toast.info(res.message || '已提交后台搜源，可在「运行日志 → 进行中」查看实时进度')
     } else if (res.updated) {
-      toast.success(`自动搜源命中：${res.new_shareurl || '已更新分享链接'}`)
+      toast.success(isLinkless.value ? '已找到可用资源' : '已更新分享链接')
       await queryClient.invalidateQueries({ queryKey: ['tasks'] })
     } else {
-      toast.info(res.message || `暂未发现更新资源（${res.reason || 'no_candidates'}）`)
+      toast.info('暂未找到更新的资源')
     }
   } catch (e: any) {
     toast.error(e?.message || '自动搜源失败')
@@ -417,7 +361,7 @@ async function handleAutoSearchNow() {
   >
     <!-- 标题 + 状态 -->
     <header class="drama-card__head">
-      <div class="flex min-w-0 flex-1 items-center gap-2">
+      <div class="flex min-w-[min(9rem,100%)] flex-1 items-center gap-2">
         <input
           v-if="batchMode"
           type="checkbox"
@@ -468,12 +412,8 @@ async function handleAutoSearchNow() {
     <!-- 更新进度 -->
     <div v-if="progress" class="glass-inset drama-card__progress" :title="progressTitle">
       <div class="drama-card__progress-top">
-        <span class="pill" :class="`pill--${progress.pill}`">{{ progress.label }}</span>
-        <span class="drama-card__episodes">
-          <span class="drama-card__episode">{{ progress.savedText }}</span>
-          <span class="drama-card__arrow">→</span>
-          <span class="drama-card__episode drama-card__episode--target">{{ progress.latestText }}</span>
-        </span>
+        <span v-if="progress.showStatus" class="pill" :class="`pill--${progress.pill}`">{{ progress.label }}</span>
+        <span v-if="progress.summaryText" class="drama-card__episodes">{{ progress.summaryText }}</span>
       </div>
       <div v-if="progress.hasBar" class="drama-card__bar">
         <span
@@ -482,15 +422,27 @@ async function handleAutoSearchNow() {
           :style="{ width: progress.percent + '%' }"
         />
       </div>
-      <div class="drama-card__progress-foot">
+      <div v-if="progress.snapshot !== '-'" class="drama-card__progress-foot">
         <Camera class="h-3 w-3 shrink-0" />
-        <span class="truncate">快照 {{ progress.snapshot }}</span>
-        <span v-if="progress.reason" class="drama-card__reason truncate">{{ progress.reason }}</span>
+        <span class="truncate">上次扫描 {{ progress.snapshot }}</span>
       </div>
+      <p v-if="progress.reason" class="text-[11px] leading-relaxed" :class="progress.warning ? 'drama-card__reason' : 'text-[hsl(var(--muted-foreground))]'">
+        {{ progress.reason }}
+      </p>
     </div>
     <div v-else-if="!isMovie" class="glass-inset drama-card__progress drama-card__progress--empty">
       <span class="pill pill--muted">未关联剧集</span>
       <span class="drama-card__hint">关联 TMDB 剧集后可显示更新进度</span>
+    </div>
+    <div v-if="checkHint || canCheckRecords" class="flex flex-wrap items-center gap-1.5 text-[11px]">
+      <span v-if="checkHint" class="inline-flex items-center gap-1 text-[hsl(var(--muted-foreground))]">
+        <Clock class="h-3 w-3 shrink-0" />{{ checkHint }}
+      </span>
+      <button
+        v-if="canCheckRecords" type="button" title="查看当前模式并核对分集记录"
+        class="ml-auto rounded-full bg-[hsl(var(--primary)/0.12)] px-2 py-1 font-medium hover:bg-[hsl(var(--primary)/0.22)] cursor-pointer"
+        @click.stop="emit('check-records', task)"
+      >核对分集记录</button>
     </div>
 
     <!-- 网盘与账号 -->
@@ -523,13 +475,10 @@ async function handleAutoSearchNow() {
 
     <!-- 来源与保存路径 -->
     <div class="drama-card__meta">
-      <div
-        v-if="isDynamicSearchTask"
-        class="drama-card__meta-row"
-        title="已启用动态按缺集搜源：已追平 0 请求快速跳过，缺集自动跨盘匹配真源"
-      >
+      <div v-if="isLinkless" class="drama-card__meta-row" title="按进度查找缺集和更高清的版本">
         <Link2 class="h-3.5 w-3.5 shrink-0" />
-        <span class="pill pill--info shrink-0">动态搜源追更</span>
+        <span class="pill pill--info shrink-0">全自动无主链追更</span>
+        <span v-if="recentDrive" class="pill pill--muted shrink-0">最近命中源：{{ recentDrive }}</span>
         <span v-if="hasMagnetFallback" class="pill pill--accent shrink-0">115 磁力兜底</span>
       </div>
       <div v-else class="drama-card__meta-row" :title="task.shareurl || '零链接自动追剧：将由系统自动搜源回填'">
@@ -542,7 +491,7 @@ async function handleAutoSearchNow() {
         <FolderClosed class="h-3.5 w-3.5 shrink-0" />
         <span class="truncate">{{ task.savepath || '-' }}</span>
       </div>
-      <div v-if="task.shareurl_ban" class="drama-card__meta-row drama-card__meta-row--ban justify-between gap-2" :title="banTitle">
+      <div v-if="linkBanned" class="drama-card__meta-row drama-card__meta-row--ban justify-between gap-2" :title="banTitle">
         <div class="flex min-w-0 items-center gap-1.5">
           <ShieldAlert class="h-3.5 w-3.5 shrink-0" />
           <span class="truncate">{{ banLabel }}</span>
@@ -605,7 +554,7 @@ async function handleAutoSearchNow() {
           type="button"
           class="icon-action w-auto gap-1 px-2 text-[11px] max-md:h-auto max-md:flex-col max-md:gap-0.5 max-md:px-1.5 max-md:py-1"
           aria-label="转存预演"
-          :title="isZeroLinkPending ? '只读候选搜源预演（不修改任务、不创建离线任务）' : '转存预演（先看会转存什么）'"
+          :title="isLinkless ? '查找资源并查看可转存的文件，不会保存或下载' : '先看会转存哪些文件'"
           :disabled="planningTransfer"
           @click="handlePlanTransfer"
         >
@@ -656,7 +605,7 @@ async function handleAutoSearchNow() {
             @click.stop
           >
             <button
-              v-if="autoSearchEnabled || isZeroLinkPending"
+              v-if="isLinkless || autoSearchEnabled || isZeroLinkPending"
               type="button"
               role="menuitem"
               class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[hsl(var(--foreground))] transition hover:bg-[hsl(var(--accent))] cursor-pointer disabled:opacity-50"
@@ -665,7 +614,7 @@ async function handleAutoSearchNow() {
             >
               <Loader2 v-if="searchingNow" class="h-3.5 w-3.5 animate-spin" />
               <Search v-else class="h-3.5 w-3.5" />
-              <span>自动搜源换链</span>
+              <span>{{ isLinkless ? '立即查找资源' : '自动搜源换链' }}</span>
             </button>
             <button
               type="button"
@@ -692,26 +641,27 @@ async function handleAutoSearchNow() {
 
     <!-- v2.39.13: 借鉴 MP v2 追剧卡底边细长进度条（追更中=主题色 / 完结=翠绿 / 失效=玫红，hover 显示精确集数与时间） -->
     <div
+      v-if="!progress || progress.hasBar"
       class="absolute inset-x-0 bottom-0 h-[3px] bg-[hsl(var(--muted)/0.65)]"
       :title="
         progress
-          ? `已转存 ${progress.savedText} / 最新 ${progress.latestText}（${progress.percent}%）· 最近执行：${lastExecLabel}`
+          ? `${progress.tooltip}（${progress.percent}%）· 最近执行：${lastExecLabel}`
           : `${statusLabel} · 最近执行：${lastExecLabel}`
       "
     >
       <div
         class="h-full transition-all duration-300"
         :class="
-          task.shareurl_ban
+          linkBanned
             ? 'bg-rose-500'
-            : task.subscription_completed || isEnded
+            : task.subscription_completed
               ? 'bg-emerald-500'
               : !task.enabled
                 ? 'bg-[hsl(var(--muted-foreground)/0.4)]'
                 : 'bg-[hsl(var(--primary))]'
         "
         :style="{
-          width: `${task.shareurl_ban ? 100 : progress?.hasBar ? Math.max(8, progress.percent) : task.subscription_completed ? 100 : 35}%`,
+          width: `${linkBanned ? 100 : progress?.hasBar ? Math.max(8, progress.percent) : task.subscription_completed ? 100 : 35}%`,
         }"
       />
     </div>
@@ -802,6 +752,12 @@ async function handleAutoSearchNow() {
             </div>
           </div>
           <div
+            v-else-if="!(transferPlanResult.waiting_items?.length) && transferPlanResult.zero_link_preview && Number(transferPlanResult.transfer_count ?? 0) === 0"
+            class="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-amber-700 dark:text-amber-300"
+          >
+            {{ transferPlanResult.message || '暂未确认可转存的文件，稍后将继续查找。' }}
+          </div>
+          <div
             v-else-if="!(transferPlanResult.waiting_items?.length) && !transferPlanResult.zero_link_preview && Number(transferPlanResult.total_share_files ?? 0) === 0"
             class="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-amber-700 dark:text-amber-300"
           >
@@ -874,9 +830,11 @@ async function handleAutoSearchNow() {
 
 .drama-card__head {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 0.5rem;
+  column-gap: 0.5rem;
+  row-gap: 0.4rem;
 }
 
 .drama-card__title {
@@ -893,9 +851,10 @@ async function handleAutoSearchNow() {
 
 .drama-card__tags {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.3rem;
-  flex-shrink: 0;
+  max-width: 100%;
 }
 
 .drama-card__progress {
@@ -913,30 +872,18 @@ async function handleAutoSearchNow() {
 
 .drama-card__progress-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
 }
 
 .drama-card__episodes {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
+  text-wrap: balance;
+  font-weight: 600;
   font-size: 0.7rem;
   font-variant-numeric: tabular-nums;
   color: hsl(var(--foreground) / 0.7);
-}
-
-.drama-card__episode {
-  font-weight: 600;
-}
-
-.drama-card__episode--target {
-  color: hsl(var(--foreground));
-}
-
-.drama-card__arrow {
-  opacity: 0.6;
 }
 
 .drama-card__bar {

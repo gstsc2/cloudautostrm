@@ -8,13 +8,13 @@ import logging
 import re
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from app.core.errors import bad_request
+from app.core.errors import bad_request, not_found
 from app.models.subreq import SubreqChannelState, SubreqRequest
 from app.schemas.media_post import MASKED_TOKEN
-from app.services.subscription_task_linker import ensure_drama_task_for_media
+from app.services.subscription_task_linker import ensure_drama_task_for_media, prepare_subreq_share
 from app.services.system_settings import get_or_create_system_config
 
 logger = logging.getLogger(__name__)
@@ -148,34 +148,49 @@ def create_subreq(db: Session, payload: dict[str, Any]) -> SubreqRequest:
         chat_id=str(payload.get("chat_id") or "")[:128] or None,
         reply_token=str(payload.get("reply_token") or "")[:255] or None,
         media_source=str(payload.get("media_source") or "tmdb")[:32],
-        media_type=str(payload.get("media_type") or "movie")[:16],
+        media_type="tv" if payload.get("season") is not None else str(payload.get("media_type") or "movie")[:16],
         tmdb_id=int(payload["tmdb_id"]) if payload.get("tmdb_id") is not None else None,
         title=str(payload.get("title") or "").strip()[:512],
         year=int(payload["year"]) if payload.get("year") is not None else None,
         season=int(payload["season"]) if payload.get("season") is not None else None,
-        status="approved" if auto_ok else "pending",
-        auto_approved=auto_ok,
+        created_at=_now(),
+        status="pending",
+        auto_approved=False,
         requested_account=(str(payload.get("requested_account") or "").strip() or ch.default_account),
         workflow_ids_json=json.dumps(wf_ids, ensure_ascii=False) if isinstance(wf_ids, list) else None,
-        decided_at=_now() if auto_ok else None,
     )
     db.add(row)
     db.flush()
     if auto_ok:
-        task, _act = ensure_drama_task_for_media(
-            db,
-            title=row.title,
-            media_type=row.media_type,
-            tmdb_id=row.tmdb_id,
+        # 在释放事务前获取数据库实际保存的时间精度与作品身份。
+        db.refresh(row)
+        return approve_subreq(
+            db, row, automatic=True, savepath=payload.get("savepath"),
             shareurl=payload.get("shareurl") or payload.get("share_url"),
-            savepath=payload.get("savepath"),
-            account_name=row.requested_account,
-            auto_search_share=True,
         )
-        if task is not None:
-            row.linked_task_id = task.id
-            db.flush()
     return row
+
+
+def _pending_request(db, row):
+    # 在搜源释放会话之前冻结值。SQLite 旧记录由 CURRENT_TIMESTAMP 生成，无微秒后缀。
+    created = SubreqRequest.created_at == row.created_at
+    if db.get_bind().dialect.name == "sqlite" and not row.created_at.microsecond:
+        created |= SubreqRequest.created_at == row.created_at.strftime("%Y-%m-%d %H:%M:%S")
+    fields = ("id", "channel", "external_user_id", "chat_id", "reply_token", "media_source",
+              "media_type", "tmdb_id", "title", "year", "season", "requested_account", "workflow_ids_json")
+    if row.external_username:
+        fields += ("external_username",)
+    return update(SubreqRequest).where(
+        SubreqRequest.status == "pending", SubreqRequest.linked_task_id.is_(None), created,
+        *(getattr(SubreqRequest, key) == getattr(row, key) for key in fields),
+    ).execution_options(synchronize_session=False)
+
+
+def _current_request(db, req_id):
+    current = db.get(SubreqRequest, req_id, populate_existing=True)
+    if current is None:
+        raise not_found("SUBREQ_NOT_FOUND", "订阅请求不存在")
+    return current
 
 
 def approve_subreq(
@@ -183,30 +198,66 @@ def approve_subreq(
     row: SubreqRequest,
     *,
     actor_user_id: int | None = None,
+    automatic: bool = False,
+    season: int | None = None,
     account: str | None = None,
     shareurl: str | None = None,
     savepath: str | None = None,
     create_task: bool = True,
 ) -> SubreqRequest:
-    row.status = "approved"
-    row.decided_by_user_id = actor_user_id
-    row.decided_at = _now()
-    row.reject_reason = None
-    if account and account.strip():
-        row.requested_account = account.strip()
-    if create_task and not row.linked_task_id:
-        task, _act = ensure_drama_task_for_media(
+    req_id = row.id
+    if row.status != "pending" or row.linked_task_id:
+        return row
+    target = row.season if season is None else season
+    media_type = "tv" if target is not None else row.media_type
+    preferred = (account or "").strip() or row.requested_account
+    pending = _pending_request(db, row)
+    event_key = f"subreq:{req_id}:{row.created_at.replace(tzinfo=None).isoformat()}"
+    if create_task is not False:
+        shareurl = prepare_subreq_share(
+            db, title=row.title, media_type=media_type, tmdb_id=row.tmdb_id, event_key=event_key,
+            season=target, account_name=preferred, shareurl=shareurl,
+        )
+
+    # 条件更新先取得写锁，再复查任务。搜源期间的审批、拒绝与删除均优先。
+    result = db.execute(pending.values(updated_at=_now()))
+    row = _current_request(db, req_id)
+    if result.rowcount != 1:
+        return row
+    if create_task is not False:
+        task, action = ensure_drama_task_for_media(
             db,
             title=row.title,
-            media_type=row.media_type,
+            media_type=media_type,
             tmdb_id=row.tmdb_id,
             shareurl=shareurl,
             savepath=savepath,
-            account_name=row.requested_account,
+            account_name=preferred,
             auto_search_share=True,
+            event_key=event_key,
+            season=target,
+            share_prepared=True,  # 仅跳过本次检索，后续仍允许自动修复
+            preferred_delivery_mode="direct" if savepath else "staging",
+            category_matched=bool(row.tmdb_id),
+            library_root=savepath,
         )
-        if task is not None:
-            row.linked_task_id = task.id
+        if task is None:
+            row.reject_reason = {
+                "no_writable_account": "没有可写网盘账号，请检查账号后重新审批",
+                "paused_no_safe_staging_root": "未配置安全暂存目录，请指定保存路径后重新审批",
+                "unverified_shareurl": "分享未通过完整预览或作品核验，请更换后重新审批",
+                "invalid_shareurl": "分享链接已失效，请更换链接后重新审批",
+                "duplicate_shareurl": "该链接已用于其他作品或季，请更换链接后重新审批",
+                "magnet_not_supported_for_drama_task": "请改用网盘分享链接后重新审批",
+                "no_shareurl": "未找到可用分享链接，请补充链接或稍后重新审批",
+            }.get(action, "创建任务失败，请检查片源和保存目录后重新审批")
+            db.flush()
+            return row
+        row.linked_task_id = task.id
+    row.status = "approved"
+    row.season, row.media_type, row.requested_account = target, media_type, preferred
+    row.decided_at, row.decided_by_user_id = _now(), actor_user_id
+    row.auto_approved, row.reject_reason = automatic, None
     db.flush()
     return row
 
@@ -286,11 +337,14 @@ def ingest_subreq_webhook(db: Session, *, channel: str, payload: dict[str, Any])
 
 
 def reject_subreq(db: Session, row: SubreqRequest, *, actor_user_id: int | None = None, reason: str | None = None) -> SubreqRequest:
-    row.status = "rejected"
-    row.decided_by_user_id = actor_user_id
-    row.decided_at = _now()
-    row.reject_reason = (reason or "").strip() or "管理员已拒绝"
-    db.flush()
+    req_id = row.id
+    result = db.execute(_pending_request(db, row).values(
+        status="rejected", decided_by_user_id=actor_user_id, decided_at=_now(),
+        reject_reason=(reason or "").strip() or "管理员已拒绝",
+    ))
+    if result.rowcount != 1:
+        return _current_request(db, req_id)
+    db.refresh(row)
     return row
 
 

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Body, Depends, Query, Request
+import asyncio
+from threading import Event
+
+from fastapi import APIRouter, Body, Depends, Query, Request, Response
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.deps import CurrentUser, get_current_user, require_permissions, require_permissions_scoped
 from app.core.net_safety import get_client_ip
 from app.core.permissions import TASK_READ, TASK_RUN, TASK_WRITE
 from app.db.session import get_db
@@ -28,13 +32,34 @@ from app.services.resource_search import (
 router = APIRouter()
 
 
-@router.get("/health", dependencies=[Depends(require_permissions(TASK_READ))])
-def get_resource_search_health(
-    force: bool = Query(False),
-    db: Session = Depends(get_db),
-) -> dict:
+async def run_manual_search(request: Request, fn, **kwargs):
+    """Only the worker owns DB sessions. A disconnected client leaves no result to publish."""
+    cancel = Event()
+    worker = asyncio.create_task(run_in_threadpool(fn, cancel_event=cancel, **kwargs))
+    try:
+        while not worker.done():
+            if await request.is_disconnected():
+                cancel.set()
+                return Response(status_code=204)
+            await asyncio.wait({worker}, timeout=.05)
+        return worker.result()
+    except asyncio.CancelledError:
+        cancel.set()
+        return Response(status_code=204)
+    finally:
+        if cancel.is_set():
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+
+def get_resource_search_health(force: bool, db: Session | None, *, cancel_event=None) -> dict:
+    return probe_resource_search_health(db, force=force, cancel_event=cancel_event)
+
+
+@router.get("/health", name="get_resource_search_health", dependencies=[Depends(require_permissions_scoped(TASK_READ))])
+async def resource_search_health_route(request: Request, force: bool = Query(False)) -> dict:
     """R2-37 / P2: 逐源探活资源搜索渠道并返回连通状态、延迟与熔断冷却状态。"""
-    return probe_resource_search_health(db, force=force)
+    return await run_manual_search(request, get_resource_search_health, db=None, force=force)
 
 
 @router.get("/sources", response_model=ResourceSearchSourceListOut, dependencies=[Depends(require_permissions(TASK_READ))])
@@ -136,14 +161,16 @@ class TgUserSearchTestIn(BaseModel):
     scope: str | None = Field(default=None, max_length=32)
 
 
-@router.post("/sources/tg_user/test", dependencies=[Depends(require_permissions(TASK_RUN))])
-def post_tg_user_search_test(
+@router.post("/sources/tg_user/test", dependencies=[Depends(require_permissions_scoped(TASK_RUN))])
+async def post_tg_user_search_test(
+    request: Request,
     payload: TgUserSearchTestIn,
 ) -> dict:
     """v2.50.0 (UX-08): 在设置页即时测试 Telegram 个人号频道关键词检索（短会话隔离，不持 Depends(get_db) 跨 MTProto I/O）。"""
     from app.services.resource_search import test_tg_user_search_for_api
 
-    return test_tg_user_search_for_api(
+    return await run_manual_search(
+        request, test_tg_user_search_for_api,
         keyword=payload.keyword,
         limit=int(payload.limit or 15),
         scope=payload.scope,

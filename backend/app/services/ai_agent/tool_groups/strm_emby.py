@@ -86,7 +86,7 @@ def _tool_check_strm_and_emby_health(db: Session, _current: CurrentUser, _args: 
         three_way = {"summary": {"error": str(exc)[:200]}}
     db.commit()
     try:
-        drift = emby_drift.build_emby_drift_report(db, sample_limit=20, timeout=5)
+        drift = emby_drift.build_emby_drift_report(db, sample_limit=20)
     except Exception as exc:
         logger.warning("ai_agent check_strm_and_emby_health emby_drift failed: %s", exc)
         drift = {"message": f"Emby 漂移检查失败：{str(exc)[:180]}"}

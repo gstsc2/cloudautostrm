@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -28,6 +29,7 @@ from app.models.task import Task
 from app.models.tmdb_setting import TMDBSetting
 from app.services import tmdb_settings as tmdb_settings_service
 from app.services import webdav_accounts
+from app.services.operation_logs import _is_expected_failure_log
 from app.services.organize_records_query import count_organize_needs_confirm
 from app.services.account_write_coordinator import snapshot_active_writes
 from app.services.background_jobs import background_job_manager
@@ -177,72 +179,44 @@ def _collect_oplogs_section(db: Session, *, since_naive: datetime, hours: int) -
         ).scalar()
         or 0
     )
-    oplog_failed = int(
-        db.execute(
-            select(func.count())
-            .select_from(OperationLog)
-            .where(OperationLog.started_at >= since_naive, OperationLog.status == "failed")
-        ).scalar()
-        or 0
-    )
     ack_state = ui_ack.get_ack_state(db)
     acked_until_id = int(ack_state.get("until_id") or 0)
-    oplog_failed_new = int(
-        db.execute(
-            select(func.count())
-            .select_from(OperationLog)
-            .where(
-                OperationLog.started_at >= since_naive,
-                OperationLog.status == "failed",
-                OperationLog.id > acked_until_id,
-            )
-        ).scalar()
-        or 0
+    # Stream the failure window once, without loading each log's related entries.
+    failures = (
+        select(OperationLog.id, OperationLog.module, OperationLog.action, OperationLog.detail_json,
+               OperationLog.error_message, OperationLog.summary, OperationLog.started_at)
+        .where(OperationLog.started_at >= since_naive, OperationLog.status == "failed")
+        .order_by(OperationLog.id.desc())
+        .execution_options(yield_per=50)
     )
-    recent_fail_rows = (
-        db.execute(
-            select(OperationLog).where(OperationLog.status == "failed").order_by(OperationLog.id.desc()).limit(5)
-        )
-        .scalars()
-        .all()
-    )
-    recent_failures = [
-        {
-            "id": int(r.id),
-            "module": r.module,
-            "action": r.action,
-            "summary": r.summary or r.error_message or "",
-            "started_at": _iso(r.started_at),
-        }
-        for r in recent_fail_rows
-    ]
-    by_module: list[dict[str, Any]] = []
-    try:
-        by_module_rows = db.execute(
-            select(OperationLog.module, func.count())
-            .where(
-                OperationLog.started_at >= since_naive,
-                OperationLog.status == "failed",
-                OperationLog.id > acked_until_id,
-            )
-            .group_by(OperationLog.module)
-            .order_by(func.count().desc())
-            .limit(10)
-        ).all()
-        by_module = [{"module": (row[0] or ""), "count": int(row[1] or 0)} for row in by_module_rows]
-    except Exception as exc:
-        logger.warning("overview: 失败按模块聚合失败：%s", exc)
+    oplog_failed = 0
+    unread: Counter[str] = Counter()
+    recent_failures = []
+    for row in db.execute(failures):
+        if _is_expected_failure_log(row):
+            continue
+        oplog_failed += 1
+        if row.id > acked_until_id:
+            unread[row.module or ""] += 1
+        if len(recent_failures) < 5:
+            recent_failures.append({
+                "id": row.id,
+                "module": row.module,
+                "action": row.action,
+                "summary": row.summary or row.error_message or "",
+                "started_at": _iso(row.started_at),
+            })
 
     return {
         "hours": hours,
         "total": oplog_total,
         "success": oplog_success,
         "failed": oplog_failed,
-        "failed_new": oplog_failed_new,
+        "failed_new": sum(unread.values()),
         "acked_until_id": acked_until_id,
         "acked_at": ack_state.get("until_at"),
         "recent_failures": recent_failures,
-        "by_module": by_module,
+        "by_module": [{"module": module, "count": count} for module, count in unread.most_common(10)],
     }
 
 

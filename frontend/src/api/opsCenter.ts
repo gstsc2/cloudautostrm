@@ -1,3 +1,4 @@
+import type { TaskItem } from '@/types/tasks'
 import { http } from '@/api/http'
 import type { OutboundProbesStats } from '@/api/diagnostics'
 
@@ -583,10 +584,14 @@ export interface ThreeWayDriveScanMeta {
 }
 
 export interface ThreeWayReconcileResult {
+  limit_exceeded?: false
   ok: boolean
   warnings?: string[]
   strm_enabled: boolean
   strm_root_dir: string
+  scoped_account_id?: number | null
+  scoped_account_name?: string | null
+  scoped_orphan_checked?: boolean
   generated_at: string
   drive_scan?: ThreeWayDriveScanMeta
   drive_missing?: ThreeWayDriveDiffItem[]
@@ -624,9 +629,28 @@ export interface ThreeWayReconcileJobState {
   report?: ThreeWayReconcileResult | null
 }
 
-export async function fetchThreeWayReconcile(sampleLimit = 80, signal?: AbortSignal) {
-  const { data } = await http.get<ThreeWayReconcileResult>('/dl302/reconcile/three-way', {
-    params: { sample_limit: sampleLimit },
+interface ThreeWayLimitExceeded {
+  ok: false
+  limit_exceeded: true
+  code: 'LIBRARY_REPAIR_LIMIT_EXCEEDED'
+  message: string
+  strm_root_dir: string
+  summary: Record<string, never>
+}
+
+export async function fetchThreeWayReconcile(
+  sampleLimit = 80,
+  signal?: AbortSignal,
+  accountId?: number | null,
+  gracefulLimit = true,
+) {
+  const params: Record<string, number | boolean> = { sample_limit: sampleLimit }
+  if (gracefulLimit) params.graceful_limit = true
+  if (accountId != null && accountId > 0) {
+    params.account_id = accountId
+  }
+  const { data } = await http.get<ThreeWayReconcileResult | ThreeWayLimitExceeded>('/dl302/reconcile/three-way', {
+    params,
     headers: { 'X-Silent-Toast': '1' },
     signal,
   })
@@ -652,12 +676,14 @@ export async function fetchThreeWayReconcileJob(jobId: string, signal?: AbortSig
 
 export async function downloadThreeWayReconcileExport(params: {
   format?: 'csv' | 'json'
+  account_id?: number | null
   include_drive_scan?: boolean
   job_id?: string | null
 }) {
   const { data } = await http.get<Blob>('/dl302/reconcile/export', {
     params: {
       format: params.format || 'csv',
+      ...(params.account_id ? { account_id: params.account_id } : {}),
       include_drive_scan: Boolean(params.include_drive_scan),
       ...(params.job_id ? { job_id: params.job_id } : {}),
     },
@@ -710,8 +736,8 @@ export interface OfflineCapableAccount {
   supported_schemes?: string[]
 }
 
-export async function fetchOfflineTasks() {
-  const { data } = await http.get<{ items: OfflineTaskItem[]; accounts: OfflineCapableAccount[] }>('/offline-tasks')
+export async function fetchOfflineTasks(signal?: AbortSignal) {
+  const { data } = await http.get<{ items: OfflineTaskItem[]; accounts: OfflineCapableAccount[] }>('/offline-tasks', { signal })
   return data
 }
 
@@ -917,7 +943,9 @@ export async function sendDailySubscriptionDigest(previewOnly = false) {
 }
 
 // ---------------- F-045 Drama Progress Summary ----------------
-export interface DramaProgressItem {
+export interface DramaProgressItem extends Partial<NonNullable<TaskItem['drama_update_progress']>> {
+  needs_verify?: boolean
+  progress_state?: string
   id: number
   task_uid: string
   name: string
@@ -933,7 +961,6 @@ export interface DramaProgressItem {
   saved_episodes: number
   saved_files_count?: number
   saved_episode_numbers?: number[]
-  missing_episodes?: number[]
   variant_counts?: Record<string, number>
   total_episodes: number
   total_source?: 'tmdb' | 'extra' | 'unknown' | 'movie' | string
@@ -1242,6 +1269,12 @@ export interface PlaybackSessionItem {
 }
 
 export interface PlaybackAccelConfig {
+  multichunk_enabled?: boolean
+  multichunk_lanes?: number
+  multichunk_chunk_mb?: number
+  shared_block_cache_enabled?: boolean
+  shared_block_cache_dir?: string
+  shared_block_cache_max_gb?: number
   head_cache_enabled: boolean
   head_cache_mb_per_file: number
   head_cache_max_total_mb: number
@@ -1251,6 +1284,7 @@ export interface PlaybackAccelConfig {
 
 export interface PlaybackFirstPlayConfig {
   mediainfo_preprobe_enabled: boolean
+  dl2_prewarm_enabled: boolean
   max_changed_strm_trigger: number
   max_batch_items: number
   delay_seconds: number
@@ -1275,6 +1309,14 @@ export interface StreamCacheStatsResult {
   hits: number | null
   misses: number | null
   hit_rate: number | null
+  multichunk_streams?: number | null
+  multichunk_downgrades?: number | null
+  multichunk_chunks_fetched?: number | null
+  block_cache_coalesced?: number | null
+  block_cache_mem_hits?: number | null
+  block_cache_disk_hits?: number | null
+  block_cache_misses?: number | null
+  block_cache_disk_bytes?: number | null
   cache_dir?: string | null
   reverse_proxy_metrics?: StreamCacheReverseProxyMetrics | null
   stats_source?: string
@@ -1282,6 +1324,7 @@ export interface StreamCacheStatsResult {
 }
 
 export interface StrmHealthCheckResult {
+  account_id?: number | null
   ok: boolean
   strm_root: string
   checked: number
@@ -1339,7 +1382,7 @@ export async function clearStreamHeadCache() {
   return data
 }
 
-export async function runStrmHealthCheck(payload?: { probe_http?: boolean; auto_heal?: boolean; limit?: number }) {
+export async function runStrmHealthCheck(payload?: { account_id?: number; probe_http?: boolean; auto_heal?: boolean; limit?: number }) {
   const { data } = await http.post<StrmHealthCheckResult>('/dl302/strm/health-check', payload || {})
   return data
 }
@@ -1371,8 +1414,9 @@ export interface ResourceSearchHealthResult {
   outbound_probes?: OutboundProbesStats
 }
 
-export async function fetchResourceSearchHealth(force = false) {
+export async function fetchResourceSearchHealth(force = false, signal?: AbortSignal) {
   const { data } = await http.get<ResourceSearchHealthResult>('/resource-search/health', {
+    signal,
     params: force ? { force: true } : undefined,
   })
   return data
@@ -1699,7 +1743,15 @@ export async function deleteKeywordSub(id: number) {
   await http.delete(`/subscriptions/keyword/${id}`)
 }
 export async function syncKeywordSub(id: number) {
-  const { data } = await http.post<Record<string, any>>(`/subscriptions/keyword/${id}/run`)
+  const { data } = await http.post<{
+    ok: boolean
+    matched?: number
+    created_tasks?: number
+    error?: string | null
+    partial?: boolean
+    failed_sources?: number
+    warning?: string | null
+  }>(`/subscriptions/keyword/${id}/run`, undefined, { headers: { 'X-Silent-Toast': '1' } })
   return data
 }
 
@@ -1818,6 +1870,7 @@ export interface DriveTrashResult {
   count: number
   trashed_count?: number
   max_batch?: number
+  preview_token?: string
   targets: DriveTrashTarget[]
   unresolved_paths?: string[]
   message: string
@@ -1872,7 +1925,7 @@ export async function listDriveAccountFiles(
 
 export async function trashDriveAccountFiles(
   accountId: number,
-  payload: { fids?: string[]; paths?: string[]; dry_run: boolean; confirm: boolean; permanent?: boolean; reason?: string },
+  payload: { fids?: string[]; paths?: string[]; dry_run: boolean; confirm: boolean; permanent?: boolean; preview_token?: string; reason?: string },
 ) {
   const { data } = await http.post<DriveTrashResult>(`/drive-accounts/${accountId}/trash`, payload)
   return data
@@ -2031,6 +2084,7 @@ export interface LibraryHealthCounts {
 
 export interface LibraryHealthSampleItem {
   path: string
+  account_id?: number | null
   account_name?: string
   size?: number | null
   detail?: string
@@ -2070,12 +2124,21 @@ export interface LibraryHealthTrendPoint {
   counts: LibraryHealthCounts
 }
 
+export interface LibraryRootOption {
+  path: string
+  label: string
+  badge: string
+  kind: 'all' | 'drive' | 'media_dir'
+}
+
 export interface LibraryHealthLatestResult {
+  active_mediainfo_job_id?: string | null
   ok: boolean
   has_report: boolean
   running: boolean
   job_id?: string | null
   available_roots?: string[]
+  root_groups?: Record<'all' | 'drives' | 'media_dirs', LibraryRootOption[]>
   latest: LibraryHealthReport | null
   trend: LibraryHealthTrendPoint[]
 }
@@ -2090,8 +2153,9 @@ export interface LibraryHealthJobState {
   report?: LibraryHealthReport | null
 }
 
-export async function fetchLibraryHealthLatest(trendLimit = 8) {
+export async function fetchLibraryHealthLatest(trendLimit = 8, signal?: AbortSignal) {
   const { data } = await http.get<LibraryHealthLatestResult>('/library-health/latest', {
+    signal,
     params: { trend_limit: trendLimit },
   })
   return data
@@ -2109,6 +2173,14 @@ export async function fetchLibraryHealthJob(jobId: string) {
 
 export interface LibraryMediainfoSyncResult {
   ok: boolean
+  root: string
+  partial: boolean
+  truncated: boolean
+  remaining: number | null
+  failed_libraries: number
+  ambiguous_skipped: number
+  write_failed: number
+  write_failed_samples: Array<{ file_id: string, error: string, errno: number | null }>
   dry_run?: boolean
   strm_root: string
   total_strm: number
@@ -2124,7 +2196,7 @@ export interface LibraryMediainfoSyncResult {
   unprobed_in_emby: number
   probed_count: number
   probed_success: number
-  unmatched_strm: number
+  unmatched_strm: number | null
   rescanned: boolean
   targets: Array<{
     target_id: number
@@ -2145,7 +2217,74 @@ export interface LibraryMediainfoSyncResult {
   message: string
 }
 
+export interface MediainfoJob {
+  ok?: boolean
+  job_id: string
+  accepted?: boolean
+  status: 'queued' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'
+  root?: string
+  progress_pct?: number
+  total_strm?: number
+  skipped_no_sha1?: number
+  cache_errors?: number
+  sha1_matched?: number
+  ff_cache_hits?: number
+  rejected_poisoned?: number
+  emby_matched?: number
+  written?: number
+  skipped_existing?: number
+  result?: LibraryMediainfoSyncResult | null
+  message?: string
+  error?: string | null
+}
+
+export interface MediainfoCacheConfig {
+  local_head_probe_enabled: boolean
+  local_head_probe_max_files: number
+  local_head_probe_skip_high_risk: boolean
+  enabled: boolean
+  provider_mode: 'off' | 'custom_only' | 'official_pro' | 'auto'
+  custom_ff_base_url: string
+  custom_ff_api_token?: string
+  official_pro_enabled: boolean
+  batch_size: number
+  timeout_sec: number
+}
+
+const mediainfoHeaders = { 'X-Silent-Toast': '1' }
+const cacheConfigPath = '/library-health/mediainfo-cache-config'
+
+export async function fetchMediainfoCacheConfig(signal?: AbortSignal) {
+  const { data } = await http.get<MediainfoCacheConfig>(
+    cacheConfigPath, { signal, headers: mediainfoHeaders },
+  )
+  return data
+}
+
+export async function updateMediainfoCacheConfig(payload: MediainfoCacheConfig, signal?: AbortSignal) {
+  const { data } = await http.put<MediainfoCacheConfig>(cacheConfigPath, payload, { signal, headers: mediainfoHeaders })
+  return data
+}
+
+export async function fetchMediainfoJob(jobId: string, signal?: AbortSignal) {
+  const { data } = await http.get<MediainfoJob>(
+    `/library-health/mediainfo-jobs/${encodeURIComponent(jobId)}`, { signal, headers: mediainfoHeaders },
+  )
+  return data
+}
+
+export async function cancelMediainfoJob(jobId: string, signal?: AbortSignal) {
+  const { data } = await http.post<MediainfoJob>(
+    `/library-health/mediainfo-jobs/${encodeURIComponent(jobId)}/cancel`, null, { signal, headers: mediainfoHeaders },
+  )
+  return data
+}
+
 export async function syncLibraryMediainfo(payload?: {
+  use_sha1_cache?: boolean
+  use_emby_sync?: boolean
+  async_job?: boolean
+  signal?: AbortSignal
   root?: string
   overwrite?: boolean
   probe_missing?: boolean
@@ -2153,10 +2292,11 @@ export async function syncLibraryMediainfo(payload?: {
   rescan_health?: boolean
   dry_run?: boolean
 }) {
-  const { data } = await http.post<LibraryMediainfoSyncResult>(
+  const { signal, ...body } = payload || {}
+  const { data } = await http.post<LibraryMediainfoSyncResult | MediainfoJob>(
     '/library-health/sync-mediainfo',
-    payload || {},
-    { timeout: 120000 },
+    body,
+    { signal, headers: mediainfoHeaders, timeout: body.async_job ? 50000 : 120000 },
   )
   return data
 }

@@ -12,7 +12,7 @@ import { readonly, ref } from 'vue'
 import { copyToClipboard } from '@/lib/clipboard'
 import { resolveCatalogEntry } from '@/lib/errorCatalog'
 
-export const TROUBLESHOOTING_APP_VERSION = 'v3.2.0'
+export const TROUBLESHOOTING_APP_VERSION = 'v3.5.0'
 export const MAX_RECENT_FAILURES = 20
 
 const VALID_PATH_SEGMENT_RE = /^[a-z][a-z0-9_-]{0,31}$/

@@ -1,6 +1,7 @@
 from __future__ import annotations
+from app.core.drive_content import content_digest
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import hashlib
 import logging
 import posixpath
@@ -11,7 +12,7 @@ import unicodedata
 from sqlalchemy import case, delete, func, or_, select, text
 from sqlalchemy.dialects import mysql as mysql_dialect
 from sqlalchemy.dialects import sqlite as sqlite_dialect
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from app.core.path_utils import (
     escape_like as _escape_like,
@@ -81,14 +82,7 @@ def _pick_pick_code(payload: dict[str, Any]) -> str | None:
 
 
 def _pick_content_hash(payload: dict[str, Any]) -> str | None:
-    val = str(
-        payload.get("content_hash")
-        or payload.get("sha1")
-        or payload.get("etag")
-        or payload.get("md5")
-        or payload.get("contentHash")
-        or ""
-    ).strip()
+    val = content_digest(payload)
     return val[:128] if val else None
 
 
@@ -325,7 +319,9 @@ def _parse_remote_datetime(value: Any) -> datetime | None:
     if value is None or value == "" or isinstance(value, bool):
         return None
     if isinstance(value, datetime):
-        return value
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone(timedelta(hours=8)))
+        return value.astimezone(timezone.utc)
     if isinstance(value, (int, float)):
         ts = float(value)
         if ts <= 0:
@@ -349,7 +345,7 @@ def _parse_remote_datetime(value: Any) -> datetime | None:
     normalized = text.replace("Z", "+00:00")
     for candidate in (normalized, normalized.replace(" ", "T", 1)):
         try:
-            return datetime.fromisoformat(candidate)
+            return _parse_remote_datetime(datetime.fromisoformat(candidate))
         except ValueError as exc:
             logger.debug("lsdir_cache parse iso datetime skipped candidate=%r: %s", candidate, exc)
             continue
@@ -360,11 +356,11 @@ def normalize_lsdir_items(parent_path: str, items: list[dict[str, Any]] | None) 
     normalized_parent = _normalize_parent_path(parent_path)
     result: list[dict[str, Any]] = []
     for raw in items or []:
-        if not isinstance(raw, dict):
+        if not isinstance(raw, dict) or raw.get("type_unknown"):
             continue
         fid = _pick_fid(raw)
         name = _pick_name(raw)
-        if not fid or not name:
+        if not fid or not name or "/" in name:
             continue
         is_dir = _bool_is_dir(raw)
         if is_dir and name in ("_cloudautostrm_play_tmp", ".cloudautostrm_play_tmp"):
@@ -380,6 +376,7 @@ def normalize_lsdir_items(parent_path: str, items: list[dict[str, Any]] | None) 
                 "children_count": _pick_children_count(raw),
                 "updated_at_remote": _parse_remote_datetime(
                     raw.get("updated_at") or raw.get("update_time") or raw.get("mtime") or raw.get("modified_at")
+                    or raw.get("server_mtime") or raw.get("last_modified")
                 ),
                 "full_path": _join_full_path(normalized_parent, name),
             }
@@ -394,13 +391,14 @@ def delete_drive_account_lsdir_cache_by_account(db: Session, account_id: int) ->
 
 
 def delete_drive_account_lsdir_cache_by_path(db: Session, *, account_id: int, full_path: str) -> int:
+    from .lsdir_engine.cache_versions import path_key
     path = _normalize_parent_path(full_path)
     if path == "/":
         return 0
     res = db.execute(
         delete(DriveAccountLsdirCache).where(
             DriveAccountLsdirCache.account_id == int(account_id),
-            DriveAccountLsdirCache.full_path == path,
+            DriveAccountLsdirCache.full_path == path_key(db, path),
         )
     )
     db.flush()
@@ -408,16 +406,16 @@ def delete_drive_account_lsdir_cache_by_path(db: Session, *, account_id: int, fu
 
 
 def delete_drive_account_lsdir_cache_subtree_by_path(db: Session, *, account_id: int, full_path: str) -> int:
+    from .lsdir_engine.cache_versions import descendants, path_key
     path = _normalize_parent_path(full_path)
     if path == "/":
         return 0
     # v2.50.0 (B-12): 转义 SQL LIKE 通配符（_ / % / \），严禁删 /影视/2024_Temp 时波及兄弟目录 /影视/2024-Temp
-    like_prefix = f"{_escape_like(path)}/%"
     res = db.execute(
         delete(DriveAccountLsdirCache).where(
             DriveAccountLsdirCache.account_id == int(account_id),
-            (DriveAccountLsdirCache.full_path == path)
-            | (DriveAccountLsdirCache.full_path.like(like_prefix, escape="\\")),
+            (DriveAccountLsdirCache.full_path == path_key(db, path))
+            | descendants(path),
         )
     )
     db.flush()
@@ -425,14 +423,14 @@ def delete_drive_account_lsdir_cache_subtree_by_path(db: Session, *, account_id:
 
 
 def _delete_drive_account_lsdir_cache_descendants_by_path(db: Session, *, account_id: int, full_path: str) -> int:
+    from .lsdir_engine.cache_versions import descendants
     path = _normalize_parent_path(full_path)
     if path == "/":
         return 0
-    like_prefix = f"{_escape_like(path)}/%"
     res = db.execute(
         delete(DriveAccountLsdirCache).where(
             DriveAccountLsdirCache.account_id == int(account_id),
-            DriveAccountLsdirCache.full_path.like(like_prefix, escape="\\"),
+            descendants(path),
         )
     )
     db.flush()
@@ -463,7 +461,7 @@ def _delete_drive_account_lsdir_cache_duplicates_by_fid(
         )
     for row in rows:
         target_path = fid_to_full_path.get(str(row.fid or ""))
-        current_path = str(row.full_path or "")
+        current_path = str(row.full_path_overflow or row.full_path or "")
         if not target_path or current_path == target_path:
             continue
         if bool(getattr(row, "is_dir", False)):
@@ -480,6 +478,23 @@ def _delete_drive_account_lsdir_cache_duplicates_by_fid(
             )
 
 
+def _set_relocated_path(
+    row: DriveAccountLsdirCache, new_full_path: str, new_parent_fid: str | None = None,
+) -> None:
+    from .lsdir_engine import cache_versions
+    if (row.full_path_overflow or row.full_path) != new_full_path:
+        row.source_epoch = (row.source_epoch or 0) + 1
+        row.scanned_at = _utcnow()
+    db = object_session(row)
+    fields = cache_versions.path_fields(new_full_path, mysql=db is not None and db.get_bind().dialect.name in ("mysql", "mariadb"))
+    row.full_path, row.full_path_overflow = fields["full_path"], fields["full_path_overflow"]
+    if row.drive_type in ("baidu", "openlist") or str(row.fid or "").startswith(("/", "olp:")):
+        row.fid = compact_lsdir_cache_fid(new_full_path, row.drive_type)
+        row.parent_fid = compact_lsdir_cache_fid(posixpath.dirname(new_full_path) or "/", row.drive_type)
+    elif new_parent_fid is not None and str(new_parent_fid).strip():
+        row.parent_fid = str(new_parent_fid).strip()
+
+
 def _migrate_renamed_directory_descendants(
     db: Session,
     *,
@@ -488,11 +503,11 @@ def _migrate_renamed_directory_descendants(
     new_full_path: str,
 ) -> int:
     """v2.46.1: 目录改名时批量迁移后代路径前缀，避免整棵 PB 子树被删除重建。"""
+    from .lsdir_engine import cache_versions
     old_norm = _normalize_parent_path(old_full_path)
     new_norm = _normalize_parent_path(new_full_path)
     if old_norm == "/" or new_norm == "/" or old_norm == new_norm:
         return 0
-    like_prefix = f"{_escape_like(old_norm)}/%"
     migrated = 0
     last_id = 0
     while True:
@@ -502,7 +517,7 @@ def _migrate_renamed_directory_descendants(
                 .where(
                     DriveAccountLsdirCache.account_id == int(account_id),
                     DriveAccountLsdirCache.id > last_id,
-                    DriveAccountLsdirCache.full_path.like(like_prefix, escape="\\"),
+                    cache_versions.descendants(old_norm),
                 )
                 .order_by(DriveAccountLsdirCache.id.asc())
                 .limit(500)
@@ -521,15 +536,15 @@ def _migrate_renamed_directory_descendants(
 
         candidate_new_paths: list[str] = []
         for r in batch:
-            rel_suf = _extract_rel_suffix(str(r.full_path or ""))
+            rel_suf = _extract_rel_suffix(str(r.full_path_overflow or r.full_path or ""))
             if rel_suf is not None:
                 candidate_new_paths.append(f"{new_norm}/{rel_suf}")
         existing_targets: set[str] = set()
         for start_idx in range(0, len(candidate_new_paths), 300):
             chunk = candidate_new_paths[start_idx : start_idx + 300]
-            conflict_stmt = select(DriveAccountLsdirCache.full_path).where(
+            conflict_stmt = select(cache_versions.real_path()).where(
                 DriveAccountLsdirCache.account_id == int(account_id),
-                DriveAccountLsdirCache.full_path.in_(chunk),
+                DriveAccountLsdirCache.full_path.in_([cache_versions.path_key(db, p) for p in chunk]),
             )
             if batch_ids:
                 # B-10: 排除本批待迁移行自身，防止 MySQL utf8mb4_0900_ai_ci 仅改大小写时命中自身并自删全部后代
@@ -538,7 +553,7 @@ def _migrate_renamed_directory_descendants(
                 p_str = str(p)
                 existing_targets.add(_ci_path_key(p_str) if ci_unique else p_str)
         for row in batch:
-            rel_suf = _extract_rel_suffix(str(row.full_path or ""))
+            rel_suf = _extract_rel_suffix(str(row.full_path_overflow or row.full_path or ""))
             if rel_suf is None:
                 continue
             target_path = f"{new_norm}/{rel_suf}"
@@ -546,7 +561,7 @@ def _migrate_renamed_directory_descendants(
             if target_key in existing_targets:
                 db.delete(row)
             else:
-                row.full_path = target_path
+                _set_relocated_path(row, target_path)
                 existing_targets.add(target_key)
                 migrated += 1
         db.flush()
@@ -563,6 +578,7 @@ def relocate_lsdir_cache_entry(
     is_dir: bool = False,
 ) -> int:
     """v2.56.0: 云端移动文件/目录成功后同步迁移本地 lsdir_cache（含后代子树与 MySQL CI 冲突安全处理）。"""
+    from .lsdir_engine import cache_versions
     old_norm = _normalize_parent_path(old_full_path)
     new_norm = _normalize_parent_path(new_full_path)
     if old_norm == "/" or new_norm == "/" or old_norm == new_norm:
@@ -571,7 +587,7 @@ def relocate_lsdir_cache_entry(
     row = db.execute(
         select(DriveAccountLsdirCache).where(
             DriveAccountLsdirCache.account_id == int(account_id),
-            DriveAccountLsdirCache.full_path == old_norm,
+            DriveAccountLsdirCache.full_path == cache_versions.path_key(db, old_norm),
         )
     ).scalar_one_or_none()
     if row is not None:
@@ -579,17 +595,15 @@ def relocate_lsdir_cache_entry(
         conflict = db.execute(
             select(DriveAccountLsdirCache).where(
                 DriveAccountLsdirCache.account_id == int(account_id),
-                DriveAccountLsdirCache.full_path == new_norm,
+                DriveAccountLsdirCache.full_path == cache_versions.path_key(db, new_norm),
                 DriveAccountLsdirCache.id != row.id,
             )
         ).scalar_one_or_none()
         if conflict is not None:
             db.delete(conflict)
             db.flush()
-        row.full_path = new_norm
+        _set_relocated_path(row, new_norm, new_parent_fid)
         row.name = posixpath.basename(new_norm)
-        if new_parent_fid is not None and str(new_parent_fid).strip():
-            row.parent_fid = str(new_parent_fid).strip()
         row.scanned_at = _utcnow()
         moved += 1
         db.flush()
@@ -606,7 +620,7 @@ def relocate_lsdir_cache_entry(
             db.execute(
                 delete(DriveAccountLsdirCache).where(
                     DriveAccountLsdirCache.account_id == int(account_id),
-                    DriveAccountLsdirCache.full_path.like(f"{_escape_like(new_norm)}/%", escape="\\"),
+                    cache_versions.descendants(new_norm),
                 )
             )
             db.flush()
@@ -720,6 +734,7 @@ def _delete_stale_lsdir_subtrees(
     stale_subtree_roots: set[str],
     use_binary_range: bool,
 ) -> None:
+    from .lsdir_engine.cache_versions import descendants
     if stale_ids:
         for start_idx in range(0, len(stale_ids), 500):
             chunk = stale_ids[start_idx : start_idx + 500]
@@ -755,7 +770,7 @@ def _delete_stale_lsdir_subtrees(
             db.execute(
                 delete(DriveAccountLsdirCache).where(
                     DriveAccountLsdirCache.account_id == int(account_id),
-                    DriveAccountLsdirCache.full_path.like(f"{_escape_like(norm_root)}/%", escape="\\"),
+                    descendants(norm_root),
                 )
             )
 
@@ -772,11 +787,13 @@ def _reclaim_stale_children_in_lsdir_cache(
     """v2.46.2: O(D log N) B-tree 跳扫差集回收，彻底根治 PB 级大库单目录全表扫描导致的 DB 锁卡死。
 
     - Phase 1: 通过 (account_id, parent_fid) 复合索引 O(K) 对比直系子项（SQLite/MySQL 均 <0.2ms）。
-    - Phase 2 (SQLite BINARY 排序): 在 (account_id, full_path) 唯一 B-tree 索引上做跳扫（LIMIT 1 步进），
+    - Phase 2 (SQLite BINARY 排序): 在 (account_id, full_path) 唯一 B-tree 索引上做跳扫（按窗口步进），
       遇有效子目录直接 `>= first_child + "0"` 一次跳过其下全部十万级后代，同时 100% 清理缺目录行的深层孤儿。
     - Phase 2 (MySQL 8.0): 常规稳态扫盘由 Phase 1 完成；仅当该 parent_fid 此前无缓存行（首扫/目录重建/历史孤儿）
       时按游标分页补扫差集。
     """
+    from .lsdir_engine import cache_versions
+    use_binary_range = db.get_bind().dialect.name == "sqlite"
     stale_ids: list[int] = []
     stale_exact_paths: set[str] = set()
     stale_subtree_roots: set[str] = set()
@@ -795,103 +812,55 @@ def _reclaim_stale_children_in_lsdir_cache(
             continue
         rp_key = _ci_path_key(rp) if ci_unique else rp
         if rp_key not in active_direct_lookup:
-            stale_ids.append(int(row_id))
+            if use_binary_range:
+                stale_exact_paths.add(rp)
+            else:
+                stale_ids.append(int(row_id))
             if bool(was_dir):
                 stale_subtree_roots.add(rp)
         elif bool(was_dir) and rp_key not in active_dir_lookup:
             stale_subtree_roots.add(rp)
 
-    bind = db.bind
-    dialect_name = str(getattr(getattr(bind, "dialect", None), "name", "") or "").lower()
-    use_binary_range = dialect_name == "sqlite"
-
     if use_binary_range:
-        # Phase 2 (SQLite): (account_id, full_path) B-tree 跳扫，单次索引寻址跳过整个有效子树
-        upper_bound = "0" if normalized_parent == "/" else f"{normalized_parent}0"
-        cursor = parent_prefix
-        inclusive = False
-        max_steps = 200_000
-        for _ in range(max_steps):
-            lower_cond = (
-                DriveAccountLsdirCache.full_path >= cursor
-                if inclusive
-                else DriveAccountLsdirCache.full_path > cursor
-            )
-            raw_found = db.execute(
-                select(DriveAccountLsdirCache.full_path)
-                .where(
-                    DriveAccountLsdirCache.account_id == int(account_id),
-                    lower_cond,
-                    DriveAccountLsdirCache.full_path < upper_bound,
-                )
-                .order_by(DriveAccountLsdirCache.full_path.asc())
-                .limit(1)
-            ).scalar_one_or_none()
-            if raw_found is None:
+        # A populated parent index cannot prove there are no orphans. Read bounded
+        # windows of direct siblings and jump past the last descendant's entire tree.
+        path = DriveAccountLsdirCache.full_path
+        upper = "0" if normalized_parent == "/" else f"{normalized_parent}0"
+        lower = path > parent_prefix
+        while True:
+            rows = db.execute(
+                select(path, DriveAccountLsdirCache.is_dir)
+                .where(DriveAccountLsdirCache.account_id == int(account_id), lower, path < upper)
+                .order_by(path).limit(512)
+            ).all()
+            if not rows:
                 break
-            raw_text = str(raw_found)
-            row_path = _normalize_parent_path(raw_text)
-            if row_path == normalized_parent:
-                cursor = raw_text
-                inclusive = False
-                continue
-            if normalized_parent == "/":
-                rel = row_path.lstrip("/")
-                first_seg = rel.split("/", 1)[0]
-                first_child_path = f"/{first_seg}" if first_seg else "/"
-            else:
-                if not row_path.startswith(parent_prefix):
-                    cursor = raw_text
-                    inclusive = False
+            for raw, was_dir in rows:
+                name, sep, _ = raw[len(parent_prefix):].partition("/")
+                child = parent_prefix + name
+                if not name or child in active_dir_paths or child in stale_subtree_roots:
                     continue
-                rel = row_path[len(parent_prefix):]
-                first_seg = rel.split("/", 1)[0]
-                first_child_path = f"{normalized_parent}/{first_seg}" if first_seg else normalized_parent
+                if child not in active_direct_paths and child not in stale_exact_paths:
+                    stale_exact_paths.add(child)
+                if sep or was_dir:
+                    stale_subtree_roots.add(child)
+            if len(rows) < 512:
+                break
+            # Advance over descendants only. A direct row may have siblings like
+            # "child-extra" before "child/", or be a file with stale children.
+            last = rows[-1].full_path
+            segment, sep, _ = last[len(parent_prefix):].partition("/")
+            lower = path >= parent_prefix + segment + "0" if sep and segment else path > last
 
-            if row_path == first_child_path:
-                if first_child_path not in active_direct_paths:
-                    stale_exact_paths.add(first_child_path)
-                    stale_subtree_roots.add(first_child_path)
-                elif first_child_path not in active_dir_paths:
-                    stale_subtree_roots.add(first_child_path)
-                cursor = raw_text
-                inclusive = False
-            else:
-                if first_child_path not in active_direct_paths:
-                    stale_exact_paths.add(first_child_path)
-                    stale_subtree_roots.add(first_child_path)
-                elif first_child_path not in active_dir_paths:
-                    stale_subtree_roots.add(first_child_path)
-                # 跳越 first_child_path/ 下全部后代：'/' (0x2F) < '0' (0x30)，严格单调前进
-                next_jump = f"{first_child_path}0"
-                if next_jump > raw_text:
-                    cursor = next_jump
-                    inclusive = True
-                else:
-                    cursor = raw_text
-                    inclusive = False
-
-        _delete_stale_lsdir_subtrees(
-            db,
-            account_id=int(account_id),
-            stale_ids=stale_ids,
-            stale_exact_paths=stale_exact_paths,
-            stale_subtree_roots=stale_subtree_roots,
-            use_binary_range=True,
-        )
-        return
-
-    # MySQL / 其他方言：先执行 Phase 1 删除；仅当该 parent_fid 尚无存量直系记录（首扫/目录重建）时补做一次孤儿回收
-    if not pre_parent_rows:
-        like_prefix = f"{_escape_like(normalized_parent)}/%" if normalized_parent != "/" else None
+    elif not pre_parent_rows:
         last_scan_id = 0
         while True:
-            stmt = select(DriveAccountLsdirCache.id, DriveAccountLsdirCache.full_path).where(
+            stmt = select(DriveAccountLsdirCache.id, cache_versions.real_path()).where(
                 DriveAccountLsdirCache.account_id == int(account_id),
                 DriveAccountLsdirCache.id > last_scan_id,
             )
-            if like_prefix is not None:
-                stmt = stmt.where(DriveAccountLsdirCache.full_path.like(like_prefix, escape="\\"))
+            if normalized_parent != "/":
+                stmt = stmt.where(cache_versions.descendants(normalized_parent))
             proj_batch = db.execute(stmt.order_by(DriveAccountLsdirCache.id.asc()).limit(2000)).all()
             if not proj_batch:
                 break
@@ -925,7 +894,7 @@ def _reclaim_stale_children_in_lsdir_cache(
         stale_ids=stale_ids,
         stale_exact_paths=stale_exact_paths,
         stale_subtree_roots=stale_subtree_roots,
-        use_binary_range=False,
+        use_binary_range=use_binary_range,
     )
 
 
@@ -934,7 +903,9 @@ def compact_lsdir_cache_fid(raw_fid: str | None, drive_type: str | None = None) 
     fid_str = str(raw_fid or "")
     if len(fid_str) <= 120:
         return fid_str
-    if str(drive_type or "").strip().lower() == "openlist" or fid_str.startswith("/"):
+    if fid_str[1:3] in (":/", ":\\"):
+        fid_str = fid_str.replace("\\", "/")
+    if str(drive_type or "").strip().lower() == "openlist" or fid_str.startswith("/") or fid_str[1:3] == ":/":
         norm = "/" + posixpath.normpath(fid_str).strip("/")
         return f"olp:{hashlib.sha1(norm.encode('utf-8')).hexdigest()}"
     return fid_str[:128]
@@ -949,9 +920,11 @@ def _bulk_upsert_lsdir_rows_sql(
     prune_missing: bool,
     normalized_items: list[dict[str, Any]],
     now: datetime,
+    seen_gen: int,
     batch_size: int = _UPSERT_BATCH_SIZE,
 ) -> bool:
     """v2.66.0 Phase-1: SQLite ON CONFLICT / MySQL ON DUPLICATE KEY UPDATE 按 1,000 行分批原生写。"""
+    from .lsdir_engine import cache_versions
     if not normalized_items:
         return True
     bind = getattr(db, "bind", None)
@@ -968,6 +941,7 @@ def _bulk_upsert_lsdir_rows_sql(
     table = DriveAccountLsdirCache.__table__
     eff_drive = str(drive_type or "").strip() or None
     force_parent_fid = bool(parent_fid_str or prune_missing)
+    epoch = cache_versions.generation(now)
     rows_payload: list[dict[str, Any]] = []
     for item in normalized_items:
         rows_payload.append(
@@ -978,7 +952,9 @@ def _bulk_upsert_lsdir_rows_sql(
                 "fid": str(item["fid"]),
                 "pick_code": str(item["pick_code"])[:128] if item.get("pick_code") else None,
                 "content_hash": str(item["content_hash"])[:128] if item.get("content_hash") else None,
-                "full_path": str(item["full_path"]),
+                **cache_versions.path_fields(item["full_path"], mysql=dialect_name != "sqlite"),
+                "source_epoch": epoch,
+                "seen_gen": seen_gen,
                 "name": str(item["name"]),
                 "is_dir": bool(item["is_dir"]),
                 "size": item["size"],
@@ -993,56 +969,26 @@ def _bulk_upsert_lsdir_rows_sql(
     eff_batch = max(100, min(2000, int(batch_size or _UPSERT_BATCH_SIZE)))
     for start in range(0, len(rows_payload), eff_batch):
         chunk = rows_payload[start : start + eff_batch]
-        if dialect_name == "sqlite":
-            stmt = sqlite_dialect.insert(table).values(chunk)
-            parent_expr = (
-                stmt.excluded.parent_fid
-                if force_parent_fid
-                else func.coalesce(table.c.parent_fid, stmt.excluded.parent_fid)
-            )
-            stmt = stmt.on_conflict_do_update(
-                index_elements=["account_id", "full_path"],
-                set_={
-                    "drive_type": stmt.excluded.drive_type,
-                    "parent_fid": parent_expr,
-                    "fid": stmt.excluded.fid,
-                    "pick_code": func.coalesce(stmt.excluded.pick_code, table.c.pick_code),
-                    "content_hash": func.coalesce(stmt.excluded.content_hash, table.c.content_hash),
-                    "name": stmt.excluded.name,
-                    "is_dir": stmt.excluded.is_dir,
-                    "size": stmt.excluded.size,
-                    "updated_at_remote": stmt.excluded.updated_at_remote,
-                    "children_count": stmt.excluded.children_count,
-                    "scanned_at": stmt.excluded.scanned_at,
-                    "updated_at": stmt.excluded.updated_at,
-                },
-            )
-            db.execute(stmt)
-        else:
-            stmt = mysql_dialect.insert(table).values(chunk)
-            parent_expr = (
-                stmt.inserted.parent_fid
-                if force_parent_fid
-                else func.coalesce(table.c.parent_fid, stmt.inserted.parent_fid)
-            )
-            stmt = stmt.on_duplicate_key_update(
-                drive_type=stmt.inserted.drive_type,
-                parent_fid=parent_expr,
-                fid=stmt.inserted.fid,
-                pick_code=func.coalesce(stmt.inserted.pick_code, table.c.pick_code),
-                content_hash=func.coalesce(stmt.inserted.content_hash, table.c.content_hash),
-                full_path=stmt.inserted.full_path,
-                name=stmt.inserted.name,
-                is_dir=stmt.inserted.is_dir,
-                size=stmt.inserted.size,
-                updated_at_remote=stmt.inserted.updated_at_remote,
-                children_count=stmt.inserted.children_count,
-                scanned_at=stmt.inserted.scanned_at,
-                updated_at=stmt.inserted.updated_at,
-            )
-            db.execute(stmt)
+        db.execute(_lsdir_upsert_statement(table, chunk, force_parent_fid, mysql=dialect_name != "sqlite"))
     db.flush()
     return True
+
+
+def _lsdir_upsert_statement(table, chunk, force_parent, *, mysql):
+    from .lsdir_engine import cache_versions
+    stmt = (mysql_dialect if mysql else sqlite_dialect).insert(table).values(chunk)
+    new = stmt.inserted if mysql else stmt.excluded
+    updates = cache_versions.conflict_updates(table.c, new, force_parent=force_parent, mysql=mysql)
+    same_fid = table.c.fid == new.fid
+    if mysql:
+        same_fid &= func.hex(table.c.fid) == func.hex(new.fid)
+    for key in ("pick_code", "content_hash"):
+        updates[key] = case((same_fid, updates[key]), else_=new[key])
+    if mysql:
+        # Evaluate source_epoch first and both metadata comparisons before replacing fid.
+        updates["fid"] = updates.pop("fid")
+        return stmt.on_duplicate_key_update(list(updates.items()))
+    return stmt.on_conflict_do_update(index_elements=["account_id", "full_path"], set_=updates)
 
 
 def _detect_renamed_dirs_for_batch(
@@ -1053,6 +999,7 @@ def _detect_renamed_dirs_for_batch(
     ci_unique: bool,
 ) -> dict[str, str]:
     """在批量 SQL Upsert 前精准识别已存同 fid 目录的改名/移动映射，保留子树无损迁移能力。"""
+    from .lsdir_engine import cache_versions
     dir_fids = [str(it["fid"]) for it in normalized_items if bool(it.get("is_dir")) and str(it.get("fid") or "").strip()]
     if not dir_fids:
         return {}
@@ -1061,7 +1008,7 @@ def _detect_renamed_dirs_for_batch(
     for start in range(0, len(dir_fids), 300):
         chunk = dir_fids[start : start + 300]
         rows = db.execute(
-            select(DriveAccountLsdirCache.fid, DriveAccountLsdirCache.full_path, DriveAccountLsdirCache.is_dir).where(
+            select(DriveAccountLsdirCache.fid, cache_versions.real_path(), DriveAccountLsdirCache.is_dir).where(
                 DriveAccountLsdirCache.account_id == int(account_id),
                 DriveAccountLsdirCache.fid.in_(chunk),
                 DriveAccountLsdirCache.is_dir.is_(True),
@@ -1073,11 +1020,11 @@ def _detect_renamed_dirs_for_batch(
             if nf and of and of != nf:
                 renamed_pairs[of] = nf
     if ci_unique:
-        dir_paths = [str(it["full_path"]) for it in normalized_items if bool(it.get("is_dir"))]
+        dir_paths = [cache_versions.path_key(db, it["full_path"]) for it in normalized_items if bool(it.get("is_dir"))]
         for start in range(0, len(dir_paths), 300):
             chunk = dir_paths[start : start + 300]
             rows = db.execute(
-                select(DriveAccountLsdirCache.fid, DriveAccountLsdirCache.full_path).where(
+                select(DriveAccountLsdirCache.fid, cache_versions.real_path()).where(
                     DriveAccountLsdirCache.account_id == int(account_id),
                     DriveAccountLsdirCache.full_path.in_(chunk),
                     DriveAccountLsdirCache.is_dir.is_(True),
@@ -1091,6 +1038,14 @@ def _detect_renamed_dirs_for_batch(
     return renamed_pairs
 
 
+def _set_lsdir_identity(row, item):
+    fid = str(item["fid"])
+    for key in ("pick_code", "content_hash"):
+        if fid != row.fid or item.get(key):
+            setattr(row, key, str(item[key])[:128] if item.get(key) else None)
+    row.fid = fid
+
+
 def upsert_drive_account_lsdir_items(
     db: Session,
     *,
@@ -1100,9 +1055,14 @@ def upsert_drive_account_lsdir_items(
     parent_path: str,
     items: list[dict[str, Any]] | None,
     scanned_at: datetime | None = None,
-    prune_missing: bool = True,
+    seen_gen: int | None = None,
+    prune_missing: bool = False,
+    max_items: int = 0,
 ) -> list[dict[str, Any]]:
+    from .lsdir_engine import cache_versions
+    prune_missing = bool(prune_missing and not max_items and isinstance(items, list))
     now = scanned_at or _utcnow()
+    seen_gen = seen_gen if seen_gen is not None else cache_versions.generation(now)
     ci_unique = _is_ci_unique_dialect(db)
     # GAP-07: 按 (account_id, canonical_path_key) 确定性批内去重，彻底消灭同目录双 FID 碰撞与顺序不确定性
     normalized_items, _dup_skipped = deduplicate_lsdir_batch_items(
@@ -1110,6 +1070,10 @@ def upsert_drive_account_lsdir_items(
         ci_unique=ci_unique,
         account_id=int(account_id),
     )
+    if prune_missing:
+        from .lsdir_engine.cliff_guard import has_valid_listing_item_keys
+        from .lsdir_engine.completeness import valid_normalization
+        prune_missing = not _dup_skipped and valid_normalization(items, normalized_items, has_valid_listing_item_keys)
     # INV-58：路径型深层 fid（OpenList）超 120 字符折叠为 olp: 摘要，防 MySQL VARCHAR(128) DataError
     for _it in normalized_items:
         _it["fid"] = compact_lsdir_cache_fid(_it.get("fid"), drive_type)
@@ -1118,24 +1082,9 @@ def upsert_drive_account_lsdir_items(
     current_paths_by_fid = {str(item["fid"]): str(item["full_path"]) for item in normalized_items if str(item.get("fid") or "").strip()}
     parent_fid_str = str(parent_fid or "")
 
-    # v2.46.2: 写前经 (account_id, parent_fid) 复合索引捕获既有直系子项快照，供 O(K) 差集回收
-    pre_parent_rows: list[tuple[int, str, bool]] = (
-        [
-            (int(rid), str(fp), bool(is_d))
-            for rid, fp, is_d in db.execute(
-                select(
-                    DriveAccountLsdirCache.id,
-                    DriveAccountLsdirCache.full_path,
-                    DriveAccountLsdirCache.is_dir,
-                ).where(
-                    DriveAccountLsdirCache.account_id == int(account_id),
-                    DriveAccountLsdirCache.parent_fid == parent_fid_str,
-                )
-            ).all()
-        ]
-        if (prune_missing and parent_fid_str.strip())
-        else []
-    )
+    # 仅完整扫描显式开启差集。SQLite 路径补查须在写前获取旧类型，包括错父和无父行。
+    from ._parts_b7_fix3.cache import snapshot_children
+    pre_parent_rows = snapshot_children(db, int(account_id), parent_fid_str, _normalize_parent_path(parent_path)) if prune_missing else []
 
     renamed_directory_pairs = _detect_renamed_dirs_for_batch(
         db,
@@ -1151,38 +1100,21 @@ def upsert_drive_account_lsdir_items(
         parent_fid_str=parent_fid_str,
         prune_missing=prune_missing,
         normalized_items=normalized_items,
-        now=now,
+        now=now, seen_gen=seen_gen,
     )
     if not used_bulk_sql and normalized_items:
-        current_fids = [str(item["fid"]) for item in normalized_items if str(item.get("fid") or "").strip()]
         existing_candidates = _list_drive_account_lsdir_rows_for_upsert(
-            db,
-            account_id=int(account_id),
-            full_paths=current_paths,
-            fids=current_fids,
-        )
+            db, account_id=int(account_id), full_paths=current_paths, fids=list(current_paths_by_fid))
         existing_map = {str(row.full_path): row for row in existing_candidates}
         for item in normalized_items:
-            item_path = str(item["full_path"])
-            row = existing_map.get(item_path)
+            row = existing_map.get(str(item["full_path"]))
             if row is None:
-                row = DriveAccountLsdirCache(
-                    account_id=int(account_id),
-                    full_path=item_path,
-                    fid=item["fid"],
-                    name=item["name"],
-                )
+                row = DriveAccountLsdirCache(account_id=int(account_id))
                 db.add(row)
-                existing_map[item_path] = row
-            row.account_id = int(account_id)
             row.drive_type = str(drive_type or "").strip() or None
             if parent_fid_str or prune_missing or not getattr(row, "parent_fid", None):
                 row.parent_fid = parent_fid_str
-            row.fid = str(item["fid"])
-            if item.get("pick_code"):
-                row.pick_code = str(item["pick_code"])[:128]
-            if item.get("content_hash"):
-                row.content_hash = str(item["content_hash"])[:128]
+            _set_lsdir_identity(row, item)
             row.full_path = str(item["full_path"])
             row.name = str(item["name"])
             row.is_dir = bool(item["is_dir"])
@@ -1190,6 +1122,7 @@ def upsert_drive_account_lsdir_items(
             row.updated_at_remote = item["updated_at_remote"]
             row.children_count = item["children_count"]
             row.scanned_at = now
+            cache_versions.stamp_orm(row, seen_gen)
         db.flush()
 
     for old_full_path, new_full_path in sorted(renamed_directory_pairs.items()):

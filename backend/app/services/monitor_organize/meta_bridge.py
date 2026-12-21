@@ -164,10 +164,12 @@ def _in_testing_env() -> bool:
 def _is_tmdb_configured(db: Any) -> bool:
     try:
         from sqlalchemy import select
+        from app.db.session import worker_read_session
         from app.models.tmdb_setting import TMDBSetting
         from app.services.tmdb_settings import get_tmdb_runtime_config
 
-        row = db.scalars(select(TMDBSetting).limit(1)).first()
+        with worker_read_session(db) as reader:
+            row = reader.scalars(select(TMDBSetting).limit(1)).first()
         if row is None:
             return False
         cfg = get_tmdb_runtime_config(row)
@@ -309,6 +311,7 @@ def _apply_candidates_via_tmdb(
         if cand_title.strip().lower() == orig_title_low and cand_year == getattr(parse, "year", None):
             continue
         probe_res = copy.deepcopy(result)
+        probe_res.verified_detail, probe_res.season_years = False, ()
         probe_parse = copy.copy(parse)
         probe_parse.title = cand_title
         probe_res.title = cand_title
@@ -338,7 +341,8 @@ def _apply_candidates_via_tmdb(
     if best_probe is None:
         return False
 
-    for attr in ("stage", "media_type", "tmdb_id", "title", "year", "confidence", "tmdb_score", "details", "candidates", "needs_confirm"):
+    for attr in ("stage", "media_type", "tmdb_id", "title", "year", "confidence", "tmdb_score", "details",
+                 "candidates", "needs_confirm", "verified_detail", "season_years"):
         if hasattr(best_probe, attr):
             setattr(result, attr, getattr(best_probe, attr))
     note = f"外部元数据桥接({source_label}:{best_cand})→TMDB 实证"
@@ -377,6 +381,8 @@ def bridge_low_confidence_with_external_meta(
         if db is None or not _is_tmdb_configured(db):
             return False
 
+    from app.services.monitor_organize.identify import check_identify_budget
+    check_identify_budget(db)
     adopted = False
     bgm_cands = _query_bangumi(query, http_client=http_client)
     if bgm_cands:
@@ -387,6 +393,7 @@ def bridge_low_confidence_with_external_meta(
     if getattr(result, "stage", "") == "tmdb" and getattr(result, "tmdb_id", None) and float(getattr(result, "tmdb_score", None) or 0.0) >= _MIN_HIGH_SCORE:
         return adopted
 
+    check_identify_budget(db)
     db_cands = _query_douban(query, http_client=http_client)
     if db_cands:
         if _apply_candidates_via_tmdb(

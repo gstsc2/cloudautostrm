@@ -287,6 +287,10 @@ describe('v3.0.0 STRM pre-sync guard & StrmControlCard polish', () => {
       '@/hooks/queries/extensions': {
         useDriveAccountsQuery: () => ({ data: ref([]) }),
       },
+      '@tanstack/vue-query': { useQuery: () => ({ data: ref(undefined) }) },
+      '@/api/systemSettings': { fetchRuntimeMemoryProfile: vi.fn() },
+      '@/stores/auth': { useAuthStore: () => ({ permissions: [] }) },
+      '@/constants/permissions': { TASK_READ: 'task:read' },
       './strmStrategyMeta': realStrategyMeta,
       './strmSyncGuard': realStrmSyncGuard,
       './useDl302State': {
@@ -366,7 +370,7 @@ describe('v3.0.0 OrganizeRecordsPage direct confirm button', () => {
     expect(pageSrc).toContain('data-testid="record-mobile-direct-confirm-btn"')
     expect(pageSrc).toContain('去校对确认')
     expect(pageSrc).toContain('@close="closeConfirmDrawer"')
-    expect(pageSrc).toContain('@changed="loadRecords"')
+    expect(pageSrc).toContain('@changed="loadRecords()"')
     // Button placed before 整部重整 on work card
     expect(pageSrc.indexOf('work-direct-confirm-btn')).toBeLessThan(pageSrc.indexOf('整部重整'))
   })
@@ -386,17 +390,18 @@ describe('v3.0.0 OrganizeTasksSection unified conflict & wash dropdown', () => {
 })
 
 describe('v3.0.0 DocsPage multi-account × CAS priority & stale-copy cleanup', () => {
-  it('documents 3-level nested playback priority and strips internal v3.1+ tags and removed CAS dir row', () => {
+  it('documents optional cross-drive playback before the three fallback levels and strips stale copy', () => {
     const src = fs.readFileSync(
       path.resolve(__dirname, '../pages/DocsPage.vue'),
       'utf8',
     )
-    expect(src).toContain('3 级嵌套播放优先级')
+    expect(src).toContain('同时启用「同盘主/子号分流」与「跨盘分流 / CAS 灾备」时的播放优先级')
+    expect(src).toContain('第 0 层 · 主动跨盘分流')
     expect(src).toContain('第 1 层')
     expect(src).toContain('第 2 层')
     expect(src).toContain('第 3 层')
     expect(src).toContain('防穿透保护')
-    expect(src).toContain('（同步至 v3.2.0）')
+    expect(src).toMatch(/（同步至 v3\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?）/)
     expect(src).not.toContain('包含 CAS 文件目录')
     expect(src).not.toContain('（v3.1.0）')
     expect(src).not.toContain('（同步至 v3.2.2）')

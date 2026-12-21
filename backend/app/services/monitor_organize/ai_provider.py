@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+from app.services import pro_engine_bridge as _pro
+
 from dataclasses import dataclass
 from datetime import datetime
 import json
@@ -21,12 +23,23 @@ import re
 import threading
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 from sqlalchemy.orm import Session
 
-from app.core.net_safety import is_same_origin, validate_outbound_url
+from app.core.net_safety import (
+    humanize_adapter_error,
+    is_same_origin,
+    mask_secrets,
+    safe_read_bounded_response,
+    scrub_sensitive_text,
+    validate_outbound_url,
+)
+from app.core.outbound import build_proxies
 from app.core.settings import settings
+from app.db.session import worker_read_session
+from app.services.outbound_probe_coordinator import outbound_probe_coordinator
 from app.services.system_config_store import read_config_raw, write_config_raw
 
 logger = logging.getLogger(__name__)
@@ -45,8 +58,11 @@ DEFAULT_MAX_TOKENS = 400
 
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.S)
 
-# v2.39.11: 单次整理运行级 AI 熔断器（连续失败 >= 3 次即在本轮跳过后续 AI 调用，不影响规则/TMDB 正常入库）
+# v3.5.0 (F-07): AI 熔断器统一接入 OutboundProbeCoordinator（带 120s 自动冷却 TTL，在诊断与健康探针可见）
+_AI_PROBE_SOURCE_KEY = "ai_provider"
 _AI_CIRCUIT_THRESHOLD = 3
+_AI_CIRCUIT_COOLDOWN_SECONDS = 120.0
+_AI_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 _AI_CIRCUIT_LOCK = threading.Lock()
 _AI_CONSECUTIVE_FAILURES = 0
 _AI_CIRCUIT_OPEN = False
@@ -111,34 +127,50 @@ _VISION_REFUSAL_TEXT_MARKERS = (
 
 
 def reset_ai_circuit_breaker() -> None:
-    """每轮整理任务开始时重置 AI 熔断计数。"""
+    """重置 AI 熔断状态（保存新 AI 配置或连通测试成功时调用）。"""
     global _AI_CONSECUTIVE_FAILURES, _AI_CIRCUIT_OPEN
     with _AI_CIRCUIT_LOCK:
         _AI_CONSECUTIVE_FAILURES = 0
         _AI_CIRCUIT_OPEN = False
+    outbound_probe_coordinator.reset_source(_AI_PROBE_SOURCE_KEY)
 
 
 def is_ai_circuit_open() -> bool:
+    is_open, _rem, _reason = outbound_probe_coordinator.is_open(_AI_PROBE_SOURCE_KEY)
     with _AI_CIRCUIT_LOCK:
-        return _AI_CIRCUIT_OPEN
+        global _AI_CIRCUIT_OPEN
+        _AI_CIRCUIT_OPEN = bool(is_open)
+    return bool(is_open)
 
 
-def _record_ai_result(ok: bool) -> None:
+def _record_ai_result(ok: bool, *, status_code: int | None = None, error: str = "") -> None:
     global _AI_CONSECUTIVE_FAILURES, _AI_CIRCUIT_OPEN
-    opened_now = False
-    fail_cnt = 0
-    with _AI_CIRCUIT_LOCK:
-        if ok:
+    if ok:
+        outbound_probe_coordinator.record_success(_AI_PROBE_SOURCE_KEY)
+        with _AI_CIRCUIT_LOCK:
             _AI_CONSECUTIVE_FAILURES = 0
             _AI_CIRCUIT_OPEN = False
-            return
-        _AI_CONSECUTIVE_FAILURES += 1
-        fail_cnt = _AI_CONSECUTIVE_FAILURES
-        if _AI_CONSECUTIVE_FAILURES >= _AI_CIRCUIT_THRESHOLD and not _AI_CIRCUIT_OPEN:
-            _AI_CIRCUIT_OPEN = True
-            opened_now = True
-    if opened_now:
-        logger.warning("AI 兜底连续失败 %d 次，已触发本轮熔断（规则与 TMDB 识别继续不受影响）", fail_cnt)
+        return
+    # 400/401/403/404/422 属于参数/审核/鉴权/模型配置问题，免计网络熔断，也不洗白已有失败计数
+    if status_code is not None and int(status_code) in (400, 401, 403, 404, 422):
+        return
+    was_open, _rem, _reason = outbound_probe_coordinator.is_open(_AI_PROBE_SOURCE_KEY)
+    safe_err = scrub_sensitive_text(mask_secrets(str(error or "")), max_len=240)
+    outbound_probe_coordinator.record_failure(
+        _AI_PROBE_SOURCE_KEY,
+        error=safe_err or "AI 接口调用失败",
+        status_code=int(status_code) if status_code else None,
+        cooldown_seconds=_AI_CIRCUIT_COOLDOWN_SECONDS,
+        failure_threshold=_AI_CIRCUIT_THRESHOLD,
+    )
+    now_open, _rem2, _reason2 = outbound_probe_coordinator.is_open(_AI_PROBE_SOURCE_KEY)
+    st = outbound_probe_coordinator.get_source_status(_AI_PROBE_SOURCE_KEY)
+    fail_cnt = int(st.get("consecutive_failures") or 0)
+    with _AI_CIRCUIT_LOCK:
+        _AI_CONSECUTIVE_FAILURES = fail_cnt
+        _AI_CIRCUIT_OPEN = bool(now_open)
+    if now_open and not was_open:
+        logger.warning("AI 兜底连续失败 %d 次，已触发熔断冷却（%.0f 秒，规则与 TMDB 识别继续不受影响）", fail_cnt, _AI_CIRCUIT_COOLDOWN_SECONDS)
 
 
 def is_known_text_only_model(model: str | None) -> bool:
@@ -166,7 +198,7 @@ def probe_vision_capability(config: AIConfig) -> tuple[str, str]:
     if not target_model or not config.api_key:
         return "unknown", ""
     try:
-        base_url = validate_base_url(config.base_url)
+        base_url = _validate_ai_url(config.base_url)
     except ValueError as exc:
         logger.debug("vision probe skipped invalid base_url: %s", exc)
         return "unknown", ""
@@ -242,13 +274,41 @@ def _apply_opencode_headers(
     headers.setdefault("User-Agent", "opencode/1.20.0")
 
 
-def validate_base_url(raw: str | None) -> str:
+_UNSET_PROXIES: Any = object()
+
+def _proxy_resolves_dns_remotely(url: str, proxies: dict[str, str] | None) -> bool:
+    selected = requests.utils.select_proxy(url, proxies or {})
+    return (urlparse(str(selected or "").strip()).scheme or "").lower() in ("http", "https", "socks5h", "socks4a")
+
+def _resolve_ai_proxies(target_url: str | None, *, db: Session | None = None) -> dict[str, str] | None:
+    if not target_url:
+        return None
+    if db is not None:
+        try:
+            return build_proxies("ai", target_url=target_url, db=db)
+        except TypeError as exc:
+            if "db" not in str(exc) and "keyword" not in str(exc):
+                raise
+    return build_proxies("ai", target_url=target_url)
+
+def validate_base_url(raw: str | None, *, proxies: dict[str, str] | None = _UNSET_PROXIES, resolve_dns: bool | None = None) -> str:
     """校验并规范化 base_url：必须为合法 http(s):// 地址，并阻断云元数据/回环/高危管理端口。"""
     url = normalize_base_url(raw)
     if not url or not (url.startswith("http://") or url.startswith("https://")):
         raise ValueError("接口地址（base_url）必须以 http:// 或 https:// 开头")
-    validate_outbound_url(url)
+    eff_proxies = _resolve_ai_proxies(url) if proxies is _UNSET_PROXIES else proxies
+    eff_resolve = bool(resolve_dns) if resolve_dns is not None else (False if _proxy_resolves_dns_remotely(url, eff_proxies) else None)
+    validate_outbound_url(url, resolve_dns=eff_resolve)
     return url
+
+def _validate_ai_url(raw: str | None, *, db: Session | None = None) -> str:
+    proxies = _resolve_ai_proxies(normalize_base_url(raw), db=db)
+    try:
+        return validate_base_url(raw, proxies=proxies)
+    except TypeError as exc:
+        if "proxies" not in str(exc) and "keyword" not in str(exc):
+            raise
+        return validate_base_url(raw)
 
 
 def mask_api_key(api_key: str | None) -> str:
@@ -444,7 +504,8 @@ def load_ai_config(db: Session | None = None) -> AIConfig:
     if db is None:
         return env_cfg
 
-    raw = _read_db_raw(db)
+    with worker_read_session(db) as reader:
+        raw = _read_db_raw(reader)
     if not raw:
         return env_cfg
 
@@ -521,7 +582,7 @@ def save_ai_config(db: Session, payload: dict[str, Any], *, updated_by: str | No
     old_base_url = str(raw.get("base_url") or "").strip()
     old_api_key = str(raw.get("api_key") or "").strip()
     if "base_url" in payload and payload["base_url"] is not None:
-        new_base_url = validate_base_url(str(payload["base_url"]))
+        new_base_url = _validate_ai_url(str(payload["base_url"]), db=db)
         if new_base_url and old_base_url and old_api_key and not is_same_origin(new_base_url, old_base_url):
             if not payload.get("clear_api_key"):
                 raw_in_key = str(payload.get("api_key") or "").strip() if "api_key" in payload else ""
@@ -563,6 +624,7 @@ def save_ai_config(db: Session, payload: dict[str, Any], *, updated_by: str | No
         raw["updated_by"] = str(updated_by).strip()
 
     write_config_raw(db, MONITOR_AI_CONFIG_KEY, raw)
+    reset_ai_circuit_breaker()
     return load_ai_config(db)
 
 
@@ -585,10 +647,31 @@ def _extract_json(text: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def extract_openai_error_detail(response: requests.Response) -> str:
-    """安全提取 OpenAI 兼容网关报错明细（仅取结构化 error.message/code/param，避免回显任意 HTML 响应体）。"""
-    from app.core.net_safety import mask_secrets
+def _read_bounded_ai_response(resp: Any, *, max_bytes: int = _AI_MAX_RESPONSE_BYTES) -> None:
+    """有界读取 AI HTTP 响应流并回填至 requests.Response，超限即中止防 OOM。"""
+    try:
+        raw_bytes = safe_read_bounded_response(resp, max_bytes=max_bytes)
+        if isinstance(resp, requests.Response):
+            resp._content = raw_bytes
+            resp._content_consumed = True
+    finally:
+        if isinstance(resp, requests.Response):
+            try:
+                resp.close()
+            except Exception as exc:
+                logger.debug("ai_provider close response warning: %s", exc)
 
+
+def _scrub_ai_text(text: Any, *, api_key: str = "", max_len: int = 240) -> str:
+    raw = str(text or "")
+    key = str(api_key or "").strip()
+    if key and len(key) >= 6 and key in raw:
+        raw = raw.replace(key, "***")
+    return scrub_sensitive_text(mask_secrets(raw), max_len=max_len).strip()
+
+
+def extract_openai_error_detail(response: requests.Response, *, api_key: str = "") -> str:
+    """安全提取 OpenAI 兼容网关报错明细（仅取结构化 error.message/code/param，全量脱敏密钥与内网 IP）。"""
     raw_text = str(getattr(response, "text", "") or "").strip()
     detail = ""
     body = None
@@ -616,12 +699,13 @@ def extract_openai_error_detail(response: requests.Response) -> str:
                     break
     elif raw_text and not raw_text.lstrip().startswith("<"):
         detail = re.sub(r"\s+", " ", raw_text)[:180]
-    detail = mask_secrets(detail).strip()
+    detail = _scrub_ai_text(detail, api_key=api_key, max_len=240)
     return (detail[:220] + "...") if len(detail) > 220 else detail
 
 
 def _format_ai_http_error(status_code: int, detail: str = "") -> str:
-    low = str(detail or "").lower()
+    safe_detail = _scrub_ai_text(detail, max_len=220)
+    low = safe_detail.lower()
     if status_code == 402 or "insufficient balance" in low or "insufficient_balance" in low or "quota" in low and status_code == 429:
         return "API 账户余额不足或额度已用尽（HTTP 402/429），请前往服务商控制台充值后重试"
     if status_code == 401:
@@ -630,7 +714,7 @@ def _format_ai_http_error(status_code: int, detail: str = "") -> str:
         return "API Key 无当前模型访问权限或被接口拦截（HTTP 403）"
     if status_code == 429:
         return "AI 接口请求过于频繁（HTTP 429），请稍后再试"
-    return f"网关返回 HTTP {status_code}：{detail}" if detail else f"网关返回 HTTP {status_code}（请检查 API Key、模型名与接口权限）"
+    return f"网关返回 HTTP {status_code}：{safe_detail}" if safe_detail else f"网关返回 HTTP {status_code}（请检查 API Key、模型名与接口权限）"
 
 
 def _needs_responses_endpoint(status_code: int, err_lower: str, base_url: str) -> bool:
@@ -1035,6 +1119,45 @@ def _normalize_anthropic_body(body: dict[str, Any], *, fallback_model: str) -> d
     }
 
 
+def _http_request_ai_bounded(
+    http_fn: Any,
+    target_url: str,
+    *,
+    headers: dict[str, str],
+    timeout: float,
+    json_body: dict[str, Any] | None = None,
+) -> Any:
+    """统一 AI 出网请求：注入 build_proxies('ai') + stream=True 有界防 OOM + 严禁 TypeError 回退丢弃 allow_redirects=False。"""
+    req_kw: dict[str, Any] = {
+        "headers": headers,
+        "timeout": timeout,
+        "allow_redirects": False,
+        "stream": True,
+        "proxies": build_proxies("ai", target_url=target_url),
+    }
+    if json_body is not None:
+        req_kw["json"] = json_body
+    try:
+        resp = http_fn(target_url, **req_kw)
+    except TypeError as exc:
+        err_s = str(exc)
+        if "allow_redirects" in err_s or ("proxies" not in err_s and "stream" not in err_s):
+            raise
+        req_kw.pop("proxies", None)
+        req_kw.pop("stream", None)
+        resp = http_fn(target_url, **req_kw)
+    _read_bounded_ai_response(resp, max_bytes=_AI_MAX_RESPONSE_BYTES)
+    return resp
+
+
+def _format_ai_post_exc(endpoint_label: str, exc: Exception, *, api_key: str) -> str:
+    if isinstance(exc, ValueError):
+        logger.warning("AI %s 响应异常：%s", endpoint_label, _scrub_ai_text(exc, api_key=api_key))
+        return "请求失败：AI 接口响应体超过安全上限，已中止读取"
+    logger.warning("AI %s 请求失败：%s", endpoint_label, _scrub_ai_text(humanize_adapter_error(exc), api_key=api_key))
+    return "请求失败：无法连接目标接口（请检查地址、网络或超时设置）"
+
+
 def post_openai_compatible(
     *,
     base_url: str,
@@ -1068,7 +1191,7 @@ def post_openai_compatible(
         "adapted": [],
     }
     try:
-        safe_base = validate_base_url(base_url)
+        safe_base = _validate_ai_url(base_url)
     except ValueError as exc:
         return None, str(exc), meta
 
@@ -1082,12 +1205,7 @@ def post_openai_compatible(
 
     def _do_post(target_url: str, body_json: dict[str, Any], *, extra_headers: dict[str, str] | None = None):
         req_headers = {**headers, **(extra_headers or {})} if extra_headers else headers
-        try:
-            return http_post(target_url, headers=req_headers, json=body_json, timeout=timeout, allow_redirects=False)
-        except TypeError as exc:
-            if "allow_redirects" in str(exc):
-                return http_post(target_url, headers=req_headers, json=body_json, timeout=timeout)
-            raise
+        return _http_request_ai_bounded(http_post, target_url, headers=req_headers, timeout=timeout, json_body=body_json)
 
     def _call_anthropic_messages(
         *,
@@ -1110,8 +1228,7 @@ def post_openai_compatible(
             try:
                 r = _do_post(msg_url, a_payload, extra_headers=extra_h)
             except Exception as exc:
-                logger.warning("AI /messages 请求失败：%s", exc)
-                return None, "请求失败：无法连接目标接口（请检查地址、网络或超时设置）"
+                return None, _format_ai_post_exc("/messages", exc, api_key=api_key)
             meta["status_code"] = r.status_code
             if 300 <= r.status_code < 400:
                 return None, f"目标接口返回重定向 HTTP {r.status_code}（安全策略已禁止自动跳转）"
@@ -1126,7 +1243,7 @@ def post_openai_compatible(
                 meta["api_mode"] = "anthropic_messages"
                 return _normalize_anthropic_body(raw_body, fallback_model=model), ""
 
-            detail = extract_openai_error_detail(r)
+            detail = extract_openai_error_detail(r, api_key=api_key)
             meta["error_detail"] = detail
             err_low = (detail or r.text or "").lower()
             retried = False
@@ -1173,8 +1290,7 @@ def post_openai_compatible(
             try:
                 r = _do_post(resp_url, r_payload)
             except Exception as exc:
-                logger.warning("AI /responses 请求失败：%s", exc)
-                return None, "请求失败：无法连接目标接口（请检查地址、网络或超时设置）"
+                return None, _format_ai_post_exc("/responses", exc, api_key=api_key)
             meta["status_code"] = r.status_code
             if 300 <= r.status_code < 400:
                 return None, f"目标接口返回重定向 HTTP {r.status_code}（安全策略已禁止自动跳转）"
@@ -1189,7 +1305,7 @@ def post_openai_compatible(
                 meta["api_mode"] = "responses"
                 return _normalize_responses_body(raw_body, fallback_model=model), ""
 
-            detail = extract_openai_error_detail(r)
+            detail = extract_openai_error_detail(r, api_key=api_key)
             meta["error_detail"] = detail
             err_low = (detail or r.text or "").lower()
             retried = False
@@ -1241,8 +1357,7 @@ def post_openai_compatible(
         try:
             response = _do_post(url, payload)
         except Exception as exc:
-            logger.warning("AI chat/completions 请求失败：%s", exc)
-            return None, "请求失败：无法连接目标接口（请检查地址、网络或超时设置）", meta
+            return None, _format_ai_post_exc("chat/completions", exc, api_key=api_key), meta
 
         meta["status_code"] = response.status_code
         if 300 <= response.status_code < 400:
@@ -1258,7 +1373,7 @@ def post_openai_compatible(
                 return None, "目标响应不是合法的 OpenAI Chat Completions JSON 格式", meta
             return body, "", meta
 
-        detail = extract_openai_error_detail(response)
+        detail = extract_openai_error_detail(response, api_key=api_key)
         meta["error_detail"] = detail
         err_low = (detail or response.text or "").lower()
 
@@ -1338,7 +1453,7 @@ def _post_chat_completions(
 ) -> tuple[requests.Response | None, str]:
     """保留旧内部签名兼容；新逻辑统一走 `post_openai_compatible`。"""
     try:
-        safe_base = validate_base_url(cfg.base_url)
+        safe_base = _validate_ai_url(cfg.base_url)
     except ValueError as exc:
         return None, str(exc)
     url = f"{safe_base}/chat/completions"
@@ -1347,18 +1462,24 @@ def _post_chat_completions(
     if use_response_format:
         payload["response_format"] = {"type": "json_object"}
     try:
-        response = requests.post(url, headers=headers, json=payload, timeout=cfg.timeout, allow_redirects=False)
+        response = _http_request_ai_bounded(requests.post, url, headers=headers, timeout=cfg.timeout, json_body=payload)
+    except ValueError as exc:
+        logger.warning("AI chat/completions 响应异常：%s", _scrub_ai_text(exc, api_key=cfg.api_key))
+        return None, "请求失败：AI 接口响应体超过安全上限，已中止读取"
     except Exception as exc:
-        logger.warning("AI chat/completions 请求失败：%s", exc)
+        logger.warning("AI chat/completions 请求失败：%s", _scrub_ai_text(humanize_adapter_error(exc), api_key=cfg.api_key))
         return None, "请求失败：无法连接目标接口（请检查地址、网络或超时设置）"
     if 300 <= response.status_code < 400:
         return None, f"目标接口返回重定向 HTTP {response.status_code}（安全策略已禁止自动跳转）"
     if use_response_format and response.status_code == 400 and "response_format" in (response.text or "").lower():
         payload.pop("response_format", None)
         try:
-            response = requests.post(url, headers=headers, json=payload, timeout=cfg.timeout, allow_redirects=False)
+            response = _http_request_ai_bounded(requests.post, url, headers=headers, timeout=cfg.timeout, json_body=payload)
+        except ValueError as exc:
+            logger.warning("AI chat/completions 重试响应异常：%s", _scrub_ai_text(exc, api_key=cfg.api_key))
+            return None, "重试请求失败：AI 接口响应体超过安全上限，已中止读取"
         except Exception as exc:
-            logger.warning("AI chat/completions 重试失败：%s", exc)
+            logger.warning("AI chat/completions 重试失败：%s", _scrub_ai_text(humanize_adapter_error(exc), api_key=cfg.api_key))
             return None, "重试请求失败：无法连接目标接口"
     return response, ""
 
@@ -1370,7 +1491,7 @@ def chat_json(
     temperature: float = 0.0,
     max_tokens: int = DEFAULT_MAX_TOKENS,
 ) -> dict[str, Any] | None:
-    """调 OpenAI 兼容接口拿一个 JSON 对象；任何异常都返回 None（不抛），并接入单轮熔断。"""
+    """调 OpenAI 兼容接口拿一个 JSON 对象；任何异常都返回 None（不抛），并接入带冷却 TTL 的统一熔断器。"""
     cfg = config or load_ai_config()
     if not cfg.available or is_ai_circuit_open():
         return None
@@ -1386,20 +1507,27 @@ def chat_json(
         use_response_format=True,
     )
     if body is None:
-        _record_ai_result(False)
-        logger.warning("AI %s（降级继续）", err)
+        raw_status = (_meta or {}).get("status_code") if isinstance(_meta, dict) else None
+        status_code = int(raw_status) if isinstance(raw_status, int) and raw_status > 0 else None
+        safe_err = _scrub_ai_text(err, api_key=cfg.api_key)
+        _record_ai_result(False, status_code=status_code, error=safe_err)
+        logger.warning("AI %s（降级继续）", safe_err)
         return None
 
     try:
-        content = ((body.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        choices = body.get("choices")
+        first_choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+        content = (first_choice.get("message") or {}).get("content") or ""
     except Exception as exc:
-        logger.warning("AI 响应解析失败（降级继续）：%s", exc)
+        logger.warning("AI 响应解析失败（降级继续）：%s", _scrub_ai_text(exc, api_key=cfg.api_key))
         return None
 
-    _record_ai_result(True)
     parsed = _extract_json(str(content))
     if parsed is None:
-        logger.warning("AI 未返回合法 JSON（降级继续）：%s", str(content)[:200])
+        # 脏 200 / 空 choices / 拒答非 JSON 绝不调用 _record_ai_result(True) 反清零熔断计数
+        logger.warning("AI 未返回合法 JSON（降级继续）：%s", _scrub_ai_text(str(content)[:200], api_key=cfg.api_key))
+        return None
+    _record_ai_result(True)
     return parsed
 
 
@@ -1408,7 +1536,7 @@ def test_ai_connection(config: AIConfig, *, probe_vision: bool = False) -> dict[
     model = (config.model or "").strip()
     api_key = (config.api_key or "").strip()
     try:
-        base_url = validate_base_url(config.base_url)
+        base_url = _validate_ai_url(config.base_url)
     except ValueError as exc:
         msg = str(exc)
         return {"ok": False, "latency_ms": 0, "model": model, "sample": "", "error": msg, "message": msg, "raw_reply": "", "parsed": None}
@@ -1472,6 +1600,7 @@ def test_ai_connection(config: AIConfig, *, probe_vision: bool = False) -> dict[
         vision_capable = "unsupported" if is_known_text_only_model(config.effective_vision_model) else config.vision_capable
         vision_note = ""
     vision_suffix = f"；{vision_note}" if vision_note else ""
+    reset_ai_circuit_breaker()
     return {
         "ok": True,
         "latency_ms": latency_ms,
@@ -1491,7 +1620,7 @@ def fetch_ai_models(config: AIConfig) -> dict[str, Any]:
     """尝试从 OpenAI 兼容网关拉取 `/models` 列表（部分中转/服务商不支持时会温和提示）。"""
     api_key = (config.api_key or "").strip()
     try:
-        base_url = validate_base_url(config.base_url)
+        base_url = _validate_ai_url(config.base_url)
     except ValueError as exc:
         msg = str(exc)
         return {"ok": False, "models": [], "error": msg, "message": msg}
@@ -1503,15 +1632,24 @@ def fetch_ai_models(config: AIConfig) -> dict[str, Any]:
     headers = {"Authorization": f"Bearer {api_key}"}
     if _is_opencode_url(base_url):
         _apply_opencode_headers(headers, base_url=base_url)
+    req_timeout = min(float(config.timeout or 15.0), 15.0)
     try:
-        response = requests.get(url, headers=headers, timeout=min(float(config.timeout or 15.0), 15.0), allow_redirects=False)
+        response = _http_request_ai_bounded(requests.get, url, headers=headers, timeout=req_timeout)
+    except ValueError as exc:
+        logger.warning("拉取 AI 模型列表响应异常：%s", _scrub_ai_text(exc, api_key=api_key))
+        msg = "拉取模型列表失败：响应体超过安全上限，已中止读取"
+        return {"ok": False, "models": [], "error": msg, "message": msg}
     except Exception as exc:
-        logger.warning("拉取 AI 模型列表失败：%s", exc)
+        logger.warning("拉取 AI 模型列表失败：%s", _scrub_ai_text(humanize_adapter_error(exc), api_key=api_key))
         msg = "拉取模型列表失败：无法连接目标网关（请检查地址与网络连通性）"
         return {"ok": False, "models": [], "error": msg, "message": msg}
 
     if 300 <= response.status_code < 400:
         msg = f"网关返回重定向 HTTP {response.status_code}（安全策略已禁止自动跳转）"
+        return {"ok": False, "models": [], "error": msg, "message": msg}
+
+    if response.status_code in (401, 403):
+        msg = _format_ai_http_error(response.status_code, extract_openai_error_detail(response, api_key=api_key))
         return {"ok": False, "models": [], "error": msg, "message": msg}
 
     if response.status_code >= 400:
@@ -1524,7 +1662,7 @@ def fetch_ai_models(config: AIConfig) -> dict[str, Any]:
         models: list[str] = []
         if isinstance(raw_items, list):
             for item in raw_items:
-                if isinstance(item, dict) and item.get("id"):
+                if isinstance(item, dict) and str(item.get("id") or "").strip():
                     models.append(str(item["id"]).strip())
                 elif isinstance(item, str) and item.strip():
                     models.append(item.strip())
@@ -1539,22 +1677,6 @@ def fetch_ai_models(config: AIConfig) -> dict[str, Any]:
     return {"ok": True, "models": models, "error": None, "message": f"已拉取 {len(models)} 个可用模型"}
 
 
-SYSTEM_PROMPT = """你是影视文件名识别助手。用户会给你一个网盘里的视频文件名（可能还有目录路径、同目录兄弟文件）和 TMDB 候选列表。
-你的任务：判断它属于哪部作品，并从候选中挑出正确的 tmdb_id。
-规则：
-1) 忽略字幕组/压制组名前缀（[xxx]、【xxx】）、清晰度/编码/音轨/HDR 等标记、发布组后缀（-NTb）。
-2) 综艺：识别「第N期 / 第YYYYMMDD期 / MM.DD上/下 / 抢鲜版 / 剧透版」，输出 kind="show"，episode=期数（YYYYMMDD 原样填）。
-3) 剧集：识别 SxxExx / 第N集 / 纯数字集号；若是整季合集（只有 Sxx 或 COMPLETE 而无集号），kind="season_pack"，season=Sxx，episode=null。
-4) 中文名和英文名混在一起时，取能对上候选的那个；简称要展开成候选里的正名。
-5) 中文网盘防和谐谐音/插符号反推：若目录名或文件名是防和谐谐音、拆段目录或夹杂斜杠/横杠（特别是带「去符号合并为完整谐音词：XXX」提示时，例如「厚毁/油期-」合并为「厚毁油期」→真实综艺名「后会友期」、「庆-鱼-年」→「庆余年」、「疯神」→「封神」），务必结合全部字音整体反推真实中文影视正名填入 title，绝不可只看末尾半段乱猜！若 TMDB 候选为空或没有真正对得上的作品，请保留你反推的真实中文正名且 tmdb_id=null（系统会自动拿你的 title 二次检索 TMDB），严禁硬凑无关候选或编造 tmdb_id。
-6) 若候选中没有匹配的，tmdb_id=null，并在 reason 说明；可额外提供 1~2 个最可能命中 TMDB 的 search_queries（如中文官译名 + 英文/原名）。
-只输出一个 JSON 对象，不要 markdown、不要解释。字段：
-{"kind":"movie|episode|season_pack|show|unknown","title":"正名","search_queries":["主检索词","英文或原名(可选)"],"tmdb_id":"字符串或null","season":null,"episode":null,"year":null,"confidence":0.0,"reason":"一句话"}"""
-
-# AI 输出里的 kind → 我们内部的 media_type / is_pack 映射
-AI_KINDS = ("movie", "episode", "season_pack", "show", "unknown")
-
-
 def build_identify_messages(
     *,
     file_name: str,
@@ -1563,37 +1685,14 @@ def build_identify_messages(
     extra_prompt: str = "",
     sibling_names: list[str] | None = None,
 ) -> list[dict[str, str]]:
-    """构造识别用的对话。
-
-    刻意把候选列表一起喂进去：模型只做「选择 + 拆字段」，不让它凭记忆报 tmdb_id。
-    """
-    brief = [
-        {
-            "tmdb_id": str(item.get("tmdb_id") or item.get("id") or ""),
-            "title": item.get("title") or item.get("name") or "",
-            "original_title": item.get("original_title") or item.get("original_name") or "",
-            "year": item.get("year") or "",
-            "media_type": item.get("media_type") or "",
-        }
-        for item in (candidates or [])
-        if isinstance(item, dict)
-    ]
-    base = str(file_name or "").replace("\\", "/").rsplit("/", 1)[-1]
-    parts = [f"文件名：{base}"]
-    if parent_dir:
-        parts.append(f"目录：{parent_dir}")
-    siblings = [str(s).strip() for s in (sibling_names or []) if str(s or "").strip() and str(s).strip() != base][:4]
-    if siblings:
-        parts.append(f"同目录其他文件样例：{json.dumps(siblings, ensure_ascii=False)}")
-    parts.append(f"TMDB 候选：{json.dumps(brief, ensure_ascii=False)}")
-    user = "\n".join(parts)
-    system = SYSTEM_PROMPT
-    if extra_prompt and extra_prompt.strip():
-        system = f"{SYSTEM_PROMPT}\n\n补充规则：\n{extra_prompt.strip()}"
-    return [
-        {"role": "system", "content": system},
-        {"role": "user", "content": user},
-    ]
+    return _pro.call("identify",
+        "build_identify_messages",
+        [],
+        file_name=file_name,
+        parent_dir=parent_dir,
+        candidates=candidates,
+        extra_prompt=extra_prompt,
+        sibling_names=sibling_names)
 
 
 def identify_with_ai(
@@ -1604,112 +1703,22 @@ def identify_with_ai(
     config: AIConfig | None = None,
     sibling_names: list[str] | None = None,
 ) -> dict[str, Any] | None:
-    """跑一次 AI 识别；返回 None 表示 AI 不可用或结果不可信（调用方保持原结果）。
+    return _pro.call("identify",
+        "identify_with_ai",
+        None,
+        file_name=file_name,
+        parent_dir=parent_dir,
+        candidates=candidates,
+        config=config,
+        sibling_names=sibling_names)
 
-    返回结构（内部约定）：
-        {kind, media_type, is_pack, tmdb_id, season, episode, confidence, title, year, reason}
-    """
-    cfg = config or load_ai_config()
-    if not cfg.available:
-        return None
 
-    trimmed = list(candidates or [])[: max(1, cfg.max_candidates)]
-    parsed = chat_json(
-        build_identify_messages(
-            file_name=file_name,
-            parent_dir=parent_dir,
-            candidates=trimmed,
-            extra_prompt=cfg.extra_prompt,
-            sibling_names=sibling_names,
-        ),
-        config=cfg,
-    )
-    if not parsed:
-        return None
-
-    try:
-        raw_conf = parsed.get("confidence")
-        confidence = 0.0 if isinstance(raw_conf, bool) else float(raw_conf or 0)
-    except (TypeError, ValueError):
-        confidence = 0.0
-    if not math.isfinite(confidence):
-        confidence = 0.0
-    if confidence < cfg.min_confidence:
-        logger.info("AI 置信度不足（%.2f < %.2f），保持原识别结果", confidence, cfg.min_confidence)
-        return None
-
-    kind = str(parsed.get("kind") or "").strip().lower()
-    if kind not in AI_KINDS:
-        legacy = str(parsed.get("media_type") or "").strip().lower()
-        kind = "movie" if legacy == "movie" else ("episode" if legacy == "tv" else "unknown")
-
-    def _int_or_none(key: str) -> int | None:
-        value = parsed.get(key)
-        if isinstance(value, bool) or value in (None, "", "null", "None"):
-            return None
-        try:
-            fval = float(value)
-            if not math.isfinite(fval):
-                return None
-            return int(fval)
-        except (TypeError, ValueError) as exc:
-            logger.debug("AI 识别整数解析跳过 %r: %s", value, exc)
-            return None
-
-    def _str_or_none(key: str) -> str | None:
-        value = parsed.get(key)
-        if value in (None, "", "null", "None"):
-            return None
-        return str(value).strip() or None
-
-    if kind == "movie":
-        media_type: str | None = "movie"
-    elif kind in ("episode", "season_pack", "show"):
-        media_type = "tv"
-    else:
-        media_type = None
-
-    raw_queries = parsed.get("search_queries")
-    search_queries: list[str] = []
-    if isinstance(raw_queries, list):
-        for q_item in raw_queries:
-            q_str = str(q_item or "").strip()
-            if q_str and q_str not in search_queries:
-                search_queries.append(q_str[:120])
-            if len(search_queries) >= 3:
-                break
-
-    raw_reason = parsed.get("reason")
-    if isinstance(raw_reason, str):
-        clean_reason = raw_reason.strip()
-    elif isinstance(raw_reason, list):
-        clean_reason = "；".join(str(x).strip() for x in raw_reason if str(x or "").strip())
-    elif raw_reason is None:
-        clean_reason = ""
-    else:
-        clean_reason = str(raw_reason).strip()
-
-    return {
-        "kind": kind,
-        "media_type": media_type,
-        "is_pack": kind == "season_pack",
-        "is_variety": kind == "show",
-        "tmdb_id": _str_or_none("tmdb_id"),
-        "season": _int_or_none("season"),
-        "episode": _int_or_none("episode"),
-        "confidence": confidence,
-        "title": _str_or_none("title"),
-        "search_queries": search_queries,
-        "year": _int_or_none("year"),
-        "reason": clean_reason,
-    }
-
+AI_KINDS = ("movie", "episode", "season_pack", "show", "unknown")
 
 __all__ = [
     "AI_KINDS",
     "AIConfig",
     "MONITOR_AI_CONFIG_KEY",
-    "SYSTEM_PROMPT",
     "build_identify_messages",
     "chat_json",
     "fetch_ai_models",

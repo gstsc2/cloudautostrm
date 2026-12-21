@@ -17,6 +17,7 @@ import { TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatTime } from '@/lib/monitorOrganize'
 import { useAuthStore } from '@/stores/auth'
+import Re0CredentialFields from './Re0CredentialFields.vue'
 
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
@@ -100,8 +101,8 @@ onMounted(loadAccounts)
 
 <template>
   <SettingCard
-    title="HDHive / RE0 多账号与自动签到"
-    description="集中管理 HDHive / re0.me 多账号凭据、自动积分签到与资源解锁积分上限"
+    title="RE0 / 影巢（HDHive）多账号与自动签到"
+    description="添加影巢账号，设置自动签到和解锁资源时可用的积分上限。"
     :icon="KeyRound"
   >
     <template #header-extra>
@@ -114,13 +115,23 @@ onMounted(loadAccounts)
     <div class="space-y-4">
       <div
         v-if="canWrite"
-        class="flex flex-wrap items-center gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] p-3"
+        class="space-y-3 rounded-xl border border-[hsl(var(--border))] p-3"
       >
-        <Input v-model="newHDHive.name" class="w-36" placeholder="账号名称" />
-        <Input v-model="newHDHive.base_url" class="w-44" placeholder="https://re0.me" />
-        <Input v-model="newHDHive.access_token" type="password" class="w-48" placeholder="Cookie 或 OpenAPI Key" />
-        <Input v-model="newHDHive.client_id" class="w-60" placeholder="Next-Action ID（Cookie 签到选填）" />
-        <Input v-model.number="newHDHive.auto_unlock_max_points" type="number" class="w-24" placeholder="解锁上限" />
+        <div class="grid gap-3 text-xs sm:grid-cols-2">
+          <label class="flex flex-col gap-1">
+            账号名称
+            <Input v-model="newHDHive.name" placeholder="填写便于区分的名称" />
+          </label>
+          <label class="flex flex-col gap-1">
+            解锁积分上限
+            <Input v-model.number="newHDHive.auto_unlock_max_points" type="number" placeholder="解锁上限" />
+          </label>
+        </div>
+        <Re0CredentialFields
+          v-model:token="newHDHive.access_token"
+          v-model:next-action="newHDHive.client_id"
+          v-model:base-url="newHDHive.base_url"
+        />
         <label
           class="flex cursor-pointer items-center gap-1 text-xs text-[hsl(var(--muted-foreground))]"
           title="启用站点的随机高倍率签到玩法（可能获得更高积分或扣分，请按需开启）"

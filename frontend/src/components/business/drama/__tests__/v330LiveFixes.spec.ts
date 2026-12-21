@@ -6,6 +6,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { createSSRApp, defineComponent, h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import * as realVue from 'vue'
+import * as shareUrl from '@/utils/shareUrl'
+import * as createTaskHelpers from '../createTask/createTaskHelpers'
 
 const FRONTEND_SRC = path.resolve(__dirname, '../../../..')
 
@@ -136,6 +138,8 @@ describe('v3.3.0 LIVE-P0 & LIVE-P1 fixes', () => {
         if (id === '@/components/ui/button') return { Button: simpleComp }
         if (id === '@/components/ui/badge') return { Badge: simpleComp }
         if (id === 'lucide-vue-next') return iconProxy
+        if (id === '@/utils/shareUrl') return shareUrl
+        if (id === './createTask/createTaskHelpers') return createTaskHelpers
         if (id === '@/api/tasks') return { previewShare: vi.fn(async () => ({ items: [], total: 0 })) }
         if (id === '@/lib/datetime') return { formatDateTime: (v: any) => String(v || ''), formatShortDateTime: (v: any) => String(v || '') }
         throw new Error(`Unmocked import: ${id}`)
@@ -151,7 +155,7 @@ describe('v3.3.0 LIVE-P0 & LIVE-P1 fixes', () => {
         }),
       ),
     )
-    expect(html110).toContain('data-z-class="z-[110]"')
+    expect(html110).toContain('data-z-class="z-[95]"')
     expect(html110).not.toContain('data-z-class="z-[80]"')
 
     const htmlDefault = await renderToString(
@@ -163,7 +167,7 @@ describe('v3.3.0 LIVE-P0 & LIVE-P1 fixes', () => {
         }),
       ),
     )
-    expect(htmlDefault).toContain('data-z-class="z-[100]"')
+    expect(htmlDefault).toContain('data-z-class="z-[90]"')
 
     const htmlLow = await renderToString(
       createSSRApp(
@@ -174,7 +178,7 @@ describe('v3.3.0 LIVE-P0 & LIVE-P1 fixes', () => {
         }),
       ),
     )
-    expect(htmlLow).toContain('data-z-class="z-[90]"')
+    expect(htmlLow).toContain('data-z-class="z-[85]"')
 
     const createSheetSrc = fs.readFileSync(
       path.join(FRONTEND_SRC, 'components/business/drama/CreateTaskSheet.vue'),

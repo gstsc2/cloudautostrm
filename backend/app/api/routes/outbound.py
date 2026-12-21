@@ -78,6 +78,11 @@ def put_outbound_proxy(
         detail={"enabled": saved.get("enabled"), "scope": saved.get("scope"), "no_proxy_count": len(saved.get("no_proxy") or [])},
     )
     db.commit()
+    from app.services.resource_search import clear_suggestions_cache, reset_search_circuit_breakers
+
+    clear_suggestions_cache()
+    if saved.get("enabled") and saved.get("url"):
+        reset_search_circuit_breakers()
     try:
         from app.extensions.runtime.telegram_bot_manager import telegram_bot_manager
         from app.services.telegram_user_monitor import telegram_user_monitor_manager

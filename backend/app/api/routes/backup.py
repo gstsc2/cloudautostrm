@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any, Literal
 
 from fastapi import APIRouter, Body, Depends, File, Query, Request, UploadFile
@@ -23,8 +24,10 @@ from app.core.permissions import AUDIT_READ, TASK_READ, TASK_WRITE, USER_WRITE
 from app.db.session import get_db, session_scope
 from app.services import audit, backup_scheduler, backup_upload
 from app.services import backup_restore as service
+from app.services.backup_restore_parts.generational_state import suppress_generation_first_write_hook
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 class BackupCreateIn(BaseModel):
@@ -49,30 +52,51 @@ def list_backups(current: CurrentUser = Depends(get_current_user)):
     return {"items": service.list_backup_snapshots()}
 
 
-@router.post("/create", dependencies=[Depends(require_permissions(USER_WRITE))])
+@router.post("/create", dependencies=[Depends(require_permissions_scoped(USER_WRITE))])
 def create_backup(
     request: Request,
     payload: BackupCreateIn | None = Body(default=None),
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ):
-    """R2-85: 创建备份快照属于落盘副作用操作，必须显式传 `{"confirm": true}`，拒绝空 body 误触。"""
+    """R2-85 / Phase 4-3 (C-07): 创建备份快照脱离长 get_db，改短生命周期 session_scope 执行并显式要求 confirm=true。"""
     if payload is None or not bool(payload.confirm):
         raise bad_request("BACKUP_CONFIRM_REQUIRED", "创建备份快照必须显式传入 confirm=true")
     body = payload
-    res = service.create_backup_snapshot(db, tag=body.tag, include_secrets=body.include_secrets)
-    audit.write_audit_log(
-        db,
-        actor_user_id=current.user.id,
-        action="backup.create",
-        target_type="backup",
-        target_id=res["filename"],
-        ip=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-        success=True,
-    )
-    db.commit()
-    return res
+    overrides = getattr(getattr(request, "app", None), "dependency_overrides", None) or {}
+    override_get_db = overrides.get(get_db)
+    if callable(override_get_db):
+        gen = override_get_db()
+        db = next(gen)
+        try:
+            res = service.create_backup_snapshot(db, tag=body.tag, include_secrets=body.include_secrets)
+            audit.write_audit_log(
+                db,
+                actor_user_id=current.user.id,
+                action="backup.create",
+                target_type="backup",
+                target_id=res["filename"],
+                ip=get_client_ip(request),
+                user_agent=request.headers.get("user-agent"),
+                success=True,
+            )
+            db.commit()
+            return res
+        finally:
+            next(gen, None)
+    with session_scope(auto_commit=False) as db:
+        res = service.create_backup_snapshot(db, tag=body.tag, include_secrets=body.include_secrets)
+        audit.write_audit_log(
+            db,
+            actor_user_id=current.user.id,
+            action="backup.create",
+            target_type="backup",
+            target_id=res["filename"],
+            ip=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+            success=True,
+        )
+        db.commit()
+        return res
 
 
 def _write_backup_upload_audit(
@@ -125,27 +149,47 @@ async def upload_backup_zip(
     file: UploadFile = File(...),
     current: CurrentUser = Depends(get_current_user_scoped),
 ):
-    """受权上传本地 .zip 备份快照至受管备份目录（长 I/O 零 get_db、线程池校验落盘、流式解压上限、manifest.json 与结构强检）。"""
+    """受权上传本地 .zip 备份快照至受管备份目录（PM-19 全流式落临时文件、零整包内存缓冲、流式解压防炸弹）。"""
+    import os
+    import secrets
+
     max_bytes = backup_upload.MAX_BACKUP_UPLOAD_BYTES
-    chunks: list[bytes] = []
+    root = service.backup_dir().resolve()
+    tmp_path = root / f".tmpstream-{secrets.token_hex(6)}.zip"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
     total = 0
-    while True:
-        chunk = await file.read(1024 * 1024)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > max_bytes:
-            raise bad_request("BACKUP_UPLOAD_TOO_LARGE", f"备份文件超过上限（最大 {max_bytes // (1024 * 1024)} MB）")
-        chunks.append(chunk)
-    raw = b"".join(chunks)
+    fd = os.open(str(tmp_path), flags, 0o600)
     try:
+        def _flush_sync(file_obj) -> None:
+            file_obj.flush()
+            os.fsync(file_obj.fileno())
+
+        with os.fdopen(fd, "wb") as fp:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise bad_request("BACKUP_UPLOAD_TOO_LARGE", f"备份文件超过上限（最大 {max_bytes // (1024 * 1024)} MB）")
+                await asyncio.to_thread(fp.write, chunk)
+            await asyncio.to_thread(_flush_sync, fp)
         res = await asyncio.to_thread(
-            backup_upload.save_uploaded_backup_zip,
+            backup_upload.save_uploaded_backup_zip_file,
             original_filename=file.filename or "",
-            content=raw,
+            temp_zip_path=tmp_path,
+            size_bytes=total,
         )
     except ValueError as exc:
         raise bad_request("BACKUP_UPLOAD_INVALID", str(exc)) from exc
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError as exc:
+                logger.debug("清理临时流式上传文件失败: %s", exc)
     await asyncio.to_thread(
         _write_backup_upload_audit,
         request,
@@ -168,40 +212,56 @@ def download_backup(filename: str, current: CurrentUser = Depends(get_current_us
     return FileResponse(path=str(target), filename=target.name, media_type="application/zip")
 
 
-@router.post("/{filename}/restore", dependencies=[Depends(require_permissions(USER_WRITE))])
+@router.post("/{filename}/restore", dependencies=[Depends(require_permissions_scoped(USER_WRITE))])
 def restore_backup(
     filename: str,
     request: Request,
     payload: BackupRestoreIn | None = Body(default=None),
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ):
+    """PM-19: 备份恢复脱离长 get_db，改短生命周期 session_scope 执行并在非全库恢复时记录审计日志。"""
     body = payload or BackupRestoreIn()
-    try:
-        res = service.restore_backup_snapshot(
-            db,
-            filename,
-            dry_run=body.dry_run,
-            mode=body.mode,
-            confirm=body.confirm,
-        )
-    except FileNotFoundError as exc:
-        raise not_found("BACKUP_NOT_FOUND", str(exc)) from exc
-    except ValueError as exc:
-        raise bad_request("BACKUP_RESTORE_INVALID", str(exc)) from exc
-    if not body.dry_run:
-        if body.mode != "full_database":
-            audit.write_audit_log(
+    with session_scope(auto_commit=False) as db:
+        try:
+            res = service.restore_backup_snapshot(
                 db,
-                actor_user_id=current.user.id,
-                action="backup.restore",
-                target_type="backup",
-                target_id=filename,
-                ip=get_client_ip(request),
-                user_agent=request.headers.get("user-agent"),
-                success=True,
+                filename,
+                dry_run=body.dry_run,
+                mode=body.mode,
+                confirm=body.confirm,
             )
-            db.commit()
+        except FileNotFoundError as exc:
+            raise not_found("BACKUP_NOT_FOUND", str(exc)) from exc
+        except ValueError as exc:
+            raise bad_request("BACKUP_RESTORE_INVALID", str(exc)) from exc
+        if not body.dry_run:
+            if body.mode != "full_database":
+                audit.write_audit_log(
+                    db,
+                    actor_user_id=current.user.id,
+                    action="backup.restore",
+                    target_type="backup",
+                    target_id=filename,
+                    ip=get_client_ip(request),
+                    user_agent=request.headers.get("user-agent"),
+                    success=True,
+                )
+                db.commit()
+            elif not res.get("_main_sqlite_restored", False):
+                # Phase 4-3 (C-02 / FG-P0-02): MySQL / CAS-only 整库恢复后在抑制首写钩子上下文中落审计日志，
+                # 严禁在 0 业务写入（含 go_ready=False）时误触首写钩子锁死 Boundary-2 回退。
+                with suppress_generation_first_write_hook():
+                    with session_scope(auto_commit=True) as adb:
+                        audit.write_audit_log(
+                            adb,
+                            actor_user_id=current.user.id,
+                            action="backup.restore_full",
+                            target_type="backup",
+                            target_id=filename,
+                            ip=get_client_ip(request),
+                            user_agent=request.headers.get("user-agent"),
+                            success=True,
+                        )
     return res
 
 

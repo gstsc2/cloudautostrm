@@ -6,12 +6,15 @@ from app.api.routes import (
     auth,
     backup,
     cache_management,
+    coordinate_broker,
     credentials,
     dashboard,
     diagnostics,
     dl302_cas_batch,
+    dl302_routing_workbench,
     dl302_settings,
     drive_accounts,
+    drive_protocol_overrides,
     errors_catalog,
     execution_logs_v2,
     extended_subscriptions,
@@ -21,8 +24,11 @@ from app.api.routes import (
     inbound,
     learned_aliases,
     library_admin,
+    license as license_routes,
     library_governance,
     library_health,
+    pt_qb,
+    music_strm,
     library_repair,
     magic_regex,
     media_discovery,
@@ -59,6 +65,7 @@ from app.api.routes import (
     tmdb_settings,
     users,
     webdav_settings,
+    workflows,
 )
 
 
@@ -68,15 +75,19 @@ api_router.include_router(setup.router, prefix="/setup", tags=["setup"])
 api_router.include_router(dashboard.router, prefix="/dashboard", tags=["dashboard"])
 api_router.include_router(dl302_settings.router, prefix="/dl302", tags=["dl302"])
 api_router.include_router(dl302_cas_batch.router, prefix="/dl302", tags=["dl302"])
+api_router.include_router(dl302_routing_workbench.router, prefix="/dl302", tags=["dl302"])
 api_router.include_router(users.router, prefix="/users", tags=["users"])
 api_router.include_router(roles.router, prefix="/roles", tags=["roles"])
 api_router.include_router(permissions.router, prefix="/permissions", tags=["permissions"])
 api_router.include_router(audit_logs.router, prefix="/audit-logs", tags=["audit-logs"])
 api_router.include_router(drive_accounts.router, prefix="/drive-accounts", tags=["drive-accounts"])
+api_router.include_router(drive_protocol_overrides.router, prefix="/drive-protocol-overrides", tags=["drive-protocol-overrides"])
+api_router.include_router(coordinate_broker.router, prefix="/coordinate-broker", tags=["coordinate-broker"])
 api_router.include_router(plugins.router, prefix="/plugins", tags=["plugins"])
 api_router.include_router(sync_plugins.router, prefix="/sync-plugins", tags=["sync-plugins"])
 api_router.include_router(extensions_builtin.router, prefix="/extensions", tags=["plugins"])
 api_router.include_router(tasks.router, prefix="/tasks", tags=["tasks"])
+api_router.include_router(workflows.router, prefix="/workflows", tags=["workflows"])
 api_router.include_router(offline_tasks.router, prefix="/offline-tasks", tags=["offline-tasks"])
 api_router.include_router(sync_tasks.router, prefix="/sync-tasks", tags=["sync-tasks"])
 api_router.include_router(magic_regex.router, prefix="/magic-regex", tags=["magic-regex"])
@@ -96,6 +107,8 @@ api_router.include_router(playback.router, prefix="/playback", tags=["playback"]
 api_router.include_router(subscriptions.router, prefix="/subscriptions", tags=["subscriptions"])
 api_router.include_router(extended_subscriptions.router, prefix="/subscriptions", tags=["subscriptions"])
 api_router.include_router(library_repair.router, prefix="/library-repair", tags=["library-repair"])
+api_router.include_router(pt_qb.router, prefix="/pt-qb", tags=["pt-qb"])
+api_router.include_router(music_strm.router, prefix="/music-strm", tags=["music-strm"])
 api_router.include_router(library_health.router, prefix="/library-health", tags=["library-health"])
 api_router.include_router(library_governance.router, prefix="/library-governance", tags=["library-governance"])
 api_router.include_router(library_admin.router, prefix="/library-admin", tags=["library-admin"])
@@ -118,6 +131,7 @@ api_router.include_router(metrics.router, tags=["metrics"])
 api_router.include_router(errors_catalog.router, prefix="/errors", tags=["errors"])
 api_router.include_router(selfcheck.router, prefix="/selfcheck", tags=["selfcheck"])
 api_router.include_router(credentials.router, prefix="/credentials", tags=["credentials"])
+api_router.include_router(license_routes.router, prefix="/license", tags=["license"])
 api_router.include_router(push.router, prefix="/push", tags=["push"])
 api_router.include_router(webdav_settings.router, prefix="/webdav", tags=["webdav"])
 api_router.include_router(ai_agent.router, prefix="/ai-agent", tags=["ai-agent"])

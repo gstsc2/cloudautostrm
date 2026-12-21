@@ -15,6 +15,8 @@ import logging
 import requests
 from typing import Dict, List, Tuple, Optional, Any
 
+from app.core.http import DEFAULT_HTTP_TIMEOUT
+from ._parts_a1a.cloud115 import FlatProgress, download_url, limited, offline_cid, positive_id
 from app.core.net_safety import (
     _NON_115_WEB_COOKIE_KEYS as _NET_SAFETY_NON_115_KEYS,
     _REAL_115_WEB_COOKIE_KEYS as _NET_SAFETY_REAL_115_KEYS,
@@ -138,6 +140,8 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
     """115网盘适配器"""
 
     DRIVE_TYPE = "115"
+    trash_listing_root = "0"
+    bind_trash_parent = True
     DRIVE_NAME = "115 网盘"
     CONFIG_FORMAT = "raw"
     supports_move: bool = True
@@ -244,7 +248,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         {
             "key": "lsdir_cache_path",
             "label": "缓存路径",
-            "description": "lsdir 缓存刷新与网盘同步默认范围使用的根目录（网盘内路径）。",
+            "description": "目录缓存刷新与网盘同步默认范围使用的根目录（网盘内路径）。",
             "input_type": "text",
             "required": True,
             "secret": True,
@@ -253,7 +257,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         {
             "key": "static_lsdir_cache_path",
             "label": "静态缓存路径",
-            "description": "只做一次首扫并生成 lsdir 缓存的静态目录，适合完结类资源；仅在首次成功扫描或修改此配置后重扫，若位于缓存路径子树内会被普通扫描自动忽略。",
+            "description": "只做一次首扫并生成目录缓存的静态目录，适合完结类资源；仅在首次成功扫描或修改此配置后重扫，若位于缓存路径子树内会被普通扫描自动忽略。",
             "input_type": "text",
             "required": False,
             "secret": True,
@@ -289,7 +293,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         {
             "key": "recycle_keep_days",
             "label": "回收站保留天数",
-            "description": "仅永久清理删除超过该天数的回收站条目（默认 30 天）；填 0 表示每次定时任务直接清空全部 115 回收站。",
+            "description": "请填写 1 到 365 的整数，默认 30 天。只清理已满指定天数的条目，填写无效时停止自动清理。",
             "input_type": "text",
             "required": False,
             "secret": False,
@@ -346,6 +350,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         if self.get_protocol_override("min_interval_ms") is None:
             self._rate_limit_min_interval, self._rate_limit_max_interval = 0.7, 1.0
         self._account_name: str = str(account_name or "").strip()
+        self.account_name = self._account_name
 
         # v2.47.0: 115 官方开放平台 OAuth 令牌状态（可选，优先于 Web Cookie 列目录/取直链）
         cfg_map = self.config if isinstance(self.config, dict) else {}
@@ -418,33 +423,44 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
     #  HTTP 基础方法
     # ----------------------------------------------------------------
 
-    def _request(self, session: requests.Session, method: str, url: str, **kwargs):
+    def _request(self, session: requests.Session, method: str, url: str, *, idempotent: bool | None = None, **kwargs):
         # v2.46.1: 去除外层重复 _throttle_request()（_request_with_retry 内已统一节流），彻底消除 115 三重叠睡
-        return self._request_with_retry(method, url, session=session, **kwargs)
+        if idempotent is None:
+            idempotent = method.upper() in {"GET", "HEAD", "OPTIONS"}
+        return self._request_with_retry(method, url, session=session, idempotent=idempotent, **kwargs)
 
-    def _create_share_session(self, share_code: str, receive_code: str = ""):
-        """
-        创建用于浏览分享链接的独立空 session（不携带用户 cookie）。
-        先访问分享页面获取必要的 session cookie，然后用它来请求分享 API。
-        """
+    @classmethod
+    def clear_share_cookie_cache(cls) -> None:
+        from app.extensions.adapters.cloud115_share_cookie_cache import clear_share_cookie_cache
+
+        clear_share_cookie_cache()
+
+    def _create_share_session(self, share_code: str, receive_code: str = "", *, force_refresh: bool = False):
+        """创建浏览分享的独立空 session，按账号隔离复用 180s 分享页 cookie 短缓存。"""
+        from app.extensions.adapters.cloud115_share_cookie_cache import (
+            get_cached_share_cookies,
+            make_cookie_cache_key,
+            set_cached_share_cookies,
+        )
+
         share_session = requests.Session()
         self._apply_proxy_to_session(share_session)
         share_session.headers.update({
-            "User-Agent": self.USER_AGENT,
-            "Accept": "*/*",
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Referer": f"{self.WEB_URL}/s/{share_code}",
+            "User-Agent": self.USER_AGENT, "Accept": "*/*",
+            "Content-Type": "application/x-www-form-urlencoded", "Referer": f"{self.WEB_URL}/s/{share_code}",
         })
-        # 访问分享页面获取 session cookie
+        cache_key = make_cookie_cache_key(self, share_code, receive_code)
+        cached = None if force_refresh else get_cached_share_cookies(cache_key)
+        if cached:
+            share_session.cookies.update(cached)
+            setattr(share_session, "_casx_from_cookie_cache", True)
+            return share_session
         try:
-            self._request(
-                share_session,
-                "GET",
-                f"{self.WEB_URL}/s/{share_code}?password={receive_code}&",
-                timeout=15,
-            )
+            self._request(share_session, "GET", f"{self.WEB_URL}/s/{share_code}?password={receive_code}&", timeout=15)
+            set_cached_share_cookies(cache_key, {str(k): str(v) for k, v in share_session.cookies.get_dict().items() if k and v is not None})
         except Exception as e:
-            logger.warning(f"[115] 访问分享页面失败: {e}")
+            logger.warning("[115] 访问分享页面失败: %s", type(e).__name__)
+        setattr(share_session, "_casx_from_cookie_cache", False)
         return share_session
 
     def _safe_json(self, response) -> Dict:
@@ -456,6 +472,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             return {
                 "state": False,
                 "code": exc.status_code or 500,
+                "uncertain": True,
                 "error": "响应解析失败，可能Cookie已失效或被限流",
             }
 
@@ -696,7 +713,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
 
             persist_adapter_runtime_config(
                 self.DRIVE_TYPE,
-                self._account_name or getattr(self, "account_name", None) or None,
+                getattr(self, "account_name", None) or self._account_name or None,
                 self.export_runtime_config(),
             )
         except Exception as exc:
@@ -719,7 +736,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
 
             from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
 
-            acc_name = self._account_name or getattr(self, "account_name", None) or None
+            acc_name = getattr(self, "account_name", None) or self._account_name or None
             with token_refresh_lock_context(self.DRIVE_TYPE, acc_name) as latest_cfg:
                 if isinstance(latest_cfg, dict):
                     db_acc = str(latest_cfg.get("open_access_token") or "").strip()
@@ -741,6 +758,14 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                         return "" if force_refresh else self._open_access_token
 
                 try:
+                    from app.extensions.runtime.adapter_credential_store import (
+                        record_refresh_dispatch,
+                        record_refresh_unknown_outcome,
+                    )
+
+                    if not record_refresh_dispatch(self.DRIVE_TYPE, acc_name, self._open_refresh_token):
+                        logger.warning("[115] 单次刷新派发留痕落库失败，已中止外发刷新请求 account=%s", acc_name or self.index)
+                        return "" if force_refresh else self._open_access_token
                     resp = self._request(
                         self._open_session,
                         "POST",
@@ -750,6 +775,14 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                     )
                     payload = self._safe_json(resp)
                 except Exception as exc:
+                    from app.extensions.runtime.adapter_credential_store import record_refresh_unknown_outcome
+
+                    record_refresh_unknown_outcome(
+                        self.DRIVE_TYPE,
+                        acc_name,
+                        self._open_refresh_token,
+                        reason=f"115 OpenAPI 单次刷新令牌请求异常（{type(exc).__name__}），结果未知，已停止自动重放",
+                    )
                     logger.warning("[115] OpenAPI refreshToken request failed: %s", exc)
                     return "" if force_refresh else self._open_access_token
 
@@ -821,6 +854,14 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         """统一解析 115 时间戳或无时区 CST(UTC+8) 日期串为 UTC 毫秒，非正数返回 0 防误落库 1970。"""
         return parse_remote_timestamp_ms(raw_t)
 
+    @staticmethod
+    def _parent_fields(item, is_dir):
+        # Web 文件夹的 cid 是自身 ID。保留所有父目录证据，不能用请求参数填补缺失字段。
+        keys = ("pid", "parent_id", "pdir_fid", "parent_fid")
+        if not is_dir and item.get("fid"):
+            keys += ("cid",)
+        return {key: str(item[key]).strip() for key in keys if key in item}
+
     def _convert_open_dir_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """将 115 OpenAPI `/open/ufile/files` 条目转换为统一格式（fc='0' 为文件夹，'1' 为文件）。"""
         fc = str(item.get("fc") if item.get("fc") is not None else "")
@@ -828,7 +869,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             is_dir = fc == "0"
         else:
             is_dir = bool(item.get("is_dir")) or ("fid" not in item)
-        own_id = str(item.get("fid") or item.get("cid") or "").strip()
+        own_id = str(item.get("fid") or (item.get("cid") if is_dir else "") or "").strip()
         raw_t = item.get("upt") or item.get("uet") or item.get("uppt") or item.get("t") or 0
         updated_val = self._parse_115_time_ms(raw_t)
         try:
@@ -836,6 +877,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         except (TypeError, ValueError):
             size_val = 0
         return {
+            **self._parent_fields(item, is_dir),
             "fid": own_id,
             "file_name": str(item.get("fn") or item.get("n") or ""),
             "file_type": 0 if is_dir else 1,
@@ -845,6 +887,32 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             "obj_category": self._get_category(str(item.get("ico") or "")),
             "pickcode": str(item.get("pc") or ""),
             "sha1": str(item.get("sha1") or item.get("sha") or ""),
+        }
+
+    @staticmethod
+    def _directory_hints(*layers):
+        counts, flags = [0], []
+        for layer in layers:
+            try:
+                counts.extend(int(layer[k]) for k in ("count", "total", "total_count") if layer.get(k) is not None)
+            except (ValueError, TypeError, OverflowError) as exc:
+                raise AdapterProtocolError("invalid directory count", reason="invalid_total", protocol_drift=True) from exc
+            for key in ("has_more", "hasMore", "truncated"):
+                if layer.get(key) is not None:
+                    value = str(layer[key]).strip().lower() not in ("0", "false", "")
+                    if key != "truncated" or value:
+                        flags.append(value)
+        return max(counts), any(flags) if flags else None
+
+    @staticmethod
+    def _directory_result(items, info, *, max_items=0, **metadata):
+        total = max(info.get("total", 0), len(items))
+        partial = not max_items and bool(info.get("has_more") or total > len(items))
+        return {
+            "code": int(partial),
+            "message": "目录不完整，请稍后重试" if partial else "success",
+            "data": {"list": items, "total": total, "has_more": bool(info.get("has_more") or total > len(items))},
+            "metadata": {"_total": total, **metadata},
         }
 
     def _ls_dir_openapi(self, pdir_fid: str, max_items: int = 0) -> Optional[Dict[str, Any]]:
@@ -875,6 +943,9 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                     )
                     payload = self._safe_json(resp)
                 except Exception as exc:
+                    if code := limited(getattr(exc, "response", None), {}):
+                        state["early"] = {"code": code, "message": "115 请求过于频繁，请稍后重试", "data": {"list": []}}
+                        raise StopIteration() from exc
                     logger.warning("[115] OpenAPI ls_dir request failed cid=%s err=%s", cid, exc)
                     state["early"] = None if self._has_web_cookie() else {"code": 1, "message": f"115 OpenAPI 获取目录失败: {exc}", "data": {"list": []}}
                     raise StopIteration()
@@ -885,6 +956,9 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                         state["token"] = new_tok
                         continue
                 break
+            if code := limited(resp, payload):
+                state["early"] = {"code": code, "message": "115 请求过于频繁，请稍后重试", "data": {"list": []}}
+                raise StopIteration()
             if not isinstance(payload, dict) or not payload.get("state"):
                 err_msg = str((payload or {}).get("message") or (payload or {}).get("error") or "115 OpenAPI 获取目录列表失败")
                 if self._has_web_cookie() and offset == 0:
@@ -905,16 +979,13 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                     raise AdapterProtocolError("protocol_drift: 115 OpenAPI 列目录 data 对象缺少 list/data 列表字段", reason="missing_data_list", protocol_drift=True)
             elif not isinstance(raw_items, list):
                 raise AdapterProtocolError("protocol_drift: 115 OpenAPI 列目录响应 data 字段类型非 list", reason="invalid_data_type", protocol_drift=True)
-            raw_count = payload.get("count")
-            try:
-                total_count = int(raw_count) if raw_count is not None else 0
-            except (TypeError, ValueError):
-                total_count = 0
-            return raw_items, total_count, None
+            nested = payload["data"] if isinstance(payload["data"], dict) else {}
+            return raw_items, *self._directory_hints(payload, nested)
 
+        info = {}
         try:
             list_merge = self._paginate_by_offset(
-                _fetch,
+                _fetch, page_info=info,
                 convert_item=lambda it: self._convert_open_dir_item(it) if isinstance(it, dict) else None,
                 limit=limit,
                 max_pages=max_pages,
@@ -933,12 +1004,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         except AdapterProtocolError as exc:
             return exc.to_error_response()
 
-        return {
-            "code": 0,
-            "message": "success",
-            "data": {"list": list_merge},
-            "metadata": {"_total": len(list_merge), "_api": "openapi"},
-        }
+        return self._directory_result(list_merge, info, max_items=max_items, _api="openapi")
 
     def _get_downurl_openapi(self, pickcode: str, user_agent: str) -> str:
         """通过 115 官方 OpenAPI `/open/ufile/downurl` 获取直链（遇 401 自动刷新一次）。"""
@@ -962,6 +1028,8 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                 if new_tok:
                     token = new_tok
                     continue
+            if code := limited(resp, payload):
+                raise RuntimeError(f"115 请求过于频繁，请稍后重试（{code}）")
             if not isinstance(payload, dict) or not payload.get("state"):
                 http_status = int(getattr(resp, "status_code", 0) or 0)
                 biz_code = (
@@ -972,23 +1040,8 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                 err_msg = str((payload or {}).get("message") or (payload or {}).get("error") or "115 OpenAPI downurl 返回失败")
                 # M-13: 将 HTTP 状态码与业务错误码编入异常文本，确保 405/429 命中 _is_115_risk_or_ratelimit 绝不二次回退 Web
                 raise RuntimeError(f"115 OpenAPI downurl 失败 (http={http_status}, code={biz_code}): {err_msg}")
-            data_obj = payload.get("data")
-            if isinstance(data_obj, dict):
-                if "url" in data_obj:
-                    u_obj = data_obj.get("url")
-                    direct = str(u_obj.get("url") if isinstance(u_obj, dict) else (u_obj or "")).strip()
-                    if direct:
-                        return direct
-                for item in data_obj.values():
-                    if not isinstance(item, dict):
-                        continue
-                    u_obj = item.get("url")
-                    if isinstance(u_obj, dict):
-                        direct = str(u_obj.get("url") or "").strip()
-                        if direct:
-                            return direct
-                    elif isinstance(u_obj, str) and u_obj.strip():
-                        return u_obj.strip()
+            if direct := download_url(payload.get("data")):
+                return direct
             raise RuntimeError("115 OpenAPI downurl 未包含有效直链")
 
     # 115 生活事件类型编码映射（对齐 p115client / P115StrmHelper 完整规范）
@@ -1590,14 +1643,12 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         try:
             resp = self._request(share_session, "GET", url, timeout=15)
             data = self._safe_json(resp)
-            if data.get("data", {}).get("shareinfo",{}).get("forbid_reason"):
-                return {
-                "status": 400,
-                "code": 1,
-                "message": data.get("data", {}).get("shareinfo",{}).get("forbid_reason","分享链接无效或已失效"),
-            }
-            if data.get("state") and data.get("data", {}).get("list"):
-                share_title_115 = str((data.get("data") or {}).get("shareinfo", {}).get("share_title") or "").strip()
+            payload = data.get("data") or {}
+            share_info = payload.get("shareinfo") if isinstance(payload.get("shareinfo"), dict) else {}
+            user_info = payload.get("userinfo") if isinstance(payload.get("userinfo"), dict) else {}
+            if share_info.get("forbid_reason"):
+                return {"status": 400, "code": 1, "message": share_info["forbid_reason"]}
+            if data.get("state") and payload.get("list"):
                 return {
                     "status": 200,
                     "code": 0,
@@ -1605,17 +1656,20 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                         "stoken": f"{pwd_id}:{passcode}",
                         "share_code": pwd_id,
                         "receive_code": passcode,
-                        "title": share_title_115,
+                        "title": str(share_info.get("share_title") or "").strip(),
+                        "create_time": share_info.get("create_time"),
+                        "expire_time": share_info.get("expire_time"),
+                        "user_id": user_info.get("user_id"),
                     },
                     "message": "success",
                 }
             return {
                 "status": 400,
                 "code": 1,
-                "message": data.get("error", "分享链接无效或已失效"),
+                "message": data.get("error") or "获取分享信息失败",
             }
-        except Exception as e:
-            return {"status": 500, "code": 1, "message": f"网络异常: {e}"}
+        except Exception:
+            return {"status": 500, "code": 1, "message": "无法读取分享，请稍后重试"}
 
     def get_detail(
         self,
@@ -1634,58 +1688,47 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         receive_code = parts[1] if len(parts) > 1 else ""
         cid = pdir_fid if pdir_fid and str(pdir_fid) != "0" else ""
 
+        from app.extensions.adapters.cloud115_share_cookie_cache import evict_cached_share_cookies, make_cookie_cache_key
+
         share_session = self._create_share_session(share_code, receive_code)
+        used_cached_cookie = bool(getattr(share_session, "_casx_from_cookie_cache", False))
+        for attempt in range(2):
+            try:
+                full_path = self._resolve_share_path(share_session, share_code, receive_code, cid) if (cid and fetch_share_full_path) else []
+                rows = self._share_snap_rows(share_session, share_code, receive_code, cid)
+                return {"code": 0, "message": "success", "data": {"list": rows, "full_path": full_path}, "metadata": {"_total": len(rows)}}
+            except Exception as exc:
+                if isinstance(exc, PaginationLimitError):
+                    return {"code": 1, "truncated": True, "message": "分享目录不完整，请稍后重试", "data": {"list": []}}
+                if attempt == 0 and used_cached_cookie:
+                    evict_cached_share_cookies(make_cookie_cache_key(self, share_code, receive_code))
+                    share_session = self._create_share_session(share_code, receive_code, force_refresh=True)
+                    used_cached_cookie = False
+                    continue
+                if isinstance(exc, AdapterProtocolError):
+                    return exc.to_error_response()
+                return {"code": 1, "message": "获取分享详情失败，请稍后重试", "data": {"list": []}}
+        return {"code": 1, "message": "获取分享详情失败", "data": {"list": []}}
 
-        # 当请求了完整路径且 cid 不为根时，通过 BFS 解析路径
-        full_path = []
-        if cid and fetch_share_full_path:
-            full_path = self._resolve_share_path(
-                share_session, share_code, receive_code, cid
-            )
-
-        list_merge = []
-        offset = 0
-        limit = 50
-
-        while True:
+    def _share_snap_rows(self, session, share_code: str, receive_code: str, cid: str) -> List[Dict]:
+        def fetch(offset: int, limit: int):
             url = (
                 f"{self.WEB_URL}/webapi/share/snap"
                 f"?share_code={share_code}&offset={offset}&limit={limit}"
                 f"&asc=0&cid={cid}&receive_code={receive_code}&format=json"
             )
-            try:
-                resp = self._request(share_session, "GET", url, timeout=15)
-                data = self._safe_json(resp)
-                if not data.get("state"):
-                    return {
-                        "code": 1,
-                        "message": data.get("error", "获取分享信息失败"),
-                        "data": {"list": []},
-                    }
-                file_list = data.get("data", {}).get("list", [])
-                if not file_list:
-                    break
-                for item in file_list:
-                    list_merge.append(self._convert_share_item(item))
-                if len(file_list) < limit:
-                    break
-                offset += limit
-            except Exception as e:
-                return {
-                    "code": 1,
-                    "message": f"获取分享详情失败: {e}",
-                    "data": {"list": []},
-                }
+            resp = self._request(session, "GET", url, timeout=15)
+            body = self._safe_json_dict(resp, required_keys=("state",), context="115 share")
+            if not body["state"]:
+                raise AdapterProtocolError(body.get("error") or "获取分享信息失败", reason="api_state_false")
+            rows = self._safe_json_dict(body, required_keys=("data.list",), context="115 share")["data"]["list"]
+            if not isinstance(rows, list) or any(
+                not isinstance(row, dict) or not row.get("n") or not row.get("fid", row.get("cid")) for row in rows
+            ):
+                raise AdapterProtocolError("115 分享列表格式异常", reason="invalid_share_list", protocol_drift=True)
+            return rows, *self._directory_hints(body, body["data"])
 
-        return {
-            "code": 0,
-            "message": "success",
-            "data": {
-                "list": list_merge,
-                "full_path": full_path,
-            },
-            "metadata": {"_total": len(list_merge)},
-        }
+        return self._paginate_by_offset(fetch, convert_item=self._convert_share_item, limit=50, drive_label="115 分享")
 
     def _resolve_share_path(
         self,
@@ -1706,41 +1749,13 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         for _ in range(max_depth):
             next_queue = []
             for current_cid, current_path in queue:
-                offset = 0
-                limit = 50
-                while True:
-                    url = (
-                        f"{self.WEB_URL}/webapi/share/snap"
-                        f"?share_code={share_code}&offset={offset}&limit={limit}"
-                        f"&asc=0&cid={current_cid}"
-                        f"&receive_code={receive_code}&format=json"
-                    )
-                    try:
-                        resp = self._request(share_session, "GET", url, timeout=15)
-                        data = self._safe_json(resp)
-                        if not data.get("state"):
-                            break
-                        file_list = data.get("data", {}).get("list", [])
-                        if not file_list:
-                            break
-                        for item in file_list:
-                            is_dir = "fid" not in item
-                            if not is_dir:
-                                continue
-                            item_cid = str(item.get("cid", ""))
-                            item_name = item.get("n", "")
-                            new_path = current_path + [
-                                {"fid": item_cid, "file_name": item_name}
-                            ]
-                            if item_cid == target_cid:
-                                return new_path
-                            next_queue.append((item_cid, new_path))
-                        if len(file_list) < limit:
-                            break
-                        offset += limit
-                    except Exception as exc:
-                        logger.debug("[115] _resolve_share_path 分页中断: %s", exc)
-                        break
+                for item in self._share_snap_rows(share_session, share_code, receive_code, current_cid):
+                    if not item["dir"]:
+                        continue
+                    new_path = current_path + [{"fid": item["fid"], "file_name": item["file_name"]}]
+                    if item["fid"] == target_cid:
+                        return new_path
+                    next_queue.append((item["fid"], new_path))
             if not next_queue:
                 break
             queue = next_queue
@@ -1785,7 +1800,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             resp = self._request(self.auth_session, "GET", f"{api_base}/files", params=params, timeout=(10, 25))
             data = self._safe_json(resp)
             if not data.get("state"):
-                raise AdapterProtocolError(str(data.get("error") or "获取目录列表失败"), reason="api_state_false", code=1)
+                raise AdapterProtocolError(str(data.get("error") or "获取目录列表失败"), reason="api_state_false", code=limited(resp, data) or 1)
             if "data" not in data or not isinstance(data.get("data"), list):
                 raise AdapterProtocolError(
                     "protocol_drift: 115 Web 列目录响应缺少 data 列表字段",
@@ -1793,16 +1808,12 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                     code=1,
                     protocol_drift=True,
                 )
-            raw_count = data.get("count")
-            try:
-                total_count = int(raw_count) if raw_count is not None else 0
-            except (TypeError, ValueError):
-                total_count = 0
-            return data["data"], total_count, None
+            return data["data"], *self._directory_hints(data)
 
+        info = {}
         try:
             list_merge = self._paginate_by_offset(
-                _fetch,
+                _fetch, page_info=info,
                 convert_item=self._convert_dir_item,
                 limit=limit,
                 max_pages=500,
@@ -1814,12 +1825,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         except Exception as exc:
             return {"code": 1, "message": f"获取目录失败: {exc}", "data": {"list": []}}
         logger.debug("[115] ls_dir result: %d items", len(list_merge))
-        return {
-            "code": 0,
-            "message": "success",
-            "data": {"list": list_merge},
-            "metadata": {"_total": len(list_merge)},
-        }
+        return self._directory_result(list_merge, info, max_items=max_items)
 
     def list_subtree_files_flat(
         self,
@@ -1845,7 +1851,8 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         offset = max(0, int(start_offset or 0))
         pages = 0
         total_fetched = 0
-        total_count = 0
+        total_count, promised = 0, False
+        progress = FlatProgress()
         streaming_cb = callable(on_page_items)
         items_out: List[Dict[str, Any]] = []
         truncated = False
@@ -1854,19 +1861,6 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         eff_max_pages = max(1, int(max_pages or 2000))
 
         while pages < eff_max_pages:
-            if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
-                return {
-                    "code": 0,
-                    "message": "paused",
-                    "data": {"list": items_out},
-                    "truncated": False,
-                    "paused": True,
-                    "pages": pages,
-                    "fetched": total_fetched,
-                    "next_offset": offset,
-                    "total_count": total_count,
-                    "source": "openapi" if use_open else "web",
-                }
             pages += 1
             data: Any = None
             last_err_msg = ""
@@ -2018,18 +2012,19 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                     "next_offset": offset,
                     "total_count": total_count,
                 }
-
-            raw_list = data.get("data") or []
-            total_count = int(data.get("count") or total_count or 0)
+            raw_list = data.get("data")
+            declared, more = self._directory_hints(data)
+            total_count = max(declared, total_count)
             if not isinstance(raw_list, list) or not raw_list:
+                truncated = bool(not isinstance(raw_list, list) or offset < total_count or more or promised)
                 break
-
+            promised = more
             page_converted: List[Dict[str, Any]] = []
             for raw in raw_list:
                 if not isinstance(raw, dict):
                     continue
                 if use_open:
-                    if str(raw.get("fc") or "") == "0":
+                    if str(raw.get("fc")) == "0":
                         continue
                     fid_val = str(raw.get("fid") or "").strip()
                     pfid_val = str(raw.get("pid") or raw.get("cid") or target_cid).strip()
@@ -2044,7 +2039,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                             "file_type": 1,
                             "dir": False,
                             "size": int(raw.get("fs") or raw.get("s") or 0),
-                            "updated_at": int(raw.get("upt") or raw.get("te") or 0) * 1000,
+                            "updated_at": parse_remote_timestamp_ms(raw.get("upt") or raw.get("te")),
                             "pickcode": str(raw.get("pc") or "").strip(),
                             "sha1": str(raw.get("sha1") or raw.get("sha") or "").strip(),
                         }
@@ -2056,6 +2051,9 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                     conv["parent_fid"] = str(raw.get("cid") or raw.get("pid") or target_cid).strip()
                     page_converted.append(conv)
 
+            if not progress.accept(data, page_converted, offset):
+                truncated = True
+                break
             offset += len(raw_list)
             total_fetched += len(page_converted)
             if max_items > 0 and total_fetched >= max_items:
@@ -2071,7 +2069,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                         "code": 0,
                         "message": "stopped_by_consumer",
                         "data": {"list": []},
-                        "truncated": False,
+                        "truncated": True,
                         "paused": bool(cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set()),
                         "pages": pages,
                         "fetched": total_fetched,
@@ -2089,17 +2087,16 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                     logger.debug("115 flat page progress callback skipped: %s", prog_exc)
             if truncated:
                 break
-            if total_count > 0 and offset >= total_count:
-                break
-            if len(raw_list) < limit:
+            if (total_count and offset >= total_count) or len(raw_list) < limit or more is False:
+                truncated = bool(more or offset < total_count)
                 break
             if pages >= eff_max_pages:
                 truncated = True
                 break
 
         return {
-            "code": 0,
-            "message": "success",
+            "code": int(bool(truncated and not max_items)),
+            "message": "文件列表不完整，请稍后重新扫描" if truncated else "success",
             "data": {"list": items_out},
             "truncated": truncated,
             "pages": pages,
@@ -2159,10 +2156,10 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                 f"{self.WEB_URL}/s/{share_code}?password={receive_code}&",
                 timeout=15,
             )
-        except Exception as e:
+        except Exception:
             return {
                 "code": 1,
-                "message": f"访问分享页面失败: {e}",
+                "message": "访问分享页面失败，请稍后重试",
                 "data": {},
             }
         # 注入用户 cookie（转存需要登录态）
@@ -2181,19 +2178,16 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             "file_id": ",".join(fid_token_list),
         }
         logger.info(f"[115] receive: {url}, file_id={data['file_id']}")
-        errors = []
         try:
-            resp = self._request(save_session, "POST", url, data=data, timeout=30)
+            resp = self._request(save_session, "POST", url, data=data, timeout=30, idempotent=False)
             result = self._safe_json(resp)
-            logger.info(f"[115] receive resp: {result}")
-            if not result.get("state"):
-                errors.append(result.get("error", "转存失败"))
-        except Exception as e:
-            errors.append(str(e))
-
-        if errors:
-            return {"code": 1, "message": "; ".join(errors), "data": {}}
-
+        except Exception as exc:
+            logger.warning("115 receive unconfirmed error=%s", type(exc).__name__)
+            return {"code": -1, "uncertain": True, "message": type(exc).__name__, "data": {}}
+        if not result.get("state"):
+            if result.get("uncertain") or "state" not in result or resp.status_code >= 500 or resp.status_code == 408:
+                return {"code": -1, "uncertain": True, "message": "115 转存回执不确定", "data": {}}
+            return {"code": 1, "message": result.get("error") or "转存失败", "data": {}}
         saved_fids = self.align_saved_fids_from_dir(
             to_pdir_fid if to_pdir_fid else "0",
             file_names,
@@ -2262,8 +2256,10 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                     ),
                     None,
                 )
-                if existing_dir and existing_dir.get("fid"):
-                    current_cid = str(existing_dir["fid"])
+                if existing_dir:
+                    current_cid = positive_id(existing_dir.get("fid"))
+                    if not current_cid:
+                        return {"code": 1, "message": "无法确认上级目录，已停止创建"}
                     continue
 
                 data = {"pid": current_cid, "cname": part}
@@ -2276,13 +2272,13 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                 )
                 result = self._safe_json(resp)
                 if result.get("state"):
-                    current_cid = str(result.get("cid") or result.get("file_id") or "")
+                    current_cid = positive_id(result.get("cid") or result.get("file_id"))
                     if current_cid:
                         continue
 
                 # 目录可能是并发创建成功，或接口成功但未返回 cid，重新按当前层路径解析一次
                 existing = self.get_fids([current_path])
-                if existing and existing[0].get("fid"):
+                if existing and existing[0].get("dir") and positive_id(existing[0].get("fid")):
                     current_cid = str(existing[0]["fid"])
                     continue
 
@@ -2355,9 +2351,13 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         except Exception as e:
             return {"code": 1, "message": f"移动失败: {e}"}
 
-    def delete(self, filelist: List[str]) -> Dict:
-        """删除文件"""
-        data = {"pid": "0"}
+    def delete(self, filelist: List[str], *, expected_parent_fid: str = "0") -> Dict:
+        """Bind managed deletes to the parent observed in the fresh listing."""
+        if not isinstance(filelist, list) or not filelist or not all(positive_id(fid) for fid in filelist):
+            return {"code": 1, "message": "无法确认要回收的文件，已停止删除"}
+        if str(expected_parent_fid) != "0" and not positive_id(expected_parent_fid):
+            return {"code": 1, "message": "无法确认文件所在的目录，已停止删除"}
+        data = {"pid": str(expected_parent_fid)}
         for i, fid in enumerate(filelist):
             data[f"fid[{i}]"] = fid
         try:
@@ -2488,12 +2488,16 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         """彻底清理/清空 115 回收站（POST https://webapi.115.com/rb/secret_del，tid + password）。
 
         - `record_ids` 非空时分批按 `tid=id1,id2,...` 仅彻底删除指定条目；
-        - `record_ids` 为 None/空时传 `tid=""` 清空整个回收站；
+        - `record_ids` 仅为 None 时传 `tid=""` 清空整个回收站；
         - `password` 为 6 位 115 安全密钥；未填写时按 p115client 约定传 `"000000"`（115 关闭安全密钥校验时直接通过）。
         """
         raw_pwd = str(password if password is not None else (self.config or {}).get("recycle_password") or "").strip()
         pwd_param = f"{raw_pwd:>06}" if raw_pwd else "000000"
         cleaned = [str(rid).strip() for rid in (record_ids or []) if str(rid).strip()]
+        if record_ids is not None and (not isinstance(record_ids, list) or not cleaned
+                                       or len(cleaned) != len(record_ids)
+                                       or any(r in {"0", "None", "False", "True"} or not re.fullmatch(r"[A-Za-z0-9_-]+", r) for r in cleaned)):
+            return {"code": 1, "message": "请选择有效的回收站记录，已停止清理"}
         batches: List[str] = (
             [",".join(cleaned[i : i + 100]) for i in range(0, len(cleaned), 100)]
             if cleaned
@@ -2529,6 +2533,11 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
     #  路径/文件 ID 解析
     # ----------------------------------------------------------------
 
+    def list_replica_directory(self, path: str) -> list[dict]:
+        from .replica_directory import replica_directory
+        chain, rows = replica_directory(self, path)
+        return [dict(row, verified_parent_fid=chain[-1]) for row in rows]
+
     def get_fids(self, file_paths: List[str]) -> List[Dict]:
         """根据路径获取文件 ID（需逐级遍历目录）"""
         results = []
@@ -2540,26 +2549,21 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
 
             parts = path.split("/")
             current_cid = "0"
-            found = True
-            for part in parts:
-                if not part:
-                    continue
-                dir_list = self.ls_dir(current_cid)
-                if dir_list.get("code") != 0:
-                    found = False
+            for idx, part in enumerate(parts):
+                listing = self.ls_dir(current_cid)
+                if listing.get("code") != 0 or listing.get("truncated"):
                     break
-                target = None
-                for item in dir_list.get("data", {}).get("list", []):
-                    if item.get("file_name") == part:
-                        target = item
-                        break
-                if target:
-                    current_cid = target.get("fid", "0")
-                else:
-                    found = False
+                matches = [it for it in listing["data"]["list"] if it.get("file_name") == part]
+                if len(matches) != 1:
                     break
-            if found:
-                results.append({"file_path": f"/{path}", "fid": current_cid})
+                target = matches[0]
+                if any(str(target[k]) != current_cid for k in ("pid", "parent_fid", "parent_id", "pdir_fid", "cid") if k in target):
+                    break
+                current_cid = positive_id(target.get("fid"))
+                if not current_cid or (idx < len(parts) - 1 and not target.get("dir")):
+                    break
+            else:
+                results.append({"file_path": f"/{path}", "fid": current_cid, "dir": target.get("dir")})
         return results
 
     def extract_url(self, url: str) -> Tuple[Optional[str], str, Any, List]:
@@ -2584,13 +2588,24 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             own_id = str(item.get("cid", ""))
         else:
             own_id = str(item.get("fid", ""))
+        digests = {}
+        if not is_dir:
+            for algo, length, keys in (("md5", 32, ("md5", "MD5")), ("sha1", 40, ("sha1", "sha", "Sha1", "SHA1"))):
+                for key in keys:
+                    value = str(item.get(key) or "").strip().lower()
+                    if value.startswith('"') and value.endswith('"'):
+                        value = value[1:-1]
+                    if len(value) == length and re.fullmatch("[a-f0-9]+", value):
+                        digests[algo] = value
+                        break
         return {
+            **digests,
             "fid": own_id,
             "file_name": item.get("n", ""),
             "file_type": 0 if is_dir else 1,
             "dir": bool(is_dir),
             "size": item.get("s", 0),
-            "updated_at": int(item.get("t", 0))*1000,
+            "updated_at": parse_remote_timestamp_ms(item.get("t")),
             "share_fid_token": own_id,
             "obj_category": self._get_category(item.get("ico", "")),
         }
@@ -2610,6 +2625,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         raw_t = item.get("te") or item.get("t") or 0
         updated_val = self._parse_115_time_ms(raw_t)
         return {
+            **self._parent_fields(item, is_dir),
             "fid": own_id,
             "file_name": item.get("n", ""),
             "file_type": 0 if is_dir else 1,
@@ -2735,7 +2751,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         def _is_115_risk_or_ratelimit(msg: str, errno_val: Any = None) -> bool:
             low = str(msg or "").lower()
             code_s = str(errno_val or "").strip()
-            if code_s in ("405", "40501", "429", "99"):
+            if code_s in ("405", "40501", "429", "99", "40140121") or "40140121" in low:
                 return True
             return any(
                 kw in low
@@ -2808,23 +2824,8 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                     continue
                 decoded_bytes = m115_decode(enc_data, key)
                 decoded_obj = json.loads(decoded_bytes.decode("utf-8", errors="ignore"))
-                if isinstance(decoded_obj, dict):
-                    # chrome/downurl 返回 {fid: {file_name, file_size, url: {url: "..."}}}
-                    if "url" in decoded_obj:
-                        u_obj = decoded_obj.get("url")
-                        direct = str(u_obj.get("url") if isinstance(u_obj, dict) else (u_obj or "")).strip()
-                        if direct:
-                            return direct
-                    for item in decoded_obj.values():
-                        if not isinstance(item, dict):
-                            continue
-                        u_obj = item.get("url")
-                        if isinstance(u_obj, dict):
-                            direct = str(u_obj.get("url") or "").strip()
-                            if direct:
-                                return direct
-                        elif isinstance(u_obj, str) and u_obj.strip():
-                            return u_obj.strip()
+                if direct := download_url(decoded_obj):
+                    return direct
                 last_err = "115 downurl 解密后未包含有效直链"
             except _Cloud115RateLimitError:
                 raise
@@ -2899,24 +2900,14 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
     offline_supported_schemes: tuple[str, ...] = ("magnet", "http", "https", "ed2k", "ftp")
 
     def _extract_uid_from_cookie(self) -> str:
-        raw = str(self.auth_session.cookies.get("UID") or "")
-        if not raw and self.cookie:
-            m = re.search(r"(?:^|;\s*)UID=([^;\s]+)", self.cookie)
-            if m:
-                raw = m.group(1)
-        if "_" in raw:
-            return raw.split("_", 1)[0].strip()
-        return raw.strip()
+        from app.core.cloud115_identity import extract_115_uid
+
+        return extract_115_uid({"UID": self.auth_session.cookies.get("UID")}) or extract_115_uid(self.cookie)
 
     def _fetch_offline_sign(self) -> tuple[str, str, str]:
         """获取 115 离线接口所需的 uid / sign / time。"""
-        from app.core.http import DEFAULT_HTTP_TIMEOUT
-
         uid = self._extract_uid_from_cookie()
-        resp = self.auth_session.get(
-            "https://115.com/?ct=offline&ac=space",
-            timeout=DEFAULT_HTTP_TIMEOUT,
-        )
+        resp = self.auth_session.get("https://115.com/?ct=offline&ac=space", timeout=DEFAULT_HTTP_TIMEOUT)
         resp.raise_for_status()
         payload = resp.json() if resp.text else {}
         sign = str((payload or {}).get("sign") or "").strip()
@@ -2926,40 +2917,17 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         return uid, sign, ts
 
     def _resolve_or_create_offline_cid(self, save_dir: str) -> str:
-        target = "/" + str(save_dir or "/离线下载").strip().strip("/")
-        if target == "/":
-            return "0"
-        fids = self.get_fids([target])
-        if fids and fids[0].get("fid"):
-            return str(fids[0]["fid"])
-        try:
-            mk = self.mkdir(target)
-            if isinstance(mk, dict):
-                fid = str((mk.get("data") or {}).get("fid") or mk.get("cid") or mk.get("fid") or "").strip()
-                if fid:
-                    return fid
-        except Exception as exc:
-            logger.debug("115 离线目标目录创建跳过 %s: %s", target, exc)
-        fids_after = self.get_fids([target])
-        if fids_after and fids_after[0].get("fid"):
-            return str(fids_after[0]["fid"])
-        return "0"
+        return offline_cid(self, save_dir)
 
     def submit_offline(self, urls: list[str], *, save_dir: str = "/离线下载") -> dict[str, Any]:
-        from app.core.http import DEFAULT_HTTP_TIMEOUT
-
         clean_urls = [str(u or "").strip() for u in (urls or []) if str(u or "").strip()]
         if not clean_urls:
             raise ValueError("OFFLINE_SUBMIT_FAILED: 离线下载链接列表不能为空")
-        wp_path_id = self._resolve_or_create_offline_cid(save_dir)
+        wp_path_id = positive_id(self._resolve_or_create_offline_cid(save_dir))
+        if not wp_path_id:
+            raise RuntimeError("OFFLINE_SUBMIT_FAILED: 无法确认离线下载文件夹，已停止提交")
         uid, sign, ts = self._fetch_offline_sign()
-        form: dict[str, Any] = {
-            "wp_path_id": wp_path_id,
-            "uid": uid,
-            "sign": sign,
-            "time": ts,
-            "savepath": "",
-        }
+        form: dict[str, Any] = {"wp_path_id": wp_path_id, "uid": uid, "sign": sign, "time": ts, "savepath": ""}
         if len(clean_urls) == 1:
             form["url"] = clean_urls[0]
             endpoint = "https://115.com/web/lixian/?ct=lixian&ac=add_task_url"
@@ -2968,24 +2936,31 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                 form[f"url[{idx}]"] = u
             endpoint = "https://115.com/web/lixian/?ct=lixian&ac=add_task_urls"
 
-        resp = self.auth_session.post(endpoint, data=form, timeout=DEFAULT_HTTP_TIMEOUT)
+        resp = self.auth_session.post(endpoint, data=form, timeout=DEFAULT_HTTP_TIMEOUT, allow_redirects=False)
         resp.raise_for_status()
         payload = resp.json() if resp.text else {}
-        if not isinstance(payload, dict) or not payload.get("state"):
+        if not isinstance(payload, dict):
+            raise RuntimeError("OFFLINE_SUBMIT_FAILED: 115 未确认离线任务是否提交成功")
+        if payload.get("state") not in (True, 1):
             err = str((payload or {}).get("error_msg") or (payload or {}).get("errtype") or "115 离线提交失败")
             raise RuntimeError(f"OFFLINE_SUBMIT_FAILED: {err}")
 
         results = payload.get("result") or []
-        first = results[0] if isinstance(results, list) and results else payload
+        if not isinstance(results, list) or any(not isinstance(r, dict) or r.get("state", True) not in (True, 1) for r in results):
+            raise RuntimeError("OFFLINE_SUBMIT_FAILED: 115 未确认离线任务是否提交成功")
+        first = results[0] if results else payload
         info_hash = str(first.get("info_hash") or payload.get("info_hash") or "").strip()
+        # URL 或本地提取的 BTIH 只供查询。删文件还需要提交回执与远端结果一致。
+        receipt = {}
+        if info_hash and len(clean_urls) == 1 and first.get("state", True) and len(results) <= 1:
+            receipt = {"hash": info_hash, "file_id": str(first.get("file_id") or ""),
+                       "task_id": str(first.get("task_id") or "")}
         if not info_hash:
-            m = re.search(r"btih:([a-zA-Z0-9]{32,40})", clean_urls[0], re.IGNORECASE)
+            m = re.search(r"^magnet:.*?btih:([a-zA-Z0-9]{32,40})", clean_urls[0], re.IGNORECASE)
             info_hash = m.group(1).lower() if m else clean_urls[0]
-        return {"task_id": info_hash, "wp_path_id": wp_path_id, "raw": payload}
+        return {"task_id": info_hash, "wp_path_id": wp_path_id, "receipt": receipt, "raw": payload}
 
     def list_offline(self) -> list[dict[str, Any]]:
-        from app.core.http import DEFAULT_HTTP_TIMEOUT
-
         uid, sign, ts = self._fetch_offline_sign()
         resp = self.auth_session.post(
             "https://115.com/web/lixian/?ct=lixian&ac=task_lists",
@@ -2993,38 +2968,61 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             timeout=DEFAULT_HTTP_TIMEOUT,
         )
         resp.raise_for_status()
-        payload = resp.json() if resp.text else {}
-        tasks = payload.get("tasks") if isinstance(payload, dict) else []
+        payload = self._safe_json_dict(resp, required_keys=("tasks",), context="115 offline")
+        tasks = payload["tasks"]
+        if not isinstance(tasks, list):
+            raise AdapterProtocolError("115 离线列表格式异常", reason="invalid_tasks", protocol_drift=True)
         out: list[dict[str, Any]] = []
         for item in tasks or []:
             if not isinstance(item, dict):
                 continue
             status_num = int(item.get("status", 0) or 0)
             pct = float(item.get("percentDone") or 0.0)
-            if status_num == 2 or pct >= 100.0:
-                state = "done"
-            elif status_num < 0:
+            if status_num < 0:
                 state = "failed"
-            elif status_num == 1:
-                state = "running"
+            elif status_num == 2 or pct >= 100.0:
+                state = "done"
             else:
-                state = "pending"
-            out.append({"task_id": str(item.get("info_hash") or ""), "url": str(item.get("url") or ""), "name": str(item.get("name") or ""), "state": state, "percent": round(pct, 1), "size": int(item.get("size") or 0), "file_id": str(item.get("file_id") or "")})
+                state = "running" if status_num == 1 else "pending"
+            out.append({"task_id": str(item.get("info_hash") or ""), "url": str(item.get("url") or ""),
+                        "remote_id": str(item.get("task_id") or ""), "wp_path_id": item.get("wp_path_id"),
+                        "name": str(item.get("name") or ""), "state": state, "percent": round(pct, 1),
+                        "size": int(item.get("size") or 0), "file_id": str(item.get("file_id") or "")})
         return out
 
+    @staticmethod
+    def _offline_key(value):
+        value = str(value or "").strip()
+        # 仅协议和主机允许忽略大小写。用户信息、路径、查询及片段按原文比较。
+        match = re.match(r"^([\w+.-]+://)([^/?#]*)(.*)$", value)
+        if match:
+            user, sep, host = match[2].rpartition("@")
+            return match[1].lower() + user + sep + host.lower() + match[3]
+        return value.lower() if ":" not in value else value
+
     def query_offline(self, task_id: str) -> dict[str, Any]:
-        tid = str(task_id or "").strip().lower()
-        for item in self.list_offline():
-            item_url = str(item.get("url") or "").strip().lower()
-            if item["task_id"].lower() == tid or (item_url and item_url == tid):
-                return {"state": item["state"], "percent": item["percent"], "files": [{"name": item["name"], "size": item["size"], "file_id": item["file_id"]}] if item["name"] else [], "error": None if item["state"] != "failed" else "115 离线任务下载失败"}
-        return {"state": "pending", "percent": 0.0, "files": [], "error": None}
+        key = self._offline_key(task_id)
+        matches = [item for item in self.list_offline() if key and key in (
+            self._offline_key(item.get("task_id")), self._offline_key(item.get("url")))]
+        if len(matches) != 1:
+            done = bool(matches) and all(m["state"] == "done" for m in matches)
+            return {"state": "done" if done else "pending", "percent": 0.0, "files": [], "ambiguous": bool(matches), "error": None}
+        item = matches[0]
+        return {"state": item["state"], "percent": item.get("percent", 0.0),
+                "matched_hash": item.get("task_id"), "remote_id": item.get("remote_id"),
+                "wp_path_id": item.get("wp_path_id"),
+                "files": [{"name": item["name"], "size": item.get("size"), "file_id": item.get("file_id")}]
+                if item.get("name") else [], "error": None if item["state"] != "failed" else "115 离线任务下载失败"}
 
     supports_create_share: bool = True
 
     def create_share(self, fids: List[str], *, expire_days: int = 1, password: str = "") -> Dict[str, Any]:
         from app.extensions.adapters.drive_share_ops import cloud115_create_share
         return cloud115_create_share(self, fids, expire_days=expire_days, password=password)
+
+    def list_created_shares(self, *, since, until, ids_only=False):
+        from app.extensions.adapters.drive_share_ops import cloud115_list_shares
+        return cloud115_list_shares(self, since=since, until=until, ids_only=ids_only)
 
     def delete_share(self, share_id: str) -> Dict[str, Any]:
         from app.extensions.adapters.drive_share_ops import cloud115_delete_share

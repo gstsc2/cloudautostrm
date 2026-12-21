@@ -43,23 +43,23 @@ describe('v3.3.1 WP-D CreateTaskSheet & SourceModeAndQualitySection contracts', 
     expect(modeSrc).toContain('搜源方式与画质策略')
     expect(modeSrc).toContain('全自动托管')
     expect(modeSrc).toContain('自定义链接（按序转存）')
-    expect(modeSrc).toContain('动态按缺集搜源并真校验')
-    expect(modeSrc).toContain('115 磁力 / RSS 离线兜底')
+    expect(modeSrc).toContain('根据缺集和画质要求自动查找资源，无需填写链接')
+    expect(modeSrc).toContain('使用 115 离线下载')
     expect(modeSrc).toContain('检测全部状态')
     expect(modeSrc).toContain('addBackupFromInput')
     expect(shareSrc).toContain('账号选择与保存路径')
 
-    expect(formSrc).toContain('dynamic_search_each_run: state.dynamic_search_each_run')
-    expect(formSrc).toContain('magnet_fallback_enabled: state.magnet_fallback_enabled')
+    expect(formSrc).toContain("dynamic_search_each_run: sourceMode.value === 'auto'")
+    expect(formSrc).toContain('magnet_fallback_enabled: Boolean(state.magnet_fallback_enabled)')
     expect(formSrc).toContain('switchSourceMode')
 
-    expect(cardSrc).toContain('动态搜源追更')
+    expect(cardSrc).toContain('全自动无主链追更')
     expect(cardSrc).not.toContain('v-if="!isZeroLinkPending"')
 
     for (const src of [sheetSrc, tmdbSrc, modeSrc, shareSrc, cardSrc]) {
-      expect(src).not.toContain('永久')
-      expect(src).not.toContain('免费')
-      expect(src).not.toContain('备胎')
+      expect(src).not.toContain('\u6c38\u4e45')
+      expect(src).not.toContain('\u514d\u8d39')
+      expect(src).not.toContain('\u5907\u80ce')
     }
   })
 

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 
 SyncEndpointType = Literal["local", "openlist", "netdisk"]
@@ -37,13 +37,23 @@ class SyncStrategy(BaseModel):
     only_paths: list[str] | None = None
 
 
+def _check_delete_options(strategy: SyncStrategy) -> SyncStrategy:
+    if strategy.delete_source_after_sync and strategy.one_way_delete_extras:
+        raise ValueError("不能同时开启“同步后删除源文件”和“删除目标端多余文件”，否则下次同步会删除唯一副本。请只选一项。")
+    return strategy
+
+
+# 仅校验输入，保留旧任务的读取和修正能力。
+SyncStrategyIn = Annotated[SyncStrategy, AfterValidator(_check_delete_options)]
+
+
 class SyncTaskBase(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     enabled: bool = True
     source: SyncEndpoint
     target: SyncEndpoint
     mode: SyncMode = "one_way"
-    strategy: SyncStrategy = Field(default_factory=SyncStrategy)
+    strategy: SyncStrategyIn = Field(default_factory=SyncStrategy)
     drama_task_uids: list[str] = Field(default_factory=list)
     addition: dict[str, Any] = Field(default_factory=dict)
 
@@ -58,7 +68,7 @@ class SyncTaskUpdateIn(BaseModel):
     source: SyncEndpoint | None = None
     target: SyncEndpoint | None = None
     mode: SyncMode | None = None
-    strategy: SyncStrategy | None = None
+    strategy: SyncStrategyIn | None = None
     drama_task_uids: list[str] | None = None
     addition: dict[str, Any] | None = None
 
@@ -97,7 +107,7 @@ class SyncTaskOut(BaseModel):
 
 
 class SyncRunIn(BaseModel):
-    strategy: SyncStrategy | None = None
+    strategy: SyncStrategyIn | None = None
 
 
 class SyncCancelIn(BaseModel):

@@ -3,17 +3,14 @@ from __future__ import annotations
 import logging
 import re
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any
 
-logger = logging.getLogger(__name__)
+from app.services.media_parser.normalizers import trad_to_simp
 
-# 高频繁简对照（零外部依赖，覆盖常见影视剧名与网盘防和谐繁体字）
-_TRAD_TO_SIMP_MAP: dict[str, str] = str.maketrans(
-    "雲夢國劇傳記劍龍鳳風華時愛戀歲慶餘歸離門問間開關電飛馬鳥魚鳴麗紅藍綠黃塵錄鏡雙絕紀俠義漢語說話詩書畫樂視頻網盤完結號檔動綜藝長風破浪萬里長安長相思蒼蘭訣蓮花樓墨雨雲間慶餘年與鳳行長月燼明寧安如夢一念關山繁花追風者玫瑰的故事唐朝詭事錄九重紫永夜星河國色芳華大奉打更人藏海傳赴山海凡人修仙傳劍來斬神吞噬星空完美世界斗破蒼穹遮天仙逆誅仙",
-    "云梦国剧传记剑龙凤风华时爱恋岁庆余归离门问间开关电飞马鸟鱼鸣丽红蓝绿黄尘录镜双绝纪侠义汉语说话诗书画乐视频网盘完结号档动综艺长风破浪万里长安长相思苍兰诀莲花楼墨雨云间庆余年与凤行长月烬明宁安如梦一念关山繁花追风者玫瑰的故事唐朝诡事录九重紫永夜星河国色芳华大奉打更人藏海传赴山海凡人修仙传剑来斩神吞噬星空完美世界斗破苍穹遮天仙逆诛仙",
-)
+logger = logging.getLogger(__name__)
 
 # GB2312 一级汉字（3755 常用字）按拼音首字母严格递增的区位码边界（纯标准库实现零依赖拼音首字母）
 _GB2312_INITIAL_BOUNDS: tuple[tuple[int, str], ...] = (
@@ -42,6 +39,25 @@ _GB2312_INITIAL_BOUNDS: tuple[tuple[int, str], ...] = (
     (0xD4D1, "z"),
 )
 
+# 首字母按常用读音优先，其余读音仅供逐字比对。
+_MEDIA_INITIALS = {
+    "藏": "zc", "长": "cz", "乐": "ly", "重": "cz", "行": "xh", "传": "cz",
+    "朝": "cz", "单": "ds", "曾": "zc", "解": "jx", "柏": "bp",
+    "瞒": "m", "帽": "m", "戴": "d", "隐": "y", "余": "y", "庆": "q",
+    "甄": "z", "嬛": "hx", "琅": "l", "琊": "y", "鬓": "b", "烬": "j",
+}
+_RE_LEADING_TAGS = re.compile(
+    r"^(?:(?:【[^】]+】|\[[^\]]+\]|\([^)]+\)|(?:[48]k|(?:720|1080|2160)p)(?=[\s._-]))[\s._-]*)+"
+)
+_RE_TITLE_SUFFIX = re.compile(
+    r"(?:s\d{1,2}(?:e\d{1,4})?|第[一二三四五六七八九十百两\d]+季|[48]k|(?:720|1080|2160)p|(?:19|20)\d{2})(?=$|[\W_])"
+)
+_DESCRIPTOR_PREFIXES = ("蓝光", "国语", "粤语", "粵语", "华语", "欧美", "日韩", "原盘", "高清", "4k")
+_DESCRIPTOR_SUFFIXES = ("版", "区", "音轨", "字幕", "原盘", "蓝光", "合集")
+_RE_MASKED_TITLE = re.compile(
+    r"[\u4e00-\u9fff][a-z][\u4e00-\u9fff]|(?:^|[\W_])[a-z][.·・。-]?[\u4e00-\u9fff][.·・。-][\u4e00-\u9fff]"
+    r"|[\u4e00-\u9fff](?:[.·・。][\u4e00-\u9fff]){2,}|^[a-z][\u4e00-\u9fff]{2,}[、.·][a-z]", re.I,
+)
 _RE_CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
 _RE_CJK_RUN = re.compile(r"[\u4e00-\u9fff]{2,}")
 _RE_ASCII_RUN = re.compile(r"[a-z]{2,}")
@@ -67,6 +83,10 @@ class ContentCheckResult:
     relevance_score: int
     episode_consistency_score: int
 
+    @property
+    def title_only(self) -> bool:
+        return self.blocked and self.reason.startswith("skip_content_mismatch:title_contradiction(")
+
 
 def normalize_simp_and_ascii(text: str | None) -> tuple[str, str]:
     """返回 `(简繁归一化文本, 去声调纯小写 ASCII 文本)`，兼容 `【Y】ún` → `yun`、`Y-雲-衤刀-另` → `y-云-衤刀-另`。"""
@@ -76,7 +96,7 @@ def normalize_simp_and_ascii(text: str | None) -> tuple[str, str]:
     # NFKD 分解带声调拉丁字母（如 ú -> u + combining acute），再丢弃组合变音符号
     nfkd = unicodedata.normalize("NFKD", raw)
     no_diacritics = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
-    simp = no_diacritics.translate(_TRAD_TO_SIMP_MAP)
+    simp = trad_to_simp(no_diacritics)
     ascii_only = re.sub(r"[^a-z]+", " ", simp.lower()).strip()
     return simp, ascii_only
 
@@ -85,7 +105,9 @@ def cjk_pinyin_initial(ch: str) -> str:
     """用 GB2312 一级字库区位码推算单个汉字拼音首字母（零外部依赖）。"""
     if not ch or len(ch) != 1 or not ("\u4e00" <= ch <= "\u9fff"):
         return ""
-    simp = ch.translate(_TRAD_TO_SIMP_MAP)
+    simp = trad_to_simp(ch)
+    if simp in _MEDIA_INITIALS:
+        return _MEDIA_INITIALS[simp][0]
     try:
         gb = simp.encode("gb2312")
     except UnicodeEncodeError as exc:
@@ -199,6 +221,61 @@ def resolve_dynamic_initial_min_files(
     return max(1, min(base, ref_ep - 1))
 
 
+def matches_work_name(texts, aliases, *, exact=False):
+    """季号来自目录时，须另有完整作品名或别名，不能靠零散重叠字。"""
+    names = [re.sub(r"[\W_]+", "", normalize_simp_and_ascii(alias)[0].casefold()) for alias in aliases or () if alias]
+    for text in filter(None, texts):
+        raw = normalize_simp_and_ascii(text)[0].casefold()
+        if not exact:
+            raw = _RE_LEADING_TAGS.sub("", raw) or raw
+        # 保留原文下标，区分标题内部的分隔符与标题结束后的分隔符。
+        positions = [i for i, ch in enumerate(raw) if ch.isalnum()]
+        candidate = "".join(raw[i] for i in positions)
+        masked = _looks_like_obfuscated_name(raw)
+
+        def at_boundary(end):
+            if end == len(candidate):
+                return True
+            if exact or end > len(candidate):
+                return False
+            pos = positions[end - 1] + 1
+            return not raw[pos].isalnum() or _RE_TITLE_SUFFIX.match(raw, pos) is not None
+
+        for name in names:
+            if len(name) < 2:
+                continue
+            if name == candidate:
+                return True
+            if not exact:
+                start = candidate.find(name)
+                while start >= 0:
+                    if at_boundary(start + len(name)):
+                        return True
+                    start = candidate.find(name, start + 1)
+            # Y-云-C-令：至少两个原字，其余位置须逐字命中拼音首字母。
+            if not masked or not _RE_CJK_RUN.fullmatch(name):
+                continue
+            initials = [_MEDIA_INITIALS.get(ch) or cjk_pinyin_initial(ch) for ch in name]
+            for offset in (0, 1) if candidate and candidate[0] in initials[0] else (0,):
+                end = offset + len(name)
+                if not at_boundary(end):
+                    continue
+                part = candidate[offset:end]
+                if (len(set(_RE_CJK_CHAR.findall(part))) >= 2
+                        and all(c == n or c in choices for c, n, choices in zip(part, name, initials))):
+                    return True
+    return False
+
+
+def masked_episode_matches(name, aliases):
+    """结构化单集允许逐字还原，但不能把前传或衍生剧当成正片。"""
+    if not _looks_like_obfuscated_name(name):
+        return False
+    head = re.split(r"(?i)S\d{1,2}E\d", name, maxsplit=1)[0].rstrip(" ._-")
+    head = re.sub(r"[\[(（【]?(?:19|20)\d{2}[\])）】]?$", "", head)
+    return matches_work_name([head], aliases, exact=True)
+
+
 def _has_positive_title_signal(
     identity_texts: list[str],
     sample_names: list[str],
@@ -231,11 +308,15 @@ def _has_positive_title_signal(
                 continue
             cjk_in_text = {ch for ch in _RE_CJK_CHAR.findall(simp) if ch not in _CJK_STOP_CHARS}
             overlap = cjk_in_text & tmdb_cjk_chars
-            if len(overlap) >= 2 or (len(tmdb_cjk_chars) == 1 and len(overlap) == 1):
+            if matches_work_name([raw_t], tmdb_names):
                 best = max(best, 3)
                 continue
-            if len(overlap) == 1:
+            # 单字加网盘编号或拆字只用于排序，不作为门③作品证明。
+            title_runs = _extract_explicit_cjk_title_runs(raw_t)
+            if overlap and not title_runs and _looks_like_obfuscated_name(raw_t):
                 best = max(best, 2)
+                continue
+            if title_runs:
                 continue
             # 检查纯拉丁/拼音/去声调（如 `YUNCHU` / `【Y】ún` / `ycl`）
             compact_ascii = re.sub(r"[^a-z]+", "", ascii_txt)
@@ -279,13 +360,85 @@ def _looks_like_obfuscated_name(text: str | None) -> bool:
     raw = str(text or "").strip()
     if not raw:
         return False
+    simp = normalize_simp_and_ascii(raw)[0].casefold()
+    for value in {simp, _RE_LEADING_TAGS.sub("", simp)}:
+        key = re.sub(r"[\W_]+", "", value)
+        if key.startswith(_DESCRIPTOR_PREFIXES) or key.endswith(_DESCRIPTOR_SUFFIXES):
+            return False
     # 含声调拉丁字母（如 ú/ǎ/ǐ）或用 `丨`/`丶`/`/`/`-` 高频隔开单字
     nfkd = unicodedata.normalize("NFKD", raw)
     if any(unicodedata.combining(ch) for ch in nfkd):
         return True
-    if "丨" in raw or "丶" in raw:
+    if "丨" in raw or "丶" in raw or _RE_MASKED_TITLE.search(nfkd):
         return True
-    return False
+    return bool(re.search(r"(?i)(?:[a-z]-[\u4e00-\u9fff]-[a-z]-[\u4e00-\u9fff]|-衤刀-|-(?:qk|bd|uc)-\d+-[a-f0-9]+)", raw))
+
+
+def extract_explicit_seasons_from_texts(texts: list[str] | tuple[str, ...]) -> set[int]:
+    """统一复用 resource_share_identity 季号范围展开实现（支持 S01-S04、第1-3季、全三季等）。"""
+    from app.services.resource_share_identity import extract_explicit_seasons_from_texts as _extract_seasons
+
+    return _extract_seasons(texts)
+
+
+def preview_episode_files(preview, mapper=None):
+    """只从正片及其实际父目录解析季集，帖子进度不参与。"""
+    from app.extensions.runtime.drama_orchestrator.season_subdir import explicit_season, season_dir_number
+    from app.services import drama_variety as variety
+    from app.services.share_identify import _get, _name, _path, preview_files
+    from app.services.share_preview_tree import main_episode_pairs
+
+    for row in preview_files(preview):
+        name = _name(row)
+        folders = _path(row, preview).split("/")[:-1]
+        if not name or variety.excluded(name, folders) or variety.uncertain_part(name):
+            continue
+        period = variety.period_evidence(name, folders)
+        if period:
+            yield period.season, period.episode, row
+            continue
+        seasons = {explicit_season(name), _get(row, "season")}
+        for folder in folders:
+            if not variety.season_pack(folder):
+                seasons.update((season_dir_number(folder), explicit_season(folder)))
+        seasons.discard(None)
+        if len(seasons) > 1:
+            continue
+        inherited = next(iter(seasons), None)
+        pairs = main_episode_pairs([name], season=inherited)
+        for sn, ep in pairs:
+            if _get(row, "episode") not in (None, ep):
+                continue
+            if mapper:
+                ep = mapper.episode(sn, ep)
+            if ep:
+                yield sn, ep, row
+
+
+def preview_max_episode(preview, season, mapper=None):
+    episodes = [ep for sn, ep, _ in preview_episode_files(preview, mapper) if season is None or sn == season]
+    for sn, ep in getattr(preview, "episode_pairs", None) or ():
+        if season is None or sn == season:
+            number = mapper.episode(sn, ep) if mapper else ep
+            if number:
+                episodes.append(number)
+    return max(episodes, default=None)
+
+
+def _season_file_counts(preview, samples):
+    # 旧预览只缓存少量样本，但可能保留了所有已扫描的季集对。
+    rows = preview if preview is not None else {"sample_names": samples}
+    counts = Counter(sn for sn, _, _ in preview_episode_files(rows) if sn is not None)
+    slots = Counter(sn for sn, _ in getattr(preview, "episode_pairs", None) or () if sn is not None)
+    return counts | slots
+
+
+def work_year(detail):
+    for key in ("first_air_date", "release_date", "year"):
+        value = str((detail or {}).get(key) or "")[:4]
+        if value.isdigit():
+            return int(value)
+    return None
 
 
 def evaluate_share_content_mismatch(
@@ -298,8 +451,10 @@ def evaluate_share_content_mismatch(
     expected_aired_episodes: int | None = None,
     actual_video_count: int = 0,
     actual_max_episode: int | None = None,
+    expected_season: int | None = None,
+    preview: Any = None,
 ) -> ContentCheckResult:
-    """D3 (INV-09): 预览网盘包内容后的双层反串剧守卫 + 相关度/集数一致度评分。"""
+    """D3 (INV-09) + v3.5.0 门③: 预览网盘包内容后的双层反串剧/反串季守卫 + 相关度/集数一致度评分。"""
     identity_texts = [
         str(x or "").strip()
         for x in ([share_title] + list(root_dir_names or [])[:3])
@@ -307,6 +462,21 @@ def evaluate_share_content_mismatch(
     ]
     samples = [str(x or "").strip() for x in (sample_names or [])[:8] if str(x or "").strip()]
     relevance = _has_positive_title_signal(identity_texts, samples, tmdb_names)
+    counts = _season_file_counts(preview, sample_names) if expected_season is not None else {}
+
+    # Layer 0: 显式同剧异季拦截（如目标第4季，包内仅显式出现第3季/S03）
+    if expected_season is not None and int(expected_season) > 0:
+        target_sn = int(expected_season)
+        pkg_seasons = extract_explicit_seasons_from_texts([*identity_texts, *(sample_names or ())])
+        if len(counts) > 1:
+            pkg_seasons.update(counts)
+        if pkg_seasons and target_sn not in pkg_seasons:
+            return ContentCheckResult(
+                blocked=True,
+                reason=f"skip_content_mismatch:season_contradiction(expected=S{target_sn:02d}, actual={sorted(pkg_seasons)})",
+                relevance_score=relevance,
+                episode_consistency_score=0,
+            )
 
     # 确定保守集数上限（兼顾帖子宣称与 TMDB 已播集数）
     ref_candidates = [int(x) for x in (claimed_episode, expected_aired_episodes) if x is not None and int(x) > 0]
@@ -317,6 +487,8 @@ def evaluate_share_content_mismatch(
     if ceiling_ep is not None and ceiling_ep > 0:
         actual_ep = int(actual_max_episode) if (actual_max_episode is not None and int(actual_max_episode) > 0) else None
         actual_files = max(0, int(actual_video_count or 0))
+        if len(counts) > 1 and expected_season in counts:
+            actual_files = counts[expected_season]
 
         # Layer 1A: 包内最大集号与宣称/已播集数严重背离（如宣称更 05 集但包内已有第 24 集）
         if actual_ep is not None:
@@ -357,20 +529,16 @@ def evaluate_share_content_mismatch(
             elif probe_val > ceiling_ep + 5:
                 consistency = 0
 
-    # Layer 2: 网盘真实标题或顶层目录含明确连续 ≥2 字非通用中文剧名，且与 TMDB 剧名零重叠（放行混淆拆字/拼音/通用目录）
-    if relevance == 0 and tmdb_names and identity_texts:
-        has_obfuscated = any(_looks_like_obfuscated_name(t) for t in identity_texts)
-        if not has_obfuscated:
-            unrelated_runs: list[str] = []
-            for t in identity_texts:
-                unrelated_runs.extend(_extract_explicit_cjk_title_runs(t))
-            if unrelated_runs:
-                return ContentCheckResult(
-                    blocked=True,
-                    reason=f"skip_content_mismatch:title_contradiction(package={unrelated_runs[0]!r})",
-                    relevance_score=0,
-                    episode_consistency_score=consistency,
-                )
+    # Layer 2: 样本或另一目录的弱信号不能覆盖明确的异剧标题。
+    for text in identity_texts if tmdb_names else ():
+        runs = _extract_explicit_cjk_title_runs(text)
+        if runs and not matches_work_name([text], tmdb_names) and not _looks_like_obfuscated_name(text):
+            return ContentCheckResult(
+                blocked=True,
+                reason=f"skip_content_mismatch:title_contradiction(package={runs[0]!r})",
+                relevance_score=0,
+                episode_consistency_score=consistency,
+            )
 
     return ContentCheckResult(
         blocked=False,

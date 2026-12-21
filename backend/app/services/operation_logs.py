@@ -4,19 +4,27 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import logging
 import re
 import time
 from typing import Any, Iterator
 
-from sqlalchemy import delete, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy.orm import Session, lazyload
 
 from app.db.session import SessionLocal
 from app.models.operation_log import OperationLog, OperationLogEntry
+from app.models.task import Task
 
 logger = logging.getLogger(__name__)
+
+DRAMA_EVENTS = {
+    "drama_auto_search": ("auto_search", "自动搜源"),
+    "drama_share_repair": ("share_repair", "自动换链"),
+    "drama_magnet_fallback": ("magnet_fallback", "磁力兜底"),
+}
 
 OPERATION_MODULES: tuple[tuple[str, str], ...] = (
     ("dl302_strm", "STRM 生成"),
@@ -37,6 +45,9 @@ OPERATION_MODULES: tuple[tuple[str, str], ...] = (
     ("organize_records", "整理记录"),
     ("organize_redundant", "冗余区整理"),
     ("drama", "追剧转存"),
+    ("drama_share_repair", "追剧链接修复"),
+    ("drama_magnet_fallback", "追剧磁力补存"),
+    ("library_migrate", "媒体库迁移"),
     ("drama_quality_policy", "画质与洗版策略"),
     ("drama_auto_search", "任务自动追更"),
     ("resource_search", "资源搜索"),
@@ -75,7 +86,7 @@ OPERATION_MODULES: tuple[tuple[str, str], ...] = (
     ("auth", "登录与会话"),
     ("plugins", "扩展插件"),
     ("webpush", "浏览器推送"),
-    ("telegram", "Telegram 监控"),
+    ("telegram", "Telegram 通知"),
     ("telegram_capture", "TG 频道捕链"),
     ("system", "系统运行"),
 )
@@ -219,6 +230,82 @@ def _safe_json(detail: Any, *, max_bytes: int = _DETAIL_JSON_MAX_BYTES) -> str |
         return json.dumps({"_serialization_fallback": True, "value": str(detail)[:4096]}, ensure_ascii=False)
 
 
+_REPAIR_STAGE = "repair_receipt"
+
+
+def store_repair_detail(row: OperationLog, detail: dict) -> None:
+    """Keep the whole batch, including long paths and diagnostic lists, within MySQL TEXT limits."""
+    records = detail["records"]
+    state = {k: detail[k] for k in ("rolled_back", "rolled_back_at") if k in detail}
+    counts = {k: detail.get(k, len(records)) for k in ("expected_count", "recorded_count")}
+    detail = {k: v for k, v in detail.items() if k not in state and k not in counts
+              and k not in ("receipt_chunks", "receipt_sha256")}
+    payload = json.dumps(detail, ensure_ascii=False, default=str, separators=(",", ":"))
+    header = {
+        **state,
+        **counts,
+        "receipt_sha256": hashlib.sha256(payload.encode()).hexdigest(),
+        "receipt_chunks": 0,
+    }
+    inline = json.dumps({**detail, **header}, ensure_ascii=False, default=str, separators=(",", ":"))
+    chunks = []
+    if _json_utf8_len(inline) > _DETAIL_JSON_MAX_BYTES - 256:
+        # A Unicode code point uses at most four UTF-8 bytes. Split even a single oversized record safely.
+        width = _DETAIL_JSON_MAX_BYTES // 4
+        chunks = [payload[i:i + width] for i in range(0, len(payload), width)]
+        header.update({key: detail[key] for key in (
+            "root", "account_id", "account_name", "dry_run", "moved", "renamed", "failed", "skipped",
+        ) if key in detail})
+        header["receipt_chunks"] = len(chunks)
+        inline = json.dumps(header, ensure_ascii=False)
+    if _json_utf8_len(inline) > _DETAIL_JSON_MAX_BYTES:
+        raise ValueError("重整批次摘要超出存储限制")
+    row.detail_json = inline
+    existing = [entry for entry in row.entries if entry.stage == _REPAIR_STAGE]
+    for i, message in enumerate(chunks):
+        if i < len(existing):
+            existing[i].message = message
+        else:
+            row.entries.append(OperationLogEntry(seq=i + 1, stage=_REPAIR_STAGE, message=message))
+    for entry in existing[len(chunks):]:
+        row.entries.remove(entry)
+
+
+def read_repair_detail(row: OperationLog) -> dict:
+    """Validate linked rows and legacy truncation markers before any remote operation."""
+    header = safe_load_detail_json(row.detail_json)
+    count = header.get("receipt_chunks", 0)
+    if type(count) is not int or count < 0:
+        raise ValueError("重整记录分段数量无效")
+    parts = [e for e in row.entries if e.stage == _REPAIR_STAGE]
+    if len(parts) != count or any(e.seq != i for i, e in enumerate(parts, 1)):
+        raise ValueError("重整记录分段缺失或顺序错误")
+    detail = header
+    if parts:
+        payload = "".join(e.message for e in parts)
+        detail = safe_load_detail_json(payload)
+    else:
+        metadata = {"expected_count", "recorded_count", "receipt_sha256", "receipt_chunks",
+                    "rolled_back", "rolled_back_at"}
+        payload = json.dumps({k: v for k, v in detail.items() if k not in metadata},
+                             ensure_ascii=False, separators=(",", ":"))
+    if any(k in header for k in ("receipt_sha256", "receipt_chunks", "expected_count", "recorded_count")):
+        if not header.get("receipt_sha256") or hashlib.sha256(payload.encode()).hexdigest() != header["receipt_sha256"]:
+            raise ValueError("重整记录校验失败")
+        if not {"expected_count", "recorded_count", "receipt_chunks"} <= header.keys():
+            raise ValueError("重整记录缺少数量")
+    elif "_records_total" not in header and not {"moved", "renamed"} <= header.keys():
+        raise ValueError("历史批次缺少可核对的操作总数")
+    records = detail.get("records")
+    for data in (header, detail):
+        if (not isinstance(records, list) or any(data.get(k) for k in (
+                "_corrupted", "_truncated", "_records_omitted", "_serialization_fallback"))
+                or any(type(data[k]) is not int or data[k] != len(records)
+                       for k in ("expected_count", "recorded_count", "_records_total") if k in data)):
+            raise ValueError("重整记录数量不符或已截断")
+    return {**header, **detail}
+
+
 class OperationRunHandle:
     """单次模块运行的日志句柄，自动统计耗时并在退出时安全落库。"""
 
@@ -289,6 +376,13 @@ def _write_operation_log_once(
     finished_at: datetime | None,
 ) -> int:
     now = _now()
+    # All search, repair and fallback writers share this path. Preserve an explicit
+    # identity when a background job finishes after a task has been replaced.
+    if (module in DRAMA_EVENTS and target_type == "task" and str(target_id).isdecimal()
+            and (detail is None or isinstance(detail, dict)) and "task_uid" not in (detail or {})):
+        task = sess.get(Task, int(target_id), options=[lazyload(Task.executions)])
+        if task is not None:
+            detail = {**(detail or {}), "task_uid": task.task_uid}
     row = OperationLog(
         module=str(module or "system")[:48],
         action=str(action or "run")[:64],
@@ -298,12 +392,16 @@ def _write_operation_log_once(
         trigger=str(trigger or "manual")[:32],
         status=str(status or "success")[:16],
         summary=str(summary)[:4096] if summary else None,
-        detail_json=_safe_json(detail),
+        detail_json=None,
         error_message=str(error_message)[:4096] if error_message else None,
         duration_ms=max(0, int(duration_ms or 0)),
         started_at=started_at or now,
         finished_at=finished_at or now,
     )
+    if module == "library_repair" and action == "apply" and isinstance(detail, dict) and isinstance(detail.get("records"), list):
+        store_repair_detail(row, detail)
+    else:
+        row.detail_json = _safe_json(detail)
     sess.add(row)
     sess.flush()
 
@@ -353,41 +451,16 @@ def write_operation_log(
     started_at: datetime | None = None,
     finished_at: datetime | None = None,
 ) -> int | None:
-    """安全写入一条运行日志及明细行；R2-74: 撞锁自动 rollback 并退避重试，绝不让会话卡死在 PendingRollbackError。"""
+    """外部事务的失败由调用方处理。只有自建会话可在撞锁时回滚并重试。"""
     from app.db.session import is_lock_error
 
-    own_session = db is None
-    if not own_session and db is not None:
-        try:
-            return _write_operation_log_once(
-                db,
-                own_session=False,
-                module=module,
-                action=action,
-                status=status,
-                trigger=trigger,
-                target_type=target_type,
-                target_id=target_id,
-                target_name=target_name,
-                summary=summary,
-                detail=detail,
-                error_message=error_message,
-                duration_ms=duration_ms,
-                entries=entries,
-                started_at=started_at,
-                finished_at=finished_at,
-            )
-        except Exception as exc:
-            if is_lock_error(exc):
-                try:
-                    db.rollback()
-                except Exception as rb_exc:
-                    logger.debug("operation_logs outer rollback failed: %s", rb_exc)
-                # 退回独立短会话重试写入，避免外部会话继续带毒
-                own_session = True
-            else:
-                logger.warning("写入运行日志失败 module=%s action=%s: %s", module, action, exc)
-                return None
+    if db is not None:
+        return _write_operation_log_once(
+            db, own_session=False, module=module, action=action, status=status, trigger=trigger,
+            target_type=target_type, target_id=target_id, target_name=target_name, summary=summary,
+            detail=detail, error_message=error_message, duration_ms=duration_ms, entries=entries,
+            started_at=started_at, finished_at=finished_at,
+        )
 
     for attempt in range(3):
         sess = SessionLocal()
@@ -486,10 +559,24 @@ def list_operation_logs(
     page_size: int = 30,
 ) -> dict[str, Any]:
     stmt = select(OperationLog)
-    if module and module.strip():
-        stmt = stmt.where(OperationLog.module == module.strip())
-    if action and action.strip():
-        stmt = stmt.where(OperationLog.action == action.strip())
+    module = (module or "").strip()
+    if module:
+        stmt = stmt.where(OperationLog.module == module)
+    actions = {token.strip() for token in (action or "").split(",") if token.strip()}
+    if actions:
+        # 运行日志通常只存动作名，筛选条件也可能带有模块前缀。
+        exact = actions.copy()
+        scoped = []
+        for token in actions:
+            prefix, _, bare = token.partition(".")
+            if module:
+                if prefix == module and bare:
+                    exact.add(bare)
+                else:
+                    exact.add(f"{module}.{token}")
+            elif prefix and bare:
+                scoped.append(and_(OperationLog.module == prefix, OperationLog.action == bare))
+        stmt = stmt.where(or_(OperationLog.action.in_(exact), *scoped))
     if status and status.strip():
         stmt = stmt.where(OperationLog.status == status.strip())
     if trigger and trigger.strip():

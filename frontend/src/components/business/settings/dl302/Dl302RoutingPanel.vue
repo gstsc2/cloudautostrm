@@ -5,7 +5,6 @@ import { Input } from '@/components/ui/input'
 import { SettingCard } from '@/components/ui/setting-card'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
 import {
-  Activity,
   ArrowRight,
   ChevronDown,
   ChevronRight,
@@ -14,7 +13,6 @@ import {
   EyeOff,
   KeyRound,
   Pause,
-  Plus,
   RefreshCw,
   Save,
   Sparkles,
@@ -23,6 +21,7 @@ import {
   Zap,
 } from 'lucide-vue-next'
 import Dl2PlaybackProbeCard from '@/components/business/playback/Dl2PlaybackProbeCard.vue'
+import Dl302BasicDeploymentCard from './Dl302BasicDeploymentCard.vue'
 import { useDriveTopologyMode } from '@/composables/useDriveTopologyMode'
 import { useUiPreferences } from '@/composables/useUiPreferences'
 import { getDriveTypeLabel } from '@/utils/driveType'
@@ -49,11 +48,10 @@ const {
   showDl2UrlToken,
   generateDl2UrlToken,
   copyDl2UrlToken,
-  DL2_ROUTE_STRATEGY_OPTIONS,
   DL2_DRIVE_OPTIONS,
+  toggleDl2StrmDrive,
   dl2Stats,
   dl2Warming,
-  loadDl2Stats,
   handleWarmupDl2,
   savingDl302,
   saveDl302,
@@ -78,15 +76,6 @@ const sceneGuideCollapsed = computed({
 })
 
 const fullMatrixExpanded = ref(false)
-const routingAdvancedExpanded = ref(false)
-
-function normalizeDriveLabel(raw: string | null | undefined): string {
-  const s = String(raw || '').trim().toLowerCase()
-  if (s === '189') return getDriveTypeLabel('cloud189')
-  if (s === '139') return getDriveTypeLabel('cloud139')
-  if (s === '123') return getDriveTypeLabel('123pan')
-  return getDriveTypeLabel(s)
-}
 
 function driveModeBadge(opt: { driveType: string; mode: string }): { label: string; toneClass: string } {
   if (opt.driveType === '123pan') {
@@ -105,7 +94,7 @@ function driveModeBadge(opt: { driveType: string; mode: string }): { label: stri
     if (form.guangya_transport === 'proxy') {
       return { label: '服务端中转', toneClass: 'bg-amber-500/15 text-amber-700 dark:text-amber-300' }
     }
-    return { label: '302 优先 / 限速中转', toneClass: 'bg-sky-500/15 text-sky-700 dark:text-sky-300' }
+    return { label: '优先直连 / 限速时中转', toneClass: 'bg-sky-500/15 text-sky-700 dark:text-sky-300' }
   }
   return {
     label: opt.mode,
@@ -116,61 +105,37 @@ function driveModeBadge(opt: { driveType: string; mode: string }): { label: stri
   }
 }
 
+const DEFAULT_NATIVE_DL2_DRIVES = ['cloud189', '115', 'cloud139', '123pan', 'aliyun', 'quark', 'uc', 'guangya']
+const PROXY_ONLY_DL2_DRIVES = ['xunlei', 'baidu']
+const ALL_DL2_DRIVES = [...DEFAULT_NATIVE_DL2_DRIVES, ...PROXY_ONLY_DL2_DRIVES]
+const nativeDriveOptions = DL2_DRIVE_OPTIONS.filter(opt => ALL_DL2_DRIVES.includes(opt.driveType))
+
 const connectedDriveOptions = computed(() => {
   const enabledTypes = new Set(topology.enabledDriveTypes.value)
-  return DL2_DRIVE_OPTIONS.filter((opt) => enabledTypes.has(opt.driveType))
+  return nativeDriveOptions.filter((opt) => enabledTypes.has(opt.driveType))
 })
 
 const hasLegacyPartialDl2Drives = computed(
-  () => configLoaded.value && Array.isArray(form.dl2_strm_drives) && form.dl2_strm_drives.length < DL2_DRIVE_OPTIONS.length,
+  () => configLoaded.value && Array.isArray(form.dl2_strm_drives)
+    && DEFAULT_NATIVE_DL2_DRIVES.some(drive => !form.dl2_strm_drives.includes(drive)),
 )
 
 async function restoreAllDl2StrmDrives() {
   if (!canWrite.value || savingDl302.value) return
-  form.dl2_strm_drives = DL2_DRIVE_OPTIONS.map((o) => o.driveType)
+  form.dl2_strm_drives = [
+    ...DEFAULT_NATIVE_DL2_DRIVES,
+    ...PROXY_ONLY_DL2_DRIVES.filter(drive => form.dl2_strm_drives.includes(drive)),
+  ]
   await saveDl302()
 }
-
-const singleAccountRoutingItem = computed(() => {
-  const list = dl2Stats.value?.routing?.accounts || []
-  if (list.length === 1) return list[0]
-  const single = topology.singleStorageAccount.value
-  if (single) {
-    return list.find((a) => Number(a.account_id) === Number(single.id)) || list[0] || null
-  }
-  return list[0] || null
-})
-
-// UNI-INV-2 防藏死：任一 6 类非默认配置或主子号拓扑存在时自动展开完整多账号选路卡
-const hasNonDefaultRoutingConfig = computed(() => {
-  if (form.dl2_route_strategy !== 'priority') return true
-  if (form.dl2_default_master_policy !== 'master_fallback_only') return true
-  if (form.dl2_sticky_scope && form.dl2_sticky_scope !== 'auto') return true
-  const jit = Number(form.dl2_jit_timeout_sec ?? 10)
-  if (Number.isFinite(jit) && jit !== 10 && jit !== 25) return true
-  if ((dl2Stats.value?.multi_account?.pools?.length || 0) > 0) return true
-  const singleAcc = topology.singleStorageAccount.value
-  if (singleAcc) {
-    const w = Number(singleAcc.dl2_weight ?? singleAcc.config?.dl2_weight ?? 100)
-    const qps = Number(singleAcc.dl2_max_qps ?? singleAcc.config?.dl2_max_qps ?? 0)
-    const lim = Number(singleAcc.dl2_daily_redirect_limit ?? singleAcc.config?.dl2_daily_redirect_limit ?? 0)
-    if (w !== 100 || qps > 0 || lim > 0) return true
-  }
-  return false
-})
-
-const showCompactSingleRoutingCard = computed(
-  () =>
-    topology.isReady.value
-    && topology.mode.value === 'single'
-    && !hasNonDefaultRoutingConfig.value
-    && !routingAdvancedExpanded.value,
-)
 </script>
 
 <template>
   <!-- 子区 1：302 路由与加速（顶部全宽三卡速查条 + 左右 7/5 平衡双栏） -->
   <div v-show="props.mode !== 'policy' || policySubTab === 'routes'" class="space-y-5">
+    <!-- 顶部全宽：个人 NAS / 小带宽 VPS 基础运行模式二选一（标准版与 Pro 通用） -->
+    <Dl302BasicDeploymentCard :can-write="canWrite" />
+
     <!-- 顶部全宽：可一键折叠「我是哪种播放场景？」三卡速查条 -->
     <div
       data-testid="dl302-scene-guide"
@@ -236,27 +201,27 @@ const showCompactSingleRoutingCard = computed(
       </div>
     </div>
 
-    <!-- 主体左右平衡双栏 -->
-    <div class="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
-      <!-- 左栏（7 列）：卡 A（原生 /dl2/ 引擎徽章 + /dl2/ 安全 Token）+ 卡 B（播放加速与首播秒开） -->
-      <div class="space-y-5 xl:col-span-7">
+    <!-- 主体左右平衡双栏（左：302 路由引擎 + 一键全链路自检；右：播放加速与首播秒开，两栏等高零留白） -->
+    <div data-testid="dl302-routing-main-grid" class="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
+      <!-- 左栏（6 列）：卡 A（原生 /dl2/ 引擎徽章 + /dl2/ 安全 Token）+ 全链路自检卡 -->
+      <div class="space-y-5 xl:col-span-6">
         <!-- 卡 A：自研 /dl2/ 全网盘 302 与流式反代引擎 -->
         <SettingCard
-          title="自研 /dl2/ 全网盘 302 与流式反代引擎"
-          description="全部 8 大网盘开箱原生支持（5 盘真 302 直连 + 夸克/UC/光鸭 Range 流式反代与片头快缓），无需手工勾选"
+          title="网盘直连播放与本机中转"
+          description="默认支持 8 个网盘，可直连播放或由本机中转"
           :icon="Zap"
         >
           <div class="space-y-3.5">
             <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-700 dark:text-sky-300">
               <span>
-                通道状态：{{ dl2Stats?.enabled !== false ? '已启用' : '已关闭' }} · 全 8 盘原生支持
+                通道状态：{{ dl2Stats?.enabled !== false ? '已启用' : '已关闭' }} · 默认支持 8 个网盘
               </span>
               <span v-if="dl2Stats" class="tabular-nums">
                 直链缓存 {{ dl2Stats.cache_size }} 条 · 命中 {{ dl2Stats.hits }} / 未中 {{ dl2Stats.misses }}
                 <template v-if="dl2Stats.proxy_cache">
                   · 片头片尾快缓 {{ dl2Stats.proxy_cache.hits }} 命中 / {{ formatBytes(dl2Stats.proxy_cache.used_bytes) }}
                 </template>
-                <template v-if="dl2Stats.p95_ms !== null"> · p95 {{ dl2Stats.p95_ms }} ms</template>
+                <template v-if="dl2Stats.p95_ms !== null"> · 95% 的请求在 {{ dl2Stats.p95_ms }} 毫秒内完成</template>
               </span>
             </div>
 
@@ -267,7 +232,7 @@ const showCompactSingleRoutingCard = computed(
               class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
             >
               <span>
-                检测到历史旧配置仅勾选了 {{ form.dl2_strm_drives.length }}/{{ DL2_DRIVE_OPTIONS.length }} 个原生 <code>/dl2/</code> 网盘，建议恢复全 8 盘原生支持。
+                旧设置中缺少部分默认网盘。恢复全部 8 个网盘时，会保留迅雷和百度的当前设置。
               </span>
               <Button
                 size="sm"
@@ -275,22 +240,22 @@ const showCompactSingleRoutingCard = computed(
                 :disabled="!canWrite || savingDl302"
                 @click="restoreAllDl2StrmDrives"
               >
-                一键恢复全 8 盘原生 /dl2/
+                一键恢复 8 个默认网盘
               </Button>
             </div>
 
-            <!-- 只读「已接入网盘播放引擎」徽章条 + 折叠查看全部 8 盘支持矩阵 -->
+            <!-- 只读「已接入的网盘」徽章条 + 折叠查看全部 10 盘支持矩阵 -->
             <div class="space-y-2 rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.2)] p-3">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <span class="text-xs font-medium text-[hsl(var(--foreground))]">
-                  已接入网盘播放引擎（{{ connectedDriveOptions.length }} 个已启用网盘）
+                  已接入的网盘（{{ connectedDriveOptions.length }} 个已启用网盘）
                 </span>
                 <button
                   type="button"
                   class="inline-flex items-center gap-1 text-[11px] font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
                   @click="fullMatrixExpanded = !fullMatrixExpanded"
                 >
-                  {{ fullMatrixExpanded ? '收起全部 8 盘支持矩阵' : '查看全部 8 盘原生支持矩阵' }}
+                  {{ fullMatrixExpanded ? '收起网盘播放方式' : '查看 10 个网盘的播放方式' }}
                   <ChevronDown v-if="fullMatrixExpanded" class="h-3.5 w-3.5" />
                   <ChevronRight v-else class="h-3.5 w-3.5" />
                 </button>
@@ -308,12 +273,12 @@ const showCompactSingleRoutingCard = computed(
                 </span>
               </div>
               <p v-else class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                暂未启用支持 <code>/dl2/</code> 的网盘账号；接入 115 / 天翼 / 移动 / 123 / 阿里 / 夸克 / UC / 光鸭后自动生效。
+                暂未启用支持 <code>/dl2/</code> 的网盘账号；接入 115 / 天翼 / 移动 / 123 / 阿里 / 夸克 / UC / 光鸭 / 迅雷 / 百度后自动生效。
               </p>
 
               <div v-if="fullMatrixExpanded" class="grid gap-2 pt-2 border-t border-[hsl(var(--border)/0.65)] sm:grid-cols-2">
                 <div
-                  v-for="opt in DL2_DRIVE_OPTIONS"
+                  v-for="opt in nativeDriveOptions"
                   :key="opt.driveType"
                   class="rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--card)/0.75)] p-2 text-xs"
                 >
@@ -326,6 +291,33 @@ const showCompactSingleRoutingCard = computed(
                   <p class="mt-0.5 text-[11px] leading-snug text-[hsl(var(--muted-foreground))]">{{ opt.note }}</p>
                 </div>
               </div>
+            </div>
+
+            <div class="space-y-2.5 rounded-xl border border-[hsl(var(--border)/0.8)] p-3 text-xs">
+              <div class="font-medium leading-relaxed">迅雷和百度网盘（仅支持本机中转，会占用上传带宽）</div>
+              <div class="grid gap-2 sm:grid-cols-2">
+                <div class="flex items-center justify-between gap-3 rounded-lg bg-[hsl(var(--muted)/0.35)] px-3 py-2">
+                  迅雷网盘
+                  <ToggleSwitch
+                    aria-label="迅雷网盘"
+                    :model-value="form.dl2_strm_drives.includes('xunlei')"
+                    :disabled="!canWrite || !configLoaded || savingDl302"
+                    @update:model-value="toggleDl2StrmDrive('xunlei')"
+                  />
+                </div>
+                <div class="flex items-center justify-between gap-3 rounded-lg bg-[hsl(var(--muted)/0.35)] px-3 py-2">
+                  百度网盘
+                  <ToggleSwitch
+                    aria-label="百度网盘"
+                    :model-value="form.dl2_strm_drives.includes('baidu')"
+                    :disabled="!canWrite || !configLoaded || savingDl302"
+                    @update:model-value="toggleDl2StrmDrive('baidu')"
+                  />
+                </div>
+              </div>
+              <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                开启并保存后，在上方「基础运行模式」选「家里 NAS · 默认播放」即可开箱中转；Pro 用户也可在「分流与风控 → 中转与反向代理」中选择网盘，调整路数和带宽上限。
+              </p>
             </div>
 
             <!-- 播放直链访问 Token（挪入左栏卡 A 底部，平衡双栏高度且单盘模式永不丢失） -->
@@ -486,6 +478,11 @@ const showCompactSingleRoutingCard = computed(
           </template>
         </SettingCard>
 
+        <Dl2PlaybackProbeCard />
+      </div>
+
+      <!-- 右栏（6 列）：卡 B（播放加速与首播秒开，与左栏自然等高对齐） -->
+      <div class="space-y-5 xl:col-span-6">
         <!-- 卡 B：播放加速与首播秒开 -->
         <SettingCard
           title="播放加速与首播秒开（片头缓存 / MediaInfo 预探测）"
@@ -511,7 +508,7 @@ const showCompactSingleRoutingCard = computed(
             class="space-y-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <span>高速播放引擎 /dl2/ 零缓冲直通 + 8 MiB 窗口流代 + 连接池已激活</span>
+              <span>高速播放引擎 /dl2/ 零缓冲直通 + 自研多路并发分片 + 连接池已激活</span>
               <span v-if="accelStats" class="tabular-nums">
                 片头缓存：{{ accelStats.files ?? 0 }} 个文件 / {{ formatBytes(accelStats.total_bytes ?? 0) }} · 命中 {{ accelStats.hits ?? 0 }} / 未中 {{ accelStats.misses ?? 0 }}（命中率 {{ ((accelStats.hit_rate ?? 0) * 100).toFixed(1) }}%）
               </span>
@@ -530,12 +527,30 @@ const showCompactSingleRoutingCard = computed(
                 </template>
               </span>
             </div>
+            <div
+              v-if="accelStats"
+              data-testid="accel-block-cache-stats"
+              class="flex flex-wrap items-center justify-between gap-2 border-t border-emerald-500/20 pt-1.5 text-[11px] tabular-nums"
+            >
+              <span class="font-medium">多路并发与共享热块</span>
+              <span>
+                并发流 {{ accelStats.multichunk_streams ?? 0 }} · 拉块 {{ accelStats.multichunk_chunks_fetched ?? 0 }}
+                <template v-if="(accelStats.multichunk_downgrades ?? 0) > 0">
+                  · 限流退单路 {{ accelStats.multichunk_downgrades }}
+                </template>
+                · 热块磁盘 {{ formatBytes(accelStats.block_cache_disk_bytes ?? 0) }}
+                · 内存命中 {{ accelStats.block_cache_mem_hits ?? 0 }}
+                · 磁盘命中 {{ accelStats.block_cache_disk_hits ?? 0 }}
+                · 并发合并 {{ accelStats.block_cache_coalesced ?? 0 }}
+                · 回源 {{ accelStats.block_cache_misses ?? 0 }}
+              </span>
+            </div>
           </div>
 
           <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
             <div class="min-w-0">
               <div class="text-sm font-medium">启用片头首段缓存</div>
-              <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">按 (网盘, fid, 文件大小) 绑定缓存每部影片开头片段，配合夸克/UC/光鸭窗口流代与下集预取加速首帧，容量按 LRU 自动淘汰。</p>
+              <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">按网盘、文件和版本缓存影片开头的片段。适用于夸克、UC、光鸭、迅雷、百度和 123 云盘的中转播放。直连网盘时不使用片头缓存。文件大小变化时仍可复用相同的片头。空间不足时先清理最久没用的缓存。</p>
             </div>
             <ToggleSwitch v-model="accelForm.head_cache_enabled" :disabled="!canWrite" />
           </div>
@@ -560,22 +575,140 @@ const showCompactSingleRoutingCard = computed(
             <Button v-if="canWrite" size="sm" variant="outline" @click="handleClearHeadCache">清空片头缓存</Button>
           </div>
 
+          <!-- v3.5.0-beta.4: 多路并发分片流式加速 + 共享热块磁盘缓存（随同一保存按钮提交） -->
           <div class="mt-4 space-y-3 border-t border-[hsl(var(--border))] pt-4">
+            <div data-testid="accel-multichunk-block" class="space-y-3 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
+              <div class="flex items-start justify-between gap-4">
+                <div class="min-w-0">
+                  <div class="text-sm font-medium text-[hsl(var(--foreground))]">启用多路并发分片流式加速</div>
+                  <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+                    适用于百度 / 迅雷 / 夸克 / UC / 光鸭限速及 OpenList 海外盘的流式中转播放；小带宽纯 302 直连零触发，遇上游限流自动零断播退回单路。
+                  </p>
+                </div>
+                <ToggleSwitch
+                  v-model="accelForm.multichunk_enabled"
+                  aria-label="启用多路并发分片流式加速"
+                  :disabled="!canWrite || !accelLoaded"
+                />
+              </div>
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label class="mb-1 block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">并发路数</label>
+                  <select
+                    v-model.number="accelForm.multichunk_lanes"
+                    aria-label="多路并发路数"
+                    :disabled="!canWrite || !accelLoaded || !accelForm.multichunk_enabled"
+                    class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))] disabled:opacity-50"
+                  >
+                    <option :value="0">跟随内存档位自动（推荐）</option>
+                    <option :value="2">2 路并发</option>
+                    <option :value="3">3 路并发</option>
+                    <option :value="4">4 路并发</option>
+                    <option v-if="accelForm.multichunk_lanes === 5" :value="5">5 路并发</option>
+                    <option :value="6">6 路并发</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="mb-1 block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">单片分块大小</label>
+                  <select
+                    v-model.number="accelForm.multichunk_chunk_mb"
+                    aria-label="单片分块大小"
+                    :disabled="!canWrite || !accelLoaded || !accelForm.multichunk_enabled"
+                    class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))] disabled:opacity-50"
+                  >
+                    <option :value="0">自动（推荐）</option>
+                    <option :value="1">1 MB</option>
+                    <option :value="2">2 MB</option>
+                    <option :value="4">4 MB</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div data-testid="accel-shared-block-cache-block" class="space-y-3 rounded-lg bg-[hsl(var(--muted))]/30 p-3">
+              <div class="flex items-start justify-between gap-4">
+                <div class="min-w-0">
+                  <div class="text-sm font-medium text-[hsl(var(--foreground))]">启用共享热块磁盘缓存（默认关闭，0 写盘）</div>
+                  <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+                    需配合上方「多路并发分片」生效，仅对夸克/UC 原画中转、百度/迅雷/光鸭/OpenList 等流式中转起效（纯 302 直连不触发、不写盘）；多人同看或常拖进度条且具备独立 SSD 缓存盘时建议开启，可点上方「刷新统计」查看命中与磁盘占用。
+                  </p>
+                </div>
+                <ToggleSwitch
+                  v-model="accelForm.shared_block_cache_enabled"
+                  aria-label="启用共享热块磁盘缓存"
+                  :disabled="!canWrite || !accelLoaded"
+                />
+              </div>
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div class="sm:col-span-2">
+                  <label class="mb-1 block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">热块缓存独立目录（可选绝对路径）</label>
+                  <Input
+                    v-model="accelForm.shared_block_cache_dir"
+                    aria-label="共享热块缓存目录"
+                    placeholder="留空使用默认独立目录，如 /cache/stream_blocks"
+                    :disabled="!canWrite || !accelLoaded || !accelForm.shared_block_cache_enabled"
+                    class="h-8 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label class="mb-1 block text-[11px] font-medium text-[hsl(var(--muted-foreground))]">空间上限 (GB, 1-200)</label>
+                  <Input
+                    v-model.number="accelForm.shared_block_cache_max_gb"
+                    aria-label="共享热块空间上限"
+                    type="number"
+                    min="1"
+                    max="200"
+                    :disabled="!canWrite || !accelLoaded || !accelForm.shared_block_cache_enabled"
+                    class="h-8 text-xs"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="mt-4 space-y-3 border-t border-[hsl(var(--border))] pt-4">
+            <div class="rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2.5 text-xs leading-relaxed text-[hsl(var(--foreground)/0.88)]">
+              <div class="font-medium text-amber-800 dark:text-amber-300">后台预读与预热说明（默认关闭 · 零多余网盘请求）</div>
+              <p class="mt-1 text-[11.5px] text-[hsl(var(--muted-foreground))]">
+                开启后可缩短首次起播和连播切集等待时间（通常快 0.5–2 秒），但会在后台提前向网盘发起额外请求，对 115 等风控较严的网盘存在触发限流或异常提醒的风险。建议场景：天翼 189 / 移动 139 / 123 / 阿里云盘或家庭内网少量片源可按需开启；115 主号、多子号分流或追求长期稳态的用户建议保持关闭。
+              </p>
+            </div>
+
             <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
               <div class="min-w-0">
-                <div class="text-sm font-medium text-[hsl(var(--foreground))]">新入库自动 MediaInfo 预探测（Emby / Jellyfin）</div>
+                <div class="text-sm font-medium text-[hsl(var(--foreground))]">新入库自动预读媒体信息（默认关闭）</div>
                 <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-                  新增小批量 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 刷新入库后，后台低优先级串行预热音视频轨与时长信息，消除全平台客户端首次点击“转圈 3–15 秒”或全库扫描风暴。
+                  新影片入库后，优先复用已保存的影片参数；未命中时由后台逐个通知 Emby / Jellyfin 提前读取画质和音轨信息，缩短首次起播等待。若账号策略禁止播放（如主号仅存片），后台会自动快速跳过熔断。
                 </p>
               </div>
-              <ToggleSwitch v-model="firstPlayForm.mediainfo_preprobe_enabled" :disabled="!canWrite || !firstPlayLoaded" />
+              <ToggleSwitch
+                v-model="firstPlayForm.mediainfo_preprobe_enabled"
+                data-testid="toggle-mediainfo-preprobe"
+                aria-label="新入库自动预读媒体信息"
+                :disabled="!canWrite || !firstPlayLoaded"
+              />
+            </div>
+
+            <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/40 p-3">
+              <div class="min-w-0">
+                <div class="text-sm font-medium text-[hsl(var(--foreground))]">播放 / 入库自动预热直链（默认关闭）</div>
+                <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+                  入库或观看连续剧时，在后台提前向网盘申请下一集播放直链，让连播切集更快起播。为防风控，115 网盘始终跳过后台直链预热。
+                </p>
+              </div>
+              <ToggleSwitch
+                v-model="firstPlayForm.dl2_prewarm_enabled"
+                data-testid="toggle-dl2-prewarm"
+                aria-label="播放或入库自动预热直链"
+                :disabled="!canWrite || !firstPlayLoaded"
+              />
             </div>
 
             <div class="flex items-start justify-between gap-4 rounded-lg bg-[hsl(var(--muted))]/25 px-3 py-2.5">
               <div class="min-w-0">
-                <div class="text-xs font-medium text-[hsl(var(--foreground))]">顺手落盘 <code class="rounded bg-[hsl(var(--muted))] px-1">*-mediainfo.json</code> 侧车</div>
+                <div class="text-xs font-medium text-[hsl(var(--foreground))]">同步保存本地影片参数缓存文件（可随目录迁移）</div>
                 <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
-                  预探测成功后零额外网盘流量直接回写同目录侧车 JSON，重建 Emby/Jellyfin 媒体库或跨端迁移时可秒级恢复编码信息。
+                  预读成功后零额外网盘流量，顺手把画质和音轨参数保存在同目录缓存文件里，重建媒体库或迁移设备时可秒级恢复，无需重新向网盘拉取。
                 </p>
               </div>
               <ToggleSwitch v-model="firstPlayForm.write_sidecar_json" :disabled="!canWrite || !firstPlayLoaded" />
@@ -626,335 +759,6 @@ const showCompactSingleRoutingCard = computed(
             </div>
           </template>
         </SettingCard>
-      </div>
-
-      <!-- 右栏（5 列）：卡 C（单盘精简摘要 / 多盘完整选路）+ 卡 D（<Dl2PlaybackProbeCard /> 100% 独立常驻不折） -->
-      <div class="space-y-5 xl:col-span-5">
-        <!-- 卡 C（单盘极简态） -->
-        <SettingCard
-          v-if="showCompactSingleRoutingCard"
-          data-testid="single-drive-routing-summary"
-          title="单盘极速直连模式（已就绪）"
-          description="当前仅有 1 个在线网盘账号，自动走最优直连解析，无需手工调配多号均衡参数"
-          :icon="Activity"
-        >
-          <div class="space-y-3 text-xs">
-            <div
-              v-if="topology.singleStorageAccount.value"
-              class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/[0.06] px-3 py-2.5"
-            >
-              <div class="min-w-0">
-                <div class="flex items-center gap-1.5 font-semibold text-[hsl(var(--foreground))]">
-                  <span>{{ topology.singleStorageAccount.value.name }}</span>
-                  <span class="rounded bg-[hsl(var(--background))] px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
-                    {{ getDriveTypeLabel(topology.singleStorageAccount.value.drive_type) }}
-                  </span>
-                </div>
-                <div class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))] tabular-nums">
-                  <template v-if="singleAccountRoutingItem">
-                    健康分 <b class="text-emerald-600 dark:text-emerald-400">{{ singleAccountRoutingItem.health_score }}</b>
-                    · 选中 {{ singleAccountRoutingItem.selected_count }} / 成功 {{ singleAccountRoutingItem.success_count }}
-                    <template v-if="singleAccountRoutingItem.avg_resolve_ms !== null">
-                      · 均耗时 {{ singleAccountRoutingItem.avg_resolve_ms }} ms
-                    </template>
-                  </template>
-                  <template v-else>
-                    当前运行态：{{ topology.singleStorageAccount.value.runtime_status === 'active' ? '在线正常' : '就绪' }}
-                  </template>
-                </div>
-              </div>
-              <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-700 dark:text-emerald-300">
-                极速直连
-              </span>
-            </div>
-
-            <div class="flex flex-wrap items-center gap-2">
-              <Button size="sm" variant="outline" class="h-8 text-xs" @click="router.push('/drives')">
-                <Plus class="mr-1 h-3.5 w-3.5" />
-                添加同盘子号防限速 / 添加跨盘备源
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                class="h-8 text-xs text-[hsl(var(--muted-foreground))]"
-                data-testid="expand-advanced-routing-btn"
-                @click="routingAdvancedExpanded = true"
-              >
-                展开高级选路参数
-              </Button>
-            </div>
-          </div>
-        </SettingCard>
-
-        <!-- 卡 C（多盘完整态 / 含非默认配置自动展开态） -->
-        <SettingCard
-          v-else
-          data-testid="multi-drive-routing-card"
-          title="多账号播放选路与负载均衡"
-          description="同一网盘配置多个账号时控制 /dl2/ 播放解析的账号分配、缓存命中优先与自动故障切换（各账号播放权重可在「网盘账号 → 编辑」调整）"
-          :icon="Activity"
-        >
-          <template v-if="topology.isReady.value && topology.mode.value === 'single' && !hasNonDefaultRoutingConfig" #actions>
-            <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" @click="routingAdvancedExpanded = false">
-              收起为单盘视图
-            </Button>
-          </template>
-          <div class="space-y-4">
-            <div
-              v-if="topology.isReady.value && topology.mode.value === 'single' && hasNonDefaultRoutingConfig"
-              class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
-            >
-              检测到当前包含自定义选路或单号限流/权重配置，已自动为您展开高级选路面板防藏死。
-            </div>
-
-            <div class="grid gap-2.5 sm:grid-cols-2">
-              <button
-                v-for="opt in DL2_ROUTE_STRATEGY_OPTIONS"
-                :key="opt.value"
-                type="button"
-                :disabled="!canWrite"
-                class="flex flex-col items-start gap-1.5 rounded-xl border p-3 text-left transition-colors cursor-pointer disabled:cursor-not-allowed"
-                :class="
-                  form.dl2_route_strategy === opt.value
-                    ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary))]/10 ring-1 ring-[hsl(var(--primary))]/40'
-                    : 'border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 hover:bg-[hsl(var(--muted))]/55'
-                "
-                @click="form.dl2_route_strategy = opt.value"
-              >
-                <div class="flex w-full items-center justify-between gap-1.5">
-                  <span class="text-xs font-semibold text-[hsl(var(--foreground))]">{{ opt.label }}</span>
-                  <span
-                    class="rounded px-1.5 py-0.5 text-[10px] font-medium"
-                    :class="
-                      form.dl2_route_strategy === opt.value
-                        ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))]'
-                        : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
-                    "
-                  >
-                    {{ opt.badge }}
-                  </span>
-                </div>
-                <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">{{ opt.desc }}</p>
-              </button>
-            </div>
-
-            <!-- v3.1.0: 主/子号全局默认策略 + 粘性粒度 + 临时转存等待超时（目录缓存精准命中优先已内置默认开启） -->
-            <div class="space-y-3 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 p-3">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <span class="text-xs font-semibold text-[hsl(var(--foreground))]">主 / 子号分流策略与会话粘性粒度</span>
-                <span class="text-[10px] text-[hsl(var(--muted-foreground))]">变更保存后 &lt;10ms 同步高速播放引擎</span>
-              </div>
-              <div class="grid gap-2.5 sm:grid-cols-3">
-                <label class="block space-y-1">
-                  <span class="text-[11px] text-[hsl(var(--muted-foreground))]">主号默认播放策略</span>
-                  <select
-                    v-model="form.dl2_default_master_policy"
-                    :disabled="!canWrite"
-                    class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
-                  >
-                    <option value="master_fallback_only">子号优先、主号兜底</option>
-                    <option value="master_storage_only">仅存片、严禁播主号</option>
-                    <option value="master_active">主子并行分流</option>
-                  </select>
-                </label>
-                <label class="block space-y-1">
-                  <span class="text-[11px] text-[hsl(var(--muted-foreground))]">同客户端粘性粒度</span>
-                  <select
-                    v-model="form.dl2_sticky_scope"
-                    :disabled="!canWrite"
-                    class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
-                  >
-                    <option value="auto">自动（按访问 IP 固定子号）</option>
-                    <option value="client_ip">按访问 IP 固定子号</option>
-                    <option value="client_ip_path">按访问 IP + 路径分片</option>
-                    <option value="device_id">按播放器设备固定子号</option>
-                  </select>
-                </label>
-                <label class="block space-y-1">
-                  <span class="text-[11px] text-[hsl(var(--muted-foreground))]">临时转存等待超时 (3–30 秒)</span>
-                  <Input
-                    v-model.number="form.dl2_jit_timeout_sec"
-                    type="number"
-                    min="3"
-                    max="30"
-                    :disabled="!canWrite"
-                    class="h-8 text-xs"
-                  />
-                </label>
-              </div>
-            </div>
-
-            <!-- v3.1.0: 主/子号分流拓扑与 JIT 运行指标 -->
-            <div
-              v-if="dl2Stats?.multi_account && (dl2Stats.multi_account.pools?.length || (dl2Stats.multi_account.total_active_replicas ?? 0) > 0)"
-              class="space-y-2 rounded-lg border border-[hsl(var(--primary)/0.3)] bg-[hsl(var(--primary)/0.05)] p-3 text-xs"
-            >
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <span class="font-semibold text-[hsl(var(--foreground))]">
-                  主 / 子号分流拓扑（{{ dl2Stats.multi_account.master_count ?? dl2Stats.multi_account.pools.length }} 主号 · {{ dl2Stats.multi_account.sub_player_count ?? 0 }} 子号）
-                </span>
-                <span class="tabular-nums text-[11px] text-[hsl(var(--muted-foreground))]">
-                  副本 {{ dl2Stats.multi_account.total_active_replicas ?? 0 }} · JIT 命中 {{
-                    (dl2Stats.multi_account.jit?.replica_hits ?? 0)
-                    + (dl2Stats.multi_account.jit?.jit_rapid_hits ?? 0)
-                    + (dl2Stats.multi_account.jit?.jit_share_hits ?? 0)
-                    + (dl2Stats.multi_account.jit?.jit_family_hits ?? 0)
-                  }} · 分享池 {{ dl2Stats.multi_account.share_pool?.active_temp_shares ?? 0 }}
-                </span>
-              </div>
-              <div class="space-y-1.5">
-                <div
-                  v-for="m in dl2Stats.multi_account.pools"
-                  :key="m.account_id"
-                  class="rounded-md border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--card))] px-2.5 py-2"
-                >
-                  <div class="flex flex-wrap items-center justify-between gap-1.5">
-                    <div class="flex items-center gap-1.5">
-                      <span class="font-semibold text-[hsl(var(--foreground))]">{{ m.name }}</span>
-                      <span class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">{{ normalizeDriveLabel(m.drive_type) }}</span>
-                    </div>
-                    <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
-                      {{
-                        m.master_playback_policy === 'master_storage_only'
-                          ? '仅存片禁播'
-                          : m.master_playback_policy === 'master_active'
-                            ? '主子并行'
-                            : '子号优先兜底'
-                      }}
-                    </span>
-                  </div>
-                  <div v-if="m.sub_players.length" class="mt-1.5 flex flex-wrap gap-1.5">
-                    <span
-                      v-for="sub in m.sub_players"
-                      :key="sub.account_id"
-                      class="inline-flex items-center gap-1 rounded border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] px-2 py-0.5 text-[10px] tabular-nums"
-                    >
-                      <span>{{ sub.name }}</span>
-                      <span class="text-[hsl(var(--muted-foreground))]">({{ sub.active_replicas }} 副本 / {{ formatBytes(sub.used_bytes) }})</span>
-                    </span>
-                  </div>
-                  <div v-else class="mt-1 text-[10px] text-[hsl(var(--muted-foreground))]">暂未绑定播放子号</div>
-                </div>
-              </div>
-            </div>
-
-            <!-- 实时账号路由健康遥测 -->
-            <div v-if="dl2Stats?.routing?.accounts?.length" class="space-y-2">
-              <div class="flex items-center justify-between gap-2 text-xs">
-                <span class="font-medium text-[hsl(var(--foreground))]">
-                  实时账号路由状态（{{ dl2Stats.routing.accounts.length }} 个已启用账号 · 故障切换 {{ dl2Stats.failover_switches ?? 0 }} 次）
-                </span>
-                <button
-                  type="button"
-                  class="inline-flex items-center gap-1 text-[11px] font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
-                  @click="router.push('/drives')"
-                >
-                  去调整账号权重
-                </button>
-              </div>
-              <div class="max-h-[380px] overflow-auto rounded-lg border border-[hsl(var(--border))]">
-                <table class="w-full min-w-[640px] text-left text-xs">
-                  <thead class="sticky top-0 z-10 border-b border-[hsl(var(--border))] bg-[hsl(var(--muted))] text-[11px] text-[hsl(var(--muted-foreground))]">
-                    <tr>
-                      <th class="px-2.5 py-2 font-medium">账号 / 网盘</th>
-                      <th class="px-2 py-2 font-medium text-right">权重</th>
-                      <th class="px-2 py-2 font-medium text-right">健康分</th>
-                      <th class="px-2 py-2 font-medium text-right">选中 / 成功</th>
-                      <th class="px-2 py-2 font-medium text-right">均耗时</th>
-                      <th class="px-2.5 py-2 font-medium">状态</th>
-                    </tr>
-                  </thead>
-                  <tbody class="divide-y divide-[hsl(var(--border))]">
-                    <tr v-for="acc in dl2Stats.routing.accounts" :key="acc.account_id" class="hover:bg-[hsl(var(--muted))]/25">
-                      <td class="px-2.5 py-1.5">
-                        <div class="flex items-center gap-1.5">
-                          <span class="font-medium text-[hsl(var(--foreground))]">{{ acc.account_name || `#${acc.account_id}` }}</span>
-                          <span class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">{{ normalizeDriveLabel(acc.drive_key) }}</span>
-                        </div>
-                      </td>
-                      <td class="px-2 py-1.5 text-right tabular-nums">
-                        <span
-                          v-if="acc.weight === 0"
-                          class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
-                        >
-                          仅兜底 (0)
-                        </span>
-                        <span v-else class="font-medium text-[hsl(var(--foreground))]">{{ acc.weight }}</span>
-                      </td>
-                      <td class="px-2 py-1.5 text-right tabular-nums">
-                        <span
-                          class="font-semibold"
-                          :class="
-                            acc.health_score >= 80
-                              ? 'text-emerald-600 dark:text-emerald-400'
-                              : acc.health_score >= 50
-                                ? 'text-amber-600 dark:text-amber-400'
-                                : 'text-red-500'
-                          "
-                        >
-                          {{ acc.health_score }}
-                        </span>
-                      </td>
-                      <td class="px-2 py-1.5 text-right tabular-nums text-[hsl(var(--muted-foreground))]">
-                        {{ acc.selected_count }} / {{ acc.success_count }}
-                        <span v-if="acc.failover_in_count > 0" class="text-[10px] text-sky-600 dark:text-sky-400">(接管 {{ acc.failover_in_count }})</span>
-                      </td>
-                      <td class="px-2 py-1.5 text-right tabular-nums text-[hsl(var(--muted-foreground))]">
-                        {{ acc.avg_resolve_ms !== null ? `${acc.avg_resolve_ms} ms` : '-' }}
-                      </td>
-                      <td class="px-2.5 py-1.5">
-                        <div class="flex flex-wrap items-center gap-1">
-                          <span
-                            v-if="acc.in_cooldown"
-                            class="rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-medium text-red-600 dark:text-red-400"
-                            :title="acc.last_error || ''"
-                          >
-                            冷却 {{ acc.cooldown_remaining_s }}s
-                          </span>
-                          <span
-                            v-if="acc.vip_limited"
-                            class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
-                            :title="acc.last_error || ''"
-                          >
-                            非会员大文件降权 {{ acc.vip_limited_remaining_s }}s
-                          </span>
-                          <span
-                            v-if="!acc.in_cooldown && !acc.vip_limited"
-                            class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
-                          >
-                            正常
-                          </span>
-                          <span
-                            v-if="acc.error_rate > 0"
-                            class="text-[10px] text-amber-600 dark:text-amber-400"
-                            :title="acc.last_error || ''"
-                          >
-                            错误率 {{ Math.round(acc.error_rate * 100) }}%
-                          </span>
-                        </div>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-          <template #footer>
-            <div class="flex flex-wrap items-center gap-2">
-              <Button size="sm" :disabled="!canWrite || !configLoaded || savingDl302" @click="saveDl302">
-                <Save class="mr-1 h-4 w-4" />
-                {{ savingDl302 ? '保存中...' : '保存 302 路由设置' }}
-              </Button>
-              <Button size="sm" variant="outline" @click="loadDl2Stats">
-                <RefreshCw class="mr-1 h-3.5 w-3.5" />
-                刷新路由指标
-              </Button>
-            </div>
-          </template>
-        </SettingCard>
-
-        <!-- 卡 D：100% 独立常驻右栏不折叠，单盘/多盘均保证 ?focus=probe 可达 -->
-        <Dl2PlaybackProbeCard />
       </div>
     </div>
   </div>

@@ -5,21 +5,79 @@ from __future__ import annotations
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 import json
 import logging
+import re
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, lazyload, load_only
 
+from app.core.net_safety import scrub_sensitive_text
 from app.models.monitor_organize_run import MonitorOrganizePlanItem, MonitorOrganizeRun
 from app.models.task import Task
 from app.models.task_execution import TaskExecution
+from app.models.task_savepath_snapshot import TaskSavepathSnapshot
+from app.services.drama_cross_drive import json_object
+from app.services.drama_run_policy import drama_runner
 from app.services.notifications.sender import load_notify_templates, send_runtime
 from app.services.notifications.task_notify import extract_root_new_files
+from app.services.task_drama_ops import task_has_transferred_history
+from app.services.task_savepath_snapshot import matching_snapshot
+from app.services.task_share_links import pick_run_link_candidates
 
 logger = logging.getLogger(__name__)
 
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _waiting_for_initial_source(task: Task) -> bool:
+    """自动追更可在每次运行时临时选源，只有首次仍未找到资源才计入待搜源。"""
+    if (task.shareurl or "").strip() or pick_run_link_candidates(task) or task_has_transferred_history(task):
+        return False
+    extra = json_object(task.extra_json)
+    search = extra.get("auto_search")
+    search = search if isinstance(search, dict) else {}
+    status = search.get("last_search_status")
+    reason = search.get("last_search_reason")
+    state = extra.get("auto_source_state")
+    hint = state.get("warm_folder_hint") if isinstance(state, dict) else None
+    if isinstance(hint, dict) and str(hint.get("url") or "").strip():
+        return False
+    queue = extra.get("pending_episode_share_queue")
+    if isinstance(queue, list) and any(isinstance(item, dict) and item.get("url") for item in queue):
+        return False
+    if status == "success" or reason in (
+        "updated", "verified_source", "queued_episode", "aired_recorded", "magnet_offline_submitted",
+    ):
+        return False
+    if search.get("pending_initial_search") or status == "failed" or reason in ("failed", "no_candidates", "no_result"):
+        return True
+    return not drama_runner(extra).automatic
+
+
+def _humanize_digest_error(raw_msg: str) -> str:
+    """只输出固定短句，避免把未知错误中的链接、文件名或凭据发进群。"""
+    text = scrub_sensitive_text(raw_msg).lower().replace("驱动账号", "网盘账号")
+    text = re.sub(r"https?://\S+", "", text)
+    if "没有可用的网盘账号" in text or "no available drive" in text:
+        return "未匹配到可用网盘账号"
+    if "needs_confirm" in text or "unmatched" in text or "待人工确认" in text:
+        return "部分剧集待人工确认"
+    if re.search(r"(?<!\d)429(?!\d)|rate limit|too many requests|频繁|风控|限流", text):
+        return "触发网盘频率限制，已自动退避"
+    if "timeout" in text or "timed out" in text or "超时" in text:
+        return "网络请求超时"
+    if re.search(r"(?<!\d)(?:401|403)(?!\d)|cookie|token|login|登录失效|登录已过期", text):
+        return "网盘登录态失效，请重新认证"
+    if any(key in text for key in ("fetch_share_items", "get_detail failed", "share expired", "invalid share")):
+        return "获取分享链接内容失败（链接可能失效或网络波动）"
+    if "subdir_sync" in text:
+        return "子目录同步未完成"
+    if "网盘账号不存在" in text:
+        return "网盘账号不存在"
+    if "网盘账号" in text:
+        return "网盘账号异常，请检查账号设置"
+    return "执行失败，请查看任务记录"
 
 
 def _day_utc_bounds(target_date: date | None = None) -> tuple[date, datetime, datetime]:
@@ -41,44 +99,59 @@ def build_daily_subscription_digest(
     local_day, start_utc, end_utc = _day_utc_bounds(target_date)
     day_str = local_day.strftime("%Y-%m-%d")
 
-    all_drama_tasks = list(
-        db.scalars(select(Task).where(Task.task_type == "drama").order_by(Task.id.asc())).all()
+    # 仅取当前保存目录的进度，不加载全部历史执行记录和快照文件列表。
+    rows = db.execute(
+        select(Task, TaskSavepathSnapshot)
+        .outerjoin(TaskSavepathSnapshot, TaskSavepathSnapshot.task_uid == Task.task_uid)
+        .options(lazyload(Task.executions), load_only(TaskSavepathSnapshot.savepath, TaskSavepathSnapshot.file_count))
+        .where(Task.task_type == "drama")
+        .order_by(Task.id)
     )
-    tasks_by_id = {int(t.id): t for t in all_drama_tasks}
+    tasks_by_id: dict[int, Task] = {}
+    saved_task_ids: set[int] = set()
+    for task, snapshot in rows:
+        tasks_by_id[task.id] = task
+        if snapshot and snapshot.file_count > 0 and matching_snapshot(task, snapshot):
+            saved_task_ids.add(task.id)
+    all_drama_tasks = tasks_by_id.values()
     enabled_tasks = [t for t in all_drama_tasks if bool(t.enabled)]
-    waiting_search_tasks = [t for t in enabled_tasks if not str(getattr(t, "shareurl", "") or "").strip()]
     added_today = [
         t
         for t in all_drama_tasks
         if getattr(t, "created_at", None) is not None and start_utc <= t.created_at < end_utc
     ]
 
-    # 今日追剧执行记录
-    exec_rows = list(
-        db.scalars(
-            select(TaskExecution)
-            .where(TaskExecution.started_at >= start_utc, TaskExecution.started_at < end_utc)
-            .order_by(TaskExecution.id.asc())
-        ).all()
+    # 转存累计全天的成功记录，异常只看每项任务最后一次运行。
+    exec_rows = db.execute(
+        select(TaskExecution.task_id, TaskExecution.status, TaskExecution.tree_summary, TaskExecution.message)
+        .where(TaskExecution.started_at >= start_utc, TaskExecution.started_at < end_utc)
+        .order_by(TaskExecution.started_at, TaskExecution.id)
     )
     saved_by_task: dict[str, int] = {}
-    failed_exec_names: list[str] = []
+    latest_failures: dict[int, str] = {}
     total_saved_files = 0
     for ex in exec_rows:
-        t = tasks_by_id.get(int(ex.task_id)) if getattr(ex, "task_id", None) else None
-        tname = str(getattr(t, "taskname", "") or f"任务#{ex.task_id}")
-        st = str(getattr(ex, "status", "") or "").lower()
-        if st == "success":
-            names = extract_root_new_files(getattr(ex, "tree_summary", None))
-            cnt = len(names)
+        task = tasks_by_id.get(ex.task_id)
+        if task is None:
+            continue
+        status = ex.status.lower()
+        if status == "failed":
+            latest_failures[ex.task_id] = ex.message or ""
+        else:
+            latest_failures.pop(ex.task_id, None)
+        if status == "success":
+            cnt = len(extract_root_new_files(ex.tree_summary))
             if cnt > 0:
+                saved_task_ids.add(ex.task_id)
                 total_saved_files += cnt
-                saved_by_task[tname] = saved_by_task.get(tname, 0) + cnt
-        elif st == "failed":
-            msg = str(getattr(ex, "message", "") or "执行失败").strip()[:48]
-            label = f"《{tname}》（{msg}）"
-            if label not in failed_exec_names:
-                failed_exec_names.append(label)
+                saved_by_task[task.taskname] = saved_by_task.get(task.taskname, 0) + cnt
+    waiting_search_tasks = [
+        t for t in enabled_tasks if t.id not in saved_task_ids and _waiting_for_initial_source(t)
+    ]
+    failed_exec_names = [
+        f"《{tasks_by_id[task_id].taskname}》（{_humanize_digest_error(message)}）"
+        for task_id, message in latest_failures.items()
+    ]
 
     # 今日监控整理入库记录
     org_runs = list(
@@ -99,7 +172,8 @@ def build_daily_subscription_digest(
             org_failed_runs += 1
         try:
             st_obj = json.loads(r.stats_json or "{}") if r.stats_json else {}
-        except Exception:
+        except (TypeError, ValueError) as exc:
+            logger.warning("无法解析整理记录的统计信息，已跳过该次统计（%s）", type(exc).__name__)
             st_obj = {}
         pa = st_obj.get("post_actions") if isinstance(st_obj, dict) else None
         if isinstance(pa, dict):

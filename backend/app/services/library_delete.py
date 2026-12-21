@@ -45,7 +45,8 @@ from app.models.monitor_file_record import MonitorFileRecord
 from app.services import drive_trash, operation_logs
 from app.services.account_resolver import resolve_write_adapter
 from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
-from app.services.dl302_strm import load_effective_strm_config, rebuild_dl302_strm
+from app.services.dl302_strm import load_effective_strm_config
+from app.core.net_safety import scrub_sensitive_text
 from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
 from app.services.media_post import refresh as media_refresh
 
@@ -511,6 +512,32 @@ def _refresh_emby_after_delete(db: Session, path: str, *, strm_files: list[Path]
     return _refresh_emby(db, path, deleted_strm_paths=del_strm_abs or None, deleted_dirs=del_dir_abs or None, strm_root_dir=str(strm_root).replace("\\", "/"))
 
 
+def _owned_outputs(db, account, cfg, root, path, scope):
+    """Only consider projections of this account's exact cached file or subtree."""
+    from app.services.dl302_strm_parts.ownership import Ownership
+    from app.services.dl302_strm_parts.shared_write import can_remove, output_path
+    if not account or not cfg.get("strm_prefix_url") or root.is_symlink() or not root.is_dir():
+        return []
+    owners = Ownership(db, cfg, account)
+    cache = DriveAccountLsdirCache
+    where = cache.full_path == path if scope == "episode" else cache.full_path.startswith(path + "/", autoescape=True)
+    rows = db.scalars(select(cache).where(cache.account_id == account.id, cache.is_dir.is_(False), where))
+    files = []
+    for row in rows:
+        candidate = owners.project(account, row.full_path, fid=row.fid, deleting=True)
+        if not candidate or ".trash" in candidate.rel.split("/"):
+            continue
+        target = output_path(root, candidate.rel)
+        if target and target.is_file() and can_remove(db, root, owners.mode, candidate,
+                                                      token=cfg.get("dl2_url_token"), fid=row.fid) is True:
+            files.append(target)
+    return files
+
+
+from app.services.trash_verification import owned_mutation
+
+
+@owned_mutation
 def delete_work(
     db: Session,
     *,
@@ -535,14 +562,10 @@ def delete_work(
         cache_files, cache_bytes, cache_fid = _cache_stats(db, account_id, path)
     else:
         cache_files, cache_bytes, cache_fid = 0, 0, ""
-    strm_cfg = load_effective_strm_config(db)
+    strm_cfg = load_effective_strm_config(db, create_if_missing=False)
     strm_root = Path(str(strm_cfg.get("strm_root_dir") or "/strm"))
-    if scope == "episode":
-        strm_dirs: list[Path] = []
-        strm_files = _find_strm_files(strm_root, path)
-    else:
-        strm_dirs = _find_strm_dirs(strm_root, path)
-        strm_files = [p for d in strm_dirs for p in d.rglob("*.strm") if p.is_file()]
+    strm_files = _owned_outputs(db, account, strm_cfg, strm_root, path, scope)
+    strm_dirs = list(dict.fromkeys(p.parent for p in strm_files)) if scope != "episode" else []
 
     preview = {
         "work_path": path,
@@ -597,7 +620,7 @@ def delete_work(
                 paths=[path],
                 dry_run=False,
                 confirm=True,
-                permanent=bool(permanent),
+                permanent=bool(permanent), require_safe_trash=not permanent,
                 deleted_by=str(deleted_by or ""),
                 reason="library_delete",
                 trigger=str(trigger or "api"),
@@ -614,15 +637,16 @@ def delete_work(
                 target_id=path,
                 target_name=work_name,
                 summary=f"删除失败：{path}",
-                detail={"account": resolved_account, "error": str(exc)[:400]},
-                error_message=str(exc)[:1000],
+                detail={"account": resolved_account, "error": scrub_sensitive_text(str(exc))[:400]},
+                error_message=scrub_sensitive_text(str(exc))[:1000],
             )
             db.commit()
             raise
 
-    already_absent = bool(drive_result.get("already_absent")) or (
-        not drive_result.get("trashed_count") and not drive_result.get("soft_deleted_count") and cache_files == 0
-    )
+    if not drive_result.get("ok") or not drive_result.get("trashed_count"):
+        return dict(preview, ok=False, dry_run=False, already_absent=False, drive=drive_result,
+                    message="未确认云盘删除，保留本地媒体及记录")
+    already_absent = False
 
     cache_refresh: dict[str, Any] = {"ok": False, "skipped": True}
     if account_id:
@@ -637,40 +661,24 @@ def delete_work(
                 max_wait_seconds=60.0,
                 trigger_strm=False,
             )
-            cache_refresh = {"ok": True, "scanned_dirs": getattr(stats, "scanned_dirs", 0)}
+            from app.services.drive_account_lsdir_scan import scan_is_complete
+            cache_refresh = {"ok": bool(stats and scan_is_complete(stats)), "scanned_dirs": getattr(stats, "scanned_dirs", 0)}
         except Exception as exc:  # 刷新失败不阻断后续清理
-            logger.warning("删除后刷新 lsdir 缓存失败 account=%s: %s", account_id, exc)
-            cache_refresh = {"ok": False, "error": str(exc)[:200]}
+            logger.warning("删除后刷新 lsdir 缓存失败 account=%s: %s", account_id, scrub_sensitive_text(str(exc)))
+            cache_refresh = {"ok": False, "error": scrub_sensitive_text(str(exc))[:200]}
 
-    strm_result: dict[str, Any] = {"ok": False, "skipped": True}
-    try:
-        # P1-1 (B-02): 独立会话刷完 lsdir 缓存后先 rollback 刷新事务视图
-        db.rollback()
-        db.expire_all()
-        strm_result = rebuild_dl302_strm(db, trigger="library_delete")
-        strm_result = {"ok": bool(strm_result.get("ok", True)), **{k: strm_result.get(k) for k in ("total_files", "added_files", "removed_files")}}
-    except Exception as exc:
-        logger.warning("删除后重建 STRM 失败: %s", exc)
-        strm_result = {"ok": False, "error": str(exc)[:200]}
-
-    # 注意：rebuild + prune 之后 `.strm` 已经没了，重新扫目录会扫不到 —— 必须用删除前那份清单
-    if scope == "episode":
-        sidecar = _cleanup_episode_sidecars(strm_files, strm_root=strm_root)
-    else:
-        season_dirs = strm_dirs
-        sidecar = _cleanup_sidecars(season_dirs, strm_root=strm_root)
-        work_level = _cleanup_work_level(season_dirs, strm_root=strm_root)
-        sidecar["removed_files"] += work_level["removed_files"]
-        sidecar["removed_dirs"] += work_level["removed_dirs"]
+    # The confirmed delete already ran the account-scoped incremental writer under its root lock.
+    # Never launch a global prune or a second, unscoped sidecar pass.
+    sync = drive_result.get("strm_sync") or {}
+    strm_result = {"ok": bool(sync.get("ok")), "removed_files": int(sync.get("removed") or 0)}
+    sidecar = {"removed_files": int(sync.get("removed_sidecars") or 0), "removed_dirs": len(sync.get("removed_dirs") or [])}
+    strm_files = [p for p in strm_files if not p.exists() and not p.is_symlink()]
+    strm_dirs = [p for p in strm_dirs if not p.exists() and not p.is_symlink()]
     db_rows = (
         _cleanup_db_rows(db, account_id, path, work_name, fid=cache_fid)
         if account_id
         else {"cache_rows": 0, "record_rows": 0}
     )
-    if account_id:
-        from app.services import core_client
-
-        core_client.mark_media_replicas_orphaned(db, account_id=account_id, rel_paths=[path])
     emby_results = _refresh_emby_after_delete(db, path, strm_files=strm_files, strm_dirs=strm_dirs, strm_root=strm_root) if refresh_emby else []
 
     summary = (

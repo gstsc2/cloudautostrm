@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import logging
+import posixpath
 from typing import Any, Iterable
 
 from sqlalchemy import select
@@ -21,6 +22,7 @@ from app.models.drive_account import DriveAccount
 from app.models.monitor_source import MonitorSource
 from app.services.dl302_settings import load_dl302_config
 from app.services.dl302_strm import maybe_auto_generate_dl302_strm
+from app.services.notifications.display import display_label, display_message
 
 logger = logging.getLogger(__name__)
 
@@ -72,12 +74,6 @@ def _refresh_target_lsdir_cache_if_needed(
 
     # R2-21: 下游 refresh_drive_account_lsdir_paths 会通过 SessionLocal() 另开连接写 SQLite，
     # 必须先提交当前会话的未决写事务以释放 SQLite 写锁，防止 30s 超时 database is locked。
-    try:
-        db.commit()
-    except Exception:
-        logger.warning("STRM 前置刷新提交当前事务失败，已回滚后继续", exc_info=True)
-        db.rollback()
-
     source_id = getattr(task, "source_id", None)
     source = db.get(MonitorSource, source_id) if source_id else None
     if source is None or str(getattr(source, "source_type", "account") or "account").lower() == "local":
@@ -105,26 +101,50 @@ def _refresh_target_lsdir_cache_if_needed(
             seen_dirs.add(tdir)
             rel_dirs.append(tdir)
 
+    aid, name = account.id, account.name
     try:
         from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
+        from app.services.dl302_settings import extract_dl302_cache_base_paths, extract_dl302_strm_scan_base_paths
+        from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache as Cache
+        from sqlalchemy import delete
+
+        roots = set(extract_dl302_cache_base_paths(account) + extract_dl302_strm_scan_base_paths(account))
+        parents = {posixpath.dirname(str(getattr(it, "origin_path", "") or "")) for it in applied_items}
+        db.commit()
 
         stats = refresh_drive_account_lsdir_paths(
-            int(account.id),
+            int(aid),
             savepath=savepath,
             relative_dir_paths=rel_dirs or None,
             source="monitor_organize.post_strm",
-            recursive_savepath=not bool(rel_dirs),
+            recursive_savepath=False,
             allow_static_path_rescan=True,
             wait_if_busy=True,
             max_wait_seconds=60.0,
             # R2-43: 交由后续 generate_strm 统一生成 STRM，避免二次生成把新增文件算进 unchanged
             trigger_strm=False,
         )
+        if getattr(stats, "failed_dirs", 0):
+            raise OSError("目标目录缓存未完整刷新")
+        for parent in sorted(parents - {"", "/", savepath, *(posixpath.join(savepath, d) for d in rel_dirs)}):
+            if not any(parent == root or parent.startswith(root.rstrip("/") + "/") for root in roots):
+                continue
+            src_stats = refresh_drive_account_lsdir_paths(
+                int(aid), savepath=parent, relative_dir_paths=None, source="monitor_organize.post_strm",
+                recursive_savepath=False, allow_static_path_rescan=True, wait_if_busy=True,
+                max_wait_seconds=60.0, trigger_strm=False)
+            if parent in getattr(src_stats, "missing_roots", ()) and parent not in roots:
+                db.execute(delete(Cache).where(Cache.account_id == aid,
+                    (Cache.full_path == parent) | Cache.full_path.startswith(parent + "/", autoescape=True)))
+                db.commit()
+                continue
+            if getattr(src_stats, "failed_dirs", 0) or not getattr(src_stats, "scanned_dirs", 0):
+                raise OSError("源目录缓存未刷新")
         scanned_dirs = int(getattr(stats, "scanned_dirs", 0) or 0)
         cached_items = int(getattr(stats, "cached_items", 0) or 0)
         if scanned_dirs <= 0:
             err_msg = (
-                f"STRM 前置刷新 lsdir 缓存扫描目录数为 0（账号={account.name} savepath={savepath} "
+                f"STRM 前置刷新 lsdir 缓存扫描目录数为 0（账号={name} savepath={savepath} "
                 f"rel_dirs={rel_dirs[:5]}），可能目标路径在网盘不存在或与缓存路径配置不一致"
             )
             logger.warning(err_msg)
@@ -136,16 +156,16 @@ def _refresh_target_lsdir_cache_if_needed(
                 "cached_items": cached_items,
                 "error": "scanned_dirs_zero",
             }
-        log.append(f"STRM 前置刷新 lsdir 缓存：账号={account.name} 目录={scanned_dirs} 缓存项={cached_items}")
+        log.append(f"STRM 前置刷新 lsdir 缓存：账号={name} 目录={scanned_dirs} 缓存项={cached_items}")
         try:
             from app.services.cas_automation import enqueue_cas_auto_paths
 
             cas_dirs = [
                 f"{str(savepath).rstrip('/')}/{d}" for d in rel_dirs
             ] if rel_dirs else [str(savepath)]
-            enqueue_cas_auto_paths(int(account.id), dir_paths=cas_dirs, source="monitor_organize")
+            enqueue_cas_auto_paths(int(aid), dir_paths=cas_dirs, source="monitor_organize")
         except Exception as cas_exc:
-            logger.debug("监控整理后投递 CAS 自动化防抖队列失败 account_id=%s err=%s", account.id, cas_exc)
+            logger.debug("监控整理后投递 CAS 自动化防抖队列失败 account_id=%s err=%s", aid, cas_exc)
         return {
             "attempted": True,
             "ok": True,
@@ -153,8 +173,8 @@ def _refresh_target_lsdir_cache_if_needed(
             "cached_items": cached_items,
         }
     except Exception as exc:
-        logger.warning("STRM 前置刷新 lsdir 缓存失败 account=%s: %s", account.id, exc)
-        log.append(f"STRM 前置刷新 lsdir 缓存失败（将按现有缓存尝试生成）：{exc}")
+        logger.warning("STRM 前置刷新 lsdir 缓存失败 account=%s: %s", aid, exc)
+        log.append(f"STRM 前置刷新 lsdir 缓存失败，待重试")
         return {
             "attempted": True,
             "ok": False,
@@ -190,7 +210,13 @@ def generate_strm(
             if bool(cfg.get("strm_enabled")) and str(cfg.get("strm_prefix_url") or "").strip():
                 cache_info = _refresh_target_lsdir_cache_if_needed(db, task=task, items=items, log=log)
         except Exception as cfg_exc:
-            logger.debug("监控整理前置加载 STRM 配置跳过: %s", cfg_exc)
+            logger.debug("监控整理前置加载 STRM 配置跳过", exc_info=True)
+            cache_info["ok"] = False
+
+    if not cache_info["ok"]:
+        log.append("目录缓存未确认，本次不生成 STRM，等待重试")
+        return {"ok": False, "reason": "cache_stale", "skipped": None, "files": 0,
+                "generated": 0, "cache_refreshed": 0, "cache_scanned_dirs": cache_info.get("scanned_dirs", 0)}
 
     try:
         import inspect as _inspect
@@ -221,14 +247,15 @@ def generate_strm(
             mode = str(load_strm_config_snapshot(db).get("strm_mode") or "auto")
         except Exception:
             mode = None
-        log.append(f"STRM 跳过：{reason}")
+        label = display_label(reason, "未说明原因")
+        log.append(f"STRM 跳过：{label}")
         return {
             "ok": False,
             "skipped": reason,
             "mode": mode,
             "files": 0,
             "cache_refreshed": int(cache_info.get("cached_items") or 0),
-            "message": f"未生成（{reason}）",
+            "message": f"未生成（{label}）",
         }
 
     files = int(result.get("generated_files") or 0)
@@ -240,7 +267,7 @@ def generate_strm(
     message = str(result.get("message") or "")
     if not ok:
         skipped = "no_prefix_url" if "前缀" in message else "error"
-        log.append(f"STRM 未生成：{message or skipped}")
+        log.append(f"STRM 未生成：{display_message(message or skipped)}")
         return {
             "ok": False,
             "skipped": skipped,
@@ -255,7 +282,7 @@ def generate_strm(
     cookie_missing_accounts = list(result.get("cookie_missing_accounts") or [])
     stale_reason: str | None = upstream_reason
     if not stale_reason and applied_count > 0:
-        if cache_info.get("attempted") and not cache_info.get("ok"):
+        if not cache_info.get("ok"):
             stale_reason = "cache_stale"
         elif files == 0:
             stale_reason = "cache_stale"
@@ -263,7 +290,7 @@ def generate_strm(
     unchanged = int(result.get("unchanged_files") or 0)
     removed = int(result.get("removed_files") or 0)
     out: dict[str, Any] = {
-        "ok": True,
+        "ok": stale_reason != "cache_stale",
         "skipped": None,
         "mode": mode,
         "files": files,
@@ -289,14 +316,15 @@ def generate_strm(
     }
     if cookie_missing_accounts:
         out["cookie_missing_accounts"] = cookie_missing_accounts
+    counts = f"{display_label(mode)}，共 {files} 个文件，新增 {added} 个，更新 {updated} 个"
     if stale_reason:
         out["reason"] = stale_reason
         if stale_reason == "tv_only_no_cookie":
-            log.append(f"STRM 跳过缺网页 Cookie 账号（{stale_reason}）：请为夸克/UC 账号重新扫码获取网页 Cookie")
+            log.append("STRM 已跳过缺少网页登录凭据的账号，请为夸克或 UC 账号重新扫码登录")
         else:
-            log.append(f"STRM 生成完成但缓存可能滞后（{stale_reason}）：mode={mode} files={files} added={added}，请检查账号缓存路径配置")
+            log.append(f"STRM 生成完成：{counts}。{display_label(stale_reason, '未说明原因')}，请检查账号缓存路径配置")
     else:
-        log.append(f"STRM 生成完成：mode={mode} files={files} added={added} updated={updated}")
+        log.append(f"STRM 生成完成：{counts}")
     return out
 
 

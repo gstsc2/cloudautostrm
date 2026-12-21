@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import BaseModal from '@/components/ui/BaseModal.vue'
-import { computed, reactive, ref, watch } from 'vue'
+import { episodeOrder, type EpisodeOrder } from '@/api/tmdb'
+import { computed, defineAsyncComponent, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useQuery } from '@tanstack/vue-query'
 import {
@@ -50,7 +51,11 @@ import type {
   StorageEntryItem,
 } from '@/types/organizeHub'
 
-export interface ManualOrganizeContext {
+const TmdbEpisodeGroupSelect = defineAsyncComponent(() =>
+  import('../drama/createTask/TmdbAndNamingSection.vue').then(m => m.TmdbEpisodeGroupSelect),
+)
+
+export interface ManualOrganizeContext extends Partial<EpisodeOrder> {
   storage_kind: OrganizeStorageKind
   storage_label?: string
   source_key?: string
@@ -137,6 +142,7 @@ const form = reactive({
   part: '',
   version_tag: '',
   tmdb_id: '' as string | number,
+  episodeOrder: episodeOrder(),
   category: '',
   naming_preset: 'global' as ManualNamingPreset,
   custom_tv_template: '',
@@ -341,8 +347,8 @@ const actionOptions = computed(() =>
         { value: 'auto', label: '自动（移动）' },
         { value: 'move', label: '移动' },
         { value: 'hardlink', label: '硬链接' },
-        { value: 'symlink', label: '软链接' },
-        { value: 'copy', label: '复制' },
+        { value: 'symlink', label: '软链接（保留原文件，原文件移动后链接会失效）' },
+        { value: 'copy', label: '复制（已有同名文件会跳过）' },
       ],
 )
 
@@ -360,6 +366,10 @@ async function ensureOptionsLoaded() {
     // 忽略次要配置加载失败，不影响手填
   }
 }
+
+watch([() => form.tmdb_id, () => form.media_type], () => {
+  form.episodeOrder = episodeOrder()
+}, { flush: 'sync' })
 
 watch(
   () => [props.open, props.context] as const,
@@ -379,6 +389,7 @@ watch(
     form.part = ''
     form.version_tag = ''
     form.tmdb_id = ctx.tmdb_id ?? ''
+    form.episodeOrder = episodeOrder(form.media_type === 'tv' && form.tmdb_id ? ctx : undefined)
     form.category = ctx.category || ''
     form.naming_preset = 'global'
     selectedNamingOption.value = 'global'
@@ -410,13 +421,16 @@ watch(
   { immediate: true },
 )
 
-watch(
-  [() => form.tmdb_id, () => form.variety_mode],
-  () => {
-    itemOverrides.value = {}
-    editingOverridePath.value = null
-  },
-)
+watch([() => form.tmdb_id, () => form.variety_mode, () => form.media_type, () => form.episodeOrder], () => {
+  itemOverrides.value = {}
+  editingOverridePath.value = null
+})
+let previewSeq = 0
+watch(() => [props.open, JSON.stringify(buildPayload())], () => {
+  previewSeq++
+  previewResult.value = null
+  previewing.value = false
+}, { flush: 'sync' })
 
 function inferTitleFromFirstItem(items: ManualOrganizeItemInput[]): string {
   const first = items[0]
@@ -538,6 +552,7 @@ function buildPayload(useAsync = false) {
     part: form.part.trim(),
     version_tag: form.version_tag.trim(),
     tmdb_id: form.tmdb_id !== '' ? Number(form.tmdb_id) : null,
+    ...form.episodeOrder,
     category: form.category.trim(),
     naming_preset: form.naming_preset,
     custom_tv_template: form.naming_preset === 'custom' ? form.custom_tv_template.trim() : '',
@@ -614,32 +629,34 @@ async function handleVisionIdentify() {
 async function handlePreview() {
   const payload = buildPayload(false)
   if (!payload) return
+  const seq = ++previewSeq
+  previewResult.value = null
   previewing.value = true
   applyResult.value = null
   actionError.value = null
   try {
     const res = await previewManualOrganize(payload)
+    if (seq !== previewSeq || !props.open) return
     previewResult.value = res
-    if (res.recommend_async) {
-      form.async_mode = true
-    }
+    if (res.recommend_async) form.async_mode = true
   } catch (err) {
-    setActionError(err, '生成整理预览失败')
+    if (seq === previewSeq) setActionError(err, '生成整理预览失败')
   } finally {
-    previewing.value = false
+    if (seq === previewSeq) previewing.value = false
   }
 }
 
 async function handleApply() {
   const useAsync = shouldRunAsync.value
   const payload = buildPayload(useAsync)
-  if (!payload) return
+  if (!payload || !previewResult.value || previewing.value || applying.value) return
   applying.value = true
   actionError.value = null
   try {
+    previewResult.value = null
     const res = await applyManualOrganize(payload)
     if (res.async && res.job) {
-      toast.success('已转入后台异步整理，可在页面顶部实时查看进度或安全停止')
+      toast.success('已开始后台整理，可在页面顶部查看进度或停止')
       emit('async-started', res.job)
       forceClose()
       return
@@ -945,6 +962,11 @@ function close() {
               </div>
             </div>
 
+            <TmdbEpisodeGroupSelect
+              v-if="props.open && form.media_type === 'tv' && Number(form.tmdb_id) > 0"
+              v-model="form.episodeOrder" :tmdb-id="Number(form.tmdb_id)"
+            />
+
             <!-- 内嵌 TMDB 搜片小浮层（自然展开/收起） -->
             <Transition name="organize-fold">
               <div v-if="showTmdbSearch" class="organize-glass-inset rounded-2xl border border-[hsl(var(--primary)/0.38)] p-3 space-y-2.5">
@@ -1175,7 +1197,7 @@ function close() {
                 >
                   <input v-model="form.async_mode" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
                   <span>
-                    后台异步执行
+                    在后台整理
                     <span class="text-[hsl(var(--muted-foreground))]">（建议大文件/整目录勾选，顶栏进度条 + 可安全停止）</span>
                   </span>
                 </label>
@@ -1410,8 +1432,6 @@ function close() {
               </div>
             </Transition>
           </div>
-
-          <!-- Footer（局部渐变托底 + 手机安全区适配） -->
           <div class="organize-glass-footer relative z-10 flex flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border)/0.45)] px-4 pt-3 pb-[max(0.85rem,env(safe-area-inset-bottom))] sm:px-5 sm:py-3.5">
             <Button type="button" variant="outline" size="sm" class="organize-glass-btn rounded-xl" @click="close">关闭</Button>
             <div class="flex flex-1 justify-end items-center gap-2 sm:flex-initial">
@@ -1420,10 +1440,10 @@ function close() {
                 <Eye v-else class="mr-1.5 h-3.5 w-3.5" />
                 预览
               </Button>
-              <Button type="button" size="sm" class="rounded-xl shadow-md" :disabled="applying || previewing" @click="handleApply">
+              <Button type="button" size="sm" class="rounded-xl shadow-md" :disabled="applying || previewing || !previewResult" @click="handleApply">
                 <Loader2 v-if="applying" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
                 <Play v-else class="mr-1.5 h-3.5 w-3.5" />
-                {{ shouldRunAsync ? '后台异步整理' : '执行整理' }}
+                {{ shouldRunAsync ? '后台整理' : '执行整理' }}
               </Button>
             </div>
           </div>

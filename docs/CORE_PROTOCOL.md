@@ -56,7 +56,7 @@ Nginx MUST return HTTP `404` (`{"code":"NOT_FOUND","message":"Not Found"}`) for 
 - **Container Startup Generation**: When `CORE_INTERNAL_TOKEN` is unset at container boot, `docker-entrypoint.sh` generates a 32-byte cryptographically random hex string (`secrets.token_hex(32)`, 64 hex chars) and exports it before `exec /usr/bin/supervisord`, so both Shell (`:8000`) and Core (`:8001`) inherit the exact same ephemeral secret without writing it to disk.
 - **Verification**:
   - When `CORE_INTERNAL_TOKEN` is non-empty, the receiver MUST compare `X-Core-Internal-Token` against `CORE_INTERNAL_TOKEN` using constant-time `hmac.compare_digest`. Missing or mismatched tokens return HTTP `403` (`code="AUTH_FORBIDDEN"`, message `"内部协同令牌无效"`).
-  - When `CORE_INTERNAL_TOKEN` is empty (local development or legacy unit tests), loopback source verification still applies while header enforcement is relaxed for backward compatibility.
+  - An empty or missing internal token denies both TCP loopback and Unix socket requests with HTTP 403. Local fixtures must supply their own token.
 - **OpenAPI Exclusion**: All internal routes MUST set `include_in_schema=False` so they are never exposed in public OpenAPI specifications.
 
 ---

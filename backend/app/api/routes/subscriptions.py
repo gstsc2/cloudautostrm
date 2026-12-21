@@ -8,11 +8,11 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, Request
 from sqlalchemy.orm import Session
 
-from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.deps import CurrentUser, get_current_user, get_current_user_scoped, require_permissions, require_permissions_scoped
 from app.core.net_safety import get_client_ip
 from app.core.errors import not_found
 from app.core.permissions import TASK_READ, TASK_RUN, TASK_WRITE
-from app.db.session import get_db
+from app.db.session import get_db, session_scope
 from app.models.subscriptions import DoubanSubscription, DoubanSubscriptionItem, MoviePilotSubscription
 from app.schemas.subscriptions import (
     DoubanSubCreateIn,
@@ -24,7 +24,7 @@ from app.schemas.subscriptions import (
     MoviePilotSubOut,
     MoviePilotSubUpdateIn,
 )
-from app.services import audit
+from app.services import audit, subscription_moviepilot
 from app.services import subscriptions as sub_service
 
 router = APIRouter()
@@ -103,19 +103,15 @@ def delete_douban_sub(
     return {"ok": True}
 
 
-@router.post("/douban/{sub_id:int}/sync", dependencies=[Depends(require_permissions(TASK_RUN))])
+@router.post("/douban/{sub_id:int}/sync", dependencies=[Depends(require_permissions_scoped(TASK_RUN))])
 def sync_douban_sub(
     sub_id: int,
     request: Request,
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ):
-    row = db.get(DoubanSubscription, sub_id)
-    if row is None:
-        raise not_found("DOUBAN_SUB_NOT_FOUND", "豆瓣订阅不存在")
-    res = sub_service.sync_douban_subscription(db, row)
-    _audit(db, current, request, action="subscription.douban.sync", target_type="douban_subscription", target_id=str(sub_id))
-    db.commit()
+    res = sub_service.sync_douban_subscription(None, sub_id)
+    with session_scope() as db:
+        _audit(db, current, request, action="subscription.douban.sync", target_type="douban_subscription", target_id=str(sub_id))
     return res
 
 
@@ -152,16 +148,15 @@ def douban_item_create_task(
     return res
 
 
-@router.post("/douban/sync-due", dependencies=[Depends(require_permissions(TASK_RUN))])
+@router.post("/douban/sync-due", dependencies=[Depends(require_permissions_scoped(TASK_RUN))])
 def sync_due_douban_subs(
     request: Request,
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ):
-    res = sub_service.run_due_douban_subscriptions(db)
-    _audit(db, current, request, action="subscription.douban.sync_due", target_type="douban_subscription", target_id="due")
-    db.commit()
-    return {"ok": True, **res}
+    res = sub_service.run_due_douban_subscriptions(None)
+    with session_scope() as db:
+        _audit(db, current, request, action="subscription.douban.sync_due", target_type="douban_subscription", target_id="due")
+    return {"ok": not res["failed"], **res}
 
 
 # ---------------------------------------------------------------- MoviePilot 订阅
@@ -201,7 +196,10 @@ def update_mp_sub(
     data = payload.model_dump(exclude_unset=True)
     if "filter" in data:
         flt = data.pop("filter")
-        row.filter_json = json.dumps(flt, ensure_ascii=False) if flt else None
+        raw = json.dumps(flt, ensure_ascii=False) if flt else None
+        row.filter_json = subscription_moviepilot.preserve_origin(raw, row.filter_json, None)
+    if "state" in data:
+        data["state"] = subscription_moviepilot.business_state(data["state"])
     for k, v in data.items():
         setattr(row, k, v)
     _audit(db, current, request, action="subscription.moviepilot.update", target_type="moviepilot_subscription", target_id=str(sub_id))
@@ -226,22 +224,21 @@ def delete_mp_sub(
     return {"ok": True}
 
 
-@router.post("/moviepilot/pull", dependencies=[Depends(require_permissions(TASK_RUN))])
+@router.post("/moviepilot/pull", dependencies=[Depends(require_permissions_scoped(TASK_RUN))])
 def pull_mp_subs(
     request: Request,
     payload: MoviePilotPullIn,
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ):
     res = sub_service.pull_moviepilot_subscriptions(
-        db,
+        None,
         base_url=payload.base_url,
         api_token=payload.api_token,
         target_account_name=payload.target_account_name,
         savepath=payload.savepath,
     )
-    _audit(db, current, request, action="subscription.moviepilot.pull", target_type="moviepilot_subscription", target_id="pull")
-    db.commit()
+    with session_scope() as db:
+        _audit(db, current, request, action="subscription.moviepilot.pull", target_type="moviepilot_subscription", target_id="pull")
     return res
 
 

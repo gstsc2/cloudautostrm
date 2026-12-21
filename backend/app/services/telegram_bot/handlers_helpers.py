@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import os
 import re
+from contextlib import nullcontext
 from datetime import datetime
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from app.extensions.runtime.adapter_registry import AdapterRegistry
-from app.services.telegram_bot.actions import MAX_BACKUP_LINKS
+from app.services.resource_share_identity import collect_tmdb_suggestion_match_names
+from app.services.telegram_bot.actions import MAX_BACKUP_LINKS, _extract_share_fid
+from app.services.title_match import parse_title, title_matches_names
 
 
 TASK_FIELDS: list[dict[str, Any]] = [
-    {"key": "task_type", "label": "任务类型", "type": "enum", "options": ["drama"], "default": "drama", "editor": False},
+    {"key": "task_type", "label": "任务类型", "type": "enum", "options": ["drama", "offline"], "default": "drama", "editor": False},
     {"key": "taskname", "label": "任务名称", "type": "str", "default": ""},
     {"key": "shareurl", "label": "分享链接", "type": "str", "default": ""},
     {"key": "__share_links__", "label": "备用链接", "type": "action", "default": "", "display_key": "__share_links_label__", "transient": True},
-    {"key": "__share_folder__", "label": "分享目录", "type": "action", "default": "", "display_key": "__share_folder_label__", "transient": True},
+    {"key": "__share_folder__", "label": "链接内目录", "type": "action", "default": "", "display_key": "__share_folder_label__", "transient": True},
     {"key": "savepath", "label": "保存路径", "type": "str", "default": ""},
     {"key": "account_name", "label": "执行账号", "type": "str", "default": ""},
     {"key": "__magic_rule__", "label": "内置规则", "type": "action", "default": "", "display_key": "__magic_rule_label__", "transient": True},
@@ -328,6 +332,12 @@ def seed_task_draft(fields: list[dict[str, Any]], source: dict[str, Any] | None 
     """任务草稿种子：在平铺str/bool 字段之外，额外回显多链接与主链接校验状态。"""
     draft = flatten_seed(fields, source)
     item = dict(source or {})
+    if item.get("__share_auto__"):
+        draft["__share_auto__"] = dict(item["__share_auto__"])
+    if item.get("__share_folder_path__"):
+        draft["__share_folder_path__"] = item["__share_folder_path__"]
+    if item.get("__tmdb_title__"):
+        draft["__tmdb_title__"] = item["__tmdb_title__"]
     active = str(get_nested(draft, "shareurl") or "").strip()
     links = [x for x in (item.get("shareurls") or []) if isinstance(x, dict) and str(x.get("url") or "").strip()]
     active_row = next((x for x in links if str(x.get("url") or "").strip() == active), None)
@@ -472,16 +482,40 @@ def join_remote_subdir(path: str, subdir: str) -> str:
     return f"{base.rstrip('/')}/{name}" if base != "/" else f"/{name}"
 
 
+_SHARE_METADATA = (
+    "评分", "类型", "地区", "语言", "主演", "导演", "简介", "剧情", "链接", "投稿人", "投稿",
+    "大小", "容量", "体积", "画质", "分辨率", "格式", "字幕", "音轨", "标签", "群组", "频道", "声明", "点击跳转",
+)
+_SHARE_TITLE_PREFIX = re.compile(r"^(?:名称|片名|剧名|资源名称|电影|剧集|标题|动漫|综艺)\s*[：:]")
+_SHARE_LEADING = re.compile(r"^(?:(?![（(](?:19|20)[0-9]{2}[)）]|\[tmdbid=)[\W_])+", re.I)
+_SHARE_TITLE_END = re.compile(r"[✨🌟📽🌎🗣👥📖🔗🐱🎬]|(?:评分|类型|地区|简介)\s*[：:]")
+_SHARE_NOISE = re.compile(
+    r"夸克(?:云盘)?|光鸭(?:云盘)?|Guangya|Quark|115|123(?:云盘|盘)?|天翼(?:云盘)?|移动(?:云盘)?|百度|阿里(?:云盘)?|迅雷(?:云盘)?|UC|网盘|"
+    r"链接|分享|备用|主链|地址|点击跳转|秒传|"
+    r"4K|2160p|1080p|BluRay|REMUX|HDR10|HDR|DV|Dolby|Atmos|DTSHD|DTS|MA|HEVC|H265|x265|WEBDL|AAC|FLAC",
+    re.IGNORECASE,
+)
+
+
 def suggest_taskname_from_share_text(text: str, shareurl: str, latest_video_name: str | None = None) -> str:
-    candidate = str(text or "").strip()
-    if shareurl:
-        candidate = candidate.replace(str(shareurl).strip(), " ")
-    candidate = re.sub(r"https?://[^\s]+", " ", candidate)
-    candidate = re.sub(r"(提取码|访问码|密码|pwd|password)[：:\s#-]*[A-Za-z0-9]{4,8}", " ", candidate, flags=re.IGNORECASE)
-    candidate = re.sub(r"[（(][A-Za-z0-9]{4}[)）]", " ", candidate)
-    candidate = re.sub(r"\s+", " ", candidate).strip(" -_|,，:：")
-    if len(candidate) >= 2:
-        return candidate[:120]
+    for line in str(text or "").splitlines():
+        line = re.sub(r"(?:https?://|magnet:\?)\S+", " ", line, flags=re.IGNORECASE)
+        if shareurl:
+            line = line.replace(shareurl, " ")
+        line = re.sub(r"(?:提取码|访问码|密码|pwd|password)[：:\s#-]*[A-Za-z0-9]{4,8}", " ", line, flags=re.IGNORECASE)
+        line = re.sub(r"[（(](?!(?:19|20)[0-9]{2}[)）])[A-Za-z0-9]{4}[)）]", " ", line)
+        line = _SHARE_LEADING.sub("", line)
+        if not line or line.startswith(_SHARE_METADATA):
+            continue
+        line = _SHARE_LEADING.sub("", _SHARE_TITLE_PREFIX.sub("", line))
+        candidate = _SHARE_TITLE_END.split(line, maxsplit=1)[0]
+        candidate = re.sub(r"\s+", " ", candidate)
+        candidate = re.sub(r"(?:[^\w)）\]]|_)+$", "", candidate)
+        if not _TMDB_PATH_TAG.search(candidate):
+            candidate = candidate.rstrip(" ]")
+        compact = re.sub(r"[\W_]+", "", candidate)
+        if len(candidate) >= 2 and _SHARE_NOISE.sub("", compact):
+            return candidate[:120]
     latest_name = str(latest_video_name or "").strip()
     if latest_name:
         fallback, _ext = os.path.splitext(latest_name)
@@ -504,59 +538,183 @@ def short_link_text(value: str, limit: int = 56) -> str:
     return text[: limit - 1] + "…"
 
 
+_TMDB_PATH_TAG = re.compile(r"\[tmdbid=(\d+)\]", re.I)
+_POST_YEAR = re.compile(r"(?<![A-Za-z0-9])(?:19|20)\d{2}(?![A-Za-z0-9])")
+
+
+def clean_share_title(title: str) -> str:
+    return _TMDB_PATH_TAG.sub("", title).strip()
+
+
+def share_identity_matches(title: str, name: str, year: Any, path: str, tmdb_id: int,
+                           media_type: str = "movie", aliases=(), season_years=()) -> bool:
+    from app.services.drama_content_guard import _looks_like_obfuscated_name
+
+    if any(int(tag) != tmdb_id for tag in _TMDB_PATH_TAG.findall(f"{path} {title} {name}")):
+        return False
+    title = clean_share_title(title or "")
+    parsed = parse_title(title)
+    if year and str(year).isdigit():
+        # 电影的首映和公映可能跨年。剧集年份须与首播年或对应季的播出年一致。
+        for token in _POST_YEAR.findall(title):
+            delta = int(token) - int(year)
+            if media_type == "tv":
+                if delta and (parsed.season, int(token)) not in season_years:
+                    return False
+            elif abs(delta) > 1:
+                return False
+    if not title or title == "Telegram 捕获资源":
+        return True
+    names = [name, *([aliases] if isinstance(aliases, str) else aliases or ())]
+    if title_matches_names(title, names):
+        return True
+    # 保留分隔符信号（parse_title 会消去点和连字符），混排首字母须与其余汉字对齐。
+    cleaned = parsed.subjects[0] if parsed.subjects else title
+    if _looks_like_obfuscated_name(cleaned) or re.search(r"(?:[\u4e00-\u9fff][.-]){2}[\u4e00-\u9fff]", title):
+        return True
+    if re.fullmatch(r"[\u4e00-\u9fff]+[A-Za-z][\u4e00-\u9fff]+", cleaned):
+        pattern = re.sub(r"[A-Za-z]", "[\u4e00-\u9fff]", cleaned)
+        return any(re.fullmatch(pattern, n) for n in names if n)
+    return False
+
+
+def _cached_season_years(db, tmdb_id):
+    from sqlalchemy import select
+
+    from app.models.tmdb_media_cache import TMDBMediaCache
+    from app.services.monitor_organize.identify import _season_years
+    from app.services.tmdb_cache import _decode_row_payload
+
+    row = db.scalar(select(TMDBMediaCache).where(
+        TMDBMediaCache.tmdb_id == tmdb_id, TMDBMediaCache.media_type == "tv",
+    ).order_by(TMDBMediaCache.updated_at.desc()).limit(1))
+    return _season_years(_decode_row_payload(row, media_type="tv")[0]) if row else ()
+
+
+def share_binding(db, title, path, *, managed, name, year, tmdb_id, media_type, aliases=(), post_title=""):
+    """统一生成整组绑定字段，手选目录保持原样。"""
+    if not name or type(tmdb_id) is not int or tmdb_id <= 0 or media_type not in ("movie", "tv"):
+        return None
+    titles = {title, post_title} - {""}
+    if titles:
+        with db.no_autoflush:
+            names = collect_tmdb_suggestion_match_names(
+                lambda: nullcontext(db), keyword=name, tmdb_id=tmdb_id, media_type=media_type,
+            )
+            names.extend([aliases] if isinstance(aliases, str) else aliases or ())
+            seasons = _cached_season_years(db, tmdb_id) if media_type == "tv" and any(
+                _POST_YEAR.search(t) for t in titles
+            ) else ()
+    else:
+        names, seasons = [], ()
+    if not all(share_identity_matches(t, name, year, path, tmdb_id, media_type, names, seasons)
+               for t in titles or ("",)):
+        return None
+    name = clean_share_title(name)
+    if not name:
+        return None
+    standard = f"{name} ({year})" if year and str(year) not in name else name
+    if managed and not _TMDB_PATH_TAG.search(path):
+        segment = re.sub(r"[/\\\x00-\x1f\x7f-\x9f]", "", standard).replace("..", "").strip(" .")
+        if not segment:
+            return None
+        path = f"{path.rstrip('/')}/{segment} [tmdbid={tmdb_id}]"
+    return dict(taskname=standard, tmdb_id=tmdb_id, tmdb_media_type=media_type, savepath=path)
+
+
+def clear_share_autofill(draft: dict[str, Any]) -> None:
+    """只撤回仍与上次自动填写值相同的字段，保留用户后续选择。"""
+    auto = draft.pop("__share_auto__", {})
+    same_binding = all(draft.get(k) == auto[k] for k in ("tmdb_id", "tmdb_media_type") if k in auto)
+    for key in ("taskname", "savepath", "tmdb_id", "tmdb_media_type", "__tmdb_title__"):
+        if key not in auto or draft.get(key) != auto[key]:
+            continue
+        if same_binding or key in ("taskname", "savepath"):
+            draft[key] = None if key == "tmdb_id" else ""
+
+
+def reconcile_share_autofill(draft: dict[str, Any]) -> None:
+    auto = draft.get("__share_auto__") or {}
+    if not auto:
+        return
+    if auto.get("shareurl") != draft.get("shareurl"):
+        clear_share_autofill(draft)
+        draft.pop("__share_folder_path__", None)
+        return
+    tid = auto.get("tmdb_id")
+    if not tid:
+        return
+    if tid != draft.get("tmdb_id") or auto.get("tmdb_media_type") != draft.get("tmdb_media_type"):
+        # 用户已手动重选，清除旧的自动标题和路径。
+        clear_share_autofill(draft)
+        return
+    if any(int(tag) != tid for tag in _TMDB_PATH_TAG.findall(draft.get("savepath") or "")):
+        clear_share_autofill(draft)
+
+
 def task_shareurl(shareurl: str, fid: str | None = None) -> str:
     raw = str(shareurl or "").strip()
-    target_fid = str(fid or "").strip()
+    target = str(fid or "").strip()
     if not raw:
         return raw
-    if any(h in raw.lower() for h in ("yun.139.com", "caiyun.139.com", "mcloud.139.com")) or ("cloud.189.cn" in raw.lower() and ("#/t/" in raw or "#/s/" in raw)):
-        head, sep, frag = raw.partition("#")
-        if sep:
-            frag_path, frag_query = (frag.split("?", 1) + [""])[:2]
-            pairs = [p for p in frag_query.split("&") if p and not p.startswith("fid=")]
-            if target_fid and target_fid not in ("0", "root"):
-                pairs.append(f"fid={target_fid}")
-            next_frag = frag_path if not pairs else f"{frag_path}?{'&'.join(pairs)}"
-            return f"{head}#{next_frag}".strip()
-        head = re.sub(r"([?&])fid=[^&#]*", r"\1", head)
-        head = re.sub(r"[?&]+$", "", head)
-        head = re.sub(r"\?&", "?", head)
-        if target_fid and target_fid not in ("0", "root"):
-            head = f"{head}{'&' if '?' in head else '?'}fid={target_fid}"
-        return head.strip()
-    if not target_fid or target_fid == "0":
-        match = re.search(r".*s/[a-zA-Z0-9\-_]+(\?[^#]*)?", raw)
-        return str(match.group(0) if match else raw.split("#")[0]).strip()
-    if target_fid in raw:
-        match = re.search(rf".*/{re.escape(target_fid)}[^/]*", raw)
-        if match:
-            return str(match.group(0) or "").strip() or raw
-    return f"{raw.split('#')[0]}#/list/share/{target_fid}"
+    if target in ("0", "root", "/"):
+        target = ""
+    parsed = urlsplit(raw)
+    path, query, fragment = parsed.path, parsed.query, parsed.fragment
+    if target and re.fullmatch(r"[A-Za-z0-9]{4,8}", fragment):
+        key = "password" if AdapterRegistry.detect_drive_type(raw) == "115" else "pwd"
+        if not re.search(r"(?:^|&)(?:pwd|password|receive_code)=", query, re.I):
+            query = f"{query}&{key}={fragment}" if query else f"{key}={fragment}"
+    is_mobile = parsed.hostname in ("yun.139.com", "caiyun.139.com", "mcloud.139.com")
+    is_telecom = "cloud.189.cn" in parsed.netloc and fragment.startswith(("/t/", "/s/"))
+    if is_mobile or is_telecom:
+        head, _, tail = fragment.partition("?")
+        pairs = [(k, v) for k, v in parse_qsl(tail if fragment else query, keep_blank_values=True) if k.lower() != "fid"]
+        if target:
+            pairs.append(("fid", target))
+        if fragment:
+            fragment = head + ("?" + urlencode(pairs) if pairs else "")
+        else:
+            query = urlencode(pairs)
+    else:
+        if "/folder/" in path or parsed.hostname in ("alipan.com", "www.alipan.com", "aliyundrive.com", "www.aliyundrive.com"):
+            path = path.split("/folder/", 1)[0]
+            if target:
+                path += "/folder/" + target
+                target = ""
+        if re.search(r"(?:^|&)fid=", query, re.I):
+            pairs = [(k, v) for k, v in parse_qsl(query, keep_blank_values=True) if k.lower() != "fid"]
+            if target:
+                pairs.append(("fid", target))
+                target = ""
+            query = urlencode(pairs)
+        if fragment.startswith(("/list/share/", "/share/")):
+            fragment = ""
+        if target:
+            fragment = "/list/share/" + target
+    return urlunsplit((parsed.scheme, parsed.netloc, path, query, fragment))
 
 
 def extract_task_share_fid(shareurl: str) -> str | None:
-    raw = str(shareurl or "").strip()
-    if not raw:
-        return None
-    match_query = re.search(r"(?:\?|&)fid=([^&#]+)", raw)
-    if match_query:
-        fid = str(match_query.group(1) or "").strip()
-        if fid and fid not in ("0", "root"):
-            return fid
-    match_hash = re.search(r"#/list/share/([a-zA-Z0-9]{6,64})", raw)
-    if match_hash:
-        return str(match_hash.group(1) or "").strip() or None
-    match_tail = re.search(r"/([a-fA-F0-9]{32})-?[^/]*$", raw)
-    if match_tail:
-        return str(match_tail.group(1) or "").strip() or None
-    return None
+    return _extract_share_fid(shareurl)
 
 
-def share_folder_label(shareurl: str, stack: list[dict[str, Any]] | None = None) -> str:
-    parts = [str((item or {}).get("name") or "").strip() for item in (stack or []) if str((item or {}).get("name") or "").strip()]
-    path = "/" + "/".join(parts) if parts else "/"
-    fid = str(((stack or [])[-1] or {}).get("pdir_fid") or "").strip() if stack else str(extract_task_share_fid(shareurl) or "").strip()
-    return f"{path} · {fid}" if fid else f"根目录 ({path})"
+def share_folder_label(
+    shareurl: str, stack: list[dict[str, Any]] | None = None, folder_path: str | None = None,
+) -> str:
+    parts = []
+    for item in stack or []:
+        name = str((item or {}).get("name") or "").strip()
+        if name and name != str(item.get("pdir_fid") or ""):
+            parts.append(name)
+    if parts:
+        return "/" + "/".join(parts)
+    if folder_path and folder_path.strip():
+        return folder_path.strip()
+    fid = (stack[-1] or {}).get("pdir_fid") if stack else None
+    if extract_task_share_fid(shareurl) or fid not in (None, "", 0, "0", "root"):
+        return "已选子目录"
+    return "根目录 (/)"
 
 
 def startfid_label_from_item(item: dict[str, Any] | None) -> str:

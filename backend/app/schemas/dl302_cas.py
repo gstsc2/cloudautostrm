@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -50,6 +52,7 @@ class CasAutomationConfigIn(BaseModel):
     quiet_window_end: str = "06:30"
     account_ids: list[int] = Field(default_factory=list)
     target_account_ids: list[int] = Field(default_factory=list)
+    target_account_mode: Literal["auto", "whitelist"] | None = None
 
 
 class CasAutomationRunIn(BaseModel):

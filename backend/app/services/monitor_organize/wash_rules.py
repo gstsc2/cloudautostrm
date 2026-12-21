@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+from app.services import pro_engine_bridge as _pro
+
 from dataclasses import dataclass
 import json
 import logging
@@ -211,122 +213,9 @@ def score_candidate(
     *,
     screen_size_hint: str | None = None,
 ) -> CandidateScore:
-    """按自定义洗版规则对单个候选文件计算排序键与可读摘要。"""
-    eff = normalize_wash_rules(rules) if isinstance(rules, dict) else DEFAULT_WASH_RULES
-    name = str(filename or "").strip()
-    hint = str(screen_size_hint or "").strip()
-    probe_text = f"{name} {hint}".strip()
-    sz = max(0, int(size_bytes or 0))
-
-    # 1. 黑名单关键词检测
-    matched_excluded = ""
-    for kw in eff["exclude_keywords"]:
-        if _match_keyword(name, kw):
-            matched_excluded = kw
-            break
-    excluded = bool(matched_excluded)
-
-    # 2. 体积区间检测
-    min_b = int(eff["min_size_mb"] or 0) * 1024 * 1024
-    max_b = int(eff["max_size_mb"] or 0) * 1024 * 1024
-    out_of_range = False
-    if sz > 0:
-        if min_b > 0 and sz < min_b:
-            out_of_range = True
-        if max_b > 0 and sz > max_b:
-            out_of_range = True
-
-    # 3. 分辨率命中与优先级分
-    res_order: list[str] = eff["resolution_order"]
-    res_hit = ""
-    for code, pat in _RES_PATTERNS:
-        if pat.search(probe_text):
-            res_hit = code
-            break
-    if res_hit and res_hit in res_order:
-        res_score = len(res_order) - res_order.index(res_hit)
-    else:
-        res_score = 0
-
-    # 4. 片源命中与优先级分
-    src_order: list[str] = eff["source_order"]
-    src_hit = ""
-    for code, pat in _SOURCE_PATTERNS:
-        if pat.search(name):
-            src_hit = code
-            break
-    if src_hit and src_hit in src_order:
-        src_score = len(src_order) - src_order.index(src_hit)
-    else:
-        src_score = 0
-
-    # 5. 加分特性标签（顺序靠前权重略高）
-    prefer_tags: list[str] = eff["prefer_tags"]
-    tag_score = 0
-    matched_tags: list[str] = []
-    for idx, tag_key in enumerate(prefer_tags):
-        meta = _PREFER_TAG_PATTERNS.get(tag_key)
-        if meta is None:
-            continue
-        label, pat = meta
-        if pat.search(name):
-            tag_score += max(1, len(prefer_tags) - idx)
-            matched_tags.append(label)
-
-    # 6. 自定义加分关键词（例如压制组 FRDS/CHD/WiKi）
-    prefer_kws: list[str] = eff["prefer_keywords"]
-    kw_score = 0
-    for idx, kw in enumerate(prefer_kws):
-        if _match_keyword(name, kw):
-            kw_score += max(1, len(prefer_kws) - idx)
-            matched_tags.append(kw)
-
-    # 7. 体积比较值（larger=越大越优；smaller=有效体积越小越优，0 视为未知排最后）
-    if eff["size_preference"] == "smaller":
-        size_tie = -sz if sz > 0 else -(10 ** 15)
-    else:
-        size_tie = sz
-
-    sort_key = (
-        0 if excluded else 1,
-        0 if out_of_range else 1,
-        res_score,
-        src_score,
-        tag_score,
-        kw_score,
-        size_tie,
-    )
-
-    parts: list[str] = []
-    if excluded:
-        parts.append(f"黑名单:{matched_excluded}")
-    if res_hit:
-        parts.append(res_hit)
-    if src_hit:
-        parts.append(src_hit.upper())
-    if matched_tags:
-        parts.append("/".join(matched_tags[:3]))
-    if sz > 0:
-        parts.append(_format_size_short(sz))
-    if out_of_range:
-        parts.append("超体积区间")
-    summary = "·".join(parts) if parts else "默认"
-
-    return CandidateScore(
-        excluded=excluded,
-        out_of_size_range=out_of_range,
-        resolution=res_hit,
-        resolution_score=res_score,
-        source=src_hit,
-        source_score=src_score,
-        tag_score=tag_score,
-        keyword_score=kw_score,
-        size_bytes=sz,
-        matched_tags=tuple(matched_tags),
-        matched_excluded=matched_excluded,
-        sort_key=sort_key,
-        summary=summary,
-    )
+    score = _pro.call("quality", "score_candidate", None, filename, size_bytes, rules,
+                      screen_size_hint=screen_size_hint)
+    return score if score is not None else _basic_score(filename, size_bytes, rules)
 
 
 def compare_for_upgrade(
@@ -337,58 +226,15 @@ def compare_for_upgrade(
     existing_size: int | None,
     rules: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
-    """跨时间智能洗版比较：返回 `(should_upgrade, 可读对比摘要)`。
-
-    安全兜底：
-    - 若新文件命中洗版黑名单且旧文件未命中，直接判不升级；
-    - 若双方体积几乎相同（差值 <= 1%）且非质量分更高，不无谓搬动，判不升级；
-    - 仅当新文件综合分严格高于旧文件（或同质分且满足体积偏好且体积差 > 1%）时才触发升级替换。
-    """
-    eff = normalize_wash_rules(rules) if isinstance(rules, dict) else DEFAULT_WASH_RULES
-    inc = score_candidate(incoming_name, incoming_size, eff)
-    ext = score_candidate(existing_name, existing_size, eff)
-    detail = f"新[{inc.summary}] vs 旧[{ext.summary}]"
-
-    if inc.excluded and not ext.excluded:
-        return False, detail
-    if inc.out_of_size_range and not ext.out_of_size_range:
-        return False, detail
-
-    # 质量主维度（不含体积 tie-breaker）：(非黑名单, 体积合规, 分辨率, 片源, 特性标签, 自定义关键词)
-    inc_quality = inc.sort_key[:6]
-    ext_quality = ext.sort_key[:6]
-
-    # 若目标库文件名已被模板洗掉画质词（existing 无分辨率/片源/标签）而新文件有明确画质词，
-    # 为防误把旧 4K（文件名不含 4K）覆盖成新 1080p，结合体积做额外守卫：
-    existing_tags_stripped = (ext.resolution_score == 0 and ext.source_score == 0 and ext.tag_score == 0 and ext.keyword_score == 0)
-    if existing_tags_stripped and inc.size_bytes > 0 and ext.size_bytes > 0:
-        size_diff_ratio = abs(inc.size_bytes - ext.size_bytes) / max(inc.size_bytes, ext.size_bytes, 1)
-        if size_diff_ratio <= 0.01:
-            return False, detail
-        if eff["size_preference"] == "larger":
-            # 库内旧文件已被重命名看不出画质时，若新文件体积反而比旧文件小，绝不盲目覆盖旧文件
-            if inc.size_bytes < ext.size_bytes:
-                return False, f"{detail}（旧文件无画质标签且体积更大，保守不覆盖）"
-            return True, detail
-        # smaller 偏好：同合规区间内新文件更小即升级
-        if inc.size_bytes < ext.size_bytes:
-            return True, detail
-        return False, detail
-
-    if inc_quality > ext_quality:
-        return True, detail
-    if inc_quality < ext_quality:
-        return False, detail
-
-    # 同质量分：看体积偏好，且要求体积差 > 1% 防重复无谓搬动
-    if inc.size_bytes > 0 and ext.size_bytes > 0:
-        diff_ratio = abs(inc.size_bytes - ext.size_bytes) / max(inc.size_bytes, ext.size_bytes, 1)
-        if diff_ratio <= 0.01:
-            return False, detail
-        if eff["size_preference"] == "smaller":
-            return inc.size_bytes < ext.size_bytes, detail
-        return inc.size_bytes > ext.size_bytes, detail
-    return False, detail
+    return _pro.call("quality",
+        "compare_for_upgrade",
+        (False,
+        "保留现有文件"),
+        incoming_name=incoming_name,
+        incoming_size=incoming_size,
+        existing_name=existing_name,
+        existing_size=existing_size,
+        rules=rules)
 
 
 __all__ = [
@@ -403,3 +249,13 @@ __all__ = [
     "parse_task_wash_rules",
     "score_candidate",
 ]
+
+
+def _basic_score(filename, size_bytes, rules):
+    eff = normalize_wash_rules(rules) if isinstance(rules, dict) else DEFAULT_WASH_RULES
+    size = max(0, int(size_bytes or 0))
+    low, high = eff["min_size_mb"] * 1048576, eff["max_size_mb"] * 1048576
+    outside = bool(size and (size < low or high and size > high))
+    excluded = next((kw for kw in eff["exclude_keywords"] if _match_keyword(str(filename or ""), kw)), "")
+    return CandidateScore(bool(excluded), outside, "", 0, "", 0, 0, 0, size, (), excluded,
+                          (int(not excluded), int(not outside), 0, 0, 0, 0, 0), _format_size_short(size))

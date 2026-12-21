@@ -66,10 +66,12 @@ function openQuickJump() {
 </script>
 
 <template>
+  <!-- 与桌宠放在同一层，确保菜单和遮罩都能接收点击。 -->
+  <Teleport to="body">
   <!-- Backdrop dim when glass sub-menu is open -->
   <div
     v-if="activeDrawerGroup"
-    class="fixed inset-0 z-40 bg-black/42 backdrop-blur-[3px] transition-opacity md:hidden"
+    class="fixed inset-0 z-[46] bg-black/42 backdrop-blur-[3px] transition-opacity md:hidden"
     @click="activeDrawerGroupId = null"
   />
 
@@ -122,13 +124,17 @@ function openQuickJump() {
       >
         <component :is="child.icon" :size="17" class="shrink-0" />
         <span class="flex-1 truncate">{{ child.label }}</span>
+        <span
+          v-if="child.proOnly"
+          class="shrink-0 rounded-full border border-[#E5B869]/50 bg-[#E5B869]/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[#795018] dark:text-[#E5B869]"
+        >Pro</span>
       </button>
     </div>
   </div>
 
   <!-- Floating Frosted Glass Elastic Capsule Dock (Active tab expands smoothly with icon+label, inactive stay crisp icons) -->
   <nav
-    class="glass-dock fixed inset-x-3 z-40 flex h-[60px] items-center justify-between gap-1 rounded-full px-2 md:hidden"
+    class="glass-dock fixed inset-x-3 z-[47] flex h-[60px] items-center justify-between gap-1 rounded-full px-2 md:hidden"
     style="bottom: max(0.7rem, env(safe-area-inset-bottom, 0px))"
     aria-label="移动端底部导航"
   >
@@ -155,4 +161,5 @@ function openQuickJump() {
       </span>
     </button>
   </nav>
+  </Teleport>
 </template>

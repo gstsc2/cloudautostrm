@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { X, FolderOpen, ArrowUp, ArrowDown, Sparkles } from 'lucide-vue-next'
+import { X, FolderOpen, ArrowUp, ArrowDown, Sparkles, Loader2 } from 'lucide-vue-next'
 import { useDriveTopologyMode } from '@/composables/useDriveTopologyMode'
 import { getDriveTypeLabel } from '@/utils/driveType'
 import { useCreateTaskFormContext } from './useCreateTaskForm'
@@ -13,6 +13,7 @@ const {
   preferredAccountPicker,
   effectiveDriveOrderPills,
   savepathCandidates,
+  savepathFallbackReason,
   availablePreferredAccounts,
   accountDriveType,
   addPreferredAccount,
@@ -21,6 +22,7 @@ const {
   normalizeSavepath,
   applySavepathCandidate,
   triggerAutoFillSavepath,
+  recommendingSavepath,
   openPathBrowser,
 } = useCreateTaskFormContext()
 
@@ -188,15 +190,18 @@ const isSingleDriveCollapsedAccount = computed(
         <Input v-model="state.savepath" placeholder="网盘保存路径，如 /转存目录/作品名(年份)" class="flex-1" />
         <Button
           v-if="state.tmdb_id || state.taskname.trim()"
+          type="button"
           variant="outline"
           size="sm"
+          :disabled="recommendingSavepath"
           title="根据账号默认目录 / 监控源与 TMDB 分类重新推荐保存路径"
           @click="triggerAutoFillSavepath(true)"
         >
-          <Sparkles class="h-3.5 w-3.5 mr-1 text-amber-500" />
-          推荐路径
+          <Loader2 v-if="recommendingSavepath" class="h-3.5 w-3.5 mr-1 animate-spin text-amber-500" />
+          <Sparkles v-else class="h-3.5 w-3.5 mr-1 text-amber-500" />
+          {{ recommendingSavepath ? '推荐中...' : '推荐路径' }}
         </Button>
-        <Button variant="outline" size="sm" @click="openPathBrowser">
+        <Button type="button" variant="outline" size="sm" @click="openPathBrowser">
           <FolderOpen class="h-4 w-4 mr-1" />
           浏览
         </Button>
@@ -232,16 +237,23 @@ const isSingleDriveCollapsedAccount = computed(
               ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.1)] text-[hsl(var(--primary))] font-medium'
               : 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] text-[hsl(var(--muted-foreground))] hover:border-[hsl(var(--primary)/0.5)] hover:text-[hsl(var(--foreground))]'
           "
-          :title="`来源：${savepathCandidates.library.source}（点击切换并记住偏好）`"
+          :title="`来源：${savepathCandidates.library.source}（首选直达媒体库；若未识别 TMDB 或未命中分类规则将自动回退转存目录，不改偏好）`"
           @click="applySavepathCandidate('library', true)"
         >
-          <span class="shrink-0">🎬 直达媒体库</span>
+          <span class="shrink-0">🎬 直达媒体库（首选）</span>
           <span class="truncate font-mono opacity-85">{{ savepathCandidates.library.path }}</span>
           <span class="shrink-0 rounded bg-black/5 px-1 text-[10px] dark:bg-white/10">
             {{ savepathCandidates.library.source }}
           </span>
         </button>
       </div>
+      <p
+        v-if="savepathFallbackReason"
+        data-testid="savepath-direct-fallback-note"
+        class="mt-1.5 rounded-lg border border-amber-500/30 bg-amber-500/8 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-800 dark:text-amber-300"
+      >
+        {{ savepathFallbackReason }}
+      </p>
     </div>
   </section>
 </template>

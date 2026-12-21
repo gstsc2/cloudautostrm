@@ -11,11 +11,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterator
 
+from sqlalchemy import delete, select
+
 from app.core.settings import settings
 from app.db.session import SessionLocal, is_lock_error
 from app.extensions.adapters.adapter_factory import AdapterFactory
 from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.models.drive_account import DriveAccount
+from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.services.drive_account_lsdir_cache import (
     _delete_drive_account_lsdir_cache_descendants_by_path,
     delete_drive_account_lsdir_cache_by_account,
@@ -28,6 +31,7 @@ from app.services.drive_account_lsdir_cache import (
     _normalize_parent_path,
     upsert_drive_account_lsdir_items,
 )
+from app.services.lsdir_engine.scan_checkpoint_state import _resolve_dir_fid as _resolve_dir_fid
 from app.services.drive_account_lsdir_static_state import (
     clear_lsdir_scan_state,
     clear_static_scan_state,
@@ -63,7 +67,7 @@ from app.services.dl302_settings import (
     get_or_create_dl302_setting,
     load_dl302_config,
 )
-from app.services.dl302_strm import maybe_auto_generate_dl302_strm
+from app.services.dl302_strm_parts import targeted as targeted_strm
 
 
 logger = logging.getLogger(__name__)
@@ -87,6 +91,7 @@ def _with_lock_retry(fn, *, attempts: int = 4, base_delay: float = 0.4):
 _running_accounts: set[int] = set()
 _running_accounts_lock = threading.Lock()
 # v2.42.0: 追剧后定向缓存刷新遇忙不丢弃，暂存队列待当前扫描完成后自动补刷
+_active_targeted: dict[int, dict[str, Any]] = {}
 _pending_targeted_scans: dict[int, list[dict[str, Any]]] = {}
 
 
@@ -112,6 +117,17 @@ def _resolve_lsdir_scan_max_concurrency() -> int:
     return max(1, min(raw, cap))
 
 
+@contextmanager
+def _release_and_drain(account_key: int):
+    with _running_accounts_lock:
+        _running_accounts.discard(account_key)
+        _active_targeted.pop(account_key, None)
+    try:
+        yield
+    finally:
+        _drain_pending_targeted_scan(account_key)
+
+
 def _submit_lsdir_scan_job(
     account_key: int,
     *,
@@ -121,28 +137,32 @@ def _submit_lsdir_scan_job(
     """将账号目录扫盘提交至 BackgroundJobManager("lsdir_scan") 统一排队限流（零裸线程）。"""
     from app.services.background_jobs import background_job_manager
 
+    cancelled = False
+
     def _on_queued_cancel() -> None:
-        with _running_accounts_lock:
-            _running_accounts.discard(account_key)
-        try:
-            refresh_status.mark_failed(account_key, error="cancelled")
-        except Exception as exc:
-            logger.debug("lsdir queued cancel status update skipped account_id=%s err=%s", account_key, exc)
+        nonlocal cancelled
+        if cancelled:
+            return
+        cancelled = True
+        with _release_and_drain(account_key):
+            try:
+                refresh_status.mark_failed(account_key, error="cancelled")
+            except Exception as exc:
+                logger.debug("lsdir queued cancel status update skipped account_id=%s err=%s", account_key, exc)
 
     try:
         background_job_manager.submit(
             "lsdir_scan",
             runner,
             name=name,
-            dedup_key=f"lsdir_scan:{account_key}",
-            on_duplicate="return_existing",
+            # 账号互斥已去重。上一任务退出前提交续刷时不能被管理器吞掉。
             max_concurrency=_resolve_lsdir_scan_max_concurrency(),
             timeout_seconds=86400.0,
             stoppable=True,
             persist_oplog=False,
             on_cancel=_on_queued_cancel,
         )
-        return True
+        return not cancelled
     except RuntimeError as exc:
         logger.warning("lsdir scan submit skipped (manager shutting down) account_id=%s err=%s", account_key, exc)
         _on_queued_cancel()
@@ -162,33 +182,19 @@ def _invoke_targeted_scan_worker(
     status_kind: str = "",
     job_ctx: Any = None,
     force_empty_overwrite: bool = False,
+    trigger_strm: bool = True,
+    include_existing: bool = False,
 ) -> None:
     """兼容单测直接 monkeypatch `_scan_drive_account_targeted_worker` 为 7 位置参数签名。"""
+    args = (account_key, source, savepath, rel_dirs, recursive_savepath, allow_static_path_rescan, include_static_base)
     if _scan_drive_account_targeted_worker is _DEFAULT_TARGETED_SCAN_WORKER:
         _scan_drive_account_targeted_worker(
-            account_key,
-            source,
-            savepath,
-            rel_dirs,
-            recursive_savepath,
-            allow_static_path_rescan,
-            include_static_base,
-            include_cas_root_dir=include_cas_root_dir,
-            status_kind=status_kind,
-            job_ctx=job_ctx,
-            force_empty_overwrite=bool(force_empty_overwrite),
+            *args, include_cas_root_dir=include_cas_root_dir, status_kind=status_kind, trigger_strm=trigger_strm,
+            job_ctx=job_ctx, force_empty_overwrite=bool(force_empty_overwrite), include_existing=include_existing,
         )
         return
     try:
-        _scan_drive_account_targeted_worker(
-            account_key,
-            source,
-            savepath,
-            rel_dirs,
-            recursive_savepath,
-            allow_static_path_rescan,
-            include_static_base,
-        )
+        _scan_drive_account_targeted_worker(*args)
     finally:
         if job_ctx is not None:
             job_ctx.finish(status="completed", stage="done", message="done")
@@ -197,7 +203,6 @@ def _invoke_targeted_scan_worker(
 def _drain_pending_targeted_scan(account_id: int) -> bool:
     """扫描结束后若该账号有遇忙排队的定向刷新，立即通过 BackgroundJobManager 拉起下一批补刷。"""
     account_key = int(account_id)
-    next_job: dict[str, Any] | None = None
     with _running_accounts_lock:
         if account_key in _running_accounts:
             return False
@@ -208,13 +213,19 @@ def _drain_pending_targeted_scan(account_id: int) -> bool:
         if not q:
             _pending_targeted_scans.pop(account_key, None)
         _running_accounts.add(account_key)
+        _active_targeted[account_key] = next_job
+        refresh_status.set_targeted_queue_depth(account_key, len(q))
+    return _submit_targeted_job(account_key, next_job)
 
-    if next_job is None:
-        return False
+
+def _submit_targeted_job(account_key: int, next_job: dict[str, Any]) -> bool:
     job_source = str(next_job.get("source") or "queued_drain")
     job_savepath = str(next_job.get("savepath") or "/")
     job_rel_dirs = list(next_job.get("relative_dir_paths") or [])
     job_recursive = bool(next_job.get("recursive_savepath"))
+    if job_source == "aba_dirty_rescan" and job_savepath == "/" and not job_recursive and len(job_rel_dirs) == 1:
+        # A relative ABA receipt names one exact directory, never authorize a root listing.
+        job_savepath, job_rel_dirs = _normalize_parent_path(job_rel_dirs[0]), []
     job_allow_static = bool(next_job.get("allow_static_path_rescan"))
     job_include_static = bool(next_job.get("include_static_base"))
     job_include_cas = bool(next_job.get("include_cas_root_dir", False))
@@ -242,8 +253,12 @@ def _drain_pending_targeted_scan(account_id: int) -> bool:
             status_kind=job_status_kind,
             job_ctx=ctx,
             force_empty_overwrite=job_force_empty,
+            trigger_strm=bool(next_job.get("trigger_strm", True)),
+            include_existing=bool(next_job.get("include_existing")),
         ),
     )
+
+
 _last_request_at: dict[int, float] = {}
 _last_request_lock = threading.Lock()
 
@@ -537,9 +552,17 @@ class ScanStats:
     pending_dirs: int = 0
     aba_skipped_dirs: int = 0
     mtime_pruned_dirs: int = 0
+    strm_reason: str = ""
+    strm_review_paths: tuple[str, ...] = ()
     cliff_frozen_dirs: int = 0
     cliff_frozen_paths: list[str] = field(default_factory=list)
     protocol_drift_events: int = 0
+    covered_roots: tuple[str, ...] = ()
+    missing_roots: list[str] = field(default_factory=list)
+
+    @property
+    def aba_stale(self) -> bool:
+        return self.aba_skipped_dirs > 0
 
 
 def scan_is_complete(
@@ -551,15 +574,15 @@ def scan_is_complete(
 ) -> bool:
     """D-25 统一扫描完整性判据：用于决定是否允许删除 STRM 孤儿，杜绝多处判据分叉。
 
-    任一条件不完整均返回 False：
-    1. `refresh_errors` 非空；
-    2. `stats.failed_dirs > 0`、`stats.cliff_frozen_dirs > 0`、`stats.protocol_drift_events > 0` 或 `stats.paused`；
-    3. 指定账号的磁盘 `lsdir_scan_state` 处于 `running`/`failed`/`paused` 或仍有未完成断点。
+    刷新错误、断点截断、并发写跳过、断崖冻结、协议漂移或暂停均禁止清理。
+    同时检查指定账号的磁盘状态和未完成断点。
     """
     if refresh_errors:
         return False
     if stats is not None and (
-        int(getattr(stats, "failed_dirs", 0) or 0) > 0
+        bool(getattr(stats, "resume_partial", False))
+        or int(getattr(stats, "failed_dirs", 0) or 0) > 0
+        or int(getattr(stats, "aba_skipped_dirs", 0) or 0) > 0
         or int(getattr(stats, "cliff_frozen_dirs", 0) or 0) > 0
         or int(getattr(stats, "protocol_drift_events", 0) or 0) > 0
         or bool(getattr(stats, "paused", False))
@@ -569,14 +592,14 @@ def scan_is_complete(
         st = load_lsdir_scan_state(int(account_id), str(drive_type))
         if isinstance(st, dict):
             status = str(st.get("status") or "").strip().lower()
-            if status in ("running", "failed", "paused"):
+            if status in ("running", "failed", "paused", "cliff_frozen"):
                 return False
             cp = st.get("checkpoint")
             if isinstance(cp, dict):
                 if (
-                    (cp.get("pending_queue") or [])
+                    cp.get("truncated") or cp.get("resume_partial") or (cp.get("pending_queue") or [])
                     or int(cp.get("queue_total") or 0) > 0
-                    or bool(cp.get("queue_shards"))
+                    or bool(cp.get("queue_shards") or cp.get("visited_shards"))
                 ):
                     return False
         if str(drive_type).strip().lower() == "115":
@@ -606,7 +629,8 @@ class TargetPathSpec:
 
 
 class DirectoryScanError(RuntimeError):
-    def __init__(self, fid: str, message: str):
+    def __init__(self, fid: str, message: str, *, stats=None):
+        self.stats = stats
         super().__init__(message)
         self.fid = str(fid or "")
 
@@ -648,10 +672,13 @@ def _build_runtime_lsdir_scope(*, account_id: int, drive_type: str, runtime_conf
     cache_base_paths = list(derived.get("cache_base_paths") or [])
     cache_base_path = str(derived.get("cache_base_path") or "") or None
     static_cache_base_path = str(derived.get("static_cache_base_path") or "") or None
+    from app.services.dl302_settings import extract_dl302_strm_scan_base_paths
+    strm_bases = extract_dl302_strm_scan_base_paths(pseudo_acc)
     static_within_cache = bool(derived.get("static_within_cache", False))
     return {
         "cache_base_path": cache_base_path,
         "cache_base_paths": cache_base_paths,
+        "strm_base_paths": strm_bases,
         "static_cache_base_path": static_cache_base_path,
         "static_within_cache": static_within_cache,
         "lsdir_signature": _build_lsdir_signature(account_id, drive_type, ",".join(cache_base_paths) if cache_base_paths else None),
@@ -714,12 +741,10 @@ def _build_requested_target_specs(
 
     # 明确指定静态库内的子目录时只刷新该子树，不扩大为整库重扫。
     # 整个静态根及从祖先遍历进入的静态子树仍需显式授权。
-    inside_static = bool(static_base_path and raw_targets[0][0] != static_base_path
-                         and is_same_or_child_path(static_base_path, raw_targets[0][0]))
     for full_path, recursive in raw_targets:
         normalized_path = _normalize_parent_path(full_path)
         if static_base_path and is_same_or_child_path(parent_path=static_base_path, child_path=normalized_path):
-            if not (allow_static_path_rescan or inside_static):
+            if not (allow_static_path_rescan or normalized_path != static_base_path or not recursive):
                 continue
             target_specs.append(TargetPathSpec(
                 full_path=normalized_path, recursive=bool(recursive),
@@ -785,6 +810,59 @@ def trigger_drive_account_lsdir_scan(
     )
 
 
+_TARGET_FLAGS = (
+    "recursive_savepath", "allow_static_path_rescan", "include_static_base",
+    "include_cas_root_dir", "force_empty_overwrite", "trigger_strm",
+)
+
+
+def _target_key(item):
+    return item.get("savepath"), tuple(sorted(set(item.get("relative_dir_paths") or ())))
+
+
+def _manual_target(item):
+    return item.get("force_empty_overwrite") or item.get("allow_static_path_rescan")
+
+
+def _enqueue_targeted(account_key: int, job: dict[str, Any], *, skip_if_duplicate: bool) -> str:
+    key = _target_key(job)
+    with _running_accounts_lock:
+        if account_key in _running_accounts:
+            queue = _pending_targeted_scans.setdefault(account_key, [])
+            active = _active_targeted.get(account_key)
+            if (active and not active.get("trigger_strm", True) and job["trigger_strm"]
+                    and (is_same_or_child_path(active["savepath"], job["savepath"])
+                         or is_same_or_child_path(job["savepath"], active["savepath"]))):
+                # 后到请求自己的目标范围需要补写，即便前一轮已把变化写进缓存。
+                job["include_existing"] = True
+            for existing in queue:
+                if _target_key(existing) == key:
+                    for flag in _TARGET_FLAGS:
+                        existing[flag] = bool(existing.get(flag, flag == "trigger_strm") or job[flag])
+                    existing["include_existing"] = bool(existing.get("include_existing") or job.get("include_existing"))
+                    logger.info("lsdir merged account_id=%s path=%s pending=%s", account_key, key[0], len(queue))
+                    return "merged"
+            if skip_if_duplicate and active and _target_key(active) == key and all(
+                not job[flag] or active.get(flag, flag == "trigger_strm") for flag in _TARGET_FLAGS
+            ):
+                return "duplicate"
+            if len(queue) >= 16:
+                victim = next((item for item in reversed(queue) if not _manual_target(item)), None)
+                if not _manual_target(job) or victim is None:
+                    logger.warning("lsdir queue full, dropped account_id=%s source=%s path=%s pending=%s",
+                                   account_key, job["source"], key[0], len(queue))
+                    return "queue_full"
+                queue.remove(victim)
+                logger.warning("lsdir manual scan evicted background item account_id=%s path=%s",
+                               account_key, victim["savepath"])
+            queue.append(job)
+            refresh_status.set_targeted_queue_depth(account_key, len(queue))
+            return "queued"
+        _running_accounts.add(account_key)
+        _active_targeted[account_key] = job
+    return "queued" if _submit_targeted_job(account_key, job) else "cancelled"
+
+
 def trigger_drive_account_lsdir_targeted_scan(
     account_id: int,
     *,
@@ -796,88 +874,63 @@ def trigger_drive_account_lsdir_targeted_scan(
     include_static_base: bool = False,
     include_cas_root_dir: bool = False,
     force_empty_overwrite: bool = False,
+    trigger_strm: bool = True,
+    status_kind: str = "",
+    skip_if_duplicate: bool = False,
+    outcome: dict | None = None,
 ) -> bool:
-    account_key = int(account_id)
-    normalized_savepath = normalize_targeted_savepath(savepath)
-    rel_list = [str(item or "") for item in (relative_dir_paths or [])]
-    src_text = str(source or "")
+    result = _enqueue_targeted(int(account_id), {
+        "savepath": normalize_targeted_savepath(savepath),
+        "relative_dir_paths": [str(item or "") for item in (relative_dir_paths or [])],
+        "source": str(source or ""),
+        "recursive_savepath": bool(recursive_savepath),
+        "allow_static_path_rescan": bool(allow_static_path_rescan),
+        "include_static_base": bool(include_static_base),
+        "include_cas_root_dir": bool(include_cas_root_dir),
+        "force_empty_overwrite": bool(force_empty_overwrite),
+        "trigger_strm": bool(trigger_strm),
+        "status_kind": str(status_kind or refresh_status.KIND_TARGETED),
+    }, skip_if_duplicate=skip_if_duplicate)
+    if outcome is not None:
+        outcome["reason"] = result
+    return result in ("queued", "merged")
 
-    with _running_accounts_lock:
-        if account_key in _running_accounts:
-            queue_list = _pending_targeted_scans.setdefault(account_key, [])
-            rel_tuple = tuple(sorted(rel_list))
-            dedup = (normalized_savepath, rel_tuple, bool(recursive_savepath))
-            existing_match = next(
-                (
-                    item
-                    for item in queue_list
-                    if (
-                        item.get("savepath"),
-                        tuple(sorted(item.get("relative_dir_paths") or [])),
-                        bool(item.get("recursive_savepath")),
-                    )
-                    == dedup
-                ),
-                None,
-            )
-            if existing_match is not None:
-                # F-M05: 遇忙排队去重合并时保留并 OR 合并 force_empty_overwrite / allow_static_path_rescan，绝不静默丢弃人工放行标志
-                if bool(force_empty_overwrite):
-                    existing_match["force_empty_overwrite"] = True
-                if bool(allow_static_path_rescan):
-                    existing_match["allow_static_path_rescan"] = True
-                if bool(include_static_base):
-                    existing_match["include_static_base"] = True
-                if bool(include_cas_root_dir):
-                    existing_match["include_cas_root_dir"] = True
-            elif len(queue_list) < 16:
-                queue_list.append(
-                    {
-                        "savepath": normalized_savepath,
-                        "relative_dir_paths": rel_list,
-                        "source": src_text,
-                        "recursive_savepath": bool(recursive_savepath),
-                        "allow_static_path_rescan": bool(allow_static_path_rescan),
-                        "include_static_base": bool(include_static_base),
-                        "include_cas_root_dir": bool(include_cas_root_dir),
-                        "status_kind": refresh_status.KIND_TARGETED,
-                        "force_empty_overwrite": bool(force_empty_overwrite),
-                    }
-                )
-            logger.info(
-                "drive account lsdir targeted scan queued behind active scan account_id=%s source=%s savepath=%s pending=%s",
-                account_key,
-                source,
-                normalized_savepath,
-                len(queue_list),
-            )
-            return True
-        _running_accounts.add(account_key)
 
-    refresh_status.mark_queued(
-        account_key,
-        kind=refresh_status.KIND_TARGETED,
-        source=src_text,
-        savepath=normalized_savepath,
-        target_dirs=len(rel_list),
-    )
-    return _submit_lsdir_scan_job(
-        account_key,
-        name=f"目录定向刷新（账号 #{account_key}）",
-        runner=lambda ctx: _invoke_targeted_scan_worker(
-            account_key,
-            src_text,
-            normalized_savepath,
-            rel_list,
-            bool(recursive_savepath),
-            bool(allow_static_path_rescan),
-            bool(include_static_base),
-            include_cas_root_dir=bool(include_cas_root_dir),
-            status_kind=refresh_status.KIND_TARGETED,
-            job_ctx=ctx,
-            force_empty_overwrite=bool(force_empty_overwrite),
-        ),
-    )
+_CLEAR_BATCH_SIZE = 2000
+
+
+def _chunked_clear_account_lsdir_cache(account_key: int) -> int:
+    """Release the SQLite writer between batches and stop if roots are restored."""
+    from app.services.write_gate import run_in_write_gate
+
+    cache = DriveAccountLsdirCache
+    target = cache.account_id == account_key
+    total = 0
+    # PATCH writes its refresh log after submitting this job. Give it the first write slot.
+    time.sleep(0.05)
+    with SessionLocal() as db:
+        def clear_chunk() -> int:
+            ids = db.scalars(select(cache.id).where(target).limit(_CLEAR_BATCH_SIZE)).all()
+            if not ids:
+                return 0
+            account = db.get(DriveAccount, account_key, populate_existing=True)
+            if account and (
+                extract_dl302_cache_base_paths(account)
+                or extract_dl302_strm_scan_base_paths(account)
+                or extract_dl302_static_cache_base_path(account)
+            ):
+                return 0
+            result = db.execute(delete(cache).where(target, cache.id.in_(ids)))
+            db.commit()
+            return result.rowcount
+
+        while deleted := run_in_write_gate(
+            db, clear_chunk, task=f"lsdir_clear:{account_key}", module="lsdir_cache",
+            action="clear_chunk", register_heartbeat=False,
+        ):
+            total += deleted
+            time.sleep(0.01)  # Let other SQLite writers run between commits.
+    return total
 
 
 def rebuild_drive_account_lsdir_cache_for_current_302_path(
@@ -926,12 +979,18 @@ def rebuild_drive_account_lsdir_cache_for_current_302_path(
             else (normalize_account_posix_paths(old_base_path) if old_base_path else [])
         )
         roots_changed = bool(prev_paths) and prev_paths != base_paths
+        no_roots = not base_paths and not static_base_path
+        defer_clear = no_roots and os.getenv("XXM_TESTING") != "1" and db.scalar(
+            select(DriveAccountLsdirCache.id).where(DriveAccountLsdirCache.account_id == account_key)
+            .offset(_CLEAR_BATCH_SIZE).limit(1)
+        ) is not None
 
         # F-110 死线③：同步根目录变更或被清空时，必须全量清理该账号缓存，禁止新旧根目录混用
-        if roots_changed or (not base_paths and not static_base_path):
-            cleared = delete_drive_account_lsdir_cache_by_account(db, account_key)
+        if roots_changed or no_roots:
+            if not defer_clear:
+                cleared = delete_drive_account_lsdir_cache_by_account(db, account_key)
             clear_lsdir_scan_state(account_key, str(account.drive_type or ""))
-            if not base_paths and not static_base_path:
+            if no_roots:
                 clear_static_scan_state(account_key, str(account.drive_type or ""))
             logger.info(
                 "drive account lsdir full clear on root change account_id=%s source=%s old_paths=%s new_paths=%s cleared=%s",
@@ -941,7 +1000,7 @@ def rebuild_drive_account_lsdir_cache_for_current_302_path(
                 base_paths,
                 cleared,
             )
-        if old_static_base_path and old_static_base_path != static_base_path:
+        if old_static_base_path and old_static_base_path != static_base_path and not no_roots:
             static_cleared += delete_drive_account_lsdir_cache_subtree_by_path(
                 db,
                 account_id=account_key,
@@ -964,13 +1023,20 @@ def rebuild_drive_account_lsdir_cache_for_current_302_path(
             register_heartbeat=False,
         )
 
-    if not base_paths and not static_base_path:
+    if no_roots:
+        if defer_clear:
+            from app.services.background_jobs import background_job_manager
+
+            background_job_manager.submit(
+                "drive_lsdir_clear", lambda _ctx: _chunked_clear_account_lsdir_cache(account_key),
+                name=f"清理网盘目录缓存 #{account_key}", dedup_key=str(account_key),
+            )
         logger.info(
-            "drive account lsdir rebuild skipped: missing cache_path account_id=%s source=%s cleared=%s static_cleared=%s",
+            "drive account lsdir rebuild skipped: missing cache_path account_id=%s source=%s cleared=%s deferred=%s",
             account_key,
             source,
             cleared,
-            static_cleared,
+            defer_clear,
         )
         return {
             "account_id": account_key,
@@ -1072,6 +1138,9 @@ class DriveAccountLsdirScanBusyError(RuntimeError):
         super().__init__(msg)
 
 
+_VERIFY_PARENT_SOURCES = {"sync_executor:delete_source", "monitor_organize.post_strm"}
+
+
 def refresh_drive_account_lsdir_paths(
     account_id: int,
     *,
@@ -1087,6 +1156,7 @@ def refresh_drive_account_lsdir_paths(
     include_static_base: bool = False,
     status_kind: str = "",
     trigger_strm: bool = True,
+    collect_strm_ops: list | None = None,
     request_interval_sec: float | None = None,
     cancel_event: threading.Event | None = None,
     force_empty_overwrite: bool = False,
@@ -1101,8 +1171,7 @@ def refresh_drive_account_lsdir_paths(
         savepath=normalized_savepath,
         target_dirs=len(relative_dir_paths or []),
         dedup_key=refresh_status.build_dedup_key(
-            kind=status_kind_text,
-            savepath=normalized_savepath,
+            kind=status_kind_text, savepath=normalized_savepath,
             relative_dirs=[str(item or "") for item in (relative_dir_paths or [])],
         ),
     )
@@ -1112,6 +1181,10 @@ def refresh_drive_account_lsdir_paths(
         with _running_accounts_lock:
             if account_key not in _running_accounts:
                 _running_accounts.add(account_key)
+                _active_targeted[account_key] = {
+                    "savepath": normalized_savepath, "relative_dir_paths": relative_dir_paths,
+                    "trigger_strm": trigger_strm, "recursive_savepath": recursive_savepath,
+                }
                 break
         if not bool(wait_if_busy):
             cur_pending = int((refresh_status.get_status(account_key) or {}).get("pending_dirs") or 0)
@@ -1139,6 +1212,7 @@ def refresh_drive_account_lsdir_paths(
     failed_fid: str | None = None
     stats = ScanStats()
     scan_error: str = ""
+    ops = []
     target_specs: list[TargetPathSpec] = []
     context = None
     try:
@@ -1174,19 +1248,22 @@ def refresh_drive_account_lsdir_paths(
             include_cas_root_dir=include_cas_root_dir,
         )
         clear_account_scan_pause(account_key)
+        before = targeted_strm.snapshot(account_key, target_specs) if trigger_strm or collect_strm_ops is not None else None
         stats = _refresh_account_paths(
             account_id=context.account_id,
             drive_type=context.drive_type,
             adapter=adapter,
             target_paths=target_specs,
-            lsdir_scope=context.lsdir_scope,
+            lsdir_scope=dict(context.lsdir_scope, targeted=True, verify_deleted_parent=source in _VERIFY_PARENT_SOURCES),
             progress_hook=_build_refresh_progress_hook(account_key, progress_hook),
             request_interval_sec=request_interval_sec,
             cancel_event=cancel_event,
             account_name=context.account_name,
-            prune_unchanged_dirs=not bool(allow_static_path_rescan),
+            prune_unchanged_dirs=not bool(allow_static_path_rescan) and source != "strm_sync.full",
             force_empty_overwrite=bool(force_empty_overwrite),
         )
+        ops = _scan_strm_changes(context, target_specs, before, stats, include_existing=collect_strm_ops is not None)
+
         def _post_scan_commit() -> None:
             # R2-65: 只在短事务里落运行日志并立刻提交，绝不在同一写事务内执行 18-27s 的 STRM 重建
             with SessionLocal() as db:
@@ -1194,12 +1271,15 @@ def refresh_drive_account_lsdir_paths(
                     try:
                         from app.services import operation_logs
 
-                        log_status = "skipped" if stats.paused else ("success" if int(stats.scanned_dirs or 0) > 0 else "skipped")
+                        log_status = "partial" if not scan_is_complete(stats) else ("success" if stats.scanned_dirs else "skipped")
                         summary_text = (
                             f"目录缓存刷新已安全暂停（已保留断点）：{normalized_savepath}（已扫 {stats.scanned_dirs} 目录，待续扫 {stats.pending_dirs} 目录，条目 {stats.cached_items}）"
                             if stats.paused
                             else f"目录缓存刷新：{normalized_savepath}（目录 {stats.scanned_dirs}，条目 {stats.cached_items}）"
                         )
+                        if getattr(stats, "strm_reason", "") == "output_cliff":
+                            log_status = "partial"
+                            summary_text += "，STRM 输出骤降，已禁止删除，请复核目录"
                         operation_logs.write_operation_log(
                             db,
                             module="lsdir_cache",
@@ -1220,15 +1300,6 @@ def refresh_drive_account_lsdir_paths(
                     raise
 
         _with_lock_retry(_post_scan_commit)
-        if trigger_strm and not stats.paused and stats.scanned_dirs > 0:
-            with SessionLocal() as strm_db:
-                _trigger_dl302_strm_after_scan(
-                    db=strm_db,
-                    source=f"{source}.sync_targeted",
-                    prune_orphans=scan_is_complete(stats, account_id=context.account_id, drive_type=context.drive_type),
-                )
-                strm_db.commit()
-        return stats
     except Exception as exc:
         failed_fid = getattr(exc, "fid", None) or failed_fid
         scan_error = str(exc).strip() or type(exc).__name__
@@ -1269,15 +1340,10 @@ def refresh_drive_account_lsdir_paths(
             logger.warning("写入 lsdir_cache 失败运行日志异常 account_id=%s", account_key, exc_info=True)
         raise
     finally:
-        with _running_accounts_lock:
-            _running_accounts.discard(account_key)
-        _finalize_refresh_status(
-            account_key,
-            stats=stats,
-            error=scan_error,
-            started_at=started_at,
-        )
-        _drain_pending_targeted_scan(account_key)
+        with _release_and_drain(account_key):
+            _finalize_refresh_status(account_key, stats=stats, error=scan_error, started_at=started_at)
+            if not scan_error and trigger_strm:
+                targeted_strm.dispatch(account_key, target_specs, ops, f"{source}.sync_targeted")
         logger.info(
             "drive account lsdir sync targeted scan finished account_id=%s source=%s scanned_dirs=%s cached_items=%s duration_ms=%s failed_fid=%s target_paths=%s",
             account_key,
@@ -1285,9 +1351,33 @@ def refresh_drive_account_lsdir_paths(
             stats.scanned_dirs,
             stats.cached_items,
             int((time.monotonic() - started_at) * 1000),
-            failed_fid or "",
-            [item.full_path for item in target_specs],
+            failed_fid or "", [item.full_path for item in target_specs],
         )
+
+    if collect_strm_ops is not None:
+        collect_strm_ops.extend(ops)
+    return stats
+
+
+def _large_strm_scan(stats):
+    stats.strm_reason = "streaming_rebuild"
+    return targeted_strm.Changes(reason=stats.strm_reason)
+
+
+def _scan_strm_changes(context, targets, before, stats, *, include_existing=False):
+    if before is None or stats.paused or (not stats.scanned_dirs and not include_existing):
+        return []
+    if before is targeted_strm.LARGE or getattr(stats, "cached_items", 0) >= targeted_strm.SNAPSHOT_LIMIT:
+        return _large_strm_scan(stats)
+    after = targeted_strm.snapshot(context.account_id, targets)
+    changes = targeted_strm.changes(
+        before, after, account_id=context.account_id, targets=targets,
+        complete=scan_is_complete(stats, account_id=context.account_id, drive_type=context.drive_type),
+        include_existing=include_existing,
+    )
+    stats.strm_reason = changes.reason
+    stats.strm_review_paths = changes.review_paths
+    return changes
 
 
 def trigger_drive_account_lsdir_refresh_async(
@@ -1301,94 +1391,19 @@ def trigger_drive_account_lsdir_refresh_async(
     include_cas_root_dir: bool = False,
     status_kind: str = "",
     skip_if_duplicate: bool = False,
+    trigger_strm: bool = True,
+    allow_static_path_rescan: bool = False,
+    include_static_base: bool = False,
+    force_empty_overwrite: bool = False,
+    outcome: dict | None = None,
 ) -> bool:
-    """后台线程执行定向 lsdir 刷新；账号已有扫描在跑时等待其结束再刷，保证刷新不丢失。
-
-    与 trigger_drive_account_lsdir_targeted_scan 的区别：后者遇到互斥直接放弃（skip-if-busy），
-    本函数用于「同步任务结束后刷新新增文件目录」这类不允许丢失的场景（wait-if-busy）。
-
-    skip_if_duplicate=True 时，相同账号 + 相同目标目录的刷新若已在排队/执行中则不重复入队，
-    用于 dl302 通知重试、同一任务多次回调等场景。返回是否真正入队。
-    """
-    account_key = int(account_id)
-    normalized_savepath = normalize_targeted_savepath(savepath)
-    relative_dirs = [str(item or "") for item in (relative_dir_paths or [])]
-    status_kind_text = str(status_kind or refresh_status.KIND_TARGETED)
-
-    if not refresh_status.mark_queued(
-        account_key,
-        kind=status_kind_text,
-        source=str(source or ""),
-        savepath=normalized_savepath,
-        target_dirs=len(relative_dirs),
-        dedup_key=refresh_status.build_dedup_key(
-            kind=status_kind_text,
-            savepath=normalized_savepath,
-            relative_dirs=relative_dirs,
-        ),
-        skip_if_duplicate=bool(skip_if_duplicate),
-    ):
-        logger.info(
-            "drive account lsdir async refresh skipped: duplicate request account_id=%s source=%s savepath=%s",
-            account_key,
-            source,
-            normalized_savepath,
-        )
-        return False
-
-    src_text = str(source or "")
-    with _running_accounts_lock:
-        if account_key in _running_accounts:
-            queue_list = _pending_targeted_scans.setdefault(account_key, [])
-            rel_tuple = tuple(sorted(relative_dirs))
-            dedup = (normalized_savepath, rel_tuple, bool(recursive_savepath))
-            already = any(
-                (
-                    item.get("savepath"),
-                    tuple(sorted(item.get("relative_dir_paths") or [])),
-                    bool(item.get("recursive_savepath")),
-                )
-                == dedup
-                for item in queue_list
-            )
-            if not already and len(queue_list) < 16:
-                queue_list.append(
-                    {
-                        "savepath": normalized_savepath,
-                        "relative_dir_paths": relative_dirs,
-                        "source": src_text,
-                        "recursive_savepath": bool(recursive_savepath),
-                        "allow_static_path_rescan": False,
-                        "include_static_base": False,
-                        "include_cas_root_dir": bool(include_cas_root_dir),
-                        "status_kind": status_kind_text,
-                    }
-                )
-            logger.info(
-                "drive account lsdir async refresh folded into pending queue account_id=%s source=%s savepath=%s pending=%s",
-                account_key,
-                source,
-                normalized_savepath,
-                len(queue_list),
-            )
-            return True
-        _running_accounts.add(account_key)
-
-    return _submit_lsdir_scan_job(
-        account_key,
-        name=f"目录异步刷新（账号 #{account_key}）",
-        runner=lambda ctx: _invoke_targeted_scan_worker(
-            account_key,
-            src_text,
-            normalized_savepath,
-            relative_dirs,
-            bool(recursive_savepath),
-            False,
-            False,
-            include_cas_root_dir=bool(include_cas_root_dir),
-            status_kind=status_kind_text,
-            job_ctx=ctx,
-        ),
+    """兼容异步入口。已提交或合并返回 True，队满或跳过执行中重复项返回 False。"""
+    return trigger_drive_account_lsdir_targeted_scan(
+        account_id, savepath=savepath, relative_dir_paths=relative_dir_paths, source=source,
+        recursive_savepath=recursive_savepath, include_cas_root_dir=include_cas_root_dir,
+        status_kind=status_kind, skip_if_duplicate=skip_if_duplicate, trigger_strm=trigger_strm, outcome=outcome,
+        allow_static_path_rescan=allow_static_path_rescan, include_static_base=include_static_base,
+        force_empty_overwrite=force_empty_overwrite,
     )
 
 
@@ -1481,7 +1496,7 @@ def recover_incomplete_drive_account_lsdir_scans(source: str = "startup.recover_
                 else 0
             )
         total = int(freshness.get("total") or 0)
-        if state is None and total > 0:
+        if state is None and total > 0 and scan_is_complete(account_id=account.id, drive_type=account.drive_type):
             mark_lsdir_scan_completed(
                 int(account.id),
                 str(account.drive_type or ""),
@@ -1586,6 +1601,8 @@ def _finalize_refresh_status(account_id: int, *, stats: ScanStats, error: str, s
     duration_ms = int((time.monotonic() - float(started_at)) * 1000)
     scanned_dirs = int(getattr(stats, "scanned_dirs", 0) or 0)
     cached_items = int(getattr(stats, "cached_items", 0) or 0)
+    if not error and getattr(stats, "strm_reason", "") == "output_cliff":
+        error = "output_cliff：STRM 输出骤降，已禁止删除，请复核扫描目录"
     if str(error or "").strip():
         refresh_status.mark_failed(
             int(account_id),
@@ -1605,10 +1622,14 @@ def _finalize_refresh_status(account_id: int, *, stats: ScanStats, error: str, s
         )
         return
     cliff_cnt = int(getattr(stats, "cliff_frozen_dirs", 0) or 0)
-    if cliff_cnt > 0:
+    aba_count = int(getattr(stats, "aba_skipped_dirs", 0) or 0)
+    if cliff_cnt > 0 or aba_count:
         refresh_status.mark_failed(
             int(account_id),
-            error=f"触发归零断崖保护（{cliff_cnt} 个原非空目录突变为 0 项，已冻结清空防误删）",
+            error=(
+                f"触发归零断崖保护（{cliff_cnt} 个原非空目录突变为 0 项，已冻结清空防误删）"
+                if cliff_cnt else f"扫描时有 {aba_count} 个目录发生变动，已保留原缓存并安排补扫"
+            ),
             scanned_dirs=scanned_dirs,
             cached_items=cached_items,
             duration_ms=duration_ms,
@@ -1620,6 +1641,21 @@ def _finalize_refresh_status(account_id: int, *, stats: ScanStats, error: str, s
         cached_items=cached_items,
         duration_ms=duration_ms,
     )
+
+
+def _prepare_scan_adapter(context: ScanAccountContext, source: str) -> tuple[Any, str]:
+    adapter = AdapterFactory.create_adapter(
+        context.drive_type, context.runtime_cookie, config=context.runtime_config, account_name=context.account_name,
+    )
+    if adapter is None:
+        error = "adapter_unavailable"
+    elif not getattr(adapter, "is_active", False) and not adapter.init():
+        error = "adapter_init_failed"
+    else:
+        return adapter, ""
+    logger.warning("drive account lsdir scan aborted: %s account_id=%s account_name=%s drive_type=%s source=%s",
+                   error, context.account_id, context.account_name, context.drive_type, source)
+    return None, error
 
 
 def _scan_drive_account_worker(
@@ -1634,7 +1670,7 @@ def _scan_drive_account_worker(
     stats = ScanStats()
     scan_error: str = ""
     target_specs: list[TargetPathSpec] = []
-    context = None
+    prune = False
     cancel_ev = getattr(job_ctx, "cancel_event", None)
     try:
         with _acquire_global_scan_slot(account_id, source):
@@ -1643,40 +1679,15 @@ def _scan_drive_account_worker(
                 scan_error = "account_unavailable"
                 return
             refresh_status.mark_running(
-                int(account_id),
+                int(account_id), consume_pending=False,
                 drive_type=context.drive_type,
                 kind=refresh_status.KIND_FULL,
                 source=str(source or ""),
                 savepath=str(context.lsdir_scope.get("cache_base_path") or ""),
             )
-            adapter = AdapterFactory.create_adapter(
-                context.drive_type,
-                context.runtime_cookie,
-                config=context.runtime_config,
-                account_name=context.account_name,
-            )
-            if adapter is None:
-                logger.warning(
-                    "drive account lsdir scan aborted: adapter unavailable account_id=%s account_name=%s drive_type=%s source=%s",
-                    account_id,
-                    context.account_name,
-                    context.drive_type,
-                    source,
-                )
-                scan_error = "adapter_unavailable"
+            adapter, scan_error = _prepare_scan_adapter(context, source)
+            if scan_error:
                 return
-            if not getattr(adapter, "is_active", False):
-                ok = adapter.init()
-                if not ok:
-                    logger.warning(
-                        "drive account lsdir scan aborted: adapter init failed account_id=%s account_name=%s drive_type=%s source=%s",
-                        account_id,
-                        context.account_name,
-                        context.drive_type,
-                        source,
-                    )
-                    scan_error = "adapter_init_failed"
-                    return
             clear_account_scan_pause(int(account_id))
             from contextlib import nullcontext
             from app.services import task_heartbeat
@@ -1700,6 +1711,7 @@ def _scan_drive_account_worker(
                     job_ctx.update(stage="scanning", message=f"全量扫描 {context.account_name}")
                 stats = _walk_account_tree(
                     account_id=context.account_id,
+                    account_name=context.account_name,
                     drive_type=context.drive_type,
                     adapter=adapter,
                     lsdir_scope=context.lsdir_scope,
@@ -1707,15 +1719,7 @@ def _scan_drive_account_worker(
                     cancel_event=cancel_ev,
                     force_empty_overwrite=bool(force_empty_overwrite),
                 )
-                if not stats.paused:
-                    hb_full.beat(stage="strm_sync", progress="扫描完成，按需联动 STRM...")
-                    with SessionLocal() as db:
-                        _trigger_dl302_strm_after_scan(
-                            db=db,
-                            source=f"{source}.full",
-                            prune_orphans=scan_is_complete(stats, account_id=context.account_id, drive_type=context.drive_type),
-                        )
-                        db.commit()
+                prune = scan_is_complete(stats, account_id=context.account_id, drive_type=context.drive_type)
     except Exception as exc:
         failed_fid = getattr(exc, "fid", None) or failed_fid
         scan_error = str(exc).strip() or type(exc).__name__
@@ -1740,6 +1744,10 @@ def _scan_drive_account_worker(
                 job_status = "partial"
                 job_stage = "cliff_frozen"
                 job_msg = f"触发归零断崖保护（{cliff_cnt} 个原非空目录已冻结清空，共扫描 {stats.scanned_dirs} 目录）"
+            elif not scan_is_complete(stats):
+                job_status = "partial"
+                job_stage = "aba_stale" if stats.aba_stale else "incomplete"
+                job_msg = f"扫描未完成，失败 {stats.failed_dirs}，并发变动 {stats.aba_skipped_dirs}"
             else:
                 job_status = "completed"
                 job_stage = "done"
@@ -1750,15 +1758,10 @@ def _scan_drive_account_worker(
                 message=job_msg,
                 error=scan_error or (job_msg if cliff_cnt > 0 else None),
             )
-        with _running_accounts_lock:
-            _running_accounts.discard(int(account_id))
-        _finalize_refresh_status(
-            int(account_id),
-            stats=stats,
-            error=scan_error,
-            started_at=started_at,
-        )
-        _drain_pending_targeted_scan(int(account_id))
+        with _release_and_drain(int(account_id)):
+            _finalize_refresh_status(int(account_id), stats=stats, error=scan_error, started_at=started_at)
+            if not scan_error and not stats.paused:
+                _schedule_full_scan_strm(source=f"{source}.full", prune_orphans=prune)
         logger.info(
             "drive account lsdir scan finished account_id=%s source=%s scanned_dirs=%s cached_items=%s duration_ms=%s failed_fid=%s",
             account_id,
@@ -1783,11 +1786,14 @@ def _scan_drive_account_targeted_worker(
     status_kind: str = "",
     job_ctx: Any = None,
     force_empty_overwrite: bool = False,
+    trigger_strm: bool = True,
+    include_existing: bool = False,
 ) -> None:
     started_at = time.monotonic()
     failed_fid: str | None = None
     stats = ScanStats()
     target_specs: list[TargetPathSpec] = []
+    ops = []
     scan_error: str = ""
     cancel_ev = getattr(job_ctx, "cancel_event", None)
     eff_kind = str(status_kind or refresh_status.KIND_TARGETED)
@@ -1798,40 +1804,15 @@ def _scan_drive_account_targeted_worker(
                 scan_error = "account_unavailable"
                 return
             refresh_status.mark_running(
-                int(account_id),
+                int(account_id), consume_pending=False,
                 drive_type=context.drive_type,
                 kind=eff_kind,
                 source=str(source or ""),
                 savepath=str(savepath or ""),
             )
-            adapter = AdapterFactory.create_adapter(
-                context.drive_type,
-                context.runtime_cookie,
-                config=context.runtime_config,
-                account_name=context.account_name,
-            )
-            if adapter is None:
-                logger.warning(
-                    "drive account lsdir targeted scan aborted: adapter unavailable account_id=%s account_name=%s drive_type=%s source=%s",
-                    account_id,
-                    context.account_name,
-                    context.drive_type,
-                    source,
-                )
-                scan_error = "adapter_unavailable"
+            adapter, scan_error = _prepare_scan_adapter(context, source)
+            if scan_error:
                 return
-            if not getattr(adapter, "is_active", False):
-                ok = adapter.init()
-                if not ok:
-                    logger.warning(
-                        "drive account lsdir targeted scan aborted: adapter init failed account_id=%s account_name=%s drive_type=%s source=%s",
-                        account_id,
-                        context.account_name,
-                        context.drive_type,
-                        source,
-                    )
-                    scan_error = "adapter_init_failed"
-                    return
             target_specs = _build_requested_target_specs(
                 savepath=savepath,
                 relative_dir_paths=relative_dir_paths,
@@ -1907,28 +1888,20 @@ def _scan_drive_account_targeted_worker(
                             account_id,
                             wait_paths,
                         )
+                before = targeted_strm.snapshot(account_id, target_specs) if trigger_strm else None
                 stats = _refresh_account_paths(
                     account_id=context.account_id,
                     drive_type=context.drive_type,
                     adapter=adapter,
                     target_paths=target_specs,
-                    lsdir_scope=context.lsdir_scope,
+                    lsdir_scope=dict(context.lsdir_scope, targeted=True),
                     progress_hook=_build_refresh_progress_hook(int(account_id), hb=hb_targeted),
                     cancel_event=cancel_ev,
                     account_name=context.account_name,
                     prune_unchanged_dirs=False,
                     force_empty_overwrite=bool(force_empty_overwrite),
                 )
-                if stats.paused or not stats.scanned_dirs:
-                    return
-                hb_targeted.beat(stage="strm_sync", progress="定向扫描完成，按需联动 STRM...")
-                with SessionLocal() as db:
-                    _trigger_dl302_strm_after_scan(
-                        db=db,
-                        source=f"{source}.targeted",
-                        prune_orphans=scan_is_complete(stats, account_id=context.account_id, drive_type=context.drive_type),
-                    )
-                    db.commit()
+                ops = _scan_strm_changes(context, target_specs, before, stats, include_existing=include_existing)
     except Exception as exc:
         failed_fid = getattr(exc, "fid", None) or failed_fid
         scan_error = str(exc).strip() or type(exc).__name__
@@ -1942,21 +1915,19 @@ def _scan_drive_account_targeted_worker(
     finally:
         if job_ctx is not None:
             job_status = "cancelled" if (cancel_ev is not None and cancel_ev.is_set()) else ("failed" if scan_error else "completed")
+            cliff = getattr(stats, "strm_reason", "") == "output_cliff"
+            stale = job_status == "completed" and not scan_is_complete(stats)
             job_ctx.finish(
-                status=job_status,
-                stage="done" if not scan_error else "failed",
-                message=scan_error or f"定向刷新 {stats.scanned_dirs} 目录 / {stats.cached_items} 条目",
+                status="partial" if stale or cliff else job_status,
+                stage="output_cliff" if cliff else ("aba_stale" if stats.aba_stale else "incomplete") if stale else ("done" if not scan_error else "failed"),
+                message="STRM 输出骤降，已禁止删除，请复核扫描目录" if cliff else (f"扫描未完成，失败 {stats.failed_dirs}，冻结 {stats.cliff_frozen_dirs}，并发变动 {stats.aba_skipped_dirs}"
+                         if stale else scan_error or f"定向刷新 {stats.scanned_dirs} 目录 / {stats.cached_items} 条目"),
                 error=scan_error or None,
             )
-        with _running_accounts_lock:
-            _running_accounts.discard(int(account_id))
-        _finalize_refresh_status(
-            int(account_id),
-            stats=stats,
-            error=scan_error,
-            started_at=started_at,
-        )
-        _drain_pending_targeted_scan(int(account_id))
+        with _release_and_drain(int(account_id)):
+            _finalize_refresh_status(int(account_id), stats=stats, error=scan_error, started_at=started_at)
+            if not scan_error and trigger_strm:
+                targeted_strm.dispatch(account_id, target_specs, ops, f"{source}.targeted")
         logger.info(
             "drive account lsdir targeted scan finished account_id=%s source=%s scanned_dirs=%s cached_items=%s duration_ms=%s failed_fid=%s target_paths=%s",
             account_id,
@@ -2003,6 +1974,7 @@ def _load_scan_account_context(*, account_id: int, source: str, scan_label: str)
 def _walk_account_tree(
     *,
     account_id: int,
+    account_name: str,
     drive_type: str,
     adapter,
     lsdir_scope: dict[str, Any],
@@ -2053,6 +2025,7 @@ def _walk_account_tree(
     target_specs = _append_cas_root_dir_target_paths(target_specs)
     return _refresh_account_paths(
         account_id=int(account_id),
+        account_name=account_name,
         drive_type=str(drive_type or ""),
         adapter=adapter,
         target_paths=target_specs,
@@ -2164,10 +2137,10 @@ def _try_115_fast_flat_prefill(
         return False
     from app.extensions.runtime.drive_op import infer_adapter_channel
     from app.services.lsdir_engine.cliff_guard import record_and_alert_protocol_drift
-    from app.services.lsdir_engine.cloud115_fast import scan_115_flat_subtree
+    from app.services import pro_engine_bridge
 
     eff_cancel = _CompositeCancelEvent(cancel_event, _get_account_pause_event(int(account_id)))
-    fast_res = scan_115_flat_subtree(
+    fast_res = pro_engine_bridge.try_run_115_flat_scan(
         adapter,
         account_id=int(account_id),
         root_fid=str(fid or "0"),
@@ -2178,6 +2151,8 @@ def _try_115_fast_flat_prefill(
         session_factory=SessionLocal,
         force_empty_overwrite=bool(force_empty_overwrite),
     )
+    if fast_res is False:
+        return False
     stats.scanned_dirs += int(fast_res.get("scanned_dirs") or 0)
     stats.cached_items += int(fast_res.get("cached_items") or 0)
     ch = infer_adapter_channel(adapter, adapter_cfg if isinstance(adapter_cfg, dict) else None)
@@ -2203,6 +2178,35 @@ def _try_115_fast_flat_prefill(
 
 
 def _refresh_account_paths(
+    *,
+    account_id: int,
+    drive_type: str,
+    adapter,
+    target_paths: list[TargetPathSpec],
+    lsdir_scope: dict[str, Any],
+    progress_hook=None,
+    request_interval_sec: float | None = None,
+    cancel_event: threading.Event | None = None,
+    account_name: str = "",
+    prune_unchanged_dirs: bool = False,
+    force_empty_overwrite: bool = False,
+) -> ScanStats:
+    """全量及同步、异步定向扫描共用同一账号锁，覆盖快速预填、分页和末批落库。"""
+    from app.services import cache_freshness_coordinator as coordinator
+
+    with coordinator.acquire_account_scan_domain(
+        account_id, owner="lsdir_scan", priority=coordinator.CachePriority.P3_STATIC_OR_FULL_SCAN,
+        blocking=True,
+    ):
+        return _refresh_account_paths_locked(
+            account_id=account_id, drive_type=drive_type, adapter=adapter, target_paths=target_paths,
+            lsdir_scope=lsdir_scope, progress_hook=progress_hook, request_interval_sec=request_interval_sec,
+            cancel_event=cancel_event, account_name=account_name, prune_unchanged_dirs=prune_unchanged_dirs,
+            force_empty_overwrite=force_empty_overwrite,
+        )
+
+
+def _refresh_account_paths_locked(
     *,
     account_id: int,
     drive_type: str,
@@ -2260,6 +2264,8 @@ def _refresh_account_paths(
         force_empty_overwrite=bool(force_empty_overwrite),
     )
     if stats.paused:
+        if prep.scoped:
+            return stats
         cache_base_path = _normalize_optional_scan_path(lsdir_scope.get("cache_base_path"))
         paused_base = (
             cache_base_path
@@ -2334,30 +2340,6 @@ def _wait_for_account_rate_limit(
         time.sleep(min(0.2, remaining))
 
 
-def _resolve_dir_fid(adapter, dir_path: str, *, raise_on_error: bool = False) -> str | None:
-    normalized_path = _normalize_parent_path(dir_path)
-    if normalized_path == "/":
-        from app.services.lsdir_engine.profiles import get_drive_scan_profile
-        return str(get_drive_scan_profile(str(getattr(adapter, "DRIVE_TYPE", "") or "")).root_fid or "0")
-    try:
-        fid_list = adapter.get_fids([normalized_path]) or []
-    except Exception as exc:
-        logger.debug("resolve dir fid failed path=%s err=%s", normalized_path, exc)
-        if raise_on_error:
-            raise
-        return None
-    match = None
-    for item in fid_list:
-        item_path = item.get("file_path") or item.get("path") or item.get("filePath")
-        if _normalize_parent_path(item_path) == normalized_path:
-            match = item
-            break
-    if match is None and fid_list:
-        match = fid_list[0]
-    fid = match.get("fid") if isinstance(match, dict) else None
-    return str(fid).strip() if fid else None
-
-
 def _extract_listing_items(
     action: str,
     resp: Any,
@@ -2370,25 +2352,18 @@ def _extract_listing_items(
     return extract_listing_items_strict(action, resp, drive_type=drive_type, channel=channel)
 
 
-def _trigger_dl302_strm_after_scan(*, db, source: str, prune_orphans: bool = True) -> None:
+def _schedule_full_scan_strm(*, source: str, prune_orphans: bool) -> bool:
+    from app.services.dl302_strm import load_effective_strm_config, schedule_async_strm_rebuild
+
     try:
-        result = maybe_auto_generate_dl302_strm(db, source=source, prune_orphans=prune_orphans)
-        if result:
-            logger.info(
-                "dl302 strm auto generation finished source=%s prune_orphans=%s mode=%s total=%s added=%s updated=%s removed=%s unchanged=%s dirs=%s skipped_accounts=%s",
-                source,
-                bool(prune_orphans),
-                result.get("mode"),
-                result.get("generated_files"),
-                result.get("added_files"),
-                result.get("updated_files"),
-                result.get("removed_files"),
-                result.get("unchanged_files"),
-                result.get("generated_dirs"),
-                result.get("skipped_accounts"),
-            )
+        with SessionLocal() as db:
+            config = load_effective_strm_config(db, create_if_missing=False)
+        if config.get("strm_enabled") and str(config.get("strm_prefix_url") or "").strip():
+            schedule_async_strm_rebuild(trigger=source, persist_prefix_if_empty=False, prune_orphans=prune_orphans)
+            return True  # 已在执行时调度器会合并下一轮
     except Exception:
         logger.exception("dl302 strm auto generation failed source=%s", source)
+    return False
 
 
 _BATCH_LSDIR_REFRESH_NAMESPACE = "lsdir_batch_refresh"

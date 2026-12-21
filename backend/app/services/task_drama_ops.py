@@ -40,12 +40,14 @@ from app.services.drama_update_progress import (
     load_library_video_cache_rows_for_tasks,
     maybe_auto_delete_completed_drama_task,
     resolve_tasks_library_progress_batch,
+    series_coverage_complete,
 )
 from app.services.resource_search import fetch_task_suggestions, verify_task_suggestions
-from app.services.task_savepath_snapshot import capture_and_upsert_snapshot
+from app.services.task_savepath_snapshot import capture_and_upsert_snapshot, matching_snapshot
 from app.services.task_share_links import load_share_links, replace_active_link
 from app.services.tasks import create_task, get_task, list_tasks_recent_executions
-from app.services.tmdb_settings import get_or_create_tmdb_setting, get_tmdb_runtime_config
+from app.services.tmdb_settings import DEFAULT_TMDB_SETTING_ID, get_tmdb_runtime_config
+from app.models.tmdb_setting import TMDBSetting
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +56,8 @@ _MOVIE_PENDING_STATUSES = {"in production", "post production", "planned", "rumor
 
 
 def execution_out(item: Any, *, include_run_log: bool = True) -> TaskExecutionOut:
+    from app.services.drama_candidate_log import safe_log
+
     return TaskExecutionOut(
         id=item.id,
         task_id=item.task_id,
@@ -61,16 +65,17 @@ def execution_out(item: Any, *, include_run_log: bool = True) -> TaskExecutionOu
         started_at=item.started_at,
         finished_at=item.finished_at,
         tree_summary=item.tree_summary,
-        message=item.message,
+        message=safe_log(item.message),
         stage=getattr(item, "stage", None),
-        run_log=getattr(item, "run_log", None) if include_run_log else None,
+        run_log=safe_log(getattr(item, "run_log", None)) if include_run_log else None,
         adapter_snapshot=json.loads(item.adapter_snapshot) if item.adapter_snapshot else {},
         plugins_snapshot=json.loads(item.plugins_snapshot) if item.plugins_snapshot else [],
     )
 
 
 def tmdb_lang_pair(db: Session) -> tuple[str, str]:
-    cfg = get_tmdb_runtime_config(get_or_create_tmdb_setting(db))
+    stored = db.get(TMDBSetting, DEFAULT_TMDB_SETTING_ID)
+    cfg = get_tmdb_runtime_config(stored) if stored else {}
     language = str(cfg.get("language") or "zh-CN").strip() or "zh-CN"
     poster_language = str(cfg.get("poster_language") or "zh-CN").strip() or "zh-CN"
     return language, poster_language
@@ -294,6 +299,9 @@ def compute_subscription_completed(
     extra: dict[str, Any],
     raw_executions: list[Any],
     saved_files_count: int = 0,
+    tmdb_details: dict | None = None,
+    snapshot: TaskSavepathSnapshot | None = None,
+    library: dict | None = None,
 ) -> bool:
     """v2.37.7: 区分「TMDB 已上映/已完结」与「本订阅任务确实已转存/追平完成」。"""
     ended_flag = bool(tmdb_is_ended is True or extra.get("ended") is True)
@@ -303,21 +311,27 @@ def compute_subscription_completed(
     if mt == "movie":
         has_success_exec = any(str(getattr(x, "status", "") or "").lower() == "success" for x in (raw_executions or []))
         return bool(saved_files_count > 0 or task_has_transferred_history(item) or has_success_exec)
-    if mt == "tv":
-        if drama_update_progress is not None and getattr(drama_update_progress, "available", False):
-            return bool(getattr(drama_update_progress, "is_latest", False))
+    if not library or not library.get("slots_verified"):
         return False
-    return bool(extra.get("ended") is True and task_has_transferred_history(item))
+    from app.services.drama_update_progress import season_completion_blocker
+
+    if season_completion_blocker(library, library.get("_group_details") or tmdb_details, extra, for_write=False):
+        return False
+    if mt == "tv" and getattr(item, "tmdb_id", None):
+        return series_coverage_complete(drama_update_progress, details=tmdb_details, snapshot=snapshot,
+                                        library=library, extra=extra)
+    total = library.get("total_episodes") or 0
+    return bool(total > 0 and library.get("saved_episodes", 0) >= total and not library.get("missing_episodes"))
 
 
-def load_library_eps_map(db: Session, items: list[object], tmdb_payload_map: dict | None) -> dict[str, list[int]]:
+def load_library_eps_map(db: Session, items: list[object], tmdb_payload_map: dict | None) -> dict[str, dict]:
     """批量计算「每个追剧任务在媒体库里已入库的集号」，仅对按需兜底的任务下推 SQL 过滤查询（避免全表扫 lsdir_cache）。"""
-    out: dict[str, list[int]] = {}
+    out: dict[str, dict] = {}
     candidates = [
         it
         for it in items
         if str(getattr(it, "task_type", "") or "") == "drama"
-        and str(getattr(it, "tmdb_media_type", "") or "") == "tv"
+        and str(getattr(it, "tmdb_media_type", "") or "tv") == "tv"
     ]
     if not candidates:
         return out
@@ -333,16 +347,15 @@ def load_library_eps_map(db: Session, items: list[object], tmdb_payload_map: dic
             except Exception as exc:
                 logger.warning("任务 %s 的 extra_json 解析失败：%s", tid, exc)
     try:
-        prog_map = resolve_tasks_library_progress_batch(db, candidates, tmdb_payload_map, extra_by_tid)
+        from app.services.drama_update_progress import _progress_orders
+        orders = _progress_orders(db, candidates, cache_language=tmdb_lang_pair(db)[0])
+        prog_map = resolve_tasks_library_progress_batch(db, candidates, tmdb_payload_map, extra_by_tid, orders=orders)
     except Exception as exc:
         logger.warning("加载媒体库进度索引失败，跳过追剧进度兜底：%s", exc)
         return out
     for it in candidates:
         tid = int(getattr(it, "id", 0) or 0)
-        prog = prog_map.get(tid) or {}
-        eps = prog.get("saved_episode_numbers") or []
-        if eps:
-            out[str(getattr(it, "task_uid", "") or "").strip()] = [int(n) for n in eps]
+        out[str(getattr(it, "task_uid", "") or "").strip()] = prog_map.get(tid) or {}
     return out
 
 
@@ -354,8 +367,8 @@ def task_out(
     tmdb_payload_map: dict[tuple[str, int], dict[str, object] | None] | None = None,
     snapshot_map: dict[str, TaskSavepathSnapshot] | None = None,
     sync_task_uids_map: dict[str, list[str]] | None = None,
-    library_eps_map: dict[str, list[int]] | None = None,
-    include_run_log: bool = True,
+    library_eps_map: dict[str, dict | list[int]] | None = None,
+    include_run_log: bool = True, output_model=TaskOut,
 ) -> TaskOut:
     raw_executions = list(getattr(item, "executions", None) or [])
     raw_executions.sort(key=lambda x: x.started_at or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
@@ -378,54 +391,66 @@ def task_out(
     tmdb_poster_path: str | None = None
     tmdb_next_air_date: str | None = None
     drama_update_progress = None
+    cached_payload = snapshot = None
+    library = (library_eps_map or {}).get(task_uid) or {}
     key = tmdb_cache_key(item)
     if key is not None:
         tmdb_status = tmdb_status_map.get(key) if isinstance(tmdb_status_map, dict) else get_tmdb_status(db, key[0], key[1])
         if tmdb_status is not None:
             tmdb_is_ended = derive_is_ended(key[0], tmdb_status)
-        cached_payload: dict[str, object] | None = None
         if isinstance(tmdb_payload_map, dict):
             cached_payload = tmdb_payload_map.get(key)
         elif str(getattr(item, "task_type", "") or "") == "drama":
             cached_payload = load_tmdb_payload_map(db, [item]).get(key)
         if isinstance(cached_payload, dict):
+            if not tmdb_status and cached_payload.get("status"):
+                tmdb_status = str(cached_payload["status"])
+                tmdb_is_ended = derive_is_ended(key[0], tmdb_status)
             raw_poster = str(cached_payload.get("poster_path") or "").strip()
             tmdb_poster_path = raw_poster or None
             next_ep = cached_payload.get("next_episode_to_air")
             if isinstance(next_ep, dict):
                 raw_air = str(next_ep.get("air_date") or "").strip()
                 tmdb_next_air_date = raw_air or None
-        if (
-            key[0] == "tv"
-            and str(getattr(item, "task_type", "") or "") == "drama"
-            and isinstance(tmdb_payload_map, dict)
-            and isinstance(snapshot_map, dict)
-        ):
-            snapshot = snapshot_map.get(task_uid)
-            if snapshot:
-                drama_update_progress = build_drama_update_progress(
-                    tmdb_details=tmdb_payload_map.get(key),
-                    snapshot=snapshot,
-                )
-                eps_map = library_eps_map
-                if eps_map is None:
-                    eps_map = load_library_eps_map(db, [item], tmdb_payload_map) if not drama_update_progress.available else {}
-                if isinstance(eps_map, dict):
-                    drama_update_progress = apply_library_fallback(
-                        drama_update_progress,
-                        library_episode_numbers=eps_map.get(task_uid),
-                    )
+        if key[0] == "tv" and item.task_type == "drama":
+            if snapshot_map is None:
+                snapshot_map = load_savepath_snapshot_map(db, [item])
+            snapshot = matching_snapshot(item, snapshot_map.get(task_uid))
+            if library_eps_map is None:
+                library_eps_map = load_library_eps_map(db, [item], {key: cached_payload})
+            value = library_eps_map.get(task_uid) or {}
+            library = {"saved_episode_numbers": value} if isinstance(value, list) else value
+            cached_payload = library.get("_group_details") or cached_payload
+            drama_update_progress = apply_library_fallback(
+                build_drama_update_progress(tmdb_details=cached_payload, snapshot=snapshot),
+                library=library,
+                library_episode_numbers=library.get("saved_episode_numbers"),
+                library_season_episodes=library.get("saved_season_episodes"),
+            )
+            if not library.get("slots_verified"):
+                drama_update_progress.slots_verified = False
+            if library.get("total_source") == "upstream_unavailable":
+                drama_update_progress.reason = "upstream_unavailable"
 
     parsed_extra = json.loads(item.extra_json) if item.extra_json else {}
+    if key is None and item.task_type == "drama" and isinstance(parsed_extra, dict) and parsed_extra.get("ended"):
+        if library_eps_map is None:
+            library_eps_map = load_library_eps_map(db, [item], {})
+        library = library_eps_map.get(task_uid) or {}
     subscription_completed = compute_subscription_completed(
         item,
         tmdb_is_ended=tmdb_is_ended,
         drama_update_progress=drama_update_progress,
         extra=parsed_extra if isinstance(parsed_extra, dict) else {},
         raw_executions=raw_executions,
+        tmdb_details=cached_payload,
+        snapshot=snapshot,
+        library=library,
     )
 
-    return TaskOut(
+    return output_model(
+        episode_order_mode=getattr(item, "episode_order_mode", "aired"),
+        tmdb_episode_group_id=getattr(item, "tmdb_episode_group_id", None),
         id=item.id,
         task_uid=item.task_uid,
         task_type=item.task_type,
@@ -462,6 +487,7 @@ def task_out(
         tmdb_next_air_date=tmdb_next_air_date,
         subscription_completed=subscription_completed,
         drama_update_progress=drama_update_progress,
+        progress_evidence=library.get("progress_evidence") if isinstance(library, dict) else None,
         enabled=item.enabled,
         addition=json.loads(item.addition_json) if item.addition_json else {},
         extra=parsed_extra,
@@ -559,7 +585,7 @@ def list_tasks_enriched(
     q: str | None,
     enabled: bool | None,
     executions_limit: int,
-    include_run_log: bool = False,
+    include_run_log: bool = False, output_model=TaskOut,
 ) -> list[TaskOut]:
     items = list_tasks_recent_executions(
         db,
@@ -574,26 +600,8 @@ def list_tasks_enriched(
     tmdb_payload_map = load_tmdb_payload_map(db, items)
     snapshot_map = load_savepath_snapshot_map(db, items)
     sync_task_uids_map = load_sync_task_uids_map(db, items)
-    # 仅对存在快照但快照本身解析不出已存集数（需要媒体库兜底）的 TV 追剧任务查 lsdir_cache，
-    # 绝大多数已有完整快照的任务直接 0 查询跳过，消除 GET /api/tasks 全表扫 lsdir_cache 慢加载。
-    fallback_needed_items: list[object] = []
-    for item in items:
-        if str(getattr(item, "task_type", "") or "") != "drama":
-            continue
-        key = tmdb_cache_key(item)
-        if key is None or key[0] != "tv":
-            continue
-        uid = str(getattr(item, "task_uid", "") or "").strip()
-        snap = snapshot_map.get(uid)
-        if snap is None:
-            continue
-        pre_prog = build_drama_update_progress(
-            tmdb_details=tmdb_payload_map.get(key),
-            snapshot=snap,
-        )
-        if (not pre_prog.available) and pre_prog.tmdb_episode is not None:
-            fallback_needed_items.append(item)
-    library_eps_map = load_library_eps_map(db, fallback_needed_items, tmdb_payload_map) if fallback_needed_items else {}
+    # Every TV task needs the same read-only evidence, even with no TMDB row.
+    library_eps_map = load_library_eps_map(db, items, tmdb_payload_map)
     return [
         task_out(
             db,
@@ -602,7 +610,7 @@ def list_tasks_enriched(
             tmdb_payload_map=tmdb_payload_map,
             snapshot_map=snapshot_map,
             sync_task_uids_map=sync_task_uids_map,
-            library_eps_map=library_eps_map,
+            library_eps_map=library_eps_map, output_model=output_model,
             include_run_log=include_run_log,
         )
         for item in items
@@ -610,7 +618,7 @@ def list_tasks_enriched(
 
 
 def fetch_task_suggestions_view(
-    db: Session,
+    db: Session | None,
     *,
     q: str,
     d: int,
@@ -622,6 +630,7 @@ def fetch_task_suggestions_view(
     tmdb_id: int | None = None,
     media_type: str = "",
     season: int | None = None,
+    cancel_event=None,
 ) -> TaskSuggestionListOut:
     try:
         dt = str(drive_type or "").strip() or None
@@ -639,9 +648,9 @@ def fetch_task_suggestions_view(
             force=force,
             tmdb_id=tmdb_id,
             media_type=mt,
-            season=season,
+            season=season, cancel_event=cancel_event,
         )
-        if changed:
+        if changed and db is not None:
             db.commit()
         return TaskSuggestionListOut(success=True, data=items, message=msg)
     except Exception as exc:
@@ -707,17 +716,11 @@ def stop_completed_drama_tasks(
     eligible_ids: list[int] = []
     if matched_ids:
         remaining_to_stop: list[int] = []
-        matched_tasks = [t for mid in matched_ids if (t := db.get(Task, int(mid))) is not None]
-        tmdb_payload_map = load_tmdb_payload_map(db, matched_tasks)
-        lib_prog_map = resolve_tasks_library_progress_batch(db, matched_tasks, tmdb_payload_map=tmdb_payload_map)
-        for task_obj in matched_tasks:
-            mid = int(task_obj.id)
-            completed, _reason = evaluate_drama_task_completed(
-                db,
-                task_obj,
-                execution=None,
-                prefetched_lib_prog=lib_prog_map.get(mid),
-            )
+        for mid in matched_ids:
+            task_obj = db.get(Task, mid, populate_existing=True, with_for_update=True)
+            if not task_obj or not task_obj.enabled:
+                continue
+            completed, _reason = evaluate_drama_task_completed(db, task_obj, for_write=True)
             if not completed:
                 continue
             eligible_ids.append(mid)
@@ -763,61 +766,49 @@ def sync_drama_savepath_snapshots(
     client_ip: str | None,
     user_agent: str | None,
 ) -> SavepathSnapshotSyncOut:
-    items = (
-        db.execute(select(Task).where(Task.task_type == "drama").order_by(Task.id.desc()))
-        .scalars()
-        .all()
-    )
+    items = db.execute(select(Task.id, Task.task_uid, Task.taskname, Task.account_name, Task.shareurl, Task.savepath)
+                       .where(Task.task_type == "drama").order_by(Task.id.desc())).all()
+    db.commit()
     checked = len(items)
     if not items:
         return SavepathSnapshotSyncOut(checked=0, synced=0, skipped=0, failed=0, items=[])
 
-    manager = DatabaseAccountManager(db)
-    task_payloads = [{"shareurl": str(t.shareurl or ""), "account_name": getattr(t, "account_name", None)} for t in items]
-    manager.init_for_tasks(task_payloads)
+    from app.services.drive_browse import resolve_directory_account, resolve_directory_adapter
 
+    manager = DatabaseAccountManager(db)
     synced = skipped = failed = 0
     out_items: list[SavepathSnapshotSyncItemOut] = []
     for task in items:
         ok = False
         msg = None
         try:
-            payload = {"shareurl": str(task.shareurl or ""), "account_name": getattr(task, "account_name", None)}
-            adapter = manager.get_adapter_for_task(payload)
-            if adapter is None:
-                msg = "没有可用的驱动账号"
-                failed += 1
+            account = resolve_directory_account(db, task.account_name, task.shareurl)
+            adapter = resolve_directory_adapter(db, account, manager=manager)
+            name, aid = account.name, account.id
+            db.commit()
+            row = capture_and_upsert_snapshot(db, task_uid=task.task_uid, savepath=task.savepath,
+                                              adapter=adapter, account_name=name, expected_account_id=aid)
+            db.commit()
+            if row is None:
+                msg = "快照生成失败"
+                skipped += 1
             else:
-                if not getattr(adapter, "is_active", False):
-                    adapter.init()
-                account_name = str(getattr(adapter, "account_name", "") or getattr(task, "account_name", "") or "").strip()
-                row = capture_and_upsert_snapshot(
-                    db,
-                    task_uid=str(getattr(task, "task_uid", "") or "").strip(),
-                    savepath=str(getattr(task, "savepath", "") or "").strip(),
-                    adapter=adapter,
-                    account_name=account_name,
-                    emit_line=None,
-                )
-                if row is None:
-                    msg = "快照生成失败"
-                    skipped += 1
-                else:
-                    ok = True
-                    synced += 1
+                ok = True
+                synced += 1
         except Exception as exc:
+            db.rollback()
             msg = str(exc) or type(exc).__name__
             failed += 1
 
+        if not ok:
+            from app.services.operation_logs import write_operation_log
+            write_operation_log(db, module="drama", action="savepath_scan", status="failed", trigger="manual",
+                                target_type="task", target_id=str(task.id), summary="转存目录扫描失败，保留历史快照")
+            db.commit()
         if len(out_items) < 50:
             out_items.append(
-                SavepathSnapshotSyncItemOut(
-                    task_id=int(getattr(task, "id", 0) or 0),
-                    task_uid=str(getattr(task, "task_uid", "") or ""),
-                    taskname=str(getattr(task, "taskname", "") or ""),
-                    ok=ok,
-                    message=msg,
-                )
+                SavepathSnapshotSyncItemOut(task_id=task.id, task_uid=task.task_uid, taskname=task.taskname,
+                                            ok=ok, message=msg)
             )
 
     audit.write_audit_log(
@@ -846,7 +837,13 @@ def clone_existing_task(
     orig = get_task(db, task_id)
     orig_extra = json.loads(orig.extra_json) if orig.extra_json else {}
     if isinstance(orig_extra, dict):
-        for rt_key in ("submitted_magnet_hashes", "last_caught_up_probe_at", "pending_episode_share_queue"):
+        for rt_key in (
+            "submitted_magnet_hashes",
+            "last_caught_up_probe_at",
+            "pending_episode_share_queue",
+            "gap_fill_v1",
+            "active_link_episode_hint",
+        ):
             orig_extra.pop(rt_key, None)
         if isinstance(orig_extra.get("auto_search"), dict):
             cleaned_as = dict(orig_extra["auto_search"])
@@ -908,6 +905,8 @@ def rollback_task_shareurl(
     client_ip: str | None,
     user_agent: str | None,
 ) -> TaskOut:
+    from app.services.drama_share_expiry import redact_share_url_for_log
+
     task = get_task(db, task_id)
     current_url = str(getattr(task, "shareurl", "") or "").strip()
     extra = json.loads(task.extra_json) if getattr(task, "extra_json", None) else {}
@@ -928,13 +927,20 @@ def rollback_task_shareurl(
         raise bad_request("TASK_SHAREURL_ROLLBACK_UNAVAILABLE", "没有可回滚的历史主链接")
 
     replace_active_link(db, task, target_url, source="rollback")
-    auto_cfg["last_rollback"] = {
-        "from_shareurl": current_url,
-        "to_shareurl": target_url,
+    # 严禁复用旧 extra/auto_cfg 覆写 extra_json：重新读取最新 extra_json 保留递增后的 binding_version
+    fresh_extra = json.loads(task.extra_json) if getattr(task, "extra_json", None) else {}
+    if not isinstance(fresh_extra, dict):
+        fresh_extra = {}
+    fresh_auto = dict(fresh_extra.get("auto_search") or {}) if isinstance(fresh_extra.get("auto_search"), dict) else {}
+    cur_red = redact_share_url_for_log(current_url)
+    tgt_red = redact_share_url_for_log(target_url)
+    fresh_auto["last_rollback"] = {
+        "from_url_redacted": cur_red,
+        "to_url_redacted": tgt_red,
         "rolled_back_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
-    extra["auto_search"] = auto_cfg
-    task.extra_json = json.dumps(extra, ensure_ascii=False)
+    fresh_extra["auto_search"] = fresh_auto
+    task.extra_json = json.dumps(fresh_extra, ensure_ascii=False)
     audit.write_audit_log(
         db,
         actor_user_id=actor_user_id,
@@ -944,7 +950,7 @@ def rollback_task_shareurl(
         ip=client_ip,
         user_agent=user_agent,
         success=True,
-        detail=f"回滚主链接：{current_url} -> {target_url}",
+        detail=f"回滚主链接：{cur_red} -> {tgt_red}",
     )
     operation_logs.write_operation_log(
         db,
@@ -955,8 +961,127 @@ def rollback_task_shareurl(
         target_type="task",
         target_id=str(task_id),
         target_name=str(getattr(task, "taskname", "") or ""),
-        summary=f"手动回滚主链接至 {target_url[:64]}",
-        detail={"from_shareurl": current_url, "to_shareurl": target_url},
+        summary=f"手动回滚主链接至 {tgt_red}",
+        detail={"from_url_redacted": cur_red, "to_url_redacted": tgt_red},
+    )
+    db.commit()
+    db.refresh(task)
+    return task_out(db, task)
+
+
+def verify_manual_drama_share_switch(
+    db: Session,
+    task: Task,
+    url: str,
+    *,
+    expected_binding_version: int | None = None,
+    manual_override_work: bool = False,
+    learn_alias: bool = False,
+) -> None:
+    """门③ 手动选源统一保护入口：追剧任务手动激活/替换主链前必须过身份核验与版本锁。"""
+    from app.schemas.task_browse import SharePreviewBatchIn
+    from app.services import drama_share_repair_gates as repair_gates
+    from app.services.drama_content_guard import work_year
+    from app.services.tmdb_cache import get_tmdb_detail_cached
+    from app.services.resource_share_identity import extract_explicit_target_season
+    from app.services.share_preview_batch import preview_share_batch
+    from app.services.title_match import parse_title
+
+    snapshot = repair_gates.capture_binding_snapshot(task)
+    if expected_binding_version is not None and int(expected_binding_version) != snapshot.binding_version:
+        raise bad_request("TASK_SHAREURL_INVALID", "任务分享链接已被其他操作更新，请刷新后重试")
+    if str(getattr(task, "task_type", "") or "").strip().lower() != "drama":
+        return
+
+    media_type = str(getattr(task, "tmdb_media_type", "") or "tv").strip().lower() or "tv"
+    expected_season = (
+        repair_gates.resolve_effective_target_season(task, extract_explicit_target_season(task))
+        if media_type != "movie"
+        else None
+    )
+    out, _changed = preview_share_batch(
+        db, SharePreviewBatchIn(shareurls=[url], account_name=str(getattr(task, "account_name", "") or "").strip() or None),
+    )
+    preview = next((row for row in (out.items or []) if str(getattr(row, "shareurl", "") or "").strip() == url), None)
+
+    cand_season: int | None = None
+    cand_episode: int | None = None
+    if preview is not None:
+        latest = getattr(preview, "latest_video", None)
+        if latest is not None:
+            cand_season = getattr(latest, "season", None) if not isinstance(latest, dict) else latest.get("season")
+            cand_episode = getattr(latest, "episode", None) if not isinstance(latest, dict) else latest.get("episode")
+            lname = str((getattr(latest, "name", None) if not isinstance(latest, dict) else latest.get("name")) or "").strip()
+            if lname and (cand_season is None or cand_episode is None):
+                pt = parse_title(lname)
+                cand_season = cand_season if cand_season is not None else pt.season
+                cand_episode = cand_episode if cand_episode is not None else pt.episode
+
+    detail = None
+    if key := tmdb_cache_key(task):
+        detail = load_tmdb_payload_map(db, [task]).get(key)
+        if not work_year(detail):
+            _, fetched, _, _, _ = get_tmdb_detail_cached(db, media_type=media_type, tmdb_id=key[1], read_only=True)
+            detail = fetched or detail
+    tmdb_names = [str((detail or {}).get(field) or "").strip()
+                  for field in ("title", "name", "original_title", "original_name")]
+    tmdb_names.append(str(getattr(task, "title", "") or "").strip())
+    tmdb_names.append(str(getattr(task, "taskname", "") or "").strip())
+    tmdb_names = list(dict.fromkeys(n for n in tmdb_names if n))
+    ok_manual, reason_code, id_res = repair_gates.verify_manual_candidate_selection(
+        db,
+        task,
+        shareurl=url,
+        preview=preview,
+        tmdb_names=tmdb_names,
+        expected_season=expected_season,
+        candidate_season=cand_season,
+        candidate_episode=cand_episode,
+        snapshot=snapshot,
+        tmdb_detail=detail,
+        manual_override_work=manual_override_work, learn_alias=learn_alias,
+        suggestion_title=str(getattr(task, "taskname", "") or ""),
+    )
+    if not ok_manual:
+        msg = (id_res.reason_message if id_res is not None else None) or reason_code
+        raise bad_request("TASK_SHAREURL_INVALID", f"手动切换主链接未通过身份与版本保护校验：{msg}")
+
+
+def activate_task_shareurl_checked(
+    db: Session,
+    *,
+    task_id: int,
+    shareurl: str,
+    actor_user_id: int,
+    client_ip: str | None,
+    user_agent: str | None,
+    expected_binding_version: int | None = None,
+    manual_override_work: bool = False,
+    learn_alias: bool = False,
+) -> TaskOut:
+    """手动激活任务备用链接为活跃主链：强制校验身份与版本锁并脱敏审计日志。"""
+    from app.services.drama_share_expiry import redact_share_url_for_log
+    from app.services.task_share_links import promote_link
+
+    task = get_task(db, task_id)
+    url = str(shareurl or "").strip()
+    known = {x["url"] for x in load_share_links(task)}
+    if url not in known:
+        raise bad_request("TASK_SHAREURL_NOT_IN_LIST", "指定链接不在任务的分享链接列表中")
+    verify_manual_drama_share_switch(db, task, url, expected_binding_version=expected_binding_version,
+                                    manual_override_work=manual_override_work, learn_alias=learn_alias)
+    if not promote_link(db, task_id, url, source="manual"):
+        raise bad_request("TASK_SHAREURL_NOT_IN_LIST", "任务的分享链接列表已更新，请刷新后重试")
+    audit.write_audit_log(
+        db,
+        actor_user_id=actor_user_id,
+        action="task.shareurl_switch",
+        target_type="task",
+        target_id=str(task_id),
+        ip=client_ip,
+        user_agent=user_agent,
+        success=True,
+        detail=f"手动切换主链接：{redact_share_url_for_log(url)}",
     )
     db.commit()
     db.refresh(task)
@@ -964,25 +1089,78 @@ def rollback_task_shareurl(
 
 
 def mkdir_for_task_drive(db: Session, payload: DriveMkdirIn) -> DriveMkdirOut:
-    if payload.account_name and get_active_account(db, payload.account_name) is None:
-        raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "指定账号不存在或不可用")
-    if not payload.account_name:
-        if not payload.shareurl:
-            raise bad_request("TASK_ACCOUNT_REQUIRED", "缺少 account_name 或 shareurl")
-        drive_type = AdapterRegistry.detect_drive_type(payload.shareurl)
-        if drive_type is None:
-            raise bad_request("TASK_SHAREURL_INVALID", "无法识别的网盘分享链接")
-        payload.account_name = pick_default_account_name(db, drive_type)
-    if not payload.account_name:
-        raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "没有可用的驱动账号")
-    manager = DatabaseAccountManager(db)
-    task_payload = {"shareurl": payload.shareurl or "", "account_name": payload.account_name}
-    manager.init_for_tasks([task_payload])
-    adapter = manager.get_adapter_for_task(task_payload)
-    if adapter is None:
-        raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "没有可用的驱动账号")
+    from app.services.drive_browse import drive_response_ok, resolve_directory_account, resolve_directory_adapter
+
+    if not str(payload.account_name or "").strip() and not payload.shareurl:
+        raise bad_request("TASK_ACCOUNT_REQUIRED", "请选择网盘账号或填写分享链接。")
+    account = resolve_directory_account(db, payload.account_name, payload.shareurl)
+    adapter = resolve_directory_adapter(db, account)
     response = adapter.mkdir(payload.dir_path)
-    return DriveMkdirOut(account_name=str(payload.account_name), dir_path=payload.dir_path, response=response or {})
+    if not drive_response_ok(response):
+        raise bad_request("DRIVE_ACCOUNT_UNAVAILABLE", "创建网盘目录失败，请检查登录状态、路径和写入权限。")
+    return DriveMkdirOut(account_name=account.name, dir_path=payload.dir_path, response=response)
+
+
+def _summary_episode_progress(prog: dict[str, Any], payload: dict | None) -> dict[str, Any]:
+    """汇总只展示当前季的集号；任务完结判定仍使用原始全任务覆盖数据。"""
+    from app.services.drama_start_anchor import positive
+
+    if not prog["is_series"]:
+        return dict(progress_state="not_applicable", needs_verify=False, saved_episodes=0,
+                    saved_episode_numbers=[], missing_episodes=[], missing_count=0,
+                    total_episodes=0, total_source=prog["total_source"], progress_percent=None)
+
+    evidence = prog.get("progress_evidence") or {}
+    verified = bool(prog.get("slots_verified"))
+    state = evidence.get("state") or ("verified" if verified else "unverified")
+    unverified_files = not verified and prog["saved_files_count"] > 0
+    if unverified_files and not prog["saved_episodes"]:
+        state = "conflict"
+    needs_verify = unverified_files or state in {"conflict", "unverified", "pending", "anchor_pending"}
+    if state == "unknown" and not evidence.get("display_only"):
+        needs_verify = True
+
+    # 分集组有独立的季和集号，不能套用原播出顺序的 TMDB 总数。
+    details = prog.get("_group_details") or payload or {}
+    active = prog.get("active_season") or evidence.get("saved_season") or 1
+    seasons = {positive(s.get("season_number")): s for s in details.get("seasons") or ()
+               if isinstance(s, dict) and positive(s.get("season_number"))}
+    full = {positive(s.get("season_number")): s for s in details.get("seasons_full") or ()
+            if isinstance(s, dict) and positive(s.get("season_number"))}
+    season = full.get(active) or seasons.get(active, {})
+    numbers = {positive(ep.get("episode_number")) for ep in season.get("episodes") or () if isinstance(ep, dict)}
+    numbers.discard(0)
+    count = (positive(seasons.get(active, {}).get("episode_count"))
+             or positive(season.get("episode_count")) or len(numbers))
+    total = positive(prog["total_episodes"])
+    source = prog["total_source"]
+    saved = prog["saved_episodes"]
+    saved_numbers = set(prog["saved_episode_numbers"])
+    if count and source in {"tmdb", "tmdb_season", "episode_group", "unknown", "extra"}:
+        if source != "episode_group":
+            source = "tmdb_season"
+        total = count
+        saved = len(saved_numbers)
+    elif source in {"tmdb", "episode_group", "extra"} and (
+        (source == "tmdb" and (active > 1 or positive(details.get("number_of_seasons")) > 1))
+        or (seasons.keys() | full.keys()) - {active}
+        or any(sn != active for sn, _ in prog.get("saved_season_episodes", ()))
+    ):
+        # 没有本季分母时保留全剧统计，不将本季缺集拼到全剧总数上。
+        needs_verify = True
+
+    # 证据层已处理播出日期、起追点和快照。空列表同样是有效结论。
+    missing = []
+    if evidence.get("saved_season") not in (None, active) or (numbers and len(numbers) != total):
+        needs_verify = True
+    if not needs_verify and total:
+        gaps = evidence.get("missing_episodes", prog["missing_episodes"]) or ()
+        universe = numbers or range(1, total + 1)
+        missing = sorted(ep for ep in set(gaps) - saved_numbers if ep in universe)[:200]
+    return dict(progress_state=state, needs_verify=needs_verify, saved_episodes=saved,
+                saved_episode_numbers=sorted(saved_numbers), missing_episodes=missing, missing_count=len(missing),
+                total_episodes=total, total_source=source,
+                progress_percent=min(100, round(100 * saved / total)) if total and not needs_verify else None)
 
 
 def build_drama_progress_summary(db: Session) -> dict[str, Any]:
@@ -1035,7 +1213,13 @@ def build_drama_progress_summary(db: Session) -> dict[str, Any]:
                     extra_map_all[tid] = parsed
             except Exception as extra_exc:
                 logger.debug("parse extra_json failed task_id=%s: %s", tid, extra_exc)
-    prog_by_task_id = resolve_tasks_library_progress_batch(db, all_tasks, merged_payload_map, extra_map_all)
+    from app.services.drama_gap_fill_library import build_gap_fill_batch_context
+    gap_fill_batch_ctx = build_gap_fill_batch_context(db, all_tasks) if all_tasks else None
+    prog_by_task_id = resolve_tasks_library_progress_batch(
+        db, all_tasks, merged_payload_map, extra_map_all, batch_context=gap_fill_batch_ctx,
+    )
+    from app.services.drama_progress_card import progress_cards
+    cards = progress_cards(db, all_tasks, load_savepath_snapshot_map(db, all_tasks), prog_by_task_id)
 
     from app.services.drama_quality_policy import (
         normalize_quality_state,
@@ -1043,6 +1227,8 @@ def build_drama_progress_summary(db: Session) -> dict[str, Any]:
         resolve_effective_quality_policy,
     )
     from app.services.system_settings import get_drama_quality_policy
+
+    from app.services.drama_gap_fill_runtime import compact_gap_fill_progress_card
 
     global_quality_policy = get_drama_quality_policy(db)
 
@@ -1067,6 +1253,7 @@ def build_drama_progress_summary(db: Session) -> dict[str, Any]:
             video_rows=[],
             acc_id_by_name={},
         )
+        episode_progress = _summary_episode_progress(prog, tmdb_payload)
         saved_eps = int(prog["saved_episodes"])
         saved_files = int(prog["saved_files_count"])
         total_saved += saved_files
@@ -1080,7 +1267,9 @@ def build_drama_progress_summary(db: Session) -> dict[str, Any]:
         else:
             tot_eps = int(prog.get("total_episodes") or 0)
             missing_eps = prog.get("missing_episodes") or []
-            is_ended = bool(saved_eps > 0 and not missing_eps and (tot_eps <= 0 or saved_eps >= tot_eps))
+            is_ended = bool(not episode_progress["needs_verify"] and prog.get("slots_verified")
+                            and saved_eps > 0 and not missing_eps
+                            and (tot_eps <= 0 or saved_eps >= tot_eps))
 
         if not t.enabled:
             disabled_cnt += 1
@@ -1106,6 +1295,7 @@ def build_drama_progress_summary(db: Session) -> dict[str, Any]:
         recent = execs[0] if execs else None
         items.append(
             {
+                **cards[t.id],
                 "id": int(t.id),
                 "task_uid": t.task_uid,
                 "name": t.taskname,
@@ -1118,14 +1308,13 @@ def build_drama_progress_summary(db: Session) -> dict[str, Any]:
                 "is_ended": is_ended,
                 "is_series": bool(prog["is_series"]),
                 "media_type": prog["media_type"],
-                "saved_episodes": 0 if not prog["is_series"] else saved_eps,
-                "saved_files_count": int(prog["saved_files_count"]),
-                "saved_episode_numbers": prog["saved_episode_numbers"],
-                "missing_episodes": prog["missing_episodes"],
+                **episode_progress,
+                "saved_files_count": saved_files,
+                "slots_verified": bool(prog.get("slots_verified")),
+                "physical_files": prog.get("physical_files"),
+                "logical_versions": prog.get("logical_versions"),
+                "verified_coverage": prog.get("verified_coverage", 0),
                 "variant_counts": prog["variant_counts"],
-                "total_episodes": int(prog["total_episodes"]),
-                "total_source": prog["total_source"],
-                "progress_percent": prog["progress_percent"],
                 "last_run_status": getattr(recent, "status", None) if recent else None,
                 "last_run_at": recent.started_at.isoformat() if (recent and recent.started_at) else None,
                 "last_run_message": (getattr(recent, "message", None) or "")[:200] if recent else "",
@@ -1134,6 +1323,7 @@ def build_drama_progress_summary(db: Session) -> dict[str, Any]:
                 "pending_wait_count": pending_wait_count,
                 "upgraded_count": upgraded_count,
                 "high_quality_unavailable_hint": hq_unavailable_hint,
+                "gap_fill": compact_gap_fill_progress_card(db, t, tmdb_payload, batch_context=gap_fill_batch_ctx),
             }
         )
 
@@ -1206,9 +1396,9 @@ def flush_pending_quality_wait(
 
     remaining_pending = 0
     linked_account_id: int | None = None
-    resolved_savepath = task_savepath or str(
+    resolved_savepath = str(
         (getattr(execution, "_runtime_task_data", None) or {}).get("savepath") or ""
-    ).strip()
+    ).strip() or task_savepath
     runtime_tree = getattr(execution, "_runtime_tree", None)
     changed_dirs = getattr(runtime_tree, "_changed_relative_dirs", None) if runtime_tree is not None else None
     changed_relative_dirs = list(changed_dirs) if isinstance(changed_dirs, list) else []

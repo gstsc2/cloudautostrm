@@ -99,16 +99,47 @@ def update_account(
     if row is None:
         raise not_found("HDHIVE_ACCOUNT_NOT_FOUND", "HDHive 账号不存在")
     data = payload.model_dump(exclude_unset=True)
-    if "base_url" in data and data["base_url"]:
-        try:
-            data["base_url"] = validate_outbound_url(data["base_url"])
-        except ValueError as exc:
-            raise bad_request("HDHIVE_URL_INVALID", str(exc)) from exc
-    for sec in ("app_secret", "access_token", "refresh_token"):
+    old_base_url = str(row.base_url or "").strip()
+    url_cleared = False
+    origin_changed = False
+    if "base_url" in data:
+        raw_new_url = str(data.get("base_url") or "").strip()
+        if raw_new_url:
+            try:
+                norm_new_url = validate_outbound_url(raw_new_url)
+            except ValueError as exc:
+                raise bad_request("HDHIVE_URL_INVALID", str(exc)) from exc
+            data["base_url"] = norm_new_url
+            from app.core.net_safety import is_same_origin
+
+            if not old_base_url or not is_same_origin(norm_new_url, old_base_url):
+                origin_changed = True
+        else:
+            data["base_url"] = ""
+            if old_base_url:
+                url_cleared = True
+
+    secret_fields = ("app_secret", "access_token", "refresh_token")
+    if origin_changed:
+        for sec in secret_fields:
+            existing_val = str(getattr(row, sec, None) or "").strip()
+            if not existing_val:
+                continue
+            in_raw = str(data.get(sec) or "").strip() if sec in data else ""
+            if sec not in data or not in_raw or in_raw == MASKED_TOKEN or "****" in in_raw:
+                raise bad_request(
+                    "HDHIVE_URL_INVALID",
+                    f"更换 HDHive 接口地址时必须重新填写 {sec}（安全策略禁止将已保存密钥发往其他主机）",
+                )
+    for sec in secret_fields:
         if sec in data:
             val = str(data.pop(sec) or "").strip()
-            if val and val != MASKED_TOKEN:
+            if val and val != MASKED_TOKEN and "****" not in val:
                 setattr(row, sec, val)
+            elif url_cleared:
+                setattr(row, sec, None)
+        elif url_cleared:
+            setattr(row, sec, None)
     for k, v in data.items():
         setattr(row, k, v)
     _audit(db, current, request, action="hdhive.account.update", target_id=str(account_id))

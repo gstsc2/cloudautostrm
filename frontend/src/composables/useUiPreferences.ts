@@ -10,6 +10,7 @@ export interface UserUiPreferences {
   notify_banner_dismissed: boolean
   dl302_scene_guide_collapsed: boolean
   drive_view_mode: string
+  drama_savepath_mode: 'transfer' | 'library' | null
   task_view_prefs: Record<string, any>
   organize_view_prefs: Record<string, any>
 }
@@ -28,6 +29,7 @@ function defaultPreferences(): UserUiPreferences {
     notify_banner_dismissed: false,
     dl302_scene_guide_collapsed: false,
     drive_view_mode: 'cards',
+    drama_savepath_mode: null,
     task_view_prefs: {},
     organize_view_prefs: {},
   }

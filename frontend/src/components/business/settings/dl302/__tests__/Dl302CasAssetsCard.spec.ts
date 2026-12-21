@@ -1,8 +1,9 @@
+import { driveTypeLabel } from '@/utils/driveType'
 import fs from 'node:fs'
 import path from 'node:path'
 import ts from 'typescript'
 import { compileScript, parse } from 'vue/compiler-sfc'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as realVue from 'vue'
 import { createSSRApp, defineComponent, h, nextTick } from 'vue'
 import { renderToString } from 'vue/server-renderer'
@@ -112,6 +113,9 @@ describe('v2.64.0 WP-3 Frontend Contracts', () => {
   const mockHttpPost = vi.fn()
   const toastSuccess = vi.fn()
   const toastError = vi.fn()
+  const copyText = vi.fn()
+
+  afterEach(() => vi.unstubAllGlobals())
 
   beforeEach(() => {
     vi.clearAllMocks()
@@ -150,7 +154,102 @@ describe('v2.64.0 WP-3 Frontend Contracts', () => {
     })
   })
 
+  async function mountCard() {
+    const lifecycle = { mounted: [] as Array<() => unknown>, unmounted: [] as Array<() => unknown> }
+    const stubSlot = (tag = 'div') =>
+      defineComponent({
+        inheritAttrs: false,
+        setup(_props, { slots, attrs }) {
+          return () => h(tag, attrs, [slots.actions?.(), slots.default?.()])
+        },
+      })
+
+    const sfcPath = path.resolve(__dirname, '../Dl302CasAssetsCard.vue')
+    const Comp = loadCompiledSfc(
+      sfcPath,
+      {
+        axios: { default: { isCancel: () => false }, isCancel: () => false },
+        '@/components/ui/button': { Button: stubSlot('button') },
+        '@/components/ui/input': { Input: stubSlot('input') },
+        '@/components/ui/setting-card': { SettingCard: stubSlot('section') },
+        '@/components/ui/BaseModal.vue': defineComponent({
+          props: { open: Boolean },
+          setup(props, { slots }) {
+            return () => (props.open ? h('div', { class: 'modal-surface', role: 'dialog' }, [slots.default?.(), slots.footer?.()]) : null)
+          },
+        }),
+        '@/api/http': { http: { get: mockHttpGet, post: mockHttpPost } },
+        '@/composables/useToast': { useToast: () => ({ toast: { success: toastSuccess, error: toastError, info: vi.fn() } }) },
+        '@/lib/capacity': { formatBytes: (n: number) => `${n} B` },
+        '@/lib/clipboard': { copyText },
+        '@/utils/driveType': { driveTypeLabel },
+        '@/lib/driveAuth': { extractErrorMessage: (_e: unknown, fb: string) => fb },
+      },
+      lifecycle,
+    )
+
+    const setupResult = Comp.setup({ canWrite: true }, { attrs: {}, slots: {}, emit: () => {}, expose: () => {} })
+    expect(typeof setupResult).toBe('function')
+
+    // Trigger onMounted to load assets
+    for (const fn of lifecycle.mounted) await fn()
+    await nextTick()
+
+    async function renderCard() {
+      let buttons: ReturnType<typeof collectButtonHandlers> = []
+      const html = await renderToString(createSSRApp({
+        render() {
+          const tree = setupResult({}, [])
+          buttons = collectButtonHandlers(tree)
+          return tree
+        },
+      }))
+      return { html, buttons }
+    }
+    return { renderCard, lifecycle, sfcPath }
+  }
+
+  it('仅点击时取得播放授权，重复点击只复制一次，页面和提示都不展示链接', async () => {
+    const origin = 'http://192.168.1.50:5116'
+    vi.stubGlobal('window', { location: { origin } })
+    const url = '/dl2/cas/Movies/Demo.mkv?token=private-play-key'
+    copyText.mockResolvedValueOnce(true)
+    mockHttpPost.mockResolvedValueOnce({ data: { url } })
+    const { renderCard } = await mountCard()
+    const copy = (await renderCard()).buttons.find(b => b.text === '复制播放链')!
+    expect(mockHttpPost).not.toHaveBeenCalled()
+    await Promise.all([copy.onClick(), copy.onClick()])
+    expect(mockHttpPost).toHaveBeenCalledExactlyOnceWith('/dl302/cas/assets/playback-url',
+      { store_rel_path: 'Movies/Demo.mkv.cas' }, expect.any(Object))
+    expect(copyText).toHaveBeenCalledExactlyOnceWith(origin + url, { sensitive: true })
+    expect(toastSuccess).toHaveBeenCalledExactlyOnceWith('已复制授权播放链接，可直接粘贴到 VLC / IINA / PotPlayer 测试播放')
+    expect((await renderCard()).html).not.toContain('private-play-key')
+    expect(toastError).not.toHaveBeenCalled()
+  })
+
+  it('播放关闭、授权缺失或复制失败均可重试，错误提示不包含链接', async () => {
+    vi.stubGlobal('window', { location: { origin: 'http://media.test' } })
+    mockHttpPost.mockRejectedValueOnce({ response: { status: 400, data: { code: 'DL2_DISABLED' } } })
+      .mockRejectedValueOnce(new Error('private-play-key'))
+      .mockResolvedValueOnce({ data: { url: '/dl2/cas/Movies/Demo.mkv' } })
+      .mockResolvedValueOnce({ data: { url: '/dl2/cas/Movies/Demo.mkv?token=private-play-key' } })
+    const { renderCard } = await mountCard()
+    const copy = (await renderCard()).buttons.find(b => b.text === '复制播放链')!
+    await copy.onClick()
+    expect(toastError).toHaveBeenCalledWith('直链播放已关闭，请先开启直链播放')
+    await copy.onClick()
+    await copy.onClick()
+    expect(copyText).not.toHaveBeenCalled()
+    copyText.mockResolvedValueOnce(false)
+    await copy.onClick()
+    expect(toastError).toHaveBeenCalledTimes(4)
+    expect(toastError).toHaveBeenLastCalledWith('复制失败，请检查浏览器剪贴板权限')
+    expect(JSON.stringify(toastError.mock.calls)).not.toContain('private-play-key')
+    expect(toastSuccess).not.toHaveBeenCalled()
+  })
+
   it('Dl302CasAssetsCard executes dry_run preview -> confirm for single-delete & remove-account modals and aborts on unmount', async () => {
+    const { renderCard, lifecycle, sfcPath } = await mountCard()
     mockHttpPost
       .mockResolvedValueOnce({
         data: {
@@ -186,48 +285,9 @@ describe('v2.64.0 WP-3 Frontend Contracts', () => {
           message: '[预览] 将从 1 份 .cas 中剥离备盘 bak-123',
         },
       })
-
-    const lifecycle = { mounted: [] as Array<() => unknown>, unmounted: [] as Array<() => unknown> }
-    const stubSlot = (tag = 'div') =>
-      defineComponent({
-        inheritAttrs: false,
-        setup(_props, { slots, attrs }) {
-          return () => h(tag, attrs, [slots.actions?.(), slots.default?.()])
-        },
-      })
-
-    const sfcPath = path.resolve(__dirname, '../Dl302CasAssetsCard.vue')
-    const Comp = loadCompiledSfc(
-      sfcPath,
-      {
-        axios: { default: { isCancel: () => false }, isCancel: () => false },
-        '@/components/ui/button': { Button: stubSlot('button') },
-        '@/components/ui/input': { Input: stubSlot('input') },
-        '@/components/ui/setting-card': { SettingCard: stubSlot('section') },
-        '@/components/ui/BaseModal.vue': defineComponent({
-          props: { open: Boolean },
-          setup(props, { slots }) {
-            return () => (props.open ? h('div', { class: 'modal-surface', role: 'dialog' }, [slots.default?.(), slots.footer?.()]) : null)
-          },
-        }),
-        '@/api/http': { http: { get: mockHttpGet, post: mockHttpPost } },
-        '@/composables/useToast': { useToast: () => ({ toast: { success: toastSuccess, error: toastError, info: vi.fn() } }) },
-        '@/lib/capacity': { formatBytes: (n: number) => `${n} B` },
-        '@/lib/clipboard': { copyText: vi.fn().mockResolvedValue(true), copyToClipboard: vi.fn().mockResolvedValue(true) },
-        '@/lib/driveAuth': { extractErrorMessage: (_e: unknown, fb: string) => fb },
-      },
-      lifecycle,
-    )
-
-    const setupResult = Comp.setup({ canWrite: true }, { attrs: {}, slots: {}, emit: () => {}, expose: () => {} })
-    expect(typeof setupResult).toBe('function')
-
-    // Trigger onMounted to load assets
-    for (const fn of lifecycle.mounted) await fn()
-    await nextTick()
-
-    const initialTree = setupResult({}, [])
-    const initialButtons = collectButtonHandlers(initialTree)
+    const { html, buttons: initialButtons } = await renderCard()
+    expect(html).toContain('123 盘 · 1')
+    expect(html).toContain('123 盘（备）')
     const delBtn = initialButtons.find((b) => b.text.includes('删除'))
     expect(delBtn).toBeTruthy()
 
@@ -241,8 +301,7 @@ describe('v2.64.0 WP-3 Frontend Contracts', () => {
     )
 
     // 2) Confirm single delete -> dry_run=false
-    const modalTree = setupResult({}, [])
-    const modalButtons = collectButtonHandlers(modalTree)
+    const { buttons: modalButtons } = await renderCard()
     const confirmBtn = modalButtons.find((b) => b.text.includes('确认移除'))
     expect(confirmBtn).toBeTruthy()
     await confirmBtn!.onClick()
@@ -255,8 +314,7 @@ describe('v2.64.0 WP-3 Frontend Contracts', () => {
     expect(toastSuccess).toHaveBeenCalled()
 
     // 3) Open remove-account modal -> dry_run preview for account_id=22
-    const afterTree = setupResult({}, [])
-    const removeAccBtn = collectButtonHandlers(afterTree).find((b) => b.text.includes('按备盘移除'))
+    const removeAccBtn = (await renderCard()).buttons.find((b) => b.text.includes('按备盘移除'))
     expect(removeAccBtn).toBeTruthy()
     await removeAccBtn!.onClick()
     await nextTick()

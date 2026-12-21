@@ -5,14 +5,14 @@
 
 from __future__ import annotations
 
+from app.services.monitor_organize import episode_groups
+
 from collections import deque
-from datetime import datetime, timezone
 import json
 import logging
 import os
 from pathlib import Path
 import re
-import shutil
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -22,7 +22,8 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request, not_found
 from app.core.net_safety import validate_local_organize_path
-from app.core.path_utils import escape_like as _escape_like
+from app.core.path_utils import (ensure_world_readable_dir, ensure_world_readable_file, matches_media_identity,
+                                 verify_media_symlink, write_world_readable_bytes, escape_like as _escape_like)
 from app.db.session import SessionLocal
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
@@ -38,6 +39,7 @@ from app.services.library_repair import service as library_repair_service
 from app.services.media_post import nfo as nfo_service
 from app.services.media_sync_hooks import sync_after_storage_mutation
 from app.services.monitor_organize import applier, classify, identify, naming
+from app.services.organize_records_query import _join_path, _norm_path, _to_utc_iso
 from app.services.strm_scrape import scraper as strm_scraper
 from app.services.tmdb_cache import get_tmdb_detail_cached
 from app.services.tmdb_settings import (
@@ -57,37 +59,6 @@ PRESET_STANDARD_TV = DEFAULT_GUESSIT_TMDB_TV_RENAME_TEMPLATE
 PRESET_STANDARD_MOVIE = DEFAULT_GUESSIT_TMDB_MOVIE_RENAME_TEMPLATE
 PRESET_MULTI_VERSION_TV = "{title}.S{season}E{episode}.{media_tags}{ext}"
 PRESET_MULTI_VERSION_MOVIE = "{title_dot}.{year}.{media_tags}{ext}"
-
-
-def _norm_path(path: str | None) -> str:
-    text = str(path or "").strip().replace("\\", "/")
-    while "//" in text:
-        text = text.replace("//", "/")
-    if not text:
-        return ""
-    if not text.startswith("/") and not re.match(r"^[A-Za-z]:/", text):
-        text = "/" + text
-    return text.rstrip("/") or "/"
-
-
-def _join_path(*parts: str | None) -> str:
-    cleaned = [str(p or "").strip().replace("\\", "/").strip("/") for p in parts if str(p or "").strip()]
-    if not cleaned:
-        return ""
-    raw = str(parts[0] or "").strip().replace("\\", "/")
-    if re.match(r"^[A-Za-z]:/", raw):
-        return "/".join(cleaned)
-    return "/" + "/".join(cleaned)
-
-
-def _to_utc_iso(dt: datetime | None) -> str | None:
-    if dt is None:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    else:
-        dt = dt.astimezone(timezone.utc)
-    return dt.isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def _safe_json_loads(raw: str | None) -> dict[str, Any]:
@@ -401,6 +372,30 @@ def _expand_cloud_dir_live(adapter: Any, dir_path: str, *, dir_fid: str = "", ca
     return found
 
 
+def _filter_small_files(expanded, storage_kind, min_file_size_mb):
+    # 最小体积过滤（单位 MB）
+    min_mb = max(0.0, float(min_file_size_mb or 0.0))
+    filtered_small_count = 0
+    if min_mb > 0:
+        min_bytes = int(min_mb * 1024 * 1024)
+        kept: list[dict[str, Any]] = []
+        for it in expanded:
+            sz = int(it.get("size") or 0)
+            if sz == 0 and storage_kind == "local":
+                p_str = _norm_path(it.get("path") or it.get("origin_path") or "")
+                try:
+                    if p_str and Path(p_str).is_file():
+                        sz = int(Path(p_str).stat().st_size)
+                except OSError:
+                    sz = 0
+            if sz > 0 and sz < min_bytes:
+                filtered_small_count += 1
+                continue
+            kept.append(it)
+        expanded = kept
+    return expanded, filtered_small_count
+
+
 def expand_manual_items(
     db: Session,
     *,
@@ -559,26 +554,7 @@ def expand_manual_items(
             for hit in cloud_hits:
                 _add_file_item(hit)
 
-    # 最小体积过滤（单位 MB）
-    min_mb = max(0.0, float(min_file_size_mb or 0.0))
-    filtered_small_count = 0
-    if min_mb > 0:
-        min_bytes = int(min_mb * 1024 * 1024)
-        kept: list[dict[str, Any]] = []
-        for it in expanded:
-            sz = int(it.get("size") or 0)
-            if sz == 0 and storage_kind == "local":
-                p_str = _norm_path(it.get("path") or it.get("origin_path") or "")
-                try:
-                    if p_str and Path(p_str).is_file():
-                        sz = int(Path(p_str).stat().st_size)
-                except OSError:
-                    sz = 0
-            if sz > 0 and sz < min_bytes:
-                filtered_small_count += 1
-                continue
-            kept.append(it)
-        expanded = kept
+    expanded, filtered_small_count = _filter_small_files(expanded, storage_kind, min_file_size_mb)
 
     return expanded, {
         "expanded_dir_count": expanded_dir_count,
@@ -757,12 +733,15 @@ def _apply_variety_needs_confirm_row(
     tmdb_id_override: int | None,
     item_overrides_map: dict[str, dict[str, Any]] | None,
     ep_meta_cache: dict[str, dict[tuple[int, int], tuple[str, str]]],
+    tv_template: str | None = None,
 ) -> None:
     """处理 `tmdb_season` 等模式下的单条待确认行：填充候选预览并在命中人工确认覆写时生成最终目标路径。"""
     parent_dir = row["origin_path"].rsplit("/", 1)[0] if "/" in row["origin_path"] else "/"
     cand_season = vplan.get("candidate_season") if vplan.get("candidate_season") is not None else vplan.get("season")
     cand_episode = vplan.get("candidate_episode") if vplan.get("candidate_episode") is not None else vplan.get("episode")
-    cand_file_name = str(vplan.get("candidate_file_name") or "").strip()
+    cand_file_name = naming.add_variety_template_id(
+        str(vplan.get("candidate_file_name") or "").strip(), tv_template, tmdb_id_override,
+    )
     if cand_season is not None:
         row["candidate_season"] = int(cand_season)
     if cand_episode is not None:
@@ -836,6 +815,7 @@ def _apply_variety_needs_confirm_row(
                     ext=ext,
                     min_ep_width=min_w,
                 )
+                confirmed_name = naming.add_variety_template_id(confirmed_name, tv_template, tmdb_id_override)
             dst_dir = resolve_manual_target_dir(
                 target_root=target_root,
                 category=category_str,
@@ -876,6 +856,7 @@ def apply_variety_batch_overrides(
     action: str,
     category_str: str,
     folder_name_map: dict[int, str],
+    tv_template: str | None = None,
     tmdb_id_override: int | None = None,
     plan_warnings: list[str] | None = None,
     item_overrides_map: dict[str, dict[str, Any]] | None = None,
@@ -891,7 +872,8 @@ def apply_variety_batch_overrides(
     global_extra_policy, extra_kws = sys_settings.get_variety_extra_config(db)
     eff_extra_policy = str(variety_extra_policy or "").strip().lower() or global_extra_policy
 
-    tv_indices = [idx for idx, row in enumerate(planned) if row.get("media_type") == "tv" and not row.get("excluded")]
+    tv_indices = [i for i, row in enumerate(planned) if row.get("media_type") == "tv" and not row.get("excluded")
+                  and not row.get("needs_confirm") and row.get("episode_order_mode", "aired") == "aired"]
     if not tv_indices:
         return
 
@@ -984,12 +966,15 @@ def apply_variety_batch_overrides(
                     tmdb_id_override=tmdb_id_override,
                     item_overrides_map=item_overrides_map,
                     ep_meta_cache=ep_meta_cache,
+                    tv_template=tv_template,
                 )
                 continue
             new_season = int(vplan.get("season") if vplan.get("season") is not None else (row.get("season") or 1))
             if vplan.get("episode") is not None:
                 row["episode"] = int(vplan["episode"])
-            new_name = row["origin_name"] if raw_mode == "keep_name" else str(vplan.get("file_name") or row["target_name"])
+            new_name = row["origin_name"] if raw_mode == "keep_name" else row["target_name"]
+            if raw_mode != "keep_name" and vplan.get("file_name"):
+                new_name = naming.add_variety_template_id(str(vplan["file_name"]), tv_template, tmdb_id_override)
             season_folder = f"Season {new_season:02d}"
             parent_dir = row["origin_path"].rsplit("/", 1)[0] if "/" in row["origin_path"] else "/"
             dst_dir = resolve_manual_target_dir(
@@ -1099,6 +1084,88 @@ def list_organize_batches(db: Session, *, limit: int = 30) -> dict[str, Any]:
     return {"items": items, "total": len(items)}
 
 
+def write_rollback_log(db, batch_id, actor, storage_kind, moves, restored, errors, remaining):
+    # 只保存整理当时的文件信息。拒绝回滚时不能把新文件当成旧批次的副本。
+    items = [{"target_identity": move.get("target_identity"), "fid": move.get("fid"),
+              "rolled_back": bool(move.get("rolled_back"))} for move in moves if isinstance(move, dict)]
+    operation_logs.write_operation_log(
+        db, module="organize_records", action="rollback",
+        status="success" if remaining == 0 else ("partial" if restored > 0 else "failed"),
+        trigger="manual", target_type="manual_organize_batch", target_id=str(batch_id), target_name=f"回滚批次 #{batch_id}",
+        summary=f"手动整理回滚（{storage_kind}）：已还原 {restored} / 失败 {len(errors)}（剩余 {remaining}）",
+        detail={"batch_id": int(batch_id), "actor": actor, "storage_kind": storage_kind, "restored": restored,
+                "failed": len(errors), "remaining_count": remaining, "errors": errors[:20], "items": items},
+    )
+
+
+def _rollback_local(move, origin, target, action):
+    from app.services.monitor_organize.local_adapter import check_parents, move_no_replace
+
+    saved = move.get("target_identity")
+    if not isinstance(saved, dict) or not saved.get("st_ino"):
+        raise ValueError("旧记录无法确认目标文件是否由这次整理生成，已保留文件")
+    source, current = Path(origin), Path(target)
+    check_parents(source)
+    check_parents(current)
+    validate_local_organize_path(origin, field_name="origin_path")
+    validate_local_organize_path(target, field_name="target_path")
+    if source == current or action not in ("copy", "hardlink", "symlink", "move", "rename"):
+        raise ValueError("整理记录不完整，已保留文件")
+    if not matches_media_identity(current, saved, symlink=action == "symlink"):
+        raise ValueError("目标已被其他操作更新，已保留文件")
+    if action in ("copy", "hardlink", "symlink"):
+        if not matches_media_identity(source, move.get("origin_identity")):
+            raise ValueError("原文件已改变或找不到，已保留目标文件")
+        if action == "hardlink" and not current.samefile(source):
+            raise ValueError("目标已被其他操作更新，已保留文件")
+        if action == "symlink":
+            verify_media_symlink(current, source)
+    else:
+        if os.path.lexists(source):
+            raise FileExistsError("原位置已有同名文件，已保留两个文件")
+        ensure_world_readable_dir(source.parent)
+    if not matches_media_identity(current, saved, symlink=action == "symlink"):
+        raise ValueError("目标已被其他操作更新，已保留文件")
+    if action in ("copy", "hardlink", "symlink"):
+        current.unlink()
+        return [target]
+    move_no_replace(current, source, expected_identity=saved)
+    ensure_world_readable_file(source)
+    return [target, origin]
+
+
+def rollback_files_locked(moves, storage_kind, adapter, drive_type):
+    """两个入口均在写锁内逐项核对，只将实际还原的路径交给后续刷新。"""
+    from app.services import manual_rollback_helper
+
+    touched, errors, cache = [], [], {}
+    restored = 0
+    for move in reversed(moves):
+        if not isinstance(move, dict) or move.get("rolled_back"):
+            continue
+        origin, target = _norm_path(move.get("origin_path")), _norm_path(move.get("target_path"))
+        try:
+            if not origin or not target:
+                raise ValueError("整理记录缺少文件路径，已跳过")
+            if storage_kind == "local":
+                touched.extend(_rollback_local(move, origin, target, move.get("eff_action")))
+            else:
+                manual_rollback_helper.rollback_single_cloud_move(
+                    adapter, mv=move, origin_path=origin, target_path=target,
+                    origin_name=str(move.get("origin_name") or origin.rsplit("/", 1)[-1]).strip(),
+                    target_name=str(move.get("target_name") or target.rsplit("/", 1)[-1]).strip(),
+                    drive_type=drive_type, dir_cache=cache,
+                )
+                touched.extend([target, origin])
+            move["rolled_back"] = True
+            move.pop("rollback_error", None)
+            restored += 1
+        except Exception as exc:
+            move["rollback_error"] = str(exc)[:200]
+            errors.append(f"未还原 {target}，{exc}")
+    return restored, len(errors), errors, touched
+
+
 def rollback_organize_batch(
     db: Session,
     *,
@@ -1108,6 +1175,9 @@ def rollback_organize_batch(
 ) -> dict[str, Any]:
     """一键回滚单次手动整理（云盘 + 本地，支持 partial 失败项续回滚）或旧版批量重整批次。"""
     from app.services import manual_rollback_helper
+    from app.services.backup_restore_parts.generational_state import assert_external_writes_enabled
+
+    assert_external_writes_enabled("手动整理回滚")
 
     row = db.get(OperationLog, int(batch_id))
     if row is None:
@@ -1125,18 +1195,9 @@ def rollback_organize_batch(
     if not (row.module == "organize_records" and row.action == "manual_organize"):
         raise bad_request("VALIDATION_ERROR", f"批次 #{batch_id} 不是可回滚的手动整理记录")
 
-    existing_rb = (
-        db.execute(
-            select(OperationLog).where(
-                OperationLog.module == "organize_records",
-                OperationLog.action == "rollback",
-                OperationLog.target_id == str(batch_id),
-                OperationLog.status == "success",
-            )
-        )
-        .scalars()
-        .first()
-    )
+    existing_rb = db.scalar(select(OperationLog.id).where(
+        OperationLog.module == "organize_records", OperationLog.action == "rollback",
+        OperationLog.target_id == str(batch_id), OperationLog.status == "success"))
     if existing_rb is not None:
         raise bad_request("ALREADY_ROLLED_BACK", f"批次 #{batch_id} 已全部回滚完成，请勿重复操作")
 
@@ -1164,10 +1225,6 @@ def rollback_organize_batch(
         acc_drive_type = str(acc.drive_type or "")
         adapter, _ = resolve_write_adapter(db, resolved_acc_name, prefer_drive_type=acc_drive_type)
 
-    restored, failed = 0, 0
-    errors: list[str] = []
-    touched_paths: list[str] = []
-    rollback_dir_cache: dict[str, str] = {}
     from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
 
     rollback_lock_paths = [
@@ -1175,75 +1232,18 @@ def rollback_organize_batch(
         for p in (_norm_path(mv.get("origin_path") or ""), _norm_path(mv.get("target_path") or "")) if p
     ] or ["/"]
     rollback_write_key = normalize_account_key(resolved_acc_name, is_local=(storage_kind == "local"))
-
     with acquire_account_write(rollback_write_key, paths=rollback_lock_paths, owner=f"manual_organize_rollback:{batch_id}", wait_seconds=60.0):
-        try:
-            for mv in reversed(moves):
-                if not isinstance(mv, dict) or bool(mv.get("rolled_back")):
-                    continue
-                origin_path = _norm_path(mv.get("origin_path") or "")
-                target_path = _norm_path(mv.get("target_path") or "")
-                origin_name = str(mv.get("origin_name") or (origin_path.rsplit("/", 1)[-1] if origin_path else "")).strip()
-                target_name = str(mv.get("target_name") or (target_path.rsplit("/", 1)[-1] if target_path else "")).strip()
-                eff_action = str(mv.get("eff_action") or "move").strip().lower()
-                if not origin_path or not target_path:
-                    continue
-                if storage_kind == "local":
-                    try:
-                        validate_local_organize_path(origin_path, field_name="origin_path")
-                        validate_local_organize_path(target_path, field_name="target_path")
-                        src_now, dst_orig = Path(target_path), Path(origin_path)
-                        if eff_action in ("hardlink", "symlink", "copy"):
-                            if (src_now.is_symlink() or src_now.is_file()) and dst_orig.exists():
-                                src_now.unlink()
-                                touched_paths.append(target_path)
-                            else:
-                                raise FileNotFoundError(f"副本或原文件状态异常，拒绝删除：{src_now}")
-                        else:
-                            if not src_now.exists():
-                                raise FileNotFoundError(f"当前位置文件不存在：{src_now}")
-                            if dst_orig.exists() and str(dst_orig) != str(src_now):
-                                raise FileExistsError(f"原位置已存在同名文件：{dst_orig}")
-                            dst_orig.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.move(str(src_now), str(dst_orig))
-                            touched_paths.extend([target_path, origin_path])
-                        mv["rolled_back"] = True
-                        mv.pop("rollback_error", None)
-                        restored += 1
-                    except Exception as exc:
-                        failed += 1
-                        mv["rollback_error"] = str(exc)[:200]
-                        errors.append(f"本地回滚失败 {target_path} -> {origin_path}: {exc}")
-                else:
-                    try:
-                        manual_rollback_helper.rollback_single_cloud_move(
-                            adapter, mv=mv, origin_path=origin_path, target_path=target_path,
-                            origin_name=origin_name, target_name=target_name, drive_type=acc_drive_type, dir_cache=rollback_dir_cache,
-                        )
-                        mv["rolled_back"] = True
-                        mv.pop("rollback_error", None)
-                        restored += 1
-                        touched_paths.extend([target_path, origin_path])
-                    except Exception as exc:
-                        failed += 1
-                        mv["rollback_error"] = str(exc)[:200]
-                        errors.append(f"云盘回滚失败 {target_path} -> {origin_path}: {exc}")
-        finally:
-            if storage_kind == "cloud" and resolved_acc_id and touched_paths:
-                manual_rollback_helper.post_cloud_rollback_sync(db, account_id=resolved_acc_id, touched_paths=touched_paths)
+        captured = manual_rollback_helper.capture_rollback(db, resolved_acc_id, moves) if storage_kind == "cloud" else None
+        restored, failed, errors, touched_paths = rollback_files_locked(moves, storage_kind, adapter, acc_drive_type)
+        if storage_kind == "cloud" and resolved_acc_id and touched_paths:
+            manual_rollback_helper.post_cloud_rollback_sync(db, account_id=resolved_acc_id, touched_paths=touched_paths, captured=captured)
 
     remaining_count = sum(1 for m in moves if isinstance(m, dict) and not bool(m.get("rolled_back")))
     detail["moves"] = moves
     detail["rolled_back"] = remaining_count == 0
     row.detail_json = json.dumps(detail, ensure_ascii=False)
 
-    operation_logs.write_operation_log(
-        db, module="organize_records", action="rollback",
-        status="success" if remaining_count == 0 else ("partial" if restored > 0 else "failed"),
-        trigger="manual", target_type="manual_organize_batch", target_id=str(batch_id), target_name=f"回滚批次 #{batch_id}",
-        summary=f"手动整理回滚（{storage_kind}）：已还原 {restored} / 失败 {failed}（剩余 {remaining_count}）",
-        detail={"batch_id": int(batch_id), "actor": actor, "storage_kind": storage_kind, "restored": restored, "failed": failed, "remaining_count": remaining_count, "errors": errors[:20]},
-    )
+    write_rollback_log(db, batch_id, actor, storage_kind, moves, restored, errors, remaining_count)
     db.flush()
 
     pending_sync: dict[str, Any] | None = None
@@ -1260,16 +1260,10 @@ def rollback_organize_batch(
             sync_after_storage_mutation(db, **pending_sync)
 
     out: dict[str, Any] = {
-        "ok": failed == 0,
-        "batch_id": int(batch_id),
-        "source_module": "manual_organize",
-        "storage_kind": storage_kind,
-        "restored": restored,
-        "failed": failed,
-        "remaining_count": remaining_count,
+        "ok": failed == 0, "batch_id": int(batch_id), "source_module": "manual_organize", "storage_kind": storage_kind,
+        "restored": restored, "failed": failed, "remaining_count": remaining_count,
         "rollback_partial": bool(remaining_count > 0 and (restored > 0 or remaining_count < len(moves))),
-        "errors": errors,
-        "message": f"回滚完成：已还原 {restored} 个文件" + (f"，失败 {failed} 个（剩余 {remaining_count}）" if failed else ""),
+        "errors": errors, "message": f"已还原 {restored} 个文件" + (f"，{failed} 个未还原。{errors[0]}" if errors else ""),
     }
     if defer_media_sync and pending_sync is not None:
         out["_media_sync_payload"] = pending_sync
@@ -1282,6 +1276,9 @@ def rollback_organize_batch(
 def submit_manual_organize_job(payload: dict[str, Any], *, actor: str = "") -> dict[str, Any]:
     """将大目录手动整理提交给 BackgroundJobManager（云盘 + 本地双端支持，可安全停止与断线续看）。"""
     from app.services import organize_records
+    from app.services.backup_restore_parts.generational_state import assert_external_writes_enabled
+
+    assert_external_writes_enabled("手动整理移动")
 
     storage_kind = str(payload.get("storage_kind") or "cloud").strip().lower()
     acc_tag = str(payload.get("account_id") or payload.get("account_name") or "local")
@@ -1409,6 +1406,7 @@ def _scrape_local_video_file(
     year: int | None,
     overwrite: bool,
     download_images: bool,
+    episode_config: dict | None = None,
 ) -> tuple[bool, str]:
     """对本地非 STRM 真实视频文件直接生成 movie.nfo / tvshow.nfo + <stem>.nfo 与海报。"""
     parsed = identify.parse_media_name(video_path.name, parent_dir=str(video_path.parent))
@@ -1456,6 +1454,11 @@ def _scrape_local_video_file(
     if not configured or not isinstance(details, dict):
         return False, f"TMDB 未配置或未拉取到详情（ID={eff_tmdb_id}）"
 
+    if eff_mt == "tv":
+        episode_groups.finish_read(db)
+        order = episode_groups.resolve_episode_order(db, tmdb_id=eff_tmdb_id, task=episode_config, path=str(video_path))
+        if order.error:
+            return False, order.error
     parent_dir = video_path.parent
     stem = video_path.stem
     proxy_item = SimpleNamespace(
@@ -1469,25 +1472,48 @@ def _scrape_local_video_file(
         origin_name=video_path.name,
     )
     try:
+        if eff_mt == "tv":
+            details = episode_groups.episode_details(proxy_item, details, order=order)
         if eff_mt == "movie":
             nfo_path = parent_dir / "movie.nfo"
             if overwrite or not nfo_path.exists():
-                nfo_path.write_bytes(nfo_service.render_movie_nfo(proxy_item, details))
+                write_world_readable_bytes(nfo_path, nfo_service.render_movie_nfo(proxy_item, details))
             if download_images:
                 nfo_service.download_artwork_for_dir(parent_dir, details, overwrite=overwrite)
         else:
             show_dir = parent_dir.parent if parent_dir.name.lower().startswith("season") else parent_dir
             tvshow_nfo = show_dir / "tvshow.nfo"
             if overwrite or not tvshow_nfo.exists():
-                tvshow_nfo.write_bytes(nfo_service.render_tvshow_nfo(proxy_item, details))
+                write_world_readable_bytes(tvshow_nfo, nfo_service.render_tvshow_nfo(proxy_item, details))
             ep_nfo = parent_dir / f"{stem}.nfo"
             if overwrite or not ep_nfo.exists():
-                ep_nfo.write_bytes(nfo_service.render_episode_nfo(proxy_item, details))
+                write_world_readable_bytes(ep_nfo, nfo_service.render_episode_nfo(proxy_item, details))
             if download_images:
                 nfo_service.download_artwork_for_dir(show_dir, details, overwrite=overwrite)
-    except OSError as exc:
+    except (OSError, episode_groups.EpisodeOrderUnavailable) as exc:
         return False, f"写入本地 NFO 失败：{exc}"
     return True, "scraped"
+
+
+def collect_local_videos(clean_paths):
+    local_videos: list[Path] = []
+    for p_str in clean_paths:
+        validate_local_organize_path(p_str, field_name="paths")
+        p_obj = Path(p_str)
+        if p_obj.is_file() and p_obj.suffix.lower() in VIDEO_EXTS:
+            local_videos.append(p_obj)
+        elif p_obj.is_dir():
+            for cur_root, dirnames, filenames in os.walk(p_obj, followlinks=False):
+                dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+                for fname in sorted(filenames):
+                    fp = Path(cur_root) / fname
+                    if not fp.is_symlink() and fp.suffix.lower() in VIDEO_EXTS:
+                        local_videos.append(fp)
+                        if len(local_videos) >= 200:
+                            break
+                if len(local_videos) >= 200:
+                    break
+    return local_videos
 
 
 def run_manual_scrape(
@@ -1496,7 +1522,7 @@ def run_manual_scrape(
     storage_kind: str = "cloud",
     account_id: int | None = None,
     account_name: str = "",
-    paths: list[str],
+    paths: list[str], episode_orders: dict | None = None,
     is_dirs: list[bool] | None = None,
     media_type: str = "auto",
     tmdb_id: int | None = None,
@@ -1506,7 +1532,7 @@ def run_manual_scrape(
     download_images: bool = True,
 ) -> dict[str, Any]:
     """MP v2 风格一键文件夹/文件手动刮削：支持绑定指定 TMDB ID 或自动识别。"""
-    from app.services import organize_records
+    from app.services.manual_scrape_targets import match_scrape_items, validate_scrape_paths
 
     clean_paths = [_norm_path(p) for p in (paths or []) if str(p or "").strip()]
     if not clean_paths:
@@ -1517,8 +1543,9 @@ def run_manual_scrape(
         eff_mt = "auto"
 
     strm_root = strm_scraper.resolve_strm_root(db)
+    validate_scrape_paths(db, clean_paths, root=strm_root, storage_kind=storage_kind, tmdb_id=tmdb_id,
+                          account_id=account_id, account_name=account_name)
     matched_items: list[StrmScrapeItem] = []
-    seen_item_ids: set[int] = set()
 
     if strm_root.is_dir():
         try:
@@ -1526,57 +1553,7 @@ def run_manual_scrape(
         except Exception as exc:
             logger.warning("run_manual_scrape refresh_index warning: %s", exc)
 
-        strm_root_res = strm_root.resolve()
-        matched_rels: set[str] = set()
-        pseudo_records: list[dict[str, Any]] = []
-
-        for idx, p_str in enumerate(clean_paths):
-            dir_flag = bool(is_dirs[idx]) if (is_dirs and idx < len(is_dirs)) else False
-            if storage_kind == "local":
-                try:
-                    validate_local_organize_path(p_str, field_name="paths")
-                    cand = Path(p_str).resolve()
-                    if cand == strm_root_res or strm_root_res in cand.parents:
-                        rel = "" if cand == strm_root_res else cand.relative_to(strm_root_res).as_posix()
-                        if cand.is_dir():
-                            dir_flag = True
-                            stmt = select(StrmScrapeItem)
-                            if rel:
-                                stmt = stmt.where(
-                                    or_(
-                                        StrmScrapeItem.dir_rel == rel,
-                                        StrmScrapeItem.dir_rel.like(f"{_escape_like(rel)}/%", escape="\\"),
-                                    )
-                                )
-                            for it in db.scalars(stmt.limit(500)).all():
-                                matched_rels.add(it.rel_path)
-                        else:
-                            matched_rels.add(rel)
-                        continue
-                except Exception as exc:
-                    logger.debug("run_manual_scrape local strm probe skipped path=%s err=%s", p_str, exc)
-
-            pseudo_records.append({"target_path": p_str, "origin_path": p_str, "is_dir": dir_flag})
-            if not dir_flag:
-                # 兜底：若用户传了文件夹但未传 is_dirs，也按目录前缀试一次
-                pseudo_records.append({"target_path": p_str, "origin_path": p_str, "is_dir": True})
-
-        if pseudo_records:
-            strm_hits = organize_records.find_matching_strm_files(db, pseudo_records)
-            for hit in strm_hits:
-                try:
-                    matched_rels.add(hit.resolve().relative_to(strm_root_res).as_posix())
-                except ValueError as rel_exc:
-                    logger.debug("run_manual_scrape skip out-of-root hit=%s err=%s", hit, rel_exc)
-                    continue
-
-        if matched_rels:
-            for offset in range(0, len(matched_rels), 200):
-                chunk = list(matched_rels)[offset : offset + 200]
-                for it in db.scalars(select(StrmScrapeItem).where(StrmScrapeItem.rel_path.in_(chunk))).all():
-                    if int(it.id) not in seen_item_ids:
-                        seen_item_ids.add(int(it.id))
-                        matched_items.append(it)
+        matched_items = match_scrape_items(db, clean_paths, root=strm_root, storage_kind=storage_kind, is_dirs=is_dirs)
 
     scraped = 0
     skipped = 0
@@ -1627,28 +1604,12 @@ def run_manual_scrape(
 
     # 本地非 STRM 真实视频目录/文件直刮
     if storage_kind == "local":
-        local_videos: list[Path] = []
-        for p_str in clean_paths:
-            validate_local_organize_path(p_str, field_name="paths")
-            p_obj = Path(p_str)
-            if p_obj.is_file() and p_obj.suffix.lower() in VIDEO_EXTS:
-                local_videos.append(p_obj)
-            elif p_obj.is_dir():
-                for cur_root, dirnames, filenames in os.walk(p_obj, followlinks=False):
-                    dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
-                    for fname in sorted(filenames):
-                        fp = Path(cur_root) / fname
-                        if not fp.is_symlink() and fp.suffix.lower() in VIDEO_EXTS:
-                            local_videos.append(fp)
-                            if len(local_videos) >= 200:
-                                break
-                    if len(local_videos) >= 200:
-                        break
+        local_videos = collect_local_videos(clean_paths)
         if local_videos:
             for vp in local_videos:
                 ok_one, msg_one = _scrape_local_video_file(
                     db,
-                    vp,
+                    vp, episode_config=(episode_orders or {}).get(_norm_path(str(vp))),
                     media_type=eff_mt,
                     tmdb_id=tmdb_id,
                     title=title,

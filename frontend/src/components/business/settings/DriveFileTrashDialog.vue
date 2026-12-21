@@ -73,7 +73,8 @@ const softDeleteEnabled = ref<boolean>(false)
 // Dry-run confirmation state
 const previewingTrash = ref(false)
 const executingTrash = ref(false)
-const trashPreview = ref<DriveTrashResult | null>(null)
+type TrashPreview = DriveTrashResult & { will_permanent?: boolean }
+const trashPreview = ref<TrashPreview | null>(null)
 const confirmChecked = ref(false)
 const forcePermanent = ref(false)
 
@@ -97,6 +98,7 @@ const selectedList = computed(() => files.value.filter((f) => selectedFids.value
 
 // R2-151: 当前即将执行的删除是否为不可恢复的彻底删除
 const effectivePermanent = computed(() => {
+  if (typeof trashPreview.value?.will_permanent === 'boolean') return trashPreview.value.will_permanent
   const sem = trashPreview.value?.delete_semantics || deleteSemantics.value
   const willSoft = trashPreview.value ? Boolean(trashPreview.value.will_soft_delete) && !forcePermanent.value : softDeleteEnabled.value && !forcePermanent.value
   if (willSoft) return false
@@ -202,18 +204,26 @@ function toggleSelect(fid: string) {
   selectedFids.value = next
 }
 
-async function requestTrashPreview(targetFids: string[]) {
-  if (!props.accountId || !targetFids.length) return
+async function requestTrashPreview(targetFids: string[], skipSoftDelete = false) {
+  const accountId = props.accountId
+  if (!accountId || !targetFids.length || previewingTrash.value || executingTrash.value) return
   previewingTrash.value = true
   confirmChecked.value = false
-  forcePermanent.value = false
+  trashPreview.value = null
+  forcePermanent.value = skipSoftDelete
   try {
-    const res = await trashDriveAccountFiles(props.accountId, {
+    const res: TrashPreview = await trashDriveAccountFiles(accountId, {
       fids: targetFids,
       dry_run: true,
       confirm: false,
-      permanent: false,
+      permanent: effectivePermanent.value,
     })
+    if (!props.open || props.accountId !== accountId) return
+    const permanent = res.will_permanent ?? (res.delete_semantics !== 'recycle' && !res.will_soft_delete)
+    if (permanent && !res.preview_token) {
+      toast.error('无法核对彻底删除目标，请刷新目录后重试')
+      return
+    }
     trashPreview.value = res
     if (res.delete_semantics) deleteSemantics.value = res.delete_semantics
     if (typeof res.soft_delete_available === 'boolean') softDeleteEnabled.value = res.soft_delete_available
@@ -225,7 +235,8 @@ async function requestTrashPreview(targetFids: string[]) {
 }
 
 async function executeConfirmedTrash() {
-  if (!props.accountId || !trashPreview.value || !confirmChecked.value) return
+  if (!props.accountId || !trashPreview.value || !confirmChecked.value || executingTrash.value) return
+  if (trashPreview.value.account_id !== props.accountId || (effectivePermanent.value && !trashPreview.value.preview_token)) return
   const fids = (trashPreview.value.targets || []).map((t) => t.fid).filter(Boolean)
   if (!fids.length) return
   executingTrash.value = true
@@ -234,7 +245,8 @@ async function executeConfirmedTrash() {
       fids,
       dry_run: false,
       confirm: true,
-      permanent: forcePermanent.value,
+      permanent: effectivePermanent.value,
+      ...(trashPreview.value.preview_token ? { preview_token: trashPreview.value.preview_token } : {}),
     })
     toast.success(res.message || `已处理 ${res.trashed_count ?? fids.length} 项`)
     trashPreview.value = null
@@ -364,10 +376,10 @@ watch(activeTab, (tab) => {
   }
 })
 
-watch(forcePermanent, () => {
-  // 切换为彻底删除时强制重置勾选，要求用户再次显式确认（R2-151）
-  confirmChecked.value = false
-})
+function changeDeleteMode(event: Event) {
+  if (!trashPreview.value) return
+  void requestTrashPreview(trashPreview.value.targets.map((t) => t.fid), (event.target as HTMLInputElement).checked)
+}
 </script>
 
 <template>
@@ -375,7 +387,7 @@ watch(forcePermanent, () => {
       :open="Boolean(open)"
       hide-header
       width="max-w-3xl"
-      z-class="z-[100]"
+      z-class="z-[90]"
       content-class="h-[82dvh]"
       @close="emit('close')"
     >
@@ -517,7 +529,7 @@ watch(forcePermanent, () => {
             <!-- 软删除账号支持切换为强制彻底删除（默认关闭） -->
             <div v-if="trashPreview.soft_delete_available" class="flex items-center gap-2 text-[11px] text-[hsl(var(--muted-foreground))]">
               <label class="inline-flex items-center gap-1.5 cursor-pointer">
-                <input v-model="forcePermanent" type="checkbox" class="h-3.5 w-3.5 rounded accent-rose-600" />
+                <input :checked="forcePermanent" :disabled="executingTrash" type="checkbox" class="h-3.5 w-3.5 rounded accent-rose-600" @change="changeDeleteMode" />
                 <span>跳过软删隔离区，直接彻底删除（不可恢复）</span>
               </label>
             </div>

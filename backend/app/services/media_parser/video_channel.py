@@ -8,8 +8,16 @@ import re
 
 from app.services.media_parser._dirty_dict import (
     DIRTY_CJK_NOISE_TOKENS,
+    RE_INNER_BRACKET,
+    RE_PACK_COUNT,
+    RE_POST_SE_YEAR,
+    RE_QUALITY_CHAIN,
+    RE_SOCIAL_PREFIX,
     has_substantive_outside_title,
     is_dirty_bracket_group,
+    is_release_tag,
+    strip_bracket_promos,
+    strip_community_filename_tags,
 )
 from app.services.media_parser._edition_and_disc import (
     extract_explicit_edition,
@@ -19,8 +27,10 @@ from app.services.media_parser._edition_and_disc import (
 from app.services.media_parser._tech_tags import extract_arc_key, extract_tech_profile
 from app.services.media_parser._video_markers import (
     RE_DATE_PREFIX,
+    RE_NUMERIC_TITLE,
     RE_SE,
     RE_TITLE_SEASON_DOT_EP,
+    RE_VARIETY_EXTRA,
     RE_VARIETY_PERIOD_DATE,
     RE_VERSION_DECIMAL,
     collect_episode_markers,
@@ -31,6 +41,7 @@ from app.services.media_parser.normalizers import (
     extract_roman_or_english_season,
     normalize_title_key,
     rescue_obfuscated_bracket_title,
+    strip_collection_dir_suffix,
     strip_leading_platform_prefix,
     unescape_media_name,
 )
@@ -98,13 +109,15 @@ _RE_TOKEN_SPLIT_KEEP_HYPHEN = re.compile(
 _RE_PART_TAG = re.compile(
     r"[（(\[【]\s*(上|中|下)[集期]?\s*[）)\]】]"
     r"|(?<![\u4e00-\u9fff])(上|中|下)[集期](?![\u4e00-\u9fff])"
-    r"|(?<=[0-9期集日片版更])[\s._\-]*(上|中|下)(?![\u4e00-\u9fff])"
+    r"|(?:(?<=[0-9期集日片版更])|(?<=[0-9一二两三四五六七八九十百零〇][案回]))[\s._\-]*(上|中|下)(?![\u4e00-\u9fff])"
     r"|(?<=^)(上|中|下)(?=[\s._\-0-9（(\[【])"
     r"|(?<=[\s._\-])(上|中|下)(?=$|[\s._\-0-9（(\[【])"
 )
 _RE_DISC_PART = re.compile(r"(?<![A-Za-z0-9])((?:cd|disc|disk|part)\s*[0-9]{1,2})(?![A-Za-z0-9])", re.I)
-_RE_PACK_KEYWORD = re.compile(r"COMPLETE|SEASON\s*\d+\s*COMPLETE|全集|全\s*\d+\s*集|完结|整季|合集", re.I)
-_RE_BRACKET_SEGMENT = re.compile(r"\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）")
+_RE_PACK_KEYWORD = re.compile(r"COMPLETE|SEASON\s*\d+\s*COMPLETE|全集|全\s*\d+\s*集|\d\s*集\s*全|完结|整季|合集", re.I)
+_RE_MICRO_DRAMA = re.compile(r"(?:^|[.\s_-])(?:竖屏|横屏)?微短剧(?=$|[.\s_-])")
+_DECORATION = r"[\U0001f1e6-\U0001f1ff\U0001f300-\U0001faff\u2600-\u27bf\ufe0f\u200d]"
+_RE_EDGE_EMOJI = re.compile(rf"^{_DECORATION}+|{_DECORATION}+$")
 _RE_RELEASE_GROUP_SUFFIX = re.compile(
     r"(?<=[.\s_])(?:x264|x265|h\.?264|h\.?265|hevc|avc|av1|xvid|divx|bluray|blu-ray|bdrip|brrip|"
     r"web-?dl|webrip|hdtv|dvdrip|hdrip|remux|2160p|1080p|720p|480p|aac|ac3|eac3|dts(?:-hd)?|"
@@ -115,12 +128,18 @@ _RE_CHANNEL_AT_TAIL = re.compile(r"[\s._\-]*@(?:115|quark|夸克|ali|阿里|123p
 _RE_S_SPACE_DASH_EP = re.compile(r"(?<![A-Za-z0-9])([Ss]\d{1,2})\s+-\s+(\d{1,4})(?!\d)")
 _RE_KANA_VIDEO = re.compile(r"[\u3040-\u30ff]")
 _RE_YEAR_4 = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
+_RE_LEADING_CJK_YEAR = re.compile(r"^\s*(19[5-9]\d|20[0-3]\d)(?=[\u4e00-\u9fff]{2})")
 _RE_MOVIE_QUALITY_HINT = re.compile(
     r"(?<![A-Za-z0-9])(?:bluray|blu-?ray|bdrip|brrip|remux|web-?dl|webrip|hdtv|dvdrip|hdrip|uhd|imax|"
     r"2160p|1080p|720p|4k|x265|x264|h\.?265|h\.?264|hevc|av1|hdr10\+?|dovi|atmos)(?![A-Za-z0-9])",
     re.I,
 )
 
+# 区分片名 Sample Movie 与末尾、括号内或技术标签前的独立样片标记。
+_RE_SAMPLE = re.compile(
+    r"(?:^|[\s._\-\[\(（【/])sample(?=$|[\]\)）】/]|[\s._\-]++" + _RE_MOVIE_QUALITY_HINT.pattern + r")",
+    re.I,
+)
 _STRONG_STOP_TECH_TOKENS = frozenset(
     {
         "4k", "8k", "uhd", "hdr", "hdr10", "hdr10+", "dovi", "dolby", "sdr", "hlg",
@@ -184,6 +203,11 @@ class _PreScanState:
     leading_bracket_year: int | None = None
 
 
+def starts_with_extra_marker(title: str) -> bool:
+    """无作品名前缀的花絮描述可从目录继承作品名。"""
+    return bool(_RE_EXTRA_CN.match(title) or _RE_EXTRA_EN_HARD.match(title) or _RE_SAMPLE.fullmatch(title))
+
+
 def _strip_brackets(text: str) -> str:
     src = str(text or "")
 
@@ -193,16 +217,15 @@ def _strip_brackets(text: str) -> str:
         low = inner.lower()
         if not inner:
             return " "
-        if match.start() == 0 and seg[0] in ("[", "【"):
-            after = src[match.end() :].strip()
+        if match.start() == 0 and seg[0] in ("[", "【") and len(inner) <= 28:
             if (
-                after
-                and len(inner) <= 28
-                and not re.fullmatch(r"(?:19|20)\d{2}", inner)
+                not re.fullmatch(r"(?:19|20)\d{2}", inner)
                 and has_substantive_outside_title(src, match.start(), match.end())
             ):
                 return " "
-        if any(kw in low for kw in _GROUP_KEYWORDS) and has_substantive_outside_title(src, match.start(), match.end()):
+        if (is_release_tag(inner) or any(kw in low for kw in _GROUP_KEYWORDS)) and has_substantive_outside_title(
+            src, match.start(), match.end()
+        ):
             return " "
         if is_dirty_bracket_group(inner, src=src, span_start=match.start(), span_end=match.end()):
             return " "
@@ -217,16 +240,21 @@ def _strip_brackets(text: str) -> str:
             return " "
         return f" {inner} "
 
-    return _RE_BRACKET_SEGMENT.sub(_repl, src)
+    for _ in range(6):
+        src, count = RE_INNER_BRACKET.subn(_repl, src)
+        if not count:
+            break
+    return src
 
 
 def _extract_title_single_pass(
     head: str,
     *,
     has_episode_marker: bool,
-    has_parent_year: int | None,
+    year_hint: int | None,
 ) -> tuple[str, str, int | None]:
     """MPv2 MetaVideo 单遍顺序 Token 状态机 + 红队 P1-5 双停机硬守卫。"""
+    head = RE_PACK_COUNT.sub(" ", head)
     leading_bracket_year: int | None = None
     m_lead_yr = _RE_LEADING_BRACKET_YEAR.match(head)
     if m_lead_yr:
@@ -235,9 +263,10 @@ def _extract_title_single_pass(
             leading_bracket_year = int(m_lead_yr.group(1))
             head = rest_head
 
-    # 同时保护三段小数版号（2.5.1 / 3.0+1.01）与电影版号（EVA 1.11 (2007)）
+    # 连字符数字片名与小数版号均须整体保留，避免分词拆开。
     ver_matches = sorted(
-        list(RE_VERSION_DECIMAL.finditer(head)) + list(_RE_TITLE_EDITION_DECIMAL.finditer(head)),
+        list(RE_NUMERIC_TITLE.finditer(head)) + list(RE_VERSION_DECIMAL.finditer(head))
+        + list(_RE_TITLE_EDITION_DECIMAL.finditer(head)),
         key=lambda m: (m.start(), -(m.end() - m.start())),
     )
     protected_tokens: list[str] = []
@@ -266,7 +295,7 @@ def _extract_title_single_pass(
     detected_year: int | None = None
 
     for i, raw_tok in enumerate(protected_tokens):
-        piece = raw_tok.strip(" -_·．,，、[]【】()（）!！?？'\"")
+        piece = _RE_EDGE_EMOJI.sub("", raw_tok).strip(" -_·．,，、[]【】()（）!！?？'\"")
         if not piece:
             continue
         low = piece.lower()
@@ -281,12 +310,12 @@ def _extract_title_single_pass(
             yr_val = int(piece)
             has_later_year = any(pos > i for pos in year_positions)
             is_last_of_multi_years = len(year_positions) >= 2 and i == year_positions[-1]
-            differs_from_parent = (
-                has_parent_year is not None
-                and has_parent_year != yr_val
+            differs_from_hint = (
+                year_hint is not None
+                and year_hint != yr_val
                 and not is_last_of_multi_years
             )
-            if has_later_year or differs_from_parent:
+            if has_later_year or differs_from_hint:
                 title_tokens.append(piece)
                 seen_title_token = True
                 continue
@@ -318,7 +347,15 @@ def _extract_title_single_pass(
             title_tokens.append(piece)  # `HDR.2022.S01E01` / `4K.2023.1080p` 首词即片名，不退化为年份
             seen_title_token = True
             continue
-        if low in _STRONG_STOP_TECH_TOKENS or _TECH_TOKEN_RE.match(low) or low in _CJK_NOISE_TOKENS:
+        # 仅剩年份、技术词或季集号时，不能再把预扫描保留的片名当成引流词。
+        if i == 0 and piece in ("免费分享", "防失联") and not has_substantive_outside_title(head, 0, len(raw_tok)):
+            title_tokens.append(piece)
+            seen_title_token = True
+            continue
+        if (
+            low in _STRONG_STOP_TECH_TOKENS or _TECH_TOKEN_RE.match(low)
+            or low in _CJK_NOISE_TOKENS or RE_QUALITY_CHAIN.fullmatch(low)
+        ):
             if seen_title_token:
                 stop_name_flag = True
             continue
@@ -368,6 +405,8 @@ def _extract_title_single_pass(
             kana_parts = [p for p in slash_parts if _RE_KANA_VIDEO.search(p)]
             if cn_only and kana_parts:
                 return cn_only[0], kana_parts[0], final_year
+            if len(cn_only) == 2:
+                return cn_only[0], cn_only[1], final_year
     cjk_toks = [t for t in title_tokens if _CJK_RE.search(t) or RE_VERSION_DECIMAL.fullmatch(t)]
     latin_toks = [t for t in title_tokens if not _CJK_RE.search(t) and not RE_VERSION_DECIMAL.fullmatch(t)]
     if any(_CJK_RE.search(t) for t in title_tokens):
@@ -377,7 +416,15 @@ def _extract_title_single_pass(
 
 def _prescan_variants_and_specials(base_clean: str, *, parent_dir: str) -> _PreScanState:
     """预处理防和谐/特别篇/英文衍生词/中文分版词/前置 `庆余年2.01` 季.集模式（含 B-4 正片位置硬守卫）。"""
-    work = strip_leading_platform_prefix(base_clean)
+    work = _RE_EDGE_EMOJI.sub("", base_clean).lstrip(" ._-")
+    # 先识别带 @ 的水印，避免防和谐清洗把账号拼入片名。
+    work = strip_bracket_promos(work)
+    work = strip_community_filename_tags(work)
+    contact = RE_SOCIAL_PREFIX.match(work)
+    if contact and has_substantive_outside_title(work, *contact.span()):
+        work = work[contact.end():].lstrip(" ._-")
+    work = strip_leading_platform_prefix(work)
+    work = work.replace(".剧版.", ".")
     work = strip_crc32_brackets(work)
     work, explicit_edition = extract_explicit_edition(work)
     work = rescue_obfuscated_bracket_title(work)
@@ -392,6 +439,7 @@ def _prescan_variants_and_specials(base_clean: str, *, parent_dir: str) -> _PreS
         and re.match(r"^\s*先导片?[\s._\-]+(?!4k|8k|2160p|1080p|720p|hdr|dv|uhd|web|hd|bd|h26[45]|hevc)[\u4e00-\u9fffA-Za-z]", base_clean, re.I)
     )
     hit_cn_extra = bool(_RE_EXTRA_CN.search(base_clean))
+    hit_sample = bool(_RE_SAMPLE.search(base_clean))
     hit_en_extra = (
         not has_positive_se
         and bool(
@@ -402,7 +450,7 @@ def _prescan_variants_and_specials(base_clean: str, *, parent_dir: str) -> _PreS
     )
     st = _PreScanState(
         work=work,
-        is_extra=bool((hit_cn_extra or hit_en_extra or is_prefixed_pilot) and not has_special_kw),
+        is_extra=bool((hit_cn_extra or hit_en_extra or hit_sample or is_prefixed_pilot) and not has_special_kw),
     )
 
     m_hse = _RE_HALF_SE_EP.search(st.work)
@@ -437,7 +485,10 @@ def _prescan_variants_and_specials(base_clean: str, *, parent_dir: str) -> _PreS
         if etag in st.work:
             st.edit_version = etag
             break
-    for vtag in _VERSION_TAGS:
+    extra = RE_VARIETY_EXTRA.search(st.work)
+    for vtag in ((extra[0],) if extra else _VERSION_TAGS):
+        if vtag == "陪看" and not extra:
+            continue
         if vtag in st.work:
             if vtag in _EDIT_VERSION_TAGS and RE_SE.search(st.work):
                 st.edit_version = vtag
@@ -483,6 +534,26 @@ def _prescan_variants_and_specials(base_clean: str, *, parent_dir: str) -> _PreS
     return st
 
 
+def _fallback_year(work: str, clean_title: str, has_ep_marker: bool, parent_year_hint: int | None) -> int | None:
+    """保留标题里的数字，明确发行年优先于紧贴中文片名的前缀年份。"""
+    year_src = RE_VARIETY_PERIOD_DATE.sub(" ", work)
+    year = None
+    for cand in _RE_YEAR_4.finditer(year_src):
+        yv = int(cand.group(1))
+        if cand.start() > 0 and _CJK_RE.match(year_src[cand.start() - 1]):
+            continue
+        if cand.group(1) in clean_title and (
+            has_ep_marker
+            or (parent_year_hint is not None and parent_year_hint != yv)
+            or year_src.count(cand.group(1)) == 1
+        ):
+            continue
+        year = yv
+    if year is None and parent_year_hint is None and (leading := _RE_LEADING_CJK_YEAR.match(work)):
+        year = int(leading[1])
+    return year
+
+
 def parse_video_name(
     file_name: str,
     *,
@@ -503,7 +574,8 @@ def parse_video_name(
     tech = extract_tech_profile(base_clean)
 
     st = _prescan_variants_and_specials(base_clean, parent_dir=parent_dir)
-    is_var_path = any(seg.strip() == "综艺" for seg in str(parent_dir or "").replace("\\", "/").split("/"))
+    parent_parts = {seg.strip().lower() for seg in str(parent_dir or "").replace("\\", "/").split("/") if seg}
+    is_var_path = "综艺" in parent_parts
     work_before_date = st.work
     work, date_period, full_date_span, has_space_mmdd = extract_dates_and_strip(
         st.work, has_version_or_part=bool(st.part or st.variety_tag), is_variety_path=is_var_path
@@ -511,7 +583,7 @@ def parse_video_name(
     markers, ep_end, is_variety, period_no, variety_date_ov, explicit_long_ep = collect_episode_markers(
         work,
         date_period=date_period,
-        has_parent_context=bool(parent_dir),
+        has_parent_context=bool(parent_parts) and parent_parts.isdisjoint(("电影", "影片", "movies", "movie")),
         is_extra=st.is_extra,
         is_special=st.is_special,
         version_tag=st.variety_tag,
@@ -563,24 +635,15 @@ def parse_video_name(
         if rom_s is not None:
             st.season, st.has_explicit_season, head = rom_s, True, head_no_rom
 
+    # 季集号后紧跟的发行年优先，前面的年份可属于片名（Reply.1988.S01E20.2015）。
+    post_se = RE_POST_SE_YEAR.match(work, se_marker[1]) if se_marker else None
+    release_year = int(post_se[1]) if post_se else None
     clean_title, alt_title, year = _extract_title_single_pass(
-        head, has_episode_marker=has_ep_marker, has_parent_year=parent_year_hint
+        head, has_episode_marker=has_ep_marker, year_hint=release_year or parent_year_hint
     )
-    if year is None and st.leading_bracket_year is not None:
-        year = st.leading_bracket_year
+    year = release_year or year or st.leading_bracket_year
     if year is None:
-        year_src = RE_VARIETY_PERIOD_DATE.sub(" ", work)
-        for cand in _RE_YEAR_4.finditer(year_src):
-            yv = int(cand.group(1))
-            if cand.start() > 0 and _CJK_RE.match(year_src[cand.start() - 1]):
-                continue
-            if cand.group(1) in clean_title and (
-                has_ep_marker
-                or (parent_year_hint is not None and parent_year_hint != yv)
-                or year_src.count(cand.group(1)) == 1
-            ):
-                continue
-            year = yv
+        year = _fallback_year(head if se_marker else work, clean_title, has_ep_marker, parent_year_hint)
 
     if embedded is not None and not st.is_extra:
         if embedded.season is not None and st.season is None:
@@ -597,7 +660,7 @@ def parse_video_name(
         st.season, st.ep_start, ep_end, st.has_explicit_episode = None, None, None, False
     elif embedded is not None and embedded.media_type in ("tv", "movie"):
         media_type = embedded.media_type
-    elif st.is_special or st.ep_start is not None or is_pack or is_variety:
+    elif st.is_special or st.ep_start is not None or is_pack or is_variety or _RE_MICRO_DRAMA.search(work):
         media_type = "tv"
     elif date_period is not None and is_date_var:
         is_variety, media_type = True, "tv"
@@ -620,6 +683,14 @@ def parse_video_name(
         else ""
     )
 
+    arc_key = extract_arc_key(base_clean)
+    cleaned_name = f"{clean_title} {alt_title}".strip() if clean_title and alt_title else clean_title or alt_title
+    # 篇章保留在主标题中。仅当上级目录确认了作品名，才补作别名供剧集检索。
+    if arc_key and not alt_title and st.ep_start is not None and clean_title.endswith(" " + arc_key):
+        series = clean_title.removesuffix(arc_key).strip()
+        parent = str(parent_dir or "").replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        if len(series) >= 2 and normalize_title_key(strip_collection_dir_suffix(parent)) == normalize_title_key(series):
+            alt_title = series
     return ParsedMedia(
         raw_name=raw,
         clean_title=clean_title,
@@ -657,8 +728,8 @@ def parse_video_name(
         has_explicit_episode=st.has_explicit_episode,
         has_explicit_season=st.has_explicit_season,
         channel="video",
-        arc_key=extract_arc_key(base_clean),
-        cleaned_name=f"{clean_title} {alt_title}".strip() if (clean_title and alt_title) else (clean_title or alt_title),
+        arc_key=arc_key,
+        cleaned_name=cleaned_name,
         reason=reason,
     )
 

@@ -86,6 +86,7 @@ declare global {
   const useHomeDashboardData: typeof import('./composables/useHomeDashboardData')['useHomeDashboardData']
   const useHomeLayout: typeof import('./composables/useHomeLayout')['useHomeLayout']
   const useId: typeof import('vue')['useId']
+  const useLicensePolicy: typeof import('./composables/useLicensePolicy')['useLicensePolicy']
   const useLink: typeof import('vue-router')['useLink']
   const useLongJob: typeof import('./composables/useLongJob')['useLongJob']
   const useModel: typeof import('vue')['useModel']
@@ -217,6 +218,7 @@ declare module 'vue' {
     readonly useHomeDashboardData: UnwrapRef<typeof import('./composables/useHomeDashboardData')['useHomeDashboardData']>
     readonly useHomeLayout: UnwrapRef<typeof import('./composables/useHomeLayout')['useHomeLayout']>
     readonly useId: UnwrapRef<typeof import('vue')['useId']>
+    readonly useLicensePolicy: UnwrapRef<typeof import('./composables/useLicensePolicy')['useLicensePolicy']>
     readonly useLink: UnwrapRef<typeof import('vue-router')['useLink']>
     readonly useLongJob: UnwrapRef<typeof import('./composables/useLongJob')['useLongJob']>
     readonly useModel: UnwrapRef<typeof import('vue')['useModel']>

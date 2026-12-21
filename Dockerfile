@@ -47,6 +47,8 @@ RUN rm -rf \
     /app/backend/app/services/edge_gateway.py \
     /app/backend/app/services/edge_gateway \
     /app/backend/app/services/edge_gateway_handlers.py \
+    /app/license-server \
+    /app/backend/app/services/pro_engine \
     /app/backend/app/services/playback_replica \
     /app/backend/app/services/uds_control_service.py \
     /app/backend/app/api/routes/dl2.py \
@@ -78,7 +80,7 @@ RUN cp /etc/apk/repositories /etc/apk/repositories.orig && (( \
     && chmod 700 /app/backend/data /app/backend/data/backups
 
 ARG BUILD_SHA=local
-ARG BUILD_TAG=v3.2.6
+ARG BUILD_TAG=v3.5.0
 LABEL org.opencontainers.image.title="cloudautostrm-oss" \
       org.opencontainers.image.description="cloudautostrm 开源控制面外壳（不含专有核心数据面）" \
       org.opencontainers.image.revision="$BUILD_SHA" \
@@ -90,7 +92,7 @@ COPY --from=backend-builder /usr/local /usr/local
 COPY --from=backend-builder /app/backend /app/backend
 COPY --from=frontend-builder /fe/dist /usr/share/nginx/html
 
-COPY default.oss /etc/nginx/http.d/default.conf
+COPY default /etc/nginx/http.d/default.conf
 COPY migrate-to-mysql.sh /app/migrate-to-mysql.sh
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 RUN chmod 755 /app/migrate-to-mysql.sh /app/docker-entrypoint.sh
@@ -110,9 +112,12 @@ RUN printf '%s\n' \
     'pidfile=/run/cloudautostrm/supervisord.pid' \
     '' \
     '[program:uvicorn]' \
+    'priority=10' \
+    'stopsignal=TERM' \
+    'stopwaitsecs=60' \
     'directory=/app/backend' \
     'environment=APP_ROLE="all",DUAL_PROCESS_PLAYBACK="0"' \
-    'command=python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --timeout-keep-alive 75 --backlog 2048' \
+    'command=python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --timeout-keep-alive 75 --backlog 2048 --timeout-graceful-shutdown 15' \
     'autostart=true' \
     'autorestart=true' \
     'stdout_logfile=/dev/fd/1' \
@@ -121,6 +126,9 @@ RUN printf '%s\n' \
     'stderr_logfile_maxbytes=0' \
     '' \
     '[program:nginx]' \
+    'priority=20' \
+    'stopsignal=QUIT' \
+    'stopwaitsecs=12' \
     'command=/usr/sbin/nginx -g "daemon off;"' \
     'autostart=true' \
     'autorestart=true' \
@@ -143,6 +151,6 @@ ENV TZ="Asia/Shanghai" \
     DUAL_PROCESS_PLAYBACK="0"
 
 EXPOSE 5115
-HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
+HEALTHCHECK --interval=60s --timeout=5s --start-period=25s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5115/api/health', timeout=4)" || exit 1
 CMD ["/app/docker-entrypoint.sh"]

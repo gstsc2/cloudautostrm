@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import logging
@@ -82,6 +83,7 @@ from app.services.library_repair.rollback import (
     list_repair_runs,
     rollback_library_repair,
 )
+from app.services.monitor_organize.execution_boundary import provider_file_identity
 
 logger = logging.getLogger(__name__)
 
@@ -760,39 +762,27 @@ def _preview_library_repair_impl(
     returned_items = flat_items[: max(200, capped_max)]
     # v2.41.4: 预览落库仅持久化「需要处理/待确认/冲突」的非 same 项，避免 190+ 条无变更 same 项撑爆 detail_json
     persisted_items = [it for it in returned_items if str(it.get("action") or "") != "same"]
+    from app.services.rules_bundle_tuf import stamp_preview_rules_generation
+
+    detail_obj = {
+        "root": root_norm, "scope": scope_clean, "scan_root": scan_root, "account_id": account_id_val,
+        "account_name": account_name_val, "include_variety": bool(include_variety), "skipped_variety": skipped_variety,
+        "do_rename": bool(do_rename), "do_move": bool(do_move), "target_dir": target_dir_norm,
+        "do_scrape": bool(do_scrape), "scrape_overwrite": bool(scrape_overwrite), "summary": summary,
+        "item_total": len(flat_items), "items": persisted_items,
+    }
+    rules_gen = stamp_preview_rules_generation(detail_obj)
     plan_log = operation_logs.write_operation_log(
-        db,
-        module="library_repair",
-        action="preview",
-        status="success",
-        trigger="manual",
-        target_type="library",
-        target_id=str(account_id_val),
-        target_name=scan_root,
+        db, module="library_repair", action="preview", status="success", trigger="manual",
+        target_type="library", target_id=str(account_id_val), target_name=scan_root,
         summary=f"库内重整预览：{scan_root} 共 {len(flat_items)} 文件（移动 {summary['move'] + summary['merge']} / 改名 {summary['rename_only']} / 仅刮削 {summary['scrape_only']} / 冲突 {summary['conflict']} / 待确认 {summary['needs_confirm']}）",
-        detail={
-            "root": root_norm,
-            "scope": scope_clean,
-            "scan_root": scan_root,
-            "account_id": account_id_val,
-            "account_name": account_name_val,
-            "include_variety": bool(include_variety),
-            "skipped_variety": skipped_variety,
-            "do_rename": bool(do_rename),
-            "do_move": bool(do_move),
-            "target_dir": target_dir_norm,
-            "do_scrape": bool(do_scrape),
-            "scrape_overwrite": bool(scrape_overwrite),
-            "summary": summary,
-            "item_total": len(flat_items),
-            "items": persisted_items,
-        },
+        detail=detail_obj,
     )
     db.flush()
     plan_id_val = int(plan_log) if isinstance(plan_log, int) else (int(plan_log.id) if getattr(plan_log, "id", None) is not None else 0)
     return {
-        "ok": True,
-        "plan_id": plan_id_val,
+        "ok": True, "plan_id": plan_id_val, "rules_generation": rules_gen["rules_generation"],
+        "rules_version": rules_gen["rules_version"], "rules_fingerprint": rules_gen["rules_fingerprint"],
         "root": root_norm,
         "scope": scope_clean,
         "account_id": account_id_val,
@@ -842,6 +832,106 @@ def _validate_apply_items_within_root(
                 )
 
 
+class _ReceiptError(RuntimeError):
+    """Stop further writes if durable logging fails."""
+
+
+def _commit_receipt(db, batch, detail):
+    try:
+        operation_logs.store_repair_detail(batch, detail)
+        db.add(batch)
+        db.commit()
+    except Exception as exc:
+        raise _ReceiptError("无法保存网盘操作记录，已停止后续整理，请核对文件") from exc
+
+
+def _apply_with_receipt(db, batch, detail, adapter, target_dir_fid, src_fid, src_path, dst_path, act, cancel_event,
+                        *, companion_of=None):
+    src_dir, old_name = posixpath.split(src_path)
+    dst_dir, new_name = posixpath.split(dst_path)
+    current = src_fid
+    identity = provider_file_identity(adapter, src_path, src_fid)
+    record = dict(src_fid=src_fid, src_path=src_path, old_name=old_name, new_name=new_name,
+                  action=act, status="applied", object_identity=identity)
+    if companion_of:
+        record["companion_of"] = companion_of
+    if new_name != old_name:
+        parent = applier.resolve_fid_with_fallback(adapter, src_dir)
+        if not parent or any(applier._entry_name(e) == new_name for e in applier._list_entries(adapter, parent, strict=True)):
+            raise RuntimeError("原目录中重命名路径已占用或无法确认")
+        reply = _call_drive_write_with_backoff(adapter.rename, current, new_name, cancel_event=cancel_event)
+        if not isinstance(reply, dict) or not applier.accepted_code(reply.get("code")):
+            raise RuntimeError("网盘未确认重命名")
+        current = applier._derive_renamed_fid(current, new_name, reply.get("data"))
+        record.update(dst_fid=current, dst_path=posixpath.join(src_dir, new_name), verification="renamed")
+        detail["records"].append(record)
+        _commit_receipt(db, batch, detail)
+        if provider_file_identity(adapter, record["dst_path"], current, parent_fid=parent) != identity:
+            raise RuntimeError("重命名后文件身份已变化")
+    if dst_dir == src_dir:
+        return
+    reply = _call_drive_write_with_backoff(adapter.move_files, [current], target_dir_fid, cancel_event=cancel_event)
+    if not isinstance(reply, dict) or not applier.accepted_code(reply.get("code")):
+        raise RuntimeError("网盘未确认移动")
+    if new_name == old_name:
+        detail["records"].append(record)
+    record.update(dst_path=dst_path, dst_fid=applier.derive_moved_fid(current, dst_path, reply), verification="pending")
+    _commit_receipt(db, batch, detail)
+    try:
+        moved_fid, verified, error = applier.verify_moved_file(adapter, target_dir_fid, current, dst_path, reply)
+        if not verified or moved_fid != record["dst_fid"]:
+            raise RuntimeError(error or "移动后的文件编号不一致")
+        if provider_file_identity(adapter, dst_path, moved_fid, parent_fid=target_dir_fid) != identity:
+            raise RuntimeError("移动后文件身份已变化")
+    except Exception:
+        record["verification"] = "failed"
+        _commit_receipt(db, batch, detail)
+        raise
+    record["verification"] = "verified"
+    _commit_receipt(db, batch, detail)
+
+
+def _apply_companions(
+    db,
+    batch,
+    detail,
+    adapter,
+    src_path,
+    dst_path,
+    target_dir_fid,
+    cancel_event,
+    consumed_companions: set[str] | None = None,
+):
+    """Each companion needs its own durable receipt, including a rename followed by a failed move."""
+    src_dir, video = posixpath.split(src_path)
+    dst_dir, target = posixpath.split(dst_path)
+    parent = applier.resolve_fid_with_fallback(adapter, src_dir)
+    if not parent:
+        raise RuntimeError("无法核实伴随文件目录")
+    for entry in applier._list_entries(adapter, parent, strict=True):
+        name = applier._entry_name(entry)
+        if applier._entry_is_dir(entry) or "/" in name or "\\" in name:
+            continue
+        comp_src = posixpath.join(src_dir, name)
+        if consumed_companions is not None and comp_src in consumed_companions:
+            continue
+        new_name = applier.match_sidecar_target_name(video, target, name, exts=(*applier.DEFAULT_SIDECAR_EXTS, ".nfo"))
+        if not new_name or (src_dir == dst_dir and name == new_name):
+            continue
+        if any(applier._entry_name(e) == new_name for e in applier._list_entries(adapter, target_dir_fid, strict=True)):
+            continue
+        fid = entry.get("fid") or entry.get("fs_id") or entry.get("file_id") or entry.get("id")
+        if not fid:
+            raise RuntimeError("无法确认伴随文件标识")
+        comp_dst = posixpath.join(dst_dir, new_name)
+        if consumed_companions is not None:
+            consumed_companions.add(comp_src)
+            consumed_companions.add(comp_dst)
+        _apply_with_receipt(db, batch, detail, adapter, target_dir_fid, str(fid), comp_src,
+                            comp_dst, "rename_only" if src_dir == dst_dir else "move",
+                            cancel_event, companion_of=src_path)
+
+
 def apply_library_repair(
     db: Session,
     *,
@@ -859,6 +949,9 @@ def apply_library_repair(
     scrape_overwrite: bool | None = None,
     download_images: bool = True,
     force: bool = False,
+    rules_generation: int | None = None,
+    rules_fingerprint: str | None = None,
+    manually_edited: bool = False,
     adapter_override: Any = None,
     job_id: str | None = None,
     cancel_event: threading.Event | None = None,
@@ -866,32 +959,31 @@ def apply_library_repair(
 ) -> dict[str, Any]:
     """F-062 + v2.38.4 执行库内重整：支持独立或组合执行改名/移动/精准重刮削 + 重建 STRM + 外部媒体库刷新。"""
     from app.core.errors import bad_request
+    from app.services.rules_bundle_tuf import verify_library_repair_plan_generation
 
     started = time.monotonic()
     root_norm = _norm_root(root)
     plan_items: list[dict[str, Any]] = []
     plan_target_dir: str | None = None
-    plan_do_scrape = False
-    plan_scrape_overwrite = True
+    plan_do_scrape, plan_scrape_overwrite, pdetail = False, True, None
     if plan_id:
         plan_row = db.get(OperationLog, int(plan_id))
         if plan_row is None or plan_row.module != "library_repair":
             raise bad_request("LIBRARY_REPAIR_PLAN_NOT_FOUND", "指定的预览计划不存在")
         pdetail = operation_logs.safe_load_detail_json(plan_row.detail_json)
         if pdetail.get("_corrupted") and items is None:
-            raise bad_request(
-                "LIBRARY_REPAIR_PLAN_CORRUPTED",
-                "历史预览计划明细因早期超长截断已损坏，请重新执行一次「预览重整」后再应用",
-            )
+            raise bad_request("LIBRARY_REPAIR_PLAN_CORRUPTED", "历史预览计划明细因早期超长截断已损坏，请重新执行一次「预览重整」后再应用")
         root_norm = _norm_root(pdetail.get("root") or root_norm)
-        plan_target_dir = pdetail.get("target_dir")
-        plan_do_scrape = bool(pdetail.get("do_scrape", False))
-        plan_scrape_overwrite = bool(pdetail.get("scrape_overwrite", True))
-        account_id = account_id or pdetail.get("account_id")
-        account_name = account_name or pdetail.get("account_name")
+        plan_target_dir, plan_do_scrape, plan_scrape_overwrite = pdetail.get("target_dir"), bool(pdetail.get("do_scrape", False)), bool(pdetail.get("scrape_overwrite", True))
+        account_id, account_name = account_id or pdetail.get("account_id"), account_name or pdetail.get("account_name")
         plan_items = list(pdetail.get("items") or [])
     if items is not None:
         plan_items = list(items)
+    verify_library_repair_plan_generation(
+        pdetail=pdetail, plan_items=plan_items, rules_generation=rules_generation,
+        rules_fingerprint=rules_fingerprint, manually_edited=manually_edited,
+        cleanup_empty_dirs=cleanup_empty_dirs, dry_run=dry_run,
+    )
 
     target_dir_norm = _normalize_optional_target_dir(target_dir if target_dir is not None else plan_target_dir)
     eff_do_scrape = plan_do_scrape if do_scrape is None else bool(do_scrape)
@@ -920,24 +1012,6 @@ def apply_library_repair(
             "total": len(actionable),
         }
 
-    moved = 0
-    renamed = 0
-    planned = 0
-    unchanged = 0
-    skipped = 0
-    failed = 0
-    conflicts = 0
-    consecutive_failures = 0
-    cancelled_early = False
-    circuit_broken = False
-    executed_records: list[dict[str, Any]] = []
-    moved_src_dirs: list[str] = []
-    errors: list[str] = []
-    dir_cache: dict[str, str] = {}
-    # 同批次目标目录已有文件名缓存：避免同季 40 集重复调 40 次 list_dir_names
-    dir_existing_names_cache: dict[str, set[str]] = {}
-    circuit_limit = max(1, int(max_consecutive_failures or _CONSECUTIVE_FAILURE_CIRCUIT_LIMIT))
-
     from app.services import task_heartbeat
     from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
 
@@ -962,39 +1036,76 @@ def apply_library_repair(
     write_paths_pre = [root_norm] + ([_norm_root(target_dir or plan_target_dir)] if (target_dir or plan_target_dir) else [])
 
     try:
-      with acquire_account_write(
-          write_key_pre,
-          paths=write_paths_pre,
-          owner=f"library_repair:{root_norm}",
-          wait_seconds=180.0,
-      ), task_heartbeat.start_task(
-          f"library_repair:apply:{root_norm}",
-          kind="library_repair",
-          module="library_repair",
-          action="apply",
-          name=f"库内重整执行（{root_norm}）",
-          stage="apply",
-          progress=f"准备执行（共 {len(actionable)} 项）",
-          timeout_seconds=600.0,
-      ) as hb_apply:
-        if adapter_override is not None:
-            adapter = adapter_override
-            acc_id = int(account_id or 0)
-            acc_name = str(account_name or "override")
-            drive_type = str(getattr(adapter, "DRIVE_TYPE", "") or "").strip().lower()
-        else:
-            account, adapter = _pick_account_and_adapter(db, account_id=account_id, account_name=account_name)
-            acc_id = int(account.id)
-            acc_name = str(account.name)
-            drive_type = str(getattr(account, "drive_type", "") or "").strip().lower()
+        with acquire_account_write(
+            write_key_pre,
+            paths=write_paths_pre,
+            owner=f"library_repair:{root_norm}",
+            wait_seconds=180.0,
+        ), task_heartbeat.start_task(
+            f"library_repair:apply:{root_norm}",
+            kind="library_repair",
+            module="library_repair",
+            action="apply",
+            name=f"库内重整执行（{root_norm}）",
+            stage="apply",
+            progress=f"准备执行（共 {len(actionable)} 项）",
+            timeout_seconds=600.0,
+        ) as hb_apply:
+            if adapter_override is not None:
+                adapter = adapter_override
+                acc_id = int(account_id or 0)
+                acc_name = str(account_name or "override")
+                drive_type = str(getattr(adapter, "DRIVE_TYPE", "") or "").strip().lower()
+            else:
+                account, adapter = _pick_account_and_adapter(db, account_id=account_id, account_name=account_name)
+                acc_id = int(account.id)
+                acc_name = str(account.name)
+                drive_type = str(getattr(account, "drive_type", "") or "").strip().lower()
 
-        pacing_min, pacing_max = _DRIVE_WRITE_PACING.get(drive_type, _DEFAULT_WRITE_PACING)
-        enable_pacing = (adapter_override is None) and (not dry_run)
+            batch = OperationLog(module="library_repair", action="apply", status="running", trigger="manual",
+                                 target_type="library", target_id=str(acc_id), target_name=root_norm[:255])
+            detail = dict(root=root_norm, account_id=acc_id, account_name=acc_name, drive_type=drive_type,
+                          dry_run=bool(dry_run), records=[], plan_id=plan_id, target_dir=target_dir_norm,
+                          do_scrape=eff_do_scrape, scrape_overwrite=eff_scrape_overwrite)
+            repair = _RepairBatch(db, adapter, batch, detail, hb_apply, job_id, len(actionable))
+            repair.apply_items(plan_items, cancel_event, max_consecutive_failures, pace=adapter_override is None)
+            return repair.finish(started, cleanup_empty_dirs=cleanup_empty_dirs, refresh_strm=refresh_strm,
+                                 refresh_emby=refresh_emby, download_images=download_images, adapter_override=adapter_override)
+    finally:
+        with _REPAIR_LOCK:
+            _ACTIVE_ROOTS.pop(root_norm, None)
 
+
+@dataclass
+class _RepairBatch:
+    """The apply log owns all mutations, while progress counts describe the selected videos."""
+    db: Session
+    adapter: Any
+    batch: OperationLog
+    detail: dict[str, Any]
+    heartbeat: Any
+    job_id: str | None
+    total: int
+    errors: list[str] = field(default_factory=list)
+    moved_src_dirs: list[str] = field(default_factory=list)
+    scrape_target_paths: list[str] = field(default_factory=list)
+    done: int = 0
+    counts: dict[str, Any] = field(default_factory=dict)
+
+    def apply_items(self, plan_items, cancel_event, max_consecutive_failures, *, pace):
+        db, adapter, batch, receipt_detail = self.db, self.adapter, self.batch, self.detail
+        root_norm, target_dir_norm = receipt_detail["root"], receipt_detail["target_dir"]
+        dry_run, executed_records = receipt_detail["dry_run"], receipt_detail["records"]
+        pacing_min, pacing_max = _DRIVE_WRITE_PACING.get(receipt_detail["drive_type"], _DEFAULT_WRITE_PACING)
+        circuit_limit = max(1, int(max_consecutive_failures or _CONSECUTIVE_FAILURE_CIRCUIT_LIMIT))
+        moved = renamed = planned = unchanged = skipped = failed = conflicts = consecutive_failures = 0
+        cancelled_early = circuit_broken = False
+        dir_cache: dict[str, str] = {}
+        dir_existing_names_cache: dict[str, set[str]] = {}
+        errors = self.errors
         # 按 rename_only → move → merge → scrape_only 顺序串行执行
         order = {"rename_only": 1, "move": 2, "merge": 3, "scrape_only": 4}
         ordered = sorted(plan_items, key=lambda x: order.get(str(x.get("action") or ""), 9))
-        scrape_target_paths: list[str] = []
 
         # R2-64 执行端重名冲突二次校验：同一 dst_path 在批次中出现 >=2 次时全部拦截跳过，绝不允许覆盖丢数据
         batch_dst_counts: dict[str, int] = {}
@@ -1007,17 +1118,12 @@ def apply_library_repair(
             if sp_chk and dp_chk and sp_chk != dp_chk:
                 batch_dst_counts[dp_chk] = batch_dst_counts.get(dp_chk, 0) + 1
         claimed_dst_paths: set[str] = set()
-        sidecar_source_entries_cache: dict[str, list[dict[str, Any]]] = {}
+        consumed_companions: set[str] = set()
 
-        total_actionable = max(1, len(actionable))
+        total_actionable = max(1, self.total)
         done_actionable = 0
-        _update_repair_job(
-            job_id,
-            stage="apply",
-            done=0,
-            total=len(actionable),
-            message=f"开始执行库内重整（共 {len(actionable)} 个文件）...",
-        )
+        _update_repair_job(self.job_id, stage="apply", done=0, total=self.total,
+                           message=f"开始执行库内重整（共 {self.total} 个文件）...")
         for it in ordered:
             act = str(it.get("action") or "")
             src_fid = str(it.get("src_fid") or "").strip()
@@ -1029,22 +1135,15 @@ def apply_library_repair(
             if act == "scrape_only":
                 done_actionable += 1
                 if dst_path:
-                    scrape_target_paths.append(dst_path)
+                    self.scrape_target_paths.append(dst_path)
                 if dry_run:
                     planned += 1
                 else:
-                    executed_records.append(
-                        {
-                            "src_fid": src_fid,
-                            "dst_fid": src_fid,
-                            "src_path": src_path,
-                            "dst_path": dst_path or src_path,
-                            "old_name": posixpath.basename(src_path),
-                            "new_name": posixpath.basename(dst_path or src_path),
-                            "action": "scrape_only",
-                            "status": "scrape_queued",
-                        }
-                    )
+                    executed_records.append(dict(
+                        src_fid=src_fid, dst_fid=src_fid, src_path=src_path, dst_path=dst_path or src_path,
+                        old_name=posixpath.basename(src_path), new_name=posixpath.basename(dst_path or src_path),
+                        action="scrape_only", status="scrape_queued",
+                    ))
                 continue
             if act not in ("rename_only", "move", "merge"):
                 skipped += 1
@@ -1053,24 +1152,15 @@ def apply_library_repair(
             # 优雅取消检查：安全停在当前文件之前，已执行部分完整入账
             if cancel_event is not None and cancel_event.is_set():
                 cancelled_early = True
-                errors.append(f"用户已安全停止（已完成 {moved + renamed}/{len(actionable)}，已执行项均已保留台账可回滚）")
+                errors.append(f"用户已安全停止（已完成 {moved + renamed}/{self.total}，已执行项均已保留台账可回滚）")
                 break
 
             done_actionable += 1
             cur_basename = posixpath.basename(src_path) if src_path else src_fid
             msg_step = f"正在整理 {done_actionable}/{total_actionable}：{cur_basename}"
-            hb_apply.beat("apply", progress=msg_step, done=done_actionable, total=total_actionable)
-            _update_repair_job(
-                job_id,
-                stage="apply",
-                done=done_actionable,
-                total=total_actionable,
-                current_file=cur_basename,
-                moved=moved,
-                renamed=renamed,
-                failed=failed,
-                message=msg_step,
-            )
+            self.heartbeat.beat("apply", progress=msg_step, done=done_actionable, total=total_actionable)
+            _update_repair_job(self.job_id, stage="apply", done=done_actionable, total=total_actionable,
+                               current_file=cur_basename, moved=moved, renamed=renamed, failed=failed, message=msg_step)
 
             if not src_fid or not src_path or not dst_path or src_path == dst_path:
                 skipped += 1
@@ -1095,15 +1185,8 @@ def apply_library_repair(
                 continue
             if dry_run:
                 planned += 1
-                executed_records.append(
-                    {
-                        "src_fid": src_fid,
-                        "src_path": src_path,
-                        "dst_path": dst_path,
-                        "action": act,
-                        "status": "planned",
-                    }
-                )
+                executed_records.append(dict(src_fid=src_fid, src_path=src_path, dst_path=dst_path,
+                                             action=act, status="planned"))
                 continue
 
             src_dir = posixpath.dirname(src_path)
@@ -1129,79 +1212,41 @@ def apply_library_repair(
                 if dst_dir != src_dir and getattr(adapter, "supports_move", True) is False:
                     raise RuntimeError("该网盘不支持移动，请改用转存直落")
 
-                cur_fid = src_fid
-                if new_name != old_name:
-                    r_ren = _call_drive_write_with_backoff(
-                        adapter.rename, cur_fid, new_name, cancel_event=cancel_event
-                    )
-                    if isinstance(r_ren, dict) and r_ren.get("code") not in (None, 0, "0"):
-                        raise RuntimeError(f"rename code={r_ren.get('code')} {r_ren.get('message') or ''}".strip())
-                    rdata = r_ren.get("data") if isinstance(r_ren, dict) else None
-                    if isinstance(rdata, dict) and rdata.get("fid"):
-                        cur_fid = str(rdata["fid"])
-
+                _apply_with_receipt(db, batch, receipt_detail, adapter, target_dir_fid,
+                                    src_fid, src_path, dst_path, act, cancel_event)
                 if dst_dir != src_dir:
-                    r_mv = _call_drive_write_with_backoff(
-                        adapter.move_files, [cur_fid], target_dir_fid, cancel_event=cancel_event
-                    )
-                    if isinstance(r_mv, dict) and r_mv.get("code") not in (None, 0, "0"):
-                        raise RuntimeError(f"move_files code={r_mv.get('code')} {r_mv.get('message') or ''}".strip())
-                    verified, verify_err = applier.verify_move_landed(
-                        adapter,
-                        target_dir_fid,
-                        moved_fid=cur_fid,
-                        expected_name=new_name,
-                    )
-                    if not verified:
-                        raise RuntimeError(verify_err)
                     moved += 1
-                    moved_src_dirs.append(src_dir)
+                    self.moved_src_dirs.append(src_dir)
                 else:
                     renamed += 1
                     existing_names.discard(old_name)
 
                 existing_names.add(new_name)
-                # v2.42.0: 伴随字幕同步跟随移动/重命名
-                try:
-                    applier.move_companion_sidecars(
-                        adapter,
-                        source_dir=src_dir,
-                        video_origin_name=old_name,
-                        video_target_name=new_name,
-                        rel_dir="",
-                        target_root=dst_dir if dst_dir != src_dir else src_dir,
-                        conflict_policy="skip",
-                        dir_cache=dir_cache,
-                        in_place=(dst_dir == src_dir),
-                        source_entries_cache=sidecar_source_entries_cache,
-                    )
-                except Exception as sub_exc:
-                    logger.warning("library_repair sidecar sync warning path=%s: %s", src_path, sub_exc)
+                _apply_companions(
+                    db,
+                    batch,
+                    receipt_detail,
+                    adapter,
+                    src_path,
+                    dst_path,
+                    target_dir_fid,
+                    cancel_event,
+                    consumed_companions=consumed_companions,
+                )
                 consecutive_failures = 0
                 claimed_dst_paths.add(dst_path)
-                if eff_do_scrape:
-                    scrape_target_paths.append(dst_path)
-                executed_records.append(
-                    {
-                        "src_fid": src_fid,
-                        "dst_fid": cur_fid,
-                        "src_path": src_path,
-                        "dst_path": dst_path,
-                        "old_name": old_name,
-                        "new_name": new_name,
-                        "action": act,
-                        "status": "applied",
-                    }
-                )
-                db.commit()
-                if enable_pacing and done_actionable < total_actionable:
+                if receipt_detail["do_scrape"]:
+                    self.scrape_target_paths.append(dst_path)
+                if pace and done_actionable < total_actionable:
                     if _sleep_cancelable(random.uniform(pacing_min, pacing_max), cancel_event):
                         cancelled_early = True
-                        errors.append(f"用户已安全停止（已完成 {moved + renamed}/{len(actionable)}，已执行项均已保留台账可回滚）")
+                        errors.append(f"用户已安全停止（已完成 {moved + renamed}/{self.total}，已执行项均已保留台账可回滚）")
                         break
+            except _ReceiptError:
+                raise
             except _LibraryRepairCancelled:
                 cancelled_early = True
-                errors.append(f"用户已安全停止（已完成 {moved + renamed}/{len(actionable)}，已执行项均已保留台账可回滚）")
+                errors.append(f"用户已安全停止（已完成 {moved + renamed}/{self.total}，已执行项均已保留台账可回滚）")
                 break
             except Exception as exc:
                 failed += 1
@@ -1221,6 +1266,18 @@ def apply_library_repair(
                     )
                     break
 
+        self.done = done_actionable
+        self.counts = dict(moved=moved, renamed=renamed, planned=planned, unchanged=unchanged, skipped=skipped,
+                           failed=failed, conflicts=conflicts, cancelled=cancelled_early, circuit_broken=circuit_broken)
+
+    def finish(self, started, *, cleanup_empty_dirs, refresh_strm, refresh_emby, download_images, adapter_override):
+        db, adapter, hb_apply, job_id = self.db, self.adapter, self.heartbeat, self.job_id
+        root_norm, target_dir_norm, acc_id = self.detail["root"], self.detail["target_dir"], self.detail["account_id"]
+        dry_run, executed_records = self.detail["dry_run"], self.detail["records"]
+        eff_do_scrape, eff_scrape_overwrite = self.detail["do_scrape"], self.detail["scrape_overwrite"]
+        moved_src_dirs, scrape_target_paths, errors = self.moved_src_dirs, self.scrape_target_paths, self.errors
+        moved, renamed, failed = self.counts["moved"], self.counts["renamed"], self.counts["failed"]
+        done_actionable, total_actionable = self.done, max(1, self.total)
         cleaned_dirs: list[str] = []
         if cleanup_empty_dirs and moved_src_dirs and not dry_run:
             hb_apply.beat("cleanup_dirs", progress="正在清理空源目录...", done=done_actionable, total=total_actionable)
@@ -1239,7 +1296,7 @@ def apply_library_repair(
                 source_root=root_norm,
                 dir_paths=moved_src_dirs,
                 local=False,
-                clean_sidecar_only=True,
+                clean_sidecar_only=False,
             )
 
         strm_result: dict[str, Any] = {}
@@ -1274,7 +1331,7 @@ def apply_library_repair(
 
         scrape_result: dict[str, Any] = {}
         scraped_count = 0
-        if eff_do_scrape and scrape_target_paths and not dry_run and not cancelled_early:
+        if eff_do_scrape and scrape_target_paths and not dry_run and not self.counts["cancelled"]:
             hb_apply.beat("scrape", progress="正在精准重新刮削所选文件夹 NFO 与海报...", done=done_actionable, total=total_actionable)
             _update_repair_job(
                 job_id,
@@ -1346,14 +1403,22 @@ def apply_library_repair(
                     )
                     errors.append(f"媒体库刷新：{emby_err}")
 
+        scrape_ok = (not eff_do_scrape) or (not scrape_target_paths) or bool(scrape_result.get("ok", True))
+        return self._complete(started, strm_ok and emby_ok and scrape_ok, scraped_count, cleaned_dirs,
+                              strm_result, scrape_result, emby_refresh_result)
+
+    def _complete(self, started, post_ok, scraped_count, cleaned_dirs, strm_result, scrape_result, emby_refresh_result):
+        batch, dry_run, eff_do_scrape = self.batch, self.detail["dry_run"], self.detail["do_scrape"]
+        moved, renamed, failed = self.counts["moved"], self.counts["renamed"], self.counts["failed"]
+        skipped, planned, unchanged = self.counts["skipped"], self.counts["planned"], self.counts["unchanged"]
+        cancelled_early, circuit_broken = self.counts["cancelled"], self.counts["circuit_broken"]
         elapsed_ms = int((time.monotonic() - started) * 1000)
         suffix_tag = ""
         if cancelled_early:
             suffix_tag = "（已安全停止）"
         elif circuit_broken:
             suffix_tag = "（已触发连续失败熔断）"
-        scrape_ok = (not eff_do_scrape) or (not scrape_target_paths) or bool(scrape_result.get("ok", True))
-        all_steps_ok = (failed == 0) and (not circuit_broken) and scrape_ok and strm_ok and emby_ok
+        all_steps_ok = (failed == 0) and (not circuit_broken) and post_ok
         batch_status = (
             "aborted"
             if cancelled_early
@@ -1369,69 +1434,13 @@ def apply_library_repair(
             if dry_run
             else f"库内重整完成{suffix_tag}：移动 {moved} / 改名 {renamed}{scrape_part} / 无需变更 {unchanged} / 跳过 {skipped} / 失败 {failed}"
         )
-        batch_log = operation_logs.write_operation_log(
-            db,
-            module="library_repair",
-            action="apply",
-            status=batch_status,
-            trigger="manual",
-            target_type="library",
-            target_id=str(acc_id),
-            target_name=root_norm,
-            duration_ms=elapsed_ms,
-            summary=summary_text,
-            detail={
-                "root": root_norm,
-                "target_dir": target_dir_norm,
-                "account_id": acc_id,
-                "account_name": acc_name,
-                "plan_id": plan_id,
-                "dry_run": bool(dry_run),
-                "do_scrape": bool(eff_do_scrape),
-                "scrape_overwrite": bool(eff_scrape_overwrite),
-                "planned": planned,
-                "unchanged": unchanged,
-                "moved": moved,
-                "renamed": renamed,
-                "scraped": scraped_count,
-                "skipped": skipped,
-                "failed": failed,
-                "conflicts": conflicts,
-                "cancelled": cancelled_early,
-                "circuit_broken": circuit_broken,
-                "cleaned_empty_dirs": cleaned_dirs,
-                "records": executed_records,
-                "strm": strm_result,
-                "scrape": scrape_result,
-                "emby_refresh": emby_refresh_result,
-                "errors": errors[:30],
-            },
-        )
-        db.commit()
-        batch_id_val = int(batch_log) if isinstance(batch_log, int) else (int(batch_log.id) if getattr(batch_log, "id", None) is not None else 0)
-        return {
-            "ok": all_steps_ok and not cancelled_early,
-            "status": batch_status,
-            "dry_run": bool(dry_run),
-            "batch_id": batch_id_val,
-            "planned": planned,
-            "unchanged": unchanged,
-            "moved": moved,
-            "renamed": renamed,
-            "scraped": scraped_count,
-            "skipped": skipped,
-            "failed": failed,
-            "conflicts": conflicts,
-            "cancelled": cancelled_early,
-            "circuit_broken": circuit_broken,
-            "cleaned_empty_dirs": cleaned_dirs,
-            "strm": strm_result,
-            "scrape": scrape_result,
-            "emby_refresh": emby_refresh_result,
-            "errors": errors[:30],
-            "elapsed_ms": elapsed_ms,
-        }
-    finally:
-        with _REPAIR_LOCK:
-            _ACTIVE_ROOTS.pop(root_norm, None)
-
+        batch.status, batch.duration_ms, batch.summary = batch_status, elapsed_ms, summary_text
+        batch.finished_at = datetime.now(timezone.utc)
+        summary = dict(**self.counts, scraped=scraped_count, cleaned_empty_dirs=cleaned_dirs, strm=strm_result,
+                       scrape=scrape_result, emby_refresh=emby_refresh_result, errors=self.errors[:30])
+        _commit_receipt(self.db, batch, {
+            **self.detail, **summary,
+            "mutation_count": sum(r["status"] == "applied" for r in self.detail["records"]),
+        })
+        return dict(**summary, ok=all_steps_ok and not cancelled_early, status=batch_status,
+                    dry_run=dry_run, batch_id=int(batch.id), elapsed_ms=elapsed_ms)

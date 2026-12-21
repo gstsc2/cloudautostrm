@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { driveSourceLabel } from '@/utils/driveType'
 import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -160,6 +161,7 @@ let writeWatchInFlight = false
 let pageDisposed = false
 let loadDirSeq = 0
 let loadDirAbort: AbortController | null = null
+let pendingDir: { source: string; path: string } | null = null
 
 const isDirWriteLocked = computed(() => activeWrites.value.length > 0)
 
@@ -269,8 +271,8 @@ const deepSearchMessage = ref('')
 const deepSearchItems = ref<StorageEntryItem[]>([])
 
 // 选中项
-const selectedPaths = ref<string[]>([])
-const selectedSet = computed(() => new Set(selectedPaths.value))
+const selectedEntries = ref<StorageEntryItem[]>([])
+const selectedSet = computed(() => new Set(selectedEntries.value.map((e) => e.path)))
 
 // 抽屉与弹窗
 const organizeDrawerOpen = ref(false)
@@ -421,6 +423,24 @@ function openHistoryDrawer() {
   void loadBatches()
 }
 
+function closeHistoryDrawer() {
+  historyDrawerOpen.value = false
+  if (String(route.query.history || '') === '1') {
+    const nextQuery = { ...route.query }
+    delete nextQuery.history
+    void router.replace({ path: route.path, query: nextQuery })
+  }
+}
+
+watch(
+  () => route.query.history,
+  (val) => {
+    if (String(val || '') === '1' && !historyDrawerOpen.value) {
+      openHistoryDrawer()
+    }
+  },
+)
+
 async function handleRollbackBatch(batch: OrganizeBatchItem) {
   const ok = await confirmDialog({
     title: `回滚整理批次 #${batch.batch_id}`,
@@ -523,7 +543,10 @@ const displayEntries = computed(() => {
 
 async function loadSources() {
   try {
-    sources.value = await fetchStorageSources()
+    const items = await fetchStorageSources()
+    sources.value = items.map(item => item.storage_kind === 'cloud'
+      ? { ...item, label: driveSourceLabel(item.label || item.drive_type) }
+      : item)
     if (!activeSourceKey.value && sources.value.length > 0) {
       const qAccId = Number(route.query.account_id)
       const qAccName = String(route.query.account || '').trim()
@@ -534,19 +557,24 @@ async function loadSources() {
           : qAccName
             ? sources.value.find((s) => s.storage_kind === 'cloud' && s.account_name === qAccName)
             : null
-      const initSrc = matched || sources.value[0]
+      const sourceKey = String(route.query.source_key || '').trim()
+      const requested = sources.value.find(s => s.source_key === sourceKey)
+      const initSrc = requested || matched || sources.value[0]
       activeSourceKey.value = initSrc.source_key
-      currentPath.value = qPath || initSrc.root_path
-      await loadDir(false, currentPath.value)
+      if (sourceKey && !requested) toast.info('找不到指定的存储位置，已打开默认目录')
+      currentPath.value = sourceKey && !requested ? initSrc.root_path : qPath || initSrc.root_path
+      await loadDir(false, currentPath.value, { initial: true })
     }
   } catch (err) {
     toast.error(extractErrorMessage(err, '加载存储源列表失败'))
   }
 }
 
-async function loadDir(refresh = false, targetPath?: string, opts?: { silent?: boolean }) {
+async function loadDir(refresh = false, targetPath?: string, opts?: { silent?: boolean; initial?: boolean }) {
   if (!activeSourceKey.value || pageDisposed) return
   const silent = Boolean(opts?.silent)
+  const pathArg = targetPath ?? currentPath.value
+  if (!silent && !refresh && pendingDir?.source === activeSourceKey.value && pendingDir.path === pathArg) return
   const effectiveRefresh = refresh || (liveBrowseMode.value && activeSource.value?.storage_kind === 'cloud' && !silent)
   const reqSeq = ++loadDirSeq
   if (!silent) {
@@ -558,17 +586,17 @@ async function loadDir(refresh = false, targetPath?: string, opts?: { silent?: b
     else loading.value = true
     deepSearchMode.value = false
     deepSearchMessage.value = ''
-    selectedPaths.value = []
+    selectedEntries.value = []
   } else {
     silentRefreshing.value = true
   }
   const ctrl = new AbortController()
   if (!silent) {
     loadDirAbort = ctrl
+    pendingDir = { source: activeSourceKey.value, path: pathArg }
   }
   const prevHadWrites = activeWrites.value.length > 0
   try {
-    const pathArg = targetPath !== undefined ? targetPath : currentPath.value
     const res = await browseStorageDir(
       {
         source_key: activeSourceKey.value,
@@ -587,7 +615,8 @@ async function loadDir(refresh = false, targetPath?: string, opts?: { silent?: b
     cacheAgeUpdatedAt.value = Date.now()
     cacheStale.value = Boolean(res.cache_stale)
     browseProfile.value = res.browse_profile || null
-    browseTruncated.value = Boolean(res.truncated)
+    const limit = res.browse_profile?.max_items ?? 1000
+    browseTruncated.value = res.truncated === true && limit > 0 && res.items?.length >= limit
     browseCooldownSec.value = Number(res.cooldown_remaining_sec || 0)
     activeWrites.value = Array.isArray(res.active_writes) ? res.active_writes : []
     entries.value = res.items || []
@@ -595,9 +624,9 @@ async function loadDir(refresh = false, targetPath?: string, opts?: { silent?: b
 
     if (refresh && !silent) {
       toast.success(
-        res.truncated
+        browseTruncated.value
           ? `已刷新当前目录（已按 ${res.browse_profile?.display_name || '网盘'} 上限展示前 ${entries.value.length} 项）`
-          : '已单层刷新当前目录并清理过期幽灵缓存',
+          : '已刷新当前目录',
       )
     } else if (prevHadWrites && activeWrites.value.length === 0) {
       // 后台写锁刚释放：自动静默刷新一次最新云端单层列表
@@ -605,7 +634,8 @@ async function loadDir(refresh = false, targetPath?: string, opts?: { silent?: b
         void loadDir(true, res.path, { silent: true })
       }
     } else if (
-      !silent
+      !opts?.initial
+      && !silent
       && !effectiveRefresh
       && res.storage_kind === 'cloud'
       && res.from_cache
@@ -638,6 +668,7 @@ async function loadDir(refresh = false, targetPath?: string, opts?: { silent?: b
   } finally {
     if (loadDirAbort === ctrl) {
       loadDirAbort = null
+      pendingDir = null
     }
     if (reqSeq === loadDirSeq) {
       if (!silent) {
@@ -679,7 +710,7 @@ function handleSwitchSource(key: string) {
   deepSearchMode.value = false
   deepSearchItems.value = []
   deepSearchMessage.value = ''
-  selectedPaths.value = []
+  selectedEntries.value = []
   cacheInfoPopoverOpen.value = false
   void loadDir(false, currentPath.value)
 }
@@ -705,7 +736,7 @@ async function runDeepSearch(cloudLive = false) {
   const ctrl = new AbortController()
   deepSearchAbort = ctrl
   deepSearchLoading.value = true
-  selectedPaths.value = []
+  selectedEntries.value = []
   try {
     const res = await searchStorageFiles(
       {
@@ -736,17 +767,14 @@ function exitDeepSearch() {
   deepSearchMessage.value = ''
 }
 
-function toggleSelect(path: string) {
-  const next = new Set(selectedPaths.value)
-  if (next.has(path)) next.delete(path)
-  else next.add(path)
-  selectedPaths.value = Array.from(next)
+function toggleSelect(entry: StorageEntryItem) {
+  if (selectedSet.value.has(entry.path)) selectedEntries.value = selectedEntries.value.filter((e) => e.path !== entry.path)
+  else selectedEntries.value.push({ ...entry })
 }
 
 function toggleSelectAll() {
-  const all = displayEntries.value.map((e) => e.path)
-  const allPicked = all.length > 0 && all.every((p) => selectedSet.value.has(p))
-  selectedPaths.value = allPicked ? [] : all
+  const all = displayEntries.value
+  selectedEntries.value = all.length && all.every((e) => selectedSet.value.has(e.path)) ? [] : all.map((e) => ({ ...e }))
 }
 
 function openOrganizeForEntries(list: StorageEntryItem[]) {
@@ -792,7 +820,7 @@ function openDeleteForEntries(list: StorageEntryItem[]) {
     kind: 'files',
     source_key: activeSource.value.source_key,
     title: list.length === 1 ? list[0].name : `${list.length} 个项目`,
-    files: list.map((e) => ({ path: e.path, name: e.name, fid: e.fid, is_dir: e.is_dir })),
+    files: list.map((e) => ({ path: e.path, name: e.name, fid: e.fid, is_dir: e.is_dir, size: e.size, updated_at: e.updated_at })),
   }
   deleteDialogOpen.value = true
 }
@@ -854,6 +882,9 @@ onMounted(() => {
   void loadSources()
   void restoreRunningJobState()
   void loadRedundantSummary()
+  if (String(route.query.history || '') === '1') {
+    void openHistoryDrawer()
+  }
   cacheAgeTimer = setInterval(() => {
     cacheAgeTick.value += 1
   }, 15000)
@@ -1169,11 +1200,11 @@ onUnmounted(() => {
 
           <!-- U-5: 超过当前网盘单次交互上限时的常驻温和提示 -->
           <div
-            v-if="browseTruncated && !deepSearchMode"
+            v-if="browseTruncated && entries.length > 0 && !deepSearchMode"
             class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/8 px-3 py-1.5 text-[11px] text-amber-800 dark:text-amber-200"
           >
             <span>
-              当前目录条目较多，已按 {{ browseProfile?.display_name || '网盘' }} 防风控单次上限展示前 {{ entries.length }} 项；可使用上方「缓存全盘搜」精准直达深层文件。
+              当前目录内容较多，只显示前 {{ entries.length }} 项。可用上方「缓存全盘搜」查找其他文件。
             </span>
           </div>
         </div>
@@ -1198,10 +1229,19 @@ onUnmounted(() => {
 
         <div v-else-if="!displayEntries.length" class="glass-card py-16 text-center space-y-2">
           <FolderOpen class="mx-auto h-8 w-8 text-[hsl(var(--muted-foreground)/0.5)]" />
-          <div class="text-sm font-medium">当前目录为空或无匹配项</div>
-          <p class="text-xs text-[hsl(var(--muted-foreground))]">
-            若您刚在外部客户端上传了文件，请点击右上角「刷新当前目录」。
-          </p>
+          <template v-if="!deepSearchMode && instantFilter.trim()">
+            <div class="text-sm font-medium" role="status">
+              当前关键词筛选下没有匹配项<span v-if="entries.length">（共 {{ entries.length }} 项已被筛选隐藏）</span>
+            </div>
+            <Button type="button" size="sm" variant="outline" @click="instantFilter = ''">清空筛选</Button>
+          </template>
+          <div v-else-if="deepSearchMode" class="text-sm font-medium">没有找到匹配的文件或文件夹</div>
+          <template v-else>
+            <div class="text-sm font-medium">当前目录为空</div>
+            <p class="text-xs text-[hsl(var(--muted-foreground))]">
+              若您刚在外部客户端上传了文件，请点击右上角「刷新当前目录」。
+            </p>
+          </template>
         </div>
 
         <div v-else class="glass-card overflow-hidden p-0 shadow-sm">
@@ -1216,8 +1256,8 @@ onUnmounted(() => {
               />
               <span>全选本页（{{ displayEntries.length }}）</span>
             </label>
-            <span v-if="selectedPaths.length > 0" class="text-[11px] font-medium text-[hsl(var(--primary))]">
-              已选 {{ selectedPaths.length }} 项
+            <span v-if="selectedEntries.length > 0" class="text-[11px] font-medium text-[hsl(var(--primary))]">
+              已选 {{ selectedEntries.length }} 项
             </span>
           </div>
           <div class="divide-y divide-[hsl(var(--border)/0.55)] md:hidden">
@@ -1232,13 +1272,13 @@ onUnmounted(() => {
                   type="checkbox"
                   class="mt-1 h-4 w-4 shrink-0 accent-[hsl(var(--primary))] cursor-pointer"
                   :checked="selectedSet.has(entry.path)"
-                  @change="toggleSelect(entry.path)"
+                  @change="toggleSelect(entry)"
                 />
                 <button
                   type="button"
                   class="flex min-w-0 flex-1 items-start gap-2 text-left"
                   :class="entry.is_dir ? 'cursor-pointer' : 'cursor-default'"
-                  @click="entry.is_dir && loadDir(false, entry.path)"
+                  @click="entry.is_dir && $event.detail < 2 && loadDir(false, entry.path)"
                 >
                   <Folder v-if="entry.is_dir" class="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
                   <FileIcon v-else class="mt-0.5 h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]" />
@@ -1363,7 +1403,7 @@ onUnmounted(() => {
                     type="checkbox"
                     class="h-3.5 w-3.5 accent-[hsl(var(--primary))] cursor-pointer"
                     :checked="selectedSet.has(entry.path)"
-                    @change="toggleSelect(entry.path)"
+                    @change="toggleSelect(entry)"
                   />
                 </td>
                 <td class="max-w-[440px] px-3 py-2.5">
@@ -1371,7 +1411,7 @@ onUnmounted(() => {
                     type="button"
                     class="flex max-w-full items-center gap-2 text-left"
                     :class="entry.is_dir ? 'font-semibold text-[hsl(var(--foreground))] hover:text-[hsl(var(--primary))] cursor-pointer' : 'text-[hsl(var(--foreground))] cursor-default'"
-                    @click="entry.is_dir && loadDir(false, entry.path)"
+                    @click="entry.is_dir && $event.detail < 2 && loadDir(false, entry.path)"
                   >
                     <Folder v-if="entry.is_dir" class="h-4 w-4 shrink-0 text-amber-500" />
                     <FileIcon v-else class="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]" />
@@ -1446,10 +1486,10 @@ onUnmounted(() => {
 
         <!-- 底部多选悬浮操作栏（文件 + 文件夹均可批量整理 / 刮削 / 三档删除） -->
         <div
-          v-if="canWrite && selectedPaths.length > 0"
+          v-if="canWrite && selectedEntries.length > 0"
           class="fixed bottom-[calc(78px+env(safe-area-inset-bottom,0px))] left-1/2 z-40 flex w-[calc(100%-1.5rem)] max-w-xl -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-2xl border border-[hsl(var(--primary)/0.45)] bg-[hsl(var(--card)/0.95)] px-3.5 py-2 shadow-xl backdrop-blur-md md:bottom-6 md:w-auto md:max-w-none md:rounded-full md:px-4"
         >
-          <span class="text-xs font-semibold">已选 {{ selectedPaths.length }} 项</span>
+          <span class="text-xs font-semibold">已选 {{ selectedEntries.length }} 项</span>
           <Button
             size="sm"
             variant="outline"
@@ -1475,7 +1515,7 @@ onUnmounted(() => {
             variant="destructive"
             class="h-7 rounded-full text-xs"
             :disabled="isDirWriteLocked"
-            @click="openDeleteForEntries(displayEntries.filter((e) => selectedSet.has(e.path)))"
+            @click="openDeleteForEntries(selectedEntries)"
           >
             <Trash2 class="mr-1 h-3.5 w-3.5" />
             三档删除
@@ -1483,7 +1523,7 @@ onUnmounted(() => {
           <button
             type="button"
             class="rounded-full p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
-            @click="selectedPaths = []"
+            @click="selectedEntries = []"
           >
             <X class="h-3.5 w-3.5" />
           </button>
@@ -1497,7 +1537,7 @@ onUnmounted(() => {
       hide-header
       width="max-w-5xl"
       z-class="z-[84]"
-      content-class="border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background))]"
+      content-class="border border-[hsl(var(--border)/0.75)]"
       @close="closeRedundantDrawer"
     >
           <div class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-4 py-3.5 sm:px-5 sm:py-4">
@@ -1543,8 +1583,8 @@ onUnmounted(() => {
       hide-header
       width="max-w-[740px]"
       z-class="z-[82]"
-      content-class="border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background))]"
-      @close="historyDrawerOpen = false"
+      content-class="border border-[hsl(var(--border)/0.75)]"
+      @close="closeHistoryDrawer"
     >
           <div class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-4 py-3.5 sm:px-5 sm:py-4">
             <div class="min-w-0 flex-1">
@@ -1557,15 +1597,15 @@ onUnmounted(() => {
                   云盘 + 本地
                 </span>
               </div>
-              <p class="mt-1 truncate text-[11.5px] text-[hsl(var(--muted-foreground))] sm:text-xs">
-                仅展示手动整理与旧版批量重整批次（不含自动监控与追剧转存）；误整理或部分失败可一键回滚/重试剩余项
+              <p class="mt-1 text-[11.5px] text-[hsl(var(--muted-foreground))] sm:text-xs">
+                展示手动整理与旧版批量重整批次，可按批一键回滚或重试剩余项；自动监控整理与追剧转存如需调整，请前往「整理记录」发起重整。
               </p>
             </div>
             <button
               type="button"
               aria-label="关闭弹窗"
               class="shrink-0 rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] backdrop-blur-md transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] active:scale-95 cursor-pointer"
-              @click="historyDrawerOpen = false"
+              @click="closeHistoryDrawer"
             >
               <X class="h-4 w-4" />
             </button>
@@ -1656,7 +1696,7 @@ onUnmounted(() => {
           </div>
 
           <div class="flex items-center justify-between gap-2 border-t border-[hsl(var(--border)/0.45)] bg-[hsl(var(--muted)/0.25)] px-4 py-3 sm:px-5">
-            <Button variant="outline" size="sm" class="h-8 rounded-full px-4 text-xs" @click="historyDrawerOpen = false">
+            <Button variant="outline" size="sm" class="h-8 rounded-full px-4 text-xs" @click="closeHistoryDrawer">
               关闭
             </Button>
             <Button variant="outline" size="sm" class="h-8 rounded-full px-3.5 text-xs" :disabled="batchesLoading" @click="loadBatches">

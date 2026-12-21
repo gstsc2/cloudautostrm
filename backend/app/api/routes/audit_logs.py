@@ -7,15 +7,15 @@ from app.core.deps import require_permissions
 from app.core.permissions import AUDIT_READ
 from app.db.session import get_db
 from app.models.audit_log import AuditLog
-from app.schemas.audit_log import AuditLogDetailOut, AuditLogItemOut, AuditLogListOut
+from app.schemas.audit_log import AuditLogDetailOut, AuditLogItemOut, AuditLogListOut, AuditOutcome
 from app.services import audit as audit_service
-from app.services.audit_logs import get_audit_log, list_audit_logs
 
 
 router = APIRouter()
 
 
-def _item(row: AuditLog, has_detail: bool) -> AuditLogItemOut:
+def _item(row: AuditLog, has_detail: bool, outcome: AuditOutcome) -> AuditLogItemOut:
+    target_name, summary = audit_service.display_fields(row)
     return AuditLogItemOut(
         id=row.id,
         created_at=row.created_at,
@@ -30,11 +30,12 @@ def _item(row: AuditLog, has_detail: bool) -> AuditLogItemOut:
         action_label=audit_service.action_label(row.action),
         target_type=row.target_type,
         target_id=row.target_id,
-        target_name=row.target_name,
-        summary=row.summary,
+        target_name=target_name,
+        summary=summary,
         ip=row.ip,
         success=bool(row.success),
-        error_message=row.error_message,
+        outcome=outcome,
+        error_message=audit_service.scrub_history(row.error_message),
         has_detail=has_detail,
     )
 
@@ -48,9 +49,12 @@ def get_audit_logs(
     category: str | None = None,
     source: str | None = None,
     success: bool | None = None,
+    outcome: AuditOutcome | None = None,
+    target_type: str | None = None,
+    target_id: str | None = None,
     db: Session = Depends(get_db),
 ):
-    rows, total = list_audit_logs(
+    rows, total = audit_service.query_audit_logs(
         db,
         page=page,
         page_size=page_size,
@@ -59,8 +63,11 @@ def get_audit_logs(
         category=category,
         source=source,
         success=success,
+        outcome=outcome,
+        target_type=target_type,
+        target_id=target_id,
     )
-    items = [_item(row, has_detail) for row, has_detail in rows]
+    items = [_item(row, has_detail, result) for row, has_detail, result in rows]
     return AuditLogListOut(page=page, page_size=page_size, total=total, items=items)
 
 
@@ -72,9 +79,9 @@ def get_audit_action_registry():
 
 @router.get("/{log_id}", response_model=AuditLogDetailOut, dependencies=[Depends(require_permissions(AUDIT_READ))])
 def get_audit_log_detail(log_id: int, db: Session = Depends(get_db)):
-    row = get_audit_log(db, log_id)
-    if row is None:
+    entry = audit_service.audit_log_detail(db, log_id)
+    if entry is None:
         raise HTTPException(status_code=404, detail="审计日志不存在")
-    has_detail = bool(row.detail)
-    item = _item(row, has_detail)
-    return AuditLogDetailOut(**item.model_dump(), detail=row.detail)
+    row, outcome = entry
+    item = _item(row, bool(row.detail), outcome)
+    return AuditLogDetailOut(**item.model_dump(), detail=audit_service.scrub_history(row.detail))

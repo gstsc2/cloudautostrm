@@ -7,7 +7,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.errors import bad_request
+from app.core.errors import bad_request, forbidden
 from app.core.net_safety import (
     is_masked_secret_placeholder,
     is_same_origin,
@@ -15,6 +15,8 @@ from app.core.net_safety import (
 )
 from app.db.config_store import read_config_raw, write_config_raw
 from app.models.openlist_setting import OpenListSetting
+from app.services import pro_engine_bridge as _pro
+from app.services.openlist_mount_mappings import MAPPINGS_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +34,7 @@ def _norm_mount_path(raw: str) -> str:
 
 
 def normalize_openlist_fallback_mappings(raw: Any) -> dict[str, str]:
-    """规范化 OpenList 播放只读逃生舱路径映射（dict[drive_or_prefix, openlist_mount_path]）。"""
+    """规范化 OpenList 播放兜底回退路径映射（dict[drive_or_prefix, openlist_mount_path]）。"""
     if raw is None:
         return {}
     if not isinstance(raw, dict):
@@ -83,12 +85,18 @@ def load_openlist_config(item: OpenListSetting, db: Session | None = None) -> di
     url = str(getattr(item, "url", "") or "").strip() or None
     token = str(getattr(item, "token", "") or "").strip()
     mappings = get_openlist_fallback_mappings(db) if db is not None else {}
-    return {"url": url, "has_token": bool(token), "fallback_mappings": mappings}
+    return {
+        "url": url,
+        "has_token": bool(token),
+        "fallback_mappings": mappings,
+        "fallback_pro_licensed": bool(_pro.enabled("openlist")),
+    }
 
 
 def update_openlist_setting(db: Session, *, payload: dict[str, object]) -> OpenListSetting:
     item = get_or_create_openlist_setting(db)
     prev_url = str(getattr(item, "url", "") or "").strip()
+    prev_token = item.token
     cross_origin_changed = False
 
     if "url" in payload:
@@ -125,21 +133,32 @@ def update_openlist_setting(db: Session, *, payload: dict[str, object]) -> OpenL
     elif cross_origin_changed:
         # INV-43: 跨源修改 OpenList URL 时必须自动清空旧 Token，防止凭据泄露至新源
         item.token = None
+    if (item.url or "").rstrip("/") != prev_url.rstrip("/") or item.token != prev_token:
+        write_config_raw(db, MAPPINGS_KEY, [], commit=False)
 
     if "fallback_mappings" in payload:
         try:
-            save_openlist_fallback_mappings(db, payload.get("fallback_mappings"))
+            normalized_mappings = normalize_openlist_fallback_mappings(payload.get("fallback_mappings"))
         except ValueError as exc:
             raise bad_request("OPENLIST_URL_INVALID", str(exc)) from exc
+        if normalized_mappings and not _pro.enabled("openlist"):
+            raise forbidden(
+                "LICENSE_PRO_REQUIRED",
+                "OpenList 播放兜底回退属于 Pro 进阶能力，请在「设置 → 授权」激活后使用（跨盘同步连接不受影响）",
+            )
+        write_config_raw(db, OPENLIST_FALLBACK_MAPPINGS_CONFIG_KEY, normalized_mappings, commit=False)
 
     db.flush()
     return item
 
 
 def export_openlist_declarative_section(db: Session, *, include_secrets: bool = False) -> dict[str, Any]:
-    """供 backup_restore 声明式导出 OpenList 配置（默认脱敏 token）。"""
+    """供 backup_restore 声明式导出 OpenList 配置（默认脱敏 token 与 URL 账密）。"""
+    from app.core.net_safety import mask_url_credentials
+
     item = get_openlist_setting_readonly(db)
-    url = str(getattr(item, "url", "") or "").strip() or None
+    raw_url = str(getattr(item, "url", "") or "").strip() or None
+    url = (raw_url if include_secrets else (mask_url_credentials(raw_url) if raw_url else None))
     token = str(getattr(item, "token", "") or "").strip()
     return {
         "url": url,
@@ -172,10 +191,12 @@ def import_openlist_declarative_section(
                 cross_origin_changed = True
             next_url = None
         else:
+            from app.core.settings import settings
+
             safe_url = validate_outbound_url(
                 str(u).strip(),
                 allow_private_networks=True,
-                allow_loopback=True,
+                allow_loopback=bool(settings.outbound_allow_loopback),
                 resolve_dns=True,
             )
             if prev_url and not is_same_origin(prev_url, safe_url):
@@ -203,6 +224,8 @@ def import_openlist_declarative_section(
     target = get_or_create_openlist_setting(db)
     target.url = next_url
     target.token = next_tok
+    if (next_url or "").rstrip("/") != prev_url.rstrip("/") or (next_tok or "") != prev_tok:
+        write_config_raw(db, MAPPINGS_KEY, [], commit=False)
     if "fallback_mappings" in raw_cfg:
         save_openlist_fallback_mappings(db, next_map)
     db.flush()
@@ -214,7 +237,7 @@ def test_openlist_escape_hatch_scoped(
     token: str | None = None,
     fallback_mappings: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """v3.3.0 WP-8: 零长持 DB 会话验证 OpenList 只读逃生舱连通性与全部映射可读性（INV-50）。
+    """v3.3.0 WP-8: 零长持 DB 会话验证 OpenList 连通性与播放兜底回退映射可读性（INV-50）。
 
     安全红线：
     - 全程 `validate_outbound_url` + 10s 超时 + 只读 `/api/fs/list`；
@@ -269,6 +292,12 @@ def test_openlist_escape_hatch_scoped(
     except ValueError as exc:
         raise bad_request("OPENLIST_URL_INVALID", str(exc)) from exc
 
+    if eff_mappings and not _pro.enabled("openlist"):
+        raise forbidden(
+            "LICENSE_PRO_REQUIRED",
+            "OpenList 播放兜底回退属于 Pro 进阶能力，请在「设置 → 授权」激活后使用（跨盘同步基础连通测试不受影响）",
+        )
+
     client = OpenListClient(safe_url, token=eff_token, timeout_seconds=10.0, max_retries=1)
 
     def _probe_dir(mount_path: str) -> tuple[bool, int, str]:
@@ -300,9 +329,9 @@ def test_openlist_escape_hatch_scoped(
     if not root_ok:
         summary = f"根路径连通失败：{root_msg}"
     elif not mapping_results:
-        summary = f"OpenList 连通正常（根目录约 {root_cnt} 项），尚未配置逃生舱映射"
+        summary = f"OpenList 连通正常（根目录约 {root_cnt} 项），尚未配置播放兜底回退映射"
     elif all_ok:
-        summary = f"OpenList 连通与全部 {len(mapping_results)} 条逃生舱映射均验证通过"
+        summary = f"OpenList 连通与全部 {len(mapping_results)} 条播放兜底回退映射均验证通过"
     else:
         failed_n = sum(1 for m in mapping_results if not m["ok"])
         summary = f"根路径正常，但有 {failed_n}/{len(mapping_results)} 条映射不可读，请核对挂载路径与只读权限"

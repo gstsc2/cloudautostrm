@@ -109,7 +109,7 @@ const sidecarEtaLabel = computed(() => formatEta(sidecarProgress.value?.eta_seco
             type="number"
             min="10"
             max="2000"
-            step="50"
+            step="10"
             class="h-8 text-xs"
             :disabled="!canWrite || mirroringSidecars || savingSidecarPrefs"
             @change="handleMaxFilesCommit"

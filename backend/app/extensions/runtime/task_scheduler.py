@@ -18,11 +18,12 @@ from app.db.session import SessionLocal, is_lock_error
 from app.models.drive_account import DriveAccount
 from app.models.task import Task
 from app.services.notifications.sender import send_runtime, send_runtime_async
+from app.core.net_safety import scrub_sensitive_text
 from app.services import audit
 from app.services.notifications.task_notify import (
     DRAMA_NOTIFY_TITLE,
-    build_scheduled_quality_tg_reply_markup,
     build_task_section,
+    dispatch_scheduled_drama_summary_notify,
 )
 from app.services.task_scheduler import get_or_create_task_scheduler_setting
 from app.services.drama_share_repair import repair_banned_drama_tasks
@@ -87,6 +88,21 @@ def _resolve_playback_log_ingest_interval_sec() -> int:
 class TaskSchedulerManager:
     def __init__(self):
         self.scheduler: BackgroundScheduler | None = None
+
+    def _schedule_ledger_cleanup(self, start_at):
+        from app.services.routing_v2.ledger_service import purge_expired_ledger_rows
+        from app.services.storage_mutation_retirement import run_wave2_recovery
+        self.scheduler.add_job(
+            run_wave2_recovery, kwargs={"limit": 50}, id="storage_mutation_recovery",
+            trigger=IntervalTrigger(minutes=5, jitter=20),
+            replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=90,
+        )
+        self.scheduler.add_job(
+            purge_expired_ledger_rows,
+            trigger=IntervalTrigger(minutes=5, start_date=start_at, jitter=20),
+            id="admission_ledger_retention",
+            replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=90,
+        )
 
     def start(self) -> None:
         if settings.environment == "test" or os.environ.get("PYTEST_CURRENT_TEST"):
@@ -162,6 +178,7 @@ class TaskSchedulerManager:
                 misfire_grace_time=600,
                 jitter=30,
             )
+            self._schedule_ledger_cleanup(interval_start_at)
             # T20: 每日 04:50 内置自动备份（错开 04:17 孤儿对账与 04:30 保留清理）
             try:
                 from app.services.backup_scheduler import load_backup_schedule_config
@@ -451,15 +468,23 @@ class TaskSchedulerManager:
                 self.apply_scheduled_plugin_jobs()
             except Exception as e:
                 logger.warning("独立定时插件调度重载失败: %s", e)
+        try:
+            from app.services.workflow_engine import sync_workflow_cron_jobs
+            sync_workflow_cron_jobs(self.scheduler)
+        except Exception as exc:
+            logger.warning("工作流调度重载失败: %s", type(exc).__name__)
 
     def _apply_115_life_delta_job(self) -> None:
         if self.scheduler is None:
             return
         from apscheduler.triggers.interval import IntervalTrigger
-        from app.services.lsdir_engine.delta_115 import poll_enabled_115_life_delta_accounts
+        from app.services.life_115_daemon import poll_delta_if_enabled
+        from app.services._parts_a3a.listeners import refresh
 
+        self.scheduler.add_job(refresh, trigger=IntervalTrigger(minutes=5), id="listener_refresh",
+                               replace_existing=True, max_instances=1, coalesce=True)
         self.scheduler.add_job(
-            poll_enabled_115_life_delta_accounts,
+            poll_delta_if_enabled,
             trigger=IntervalTrigger(minutes=2, jitter=20),
             id="life_delta_115_poll",
             replace_existing=True,
@@ -604,15 +629,15 @@ def run_drama_tasks() -> None:
 def _should_handoff_scheduled_drama_notify(task: Any, execution: Any, q_wait_cnt: int) -> bool:
     if str(getattr(execution, "status", "") or "").lower() != "success" or q_wait_cnt > 0:
         return False
-    from app.services.ingest_ownership import resolve_ingest_ownership
+    from app.services.task_stream_runner import execution_handoff
 
     with SessionLocal() as odb:
-        own = resolve_ingest_ownership(odb, account_name=getattr(task, "account_name", None), savepath=getattr(task, "savepath", None))
-    return bool(own.handoff_notify)
+        return execution_handoff(odb, task, execution, "notify")
 
 
 def _run_drama_tasks_body() -> None:
-    task_ids: list[int] = []
+    from app.services.drama_writer_scope import scheduled_execution
+    task_ids = []
     task_payloads: list[dict[str, Any]] = []
     with SessionLocal() as db:
         try:
@@ -622,14 +647,12 @@ def _run_drama_tasks_body() -> None:
             db.commit()
         except Exception:
             db.rollback()
-        rows = (
-            db.execute(select(Task.id, Task.task_uid, Task.account_name, Task.shareurl).where(Task.enabled.is_(True), Task.task_type == "drama").order_by(Task.id.asc()))
-            .all()
-        )
-        for tid, uid, account_name, shareurl in rows:
+        rows = db.execute(select(Task.id, Task.task_uid, Task.account_name, Task.shareurl, Task.updated_at)
+                          .where(Task.enabled.is_(True), Task.task_type == "drama").order_by(Task.id))
+        for tid, uid, account_name, shareurl, version in rows:
             if tid is None:
                 continue
-            task_ids.append(int(tid))
+            task_ids.append((int(tid), uid, version))
             task_payloads.append({"task_uid": uid, "account_name": account_name, "shareurl": shareurl})
 
     account_manager = None
@@ -643,11 +666,12 @@ def _run_drama_tasks_body() -> None:
             account_manager = None
 
     sections: list[str] = []
+    scheduled_entries: list[tuple[Task, Any, str]] = []
     waiting_quality_tasks: list[tuple[int, str]] = []
     linked_candidates: list[DramaLinkedBatchItem] = []
     auto_delete_candidates: list[tuple[int, Any]] = []
 
-    for index, task_id in enumerate(task_ids):
+    for index, (task_id, uid, version) in enumerate(task_ids):
         if index > 0:
             # 任务之间随机间隔，避免连续请求过于密集
             _random_sleep(settings.drama_schedule_task_interval_max_seconds, "任务间隔")
@@ -656,14 +680,15 @@ def _run_drama_tasks_body() -> None:
             try:
                 with SessionLocal() as db:
                     task = db.get(Task, int(task_id))
-                if task is None:
+                if (task is None or not task.enabled or task.task_type != "drama"
+                        or task.task_uid != uid or task.updated_at != version):
                     break
                 from app.extensions.runtime.drama_orchestrator import DramaRunOrchestrator
-                execution = DramaRunOrchestrator.run_task_unified(
-                    None, task, entrypoint="scheduled_run", account_manager=account_manager,
-                    init_account_for_task=False, defer_plugins=False, allow_drama_plugins=True,
-                    keep_runtime_tree=True, repair_banned_after=False, audit_source=audit.SOURCE_SCHEDULER,
-                )
+                with scheduled_execution(task):
+                    execution = DramaRunOrchestrator.run_task_unified(
+                        None, task, entrypoint="scheduled_run", account_manager=account_manager,
+                        init_account_for_task=False, defer_plugins=False, allow_drama_plugins=True,
+                        keep_runtime_tree=True, repair_banned_after=False, audit_source=audit.SOURCE_SCHEDULER)
                 try:
                     auto_update_lines = _extract_execution_log_section_lines(str(getattr(execution, "run_log", "") or ""), "自动换链")
                     if auto_update_lines:
@@ -681,25 +706,23 @@ def _run_drama_tasks_body() -> None:
                         should_notify = False
                     if should_notify and section:
                         sections.append(section)
+                        scheduled_entries.append((task, execution, section))
                     if q_wait_cnt > 0 and int(getattr(task, "id", 0) or 0) > 0:
                         waiting_quality_tasks.append((int(task.id), str(getattr(task, "taskname", "") or f"任务#{task.id}")))
                 except Exception as sec_exc:
                     logger.debug("构建追剧通知分段略过: %s", sec_exc)
                 try:
                     if should_trigger_linked_sync_for_drama_execution(execution):
-                        from app.services.drama_linked_pipeline import resolve_drama_linked_account_id
+                        from app.services.task_stream_runner import _extract_linked_context
 
                         tid_val = int(getattr(task, "id", 0) or 0)
                         uid = str(getattr(task, "task_uid", "") or "").strip() or (f"task-{tid_val}" if tid_val > 0 else "")
-                        task_data = getattr(execution, "_runtime_task_data", None)
-                        tree = getattr(execution, "_runtime_tree", None)
-                        savepath = str((task_data or {}).get("savepath") or getattr(task, "savepath", "") or "").strip()
-                        changed_dirs = getattr(tree, "_changed_relative_dirs", None)
+                        _, found_id, savepath, changed_dirs = _extract_linked_context(
+                            task, execution, session_factory=SessionLocal,
+                        )
                         normalized_changed_dirs = [
                             str(item or "").strip() for item in (changed_dirs or []) if str(item or "").strip()
                         ]
-                        with SessionLocal() as ldb:
-                            found_id = resolve_drama_linked_account_id(ldb, task=task, execution=execution)
                         account_id = int(found_id or 0)
                         if uid and account_id > 0 and savepath:
                             linked_candidates.append(
@@ -720,31 +743,14 @@ def _run_drama_tasks_body() -> None:
                 if attempt < max_attempts and is_lock_error(exc):
                     time.sleep(0.2 * attempt)
                     continue
-                logger.warning("追剧任务调度执行异常 task_id=%s err=%s", task_id, str(exc))
+                logger.warning("追剧任务调度执行异常 task_id=%s err=%s", task_id, scrub_sensitive_text(str(exc)))
                 break
             except Exception as exc:
-                logger.warning("追剧任务调度执行失败 task_id=%s err=%s", task_id, str(exc))
+                logger.warning("追剧任务调度执行失败 task_id=%s err=%s", task_id, scrub_sensitive_text(str(exc)))
                 break
 
     if sections:
-        try:
-            joined = "\n\n".join(sections)
-            tg_markup = build_scheduled_quality_tg_reply_markup(waiting_quality_tasks)
-            send_runtime_async(
-                DRAMA_NOTIFY_TITLE,
-                joined,
-                event_key="task_done",
-                ctx={
-                    "task_name": f"追剧定时任务（{len(sections)} 项更新）",
-                    "count": len(sections),
-                    "status": "success",
-                    "reason": joined,
-                },
-                job_name="追剧定时汇总通知",
-                tg_reply_markup=tg_markup,
-            )
-        except Exception as notify_exc:
-            logger.debug("追剧定时汇总通知入队跳过: %s", notify_exc)
+        dispatch_scheduled_drama_summary_notify(scheduled_entries, sections, waiting_quality_tasks)
     with SessionLocal() as db:
         try:
             logger.info("追剧任务调度阶段: 封禁修复")
@@ -780,7 +786,7 @@ def _run_drama_tasks_body() -> None:
                     if cand_tid <= 0:
                         continue
                     try:
-                        deleted_ok, _del_reason = maybe_auto_delete_completed_drama_task(
+                        deleted_ok, del_reason = maybe_auto_delete_completed_drama_task(
                             ddb,
                             cand_tid,
                             execution=cand_exec,
@@ -788,6 +794,8 @@ def _run_drama_tasks_body() -> None:
                         )
                         if deleted_ok:
                             deleted_cnt += 1
+                        elif del_reason:
+                            logger.info("追剧调度保留任务 task_id=%s 原因=%s", cand_tid, del_reason)
                     except Exception as del_item_exc:
                         logger.warning("追剧完结自动删除单项失败 task_id=%s err=%s", cand_tid, del_item_exc)
                 if deleted_cnt > 0:
@@ -908,6 +916,8 @@ def run_drive_account_probe() -> None:
 
 
 def _run_drive_account_probe_body(hb_probe: Any = None) -> None:
+    from app.services.quota_scheduler import background_slot, BudgetBusy
+
     def _is_sqlite_locked(exc: Exception) -> bool:
         if not isinstance(exc, OperationalError):
             return False
@@ -961,43 +971,32 @@ def _run_drive_account_probe_body(hb_probe: Any = None) -> None:
                     account = rdb.get(DriveAccount, account_id)
                     prev_status = getattr(account, "runtime_status", None) if account is not None else None
                     prev_enabled = bool(getattr(account, "enabled", True)) if account is not None else True
-                with SessionLocal() as db:
+                with background_slot("probe"), SessionLocal() as db:
                     probed = probe_drive_account(db, account_id)
                     new_status = getattr(probed, "runtime_status", None)
                     new_enabled = bool(getattr(probed, "enabled", True))
-                    last_error = str(getattr(probed, "last_error", "") or "").strip()
-                    notify_content = None
-                    if (prev_enabled and not new_enabled) or (
-                        prev_status == "active" and new_status in {"inactive", "error"} and new_status != prev_status
-                    ):
-                        lines = [
-                            "驱动账号状态异常",
-                            "触发: 自动探测",
-                            f"账号: {getattr(probed, 'name', '')} (id={account_id})",
-                            f"类型: {getattr(probed, 'drive_type', '')}",
-                            f"状态: {prev_status or '-'} -> {new_status or '-'}",
-                            f"启用: {prev_enabled} -> {new_enabled}",
-                        ]
-                        if last_error:
-                            lines.append(f"错误: {last_error}")
-                        notify_content = "\n".join(lines)
+                    from .probe_notice import build_probe_notice
+                    notify_content = build_probe_notice(probed, account_id, prev_status, prev_enabled)
                     if notify_content:
                         db.commit()
                         send_runtime_async(
                             DRAMA_NOTIFY_TITLE,
                             notify_content,
                             event_key="drive_account_error",
-                            ctx={"account": str(getattr(probed, "name", "") or ""), "status": str(new_status or ""), "reason": notify_content},
+                            ctx={"account": scrub_sensitive_text(str(getattr(probed, "name", "") or "")), "status": str(new_status or ""), "reason": notify_content},
                             job_name=f"账号探测告警:{account_id}",
                         )
                     probed_status = str(new_status or "").strip() or None
                     ok += 1
                     break
+            except BudgetBusy:
+                skipped += 1
+                break
             except OperationalError as exc:
                 if attempt < max_attempts and _is_sqlite_locked(exc):
                     time.sleep(0.2 * attempt)
                     continue
-                logger.warning("驱动账号自动探测异常 account_id=%s err=%s", account_id, str(exc))
+                logger.warning("驱动账号自动探测异常 account_id=%s err=%s", account_id, scrub_sensitive_text(str(exc)))
                 failed += 1
                 break
             except Exception as exc:
@@ -1013,29 +1012,29 @@ def _run_drive_account_probe_body(hb_probe: Any = None) -> None:
                             if not transient:
                                 account.runtime_status = "inactive"
                             account.last_error = (
-                                f"网络或接口暂时异常（未降级状态）：{exc}" if transient else str(exc)
+                                f"网络或接口暂时异常（未降级状态）：{scrub_sensitive_text(str(exc))}" if transient else scrub_sensitive_text(str(exc))
                             )
                             db.commit()
                             if not transient and (prev_enabled or prev_status == "active"):
                                 lines = [
-                                    "驱动账号状态异常",
+                                    "网盘账号状态异常",
                                     "触发: 自动探测",
                                     f"账号: {getattr(account, 'name', '')} (id={account_id})",
                                     f"类型: {getattr(account, 'drive_type', '')}",
                                     f"状态: {prev_status or '-'} -> inactive",
                                     f"启用: {prev_enabled} -> {bool(getattr(account, 'enabled', True))}",
-                                    f"错误: {str(exc)}",
+                                    f"错误: {scrub_sensitive_text(str(exc))}",
                                 ]
                                 send_runtime_async(
                                     DRAMA_NOTIFY_TITLE,
-                                    "\n".join(lines),
+                                    scrub_sensitive_text("\n".join(lines)),
                                     event_key="drive_account_error",
-                                    ctx={"account": str(getattr(account, "name", "") or ""), "status": "inactive", "reason": str(exc)},
+                                    ctx={"account": scrub_sensitive_text(str(getattr(account, "name", "") or "")), "status": "inactive", "reason": scrub_sensitive_text(str(exc))},
                                     job_name=f"账号探测失败:{account_id}",
                                 )
                 except Exception:
-                    logger.exception("驱动账号自动探测失败后的状态回写异常 account_id=%s", account_id)
-                logger.warning("驱动账号自动探测失败 account_id=%s err=%s", account_id, str(exc))
+                    logger.warning("驱动账号自动探测失败后的状态回写异常 account_id=%s", account_id)
+                logger.warning("驱动账号自动探测失败 account_id=%s err=%s", account_id, scrub_sensitive_text(str(exc)))
                 failed += 1
                 break
 
@@ -1049,34 +1048,34 @@ def _run_drive_account_probe_body(hb_probe: Any = None) -> None:
 
         max_signin_attempts = 3
         for attempt in range(1, max_signin_attempts + 1):
-            with SessionLocal() as sdb:
-                try:
+            try:
+                with background_slot("probe"), SessionLocal() as sdb:
                     sign_in_drive_account(sdb, account_id, trigger="scheduler")
                     sdb.commit()
                     break
-                except ApiError as exc:
-                    sdb.rollback()
-                    if exc.code in {"DRIVE_SIGNIN_UNSUPPORTED"}:
-                        logger.info("驱动账号自动签到不支持 account_id=%s", account_id)
-                    else:
-                        logger.warning(
-                            "驱动账号自动签到失败 account_id=%s code=%s msg=%s",
-                            account_id,
-                            exc.code,
-                            exc.message,
-                        )
-                    break
-                except OperationalError as exc:
-                    sdb.rollback()
-                    if attempt < max_signin_attempts and _is_sqlite_locked(exc):
-                        time.sleep(0.2 * attempt)
-                        continue
-                    logger.warning("驱动账号自动签到异常 account_id=%s err=%s", account_id, str(exc))
-                    break
-                except Exception as exc:
-                    sdb.rollback()
-                    logger.warning("驱动账号自动签到异常 account_id=%s err=%s", account_id, str(exc))
-                    break
+            except BudgetBusy:
+                skipped += 1
+                break
+            except ApiError as exc:
+                if exc.code in {"DRIVE_SIGNIN_UNSUPPORTED"}:
+                    logger.info("驱动账号自动签到不支持 account_id=%s", account_id)
+                else:
+                    logger.warning(
+                        "驱动账号自动签到失败 account_id=%s code=%s msg=%s",
+                        account_id,
+                        exc.code,
+                        scrub_sensitive_text(exc.message),
+                    )
+                break
+            except OperationalError as exc:
+                if attempt < max_signin_attempts and _is_sqlite_locked(exc):
+                    time.sleep(0.2 * attempt)
+                    continue
+                logger.warning("驱动账号自动签到异常 account_id=%s err=%s", account_id, scrub_sensitive_text(str(exc)))
+                break
+            except Exception as exc:
+                logger.warning("驱动账号自动签到异常 account_id=%s err=%s", account_id, scrub_sensitive_text(str(exc)))
+                break
 
     logger.info("驱动账号自动探测完成 ok=%s skipped=%s failed=%s", ok, skipped, failed)
 
@@ -1120,87 +1119,55 @@ def run_subscriptions_auto_sync() -> None:
         stage="douban",
         timeout_seconds=600.0,
     ) as hb:
-        with SessionLocal() as db:
-            try:
-                from app.services.subscriptions import run_due_douban_subscriptions
+        from app.services import extended_subscriptions, subscriptions
 
-                res = run_due_douban_subscriptions(db)
-                if int(res.get("checked") or 0) > 0:
-                    db.commit()
-                    logger.info(
-                        "豆瓣订阅定时同步完成 checked=%s synced=%s failed=%s",
-                        res.get("checked"),
-                        res.get("synced"),
-                        res.get("failed"),
-                    )
-                else:
-                    db.rollback()
-            except Exception as exc:
-                db.rollback()
-                logger.warning("豆瓣订阅定时同步失败: %s", exc)
-
-        for label, fn_name in (
-            ("关键词订阅", "run_due_keyword_subscriptions"),
-            ("RSS 订阅", "run_due_rss_subscriptions"),
-            ("TMDB 订阅", "run_due_tmdb_subscriptions"),
+        for label, sync in (
+            ("豆瓣订阅", subscriptions.run_due_douban_subscriptions),
+            ("关键词订阅", extended_subscriptions.run_due_keyword_subscriptions),
+            ("RSS 订阅", extended_subscriptions.run_due_rss_subscriptions),
+            ("TMDB 订阅", extended_subscriptions.run_due_tmdb_subscriptions),
         ):
-            hb.beat(fn_name)
-            with SessionLocal() as db:
-                try:
-                    from app.services import extended_subscriptions as ext_sub
-
-                    fn = getattr(ext_sub, fn_name)
-                    res = fn(db)
-                    if int(res.get("checked") or 0) > 0:
-                        db.commit()
-                        logger.info("%s定时同步完成 %s", label, res)
-                    else:
-                        db.rollback()
-                except Exception as exc:
-                    db.rollback()
-                    logger.warning("%s定时同步失败: %s", label, exc)
+            hb.beat(sync.__name__)
+            try:
+                res = sync(None)
+                if res.get("checked"):
+                    logger.info("%s定时同步完成 %s", label, res)
+            except Exception as exc:
+                logger.warning("%s定时同步失败: %s", label, exc)
 
         hb.beat("drama_auto_search")
-        with SessionLocal() as db:
-            try:
-                from app.services.drama_share_autoupdate import run_auto_search_drama_tasks
+        try:
+            from app.services.drama_share_autoupdate import run_auto_search_drama_tasks
 
-                res = run_auto_search_drama_tasks(db)
-                if int(res.get("checked") or 0) > 0:
-                    db.commit()
-                    logger.info("追剧任务自动搜源定时完成 %s", res)
-                else:
-                    db.rollback()
-            except Exception as exc:
-                db.rollback()
-                logger.warning("追剧任务自动搜源定时失败: %s", exc)
+            res = run_auto_search_drama_tasks()
+            if res["checked"]:
+                logger.info("追剧任务自动搜源定时完成 %s", res)
+        except Exception as exc:
+            logger.warning("追剧任务自动搜源定时失败: %s", exc)
+
+        hb.beat("drama_gap_fill")
+        from app.services.drama_gap_fill_runtime import run_scheduled_gap_fill_safe
+        run_scheduled_gap_fill_safe()
 
 
 def run_hdhive_daily_checkin() -> None:
     """每日定时为开启自动签到的 HDHive 账号执行签到。"""
     if _skip_if_scheduler_paused("HDHive 每日签到"):
         return
-    with SessionLocal() as db:
-        try:
-            from app.services.builtin_extensions import is_builtin_module_enabled
-            from app.services.hdhive import run_due_hdhive_checkins
+    _run_checkins(sites=False)
 
+
+def _run_checkins(*, sites: bool) -> None:
+    from app.services._parts_a3a.checkins import run_checkins
+    from app.services.builtin_extensions import is_builtin_module_enabled
+
+    try:
+        with SessionLocal() as db:
             if not is_builtin_module_enabled(db, "site_checkin"):
                 return
-            res = run_due_hdhive_checkins(db)
-            if int(res.get("checked") or 0) > 0:
-                db.commit()
-                logger.info(
-                    "HDHive 定时签到完成 checked=%s ok=%s failed=%s",
-                    res.get("checked"),
-                    res.get("ok"),
-                    res.get("failed"),
-                )
-            else:
-                db.rollback()
-        except Exception as exc:
-            db.rollback()
-            logger.warning("HDHive 定时签到失败: %s", exc)
+        logger.info("每日自动签到完成 %s", run_checkins(SessionLocal, sites=sites))
+    except Exception as exc:
+        logger.warning("每日自动签到失败: %s", type(exc).__name__)
 
 
 def run_daily_strm_reconcile() -> None:
@@ -1223,8 +1190,11 @@ def run_daily_strm_reconcile() -> None:
             try:
                 from app.services.dl302_strm import reconcile_orphan_strm_files
 
+                db.info["reconcile_scope"] = True
                 res = reconcile_orphan_strm_files(db, dry_run=False, trigger="scheduler")
                 db.commit()
+                if res.get("reason") == "memory_guard":
+                    return
                 logger.info(
                     "每日 STRM 孤儿对账完成 orphans=%s trashed=%s",
                     res.get("orphan_count"),
@@ -1239,7 +1209,8 @@ def run_daily_retention_cleanup() -> None:
     """R2-53 / T21: 每日 04:30 按配置保留天数清理过期运行日志、历史整理文件记录与播放记录（保留 planned）。"""
     from app.db.session import session_scope
     from app.services.retention_cleanup import run_retention_cleanup
-
+    if _skip_if_scheduler_paused("每日保留期清理"):
+        return
     with session_scope(auto_commit=False) as db:
         try:
             res = run_retention_cleanup(
@@ -1257,22 +1228,15 @@ def run_daily_retention_cleanup() -> None:
                 res.get("deleted_playback_records"),
             )
             # R2-152: 同步执行到期软删除记录的定时真删清理
-            try:
-                from app.services.drive_trash import purge_expired_soft_delete_items
-
-                sd_res = purge_expired_soft_delete_items(db, trigger="scheduler")
-                if int(sd_res.get("purged") or 0) > 0 or int(sd_res.get("failed") or 0) > 0:
-                    logger.info(
-                        "每日软删除过期清理完成 purged=%s failed=%s",
-                        sd_res.get("purged"),
-                        sd_res.get("failed"),
-                    )
-            except Exception as sd_exc:
-                db.rollback()
-                logger.warning("每日软删除过期清理失败: %s", sd_exc)
+            db.commit()
         except Exception as exc:
-            db.rollback()
-            logger.warning("每日保留期清理失败: %s", exc)
+            logger.warning("每日保留期清理失败: %s", type(exc).__name__)
+    try:
+        from app.services.drive_trash import purge_expired_soft_delete_items
+        result = purge_expired_soft_delete_items(trigger="scheduler")
+        logger.info("每日软删清理 purged=%s failed=%s", result.get("purged"), result.get("failed"))
+    except Exception as exc:
+        logger.warning("每日软删除过期清理失败: %s", type(exc).__name__)
 
 
 def run_daily_backup() -> None:
@@ -1370,6 +1334,7 @@ def run_flush_quiet_notifications() -> None:
         return
     with SessionLocal() as db:
         try:
+            db.info["notification_worker"] = True
             flushed = flush_pending_notifications(db)
             if flushed > 0:
                 db.commit()
@@ -1413,18 +1378,7 @@ def run_daily_site_checkins() -> None:
     """每日定时站点签到（聚影 jying.top + HDHive/re0.me）。"""
     if _skip_if_scheduler_paused("资源站点每日自动签到"):
         return
-    with SessionLocal() as db:
-        try:
-            from app.services.builtin_extensions import is_builtin_module_enabled
-            from app.services.resource_search import run_due_site_checkins
-
-            if not is_builtin_module_enabled(db, "site_checkin"):
-                return
-            res = run_due_site_checkins(db)
-            logger.info("每日站点自动签到完成: %s", res)
-        except Exception as exc:
-            db.rollback()
-            logger.warning("每日站点自动签到失败: %s", exc)
+    _run_checkins(sites=True)
 
 
 def run_daily_subscription_digest() -> None:

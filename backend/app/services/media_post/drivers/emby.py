@@ -1,4 +1,6 @@
 import logging
+import re
+from app.core.net_safety import scrub_sensitive_text
 
 from app.services.media_post.drivers.safe_http import safe_media_request
 
@@ -52,12 +54,12 @@ class Emby:
                 task.setdefault("addition", {})[self.plugin_name] = task_config
                 return task
 
-    def _emby_request(self, method: str, sub_path: str, *, timeout: float | tuple[float, float] = 15, **kwargs):
+    def _emby_request(self, method: str, sub_path: str, *, timeout: float | tuple[float, float] = (5.0, 30.0), **kwargs):
         """v2.50.0 (M-22): 兼容 Emby（/emby/...）与无前缀 Jellyfin（/...）的 404 自动回退请求（逐跳 SSRF 校验）。"""
         base = str(self.url or "").rstrip("/")
         clean_sub = "/" + str(sub_path or "").lstrip("/")
         resp = safe_media_request(method, f"{base}/emby{clean_sub}", timeout=timeout, **kwargs)
-        if resp.status_code == 404:
+        if resp.status_code == 404 and not (method == "DELETE" and "could not find a part of the path" in resp.text.lower()):
             resp = safe_media_request(method, f"{base}{clean_sub}", timeout=timeout, **kwargs)
         return resp
 
@@ -96,7 +98,7 @@ class Emby:
         }
         try:
             response = self._emby_request(
-                "POST", f"/Items/{emby_id}/Refresh", headers=headers, params=querystring, timeout=15
+                "POST", f"/Items/{emby_id}/Refresh", headers=headers, params=querystring
             )
             if response.status_code in (200, 204) and response.text == "":
                 logger.info("🎞️ 刷新Emby/Jellyfin媒体库：成功")
@@ -119,7 +121,7 @@ class Emby:
         }
         try:
             response = self._emby_request(
-                "POST", f"/Items/{library_id}/Refresh", headers=self._auth_headers(), params=querystring, timeout=15
+                "POST", f"/Items/{library_id}/Refresh", headers=self._auth_headers(), params=querystring
             )
             return response.status_code in (200, 204)
         except Exception as exc:
@@ -179,7 +181,7 @@ class Emby:
         endpoints = [f"/Users/{uid}/Items", "/Items"] if uid else ["/Items"]
         for endpoint in endpoints:
             try:
-                response = self._emby_request("GET", endpoint, headers=headers, params=querystring, timeout=15)
+                response = self._emby_request("GET", endpoint, headers=headers, params=querystring)
                 ctype = str(response.headers.get("Content-Type") or "")
                 if response.status_code == 200 and "application/json" in ctype:
                     data = response.json()
@@ -204,7 +206,7 @@ class Emby:
         if not self.url or not self.token:
             return []
         try:
-            resp = self._emby_request("GET", "/Library/VirtualFolders", headers=self._auth_headers(), timeout=10)
+            resp = self._emby_request("GET", "/Library/VirtualFolders", headers=self._auth_headers())
             if resp.status_code != 200:
                 return []
             raw = resp.json()
@@ -234,7 +236,7 @@ class Emby:
         if not self.url or not self.token:
             return False
         try:
-            resp = self._emby_request("POST", "/Library/Refresh", headers=self._auth_headers(), timeout=15)
+            resp = self._emby_request("POST", "/Library/Refresh", headers=self._auth_headers())
             return resp.status_code in (200, 204)
         except Exception as exc:
             logger.warning("Emby refresh_library_root 异常: %s", exc)
@@ -267,7 +269,7 @@ class Emby:
         got_ok_response = False
         for endpoint in endpoints:
             try:
-                resp = self._emby_request("GET", endpoint, headers=self._auth_headers(), params=params, timeout=10)
+                resp = self._emby_request("GET", endpoint, headers=self._auth_headers(), params=params)
                 ctype = str(resp.headers.get("Content-Type") or "")
                 if resp.status_code != 200 or "application/json" not in ctype:
                     continue
@@ -280,25 +282,34 @@ class Emby:
                     item_path = self._norm_emby_path(str(item.get("Path") or "")).casefold()
                     if not item_path:
                         continue
-                    if (
-                        item_path == norm_dir_low
-                        or norm_dir_low.startswith(item_path + "/")
-                        or item_path.startswith(norm_dir_low + "/")
-                    ):
+                    if item_path == norm_dir_low or norm_dir_low.startswith(item_path + "/"):
                         return True
+                    # Movies expose a file path. A child Series folder does not prove its parent is indexed.
+                    if item_path.startswith(norm_dir_low + "/"):
+                        rel = item_path[len(norm_dir_low) + 1:]
+                        if "/" not in rel and rel.endswith(".strm"):
+                            return True
                 break
             except Exception as exc:
                 logger.debug("Emby has_media_at_path(%s) failed: %s", endpoint, exc)
         return False if got_ok_response else None
 
-    def _query_item_ids_for_strm_path(self, mapped_strm_path: str) -> list[str]:
+    def _series_empty(self, item, item_id):
+        count = item.get("ChildCount")
+        if count is not None:
+            return type(count) is int and count == 0
+        resp = self._emby_request("GET", "/Items", headers=self._auth_headers(),
+                                  params={"ParentId": item_id, "Recursive": "true", "Limit": 1})
+        data = resp.json() if resp.status_code == 200 else None
+        return isinstance(data, dict) and data.get("Items") == [] and data.get("TotalRecordCount", 0) == 0
+
+    def _query_item_ids_for_strm_path(self, mapped_strm_path: str, *, directory=False) -> list[str]:
         """精确按映射后的 .strm 完整路径反查 Emby ItemId（严格比对 item.Path，绝不误删异路径条目）。"""
         import posixpath
 
         norm_target = self._norm_emby_path(mapped_strm_path)
-        if not norm_target or not norm_target.lower().endswith(".strm"):
+        if not norm_target or (not directory and not norm_target.lower().endswith(".strm")):
             return []
-        target_low = norm_target.casefold()
         stem = posixpath.splitext(posixpath.basename(norm_target))[0].strip()
         uid = self._resolve_visible_user_id()
         endpoints = [f"/Users/{uid}/Items", "/Items"] if uid else ["/Items"]
@@ -307,7 +318,7 @@ class Emby:
             {
                 "Recursive": "true",
                 "Fields": "Path",
-                "IncludeItemTypes": "Episode,Movie,Video",
+                "IncludeItemTypes": "Series,Movie" if directory else "Episode,Movie,Video",
                 "Path": norm_target,
                 "Limit": 20,
             }
@@ -317,7 +328,7 @@ class Emby:
                 {
                     "Recursive": "true",
                     "Fields": "Path",
-                    "IncludeItemTypes": "Episode,Movie,Video",
+                    "IncludeItemTypes": "Series,Movie" if directory else "Episode,Movie,Video",
                     "SearchTerm": stem,
                     "Limit": 30,
                 }
@@ -327,7 +338,7 @@ class Emby:
         for params in query_variants:
             for endpoint in endpoints:
                 try:
-                    resp = self._emby_request("GET", endpoint, headers=self._auth_headers(), params=params, timeout=10)
+                    resp = self._emby_request("GET", endpoint, headers=self._auth_headers(), params=params)
                     ctype = str(resp.headers.get("Content-Type") or "")
                     if resp.status_code != 200 or "application/json" not in ctype:
                         continue
@@ -338,7 +349,11 @@ class Emby:
                             continue
                         item_id = str(item.get("Id") or "").strip()
                         item_path = self._norm_emby_path(str(item.get("Path") or ""))
-                        if item_id and item_path.casefold() == target_low and item_id not in matched_ids:
+                        if directory and item.get("Type") not in {"Series", "Movie"}:
+                            continue
+                        if re.fullmatch(r"[a-zA-Z0-9_-]+", item_id) and item_path == norm_target and item_id not in matched_ids:
+                            if directory and item.get("Type") == "Series" and not self._series_empty(item, item_id):
+                                continue
                             matched_ids.append(item_id)
                     break
                 except Exception as exc:
@@ -347,7 +362,8 @@ class Emby:
                 break
         return matched_ids
 
-    def delete_items_by_paths(self, mapped_strm_paths: list[str] | tuple[str, ...]) -> dict[str, object]:
+    def delete_items_by_paths(self, mapped_strm_paths: list[str] | tuple[str, ...], *, directory=False,
+                              still_missing=None, retry=None) -> dict[str, object]:
         """三端删除联动：对精确命中已删 .strm 路径的 Emby 条目调用 DELETE /emby/Items/{id}。"""
         deleted_ids: list[str] = []
         matched_paths: list[str] = []
@@ -360,17 +376,33 @@ class Emby:
         seen: set[str] = set()
         for raw_p in mapped_strm_paths or ():
             np = self._norm_emby_path(str(raw_p or ""))
-            if np and np.lower().endswith(".strm") and np not in seen:
+            if np and (directory or np.lower().endswith(".strm")) and np not in seen:
                 seen.add(np)
                 clean_paths.append(np)
 
         for mp in clean_paths[:100]:
             if permission_denied:
                 break
-            item_ids = self._query_item_ids_for_strm_path(mp)
+            item_ids = (self._query_item_ids_for_strm_path(mp, directory=True) if directory
+                        else self._query_item_ids_for_strm_path(mp))
+            if directory and len(item_ids) != 1:
+                continue
             for item_id in item_ids:
                 try:
-                    resp = self._emby_request("DELETE", f"/Items/{item_id}", headers=self._auth_headers(), timeout=15)
+                    if still_missing and not still_missing(mp):
+                        continue
+
+                    def send(key=item_id):
+                        return self._emby_request("DELETE", f"/Items/{key}", headers=self._auth_headers(), timeout=15)
+
+                    resp = send()
+                    if retry and resp.status_code == 404 and "could not find a part of the path" in resp.text.lower():
+                        repeated = retry(mp, send)
+                        if repeated is not None:
+                            resp = repeated
+                        if resp.status_code == 404:
+                            errors.append(f"DELETE /Items/{item_id} missing parent")
+                            continue
                     if resp.status_code in (200, 204):
                         deleted_ids.append(item_id)
                         if mp not in matched_paths:
@@ -384,7 +416,7 @@ class Emby:
                     else:
                         errors.append(f"DELETE /Items/{item_id} HTTP {resp.status_code}")
                 except Exception as exc:
-                    errors.append(f"DELETE /Items/{item_id}: {exc}")
+                    errors.append(f"DELETE /Items/{item_id}: {scrub_sensitive_text(str(exc))}")
         return {
             "deleted_ids": deleted_ids,
             "deleted_count": len(deleted_ids),

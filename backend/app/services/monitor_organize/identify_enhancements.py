@@ -68,13 +68,16 @@ def run_ai_stage_with_copy_guard(
     if orig_stage == "tmdb":
         trial = copy.deepcopy(result)
         trial.tmdb_id = None
+        trial.verified_detail, trial.season_years = False, ()
+        trial.tmdb_score = trial.ai_verified_tmdb_score = 0.0
         apply_ai_fn(db, trial, parse, file_name=file_name, parent_dir=parent_dir, sibling_names=sibling_names)
         if getattr(trial, "tmdb_id", None):
             # 仅当 AI 产出经 TMDB 二次核验有效的 tmdb_id 时才替换原结果
             for attr in (
                 "media_type", "tmdb_id", "title", "year", "season", "episode",
                 "is_pack", "is_variety", "stage", "confidence", "needs_confirm",
-                "details", "candidates", "reason", "ai_verified_tmdb_score",
+                "details", "candidates", "reason", "ai_verified_tmdb_score", "tmdb_score",
+                "verified_detail", "season_years",
             ):
                 setattr(result, attr, getattr(trial, attr))
         else:

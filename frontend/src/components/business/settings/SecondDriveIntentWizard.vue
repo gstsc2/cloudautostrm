@@ -141,10 +141,10 @@ function choose(kind: SecondDriveIntentKind) {
       >
         <div class="flex items-center gap-1.5 font-semibold text-[hsl(var(--foreground))]">
           <HardDrive class="h-3.5 w-3.5 shrink-0 text-[hsl(var(--primary))]" />
-          <span>第 2 个独立存片盘</span>
+          <span>第 2 个常规 / 主存盘</span>
         </div>
         <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-          作为独立网盘单独管理影视目录与 STRM，适合按类型分区存片。
+          作为新的常规 / 主存盘单独管理影视目录与 STRM，适合按类型分区存片，后续也可随时挂播放子号。
         </p>
       </button>
     </div>
@@ -188,7 +188,7 @@ function choose(kind: SecondDriveIntentKind) {
           <span>零流量秒传灾备盘</span>
         </div>
         <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-          作为 CAS 跨盘自动秒传灾备源，主盘限速或维护时无感切换播放，无需在 Emby 重复挂载海报库。
+          仅存其他盘的秒传灾备副本并自动顶班播放，不参与订阅追剧、监控整理，也不生成 STRM
         </p>
       </button>
     </div>

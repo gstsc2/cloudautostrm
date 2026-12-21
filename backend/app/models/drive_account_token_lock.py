@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from sqlalchemy import Float, ForeignKey, Integer, String
+from sqlalchemy import ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.crypto import EncryptedText
-from app.db.base import Base
+from app.db.base import Base, EPOCH_SECONDS
 
 
 class DriveAccountTokenLock(Base):
@@ -24,8 +24,8 @@ class DriveAccountTokenLock(Base):
         EncryptedText("drive_account_token_locks", "refresh_token"),
         nullable=True,
     )
-    locked_at_epoch: Mapped[float] = mapped_column(Float, nullable=False, server_default="0")
-    expires_at_epoch: Mapped[float] = mapped_column(Float, nullable=False, server_default="0")
+    locked_at_epoch: Mapped[float] = mapped_column(EPOCH_SECONDS, nullable=False, server_default="0")
+    expires_at_epoch: Mapped[float] = mapped_column(EPOCH_SECONDS, nullable=False, server_default="0")
 
 
 __all__ = ["DriveAccountTokenLock"]

@@ -5,6 +5,7 @@ import { VueQueryPlugin, QueryClient } from "@tanstack/vue-query";
 import App from "./App.vue";
 import router from "./router";
 import "./styles/globals.css";
+import { trySingleChunkReload } from "./utils/chunkReload";
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -22,6 +23,13 @@ app.use(router);
 app.use(VueQueryPlugin, { queryClient });
 
 app.mount("#app");
+
+if (typeof window !== "undefined") {
+  window.addEventListener("vite:preloadError", (event) => {
+    event.preventDefault();
+    trySingleChunkReload();
+  });
+}
 
 if (typeof window !== "undefined" && "serviceWorker" in navigator) {
   const hadController = Boolean(navigator.serviceWorker.controller);

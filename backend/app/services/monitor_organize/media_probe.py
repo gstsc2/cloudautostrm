@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+from app.services import pro_engine_bridge as _pro
+
 import base64
 from dataclasses import dataclass, field
 import logging
@@ -24,11 +26,10 @@ import struct
 import subprocess
 import tempfile
 from typing import Any
-from urllib.parse import urljoin
-
-import requests
 from sqlalchemy.orm import Session
 
+from app.core.playback_contract import resolve_dl2_drive_key
+from app.services import media_head_probe
 from app.core.errors import bad_request
 from app.core.net_safety import (
     humanize_adapter_error,
@@ -237,11 +238,14 @@ def _resolve_cloud_stream_target(
     if not d_key:
         raise ValueError("无法确定所属网盘类型，无法解析直链")
 
+    if db.info.get("short_worker_reads"):
+        db.commit()
     path_norm = "/" + str(rel_path or "").strip().lstrip("/")
     resolved = core_client.resolve_direct_link(
-        d_key,
+        resolve_dl2_drive_key(d_key),
         path_norm,
         db=db,
+        strict_account_id=account_id or None,
     )
     url = str(resolved.get("url") or "").strip()
     if not url:
@@ -261,43 +265,11 @@ def _safe_range_fetch_head(
     max_bytes: int = _HEADER_PROBE_BYTES,
     timeout: float = 15.0,
     max_redirects: int = 5,
+    proxies: dict[str, str] | None = None,
 ) -> tuple[bytes | None, str | None]:
-    """安全拉取视频前 max_bytes：禁盲目跳转、逐跳 SSRF 校验、try/finally 释放连接。"""
-    cur_url = str(url or "").strip()
-    req_headers = {**headers, "Range": f"bytes=0-{max_bytes - 1}"}
-    for hop in range(max_redirects + 1):
-        validate_outbound_url(cur_url, resolve_dns=True)
-        resp = requests.get(
-            cur_url,
-            headers=req_headers,
-            timeout=timeout,
-            stream=True,
-            allow_redirects=False,
-        )
-        try:
-            if resp.status_code in (301, 302, 303, 307, 308):
-                loc = str(resp.headers.get("Location") or "").strip()
-                if not loc:
-                    return None, f"网盘直链返回空重定向（HTTP {resp.status_code}）"
-                if hop >= max_redirects:
-                    return None, f"网盘直链重定向超过 {max_redirects} 次上限"
-                cur_url = urljoin(cur_url, loc)
-                continue
-            if resp.status_code not in (200, 206):
-                return None, f"网盘直链 Range 读取失败（HTTP {resp.status_code}）"
-            chunks: list[bytes] = []
-            total = 0
-            for chunk in resp.iter_content(chunk_size=65536):
-                if not chunk:
-                    continue
-                chunks.append(chunk)
-                total += len(chunk)
-                if total >= max_bytes:
-                    break
-            return b"".join(chunks)[:max_bytes], None
-        finally:
-            resp.close()
-    return None, f"网盘直链重定向超过 {max_redirects} 次上限"
+    return media_head_probe.safe_range_fetch(
+        url, headers=headers, max_bytes=max_bytes, proxies=proxies, timeout=timeout, max_redirects=max_redirects,
+    )
 
 
 def probe_video_header_metadata(
@@ -335,14 +307,20 @@ def probe_video_header_metadata(
                 drive_type=drive_type,
                 rel_path=rel_path,
             )
-            fetched, fetch_err = _safe_range_fetch_head(url, headers=headers, max_bytes=_HEADER_PROBE_BYTES)
+            proxies = media_head_probe.account_proxies(db, account_id)
+            if db.info.get("short_worker_reads") and db.in_transaction():
+                db.commit()
+            fetched, fetch_err = _safe_range_fetch_head(
+                url, headers=headers, max_bytes=_HEADER_PROBE_BYTES,
+                proxies=proxies,
+            )
             if fetch_err or fetched is None:
                 return MediaHeaderProbeResult(ok=False, error=fetch_err or "网盘直链 Range 读取失败")
             data = fetched
             # 对云盘前 512KB 也尝试落临时文件给 mkvinfo/exiftool（用完立刻删除）
             if data and (shutil.which("mkvinfo") or shutil.which("exiftool")):
                 ext = os.path.splitext(file_name or rel_path)[1] or ".mkv"
-                fd, temp_file = tempfile.mkstemp(prefix="probe_", suffix=ext)
+                fd, temp_file = tempfile.mkstemp(prefix="probe_", suffix=ext)  # media-fs-perm: allowed-private-data
                 with os.fdopen(fd, "wb") as tf:
                     tf.write(data)
                 cli_title, cli_tool = _probe_title_with_cli(temp_file)
@@ -381,80 +359,6 @@ def probe_video_header_metadata(
                 logger.debug("cleanup temp probe file failed: %s", exc)
 
 
-def _extract_video_frames_b64(
-    input_source: str,
-    *,
-    headers: dict[str, str] | None = None,
-) -> list[str]:
-    """用 ffmpeg 抽取 1~3 张 <=720p 的低体积 JPEG 帧并转为 base64 data URI（强制 protocol_whitelist + try/finally 清理）。"""
-    ffmpeg_bin = shutil.which("ffmpeg")
-    if not ffmpeg_bin:
-        raise bad_request(
-            "AI_VISION_FFMPEG_UNAVAILABLE",
-            "当前运行环境未安装 ffmpeg，无法抽取视频关键帧（Docker 镜像默认已内置，请重建镜像或在宿主机安装 ffmpeg）",
-        )
-
-    is_remote = input_source.startswith(("http://", "https://"))
-    proto_whitelist = "http,https,tcp,tls,crypto" if is_remote else "file"
-
-    header_str = ""
-    if headers and is_remote:
-        lines = [f"{k}: {v}" for k, v in headers.items() if k and v and "\r" not in str(v) and "\n" not in str(v)]
-        if lines:
-            header_str = "\r\n".join(lines) + "\r\n"
-
-    tmp_dir = tempfile.mkdtemp(prefix="vision_frames_")
-    frames: list[str] = []
-    try:
-        for idx, ts in enumerate(_VISION_FRAME_TIMESTAMPS):
-            out_jpg = os.path.join(tmp_dir, f"frame_{idx}.jpg")
-            cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y", "-protocol_whitelist", proto_whitelist]
-            if header_str and is_remote:
-                cmd.extend(["-headers", header_str])
-            cmd.extend(
-                [
-                    "-ss",
-                    str(ts),
-                    "-i",
-                    input_source,
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    "scale='min(1280,iw)':-2",
-                    "-q:v",
-                    "6",
-                    out_jpg,
-                ]
-            )
-            try:
-                subprocess.run(cmd, capture_output=True, timeout=18, check=False)
-            except subprocess.TimeoutExpired:
-                logger.debug("ffmpeg frame extract timeout at ss=%s", ts)
-                continue
-            if os.path.isfile(out_jpg) and os.path.getsize(out_jpg) > 1024:
-                with open(out_jpg, "rb") as jf:
-                    raw_jpg = jf.read()
-                if len(raw_jpg) <= _VISION_MAX_FRAME_BYTES * 2:
-                    b64 = base64.b64encode(raw_jpg).decode("ascii")
-                    frames.append(f"data:image/jpeg;base64,{b64}")
-        # 若片长较短（如 <15s）导致三点全空，退回 1 秒处抓 1 帧
-        if not frames:
-            out_jpg = os.path.join(tmp_dir, "frame_fallback.jpg")
-            cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y", "-protocol_whitelist", proto_whitelist]
-            if header_str and is_remote:
-                cmd.extend(["-headers", header_str])
-            cmd.extend(["-ss", "1", "-i", input_source, "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-q:v", "6", out_jpg])
-            try:
-                subprocess.run(cmd, capture_output=True, timeout=18, check=False)
-            except subprocess.TimeoutExpired:
-                logger.debug("ffmpeg fallback frame extract timeout")
-            if os.path.isfile(out_jpg) and os.path.getsize(out_jpg) > 1024:
-                with open(out_jpg, "rb") as jf:
-                    raw_jpg = jf.read()
-                frames.append(f"data:image/jpeg;base64,{base64.b64encode(raw_jpg).decode('ascii')}")
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-    return frames
 
 
 def vision_identify_media(
@@ -467,171 +371,13 @@ def vision_identify_media(
     file_name: str = "",
     parent_dir: str = "",
 ) -> VisionIdentifyResult:
-    """按需 AI 看图识片（含 5 重防护 + 视频头嗅探协同 + TMDB 二次交叉验证）。"""
-    cfg = ai_provider.load_ai_config(db)
-    if not cfg.api_key or not cfg.base_url:
-        raise bad_request("AI_NOT_CONFIGURED", "尚未配置 AI 模型接口，请先前往「设置 → AI 助手」填写接口地址与 API Key")
-
-    target_model = cfg.effective_vision_model
-    # 防护 2：前置拦截明确已知不支持看图的纯文本模型
-    if cfg.vision_capable == "unsupported" or (cfg.vision_capable == "unknown" and ai_provider.is_known_text_only_model(target_model)):
-        raise bad_request(
-            "AI_VISION_NOT_SUPPORTED",
-            f"当前视觉模型「{target_model}」仅支持文本、不支持看图识片。请前往「设置 → AI 助手」填写支持视觉的模型（如 gpt-4o-mini / qwen-vl-plus / gemini-2.5-flash）后重试。",
-        )
-
-    # 先极速读前 512KB 元数据作为额外上下文（零全量下载）
-    header_probe = probe_video_header_metadata(
+    return _pro.call("identify",
+        "vision_identify_media",
+        VisionIdentifyResult(reason="未启用 AI 看图识片"),
         db,
         local_path=local_path,
         account_id=account_id,
         drive_type=drive_type,
         rel_path=rel_path,
         file_name=file_name,
-    )
-
-    if local_path and os.path.isfile(local_path):
-        try:
-            validate_local_organize_path(local_path, field_name="local_path")
-        except ValueError as exc:
-            raise bad_request("AI_VISION_FAILED", f"本地路径不合法或超出白名单：{exc}") from exc
-        input_src = local_path
-        req_headers: dict[str, str] = {}
-    elif rel_path:
-        try:
-            input_src, req_headers = _resolve_cloud_stream_target(
-                db,
-                account_id=account_id,
-                drive_type=drive_type,
-                rel_path=rel_path,
-            )
-        except Exception as exc:
-            safe_err = scrub_sensitive_text(humanize_adapter_error(exc), max_len=200)
-            raise bad_request("AI_VISION_FAILED", f"无法获取视频流用于截帧：{safe_err}") from exc
-    else:
-        raise bad_request("AI_VISION_FAILED", "缺少视频路径，无法执行 AI 看图识片")
-
-    frames = _extract_video_frames_b64(input_src, headers=req_headers)
-    if not frames:
-        raise bad_request("AI_VISION_FAILED", "未能从视频中抽取到有效画面帧（可能是加密文件、损坏文件或网盘直链拒绝拖动）")
-
-    clues = [f"文件名：{file_name or os.path.basename(local_path or rel_path)}"]
-    if parent_dir:
-        clues.append(f"所在目录：{parent_dir}")
-    if header_probe.embedded_title:
-        clues.append(f"视频内嵌元数据标题：{header_probe.embedded_title}")
-
-    content_blocks: list[dict[str, Any]] = [
-        {"type": "text", "text": "\n".join(clues) + "\n请根据下方画面识别影片信息并输出 JSON。"}
-    ]
-    for data_uri in frames:
-        content_blocks.append({"type": "image_url", "image_url": {"url": data_uri}})
-
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": _VISION_PROMPT},
-        {"role": "user", "content": content_blocks},
-    ]
-
-    body, err, meta = ai_provider.post_openai_compatible(
-        base_url=cfg.base_url,
-        api_key=cfg.api_key,
-        model=target_model,
-        messages=messages,
-        timeout=min(float(cfg.timeout or 30.0), 30.0),
-        temperature=0.0,
-        max_tokens=360,
-        use_response_format=False,
-    )
-    if body is None:
-        status_code = meta.get("status_code")
-        if status_code in (400, 422) or ai_provider.is_vision_unsupported_error(err):
-            try:
-                ai_provider.save_ai_config(db, {"vision_capable": "unsupported"})
-                db.commit()
-            except Exception as save_exc:
-                logger.debug("persist vision_capable=unsupported skipped: %s", save_exc)
-            raise bad_request(
-                "AI_VISION_NOT_SUPPORTED",
-                f"模型「{target_model}」拒绝接收图像输入（{err[:120]}）。请在「设置 → AI 助手」更换或单独指定支持视觉的模型。",
-            )
-        raise bad_request("AI_VISION_FAILED", f"AI 看图识片调用失败：{err}")
-
-    reply = str(((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
-    if ai_provider.is_vision_refusal_reply(reply):
-        try:
-            ai_provider.save_ai_config(db, {"vision_capable": "unsupported"})
-            db.commit()
-        except Exception as save_exc:
-            logger.debug("persist vision_capable=unsupported on refusal skipped: %s", save_exc)
-        raise bad_request(
-            "AI_VISION_NOT_SUPPORTED",
-            f"模型「{target_model}」回复称无法查看图片。请在「设置 → AI 助手」指定多模态视觉模型（如 gpt-4o-mini / qwen-vl-plus / gemini-2.5-flash）。",
-        )
-
-    parsed = ai_provider._extract_json(reply)
-    if not parsed:
-        raise bad_request("AI_VISION_FAILED", f"视觉模型未返回合法 JSON：{reply[:160]}")
-
-    # 标记支持视觉，下次免探针
-    if cfg.vision_capable != "supported":
-        try:
-            ai_provider.save_ai_config(db, {"vision_capable": "supported"})
-            db.commit()
-        except Exception as save_exc:
-            logger.debug("persist vision_capable=supported skipped: %s", save_exc)
-
-    title = str(parsed.get("title") or "").strip()
-    alt_title = str(parsed.get("alt_title") or "").strip()
-    mt_raw = str(parsed.get("media_type") or "").strip().lower()
-    mt = mt_raw if mt_raw in ("movie", "tv") else "tv"
-
-    def _opt_int(v: Any) -> int | None:
-        if v in (None, "", "null"):
-            return None
-        try:
-            return int(float(v))
-        except (TypeError, ValueError) as exc:
-            logger.debug("vision opt_int skipped for %r: %s", v, exc)
-            return None
-
-    try:
-        conf = float(parsed.get("confidence") or 0.0)
-    except (TypeError, ValueError) as exc:
-        logger.debug("vision confidence parse fallback: %s", exc)
-        conf = 0.0
-
-    # 防护 5：用 AI 看到的片名自动检索 TMDB 候选，供前端抽屉一键点选确认
-    candidates: list[dict[str, Any]] = []
-    if title:
-        try:
-            _configured, sr_items, _page, _tp, _tr = tmdb_search(db, q=title, search_type=mt, page=1)
-            for item in (sr_items or [])[:6]:
-                if isinstance(item, dict):
-                    candidates.append(
-                        {
-                            "tmdb_id": item.get("tmdb_id") or item.get("id"),
-                            "title": item.get("title") or item.get("name") or "",
-                            "original_title": item.get("original_title") or item.get("original_name") or "",
-                            "year": item.get("year") or "",
-                            "media_type": item.get("media_type") or mt,
-                            "poster_url": item.get("poster_url") or "",
-                        }
-                    )
-        except Exception as tmdb_exc:
-            logger.debug("vision tmdb cross-check skipped: %s", tmdb_exc)
-
-    return VisionIdentifyResult(
-        title=title,
-        alt_title=alt_title,
-        media_type=mt,
-        year=_opt_int(parsed.get("year")),
-        season=_opt_int(parsed.get("season")),
-        episode=_opt_int(parsed.get("episode")),
-        confidence=conf,
-        reason=str(parsed.get("reason") or "").strip(),
-        model_used=target_model,
-        frames_used=len(frames),
-        header_title=header_probe.embedded_title,
-        disguised_ext=header_probe.disguised_ext,
-        candidates=candidates,
-    )
+        parent_dir=parent_dir)

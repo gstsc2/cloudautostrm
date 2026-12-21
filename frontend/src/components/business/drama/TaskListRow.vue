@@ -6,8 +6,14 @@ import type { DramaProgressItem } from '@/api/opsCenter'
 import { flushTaskPendingQualityWait } from '@/api/tasks'
 import type { ResolvedTaskAccount } from '@/utils/taskAccount'
 import { getDriveTypeLabel } from '@/utils/driveType'
-import { parseServerDate } from '@/lib/datetime'
-import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
+import {
+  computeDramaProgressDisplay,
+  scheduledCheckHint,
+  formatExecStatusLabel,
+  formatTaskTime as formatTime,
+} from './dramaProgressDisplay'
+import { eventSummary, safeLogText, searchHint } from './taskActivity'
+import { TASK_READ, TASK_RUN, TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import { useToast } from '@/composables/useToast'
 import {
@@ -38,41 +44,9 @@ const emit = defineEmits<{
   'toggle-select': [task: TaskItem, ev: MouseEvent]
   'replace-link': [task: TaskItem]
   'view-logs': [task: TaskItem]
+  'check-records': [task: TaskItem]
   'quality-flushed': [task: TaskItem]
 }>()
-
-function formatTime(dateStr: string | undefined | null) {
-  if (!dateStr) return '-'
-  try {
-    const d = parseServerDate(dateStr)
-    if (!d) return dateStr
-    return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
-  } catch {
-    return dateStr
-  }
-}
-
-function formatEpisode(season?: number | null, episode?: number | null) {
-  const sn = Number(season)
-  const ep = Number(episode)
-  if (!Number.isFinite(sn) || sn <= 0 || !Number.isFinite(ep) || ep <= 0) return '-'
-  if (ep >= 10000000 && ep <= 29991231) {
-    const y = Math.floor(ep / 10000)
-    const m = Math.floor((ep % 10000) / 100)
-    const d = ep % 100
-    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-      return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`
-    }
-  }
-  if (ep >= 10100 && ep <= 123199) {
-    const m = Math.floor(ep / 10000)
-    const d = Math.floor((ep % 10000) / 100)
-    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-      return `S${String(sn).padStart(2, '0')} · ${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}期`
-    }
-  }
-  return `S${String(sn).padStart(2, '0')}E${String(ep).padStart(2, '0')}`
-}
 
 const isEnded = computed(() => props.task.tmdb_is_ended === true || props.task.extra?.ended === true)
 
@@ -93,37 +67,10 @@ const airStatusLabel = computed(() => {
   return ''
 })
 
-const progress = computed(() => {
-  const task = props.task
-  if (!(task.tmdb_id && task.tmdb_media_type === 'tv')) return null
-  const p = task.drama_update_progress
-  let tone: 'latest' | 'behind' | 'unknown' = 'unknown'
-  let label = '未知'
-  if (p?.available && p.is_latest) {
-    tone = 'latest'
-    label = '最新'
-  } else if (p?.available && typeof p.behind_episodes === 'number') {
-    const behind = p.behind_episodes
-    tone = behind > 0 ? 'behind' : 'latest'
-    label = behind > 0 ? `落后 ${behind}` : '最新'
-  }
-  const saved = Number(p?.saved_episode) || 0
-  const latest = Number(p?.tmdb_episode) || 0
-  return {
-    tone,
-    label,
-    savedText: formatEpisode(p?.saved_season, p?.saved_episode),
-    latestText: formatEpisode(p?.tmdb_season, p?.tmdb_episode),
-    percent: latest > 0 ? Math.min(100, Math.max(0, Math.round((saved / latest) * 100))) : null,
-  }
-})
-
-const EXEC_STATUS_LABEL: Record<string, string> = {
-  success: '成功',
-  failed: '失败',
-  skipped: '跳过',
-  running: '运行中',
-}
+const progress = computed(() => computeDramaProgressDisplay(props.task, props.progressInfo))
+const checkHint = computed(() => scheduledCheckHint(props.task))
+const canCheckRecords = computed(() => !props.batchMode && !isMovie.value
+  && props.task.task_type === 'drama' && auth.permissions.includes(TASK_READ))
 
 const lastExec = computed(() => {
   const execs = props.task.executions || []
@@ -131,9 +78,17 @@ const lastExec = computed(() => {
 })
 
 const lastExecStatus = computed(() => String(lastExec.value?.status || '').toLowerCase())
+const searchStage = computed(() => {
+  const hint = searchHint(props.task)
+  if (hint === '搜源中…' || hint === '待搜源') return hint
+  if (hint !== '已找到分享链接') return ''
+  const searched = props.task.extra?.auto_search?.last_auto_search_at
+  if (lastExec.value && searched && Date.parse(searched) <= Date.parse(lastExec.value.started_at)) return ''
+  return hint
+})
 const lastExecText = computed(() => {
   if (!lastExec.value) return '未执行'
-  return `${EXEC_STATUS_LABEL[lastExecStatus.value] || lastExec.value.status} · ${formatTime(lastExec.value.started_at)}`
+  return `${formatExecStatusLabel(lastExecStatus.value)} · ${formatTime(lastExec.value.started_at)}`
 })
 
 const driveLabel = computed(() => (props.account?.driveType ? getDriveTypeLabel(props.account.driveType) : ''))
@@ -238,7 +193,7 @@ async function handleFlushPendingQuality() {
         <span
           class="h-2 w-2 shrink-0 rounded-full"
           :class="!task.enabled ? 'bg-slate-400' : task.shareurl_ban ? 'bg-red-500' : 'bg-emerald-500'"
-          :title="!task.enabled ? '已暂停' : task.shareurl_ban ? `失效：${task.shareurl_ban}` : '运行中'"
+          :title="!task.enabled ? '已暂停' : task.shareurl_ban ? `失效：${safeLogText(task.shareurl_ban) || '分享链接不可用'}` : '运行中'"
         />
         <button
           type="button"
@@ -281,7 +236,7 @@ async function handleFlushPendingQuality() {
           v-if="task.shareurl_ban && canWriteTask"
           type="button"
           class="inline-flex items-center gap-0.5 rounded-full bg-red-500/15 px-1.5 py-0.5 text-[10px] font-medium text-red-500 hover:bg-red-500/25 cursor-pointer"
-          :title="`失效：${task.shareurl_ban}（点击一键重搜换链）`"
+          :title="`失效：${safeLogText(task.shareurl_ban) || '分享链接不可用'}（点击一键重搜换链）`"
           @click.stop="emit('replace-link', task)"
         >
           <ShieldAlert class="h-3 w-3" />
@@ -350,27 +305,28 @@ async function handleFlushPendingQuality() {
     </div>
 
     <!-- 3. 更新进度 -->
-    <div class="min-w-0 text-xs">
+    <div class="min-w-0 text-xs" :title="progress?.tooltip || ''">
       <template v-if="progress">
-        <div class="flex items-center gap-1.5">
+        <div class="flex flex-wrap items-center gap-1.5">
           <span
+            v-if="progress.showStatus"
             class="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
             :class="
               progress.tone === 'latest'
                 ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                : progress.tone === 'behind'
+                : progress.pill === 'warning'
                   ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
                   : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
             "
           >
-            {{ progress.label }}
+            {{ progress.compactLabel }}
           </span>
-          <span class="truncate font-mono text-[11px] text-[hsl(var(--muted-foreground))]">
-            {{ progress.savedText }} → {{ progress.latestText }}
+          <span v-if="progress.summaryText" class="text-balance tabular-nums text-[11px] text-[hsl(var(--muted-foreground))]">
+            {{ progress.summaryText }}
           </span>
         </div>
         <div
-          v-if="progress.percent != null"
+          v-if="progress.hasBar"
           class="mt-1 h-1 w-full max-w-[140px] overflow-hidden rounded-full bg-[hsl(var(--muted))]"
         >
           <div
@@ -378,15 +334,26 @@ async function handleFlushPendingQuality() {
             :style="{ width: `${progress.percent}%` }"
           />
         </div>
+        <p v-if="progress.reason" class="mt-1 text-[11px]" :class="progress.warning ? 'text-amber-700 dark:text-amber-300' : 'text-[hsl(var(--muted-foreground))]'">
+          {{ progress.reason }}
+        </p>
       </template>
       <span v-else-if="isMovie" class="text-[11px] text-[hsl(var(--muted-foreground))]">单片电影</span>
       <span v-else class="text-[11px] text-[hsl(var(--muted-foreground))]">未关联 TMDB</span>
+      <p v-if="checkHint" class="mt-1 flex items-center gap-1 text-[11px] text-[hsl(var(--muted-foreground))]">
+        <Clock class="h-3 w-3 shrink-0" />{{ checkHint }}
+      </p>
+      <button
+        v-if="canCheckRecords" type="button" title="查看当前模式并核对分集记录"
+        class="mt-1 rounded-full bg-[hsl(var(--primary)/0.12)] px-2 py-1 text-[11px] font-medium hover:bg-[hsl(var(--primary)/0.22)] cursor-pointer"
+        @click.stop="emit('check-records', task)"
+      >核对分集记录</button>
     </div>
 
     <!-- 4. 最近执行（点击查看追剧执行日志） -->
     <button
       type="button"
-      class="inline-flex min-w-0 items-center gap-1 truncate rounded-md px-1.5 py-0.5 -ml-1.5 text-left text-[11px] transition hover:bg-[hsl(var(--accent))] cursor-pointer"
+      class="inline-flex min-w-0 flex-wrap items-center gap-1 rounded-md px-1.5 py-0.5 -ml-1.5 text-left text-[11px] transition hover:bg-[hsl(var(--accent))] cursor-pointer"
       :class="
         lastExecStatus === 'success'
           ? 'text-emerald-600 dark:text-emerald-400'
@@ -394,10 +361,11 @@ async function handleFlushPendingQuality() {
             ? 'text-red-500'
             : 'text-[hsl(var(--muted-foreground))]'
       "
-      :title="`${lastExec?.message || lastExecText}（点击查看追剧日志）`"
+      :title="`${lastExec ? eventSummary(lastExec) : searchStage || lastExecText}（点击查看追剧日志）`"
       @click="emit('view-logs', task)"
     >
-      <span class="truncate">{{ lastExecText }}</span>
+      <span v-if="searchStage" class="rounded-full bg-[hsl(var(--primary)/0.12)] px-1.5 py-0.5 text-[hsl(var(--primary))]">{{ searchStage }}</span>
+      <span v-if="lastExec || !searchStage" class="truncate">{{ lastExecText }}</span>
       <span class="shrink-0 rounded bg-[hsl(var(--muted))] px-1 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">日志</span>
     </button>
 

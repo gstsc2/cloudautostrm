@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import BaseModal from '@/components/ui/BaseModal.vue'
 import { ref, computed, watch, onBeforeUnmount } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { useQuery } from '@tanstack/vue-query'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -61,6 +61,7 @@ const cancelMutation = useCancelSyncExecutionMutation()
 
 const selectedTaskId = ref<number | null>(null)
 const sheetOpen = ref(false)
+const createSheetRef = ref<InstanceType<typeof CreateSyncSheet> | null>(null)
 const editingTask = ref<SyncTaskItem | null>(null)
 const matrixOpen = ref(false)
 const openlistModalOpen = ref(false)
@@ -71,18 +72,21 @@ watch(
   () => route.query.openlist,
   (val) => {
     if (String(val || '') === '1' && canReadOpenList.value) {
-      void router.replace({ path: '/settings', query: { section: 'plugins', builtin: 'openlist_bridge' } })
+      openlistModalOpen.value = true
+      const restQuery = { ...route.query }
+      delete restQuery.openlist
+      void router.replace({ path: route.path, query: restQuery })
     }
   },
   { immediate: true },
 )
 
 function openOpenListExtension() {
-  void router.push({ path: '/settings', query: { section: 'plugins', builtin: 'openlist_bridge' } })
+  openlistModalOpen.value = true
 }
 
 function openOpenListModal() {
-  openOpenListExtension()
+  openlistModalOpen.value = true
 }
 
 function closeOpenListModal() {
@@ -270,6 +274,13 @@ function handleSheetClose() {
   editingTask.value = null
 }
 
+onBeforeRouteLeave(async () => {
+  if (!sheetOpen.value || !createSheetRef.value?.isDirty) return true
+  if (!await createSheetRef.value.confirmDiscard(true)) return false
+  handleSheetClose()
+  return true
+})
+
 function handleStreamLogDone() {
   // Refresh running state when stream ends
   runningTaskIds.value.clear()
@@ -326,16 +337,24 @@ function execStatusClass(status: string): string {
       :icon="RefreshCw"
     >
       <template #actions>
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
           <button
-            v-if="canReadOpenList && openlistConfigured"
+            v-if="canReadOpenList"
             type="button"
-            class="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-700 transition hover:bg-emerald-500/15 dark:text-emerald-300 cursor-pointer"
-            title="前往插件扩展管理 OpenList 辅助连接"
+            class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition cursor-pointer"
+            :class="
+              openlistConfigured
+                ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300'
+                : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] text-[hsl(var(--foreground))] hover:bg-[hsl(var(--muted)/0.6)]'
+            "
+            title="配置 OpenList 跨盘同步连接"
             @click="openOpenListExtension"
           >
-            <span class="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-            <span>OpenList 已连接</span>
+            <span
+              class="h-1.5 w-1.5 rounded-full"
+              :class="openlistConfigured ? 'bg-emerald-500' : 'bg-amber-500/80'"
+            />
+            <span>{{ openlistConfigured ? 'OpenList 已连接' : 'OpenList 配置' }}</span>
           </button>
           <Button v-if="canWriteSync" size="sm" @click="openCreateSheet">
             <Plus class="mr-1.5 h-4 w-4" />
@@ -615,6 +634,7 @@ function execStatusClass(status: string): string {
 
     <!-- Create/Edit Sheet -->
     <CreateSyncSheet
+      ref="createSheetRef"
       :open="sheetOpen"
       :edit-task="editingTask"
       :openlist-configured="openlistConfigured"
@@ -626,28 +646,24 @@ function execStatusClass(status: string): string {
     <BaseModal
       :open="Boolean(openlistModalOpen)"
       hide-header
-      width="max-w-xl"
+      width="max-w-2xl"
       z-class="z-[85]"
       content-class="p-5"
       @close="closeOpenListModal"
     >
-          <div class="mb-3 flex items-center justify-between">
-            <div>
-              <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">OpenList 服务连接配置</h3>
-              <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                仅用于「OpenList ↔ OpenList」或「本地 ↔ OpenList」同步；原生网盘直传（115 / 天翼 / 移动 139）无需配置。
-              </p>
-            </div>
-            <button
-              type="button"
-              class="rounded-md p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] cursor-pointer"
-              @click="closeOpenListModal"
-            >
-              <X class="h-4 w-4" />
-            </button>
-          </div>
-          <OpenListSection />
-        </BaseModal>
+      <div class="mb-3 flex items-center justify-between">
+        <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">OpenList 服务连接配置</h3>
+        <button
+          type="button"
+          aria-label="关闭"
+          class="rounded-md p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] cursor-pointer"
+          @click="closeOpenListModal"
+        >
+          <X class="h-4 w-4" />
+        </button>
+      </div>
+      <OpenListSection mode="sync" />
+    </BaseModal>
 
     <!-- Sync Log Dialog -->
     <SyncLogDialog

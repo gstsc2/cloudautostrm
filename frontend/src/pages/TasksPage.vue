@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount, defineAsyncComponent } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useQueryClient } from '@tanstack/vue-query'
 import { batchDramaTasksAction, cloneTask, updateTask } from '@/api/tasks'
@@ -23,6 +23,7 @@ import {
   SlidersHorizontal, ChevronDown, Filter, ArrowUpRight,
 } from 'lucide-vue-next'
 import TaskCard from '@/components/business/drama/TaskCard.vue'
+import DramaProgressSummaryItem from '@/components/business/drama/DramaProgressSummaryItem.vue'
 import TaskListRow from '@/components/business/drama/TaskListRow.vue'
 import TaskExecutionLogDialog from '@/components/business/drama/TaskExecutionLogDialog.vue'
 import ResourceSearchDialog from '@/components/business/drama/ResourceSearchDialog.vue'
@@ -56,6 +57,7 @@ import {
 } from '@/hooks/mutations/tasks'
 import { useToast } from '@/composables/useToast'
 import { useUiPreferences } from '@/composables/useUiPreferences'
+import { useRangeSelection } from '@/composables/useRangeSelection'
 import { useDramaTaskLauncher } from '@/composables/useDramaTaskLauncher'
 import type { TaskItem } from '@/types/tasks'
 import { useDriveAccountsQuery } from '@/hooks/queries/extensions'
@@ -73,6 +75,8 @@ const { toast } = useToast()
 const { prefs: uiPrefs, syncedFromServer: uiPrefsSynced, patchPrefs: patchUiPrefs } = useUiPreferences()
 const launcher = useDramaTaskLauncher()
 
+const SlotCutoverDialog = defineAsyncComponent(() => import('@/components/business/drama/SlotCutoverDialog.vue'))
+const cutoverTarget = ref<TaskItem | null>(null)
 const execLogDialogOpen = ref(false)
 const execLogTarget = ref<TaskItem | null>(null)
 function handleOpenExecLogs(task: TaskItem) {
@@ -230,11 +234,10 @@ watch(
 
 // 批量管理多选模式（默认关闭，平时零勾选框干扰；Esc 退出，Shift 区间连选）
 const batchMode = ref(false)
-const selectedTaskIds = ref<number[]>([])
-const lastSelectAnchorId = ref<number | null>(null)
+const { selected: selectedTaskSet, ids: selectedTaskIds, toggle: toggleTask, replace: replaceSelection } =
+  useRangeSelection(() => groupedTasks.value.flatMap(group => group.tasks.map(task => task.id)))
 const batchBusy = ref(false)
 const batchDeleteDialogOpen = ref(false)
-const selectedTaskSet = computed(() => new Set(selectedTaskIds.value))
 
 // 失效任务一键重搜换链弹窗状态
 const replaceLinkDialogOpen = ref(false)
@@ -242,45 +245,27 @@ const replaceLinkTarget = ref<TaskItem | null>(null)
 
 function toggleBatchMode() {
   batchMode.value = !batchMode.value
-  if (!batchMode.value) {
-    selectedTaskIds.value = []
-    lastSelectAnchorId.value = null
-  }
+  if (!batchMode.value) replaceSelection()
 }
 
-function handleToggleSelectTask(task: TaskItem, ev?: MouseEvent) {
-  const flat = filteredTasks.value
-  const next = new Set(selectedTaskIds.value)
-  if (ev?.shiftKey && lastSelectAnchorId.value !== null) {
-    const aIdx = flat.findIndex((t) => t.id === lastSelectAnchorId.value)
-    const bIdx = flat.findIndex((t) => t.id === task.id)
-    if (aIdx >= 0 && bIdx >= 0) {
-      const [s, e] = aIdx <= bIdx ? [aIdx, bIdx] : [bIdx, aIdx]
-      for (let i = s; i <= e; i++) next.add(flat[i].id)
-      selectedTaskIds.value = Array.from(next)
-      return
-    }
-  }
-  if (next.has(task.id)) next.delete(task.id)
-  else next.add(task.id)
-  lastSelectAnchorId.value = task.id
-  selectedTaskIds.value = Array.from(next)
+function handleToggleSelectTask(task: TaskItem, ev: MouseEvent) {
+  toggleTask(task.id, ev)
 }
 
 function selectAllFilteredTasks() {
   const ids = filteredTasks.value.map((t) => t.id)
   const allSel = ids.length > 0 && ids.every((id) => selectedTaskSet.value.has(id))
-  selectedTaskIds.value = allSel ? [] : ids
+  replaceSelection(allSel ? [] : ids)
 }
 
 function selectTasksByPreset(preset: 'ended' | 'disabled' | 'broken') {
-  selectedTaskIds.value = filteredTasks.value
+  replaceSelection(filteredTasks.value
     .filter((t) => {
       if (preset === 'ended') return getTaskCategory(t) === 'ended'
       if (preset === 'disabled') return !t.enabled
       return Boolean(t.shareurl_ban)
     })
-    .map((t) => t.id)
+    .map((t) => t.id))
 }
 
 async function executeBatchTasks(action: 'enable' | 'pause' | 'delete') {
@@ -293,11 +278,11 @@ async function executeBatchTasks(action: 'enable' | 'pause' | 'delete') {
     const labelMap = { enable: '启用', pause: '暂停', delete: '删除' }
     if (failedIds.length === 0) {
       toast.success(`批量${labelMap[action]}成功：共 ${res.ok_ids.length} 个任务`)
-      selectedTaskIds.value = []
+      replaceSelection()
       if (action === 'delete') batchDeleteDialogOpen.value = false
     } else {
       toast.info(`批量${labelMap[action]}完成：成功 ${res.ok_ids.length} 个，失败 ${failedIds.length} 个（已保留失败项勾选方便重试）`)
-      selectedTaskIds.value = failedIds
+      replaceSelection(failedIds)
       batchDeleteDialogOpen.value = false
     }
   } catch (e: any) {
@@ -336,26 +321,27 @@ function handleTasksKeydown(e: KeyboardEvent) {
     && !adFilterModalOpen.value
   ) {
     batchMode.value = false
-    selectedTaskIds.value = []
-    lastSelectAnchorId.value = null
+    replaceSelection()
   }
 }
 
+let progressRequest = 0
 async function loadDramaProgress() {
+  const request = ++progressRequest
   try {
-    dramaProgress.value = await fetchDramaProgressSummary()
+    const summary = await fetchDramaProgressSummary()
+    if (request === progressRequest) dramaProgress.value = summary
   } catch {
     // 非阻断视图
   }
 }
 
 function handleQualityFlushed() {
-  if (showProgressBoard.value) void loadDramaProgress()
+  void loadDramaProgress()
 }
 
 onMounted(() => {
   if (redirectLegacyMagnetRoute(route.query.tab, route.query.sub)) return
-  if (showProgressBoard.value) void loadDramaProgress()
   if (String(route.query.tab || '') === 'offline') {
     scrollToOfflineSection()
   }
@@ -371,7 +357,14 @@ const deleteDialogOpen = ref(false)
 const taskToDelete = ref<TaskItem | null>(null)
 
 // Queries
-const { data: tasks, isLoading } = useTasksQuery()
+const syncMutation = useSyncSnapshotsMutation()
+const { data: tasks, isLoading } = useTasksQuery(undefined, true)
+// 卡片和列表也依赖汇总中的扫描状态，不依赖进度面板是否展开。
+watch(tasks, list => {
+  // 手动刷新会等任务列表更新后再读取一次进度。
+  if (syncMutation.isPending.value) return
+  if (list?.some(task => task.task_type === 'drama')) void loadDramaProgress()
+}, { immediate: true })
 const { data: schedulerData } = useTaskSchedulerSettingQuery()
 const { data: saveRuleData } = useSaveRuleConfigQuery()
 const { data: driveAccounts } = useDriveAccountsQuery(() => canReadDriveAccounts.value)
@@ -455,7 +448,6 @@ const deleteMutation = useDeleteTaskMutation()
 const statusMutation = useSetTaskStatusMutation()
 const repairMutation = useRepairBannedMutation()
 const stopMutation = useStopCompletedMutation()
-const syncMutation = useSyncSnapshotsMutation()
 const schedulerMutation = useUpdateSchedulerMutation()
 const runAllMutation = useRunAllTasksMutation()
 
@@ -587,6 +579,17 @@ const filteredTasks = computed(() => {
   return sortDramaTasks(filtered, sortMode.value, getTaskCategory)
 })
 
+const batchDeletePreview = computed(() => {
+  const byId = new Map((tasks.value ?? []).map(task => [task.id, task]))
+  const visibleIds = new Set(filteredTasks.value.map(task => task.id))
+  return selectedTaskIds.value.map(id => ({
+    id,
+    task: byId.get(id),
+    outsideFilter: !visibleIds.has(id),
+  }))
+})
+const outsideFilterCount = computed(() => batchDeletePreview.value.filter(item => item.outsideFilter).length)
+
 function clearFilters() {
   searchQuery.value = ''
   selectedCategory.value = ''
@@ -650,8 +653,11 @@ function handleStopCompleted() {
 
 function handleSyncSnapshots() {
   syncMutation.mutate(undefined, {
-    onSuccess: () => toast.success('已存进度快照刷新完成'),
-    onError: (e: any) => toast.error(e?.message || '刷新进度快照失败'),
+    onSuccess: () => {
+      void loadDramaProgress()
+      toast.success('已存进度刷新完成')
+    },
+    onError: (e: any) => toast.error(e?.message || '刷新进度失败'),
   })
 }
 
@@ -767,7 +773,7 @@ async function handleCloneTask(task: TaskItem) {
 
     <!-- Content: 单页全宽平铺（无双项左侧栏） -->
     <div class="px-4 py-6 sm:px-6">
-      <div class="mx-auto max-w-7xl">
+      <div class="mx-auto max-w-[1680px]">
         <PageFrame>
           <div class="space-y-4">
             <!-- 1. 顶部单行紧凑状态 + 调度策略条 -->
@@ -945,11 +951,11 @@ async function handleCloneTask(task: TaskItem) {
                 size="sm"
                 variant="outline"
                 class="rounded-full"
-                title="重扫全部追剧保存目录更新卡片已存集数；平时各任务运行时会自动刷新自身快照"
+                title="重扫全部追剧保存目录更新卡片已存集数；平时各任务运行时会自动更新扫描结果"
                 :disabled="syncMutation.isPending.value"
                 @click="handleSyncSnapshots"
               >
-                <Camera class="mr-1 h-3.5 w-3.5" /> 刷新进度快照
+                <Camera class="mr-1 h-3.5 w-3.5" /> 刷新进度
               </Button>
               <div class="ml-auto flex flex-wrap items-center gap-2">
                 <select
@@ -1047,32 +1053,7 @@ async function handleCloneTask(task: TaskItem) {
                       {{ !item.enabled ? '已禁用' : item.is_ended ? (item.media_type === 'movie' ? '已入库' : '已完结') : '追更中' }}
                     </span>
                   </div>
-                  <div v-if="item.media_type !== 'movie' && item.progress_percent != null" class="h-1.5 w-full overflow-hidden rounded-full bg-[hsl(var(--muted))]">
-                    <div
-                      class="h-full rounded-full bg-gradient-to-r from-[hsl(var(--primary))] to-[hsl(var(--primary-end))]"
-                      :style="{ width: `${item.progress_percent}%` }"
-                    />
-                  </div>
-                  <div class="flex items-center justify-between text-[11px] text-[hsl(var(--muted-foreground))]">
-                    <span v-if="item.media_type === 'movie'">
-                      单片 · {{ item.saved_files_count ?? 0 }} 个文件
-                    </span>
-                    <span v-else>
-                      已入库 {{ item.saved_episodes }} 集
-                      <template v-if="item.total_episodes > 0">
-                        / {{ item.total_episodes }} 集（{{ item.progress_percent ?? 0 }}%）
-                      </template>
-                      <template v-else>· 总集数未知</template>
-                    </span>
-                    <span>{{ item.account_name || '未绑定账号' }}</span>
-                  </div>
-                  <div
-                    v-if="item.missing_episodes && item.missing_episodes.length > 0"
-                    class="text-[11px] text-amber-600 dark:text-amber-400"
-                  >
-                    缺 {{ item.missing_episodes.slice(0, 8).map((n) => `E${String(n).padStart(2, '0')}`).join(' / ') }}
-                    <span v-if="item.missing_episodes.length > 8">等 {{ item.missing_episodes.length }} 集</span>
-                  </div>
+                  <DramaProgressSummaryItem :item="item" />
                   <div
                     v-if="item.variant_counts && Object.keys(item.variant_counts).length > 0"
                     class="flex flex-wrap gap-1 pt-0.5"
@@ -1209,8 +1190,8 @@ async function handleCloneTask(task: TaskItem) {
                 <Film class="h-7 w-7 text-[hsl(var(--muted-foreground))]" />
               </div>
               <h3 class="mb-1 text-base font-semibold tracking-tight text-[hsl(var(--foreground))]">还没有追剧任务</h3>
-              <p class="mb-4 text-xs text-[hsl(var(--muted-foreground))]">创建第一个分享链接追剧任务，开启定时自动转存与刮削</p>
-              <Button size="sm" class="rounded-full" @click="launcher.openCreate()">
+              <p v-if="canWriteTask" class="mb-4 text-xs text-[hsl(var(--muted-foreground))]">用分享链接创建追剧任务，定时自动转存新剧集。</p>
+              <Button v-if="canWriteTask" size="sm" class="rounded-full" @click="launcher.openCreate()">
                 <Plus class="mr-1 h-4 w-4" />
                 新建追剧任务
               </Button>
@@ -1235,6 +1216,7 @@ async function handleCloneTask(task: TaskItem) {
                     @toggle-select="handleToggleSelectTask"
                     @replace-link="handleOpenReplaceLink"
                     @view-logs="handleOpenExecLogs"
+                    @check-records="cutoverTarget = $event"
                     @run-once="handleRunOnceTask"
                     @edit="handleEdit"
                     @clone="handleCloneTask"
@@ -1263,6 +1245,7 @@ async function handleCloneTask(task: TaskItem) {
                       @toggle-select="handleToggleSelectTask"
                       @replace-link="handleOpenReplaceLink"
                       @view-logs="handleOpenExecLogs"
+                      @check-records="cutoverTarget = $event"
                       @run-once="handleRunOnceTask"
                       @edit="handleEdit"
                       @clone="handleCloneTask"
@@ -1306,7 +1289,7 @@ async function handleCloneTask(task: TaskItem) {
     <!-- 批量管理悬浮操作条（Shift 连选 / 按状态快选 / 批量启停删） -->
     <div
       v-if="batchMode"
-      class="fixed bottom-20 left-1/2 z-40 flex max-w-[95vw] -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-2xl border border-[hsl(var(--primary)/0.45)] bg-[hsl(var(--card)/0.96)] px-4 py-2.5 shadow-xl backdrop-blur-md text-xs md:bottom-6 md:rounded-full"
+      class="fixed bottom-[calc(84px+env(safe-area-inset-bottom,0px))] left-1/2 z-40 flex max-w-[calc(100vw-1.5rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-2xl border border-[hsl(var(--primary)/0.45)] bg-[hsl(var(--card)/0.96)] px-4 py-2.5 shadow-xl backdrop-blur-md text-xs md:bottom-6 md:rounded-full"
     >
       <span class="font-semibold text-[hsl(var(--foreground))]">已选 {{ selectedTaskIds.length }} 项</span>
       <button type="button" class="rounded-full border border-[hsl(var(--border))] px-2.5 py-1 hover:bg-[hsl(var(--accent))] cursor-pointer" @click="selectAllFilteredTasks">全选当前</button>
@@ -1331,6 +1314,7 @@ async function handleCloneTask(task: TaskItem) {
       </button>
     </div>
 
+    <SlotCutoverDialog v-if="cutoverTarget" open :task="cutoverTarget" @close="cutoverTarget = null" />
     <TaskExecutionLogDialog
       v-model:open="execLogDialogOpen"
       :task="execLogTarget"
@@ -1348,13 +1332,19 @@ async function handleCloneTask(task: TaskItem) {
         <AlertDialogHeader>
           <AlertDialogTitle>确认批量删除 {{ selectedTaskIds.length }} 个追剧任务</AlertDialogTitle>
           <AlertDialogDescription>
-            将删除选中的 {{ selectedTaskIds.length }} 个追剧任务配置（保留网盘已转存文件；如需同时删除媒体文件请前往「整理记录」使用三档彻底清理）。
+            将删除选中的 {{ selectedTaskIds.length }} 个追剧任务，已转存到网盘的文件会保留。如需同时删除文件，请前往「整理记录」。
+            <span v-if="outsideFilterCount" class="mt-1 block font-medium text-amber-700 dark:text-amber-300">
+              其中 {{ outsideFilterCount }} 项不在当前筛选结果中，也会一并删除。
+            </span>
           </AlertDialogDescription>
         </AlertDialogHeader>
         <div class="max-h-40 overflow-y-auto rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] p-2.5 text-xs space-y-1">
-          <div v-for="t in filteredTasks.filter((x) => selectedTaskSet.has(x.id))" :key="t.id" class="flex items-center justify-between gap-2">
-            <span class="truncate font-medium text-[hsl(var(--foreground))]">{{ t.taskname }}</span>
-            <span class="shrink-0 text-[11px] text-[hsl(var(--muted-foreground))]">{{ t.savepath || '-' }}</span>
+          <div v-for="{ id, task, outsideFilter } in batchDeletePreview" :key="id" class="flex items-center justify-between gap-2">
+            <span class="min-w-0 break-all font-medium text-[hsl(var(--foreground))]">{{ task?.taskname || `任务 #${id}` }}</span>
+            <span v-if="outsideFilter" class="shrink-0 rounded-full bg-amber-500/10 px-2 py-0.5 text-amber-700 dark:text-amber-300">
+              {{ task ? '当前筛选外' : '当前列表外' }}
+            </span>
+            <span v-if="task" class="max-w-[40%] truncate text-[11px] text-[hsl(var(--muted-foreground))]" :title="task.savepath">{{ task.savepath || '-' }}</span>
           </div>
         </div>
         <AlertDialogFooter>

@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+from app.services import pro_engine_bridge as _pro
+
 import hashlib
 import hmac
 import ipaddress
@@ -39,6 +41,7 @@ from app.models.drive_account import DriveAccount
 
 logger = logging.getLogger(__name__)
 
+OPENLIST_PRO_MESSAGE = "OpenList 海外与边缘网盘属于 Pro 功能，请在设置中的授权与版本页面激活后使用"
 OPENLIST_DRIVE_MODULE_KEY = "openlist_drive"
 BUILTIN_EXTENSIONS_CONFIG_KEY = "builtin_extensions_config"
 DAV_LOOP_PROBE_PREFIX = ".cloudautostrm-loop-probe-"
@@ -96,7 +99,7 @@ def get_openlist_drive_plugin_status(db: Session | None = None) -> dict[str, boo
 
 def is_openlist_drive_plugin_active(db: Session | None = None) -> bool:
     st = get_openlist_drive_plugin_status(db=db)
-    return bool(st["feature_enabled"] and st["plugin_enabled"])
+    return bool(st["feature_enabled"] and st["plugin_enabled"] and _pro.enabled("openlist"))
 
 
 def require_openlist_drive_plugin_active(db: Session | None = None) -> None:
@@ -108,6 +111,8 @@ def require_openlist_drive_plugin_active(db: Session | None = None) -> None:
 def validate_drive_type_for_write(drive_type: str | None, db: Session | None = None) -> None:
     dt = str(drive_type or "").strip().lower()
     if dt == "openlist":
+        if not _pro.enabled("openlist"):
+            raise bad_request("DRIVE_TYPE_INVALID", OPENLIST_PRO_MESSAGE)
         if not is_openlist_drive_plugin_active(db=db):
             raise bad_request("DRIVE_TYPE_INVALID", "不支持的驱动类型")
         return
@@ -289,11 +294,12 @@ def probe_openlist_dav_self_mount_loop(
     *,
     anchor_hmac_key_hex: str = "",
     timeout: float | tuple[float, float] = (1.5, 4.0),
-) -> None:
+) -> dict[str, str]:
     """零 Admin 权限 `/dav/` 穿透探针：检测目标挂载是否回指本实例 WebDAV（即便 OpenList 剥离自定义头）。"""
     paths = [str(mp or "").strip() for mp in (mount_paths or ()) if str(mp or "").strip()]
     if not paths:
-        return
+        return {}
+    results = {}
     probe_name = build_dav_loop_probe_name(anchor_hmac_key_hex or _read_anchor_hmac_key_hex())
     tok = adapter._active_token()
     if not tok and adapter._can_password_login():
@@ -309,7 +315,8 @@ def probe_openlist_dav_self_mount_loop(
                     status, payload = adapter._post_raw("/api/fs/get", {"path": target, "password": ""}, token=tok, timeout=timeout)
                     api_code = int(payload.get("code") or 0) if str(payload.get("code") or "").lstrip("-").isdigit() else 0
         except Exception as exc:
-            logger.debug("dav loop probe non-loop error path=%s: %s", target, exc)
+            results[mp] = "failed"
+            logger.warning("OpenList probe failed path=%s error=%s", mp, type(exc).__name__)
             continue
         msg_low = str(payload.get("message") or "").lower()
         is_loop = (
@@ -318,8 +325,15 @@ def probe_openlist_dav_self_mount_loop(
             or (status == 200 and api_code == 200 and isinstance(payload.get("data"), dict))
             or ("508" in msg_low and "loop" in msg_low)
         )
+        if status == 404 or api_code == 404 or (status == 200 and "not found" in msg_low):
+            results[mp] = "verified"
+        elif status >= 500 or api_code >= 500:
+            results[mp] = "failed"
+        else:
+            results[mp] = "unverified"
         if is_loop:
             raise bad_request("OPENLIST_SELF_MOUNT_LOOP", f"安全限制：检测到 OpenList 挂载路径 {mp} 回指本实例 WebDAV。{SELF_LOOP_HINT}")
+    return results
 
 
 def validate_openlist_account_before_save(
@@ -357,6 +371,50 @@ def verify_openlist_probe_no_dav_loop(adapter: Any, runtime_config: dict[str, An
         probe_openlist_dav_self_mount_loop(adapter, mount_paths)
 
 
+_MAX_MOUNT_PAGES = 4096
+
+
+def _discover_mounts(adapter, *, metadata=None):
+    mounts = {}
+    page, consumed, seen = 1, 0, set()
+    while True:
+        res = adapter._api_post("/api/fs/list", {"path": "/", "page": page, "per_page": 200, "refresh": False}, timeout=10.0)
+        data = res.get("data") or {}
+        items = data.get("content") if isinstance(data, dict) else None
+        if int(res.get("code") or 0) != 200 or not isinstance(items, list):
+            raise bad_request("OPENLIST_URL_INVALID", "无法获取 OpenList 挂载目录列表")
+        total = int(data.get("total") or 0)
+        if not items:
+            if total > consumed:
+                raise bad_request("OPENLIST_URL_INVALID", "OpenList 挂载列表分页不完整")
+            break
+        signature = tuple(sorted(str(i.get("name")) for i in items if isinstance(i, dict)))
+        if signature in seen:
+            raise bad_request("OPENLIST_URL_INVALID", "OpenList 挂载列表分页重复")
+        seen.add(signature)
+        for raw in items:
+            if not isinstance(raw, dict) or not raw.get("is_dir"):
+                continue
+            name = str(raw.get("name") or "").strip()
+            if not name or name in {".", ".."} or "/" in name or "\\" in name:
+                continue
+            mounts[name] = dict(path="/" + name, name=name,
+                native_drive_hint=any(tok in name.lower() for tok in _NATIVE_MOUNT_HINTS))
+        consumed += len(items)
+        if total > 0 and consumed >= total:
+            break
+        if page >= _MAX_MOUNT_PAGES or consumed >= 500_000:
+            if metadata is None:
+                raise bad_request("OPENLIST_URL_INVALID", "OpenList 挂载目录超出分页上限")
+            metadata.update(partial=True, truncated=True)
+            break
+        page += 1
+    statuses = probe_openlist_dav_self_mount_loop(adapter, [m["path"] for m in mounts.values()])
+    for mount in mounts.values():
+        mount["probe_status"] = statuses[mount["path"]]
+    return list(mounts.values())
+
+
 def list_openlist_mounts(*, base_url: str = "", token: str = "", username: str = "", password: str = "", account_id: int | None = None) -> dict[str, Any]:
     require_openlist_drive_plugin_active()
     saved_cfg: dict[str, Any] = {}
@@ -382,55 +440,15 @@ def list_openlist_mounts(*, base_url: str = "", token: str = "", username: str =
         eff_pass = str(saved_cfg.get("password") or "").strip()
     adapter = OpenListAdapter(config={"base_url": safe_url, "token": eff_tok, "username": eff_user, "password": eff_pass, "allow_root_scan": True})
     try:
-        res = adapter._api_post("/api/fs/list", {"path": "/", "page": 1, "per_page": 200, "refresh": False}, timeout=10.0)
-        if int(res.get("code") or 0) != 200:
-            raise bad_request("OPENLIST_URL_INVALID", str(res.get("message") or "无法获取 OpenList 挂载目录列表"))
-        content = (res.get("data") or {}).get("content") if isinstance(res.get("data"), dict) else []
-        mounts: list[dict[str, Any]] = []
-        for raw in content if isinstance(content, list) else []:
-            if not isinstance(raw, dict) or not bool(raw.get("is_dir")): continue
-            name = str(raw.get("name") or "").strip()
-            if not name or name in {".", ".."} or "/" in name or "\\" in name: continue
-            mounts.append({"path": f"/{name}", "name": name, "native_drive_hint": any(tok in name.lower() for tok in _NATIVE_MOUNT_HINTS)})
-        if mounts:
-            probe_openlist_dav_self_mount_loop(adapter, [m["path"] for m in mounts[:32]])
-        return {"ok": True, "base_url": safe_url, "mounts": mounts}
+        metadata = dict(partial=False, truncated=False)
+        mounts = _discover_mounts(adapter, metadata=metadata)
+        return {"ok": True, "base_url": safe_url, "mounts": mounts, **metadata}
     finally:
         adapter.session.close()
 
 
 def derive_allowed_lan_origins(db: Session) -> list[str]:
-    """INV-57: 从已启用 openlist 账号推导 Go 流代允许的局域网 origin（严格排除本机端口与云元数据 IP）。"""
-    if not is_openlist_drive_plugin_active(db=db):
-        return []
-    blocked_ports = set(_DEFAULT_LOCAL_PORTS)
-    for env_k in ("PORT", "DATAPLANE_LISTEN_PORT", "API_PORT"):
-        raw_p = str(os.getenv(env_k) or "").strip()
-        if raw_p.isdigit(): blocked_ports.add(int(raw_p))
-    origins: set[str] = set()
-    for acc in db.execute(select(DriveAccount).where(DriveAccount.drive_type == "openlist", DriveAccount.enabled.is_(True))).scalars().all():
-        raw_url = str((AdapterRegistry.parse_config_json("openlist", acc.config_json, acc.cookie) or {}).get("base_url") or "").strip()
-        if not raw_url:
-            continue
-        parsed = urlsplit(raw_url)
-        scheme, host = str(parsed.scheme or "").lower(), str(parsed.hostname or "").strip().lower().strip("[]")
-        if scheme not in {"http", "https"} or not host:
-            continue
-        port = parsed.port or (443 if scheme == "https" else 80)
-        is_loopback = host in {"localhost", "127.0.0.1", "::1"}
-        try:
-            ip = ipaddress.ip_address(host)
-            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-                ip = ip.ipv4_mapped
-            if str(ip) in {"169.254.169.254", "100.100.100.200", "fd00:ec2::254"} or (ip.is_link_local and ip.version == 4) or ip.is_unspecified or ip.is_multicast:
-                continue
-            is_loopback = is_loopback or ip.is_loopback
-            host_fmt = f"[{ip}]" if ip.version == 6 else str(ip)
-        except ValueError:
-            host_fmt = host
-        if not (is_loopback and port in blocked_ports):
-            origins.add(f"{scheme}://{host_fmt}:{port}")
-    return sorted(origins)
+    return _pro.call("openlist", "derive_allowed_lan_origins", [], db)
 
 
 def collect_openlist_protected_account_names(db: Session) -> set[str]:

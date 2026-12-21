@@ -20,13 +20,108 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
+import secrets
 import shutil
-from datetime import datetime
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from typing import Any, Iterable
 
 from app.core.net_safety import validate_local_organize_path
+from app.core.path_utils import ensure_world_readable_dir, ensure_world_readable_file
 
 logger = logging.getLogger(__name__)
+
+
+def check_parents(path, root=None):
+    from app.core.net_safety import is_path_within
+
+    path = Path(path).absolute()
+    if ".." in path.parts:
+        raise OSError("禁止相对路径穿越")
+    if root and not is_path_within(path.parent.resolve(), Path(root).resolve()):
+        raise OSError("路径超出授权目录")
+    for parent in path.parents:
+        if parent.is_symlink() or getattr(parent, "is_junction", lambda: False)():
+            raise OSError("禁止通过软链接访问目录")
+        if root and parent == Path(root).absolute():
+            break
+
+
+def _rename_exclusive(source, destination):
+    """Return False only when a copy is required. Never overwrite a racing writer."""
+    import errno
+    if os.name == "nt":
+        try:
+            os.rename(source, destination)
+            return True
+        except OSError as exc:
+            if exc.errno != errno.EXDEV and getattr(exc, "winerror", None) != 17:
+                raise
+            return False
+    import ctypes
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if rename:
+        if rename(-100, os.fsencode(source), -100, os.fsencode(destination), 1) == 0:
+            return True
+        err = ctypes.get_errno()
+        if err == errno.EXDEV:
+            return False
+        if err not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+            raise OSError(err, os.strerror(err))
+    raise OSError("文件系统不支持安全的独占重命名，已保留源文件")
+
+
+@contextmanager
+def _quarantined_source(source, expected):
+    from app.core.path_utils import matches_media_identity
+
+    isolated = source.with_name(".cas_rb." + secrets.token_hex(16))
+    if not _rename_exclusive(source, isolated):
+        raise OSError("无法在源卷内隔离文件")
+    try:
+        identity = dict(expected, path=isolated.as_posix())
+        if not matches_media_identity(isolated, identity):
+            raise OSError("隔离文件身份已变化，已停止移动")
+        yield isolated
+        if not matches_media_identity(isolated, identity):
+            raise OSError("复制期间隔离文件已变化，已保留文件")
+        isolated.unlink()
+    except BaseException:
+        if os.path.lexists(isolated):
+            if os.path.lexists(source) or not _rename_exclusive(isolated, source):
+                raise OSError(f"原位置已占用，隔离文件保留在 {isolated}")
+        raise
+
+
+def _copy_across_volumes(source, destination, expected, dest_root=None):
+    from app.core.path_utils import copy_media_no_replace, matches_media_identity
+
+    with _quarantined_source(source, expected) as isolated:
+        copied = copy_media_no_replace(isolated, destination, stop_at=dest_root)
+        if copied["size"] != expected["size"] or not matches_media_identity(destination, copied):
+            raise OSError("复制结果无法确认，已保留源文件")
+
+
+def move_no_replace(source, destination, *, source_root=None, dest_root=None, expected_identity=None):
+    from app.core.path_utils import matches_media_identity, media_identity
+
+    source, destination = Path(source).absolute(), Path(destination).absolute()
+    check_parents(source, source_root)
+    check_parents(destination, dest_root)
+    if source.is_symlink() or getattr(source, "is_junction", lambda: False)():
+        raise OSError("禁止移动链接")
+    if os.path.lexists(destination):
+        raise FileExistsError("目标已存在")
+    expected = expected_identity if expected_identity is not None else (
+        media_identity(source) if source.is_file() else None)
+    if expected is not None and not matches_media_identity(source, expected):
+        raise OSError("移动前文件身份已变化")
+    if _rename_exclusive(source, destination):
+        return
+    if not expected:
+        raise OSError("当前文件系统无法安全跨卷移动该目录")
+    _copy_across_volumes(source, destination, expected, dest_root)
 
 
 def _norm(path: Any) -> str:
@@ -49,7 +144,7 @@ def _check_safe(path: str, *, label: str = "path") -> str | None:
 def _mtime_text(path: str) -> str:
     """更新时间统一成 `YYYY-mm-dd HH:MM:SS`（与网盘返回的 updated_at 同形）。"""
     try:
-        return datetime.fromtimestamp(os.stat(path).st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        return datetime.fromtimestamp(os.stat(path).st_mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     except OSError as _exc:
         logger.debug("handled exception at services/monitor_organize/local_adapter.py:53: %s", _exc)
         return ""
@@ -74,6 +169,7 @@ class LocalAdapter:
 
     def __init__(self, root: str | None = None) -> None:
         self.root = _norm(root) if root else None
+        self.target_root: str | None = None
 
     # -------------------------------------------------- 读取
     def ls_dir(self, pdir_fid: str, max_items: int = 0, **kwargs: Any) -> dict[str, Any]:
@@ -120,6 +216,12 @@ class LocalAdapter:
         return items
 
     # -------------------------------------------------- 写入
+    def _media_root(self, path):
+        for root in (self.target_root, self.root):
+            if root and Path(path).is_relative_to(root):
+                return root
+        return None
+
     def mkdir(self, dir_path: str) -> dict[str, Any]:
         """建目录（含缺失的父级）。"""
         target = _norm(dir_path)
@@ -127,9 +229,7 @@ class LocalAdapter:
         if err:
             return {"code": -1, "message": err}
         try:
-            from app.core.path_utils import ensure_world_readable_dir
-
-            ensure_world_readable_dir(target)
+            ensure_world_readable_dir(target, stop_at=self._media_root(target))
         except OSError as exc:
             logger.warning("本地 mkdir 失败 path=%s: %s", target, exc)
             return {"code": -1, "message": str(exc)}
@@ -153,7 +253,11 @@ class LocalAdapter:
         if err_dst:
             return {"code": -1, "message": err_dst}
         try:
-            os.rename(source, destination)
+            parent = os.path.dirname(destination)
+            if self._media_root(parent):
+                ensure_world_readable_dir(parent, stop_at=self._media_root(parent))
+            move_no_replace(source, destination, source_root=self._media_root(source), dest_root=self._media_root(destination))
+            ensure_world_readable_file(destination, stop_at=self._media_root(destination))
         except OSError as exc:
             logger.warning("本地 rename 失败 src=%s dst=%s: %s", source, destination, exc)
             return {"code": -1, "message": str(exc)}
@@ -183,7 +287,9 @@ class LocalAdapter:
                 moved_destinations.append(destination)
                 continue
             try:
-                shutil.move(source, destination)
+                ensure_world_readable_dir(target_dir, stop_at=self._media_root(target_dir))
+                move_no_replace(source, destination, source_root=self._media_root(source), dest_root=self._media_root(destination))
+                ensure_world_readable_file(destination, stop_at=self._media_root(destination))
             except (OSError, shutil.Error) as exc:
                 logger.warning("本地 move 失败 src=%s dst=%s: %s", source, destination, exc)
                 return {"code": -1, "message": str(exc)}
@@ -201,6 +307,7 @@ class LocalAdapter:
             if err:
                 return {"code": -1, "message": err}
             try:
+                check_parents(target, self._media_root(target))
                 if os.path.islink(target) or os.path.isfile(target):
                     os.remove(target)
                 elif os.path.isdir(target):

@@ -13,7 +13,7 @@ import json
 import logging
 import os
 from pathlib import Path
-import threading
+import tempfile
 import time
 from typing import Any
 
@@ -181,13 +181,20 @@ def load_source_strategy_state(source_id: int) -> dict[str, Any]:
 
 def save_source_strategy_state(source_id: int, state: dict[str, Any]) -> None:
     path = _state_file_path(source_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)  # media-fs-perm: allowed-private-data
     payload = dict(state or {})
     payload["source_id"] = int(source_id)
     payload["updated_at"] = int(time.time())
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    stream = tempfile.NamedTemporaryFile(  # media-fs-perm: allowed-private-data
+        mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False,
+    )
+    tmp = Path(stream.name)
+    try:
+        with stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def delete_source_strategy_state(source_id: int) -> None:

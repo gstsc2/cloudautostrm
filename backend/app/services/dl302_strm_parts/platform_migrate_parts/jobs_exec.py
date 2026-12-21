@@ -17,11 +17,10 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-import json
+import hashlib
 import logging
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import shutil
 import threading
@@ -29,8 +28,6 @@ import time
 from typing import Any, Callable, Iterable, Iterator
 import unicodedata
 from urllib.parse import parse_qs, unquote, urlsplit
-import uuid
-import zipfile
 
 from fastapi import Request
 from app.core.path_utils import ensure_world_readable_dir
@@ -48,9 +45,36 @@ from app.services.background_jobs import JobContext, background_job_manager
 logger = logging.getLogger(__name__)
 
 from app.services.dl302_strm_parts.platform_migrate_parts.jobs_submit import (_update_job, _write_migrate_oplog)
-from app.services.dl302_strm_parts.platform_migrate_parts.matching import (_ALIGN_META_SAMPLE_LIMIT, _BACKUP_META_MEMBER, _BACKUP_NAME_RE, _SAMPLE_ALIGN_LIMIT, _atomic_copy_file, _atomic_write_bytes, _atomic_write_text, _build_cache_match_index, _check_dir_writable, _facade, _join_root_rel, _now_utc_z, _render_target_url, _resolve_rel_to_strm_root, _validate_allowed_dir)
-from app.services.dl302_strm_parts.platform_migrate_parts.metadata_plan import (_check_orphan_prune_guard, _collect_missing_nfo_strm_dirs, _find_orphan_strm_targets, _plan_import_metadata_items, _prune_orphan_strms_with_backup, _queue_missing_nfo_tmdb_backfill)
+from app.services.dl302_strm_parts.platform_migrate_parts.matching import (_ALIGN_META_SAMPLE_LIMIT, _BACKUP_META_MEMBER, _BACKUP_NAME_RE, _SAMPLE_ALIGN_LIMIT, _atomic_copy_file, _atomic_write_bytes, _atomic_write_text, _build_cache_match_index, _check_dir_writable, _facade, _join_root_rel, _render_target_url, _resolve_rel_to_strm_root, _validate_allowed_dir)
+from app.services.dl302_strm_parts.platform_migrate_parts.metadata_plan import (_OrphanPlan, _check_orphan_prune_guard, _collect_missing_nfo_strm_dirs, _find_orphan_strm_targets, _plan_import_metadata_items, _prepare_strm_backup, _prune_orphan_strms_with_backup, _queue_missing_nfo_tmdb_backfill)
 from app.services.dl302_strm_parts.platform_migrate_parts.scanning import (_detect_best_metadata_dir_alignment, _detect_best_strm_alignment, _iter_disk_strm_files, _iter_importable_metadata_files_fast, _match_single_strm, _scan_target_strm_tree, _stratified_sample_dirs, posixpath_dirname)
+
+def _prune_allowed(params: dict[str, Any], cache_idx: Any) -> bool:
+    with SessionLocal() as db:
+        allowed, _ = _check_orphan_prune_guard(db, account_ids=params.get("account_ids") or None, cache_idx=cache_idx)
+    return allowed
+
+
+def _prune_verified(target, orphans, plan: _OrphanPlan, params, *, eff_mode, eff_strm_root,
+                    backup_filename, trigger, cancel_ev, ctx):
+    # The local drive cache may have been refreshed while the job copied metadata.
+    with SessionLocal() as db:
+        cfg = _facade().load_effective_strm_config(db)
+        idx = _build_cache_match_index(db, cfg, account_ids=params.get("account_ids") or None, mode=eff_mode)
+    if cancel_ev.is_set() or ctx.cancelled or not _prune_allowed(params, idx):
+        return {"backup_filename": backup_filename}
+    strip, prepend, align_field = plan.alignment
+
+    def still_unmatched(rel, line):
+        return _match_single_strm(rel, line, idx, strip_prefix=strip, prepend_prefix=prepend,
+                                  align_field=align_field) == ("unmatched", None)
+
+    return _prune_orphan_strms_with_backup(
+        target, orphans, plan=plan, still_unmatched=still_unmatched, eff_mode=eff_mode,
+        eff_strm_root=eff_strm_root, trigger=trigger, existing_backup_filename=backup_filename,
+        create_backup=bool(params.get("backup", True)),
+    )
+
 
 def _execute_rewrite_strm_job(
     job_id: str,
@@ -78,12 +102,13 @@ def _execute_rewrite_strm_job(
 
     prefix_url = str(params["prefix_url"] or "").strip()
     _update_job(job_id, stage="scanning", message="正在扫描存量 .strm 文件并计算路径对齐...")
-    disk_files: list[tuple[Path, str, str, str]] = []
+    disk_files: list[tuple[Path, str, str, str, bytes]] = []
     for fp, rel in _iter_disk_strm_files(target_path):
         if cancel_ev.is_set() or ctx.cancelled:
             break
         try:
-            raw_text = fp.read_text(encoding="utf-8", errors="replace")
+            raw = fp.read_bytes()
+            raw_text = raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
         except OSError as exc:
             logger.debug("read strm skipped path=%s err=%s", fp, exc)
             continue
@@ -95,9 +120,10 @@ def _execute_rewrite_strm_job(
             ending = "\r\n" if first_raw.endswith("\r\n") else ("\n" if first_raw.endswith("\n") else "")
             first_line = first_raw.rstrip("\r\n").strip()
             tail_text = "".join(lines[1:])
-        disk_files.append((fp, rel, first_line, ending + tail_text))
+        digest = hashlib.sha256(raw).digest() if params.get("prune_orphan_strm") else b""
+        disk_files.append((fp, rel, first_line, ending + tail_text, digest))
 
-    sample_rels = [rel for _, rel, _, _ in disk_files[:_SAMPLE_ALIGN_LIMIT]]
+    sample_rels = [rel for _, rel, _, _, _ in disk_files[:_SAMPLE_ALIGN_LIMIT]]
     best_strip, best_prepend, align_field = _detect_best_strm_alignment(
         sample_rels,
         cache_idx,
@@ -106,10 +132,12 @@ def _execute_rewrite_strm_job(
     )
 
     planned: list[tuple[Path, str, str]] = []
+    orphan_list: list[tuple[Path, str]] = []
+    orphan_plan = _OrphanPlan((best_strip, best_prepend, align_field))
     already_migrated = 0
     ambiguous = 0
     unmatched = 0
-    for fp, rel, first_line, rest_text in disk_files:
+    for fp, rel, first_line, rest_text, digest in disk_files:
         strategy, ref = _match_single_strm(
             rel,
             first_line,
@@ -123,6 +151,9 @@ def _execute_rewrite_strm_job(
                 ambiguous += 1
             else:
                 unmatched += 1
+                if strategy == "unmatched" and params.get("prune_orphan_strm"):
+                    orphan_plan.record(fp, rel, digest)
+                    orphan_list.append((fp, rel))
             continue
         new_url = _render_target_url(
             ref,
@@ -139,31 +170,16 @@ def _execute_rewrite_strm_job(
 
     total_to_write = len(planned)
     backup_filename: str | None = None
-    if params.get("backup", True) and total_to_write > 0 and not (cancel_ev.is_set() or ctx.cancelled):
-        _update_job(
-            job_id,
-            stage="backing_up",
-            total=total_to_write,
-            already_migrated=already_migrated,
-            ambiguous=ambiguous,
-            unmatched=unmatched,
-            message=f"正在打包备份 {total_to_write} 个旧 .strm（支持一键回滚）...",
+    if orphan_list and not _prune_allowed(params, cache_idx):
+        orphan_list.clear()
+    del cache_idx, disk_files
+    if (planned or orphan_list) and not (cancel_ev.is_set() or ctx.cancelled):
+        _update_job(job_id, stage="backing_up", total=total_to_write, already_migrated=already_migrated,
+                    ambiguous=ambiguous, unmatched=unmatched, message="正在校验改写与孤儿清理的完整备份计划...")
+        backup_filename = _prepare_strm_backup(
+            target_path, [(fp, rel) for fp, rel, _ in planned] + orphan_list,
+            includes_orphans=bool(orphan_list), create_backup=bool(params.get("backup", True)),
         )
-        backup_dir = Path(settings.resolved_app_data_dir).resolve() / "backups"
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-        short_hex = uuid.uuid4().hex[:4]
-        backup_filename = f"strm-platform-migrate-{ts}-{short_hex}.zip"
-        zip_path = backup_dir / backup_filename
-        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            meta = {
-                "created_at": _now_utc_z(),
-                "target_dir": target_path.as_posix(),
-                "file_count": total_to_write,
-            }
-            zf.writestr(_BACKUP_META_MEMBER, json.dumps(meta, ensure_ascii=False))
-            for fp, rel, _ in planned:
-                zf.write(fp, arcname=rel)
 
     rewritten = 0
     failed = 0
@@ -224,32 +240,19 @@ def _execute_rewrite_strm_job(
     pruned_orphans = 0
     pruned_sidecars = 0
     pruned_dirs_cnt = 0
-    if not paused and bool(params.get("prune_orphan_strm", False)):
-        with SessionLocal() as gdb:
-            prune_ok, _guard_reason = _check_orphan_prune_guard(
-                gdb, account_ids=params.get("account_ids") or None, cache_idx=cache_idx
-            )
-        if prune_ok:
-            _update_job(job_id, stage="pruning", message="正在备份并清理网盘已不存在的孤儿 .strm 与空作品文件夹...")
-            orphan_list, _empty_cnt, _ = _find_orphan_strm_targets(
-                target_path,
-                cache_idx=cache_idx,
-                explicit_strip=params.get("strip_prefix"),
-                explicit_prepend=params.get("prepend_prefix"),
-            )
-            prune_res = _prune_orphan_strms_with_backup(
-                target_path,
-                orphan_list,
-                eff_strm_root=eff_strm_root,
-                eff_mode=eff_mode,
-                existing_backup_filename=backup_filename,
-                create_backup=bool(params.get("backup", True)),
-                trigger="platform_migrate.rewrite_strm",
-            )
-            pruned_orphans = int(prune_res.get("pruned_orphans") or 0)
-            pruned_sidecars = int(prune_res.get("pruned_sidecars") or 0)
-            pruned_dirs_cnt = len(prune_res.get("removed_dirs") or [])
-            backup_filename = prune_res.get("backup_filename") or backup_filename
+    if orphan_list and not paused and not (cancel_ev.is_set() or ctx.cancelled):
+        _update_job(job_id, stage="pruning", message="正在清理已核对的孤儿 .strm 与空作品文件夹...")
+        prune_res = _prune_verified(
+            target_path, orphan_list, orphan_plan, params,
+            eff_strm_root=eff_strm_root,
+            eff_mode=eff_mode,
+            backup_filename=backup_filename, cancel_ev=cancel_ev, ctx=ctx,
+            trigger="platform_migrate.rewrite_strm",
+        )
+        pruned_orphans = int(prune_res.get("pruned_orphans") or 0)
+        pruned_sidecars = int(prune_res.get("pruned_sidecars") or 0)
+        pruned_dirs_cnt = len(prune_res.get("removed_dirs") or [])
+        backup_filename = prune_res.get("backup_filename") or backup_filename
 
     # v2.55.0: 迁移完成后自动检查缺失 NFO 并排队 TMDB 后台补全
     missing_nfo_dirs = 0
@@ -390,6 +393,29 @@ def _execute_import_metadata_job(
         for src_fp, canonical_rel, fsize in planned["plan_items"]
     ]
 
+    # Validate the orphan archive before copying even the first sidecar.
+    strm = _facade()
+    orphan_list = []
+    orphan_plan = _OrphanPlan()
+    backup_filename = None
+    with SessionLocal() as cdb:
+        cfg_now = strm.load_effective_strm_config(cdb)
+        eff_strm_root = Path(str(cfg_now.get("strm_root_dir") or "/strm").strip() or "/strm").resolve()
+        eff_mode = strm._normalize_strm_mode(cfg_now.get("strm_mode"))
+        if params.get("prune_orphan_strm") and not (cancel_ev.is_set() or ctx.cancelled):
+            cache_idx_imp = _build_cache_match_index(
+                cdb, cfg_now, account_ids=params.get("account_ids") or None, mode=eff_mode,
+            )
+        else:
+            cache_idx_imp = None
+    if cache_idx_imp is not None and _prune_allowed(params, cache_idx_imp):
+        orphan_list, _, _ = _find_orphan_strm_targets(dst_path, cache_idx=cache_idx_imp, plan=orphan_plan)
+        if orphan_list:
+            backup_filename = _prepare_strm_backup(
+                dst_path, orphan_list, includes_orphans=True, create_backup=bool(params.get("backup", True)),
+            )
+    del cache_idx_imp
+
     total = len(plan)
     copied = 0
     hardlinked = 0
@@ -452,43 +478,20 @@ def _execute_import_metadata_job(
             )
             ctx.update(stage="importing", message=f"{idx_i}/{total}", done=idx_i, total=total)
 
-    # v2.55.0: 可选清理目标目录中网盘已不存在的孤儿 .strm 与空作品文件夹（源目录严格只读不动！）
-    strm = _facade()
-    with SessionLocal() as cdb:
-        cfg_now = strm.load_effective_strm_config(cdb)
-        eff_strm_root = Path(str(cfg_now.get("strm_root_dir") or "/strm").strip() or "/strm").resolve()
-        eff_mode = strm._normalize_strm_mode(cfg_now.get("strm_mode"))
-
-    pruned_orphans = 0
-    pruned_sidecars = 0
-    pruned_dirs_cnt = 0
-    backup_filename: str | None = None
-    if not paused and bool(params.get("prune_orphan_strm", False)):
-        with SessionLocal() as pdb:
-            cache_idx_imp = _build_cache_match_index(
-                pdb,
-                cfg_now,
-                account_ids=params.get("account_ids") or None,
-                mode=eff_mode,
-            )
-            prune_ok, _guard_reason = _check_orphan_prune_guard(
-                pdb, account_ids=params.get("account_ids") or None, cache_idx=cache_idx_imp
-            )
-        if prune_ok:
-            _update_job(job_id, stage="pruning", message="正在备份并清理目标目录中网盘已不存在的孤儿 .strm 与空文件夹...")
-            orphan_list, _empty_cnt, _ = _find_orphan_strm_targets(dst_path, cache_idx=cache_idx_imp)
-            prune_res = _prune_orphan_strms_with_backup(
-                dst_path,
-                orphan_list,
-                eff_strm_root=eff_strm_root,
-                eff_mode=eff_mode,
-                create_backup=bool(params.get("backup", True)),
-                trigger="platform_migrate.import_metadata",
-            )
-            pruned_orphans = int(prune_res.get("pruned_orphans") or 0)
-            pruned_sidecars = int(prune_res.get("pruned_sidecars") or 0)
-            pruned_dirs_cnt = len(prune_res.get("removed_dirs") or [])
-            backup_filename = prune_res.get("backup_filename")
+    pruned_orphans = pruned_sidecars = pruned_dirs_cnt = 0
+    if orphan_list and not paused and not (cancel_ev.is_set() or ctx.cancelled):
+        _update_job(job_id, stage="pruning", message="正在清理已核对的孤儿 .strm 与空文件夹...")
+        prune_res = _prune_verified(
+            dst_path, orphan_list, orphan_plan, params,
+            eff_strm_root=eff_strm_root,
+            eff_mode=eff_mode,
+            backup_filename=backup_filename, cancel_ev=cancel_ev, ctx=ctx,
+            trigger="platform_migrate.import_metadata",
+        )
+        pruned_orphans = int(prune_res.get("pruned_orphans") or 0)
+        pruned_sidecars = int(prune_res.get("pruned_sidecars") or 0)
+        pruned_dirs_cnt = len(prune_res.get("removed_dirs") or [])
+        backup_filename = prune_res.get("backup_filename")
 
     # v2.55.0: 导入完成后自动检测缺失 NFO 并排队 TMDB 后台补全（missing_only=True，跳过已有；支持 /strm 子目录）
     missing_nfo_dirs = 0
@@ -604,12 +607,22 @@ def rollback_platform_strm_migration(
     if not is_path_within(zip_path, backup_dir, strict_child=True) or not zip_path.is_file():
         raise not_found("STRM_MIGRATE_BACKUP_NOT_FOUND", f"未找到备份文件：{clean_name}")
 
-    meta_target = ""
+    from .metadata_plan import open_strm_backup, read_strm_member, read_strm_meta
+
+    # Snapshot all bounded payloads from the same handle before the first overwrite.
+    payloads: dict[str, bytes] = {}
+    skipped = 0
     try:
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            if _BACKUP_META_MEMBER in zf.namelist():
-                meta = json.loads(zf.read(_BACKUP_META_MEMBER).decode("utf-8"))
-                meta_target = str(meta.get("target_dir") or "").strip()
+        with open_strm_backup(zip_path) as zf:
+            meta_target = str(read_strm_meta(zf).get("target_dir") or "").strip()
+            for info in zf.infolist():
+                member = info.filename
+                if member == _BACKUP_META_MEMBER or info.is_dir():
+                    continue
+                if not member.lower().endswith(".strm"):
+                    skipped += 1
+                    continue
+                payloads[member] = read_strm_member(zf, member)
     except Exception as exc:
         raise bad_request("STRM_MIGRATE_ROLLBACK_FAILED", f"读取备份包失败：{exc}") from exc
 
@@ -620,29 +633,16 @@ def rollback_platform_strm_migration(
     if not _check_dir_writable(target_path):
         raise bad_request("STRM_MIGRATE_DIR_READONLY", f"回滚目标目录不可写：{target_path.as_posix()}")
 
-    restored = 0
-    skipped = 0
-    restored_map: dict[str, str] = {}
+    destinations = {name: (target_path / name).resolve() for name in payloads}
+    if (len(set(destinations.values())) != len(destinations)
+            or any(not is_path_within(dest, target_path, strict_child=True) for dest in destinations.values())):
+        raise bad_request("STRM_MIGRATE_ROLLBACK_FAILED", "备份目标路径越界或重复")
     try:
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            for member in zf.namelist():
-                if member == _BACKUP_META_MEMBER or member.endswith("/"):
-                    continue
-                norm_member = member.replace("\\", "/")
-                p_rel = PurePosixPath(norm_member)
-                if p_rel.is_absolute() or ".." in p_rel.parts or not norm_member.lower().endswith(".strm"):
-                    skipped += 1
-                    continue
-                dest = (target_path / Path(norm_member)).resolve()
-                if not is_path_within(dest, target_path, strict_child=True):
-                    skipped += 1
-                    continue
-                raw_bytes = zf.read(member)
-                _atomic_write_bytes(dest, raw_bytes)
-                restored_map[norm_member] = raw_bytes.decode("utf-8", errors="replace")
-                restored += 1
+        for member, dest in destinations.items():
+            _atomic_write_bytes(dest, payloads[member])
     except Exception as exc:
         raise bad_request("STRM_MIGRATE_ROLLBACK_FAILED", f"回滚失败：{exc}") from exc
+    restored = len(payloads)
 
     # M-21: 回滚后同步刷新 Manifest 与 Hashes（持锁原子更新，支持 /strm 根及其子目录）
     eff_strm_root = Path(str(cfg.get("strm_root_dir") or "/strm").strip() or "/strm").resolve()
@@ -654,8 +654,8 @@ def rollback_platform_strm_migration(
             from app.services.dl302_strm_parts.manifest_store import apply_platform_migrate_manifest_delta
 
             added_h = {
-                _join_root_rel(rollback_rel_prefix, rel_k): strm._hash_strm_url(str(cv or "").splitlines()[0].strip() if cv else "")
-                for rel_k, cv in restored_map.items()
+                _join_root_rel(rollback_rel_prefix, rel_k): strm._hash_strm_url(cv.decode("utf-8", errors="replace").splitlines()[0].strip() if cv else "")
+                for rel_k, cv in payloads.items()
             }
             with _INCREMENTAL_MANIFEST_LOCK:
                 apply_platform_migrate_manifest_delta(root_dir=eff_strm_root, mode=eff_mode, added_hashes=added_h)

@@ -72,3 +72,31 @@ export async function updateDramaQualityPolicy(payload: DramaQualityPolicyConfig
   const { data } = await http.put<DramaQualityPolicyConfig>('/settings/drama-quality-policy', payload)
   return data
 }
+
+export type RuntimeMemoryMode = 'auto' | 'eco' | 'balanced' | 'performance'
+
+export interface RuntimeMemoryProfile {
+  mode: RuntimeMemoryMode
+  resolved_tier: Exclude<RuntimeMemoryMode, 'auto'>
+  pressure_clamped: boolean
+  effective_cache_kib_per_conn: number
+  effective_mmap_mb: number
+  pool_size: number
+  max_overflow: number
+  pool_recycle_sec: number
+  memory_limit_bytes: number
+  memory_limit_source: string
+  memory_usage_pct: number
+  process_rss_bytes: number
+  db_driver: string
+}
+
+export async function fetchRuntimeMemoryProfile() {
+  const { data } = await http.get<RuntimeMemoryProfile>('/system-settings/memory-profile')
+  return data
+}
+
+export async function updateRuntimeMemoryProfile(mode: RuntimeMemoryMode) {
+  const { data } = await http.put<RuntimeMemoryProfile>('/system-settings/memory-profile', { mode })
+  return data
+}

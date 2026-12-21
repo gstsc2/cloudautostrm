@@ -4,7 +4,7 @@
 # 串行执行：
 #   0) 换行符 LF 与 Shell 语法卫生检查 + 独立临时数据目录 + Alembic 单头校验与建表
 #   1) 后端全量 pytest
-#   2) 6 道后端静态/棘轮门禁（F823/F821 + error_catalog + cross_module_calls + architecture_bounds + silent except + structure_ratchet）
+#   2) 7 道后端静态/棘轮门禁（F823/F821 + error_catalog + cross_module_calls + architecture_bounds + silent except + structure_ratchet + media_fs_perms）
 #   3) 前端类型检查与构建（pnpm build）
 # =============================================================================
 set -eu
@@ -39,13 +39,14 @@ echo "    Alembic single head: $HEADS"
 echo "==> [1/4] Backend pytest"
 (cd "$ROOT_DIR/backend" && "$PY_BIN" -m pytest -q)
 
-echo "==> [2/4] Backend 6 static/ratchet gates (F823 + error_catalog + cross_module_calls + architecture_bounds + swallow + structure_ratchet)"
+echo "==> [2/4] Backend 7 static/ratchet gates (F823 + error_catalog + cross_module_calls + architecture_bounds + swallow + structure_ratchet + media_fs_perms)"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_static_f823.py" "$ROOT_DIR/backend/app"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_error_catalog.py" "$ROOT_DIR/backend/app"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_cross_module_calls.py" "$ROOT_DIR/backend/app"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_architecture_bounds.py" "$ROOT_DIR/backend/app"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_swallow.py" --baseline
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_structure_ratchet.py" --baseline
+"$PY_BIN" "$ROOT_DIR/backend/scripts/check_media_fs_perms.py" --max-legacy 0
 
 echo "==> [3/4] Frontend unit tests, type-check & build"
 pnpm --dir "$ROOT_DIR/frontend" test

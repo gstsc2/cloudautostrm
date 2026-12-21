@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
 import logging
@@ -17,12 +17,14 @@ import threading
 import time
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, inspect, select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from app.db.session import SessionLocal
+from app.core.errors import bad_request
+from app.core.net_safety import scrub_sensitive_text
+from app.db.session import SessionLocal, is_lock_error, session_scope, with_db_retry
 from app.extensions.runtime.account_manager import DatabaseAccountManager
 from app.extensions.runtime.plugin_registry import PluginRegistry
 from app.models.drive_account import DriveAccount
@@ -33,14 +35,17 @@ from app.models.monitor_organize_run import MonitorOrganizePlanItem, MonitorOrga
 from app.models.monitor_organize_task import MonitorOrganizeTask
 from app.models.monitor_source import MonitorSource
 from app.services import operation_logs, system_settings, task_heartbeat
-from app.services.monitor_organize import applier, classify, episode_seq, identify, local_adapter, naming, planner, scanner
-from app.services.organize_records_query import retire_superseded_needs_confirm_items
+from app.services.backup_restore_parts.generational_state import assert_external_writes_enabled
+from app.services.drama_writer_scope import admit_organize, validate_remote_write, writer_scope
+from app.services.monitor_organize import applier, classify, episode_groups, episode_seq, identify, identify_pyramid, local_adapter, naming, planner, recovery, scanner
+from app.services.monitor_organize.execution_boundary import (
+    check_override_scope, require_plan_scope, scan_for_plan, settle_threshold, storage_generation,
+)
+from app.services.organize_records_query import monitor_identity, resolve_superseded_failed_items, retire_superseded_needs_confirm_items
 from app.services.notifications.sender import send_runtime as _send_runtime_notify
 from app.services.tmdb_cache import get_tmdb_detail_cached
 
-# 后处理流水线（STRM/NFO/刷库/通知）由另一条并行改动提供；
-# 模块未就绪时必须能静默降级，不能让整理任务因为 import 失败而起不来。
-try:  # pragma: no cover - 取决于并行分支是否已合入
+try:  # pragma: no cover - 裁剪版可以不安装后处理模块
     from app.services.media_post.pipeline import parse_post_actions, run_post_actions
 except Exception:  # noqa: BLE001 - 模块未就绪/依赖缺失都按「不可用」处理
     parse_post_actions = None
@@ -115,16 +120,12 @@ def _acquire_db_lock(db: Session, task_id: int, run_id: int, *, ttl_seconds: flo
     now = time.time()
     exp = now + max(30.0, float(ttl_seconds))
     owner = _lock_owner()
-    row = db.get(MonitorOrganizeTaskLock, tid)
-    if row is not None:
-        if int(row.run_id) != rid and float(row.expires_at_epoch or 0.0) > now:
-            raise MonitorOrganizeError(f"整理任务 #{tid} 正在运行（run #{row.run_id}），请等待完成或先停止")
-        row.run_id = rid
-        row.owner = owner
-        row.stop_requested = False
-        row.locked_at_epoch = now
-        row.expires_at_epoch = exp
-        db.flush()
+    lock = MonitorOrganizeTaskLock
+    if db.execute(update(lock).where(lock.task_id == tid, lock.run_id == rid,
+            lock.owner.startswith(f"pid:{os.getpid()}:")).values(expires_at_epoch=exp)).rowcount:
+        return
+    if db.execute(update(lock).where(lock.task_id == tid, lock.expires_at_epoch <= now).values(
+            run_id=rid, owner=owner, stop_requested=False, locked_at_epoch=now, expires_at_epoch=exp)).rowcount:
         return
     try:
         with db.begin_nested():
@@ -156,20 +157,14 @@ def renew_task_lock(
     now = time.time()
     exp = now + max(30.0, float(ttl_seconds))
     try:
-        if db is not None:
-            row = db.get(MonitorOrganizeTaskLock, tid)
-            if row is not None and int(row.run_id) == rid:
-                row.expires_at_epoch = exp
-                db.commit()
-                return True
-            return False
-        with SessionLocal() as sess:
-            row = sess.get(MonitorOrganizeTaskLock, tid)
-            if row is not None and int(row.run_id) == rid:
-                row.expires_at_epoch = exp
-                sess.commit()
-                return True
-            return False
+        if db is None:
+            with SessionLocal() as session:
+                return renew_task_lock(tid, rid, db=session, ttl_seconds=ttl_seconds)
+        renewed = db.execute(update(MonitorOrganizeTaskLock).where(
+            MonitorOrganizeTaskLock.task_id == tid, MonitorOrganizeTaskLock.run_id == rid
+        ).values(expires_at_epoch=exp)).rowcount
+        db.commit()
+        return bool(renewed)
     except Exception as exc:
         logger.debug("monitor_organize renew_task_lock failed task=%s run=%s: %s", tid, rid, exc)
         return False
@@ -191,36 +186,34 @@ def acquire_task_lock(
             raise MonitorOrganizeError(f"整理任务 #{tid} 正在运行（run #{existing}），请等待完成或先停止")
 
     # 持久化跨进程锁（优先独立短事务提交以确保立即对其他进程可见；若调用方传入测试 session 则复用之）
-    if db is not None:
-        try:
+    try:
+        if db is not None:
             _acquire_db_lock(db, tid, rid, ttl_seconds=ttl_seconds)
-        except MonitorOrganizeError:
-            raise
-        except Exception as exc:
-            logger.debug("monitor_organize db lock skipped: %s", exc)
-    else:
-        try:
+        else:
             with SessionLocal() as sess:
                 _acquire_db_lock(sess, tid, rid, ttl_seconds=ttl_seconds)
                 sess.commit()
-        except MonitorOrganizeError:
-            raise
-        except Exception as exc:
-            logger.debug("monitor_organize db lock fallback: %s", exc)
+    except MonitorOrganizeError:
+        raise
+    except Exception as exc:
+        raise MonitorOrganizeError("无法取得整理任务锁") from exc
 
-    with _ACTIVE_LOCK:
-        existing = _ACTIVE_TASKS.get(tid)
-        if existing is not None and existing != rid:
-            raise MonitorOrganizeError(f"整理任务 #{tid} 正在运行（run #{existing}），请等待完成或先停止")
-        _ACTIVE_TASKS[tid] = rid
-        event = _STOP_EVENTS.get(rid)
-        if event is None:
+    try:
+        with _ACTIVE_LOCK:
+            if _ACTIVE_TASKS.get(tid) == rid:
+                return _STOP_EVENTS[rid]
+            if tid in _ACTIVE_TASKS:
+                raise MonitorOrganizeError(f"整理任务 #{tid} 正在运行，请等待完成")
             event = threading.Event()
+            _ACTIVE_TASKS[tid] = rid
             _STOP_EVENTS[rid] = event
-        return event
+            return event
+    except BaseException:
+        release_task_lock(tid, rid, db=db)
+        raise
 
 
-def release_task_lock(task_id: int, run_id: int, *, db: Session | None = None) -> None:
+def _prepare_task_unlock(task_id: int, run_id: int):
     tid = int(task_id)
     rid = int(run_id)
     with _ACTIVE_LOCK:
@@ -228,10 +221,14 @@ def release_task_lock(task_id: int, run_id: int, *, db: Session | None = None) -
             _ACTIVE_TASKS.pop(tid, None)
         _STOP_EVENTS.pop(rid, None)
 
-    stmt = delete(MonitorOrganizeTaskLock).where(
+    return delete(MonitorOrganizeTaskLock).where(
         MonitorOrganizeTaskLock.task_id == tid,
         MonitorOrganizeTaskLock.run_id == rid,
     )
+
+
+def release_task_lock(task_id: int, run_id: int, *, db: Session | None = None) -> None:
+    stmt = _prepare_task_unlock(task_id, run_id)
     if db is not None:
         try:
             db.execute(stmt)
@@ -366,6 +363,18 @@ _need_confirm = planner.need_confirm
 _normalize_prepared_groups = planner.normalize_prepared_groups
 
 
+def _check_monitor_account(db, adapter, source_meta, generation):
+    from app.services.ingest_account_guard import IngestAccountError, recheck_bound_account
+
+    account_id, name, drive = source_meta
+    if not generation or generation[0] != account_id:
+        raise MonitorOrganizeError("监控源账号与登录账号不匹配，已停止整理")
+    try:
+        recheck_bound_account(db, adapter, name, drive, generation)
+    except IngestAccountError as exc:
+        raise MonitorOrganizeError(str(exc)) from exc
+
+
 def get_source_adapter(db: Session, source: MonitorSource) -> Any:
     """按监控源类型取适配器：local → LocalAdapter；account → 网盘账号适配器。"""
     if scanner.is_local_source(source):
@@ -385,31 +394,22 @@ def get_source_adapter(db: Session, source: MonitorSource) -> Any:
                 code="DRIVE_ACCOUNT_INACTIVE",
             )
     mgr = DatabaseAccountManager(db)
-    task_spec = {"account_name": acc_name}
-    # v2.23 R2-143: 与 task_executor.py:763 对齐，先登录初始化适配器，避免容器重启后缓存清空导致 is_active=False 永久哑火
-    init_fn = getattr(mgr, "init_for_tasks", None)
-    if callable(init_fn):
-        init_fn([task_spec])
-    adapter = mgr.get_adapter_for_task(task_spec)
-    if adapter is None:
-        # v2.22 R2-120 + v2.23 R2-143: 先读取 init 阶段记录的真实失败原因
-        detail_err = mgr.get_last_init_error(task_spec)
-        raw_adapter = mgr.get_adapter_for_task(task_spec, allow_inactive=True)
-        if not detail_err and raw_adapter is not None:
-            detail_err = (
-                getattr(raw_adapter, "last_init_error", None)
-                or getattr(raw_adapter, "last_error", None)
-            )
-        if not detail_err and raw_adapter is not None:
-            # 兜底：无明确登录报错但适配器未标记 is_active 时按 allow_inactive 继续（不会绕过 disabled 账号）
-            logger.warning(
-                "[monitor] 账号 %s 未标记 active 但无登录报错，按 allow_inactive 继续",
-                source.account_name,
-            )
-            adapter = raw_adapter
-        else:
-            reason = str(detail_err or "").strip() or "适配器登录失败，稍后重试"
-            raise MonitorOrganizeError(f"取不到网盘账号适配器：{source.account_name}（{reason}）")
+    if db.info.get("short_worker_reads"):
+        db.commit()
+    adapter = mgr.get_adapter(acc_name)
+    if adapter is None or getattr(adapter, "account_name", None) != acc_name:
+        raise MonitorOrganizeError(f"取不到匹配的网盘账号适配器：{acc_name}")
+    if not adapter.is_active:
+        try:
+            ready = adapter.init()
+        except Exception as exc:
+            raise MonitorOrganizeError(f"账号「{acc_name}」登录失败，请重新登录") from exc
+        if not ready or not adapter.is_active:
+            reason = getattr(adapter, "last_init_error", None) or "登录失败，请稍后重试"
+            raise MonitorOrganizeError(f"取不到网盘账号适配器：{acc_name}（{reason}）")
+    if isinstance(db, Session):
+        _check_monitor_account(db, adapter, (acc_row.id, acc_name, acc_row.drive_type),
+                               mgr.account_generations.get(acc_name))
     dt = str(getattr(adapter, "DRIVE_TYPE", "") or "").strip().lower()
     if dt in {"quark", "uc"} and not str(getattr(adapter, "cookie", "") or "").strip():
         raise MonitorOrganizeError(
@@ -441,67 +441,41 @@ def _load_refresh_config(task: MonitorOrganizeTask) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _run_refresh_hook(db: Session, task: MonitorOrganizeTask, log: list[str]) -> None:
-    """刷库钩子：按 task.refresh_config 选一个插件（plex / emby / fnv）刷新媒体库。"""
+def _run_refresh_hook(db: Session, task: MonitorOrganizeTask, log: list[str]) -> bool:
     config = _load_refresh_config(task)
-    plugin_key = str(config.get("plugin") or "").strip().lower()
-    if not plugin_key:
-        return
-    if plugin_key not in REFRESH_PLUGINS:
-        log.append(f"刷库跳过：不支持的插件 {plugin_key}（可选 {'/'.join(REFRESH_PLUGINS)}）")
-        return
-
+    key = str(config.get("plugin") or "").strip().lower()
+    if not key:
+        return True
     try:
-        plugins = PluginRegistry(db).load_active_plugins()
-    except Exception as exc:  # 插件表异常不应该让整个任务失败
-        log.append(f"刷库失败：插件加载异常 {exc}")
-        return
-
-    instance = None
-    for item in plugins:
-        # 兼容两种 PluginRegistry 返回形态：ORM 对象（v1.0.9 基线）与 dict 快照（8-02 归档基线）
-        definition = item.get("definition")
-        if isinstance(definition, dict):
-            module_name = str(definition.get("module_name") or "")
+        if key not in REFRESH_PLUGINS:
+            raise ValueError(f"不支持的插件 {key}")
+        instance = None
+        for item in PluginRegistry(db).load_active_plugins():
+            definition = item.get("definition")
+            module = definition.get("module_name") if isinstance(definition, dict) else getattr(definition, "module_name", "")
+            if str(module).lower() == key:
+                instance = item.get("instance")
+                break
+        if instance is None:
+            raise ValueError(f"插件 {key} 未安装或未启用")
+        if key in ("plex", "emby"):
+            target = (config.get("folder_path") or task.target_root) if key == "plex" else config.get("emby_id")
+            if not str(target or "").strip():
+                raise ValueError(f"{key} 缺少刷库目标")
+            result = instance.refresh(str(target).strip())
         else:
-            module_name = str(getattr(definition, "module_name", "") or "")
-        if module_name.lower() == plugin_key:
-            instance = item.get("instance")
-            break
-    if instance is None:
-        log.append(f"刷库跳过：插件 {plugin_key} 未安装或未启用")
-        return
-
-    try:
-        if plugin_key == "plex":
-            folder_path = str(config.get("folder_path") or task.target_root or "")
-            if not folder_path:
-                log.append("刷库跳过：plex 需要 folder_path")
-                return
-            instance.refresh(folder_path)
-            log.append(f"刷库完成：plex 刷新 {folder_path}")
-        elif plugin_key == "emby":
-            emby_id = str(config.get("emby_id") or "").strip()
-            if not emby_id:
-                log.append("刷库跳过：emby 需要 emby_id")
-                return
-            instance.refresh(emby_id)
-            log.append(f"刷库完成：emby 刷新 {emby_id}")
-        else:  # fnv
-            library_id = config.get("library_id")
-            dir_list = config.get("dir_list")
-            refresh = getattr(instance, "_refresh_library", None)
-            if not callable(refresh):
-                log.append("刷库跳过：fnv 插件缺少 _refresh_library")
-                return
-            if library_id in (None, ""):
-                log.append("刷库跳过：fnv 需要 library_id")
-                return
-            refresh(_to_int(library_id), dir_list=dir_list)
-            log.append(f"刷库完成：fnv 刷新库 {library_id}")
+            target = config.get("library_id")
+            if target in (None, ""):
+                raise ValueError("fnv 需要 library_id")
+            result = instance._refresh_library(_to_int(target), dir_list=config.get("dir_list"))
+        if result is False or isinstance(result, dict) and result.get("ok") is False:
+            raise RuntimeError(f"{key} 未能刷新 {target}")
+        log.append(f"刷库完成：{key} 刷新 {target}")
+        return True
     except Exception as exc:
-        logger.warning("刷库异常 task=%s plugin=%s: %s", task.id, plugin_key, exc)
+        logger.warning("刷库异常 task=%s plugin=%s: %s", task.id, key, exc)
         log.append(f"刷库失败：{exc}")
+        return False
 
 
 def _apply_dedupe_policy(
@@ -729,37 +703,8 @@ def _recalculate_stats(run: MonitorOrganizeRun) -> None:
     run.stats_json = _json_dumps(stats)
 
 
-def apply_item_override(
-    db: Session,
-    task: MonitorOrganizeTask,
-    run: MonitorOrganizeRun,
-    item: MonitorOrganizePlanItem,
-    *,
-    media_type: str | None = None,
-    title: str | None = None,
-    year: int | None = None,
-    season: int | None = None,
-    episode: int | None = None,
-    tmdb_id: int | None = None,
-    category: str | None = None,
-    skip: bool | None = None,
-    locked: bool = True,
-    note: str | None = None,
-    provided_fields: set[str] | None = None,
-    recalculate_run: bool = True,
-    prefetched_details: dict[tuple[str, int], dict[str, Any] | None] | None = None,
-    shared_rules_by_type: dict[str, Any] | None = None,
-    shared_templates: Any = None,
-    shared_magic_regex_map: dict[str, Any] | None = None,
-) -> MonitorOrganizePlanItem:
-    """对单条计划项应用人工修正并落库到 monitor_organize_overrides，立即重算目标路径。"""
-    fields = provided_fields if provided_fields is not None else {
-        k for k, v in (
-            ("media_type", media_type), ("title", title), ("year", year), ("season", season), ("episode", episode),
-            ("tmdb_id", tmdb_id), ("category", category), ("skip", skip), ("note", note),
-        ) if v is not None
-    }
-
+def _update_override(db, task, run, item, fields, media_type, title, year, season, episode,
+                     tmdb_id, category, skip, locked, note, episode_order_mode, episode_group_id):
     override = db.scalars(
         select(MonitorOrganizeOverride).where(
             MonitorOrganizeOverride.task_id == task.id,
@@ -794,6 +739,11 @@ def apply_item_override(
         override.season = season
     if "episode" in fields:
         override.episode = episode
+    if fields & {"episode_order_mode", "episode_group_id"}:
+        override.episode_order_mode = episode_order_mode or ("episode_group" if episode_group_id else None)
+        override.episode_group_id = episode_group_id if override.episode_order_mode == "episode_group" else None
+    elif "tmdb_id" in fields and tmdb_id != override.tmdb_id:
+        override.episode_order_mode = override.episode_group_id = None
     if "tmdb_id" in fields:
         override.tmdb_id = tmdb_id
     if "category" in fields:
@@ -803,6 +753,76 @@ def apply_item_override(
     if "note" in fields:
         override.note = (note or "").strip() or None
     override.locked = bool(locked)
+
+    return override
+
+
+def _require_mutable_item(item: MonitorOrganizePlanItem, record: MonitorFileRecord | None) -> None:
+    if item.status == "applied" or (record is not None and record.status == "applied"):
+        raise bad_request("MONITOR_ITEM_ALREADY_APPLIED", "该条目已执行完成，不能再改回待执行状态")
+
+
+def mutable_plan_items(db: Session, run: MonitorOrganizeRun) -> list[MonitorOrganizePlanItem]:
+    """文件可能已在另一次整理中完成，旧计划的状态未必同步。"""
+    applied_records = set(db.scalars(
+        select(MonitorFileRecord.id)
+        .join(MonitorOrganizePlanItem, MonitorOrganizePlanItem.file_record_id == MonitorFileRecord.id)
+        .where(MonitorOrganizePlanItem.run_id == run.id, MonitorFileRecord.status == "applied")
+    ))
+    return [item for item in run.items if item.status != "applied" and item.file_record_id not in applied_records]
+
+
+def apply_item_override(
+    db: Session,
+    task: MonitorOrganizeTask,
+    run: MonitorOrganizeRun,
+    item: MonitorOrganizePlanItem,
+    *,
+    media_type: str | None = None,
+    title: str | None = None,
+    year: int | None = None,
+    season: int | None = None,
+    episode: int | None = None,
+    tmdb_id: int | None = None,
+    category: str | None = None,
+    skip: bool | None = None,
+    locked: bool = True,
+    note: str | None = None,
+    episode_order_mode: str | None = None, episode_group_id: str | None = None,
+    prepared_order: episode_groups.EpisodeOrder | None = None,
+    provided_fields: set[str] | None = None,
+    recalculate_run: bool = True,
+    prefetched_details: dict[tuple[str, int], dict[str, Any] | None] | None = None,
+    shared_rules_by_type: dict[str, Any] | None = None,
+    shared_templates: Any = None,
+    shared_magic_regex_map: dict[str, Any] | None = None,
+) -> MonitorOrganizePlanItem:
+    """对单条计划项应用人工修正并落库到 monitor_organize_overrides，立即重算目标路径。"""
+    record = db.get(MonitorFileRecord, item.file_record_id) if item.file_record_id else None
+    _require_mutable_item(item, record)
+
+    fields = provided_fields if provided_fields is not None else {
+        k for k, v in (
+            ("media_type", media_type), ("title", title), ("year", year), ("season", season), ("episode", episode),
+            ("episode_order_mode", episode_order_mode), ("episode_group_id", episode_group_id),
+            ("tmdb_id", tmdb_id), ("category", category), ("skip", skip), ("note", note),
+        ) if v is not None
+    }
+
+    if prepared_order is None:
+        changes = dict(media_type=media_type, tmdb_id=tmdb_id, skip=skip, episode_order_mode=episode_order_mode,
+                       episode_group_id=episode_group_id, locked=locked)
+        prepared_order = episode_groups.prepare_override_orders(
+            db, task, [item], {k: v for k, v in changes.items() if k in fields},
+        ).get(item.id)
+    check_override_scope(db, task, run, item)
+    # 准备分集信息期间可能刚好执行完成，拿到写锁后再核对一次。
+    db.refresh(item, attribute_names=["status"], with_for_update=True)
+    if record is not None:
+        db.refresh(record, attribute_names=["status"], with_for_update=True)
+    _require_mutable_item(item, record)
+    override = _update_override(db, task, run, item, fields, media_type, title, year, season, episode,
+                                tmdb_id, category, skip, locked, note, episode_order_mode, episode_group_id)
 
     # 若指定了 tmdb_id 且未显式改标题/年份，尝试从 TMDB 详情自动补全标题、年份和分类
     eff_media_type = override.media_type or (item.media_type if item.media_type in ("movie", "tv") else None)
@@ -826,7 +846,6 @@ def apply_item_override(
                 override.year = int(date_str[:4])
 
     source = db.get(MonitorSource, task.source_id) if task.source_id else None
-    record = db.get(MonitorFileRecord, item.file_record_id) if item.file_record_id else None
     action_type = str(getattr(task, "action_type", "move") or "move").strip().lower()
     if action_type not in ("move", "rename"):
         action_type = "move"
@@ -837,10 +856,14 @@ def apply_item_override(
     prev_tmdb_id, prev_title = item.tmdb_id, item.title
     item.media_type, item.title, item.year, item.season, item.episode, item.tmdb_id = eff_media_type or item.media_type, (override.title or item.title or "")[:500], override.year, override.season, override.episode, override.tmdb_id
     item.identify_stage, item.is_override = "manual", True
-    if "tmdb_id" in fields and not override.skip:
+    order_error = episode_groups.apply_override_order(prepared_order, item, override, fields, details, record)
+    order_only = bool(fields.intersection({"episode_order_mode", "episode_group_id"})) and not fields.intersection({"tmdb_id", "title", "media_type", "season", "episode"})
+    if (order_only or fields.intersection({"tmdb_id", "title", "media_type", "season", "episode"})) and not override.skip:
         from app.services.monitor_organize.learned_aliases import reconcile_learned_alias_on_manual_rematch
-        reconcile_learned_alias_on_manual_rematch(db, file_name=str(item.origin_name or ""), parent_dir=(str(item.origin_path or "").rsplit("/", 1)[0] if "/" in str(item.origin_path or "") else ""), old_tmdb_id=prev_tmdb_id, old_title=prev_title, new_tmdb_id=override.tmdb_id, new_media_type=eff_media_type, new_title=override.title, new_year=override.year)
-
+        aid, _, drive = _resolve_source_drive_account_meta(db, source, is_local=scanner.is_local_source(source))
+        dest = applier.norm_join(apply_root, item.target_dir or "", item.target_name or item.origin_name)
+        fid, _ = monitor_identity(item, drive, dest, getattr(record, "dest_path", None))
+        reconcile_learned_alias_on_manual_rematch(db, file_name="" if order_only else str(item.origin_name or ""), parent_dir="" if order_only else str(item.origin_path or "").rpartition("/")[0], old_tmdb_id=None if order_only else prev_tmdb_id, old_title=None if order_only else prev_title, new_tmdb_id=override.tmdb_id, new_media_type=eff_media_type, new_title=override.title, new_year=override.year, account_id=aid, fid=fid, new_season=item.season, new_episode=item.episode)
     if override.skip:
         item.action = "skip"
         item.status = "skipped"
@@ -881,7 +904,7 @@ def apply_item_override(
             magic_regex_map = get_enabled_magic_regex_map(db)
         identify_rules = naming.normalize_identify_rules(task.words_replace)
         plan = None
-        if item.title and eff_media_type in ("movie", "tv"):
+        if not order_error and item.title and eff_media_type in ("movie", "tv"):
             plan = naming.build_name_plan(
                 media_type=eff_media_type,
                 title=item.title,
@@ -922,12 +945,14 @@ def apply_item_override(
         item.action = "none" if still_needs_confirm else action_type
         item.status = "needs_confirm" if still_needs_confirm else "planned"
         item.reason = f"人工校对锁定（{override.note}）" if override.note else "人工校对锁定"
+        if order_error:
+            item.reason, item.target_name, item.target_dir = order_error, None, None
         if record is not None:
             record.status = item.status
             record.dest_path = applier.norm_join(apply_root, item.target_dir or "", item.target_name or "") if plan else None
 
     if recalculate_run:
-        _compute_quality_flags(list(run.items or []), use_tmdb=bool(task.use_tmdb), source_dir_path=source.dir_path if source else None)
+        _compute_quality_flags(mutable_plan_items(db, run), use_tmdb=bool(task.use_tmdb), source_dir_path=source.dir_path if source else None)
         _recalculate_stats(run)
         db.flush()
     return item
@@ -1024,33 +1049,19 @@ class OrganizeRunContext:
     plan_config: planner.OrganizePlanConfig
     overrides_by_fid: dict[str, MonitorOrganizeOverride]
     dir_cache: dict[str, str]
+    account_generation: tuple[int, int] | None = None
 
 
 def _init_run_stats() -> dict[str, Any]:
     return {
-        "scanned_files": 0,
-        "new_files": 0,
-        "changed_files": 0,
-        "movies": 0,
-        "tv": 0,
-        "planned": 0,
-        "needs_confirm": 0,
-        "applied": 0,
-        "skipped": 0,
-        "failed": 0,
-        "dirs_scanned": 0,
-        "deduped": 0,
-        "cleaned_dirs": 0,
-        "sidecars_moved": 0,
-        "overrides": 0,
-        "unmatched": 0,
-        "tmdb_unmatched": 0,
-        "unmatched_label": "TMDB 未匹配",
-        "ambiguous": 0,
-        "mismatch": 0,
-        "waiting_settle": 0,
-        "redundant_moved": 0,
-        "redundant_failed": 0,
+        "scanned_files": 0, "new_files": 0, "changed_files": 0,
+        "movies": 0, "tv": 0,
+        "planned": 0, "needs_confirm": 0, "applied": 0, "skipped": 0,
+        "failed": 0, "dirs_scanned": 0, "deduped": 0,
+        "cleaned_dirs": 0, "sidecars_moved": 0, "overrides": 0,
+        "unmatched": 0, "tmdb_unmatched": 0, "unmatched_label": "TMDB 未匹配",
+        "ambiguous": 0, "mismatch": 0, "waiting_settle": 0,
+        "redundant_moved": 0, "redundant_failed": 0,
         "errors": [],
     }
 
@@ -1108,6 +1119,8 @@ def load_context(
         action_type = "move"
     layout = naming.normalize_dir_layout(getattr(task, "dir_layout", "auto"))
     apply_root = str(source.dir_path or "").strip() if action_type == "rename" else target_root
+    if isinstance(adapter, local_adapter.LocalAdapter):
+        adapter.target_root = apply_root
     period_tag = True if getattr(task, "period_tag", True) is None else bool(task.period_tag)
     root_leaf = os.path.basename(str(source.dir_path or "").rstrip("/\\"))
     root_title = identify.work_title_from_parent(root_leaf)
@@ -1142,6 +1155,8 @@ def load_context(
         layout=layout,
         period_tag=period_tag,
         task_media_type=str(task.media_type or ""),
+        episode_order_mode=task.episode_order_mode, tmdb_episode_group_id=task.tmdb_episode_group_id,
+        work_episode_groups_json=task.work_episode_groups_json,
         use_tmdb=bool(task.use_tmdb),
         ai_enabled=bool(task.ai_enabled),
         variety_episode_mode=variety_episode_mode,
@@ -1175,6 +1190,7 @@ def load_context(
         dry_run=run_mode != "apply",
         is_local=is_local,
         adapter=adapter,
+        account_generation=getattr(adapter, "_ingest_generation", None),
         root_fid=root_fid,
         plan_config=plan_config,
         overrides_by_fid=overrides_by_fid,
@@ -1191,19 +1207,12 @@ def _collect_settled_todo(
     log: list[str],
 ) -> list[MonitorFileRecord]:
     """合并增量与未落盘存量记录，并按 settle_scans 与 max_works_per_run 过滤。"""
-    todo = list(outcome.todo)
-    todo_ids = {id(record) for record in todo}
-    for record in outcome.seen:
-        if id(record) in todo_ids or (record.status or "") == "applied":
-            continue
-        todo.append(record)
-    todo.sort(key=lambda record: record.rel_path or "")
-
     source = ctx.source
-    source_type_norm = str(getattr(source, "source_type", "account") or "account").strip().lower()
-    required_settle = int(getattr(source, "settle_scans", 0) or 0)
-    if source_type_norm == "offline" and required_settle <= 0:
-        required_settle = 2
+    # Unchanged files can settle even when a sibling could not be listed.
+    records = outcome.observed if outcome.errors or outcome.truncated else outcome.seen
+    todo = [r for r in records if r.status != "applied" and (source.recursive or not r.parent_rel)]
+    todo.sort(key=lambda record: record.rel_path or "")
+    required_settle = settle_threshold(source)
     if required_settle > 0 and todo:
         settled_todo: list[MonitorFileRecord] = []
         waiting_cnt = 0
@@ -1213,12 +1222,14 @@ def _collect_settled_todo(
             else:
                 waiting_cnt += 1
         stats["waiting_settle"] = waiting_cnt
-        if waiting_cnt > 0:
+        if waiting_cnt:
             log.append(f"等待停稳：{waiting_cnt} 个文件尚未连续稳定 {required_settle} 次（已跳过本轮计划）")
+        auto = not ctx.dry_run and source.enabled and source.poll_seconds > 0 and ctx.task.enabled
+        if auto and waiting_cnt:
             from app.services.monitor_organize.internal_hook import schedule_settle_recheck
 
             schedule_settle_recheck(int(source.id), delay_seconds=20.0, max_attempts=required_settle + 1)
-            if source_type_norm == "offline":
+            if source.source_type == "offline":
                 try:
                     operation_logs.write_operation_log(
                         db,
@@ -1234,7 +1245,7 @@ def _collect_settled_todo(
                     )
                 except Exception as exc:
                     logger.debug("commit settled organize record failed: %s", exc)
-        else:
+        elif auto:
             from app.services.monitor_organize.internal_hook import reset_settle_recheck_attempts
 
             reset_settle_recheck_attempts(int(source.id))
@@ -1294,13 +1305,14 @@ def _materialize_decisions(
     resolution_ranks: dict[int, int] = {}
     now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
 
+    from app.services.drive_account_lsdir_cache import compact_lsdir_cache_fid
     for dec in decisions:
         record = dec.record
         if dec.is_manual_skip:
             item = MonitorOrganizePlanItem(
                 run_id=run.id,
                 file_record_id=dec.file_record_id,
-                fid=dec.fid,
+                fid=compact_lsdir_cache_fid(dec.fid),
                 origin_name=dec.origin_name,
                 origin_path=dec.origin_path,
                 action="skip",
@@ -1328,7 +1340,7 @@ def _materialize_decisions(
         item = MonitorOrganizePlanItem(
             run_id=run.id,
             file_record_id=dec.file_record_id,
-            fid=dec.fid,
+            fid=compact_lsdir_cache_fid(dec.fid),
             origin_name=dec.origin_name,
             origin_path=dec.origin_path,
             action=dec.action,
@@ -1346,6 +1358,8 @@ def _materialize_decisions(
             is_override=dec.is_override,
             reason=dec.reason,
         )
+        item.episode_group_id = dec.state.get("episode_group_id")
+        item.content_hash = getattr(record, "content_hash", "")
         db.add(item)
         items.append(item)
         meta[id(item)] = (dec.size, dec.updated_at_raw)
@@ -1435,7 +1449,7 @@ def _flush_run_progress(
     stats["progress_total"] = total_i
     stats["progress_file"] = file_short
     run.stats_json = _json_dumps(stats)
-    run.log_text = "\n".join(log)[:200000]
+    run.log_text = scrub_sensitive_text("\n".join(log), max_len=200000)
     if phase != "done":
         if total_i > 0:
             file_part = f" · {file_short[:50]}" if file_short else ""
@@ -1443,18 +1457,7 @@ def _flush_run_progress(
         else:
             run.message = label
     if commit:
-        if force:
-            db.commit()
-        else:
-            try:
-                db.commit()
-            except Exception as exc:
-                logger.debug("monitor_organize throttled progress commit skipped: %s", exc)
-                try:
-                    db.rollback()
-                except Exception as rb_exc:
-                    logger.debug("monitor_organize throttled progress rollback failed: %s", rb_exc)
-                return False
+        db.commit()
     if progress_state is not None:
         progress_state["last_flush"] = now_mono
         progress_state["last_done"] = float(done_i)
@@ -1496,57 +1499,28 @@ def _build_identify_stage_callables(
     override_details_lock = threading.Lock()
     if use_parallel:
         worker_bind = db.get_bind()
-        worker_session_factory = sessionmaker(bind=worker_bind, expire_on_commit=False)
 
         def _identify_for_worker(**kw: Any) -> Any:
             if skip_ai_fids and str(kw.get("current_fid") or "") in skip_ai_fids:
                 kw["ai_enabled"] = False
-            with worker_session_factory() as wdb:
-                try:
-                    res = identify.identify_file(wdb, global_words=global_words, persist_learned=persist_learned, **kw)
-                    try:
-                        wdb.commit()
-                    except Exception as commit_exc:
-                        logger.debug("monitor_organize parallel identify commit skipped: %s", commit_exc)
-                        try:
-                            wdb.rollback()
-                        except Exception as rb_exc:
-                            logger.debug("monitor_organize parallel identify rollback failed: %s", rb_exc)
-                    return res
-                except Exception:
-                    try:
-                        wdb.rollback()
-                    except Exception as rb_exc:
-                        logger.debug("monitor_organize parallel identify error rollback failed: %s", rb_exc)
-                    raise
+            with session_scope(bind=worker_bind, auto_commit=False) as wdb:
+                wdb.info["short_worker_reads"] = True
+                return identify.identify_file(wdb, global_words=global_words, persist_learned=persist_learned, **kw)
 
-        def _fetch_override_for_worker(
-            *, media_type: str | None = None, tmdb_id: int | None = None
-        ) -> dict[str, Any] | None:
+        def _fetch_override_for_worker(*, media_type: str | None = None, tmdb_id: int | None = None) -> dict[str, Any] | None:
             if not tmdb_id or media_type not in ("movie", "tv"):
                 return None
             cache_key = (str(media_type), int(tmdb_id))
             with override_details_lock:
                 if cache_key in override_details_cache:
                     return override_details_cache[cache_key]
-            with worker_session_factory() as wdb:
-                try:
+            try:
+                with session_scope(bind=worker_bind, auto_commit=False) as wdb:
+                    wdb.info["short_worker_reads"] = True
                     details = _fetch_override_tmdb_details(wdb, media_type=media_type, tmdb_id=tmdb_id)
-                    try:
-                        wdb.commit()
-                    except Exception as commit_exc:
-                        logger.debug("monitor_organize parallel override details commit skipped: %s", commit_exc)
-                        try:
-                            wdb.rollback()
-                        except Exception as rb_exc:
-                            logger.debug("monitor_organize parallel override details rollback failed: %s", rb_exc)
-                except Exception as exc:
-                    logger.debug("monitor_organize parallel override details failed: %s", exc)
-                    try:
-                        wdb.rollback()
-                    except Exception as rb_exc:
-                        logger.debug("monitor_organize parallel override details error rollback failed: %s", rb_exc)
-                    details = None
+            except Exception as exc:
+                logger.debug("monitor_organize parallel override details failed: %s", exc)
+                details = None
             with override_details_lock:
                 override_details_cache[cache_key] = details
             return details
@@ -1598,14 +1572,7 @@ def _run_scan_and_plan_stage(
         progress_state=progress_state,
         force=True,
     )
-    outcome = scanner.scan_source(
-        db,
-        ctx.source,
-        ctx.adapter,
-        root_fid=ctx.root_fid,
-        trigger=trigger,
-        dirty_rel_dirs=dirty_rel_dirs,
-    )
+    outcome = scan_for_plan(db, ctx, trigger, dirty_rel_dirs)
     stats["scanned_files"] = outcome.scanned_files
     stats["new_files"] = len(outcome.new_files)
     stats["changed_files"] = len(outcome.changed_files)
@@ -1629,7 +1596,6 @@ def _run_scan_and_plan_stage(
     if ctx.overrides_by_fid:
         log.append(f"已加载 {len(ctx.overrides_by_fid)} 条人工锁定覆盖")
 
-    from app.services.monitor_organize import ai_provider as _ai_prov
     from app.services.monitor_organize.identify_words import get_global_identify_words
 
     global_words = get_global_identify_words(db)
@@ -1646,7 +1612,6 @@ def _run_scan_and_plan_stage(
         force=True,
     )
 
-    _ai_prov.reset_ai_circuit_breaker()
     use_parallel = len(todo) >= 4 and bool(ctx.task.use_tmdb) and _can_use_parallel_identify(db)
     max_workers = 3 if use_parallel else 1
     changed_ids = {id(r) for r in outcome.todo}
@@ -1670,11 +1635,16 @@ def _run_scan_and_plan_stage(
             force=False,
         )
 
+    def _after_identify():
+        db.commit()
+        return episode_groups.group_source(db)
+
+    cfg = replace(cfg, global_words=tuple(global_words), prepare_group_source=_after_identify)
     plan_res = planner.scan_and_plan(
         todo,
         config=cfg,
         overrides_by_fid=ctx.overrides_by_fid,
-        identify_fn=eff_identify_fn,
+        identify_fn=identify_pyramid.bind_context(db, ctx, todo, eff_identify_fn),
         fetch_override_details=eff_fetch_override,
         should_stop=lambda: _is_stop_requested_throttled(
             run.id,
@@ -1763,8 +1733,12 @@ def _record_item_apply_outcome(
     if result.dest_path:
         norm_root = apply_root.replace("\\", "/").rstrip("/")
         norm_dest = result.dest_path.replace("\\", "/")
-        relative = norm_dest[len(norm_root):].lstrip("/") if norm_dest.startswith(norm_root) else ""
-        item.target_dir = os.path.dirname(relative) or item.target_dir
+        relative = norm_dest[len(norm_root):].lstrip("/") if norm_dest.startswith(norm_root + "/") else ""
+        if relative and result.status == "applied":
+            item.target_name = os.path.basename(relative)
+        item.target_dir = os.path.dirname(relative) if relative else item.target_dir
+        if ctx.is_local and result.status == "applied":
+            item._settled_dest = norm_dest
 
     failed_this = False
     if result.status == "unsupported":
@@ -1807,6 +1781,11 @@ def _record_item_apply_outcome(
         if item.action != "rename" and item.origin_path:
             moved_source_dirs.append(os.path.dirname(item.origin_path.replace("\\", "/")))
     elif result.status == "redundant":
+        from .redundant import cloud_move_receipt
+
+        dest_fid = result.dest_fid or recovery.source_fid(item, ctx.adapter)
+        if not ctx.is_local:
+            result.redundant_identity = cloud_move_receipt(ctx.adapter, result.dest_path, dest_fid)
         stats["redundant_moved"] = int(stats.get("redundant_moved", 0)) + 1
         if result.message:
             item.reason = (item.reason + "；" if item.reason else "") + result.message
@@ -1826,12 +1805,15 @@ def _record_item_apply_outcome(
                 detail={
                     "task_id": int(ctx.task.id),
                     "source_id": int(ctx.source.id),
+                    "plan_item_id": item.id,
                     "account_name": ctx.source.account_name,
                     "origin_name": item.origin_name,
                     "src_path": item.origin_path or "",
-                    "src_fid": str(item.fid),
-                    "dst_fid": str(result.dest_fid or item.fid),
+                    "src_fid": recovery.source_fid(item, ctx.adapter),
+                    "dst_fid": dest_fid,
                     "dst_path": result.dest_path or "",
+                    "move_identity": result.redundant_identity,
+                    "storage_generation": stats.get("storage_generation"),
                     "redundant_root": effective_redundant_root or "/冗余",
                     "size": int(src_size or 0),
                 },
@@ -1891,7 +1873,6 @@ def _resolve_apply_redundant_root(
     acc_id_meta: int,
     eff_conflict_policy: str,
     redundant_cfg: dict[str, Any],
-    apply_root: str,
     source_root_str: str,
     log: list[str],
 ) -> tuple[str | None, str]:
@@ -1904,7 +1885,7 @@ def _resolve_apply_redundant_root(
             db,
             acc_id_meta,
             redundant_cfg.get("root"),
-            apply_root,
+            ctx.plan_config.apply_root,
             source_root=source_root_str,
             local=bool(ctx.is_local),
             validate=True,
@@ -1936,23 +1917,12 @@ def _finalize_execute_plan_cas_and_dirs(
     if not ctx.is_local and acc_id_meta > 0 and (cas_upgraded_paths or cas_renamed_items):
         from app.services import core_client
 
-        if cas_upgraded_paths:
+        for path in dict.fromkeys(cas_upgraded_paths):
             core_client.notify_cas_source_lifecycle_change(
-                event="upgrade_replace",
-                account_id=acc_id_meta,
-                rel_paths=cas_upgraded_paths,
-            )
-        if cas_renamed_items:
+                event="upgrade_replace", account_id=acc_id_meta, rel_paths=[path])
+        for old, new in cas_renamed_items:
             core_client.notify_cas_source_lifecycle_change(
-                event="rename",
-                account_id=acc_id_meta,
-                rel_paths=[p for p, _ in cas_renamed_items],
-                new_rel_path=(
-                    cas_renamed_items[0][1]
-                    if len(cas_renamed_items) == 1 and cas_renamed_items[0][1]
-                    else None
-                ),
-            )
+                event="rename", account_id=acc_id_meta, rel_paths=[old], new_rel_path=new or None)
 
 
 def _execute_single_plan_item(
@@ -2027,13 +1997,22 @@ def _execute_single_plan_item(
     expected_dest = applier.norm_join(applier.norm_join(apply_root, item.target_dir or "") if item.target_dir else applier.norm_join(apply_root), item.target_name or item.origin_name)
     lookup_origin = (lambda old_dp, old_f: cfw.lookup_existing_record_origin_name(db, source_id=int(ctx.task.source_id), old_dest_path=old_dp, old_fid=old_f)) if eff_conflict_policy == "upgrade" else None
     existing_origin_name = lookup_origin(expected_dest, "") if callable(lookup_origin) else None
+    from app.services.delete_protection import capture_organize_sources, retire_organize_sources
+    require_plan_scope(db, ctx.task, run.source_id, stats.get("storage_generation"))
+    if not ctx.is_local:
+        _check_monitor_account(db, ctx.adapter, (acc_id_meta, ctx.source.account_name, ctx.adapter.DRIVE_TYPE),
+                               ctx.account_generation)
+    original = capture_organize_sources(db, acc_id_meta, item.origin_path, expected_dest) if not ctx.is_local else {}
     result = applier.execute_item(
-        ctx.adapter, fid=item.fid, origin_name=item.origin_name, target_name=item.target_name or item.origin_name,
+        ctx.adapter, fid=recovery.source_fid(item, ctx.adapter), origin_name=item.origin_name, target_name=item.target_name or item.origin_name,
         rel_dir=item.target_dir or "", target_root=apply_root, conflict_policy=eff_conflict_policy or "skip",
         dry_run=False, no_new_dirs=bool(ctx.task.no_new_dirs), dir_cache=ctx.dir_cache, in_place=action_type == "rename",
         source_size=src_size, redundant_root=effective_redundant_root, redundant_layout=str(redundant_cfg.get("layout") or "month"),
         redundant_task_name=ctx.task.name, dedupe_by=list(redundant_cfg.get("dedupe_by") or ["target_name", "size"]),
         force_redundant=force_redundant, wash_rules=task_wash_rules, existing_origin_name=existing_origin_name,
+        before_mutation=lambda name: recovery.record_intent(db, run, stats, item, name, ctx, original=original),
+        persist_stage=lambda name, **stage: recovery.record_intent(
+            db, run, stats, item, name, ctx, original=original, redundant_root=effective_redundant_root, **stage),
         source_root=source_root_str, allow_hdr_variants_coexist=allow_hdr_variants_coexist, lookup_origin_name_fn=lookup_origin,
     )
     ops_done += 1
@@ -2042,40 +2021,46 @@ def _execute_single_plan_item(
         claimed=claimed, moved_source_dirs=moved_source_dirs, move_sidecars=move_sidecars, sidecar_exts=sidecar_exts,
         source_entries_cache=source_entries_cache, effective_redundant_root=effective_redundant_root, stats=stats,
     )
+    intent = stats.get("apply_intent") or {}
+    pending = result.status != "applied" and (result.unverified or intent.get("replace_backups") or intent.get("upgraded_old_backup"))
+    if not pending:
+        stats.pop("apply_intent", None)
+    if result.status == "applied" and not stats.get("workflow_takeover"):
+        stats["post_actions_pending"] = True
+    run.stats_json = _json_dumps(stats)
     next_failures = (consecutive_failures + 1) if failed_this else 0
+    result.record_lineage(db, acc_id_meta, item, target_record)
     if result.status == "applied" and result.old_redundant_path:
-        cfw.finalize_runner_wash_outcome(
-            db, ctx, item=item, result=result, acc_id_meta=acc_id_meta, effective_redundant_root=effective_redundant_root,
-            src_size=src_size, cas_upgraded_paths=cas_upgraded_paths, superseded_fids=(superseded_fids if superseded_fids is not None else set()),
-        )
-    if not ctx.is_local and acc_id_meta > 0:
-        from app.services import core_client
+        # The wash finalizer writes its own operation log in this session.
+        if not ctx.is_local:
+            from .redundant import cloud_move_receipt
 
+            result.redundant_identity = cloud_move_receipt(ctx.adapter, result.old_redundant_path, result.old_redundant_fid)
+        db.info["wash_receipt"] = (result.redundant_identity, stats.get("storage_generation"))
+        try:
+            cfw.finalize_runner_wash_outcome(
+                db, ctx, item=item, result=result, acc_id_meta=acc_id_meta, effective_redundant_root=effective_redundant_root,
+                src_size=src_size, cas_upgraded_paths=cas_upgraded_paths, superseded_fids=(superseded_fids if superseded_fids is not None else set()),
+            )
+        finally:
+            db.info.pop("wash_receipt", None)
+    if not ctx.is_local and acc_id_meta > 0:
+        retire_organize_sources(db, acc_id_meta, item, result, original, eff_conflict_policy)
         if result.status == "applied" and result.dest_path and eff_conflict_policy == "replace" and not result.old_redundant_path:
-            core_client.mark_media_replicas_orphaned(db, account_id=acc_id_meta, rel_paths=[str(result.dest_path)])
             cas_upgraded_paths.append(str(result.dest_path))
         if result.status in ("applied", "redundant") and item.origin_path:
             orig_p, dest_p = str(item.origin_path), str(result.dest_path or "")
             if not dest_p or orig_p != dest_p:
-                core_client.mark_media_replicas_orphaned(db, account_id=acc_id_meta, rel_paths=[orig_p])
                 cas_renamed_items.append((orig_p, dest_p))
+    if result.status in ("applied", "redundant"):
+        recovery.update_identity(db, ctx.task.id, item, target_record, result)
     hb.beat("apply", progress=f"已处理 {ops_done}/{planned_total}: {item.origin_name[:40]}", done=ops_done, total=planned_total)
-    flushed = _flush_run_progress(
-        db,
-        run,
-        stats,
-        log,
-        phase="apply",
-        label="正在执行整理落盘",
-        done=ops_done,
-        total=planned_total,
-        current_file=str(item.origin_name or ""),
-        progress_state=progress_state,
-        force=(ops_done >= planned_total),
-        commit=True,
+    _flush_run_progress(
+        db, run, stats, log, phase="apply", label="正在执行整理落盘", done=ops_done, total=planned_total,
+        current_file=str(item.origin_name or ""), progress_state=progress_state, force=(ops_done >= planned_total),
+        commit=False,
     )
-    if not flushed:
-        db.commit()
+    db.commit()
     return ops_done, next_failures
 
 
@@ -2083,6 +2068,10 @@ def execute_plan(
     db: Session,
     ctx: OrganizeRunContext,
     *,
+    source_meta: tuple[int, str, str],
+    redundant_cfg: dict[str, Any],
+    effective_redundant_root: str | None,
+    redundant_block_reason: str,
     run: MonitorOrganizeRun,
     items: list[MonitorOrganizePlanItem],
     stop_event: threading.Event | None,
@@ -2091,7 +2080,7 @@ def execute_plan(
     progress_state: dict[str, float] | None = None,
 ) -> bool:
     """Stage 3：逐项执行网盘改名/移动，每项执行完毕立即 db.commit() 释放 SQLite 写锁，日志与停止检查按 >=2s/10文件节流。"""
-    from app.services.monitor_organize import redundant as redundant_service, wash_rules as wash_rules_service
+    from app.services.monitor_organize import wash_rules as wash_rules_service
 
     apply_root = ctx.plan_config.apply_root
     action_type = ctx.plan_config.action_type
@@ -2100,24 +2089,10 @@ def execute_plan(
     move_sidecars = bool(getattr(ctx.task, "move_sidecars", False))
     sidecar_exts = applier.normalize_sidecar_exts(getattr(ctx.task, "sidecar_exts", None))
     source_entries_cache: dict[str, list[dict[str, Any]]] = {}
-    _acc_id_meta, _acc_name_meta, drive_type = _resolve_source_drive_account_meta(
-        db, ctx.source, is_local=bool(ctx.is_local)
-    )
-    redundant_cfg = redundant_service.parse_redundant_config(ctx.task)
+    _acc_id_meta, _acc_name_meta, drive_type = source_meta
     task_wash_rules = wash_rules_service.parse_task_wash_rules(ctx.task)
     eff_conflict_policy = str(ctx.task.conflict_policy or "skip").strip().lower()
     source_root_str = str(getattr(ctx.source, "dir_path", "") or "")
-    effective_redundant_root, redundant_block_reason = _resolve_apply_redundant_root(
-        db,
-        ctx,
-        run_id=run.id,
-        acc_id_meta=_acc_id_meta,
-        eff_conflict_policy=eff_conflict_policy,
-        redundant_cfg=redundant_cfg,
-        apply_root=apply_root,
-        source_root_str=source_root_str,
-        log=log,
-    )
     pace_range = (
         None
         if ctx.is_local
@@ -2169,7 +2144,15 @@ def execute_plan(
         stoppable=True,
         stop_target=f"monitor_organize:{ctx.task.id}",
     ) as hb:
+        next_renew = time.monotonic() + 30
         for item in items:
+            if stats.get("apply_intent"):
+                log.append("保留未完成的恢复记录，暂停后续整理")
+                break
+            if time.monotonic() >= next_renew:
+                if not renew_task_lock(ctx.task.id, run.id, db=db):
+                    raise MonitorOrganizeError("整理任务锁续期失败")
+                next_renew = time.monotonic() + 30
             if _is_stop_requested_throttled(
                 run.id,
                 db=db,
@@ -2195,6 +2178,7 @@ def execute_plan(
                 else:
                     time.sleep(pace_s)
 
+            validate_remote_write()
             target_key = ""  # handled inside _execute_single_plan_item
             ops_done, consecutive_failures = _execute_single_plan_item(
                 db,
@@ -2233,6 +2217,7 @@ def execute_plan(
         cas_upgraded_paths=cas_upgraded_paths, cas_renamed_items=cas_renamed_items, stats=stats, log=log,
     )
     retire_superseded_needs_confirm_items(db, run_id=int(run.id or 0), source_id=getattr(run, "source_id", None), items=items)
+    resolve_superseded_failed_items(db, run_id=int(run.id or 0), source_id=getattr(run, "source_id", None), items=items)
     return stopped
 
 
@@ -2268,6 +2253,7 @@ def run_post_actions_stage(
     stats: dict[str, Any],
     log: list[str],
     skip_post_actions: bool,
+    replaying: bool = False,
 ) -> None:
     """Stage 4：STRM / NFO / 刷库 / 通知独立收口，保留 skip_post_actions 语义与 R2-21 先提交再执行保护。"""
     if skip_post_actions:
@@ -2277,11 +2263,13 @@ def run_post_actions_stage(
 
     task = ctx.task
     post_actions = parse_post_actions(task) if callable(parse_post_actions) else []
-    if stats["applied"]:
+    checkpoints = recovery.start_post_actions(db, run, stats, replaying=replaying and "strm" in post_actions)
+    if stats["applied"] and (not stats.get("post_actions_done") or stats.get("legacy_refresh_failed")):
         if "refresh" in post_actions and _load_refresh_config(task).get("plugin"):
-            log.append("后处理链已启用 refresh，跳过旧版 refresh_config 钩子以避免重复刷库")
+            stats.pop("legacy_refresh_failed", None)
+            log.append("后处理已启用刷库，跳过旧版设置以避免重复刷新")
         else:
-            _run_refresh_hook(db, task, log)
+            stats["legacy_refresh_failed"] = not _run_refresh_hook(db, task, log)
 
     if run_post_actions is None:
         return
@@ -2289,40 +2277,176 @@ def run_post_actions_stage(
     try:
         # R2-21: 先把 apply 阶段的写入落库并释放 SQLite 写锁，避免后处理另开连接撞锁超时
         run.stats_json = _json_dumps(stats)
-        run.log_text = "\n".join(log)[:200000]
+        run.log_text = scrub_sensitive_text("\n".join(log), max_len=200000)
         if log:
             run.message = "；".join(log[-3:])
         db.commit()
-        summary = run_post_actions(db, task=task, run=run, items=items, log=log)
+        if ctx.is_local:
+            from app.services._parts_b7_fix1.post import settled_items
+            items = settled_items(db, items, ctx.plan_config.apply_root)
+        summary = episode_groups.run_ordered_post_actions(
+            db, task=task, run=run, items=items, log=log, actions=post_actions, pipeline=run_post_actions,
+            context=ctx, checkpoints=checkpoints)
         if isinstance(summary, dict) and summary:
             stats["post_actions"] = summary
-            parts: list[str] = []
-            if isinstance(summary.get("strm"), dict):
-                s_res = summary["strm"]
-                parts.append(
-                    f"STRM 跳过({s_res.get('skipped')})"
-                    if s_res.get("skipped")
-                    else f"STRM {s_res.get('files', 0)}"
-                )
-            if isinstance(summary.get("nfo"), dict):
-                n_res = summary["nfo"]
-                parts.append(f"NFO 写入 {n_res.get('written', 0)}/跳过 {n_res.get('skipped', 0)}")
-            if isinstance(summary.get("refresh"), dict):
-                r_res = summary["refresh"]
-                parts.append(f"刷库 成功 {r_res.get('success', 0)}/失败 {r_res.get('failed', 0)}")
-            if isinstance(summary.get("notify"), dict):
-                parts.append(f"通知 {summary['notify'].get('sent', 0)}")
+            from app.services.media_post.notify import post_summary_lines
+
+            parts = post_summary_lines(summary)
             errs = summary.get("errors") or []
             err_suffix = f"（异常 {len(errs)}）" if errs else ""
             if parts:
                 log.append(f"后处理汇总：{' / '.join(parts)}{err_suffix}")
         elif summary:
             log.append(f"后处理汇总：{summary}")
-    except Exception as exc:  # 后处理失败只记日志，不影响本次 run 的落库结果
+        stats["post_failed"] = bool(stats.get("legacy_refresh_failed")) or not recovery.post_actions_finished(summary)
+        if stats["post_failed"]:
+            log.append("后处理未完成：" + "，".join(summary.get("errors") or ["请检查后处理详情"]))
+        else:
+            stats.pop("post_actions_pending", None)
+        run.stats_json = _json_dumps(stats)
+        db.commit()
+    except Exception as exc:  # 已提交的落盘保留，失败的步骤下次重试。
+        if not db.is_active:
+            db.rollback()
+        stats["post_failed"] = True
         logger.warning("后处理失败 task=%s: %s", task.id, exc)
         log.append(f"后处理失败：{exc}")
 
 
+def _handle_noop_planned_items(db: Session, run: MonitorOrganizeRun, items: list[Any], log: list[str]) -> None:
+    log.append("无待落盘整理项，跳过云盘写锁与落盘")
+    if items:
+        retire_superseded_needs_confirm_items(db, run_id=int(run.id or 0), source_id=getattr(run, "source_id", None), items=items)
+        resolve_superseded_failed_items(db, run_id=int(run.id or 0), source_id=getattr(run, "source_id", None), items=items)
+
+
+def _apply_write_busy_outcome(
+    trigger: str,
+    task_id: int,
+    busy_exc: Exception,
+    run: MonitorOrganizeRun,
+    reloaded_task: MonitorOrganizeTask | None,
+    reloaded_source: MonitorSource | None,
+    log: list[str],
+) -> None:
+    if str(trigger or "manual").strip().lower() == "manual":
+        run.status = "failed"
+        run.message = str(busy_exc)
+        log.append(f"目录写入忙：{busy_exc}")
+        if reloaded_task is not None:
+            reloaded_task.last_error = str(busy_exc)
+        if reloaded_source is not None:
+            reloaded_source.last_error = str(busy_exc)
+        return
+    logger.info("监控整理写锁忙已顺延 task=%s trigger=%s: %s", task_id, trigger, busy_exc)
+    run.status = "skipped"
+    run.message = f"目录正被其他任务写入占用，已自动顺延至下轮整理（{busy_exc}）"
+    log.append(run.message)
+
+
+def _progress_label_for_run_status(status: str | None) -> str:
+    return {
+        "success": "已完成",
+        "stopped": "已停止",
+        "skipped": "已顺延跳过",
+        "partial": "部分完成",
+    }.get(str(status or ""), "执行失败")
+
+
+def _notify_organize_failed(
+    db: Session,
+    task_id: int,
+    task_name: str,
+    account: str,
+    run: MonitorOrganizeRun,
+    stats: dict[str, Any],
+) -> None:
+    if str(run.status or "") != "failed":
+        return
+    try:
+        from app.services.notifications.sender import send_runtime_async
+        send_runtime_async(
+            f"媒体整理失败：{task_name}", str(run.message or "监控整理执行失败"),
+            event_key="organize_failed",
+            ctx={"task_name": task_name, "status": "failed", "reason": str(run.message or "监控整理执行失败"), "account": account, "count": int(stats.get("failed") or 0)},
+            bind=db.get_bind(), job_name=f"整理失败通知:{task_id}",
+        )
+    except Exception:
+        logger.debug("发送 organize_failed 通知失败 task=%s", task_id, exc_info=True)
+
+
+def _execute_locked_plan(db, ctx, run, items, hb, stop_event, stats, log, progress_state,
+                               skip_post_actions, task_name_snapshot):
+    from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
+    from app.services.monitor_organize import redundant as redundant_service
+
+    task_id, run_id = int(ctx.task.id), int(run.id)
+    hb.beat(stage="execute_plan", progress=f"执行整理落盘（共 {len(items)} 项）")
+    if not renew_task_lock(task_id, run_id, db=db):
+        raise MonitorOrganizeError("落盘前整理任务锁已失效")
+    write_key = normalize_account_key(
+        getattr(ctx.source, "account_name", None),
+        is_local=bool(ctx.is_local),
+    )
+    source_meta = _resolve_source_drive_account_meta(db, ctx.source, is_local=bool(ctx.is_local))
+    redundant_cfg = redundant_service.parse_redundant_config(ctx.task)
+    effective_redundant_root, redundant_block_reason = _resolve_apply_redundant_root(
+        db, ctx, run_id=run_id, acc_id_meta=source_meta[0],
+        eff_conflict_policy=str(ctx.task.conflict_policy or "skip").strip().lower(),
+        redundant_cfg=redundant_cfg,
+        source_root_str=str(getattr(ctx.source, "dir_path", "") or ""), log=log,
+    )
+    write_paths = [str(getattr(ctx.source, "dir_path", "") or "/"), str(ctx.task.target_root or ctx.source.dir_path)]
+    if effective_redundant_root:
+        write_paths.append(effective_redundant_root)
+    if skip_post_actions:
+        stats["workflow_takeover"] = True
+    db.info.pop("organize_removed", None)
+    admit_organize(db, source_meta[0], getattr(ctx.source, "account_name", None), write_paths, items)
+    with acquire_account_write(
+        write_key, paths=write_paths, owner=f"monitor:{task_name_snapshot or task_id}", wait_seconds=180.0,
+    ):
+        try:
+            require_plan_scope(db, ctx.task, run.source_id, stats.get("storage_generation"))
+            if not ctx.is_local:
+                _check_monitor_account(db, ctx.adapter, source_meta, ctx.account_generation)
+            validate_remote_write()
+            stopped = execute_plan(
+                db, ctx, run=run, items=items, stop_event=stop_event, stats=stats, log=log, progress_state=progress_state,
+                source_meta=source_meta, redundant_cfg=redundant_cfg,
+                effective_redundant_root=effective_redundant_root, redundant_block_reason=redundant_block_reason,
+            )
+            db.commit()
+        finally:
+            removed = db.info.pop("organize_removed", {})
+            if stats.get("applied") or stats.get("redundant_moved"):
+                from app.services.storage_mutation_bus import emit_simple_mutation
+                if not ctx.is_local:
+                    acc_id_val, acc_name_val, acc_drive_val = source_meta
+                    emit_simple_mutation(source="monitor_organize:cloud", ops=["move", "rename"], paths=write_paths, metadata=removed, account_id=acc_id_val, account_name=acc_name_val, drive_type=acc_drive_val, write_through_done=False, rebuild_strm=False, refresh_media=False)
+                else:
+                    emit_simple_mutation(source="monitor_organize:local", ops=["move", "rename"], paths=write_paths, storage_kind="local", write_through_done=True, rebuild_strm=False, refresh_media=False)
+    return stopped
+
+
+def _finish_post_actions(db, ctx, run, items, hb, stats, log, progress_state, skip_post_actions):
+    hb.beat(stage="post_actions", progress="执行后处理（STRM / NFO / 媒体库刷新 / 通知）")
+    if not renew_task_lock(ctx.task.id, run.id, db=db):
+        raise MonitorOrganizeError("后处理前整理任务锁已失效")
+    _flush_run_progress(db, run, stats, log, phase="post_actions", label="正在执行后处理",
+                        done=0, total=0, progress_state=progress_state, force=True)
+    run_post_actions_stage(db, ctx, run=run, items=items, stats=stats, log=log, skip_post_actions=skip_post_actions)
+
+
+def _organize_lease(source, task):
+    from app.services.account_write_coordinator import acquire_plan_lease, normalize_account_key
+
+    key = normalize_account_key(source.account_name, is_local=scanner.is_local_source(source))
+    return acquire_plan_lease(key, paths=[source.dir_path, task.target_root or source.dir_path],
+                                 owner=f"monitor:plan:{task.id}", wait_seconds=180)
+
+
+@writer_scope()
 def run_task(
     db: Session,
     task: MonitorOrganizeTask,
@@ -2347,236 +2471,182 @@ def run_task(
     run_mode = (mode or (run.mode if run is not None else None) or task.mode or "dry_run").strip()
     if run_mode not in ("dry_run", "apply"):
         raise MonitorOrganizeError(f"不支持的模式：{run_mode}")
-
-    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
     if run is None:
-        run = MonitorOrganizeRun(
-            task_id=task.id,
-            source_id=source.id,
-            mode=run_mode,
-            status="running",
-            trigger=trigger,
-            stats_json="{}",
-            log_text="",
-            started_at=now_naive,
-        )
-        db.add(run)
-        db.flush()
+        run = create_run(db, task, mode=run_mode, trigger=trigger)
     else:
+        if run_mode == "apply":
+            assert_external_writes_enabled("监控整理执行")
+        if run.task_id != task.id or run.source_id != source.id:
+            raise MonitorOrganizeError("整理任务或监控范围已更改，请重新生成计划")
         run.mode = run_mode
         run.status = "running"
-        run.started_at = run.started_at or now_naive
+        run.started_at = run.started_at or datetime.now(timezone.utc).replace(tzinfo=None)
         run.finished_at = None
-        run.stats_json = "{}"
         run.log_text = ""
         run.message = None
 
-    run_id = int(run.id)
-    task_id = int(task.id)
-    source_id = int(source.id)
+    run_id, task_id, source_id = int(run.id), int(task.id), int(source.id)
     task_name_snapshot = str(task.name or "")
-    source_account_snapshot = str(getattr(source, "account_name", "") or "")
+    scope = json.loads(run.stats_json or "{}").get("storage_generation") or storage_generation(db, source)
+    source_account_snapshot = source.account_name
 
     log: list[str] = []
     stats = _init_run_stats()
+    stats["storage_generation"] = scope
+    run.stats_json = _json_dumps(stats)
     progress_state: dict[str, float] = {"last_flush": 0.0}
     stop_event = acquire_task_lock(task_id, run_id, db=db) if not lock_held else _STOP_EVENTS.get(run_id)
     # v2.41.3: 提交 run 创建与任务锁行，避免 load_context/网盘登录/扫描期间持有 SQLite 写锁
     db.commit()
+    db.expire_all()
     stopped = False
 
-    def _reload_entities_after_rollback() -> tuple[MonitorOrganizeRun, MonitorOrganizeTask | None, MonitorSource | None]:
-        """m6: 异常分支先回滚脏事务，再重新加载 ORM 实例，防止 PendingRollbackError 导致 run 卡死在 running。"""
-        try:
-            db.rollback()
-        except Exception as rb_exc:
-            logger.debug("run_task rollback failed task=%s run=%s: %s", task_id, run_id, rb_exc)
+    def _reload_entities() -> tuple[MonitorOrganizeRun, MonitorOrganizeTask | None, MonitorSource | None]:
+        db.rollback()
         reloaded_run = db.get(MonitorOrganizeRun, run_id)
         reloaded_task = db.get(MonitorOrganizeTask, task_id)
         reloaded_source = db.get(MonitorSource, source_id)
         if reloaded_run is None:
             reloaded_run = run
+        else:
+            recovery.restore_pending(stats, reloaded_run)
         return reloaded_run, reloaded_task, reloaded_source
 
     from app.services import task_heartbeat
-    from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
+    from app.services.account_write_coordinator import AccountWriteBusyError
 
     try:
-        with task_heartbeat.start_task(
-            f"monitor_organize:{task_id}:run:{run_id}",
-            kind="monitor_organize",
-            module="monitor_organize",
-            action=run_mode,
-            name=f"监控整理：{task_name_snapshot or f'任务#{task_id}'}",
-            stage="load_context",
-            progress="初始化上下文与登录网盘",
-            stop_target=f"monitor_organize:{task_id}",
-            timeout_seconds=1800.0,
-        ) as hb:
-            ctx = load_context(db, task, source=source, run_mode=run_mode, adapter=adapter, log=log)
-            hb.beat(stage="scan_and_plan", progress="扫描目录并生成识别整理计划")
-            renew_task_lock(task_id, run_id, db=db)
-            items, stopped = _run_scan_and_plan_stage(
-                db,
-                ctx,
-                run=run,
-                stop_event=stop_event,
-                stats=stats,
-                log=log,
-                trigger=trigger,
-                dirty_rel_dirs=dirty_rel_dirs,
-                progress_state=progress_state,
-            )
+        # The worker owns all staged writes. An exception rolls back only its current stage.
+        with session_scope(bind=db.get_bind()) as worker:
+            work_task = worker.get(MonitorOrganizeTask, task_id)
+            work_source = worker.get(MonitorSource, source_id)
+            work_run = worker.get(MonitorOrganizeRun, run_id)
+            if not work_task or not work_source or not work_run or work_task.source_id != source_id or storage_generation(worker, work_source) != scope:
+                raise MonitorOrganizeError("任务、监控源或运行批次已变更")
+            if trigger in {"schedule", "settle_recheck", "local_watch", "internal_hook", "offline_complete"}:
+                if not (work_task.enabled and work_source.enabled and work_source.poll_seconds > 0):
+                    raise MonitorOrganizeError("自动整理已关闭")
+            with task_heartbeat.start_task(
+                f"monitor_organize:{task_id}:run:{run_id}",
+                kind="monitor_organize",
+                module="monitor_organize",
+                action=run_mode,
+                name=f"监控整理：{task_name_snapshot or f'任务#{task_id}'}",
+                stage="load_context",
+                progress="初始化上下文与登录网盘",
+                stop_target=f"monitor_organize:{task_id}",
+                timeout_seconds=1800.0,
+            ) as hb:
+                executed = False
+                with _organize_lease(work_source, work_task):
+                    require_plan_scope(worker, work_task, source_id, scope)
+                    if not renew_task_lock(task_id, run_id, db=worker):
+                        raise MonitorOrganizeError("整理任务锁已失效")
+                    ctx = load_context(worker, work_task, source=work_source, run_mode=run_mode, adapter=adapter, log=log)
+                    if not ctx.dry_run:
+                        recovery.replay_under_plan(worker, ctx, log)
+                    require_plan_scope(worker, work_task, source_id, scope)
+                    hb.beat(stage="scan_and_plan", progress="扫描目录并生成识别整理计划")
+                    items, stopped = _run_scan_and_plan_stage(
+                        worker, ctx, run=work_run, stop_event=stop_event,
+                        stats=stats, log=log, trigger=trigger, dirty_rel_dirs=dirty_rel_dirs, progress_state=progress_state,
+                    )
 
-            if stopped:
-                log.append("已在执行前收到停止信号，跳过后续落盘")
-            elif ctx.dry_run:
-                log.append("[dry-run] 只生成计划表，未对网盘做任何写操作")
-            else:
-                hb.beat(stage="execute_plan", progress=f"执行整理落盘（共 {len(items)} 项）")
-                renew_task_lock(task_id, run_id, db=db)
-                write_key = normalize_account_key(
-                    getattr(ctx.source, "account_name", None),
-                    is_local=bool(ctx.is_local),
-                )
-                write_paths = [
-                    str(getattr(ctx.source, "dir_path", "") or "/"),
-                    str(getattr(ctx.task, "target_root", "") or "/"),
-                ]
-                with acquire_account_write(
-                    write_key,
-                    paths=write_paths,
-                    owner=f"monitor:{task_name_snapshot or task_id}",
-                    wait_seconds=180.0,
-                ):
-                    try:
-                        stopped = execute_plan(
-                            db,
-                            ctx,
-                            run=run,
-                            items=items,
-                            stop_event=stop_event,
-                            stats=stats,
-                            log=log,
-                            progress_state=progress_state,
-                        )
-                    finally:
-                        if int(stats.get("applied") or 0) > 0:
-                            from app.services.storage_mutation_bus import emit_simple_mutation
-                            if not ctx.is_local:
-                                acc_id_val, acc_name_val, acc_drive_val = _resolve_source_drive_account_meta(db, ctx.source, is_local=False)
-                                emit_simple_mutation(source="monitor_organize:cloud", ops=["move", "rename"], paths=write_paths, account_id=acc_id_val, account_name=acc_name_val, drive_type=acc_drive_val, write_through_done=False, rebuild_strm=False, refresh_media=False)
-                            else:
-                                emit_simple_mutation(source="monitor_organize:local", ops=["move", "rename"], paths=write_paths, storage_kind="local", write_through_done=True, rebuild_strm=False, refresh_media=False)
-                if not stopped:
-                    hb.beat(stage="post_actions", progress="执行后处理（STRM / NFO / 媒体库刷新 / 通知）")
-                    renew_task_lock(task_id, run_id, db=db)
-                    _flush_run_progress(
-                        db,
-                        run,
-                        stats,
-                        log,
-                        phase="post_actions",
-                        label="正在执行后处理",
-                        done=0,
-                        total=0,
-                        progress_state=progress_state,
-                        force=True,
-                    )
-                    run_post_actions_stage(
-                        db,
-                        ctx,
-                        run=run,
-                        items=items,
-                        stats=stats,
-                        log=log,
-                        skip_post_actions=skip_post_actions,
-                    )
+                    if stopped:
+                        log.append("已在执行前收到停止信号，跳过后续落盘")
+                    elif ctx.dry_run:
+                        log.append("[dry-run] 只生成计划表，未对网盘做任何写操作")
+                    elif not any(str(getattr(it, "status", "") or "") == "planned" for it in items):
+                        _handle_noop_planned_items(worker, work_run, items, log)
+                    else:
+                        executed = True
+                        stopped = _execute_locked_plan(
+                            worker, ctx, work_run, items, hb, stop_event, stats, log, progress_state, skip_post_actions, task_name_snapshot)
+                if executed and not stopped:
+                    _finish_post_actions(worker, ctx, work_run, items, hb, stats, log, progress_state, skip_post_actions)
 
         if stopped:
             run.status = "stopped"
             run.message = "已按请求停止"
         else:
-            run.status = "success" if not stats["failed"] else ("partial" if stats["applied"] or stats["planned"] else "failed")
+            run.status = "success" if not (stats["failed"] or stats.get("post_failed")) else ("partial" if stats["applied"] else "failed")
             run.message = "；".join(log[-3:])
         done_at = datetime.now(timezone.utc).replace(tzinfo=None)
         task.last_run_at = done_at
-        task.last_error = None
+        task.last_error = run.message if stats.get("post_failed") else None
         source.last_scan_at = done_at
         source.last_scan_summary = (
             f"扫描 {stats['scanned_files']} 文件 / 新增 {stats['new_files']} / 计划 {stats['planned']} / 待确认 {stats['needs_confirm']}"
         )
         source.last_error = None
-    except MonitorOrganizeError as exc:
-        run, reloaded_task, reloaded_source = _reload_entities_after_rollback()
-        run.status = "failed"
-        run.message = str(exc)
-        log.append(f"失败：{exc}")
-        if reloaded_task is not None:
-            reloaded_task.last_error = str(exc)
-            task = reloaded_task
-        if reloaded_source is not None:
-            reloaded_source.last_error = str(exc)
-            source = reloaded_source
+    except AccountWriteBusyError as busy_exc:
+        run, reloaded_task, reloaded_source = _reload_entities()
+        _apply_write_busy_outcome(trigger, task_id, busy_exc, run, reloaded_task, reloaded_source, log)
+        task = reloaded_task or task
+        source = reloaded_source or source
     except Exception as exc:  # 兜底：任何异常都要落库，别让 run 卡在 running
-        logger.exception("监控整理运行失败 task=%s", task_id)
-        run, reloaded_task, reloaded_source = _reload_entities_after_rollback()
+        expected = isinstance(exc, MonitorOrganizeError)
+        if not expected:
+            logger.error("监控整理运行失败 task=%s err=%s", task_id, scrub_sensitive_text(str(exc)))
+        run, reloaded_task, reloaded_source = _reload_entities()
         run.status = "failed"
-        run.message = f"运行异常：{exc}"
-        log.append(f"运行异常：{exc}")
+        run.message = scrub_sensitive_text(str(exc)) if expected else f"运行异常：{exc}"
+        log.append(f"失败：{exc}" if expected else run.message)
         if reloaded_task is not None:
-            reloaded_task.last_error = str(exc)
+            reloaded_task.last_error = scrub_sensitive_text(str(exc))
             task = reloaded_task
         if reloaded_source is not None:
-            reloaded_source.last_error = str(exc)
+            reloaded_source.last_error = scrub_sensitive_text(str(exc))
             source = reloaded_source
     finally:
-        if not lock_held:
-            release_task_lock(task_id, run_id, db=db)
+        unlock = None if lock_held else _prepare_task_unlock(task_id, run_id)
 
     run.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
     stats["progress_phase"] = "done"
-    stats["progress_label"] = (
-        "已完成"
-        if run.status == "success"
-        else ("已停止" if run.status == "stopped" else ("部分完成" if run.status == "partial" else "执行失败"))
-    )
+    stats["progress_label"] = _progress_label_for_run_status(run.status)
     stats["progress_file"] = ""
-    run.log_text = "\n".join(log)[:200000]
+    run.log_text = scrub_sensitive_text("\n".join(log), max_len=200000)
+    run.message = scrub_sensitive_text(run.message or "")
     run.stats_json = _json_dumps(stats)
-    if mode == "apply" and str(run.status or "") in ("success", "partial"):
-        try:
-            from app.services.ingest_ownership import notify_drama_tasks_after_organize_run
-            notify_drama_tasks_after_organize_run(db, int(run.id))
-        except Exception as cb_exc:
-            logger.debug("monitor_organize on_work_ingested callback skipped run_id=%s err=%s", run.id, cb_exc)
-    db.commit()
 
-    if str(run.status or "") == "failed":
-        try:
-            from app.services.notifications.sender import send_runtime_async
-            send_runtime_async(
-                f"媒体整理失败：{task_name_snapshot}", str(run.message or "监控整理执行失败"),
-                event_key="organize_failed",
-                ctx={"task_name": task_name_snapshot, "status": "failed", "reason": str(run.message or "监控整理执行失败"), "account": source_account_snapshot, "count": int(stats.get("failed") or 0)},
-                bind=db.get_bind(), job_name=f"整理失败通知:{task_id}",
-            )
-        except Exception:
-            logger.debug("发送 organize_failed 通知失败 task=%s", task_id, exc_info=True)
+    # Rollback expires ORM changes. Replay only the final status writes, never the cloud operations.
+    changes = [
+        (row, attr.key, attr.value)
+        for row in (run, task, source)
+        for attr in inspect(row).attrs if attr.history.has_changes()
+    ]
+
+    def _finish_run() -> None:
+        for row, key, value in changes:
+            setattr(row, key, value)
+        if unlock is not None:
+            db.execute(unlock)
+        db.flush()
+        if run_mode == "apply" and stats.get("applied") and run.status in ("success", "partial"):
+            try:
+                from app.services.ingest_ownership import notify_drama_tasks_after_organize_run
+                notify_drama_tasks_after_organize_run(db, run_id)
+            except Exception as cb_exc:
+                if is_lock_error(cb_exc) or not db.is_active:
+                    raise
+                logger.debug("monitor_organize on_work_ingested callback skipped run_id=%s err=%s", run_id, cb_exc)
+        db.commit()
+
+    with_db_retry(db, _finish_run, base_delay=0.1, module="monitor_organize", action="finish")
+
+    _notify_organize_failed(db, task_id, task_name_snapshot, source_account_snapshot, run, stats)
     return run
 
 
 def create_run(db: Session, task: MonitorOrganizeTask, *, mode: str, trigger: str = "manual") -> MonitorOrganizeRun:
     """先落一条 running 的运行记录，再交给后台线程执行（API 立刻返回 run_id）。"""
+    if str(mode or "").strip() == "apply":
+        assert_external_writes_enabled("监控整理执行")
+    source = db.get(MonitorSource, task.source_id) if task.source_id else None
+    snapshot = {"storage_generation": storage_generation(db, source)} if source else {}
     run = MonitorOrganizeRun(
-        task_id=task.id,
-        source_id=task.source_id,
-        mode=mode,
-        status="running",
-        trigger=trigger,
-        stats_json="{}",
-        log_text="",
-        started_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        task_id=task.id, source_id=task.source_id, mode=mode, status="running", trigger=trigger,
+        stats_json=_json_dumps(snapshot), log_text="", started_at=datetime.now(timezone.utc).replace(tzinfo=None),
     )
     db.add(run)
     db.flush()
@@ -2592,7 +2662,7 @@ def _run_in_thread(run_id: int, task_id: int) -> None:
         if run is None or task is None:
             logger.warning("后台整理任务缺少记录 run=%s task=%s", run_id, task_id)
             return
-        run_task(db, task, mode=run.mode, run=run, lock_held=True)
+        run_task(db, task, mode=run.mode, run=run, trigger=run.trigger, lock_held=True)
         db.commit()
     except Exception:  # 兜底：线程内异常不能静默
         logger.exception("后台整理任务异常 run=%s task=%s", run_id, task_id)

@@ -34,6 +34,7 @@ const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const { toast } = useToast()
 
 const webhookLoading = ref(false)
+const webhookRefreshing = ref(false)
 const webhookSaving = ref(false)
 const webhookData = ref<EmbyWebhookConfig | null>(null)
 const generatedPlainToken = ref('')
@@ -66,9 +67,48 @@ const hasPlainToken = computed(() => Boolean(generatedPlainToken.value || form.t
 
 const callbackUrl = computed(() => {
   const origin = typeof window !== 'undefined' ? window.location.origin : ''
-  const tok = generatedPlainToken.value || form.token.trim() || '<请先生成并保存Token>'
-  return `${origin}/api/inbound/emby/${tok}`
+  const plain = generatedPlainToken.value || form.token.trim()
+  if (plain) return `${origin}/api/inbound/emby/${plain}`
+  if (webhookData.value?.token_configured) {
+    return `${origin}/api/inbound/emby/<已保存密钥，如需重新复制请点「随机生成」>`
+  }
+  return `${origin}/api/inbound/emby/<请先生成并保存密钥>`
 })
+
+function formatWebhookActionLabel(action: string): string {
+  const map: Record<string, string> = {
+    test_ok: '测试通知验证通过',
+    ignored_disabled: '已收到但监听未启用',
+    ignored: '已收到非删除事件',
+    dry_run: '预演记录',
+    cleaned: '已清理本地缓存与台账',
+    trashed: '已联动移入回收站',
+    skipped: '已安全跳过',
+  }
+  return map[action] || action
+}
+
+async function refreshWebhookStatus() {
+  if (webhookRefreshing.value) return
+  webhookRefreshing.value = true
+  try {
+    const cfg = await fetchEmbyWebhookConfig()
+    webhookData.value = cfg
+    if (cfg.last_event?.action === 'test_ok') {
+      toast.success('已收到 Emby 测试通知，回调地址与密钥配置正确')
+    } else if (cfg.last_event?.action === 'ignored_disabled') {
+      toast.info('已收到 Emby 回调，请勾选右上角「启用监听」并保存')
+    } else if (cfg.last_event) {
+      toast.info(`已刷新，最近回调：${formatWebhookActionLabel(cfg.last_event.action)}`)
+    } else {
+      toast.info('暂未收到 Emby 回调，请先在 Emby 后台点「发送测试通知」后再刷新')
+    }
+  } catch (err) {
+    toast.error(extractErrorMessage(err, '刷新回调接收状态失败'))
+  } finally {
+    webhookRefreshing.value = false
+  }
+}
 
 async function loadWebhook() {
   webhookLoading.value = true
@@ -167,12 +207,12 @@ async function runDriftCheck() {
   try {
     driftReport.value = await fetchEmbyDriftReport(20)
     if (driftReport.value.ok) {
-      toast.success(driftReport.value.message || 'Emby 漂移对账完成')
+      toast.success(driftReport.value.message || 'Emby 差异核对完成')
     } else {
-      toast.info(driftReport.value.message || 'Emby 漂移对账存在部分异常')
+      toast.info(driftReport.value.message || 'Emby 差异核对存在部分异常')
     }
   } catch (err) {
-    toast.error(extractErrorMessage(err, 'Emby 漂移检测失败'))
+    toast.error(extractErrorMessage(err, 'Emby 差异核对失败'))
   } finally {
     driftLoading.value = false
   }
@@ -382,27 +422,55 @@ onMounted(() => {
         </div>
 
         <div
-          v-if="webhookData?.last_event"
-          class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2 text-[11px] text-[hsl(var(--muted-foreground))] space-y-1"
+          data-testid="emby-webhook-status-box"
+          class="rounded-xl border px-3 py-2.5 text-[11px] space-y-1.5"
+          :class="
+            webhookData?.last_event?.action === 'test_ok'
+              ? 'border-emerald-500/40 bg-emerald-500/8 text-emerald-800 dark:text-emerald-200'
+              : webhookData?.last_event?.action === 'ignored_disabled'
+                ? 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                : 'border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] text-[hsl(var(--muted-foreground))]'
+          "
         >
-          <div class="flex items-center justify-between gap-2">
-            <span class="font-medium text-[hsl(var(--foreground))]">最近一次回调：{{ webhookData.last_event.action }}（{{ webhookData.last_event.event }}）</span>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-semibold text-[hsl(var(--foreground))]">
+              <template v-if="webhookData?.last_event">
+                最近回调：{{ formatWebhookActionLabel(webhookData.last_event.action) }}（{{ webhookData.last_event.event }}）
+              </template>
+              <template v-else>
+                回调连通验证（暂未收到 Emby 通知）
+              </template>
+            </span>
             <div class="flex items-center gap-2">
-              <span>{{ webhookData.last_event.at }}</span>
+              <span v-if="webhookData?.last_event?.at" class="text-[10.5px] opacity-80">{{ webhookData.last_event.at }}</span>
               <button
-                v-if="(webhookData.recent_events || []).length > 1"
+                v-if="(webhookData?.recent_events || []).length > 1"
                 type="button"
                 class="text-[hsl(var(--primary))] hover:underline cursor-pointer"
                 @click="showRecentEvents = !showRecentEvents"
               >
-                {{ showRecentEvents ? '收起历史' : `查看最近 ${webhookData.recent_events?.length} 条` }}
+                {{ showRecentEvents ? '收起历史' : `最近 ${webhookData?.recent_events?.length} 条` }}
+              </button>
+              <button
+                type="button"
+                data-testid="emby-webhook-refresh-status"
+                class="inline-flex items-center gap-1 rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 py-0.5 text-[10.5px] font-medium text-[hsl(var(--foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer disabled:opacity-50"
+                :disabled="webhookRefreshing"
+                @click="refreshWebhookStatus"
+              >
+                <Loader2 v-if="webhookRefreshing" class="h-3 w-3 animate-spin" />
+                <RefreshCw v-else class="h-3 w-3" />
+                刷新接收状态
               </button>
             </div>
           </div>
-          <div class="break-words">{{ webhookData.last_event.detail }}</div>
-          <div v-if="showRecentEvents && webhookData.recent_events?.length" class="mt-1.5 space-y-1 border-t border-[hsl(var(--border)/0.6)] pt-1.5">
+          <div v-if="webhookData?.last_event" class="break-words leading-relaxed">{{ webhookData.last_event.detail }}</div>
+          <div v-else class="leading-relaxed">
+            在 Emby 后台填好上方回调地址后，点击 Emby 里的「发送测试通知」（兼容表单和 JSON 格式），再点右侧「刷新接收状态」即可立刻确认是否连通。
+          </div>
+          <div v-if="showRecentEvents && webhookData?.recent_events?.length" class="mt-1.5 space-y-1 border-t border-[hsl(var(--border)/0.6)] pt-1.5">
             <div v-for="(ev, eIdx) in webhookData.recent_events" :key="`${ev.at}-${eIdx}`" class="flex flex-wrap items-center justify-between gap-1 text-[10.5px]">
-              <span class="font-medium text-[hsl(var(--foreground))]">[{{ ev.event }}] {{ ev.action }}</span>
+              <span class="font-medium text-[hsl(var(--foreground))]">[{{ ev.event }}] {{ formatWebhookActionLabel(ev.action) }}</span>
               <span class="opacity-75">{{ ev.at }}</span>
               <div class="w-full break-words opacity-90">{{ ev.detail }}</div>
             </div>
@@ -420,16 +488,16 @@ onMounted(() => {
               <GitCompare class="h-4.5 w-4.5" />
             </div>
             <div>
-              <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">Emby 反向漂移对账与一键对齐</h3>
+              <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">Emby 媒体库差异核对与一键对齐</h3>
               <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-                无需配置 Webhook 也可随时核对「本地 STRM ↔ Emby 条目」差集，一键刷库或清理过期入库台账
+                无需配置回调通知也可随时核对「本地 STRM ↔ Emby 条目」差集，一键刷库或清理过期入库台账
               </p>
             </div>
           </div>
           <Button size="sm" variant="outline" class="h-8 rounded-xl text-xs" :disabled="driftLoading" @click="runDriftCheck">
             <Loader2 v-if="driftLoading" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
             <RefreshCw v-else class="mr-1.5 h-3.5 w-3.5" />
-            立即检测漂移
+            立即核对差异
           </Button>
         </div>
 
@@ -465,7 +533,7 @@ onMounted(() => {
         </div>
 
         <div v-else class="rounded-xl border border-dashed border-[hsl(var(--border))] px-4 py-6 text-center text-xs text-[hsl(var(--muted-foreground))]">
-          点击右上角「立即检测漂移」，实时比对本地 STRM 与 Emby 媒体库是否存在漏扫或 404 死条目。
+          点击右上角「立即核对差异」，实时比对本地 STRM 与 Emby 媒体库是否存在漏扫或 404 死条目。
         </div>
       </div>
 

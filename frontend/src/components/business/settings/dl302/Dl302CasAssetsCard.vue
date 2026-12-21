@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { driveTypeLabel } from '@/utils/driveType'
 import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import axios from 'axios'
@@ -168,22 +169,36 @@ function toggleSelectOne(path: string) {
   else selectedPaths.value.push(path)
 }
 
-function buildCasPlayUrl(item: CasAssetItem): string {
-  const rel = String(item.rel_path || item.store_rel_path.replace(/\.cas$/i, '')).replace(/^\/+/, '')
-  const encoded = rel
-    .split('/')
-    .filter(Boolean)
-    .map((seg) => encodeURIComponent(seg))
-    .join('/')
-  const origin = typeof window !== 'undefined' && window.location ? window.location.origin : ''
-  return `${origin}/dl2/cas/${encoded}`
-}
+const copyingPath = ref<string | null>(null)
 
 async function handleCopyCasPlayUrl(item: CasAssetItem) {
-  const url = buildCasPlayUrl(item)
-  const ok = await copyText(url)
-  if (ok) toast.success('已复制 CAS 测试播放链', { description: url })
-  else toast.error('复制失败，请检查浏览器剪贴板权限')
+  if (copyingPath.value !== null) return
+  copyingPath.value = item.store_rel_path
+  try {
+    const { data } = await http.post<{ url: string }>(
+      '/dl302/cas/assets/playback-url',
+      { store_rel_path: item.store_rel_path },
+      { headers: { 'X-Silent-Toast': '1' } },
+    )
+    if (isUnmounted) return
+    const url = new URL(data.url, window.location.origin)
+    if (url.origin !== window.location.origin || !url.pathname.startsWith('/dl2/cas/') || !url.searchParams.get('token')) {
+      toast.error('未取得播放授权，请稍后重试')
+      return
+    }
+    const ok = await copyText(url.href, { sensitive: true })
+    if (ok) toast.success('已复制授权播放链接，可直接粘贴到 VLC / IINA / PotPlayer 测试播放')
+    else toast.error('复制失败，请检查浏览器剪贴板权限')
+  } catch (err) {
+    if (isUnmounted || isRequestCanceled(err)) return
+    const response = (err as { response?: { status?: number; data?: { code?: string } } })?.response
+    if (response?.data?.code === 'DL2_DISABLED') toast.error('直链播放已关闭，请先开启直链播放')
+    else if (response?.data?.code === 'DL302_CAS_ASSET_PARAM_INVALID') toast.error('未找到可播放的文件，请刷新后重试')
+    else if (response?.status === 403) toast.error('没有复制播放链接的权限')
+    else toast.error('未取得播放授权，请检查播放设置或稍后重试')
+  } finally {
+    copyingPath.value = null
+  }
 }
 
 let loadReqSeq = 0
@@ -519,7 +534,7 @@ onBeforeUnmount(() => {
 <template>
   <SettingCard
     title="CAS 多源灾备资产与覆盖率看板"
-    description="透明追踪本地 .cas 多源容灾覆盖率、各网盘秒传副本分布与孤儿清单；普通 /dl2/{drive}/... 存量 STRM 在主盘异常时亦自动利用此处备源透明切换。"
+    description="查看各网盘的备用副本和失联文件。主盘异常时，已有播放链接也能自动切换到备用网盘。"
     :icon="ShieldCheck"
   >
     <template #actions>
@@ -609,7 +624,7 @@ onBeforeUnmount(() => {
           class="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-300"
         >
           <Database class="h-3 w-3" />
-          {{ drv }} · {{ cnt }}
+          {{ driveTypeLabel(drv) }} · {{ cnt }}
         </span>
       </div>
 
@@ -713,11 +728,11 @@ onBeforeUnmount(() => {
                         !sb.active
                           ? '该源所属网盘账号已停用或已删除，不计入有效可用源数量'
                           : sb.account_name
-                            ? `${sb.account_name} (${sb.drive_type})`
-                            : sb.drive_type
+                            ? `${sb.account_name}（${driveTypeLabel(sb.drive_type)}）`
+                            : driveTypeLabel(sb.drive_type)
                       "
                     >
-                      {{ sb.drive_type }}{{ !sb.active ? ' (已停用)' : sb.is_replica ? ' (备)' : '' }}
+                      {{ driveTypeLabel(sb.drive_type) }}{{ !sb.active ? '（已停用）' : sb.is_replica ? '（备）' : '' }}
                     </span>
                   </template>
                   <template v-else>
@@ -732,9 +747,9 @@ onBeforeUnmount(() => {
                             ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                             : 'bg-[hsl(var(--muted))] text-[hsl(var(--foreground))]'
                       "
-                      :title="(item.inactive_drives || []).includes(drv) ? '该源所属网盘账号已停用或已删除，不计入有效可用源数量' : drv"
+                      :title="(item.inactive_drives || []).includes(drv) ? '该源所属网盘账号已停用或已删除，不计入有效可用源数量' : driveTypeLabel(drv)"
                     >
-                      {{ drv }}{{ (item.inactive_drives || []).includes(drv) ? ' (已停用)' : item.replica_drives.includes(drv) ? ' (备)' : '' }}
+                      {{ driveTypeLabel(drv) }}{{ (item.inactive_drives || []).includes(drv) ? '（已停用）' : item.replica_drives.includes(drv) ? '（备）' : '' }}
                     </span>
                   </template>
                 </div>
@@ -770,10 +785,12 @@ onBeforeUnmount(() => {
                   <button
                     type="button"
                     class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-[hsl(var(--primary))] transition hover:bg-[hsl(var(--primary)/0.1)] cursor-pointer"
-                    title="复制 /dl2/cas/ 测试播放链（可用 VLC / IINA / PotPlayer 直接测试多源切换）"
+                    title="复制授权播放链接，可粘贴到 VLC / IINA / PotPlayer 测试播放"
+                    :disabled="copyingPath !== null"
                     @click="handleCopyCasPlayUrl(item)"
                   >
-                    <Link2 class="h-3 w-3" />
+                    <Loader2 v-if="copyingPath === item.store_rel_path" class="h-3 w-3 animate-spin" />
+                    <Link2 v-else class="h-3 w-3" />
                     复制播放链
                   </button>
                   <button
@@ -874,7 +891,7 @@ onBeforeUnmount(() => {
                     class="flex items-center justify-between gap-2"
                     :title="rc.replica_path"
                   >
-                    <span class="truncate">[{{ rc.replica_drive_type }}] {{ rc.replica_path }}</span>
+                    <span class="truncate">[{{ driveTypeLabel(rc.replica_drive_type) }}] {{ rc.replica_path }}</span>
                     <span class="shrink-0 text-[10px]">{{ formatBytes(rc.file_size || 0) }}</span>
                   </div>
                 </div>
@@ -884,7 +901,7 @@ onBeforeUnmount(() => {
                 >
                   <div class="font-medium">已自动阻断物理强删（需手动处理）：</div>
                   <div v-for="rb in cleanupPreview.remote_blocked" :key="rb.replica_id" class="truncate" :title="rb.reason">
-                    [{{ rb.drive_type }}] {{ rb.replica_path }} — {{ rb.reason }}
+                    [{{ driveTypeLabel(rb.drive_type) }}] {{ rb.replica_path }} — {{ rb.reason }}
                   </div>
                 </div>
               </template>
@@ -966,7 +983,7 @@ onBeforeUnmount(() => {
                 @change="runActiveOpPreview"
               >
                 <option v-for="acc in replicaAccounts" :key="acc.account_id" :value="acc.account_id">
-                  {{ acc.account_name }} [{{ acc.drive_type }}] — {{ acc.count }} 份副本（{{ formatBytes(acc.total_bytes || 0) }}）
+                  {{ acc.account_name }} [{{ driveTypeLabel(acc.drive_type) }}] — {{ acc.count }} 份副本（{{ formatBytes(acc.total_bytes || 0) }}）
                 </option>
               </select>
             </div>
@@ -1014,7 +1031,7 @@ onBeforeUnmount(() => {
                 >
                   <div class="font-sans font-medium">待移入回收站的 /cas/ 副本：</div>
                   <div v-for="rc in activePreview.remote_candidates" :key="rc.replica_id" class="flex items-center justify-between gap-2" :title="rc.replica_path">
-                    <span class="truncate">[{{ rc.replica_drive_type }}] {{ rc.replica_path }}</span>
+                    <span class="truncate">[{{ driveTypeLabel(rc.replica_drive_type) }}] {{ rc.replica_path }}</span>
                     <span class="shrink-0 text-[10px]">{{ formatBytes(rc.file_size || 0) }}</span>
                   </div>
                 </div>
@@ -1024,7 +1041,7 @@ onBeforeUnmount(() => {
                 >
                   <div class="font-medium">已自动安全拦截（绝不物理强删或越界删除）：</div>
                   <div v-for="rb in activePreview.remote_blocked" :key="rb.replica_id" class="truncate" :title="rb.reason">
-                    [{{ rb.drive_type }}] {{ rb.replica_path }} — {{ rb.reason }}
+                    [{{ driveTypeLabel(rb.drive_type) }}] {{ rb.replica_path }} — {{ rb.reason }}
                   </div>
                 </div>
               </template>

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, StrictBool
 
@@ -58,9 +58,17 @@ class SharePreviewOut(BaseModel):
 class SharePreviewBatchIn(BaseModel):
     shareurls: list[str] = Field(min_length=1, max_length=50)
     account_name: str | None = Field(default=None, max_length=128)
+    identify: bool = False
+    allow_ai: bool = False
 
 
 class SharePreviewBatchLatestOut(BaseModel):
+    relpath: str | None = None
+    digests: list[tuple[str, str]] = Field(default_factory=list, exclude=True)
+    sha1: str | None = Field(default=None, exclude=True)
+    md5: str | None = Field(default=None, exclude=True)
+    etag: str | None = Field(default=None, exclude=True)
+    content_hash: str | None = Field(default=None, exclude=True)
     fid: str | None = None
     name: str | None = None
     updated_at: Any | None = None
@@ -70,6 +78,17 @@ class SharePreviewBatchLatestOut(BaseModel):
 
 
 class SharePreviewBatchItemOut(BaseModel):
+    identified_title: str | None = None
+    identified_tmdb_id: int | None = None
+    identified_media_type: str | None = None
+    identified_year: int | None = None
+    identified_stage: str | None = None
+    preview_complete: bool = True
+    preview_state: Literal["complete", "incomplete", "confirmed_invalid", "unavailable", "content_defect"] | None = None
+    failure_kind: str | None = None
+    incomplete_reasons: list[str] = Field(default_factory=list)
+    archive_count: int = 0
+    latest_episode_pair: tuple[int, int] | None = None
     shareurl: str
     drive_type: str | None = None
     ok: bool
@@ -77,13 +96,24 @@ class SharePreviewBatchItemOut(BaseModel):
     suggested_account_name: str | None = None
     pdir_fid: str | None = None
     resolved_pdir_fid: str | None = None
+    primary_files: list[SharePreviewBatchLatestOut] = Field(default_factory=list, exclude=True)
     latest_video: SharePreviewBatchLatestOut | None = None
+    latest_primary_video: SharePreviewBatchLatestOut | None = None
+    latest_uploaded_video: SharePreviewBatchLatestOut | None = None
+    derivative_sample_names: list[str] = Field(default_factory=list)
+    sample_directories: dict[str, list[str]] = Field(default_factory=dict)
     video_count: int | None = None
     total_bytes: int | None = None
     max_file_size: int | None = None
     sample_names: list[str] = Field(default_factory=list)
+    episode_pairs: list[tuple[int, int]] = Field(default_factory=list)
     share_title: str | None = None
     root_dir_names: list[str] = Field(default_factory=list)
+    share_created_at: str | None = None
+    share_expires_at: str | None = None
+    remaining_seconds: int | None = None
+    expire_type: str | None = None
+    publisher_id: str | None = None
 
 
 class SharePreviewBatchOut(BaseModel):

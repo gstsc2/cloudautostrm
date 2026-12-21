@@ -56,7 +56,19 @@ def _parse_prefs_row(row: SystemConfig | None) -> dict[str, Any]:
         return defaults
 
 
+_VALID_DRAMA_SAVEPATH_MODES = frozenset({"transfer", "library"})
+
+
 def _serialize_and_validate(merged: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    raw_mode = merged.get("drama_savepath_mode")
+    if raw_mode is not None:
+        cleaned_mode = str(raw_mode).strip().lower()
+        if not cleaned_mode:
+            merged = {**merged, "drama_savepath_mode": None}
+        elif cleaned_mode not in _VALID_DRAMA_SAVEPATH_MODES:
+            raise bad_request("VALIDATION_ERROR", "追剧默认保存路径偏好仅支持 transfer（转存目录）或 library（直达媒体库）")
+        else:
+            merged = {**merged, "drama_savepath_mode": cleaned_mode}
     try:
         validated = UserUiPreferencesOut(**merged).model_dump()
     except Exception as exc:

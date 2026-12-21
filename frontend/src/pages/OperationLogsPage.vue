@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import BaseModal from '@/components/ui/BaseModal.vue'
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { actionLabel, logTargetText, moduleLabelFor, selfcheckText } from '@/lib/operationLogLabels'
 import { copyToClipboard } from '@/lib/clipboard'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Activity,
+  AlertTriangle,
   Archive,
+  Bell,
   CalendarClock,
   CheckCircle2,
   ChevronDown,
@@ -15,6 +18,8 @@ import {
   Database,
   Download,
   FileCode2,
+  FolderSync,
+  HardDrive,
   Loader2,
   PauseCircle,
   PlayCircle,
@@ -72,14 +77,15 @@ import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import SettingsSubRail, { type SettingsSubRailItem } from '@/components/business/settings/SettingsSubRail.vue'
 import { SettingCard } from '@/components/ui/setting-card'
-import SelfcheckCard from '@/components/business/ops/SelfcheckCard.vue'
-import BackupScheduleCard from '@/components/business/ops/BackupScheduleCard.vue'
-import SchedulerCalendarSection from '@/components/business/ops/SchedulerCalendarSection.vue'
-import AuditLogSection from '@/components/business/settings/AuditLogSection.vue'
-import CacheSection from '@/components/business/settings/CacheSection.vue'
-import CredentialsHealthCard from '@/components/business/settings/CredentialsHealthCard.vue'
-import Dl302Section from '@/components/business/settings/Dl302Section.vue'
-import DiagnosticsSection from '@/components/business/settings/system/DiagnosticsSection.vue'
+const SelfcheckCard = defineAsyncComponent(() => import('@/components/business/ops/SelfcheckCard.vue'))
+const BackupScheduleCard = defineAsyncComponent(() => import('@/components/business/ops/BackupScheduleCard.vue'))
+const SchedulerCalendarSection = defineAsyncComponent(() => import('@/components/business/ops/SchedulerCalendarSection.vue'))
+const AuditLogSection = defineAsyncComponent(() => import('@/components/business/settings/AuditLogSection.vue'))
+const RuntimeMemoryProfileCard = defineAsyncComponent(() => import('@/components/business/settings/system/RuntimeMemoryProfileCard.vue'))
+const CacheSection = defineAsyncComponent(() => import('@/components/business/settings/CacheSection.vue'))
+const CredentialsHealthCard = defineAsyncComponent(() => import('@/components/business/settings/CredentialsHealthCard.vue'))
+const Dl302Section = defineAsyncComponent(() => import('@/components/business/settings/Dl302Section.vue'))
+const DiagnosticsSection = defineAsyncComponent(() => import('@/components/business/settings/system/DiagnosticsSection.vue'))
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
 import { AUDIT_READ, TASK_WRITE, USER_WRITE } from '@/constants/permissions'
@@ -108,9 +114,9 @@ const ALL_TABS: SettingsSubRailItem[] = [
   { key: 'playback', label: '播放记录', description: '播放统计、播放会话日志与播放质量', icon: PlayCircle },
   { key: 'scheduler', label: '调度管理', description: '全局自动调度总闸与 24h 定时日历', icon: CalendarClock },
   { key: 'probes', label: '自检与探针', description: '系统自检与依赖连通性探测', icon: Activity },
-  { key: 'diagnostics', label: '诊断与写锁', description: '实时写锁、调度遥测与诊断包', icon: Stethoscope },
+  { key: 'diagnostics', label: '诊断与运行状态', description: '后台任务、接口状态与诊断包', icon: Stethoscope },
   { key: 'backup', label: '备份与安全', description: '凭据健康、快照备份与登录会话', icon: Archive },
-  { key: 'cache', label: '缓存与维护', description: '图片/分享/TMDB 缓存与库维护', icon: Database },
+  { key: 'cache', label: '缓存与维护', description: '内存档位、缓存清理与库维护', icon: Database },
 ]
 const visibleTabs = computed(() =>
   ALL_TABS.filter((t) => !AUDIT_ONLY_TABS.has(t.key as OpsTab) || canReadAudit.value),
@@ -122,7 +128,7 @@ const logsList = ref<OperationLogItem[]>([])
 const logsTotal = ref(0)
 const logsModules = ref<string[]>([])
 const logsModuleOptions = ref<OperationLogModuleOption[]>([])
-const logsSummary = ref<OperationLogSummaryResult | null>(null)
+const logsSummary = ref<(OperationLogSummaryResult & { scope_detail?: string }) | null>(null)
 const selectedLogDetail = ref<OperationLogDetail | null>(null)
 const detailDrawerOpen = ref(false)
 const detailLoading = ref(false)
@@ -166,11 +172,11 @@ function formatRunningProgressText(item: RunningOperationItem): string {
     const msg = String(p.message || '').trim()
     const done = Number(p.done ?? 0)
     const total = Number(p.total ?? 0)
-    if (msg) return msg
+    if (msg) return selfcheckText(msg)
     if (total > 0) return `${done}/${total}`
-    return item.progress_text || ''
+    return selfcheckText(item.progress_text)
   }
-  return String(p || item.progress_text || '').trim()
+  return selfcheckText(String(p || item.progress_text || '').trim())
 }
 
 function getRunningProgressPercent(item: RunningOperationItem): number | null {
@@ -184,117 +190,75 @@ function getRunningProgressPercent(item: RunningOperationItem): number | null {
 
 function formatDurationMs(ms: number) {
   const v = Math.max(0, Number(ms) || 0)
-  if (v < 1000) return `${v} ms`
+  if (v < 1000) return `${v} 毫秒`
   const sec = v / 1000
-  if (sec < 60) return `${sec.toFixed(1)} s`
+  if (sec < 60) return `${sec.toFixed(1)} 秒`
   const min = Math.floor(sec / 60)
   const rem = Math.round(sec % 60)
-  return `${min}m ${rem}s`
+  return `${min} 分 ${rem} 秒`
 }
 
 function statusLabel(st: string) {
-  if (st === 'success') return '成功'
-  if (st === 'failed' || st === 'error') return '失败'
-  if (st === 'partial') return '部分成功'
-  if (st === 'skipped') return '跳过'
-  if (st === 'stopped') return '停止'
-  if (st === 'running') return '进行中'
-  return st
+  const key = String(st || '').trim().toLowerCase()
+  if (key === 'success' || key === 'ok' || key === 'completed' || key === 'done') return '成功'
+  if (key === 'failed' || key === 'error' || key === 'fail') return '失败'
+  if (key === 'partial') return '部分成功'
+  if (key === 'skipped') return '跳过'
+  if (key === 'stopped') return '停止'
+  if (key === 'running') return '进行中'
+  if (key === 'pending') return '等待中'
+  if (key === 'queued') return '排队中'
+  if (key === 'cancelled' || key === 'canceled') return '已取消'
+  if (key === 'timeout') return '超时'
+  if (key === 'warn' || key === 'warning') return '告警'
+  if (key === 'healthy') return '健康'
+  if (key === 'degraded') return '降级'
+  if (key === 'unhealthy') return '异常'
+  return '其他状态'
 }
 
-const MODULE_LABELS: Record<string, string> = {
-  drama: '追剧转存',
-  drama_quality_policy: '画质与洗版策略',
-  sync: '网盘同步',
-  monitor_organize: '监控整理',
-  organize_records: '整理记录',
-  dl302_strm: 'STRM 生成',
-  dl302_cas: 'CAS 生成',
-  dl2: '302 直链播放',
-  edge_gateway: '外部边缘网关',
-  strm_scrape: 'NFO 刮削',
-  lsdir_cache: '目录缓存',
-  lsdir_scan: '网盘目录扫描',
-  drive_lsdir_scan: '网盘全量扫描',
-  subscription: '豆瓣/MP 订阅',
-  hdhive: 'HDHive',
-  notify: '消息通知',
-  playback_ingest: '播放日志采集',
-  playback_302: '302 播放引擎',
-  backup: '备份恢复',
-  strm_health: 'STRM 死链巡检',
-  strm_rewrite: 'STRM 改址',
-  strm_sync: 'STRM 同步',
-  strm_reconcile: 'STRM 差异对账',
-  strm_prefix_audit: 'STRM 前缀巡检',
-  organize_redundant: '冗余区整理',
-  library_dedup: '媒体库精准去重',
-  library_delete: '媒体库文件清理',
+const RUNNING_SOURCE_LABELS: Record<string, string> = {
+  heartbeat: '实时任务监控',
+  monitor_organize_runs: '监控整理',
   library_repair: '库内重整',
-  library_health: '媒体库健康',
-  bluray_migrate: '蓝光目录迁移',
-  drive_account: '网盘账号',
-  drive_probe: '网盘账号探活',
-  drive_trash: '云盘回收站',
-  file_manager: '网盘文件管理',
-  account_select: '账号调度选择',
-  drama_auto_search: '任务自动追更',
-  resource_search: '资源搜索',
-  keyword_sub: '关键词订阅',
-  rss_sub: 'RSS 订阅',
-  tmdb_sub: 'TMDB 榜单订阅',
-  magnet_subscription: '磁力订阅',
-  tmdb_cache: 'TMDB 缓存',
-  offline: '离线监控',
-  offline_download: '磁力离线',
-  offline_downloads: '离线下载任务',
-  offline_ad_filter: '离线广告过滤',
-  outbound: '出站代理',
-  emby_webhook: 'Emby 回调联动',
+  apscheduler: '定时调度器',
   scheduler: '定时调度',
-  maintenance: '系统维护',
-  template: '任务模板',
-  reconcile: '三方对账',
-  selfcheck: '系统自检',
-  credentials: '凭据安全',
-  auth: '登录与会话',
-  ingest_file: '文件入库',
-  bot_poll: '机器人轮询',
-  ai_agent: 'AI 智能体',
-  cross_drive_migrate: '跨盘搬运',
-  emby_sync: 'Emby 双向同步',
-  plugin: '扩展插件',
-  plugins: '扩展插件',
-  webpush: '浏览器推送',
-  telegram: 'Telegram 监控',
-  telegram_capture: 'TG 频道捕链',
   workflow: '工作流',
-  system: '系统运行',
+  manual: '手动触发',
+  system: '系统内部',
+  webhook: '外部回调',
+  api: '接口调用',
 }
 
-const dynamicModuleLabelMap = computed<Record<string, string>>(() => {
-  const map: Record<string, string> = { ...MODULE_LABELS }
-  for (const opt of logsModuleOptions.value) {
-    if (opt?.code && opt?.label) {
-      map[opt.code] = opt.label
-    }
-  }
-  return map
-})
+function runningSourceLabel(source: string) {
+  const raw = String(source || '').trim()
+  if (!raw) return '-'
+  return RUNNING_SOURCE_LABELS[raw.toLowerCase()] || '其他来源'
+}
+
+function logEntryLevelLabel(level: string) {
+  const lv = String(level || '').trim().toLowerCase()
+  if (lv === 'info') return '信息'
+  if (lv === 'warn' || lv === 'warning') return '告警'
+  if (lv === 'error') return '错误'
+  if (lv === 'fatal' || lv === 'critical') return '严重'
+  if (lv === 'debug') return '调试'
+  if (lv === 'success') return '成功'
+  return '信息'
+}
+
+const dynamicModuleLabelMap = computed(() => new Map(
+  logsModuleOptions.value.map(({ code, label }) => [code, moduleLabelFor(code, label)]),
+))
+
+function moduleLabel(code: string) {
+  return dynamicModuleLabelMap.value.get(code) || moduleLabelFor(code)
+}
 
 const moduleSelectOptions = computed<OperationLogModuleOption[]>(() => {
-  if (logsModuleOptions.value.length > 0) {
-    return logsModuleOptions.value
-  }
-  return logsModules.value.map((code) => ({
-    code,
-    label: dynamicModuleLabelMap.value[code] || code,
-  }))
+  const codes = logsModuleOptions.value.length ? logsModuleOptions.value.map(opt => opt.code) : logsModules.value
+  return codes.map(code => ({ code, label: moduleLabel(code) }))
 })
-
-function moduleLabel(mod: string) {
-  return dynamicModuleLabelMap.value[mod] || mod
-}
 
 function statusBadgeClass(st: string) {
   if (st === 'success') return 'bg-emerald-500/15 text-emerald-500 border-emerald-500/30'
@@ -348,7 +312,7 @@ async function loadRunningOnly() {
   }
 }
 
-async function loadLogs() {
+async function loadLogs(manual = false) {
   logsLoading.value = true
   try {
     if (logFilters.status === 'running') {
@@ -384,6 +348,7 @@ async function loadLogs() {
       runningCount.value = Number(runRes.running_count || 0)
       runningAsOf.value = runRes.as_of || null
     }
+    if (manual === true) toast.success('已刷新')
   } catch (err) {
     toast.error(extractErrorMessage(err, '加载运行日志失败'))
   } finally {
@@ -394,8 +359,7 @@ async function loadLogs() {
 
 function selectRunningFilter() {
   logFilters.status = logFilters.status === 'running' ? '' : 'running'
-  logFilters.page = 1
-  void loadLogs()
+  applyLogFilters()
 }
 
 const activeLogIndex = computed(() =>
@@ -479,7 +443,8 @@ const schedulerCalendarRef = ref<InstanceType<typeof SchedulerCalendarSection> |
 const schedulerRefreshing = computed(() => quotaLoading.value || Boolean(schedulerCalendarRef.value?.loading))
 
 async function refreshSchedulerTab() {
-  await Promise.all([loadQuota(), schedulerCalendarRef.value?.refresh?.()])
+  const [quota, calendar] = await Promise.all([loadQuota(), schedulerCalendarRef.value?.refresh?.()])
+  if (quota && calendar) toast.success('已刷新')
 }
 const quotaStatus = ref<QuotaRuntimeStatus | null>(null)
 const quotaForm = reactive({
@@ -492,6 +457,7 @@ async function loadQuota() {
     const res = await fetchQuotaStatus()
     quotaStatus.value = res
     quotaForm.pause_reason = res.config.pause_reason || ''
+    return true
   } catch (err) {
     toast.error(extractErrorMessage(err, '加载全局调度状态失败'))
   } finally {
@@ -542,10 +508,25 @@ const backupZipInputRef = ref<HTMLInputElement | null>(null)
 const configJsonInputRef = ref<HTMLInputElement | null>(null)
 const backups = ref<BackupSnapshotItem[]>([])
 const securityStatus = ref<SecurityStatusResult | null>(null)
+function maskSessionIp(ip: string | null): string {
+  const address = ip?.trim().replace(/^::ffff:/i, '') || ''
+  const ipv4 = address.match(/^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}(?::\d+)?$/)
+  if (ipv4) return ipv4[1] + '.*'
+  if (address.includes(':')) {
+    const prefix = address.replace(/^\[/, '').split('::')[0].split(':').slice(0, 3).join(':')
+    return prefix ? prefix + ':…' : '::…'
+  }
+  return '未知 IP'
+}
+
 const sessions = ref<AuthSessionItem[]>([])
 const configJsonText = ref('')
 const configDiffPreview = ref<string>('')
 const backupTag = ref('')
+const manualIncludeSecrets = ref(false)
+watch(activeTab, (tab) => {
+  if (tab !== 'backup') manualIncludeSecrets.value = false
+})
 
 async function loadBackupAndSecurity() {
   if (!canReadAudit.value) return
@@ -567,15 +548,20 @@ async function loadBackupAndSecurity() {
 }
 
 async function handleCreateBackup() {
+  if (!canWriteUser.value || creatingBackup.value) return
   creatingBackup.value = true
   try {
-    const res = await createBackupSnapshot({ tag: backupTag.value.trim() || undefined, include_secrets: true })
+    const res = await createBackupSnapshot({
+      tag: backupTag.value.trim() || undefined,
+      include_secrets: manualIncludeSecrets.value,
+    })
     toast.success('备份快照创建成功', { description: res.filename })
     backupTag.value = ''
     await loadBackupAndSecurity()
   } catch (err) {
     toast.error(extractErrorMessage(err, '创建备份失败'))
   } finally {
+    manualIncludeSecrets.value = false
     creatingBackup.value = false
   }
 }
@@ -612,6 +598,10 @@ async function handleBackupZipSelected(ev: Event) {
 
 const backupPreview = ref<BackupRestoreResult | null>(null)
 
+function restoreScope(result: BackupRestoreResult) {
+  return result.can_full_database_restore ? '可恢复全部数据或仅恢复配置' : '仅可恢复配置'
+}
+
 async function handleRestoreBackup(filename: string, dryRun: boolean, mode: BackupRestoreMode = 'config_only') {
   if (!dryRun && mode === 'full_database') {
     const ok = await confirmDialog({
@@ -647,7 +637,7 @@ async function handleRestoreBackup(filename: string, dryRun: boolean, mode: Back
           : '声明式配置恢复完成',
       {
         description: dryRun
-          ? `${res.has_database_snapshot ? '含整库 SQLite 快照 + 声明式配置' : '仅含声明式配置'}（共 ${res.files?.length || 0} 项校验通过）`
+          ? `${restoreScope(res)}（共 ${res.files?.length || 0} 项校验通过）`
           : `${res.message || '已写入配置与数据'}${res.safety_backup ? `（恢复前安全备份：${res.safety_backup}）` : ''}`,
       },
     )
@@ -777,22 +767,46 @@ async function handleRevokeOthers() {
   }
 }
 
-function switchTab(tab: OpsTab, syncUrl = true) {
-  const effectiveTab: OpsTab = AUDIT_ONLY_TABS.has(tab) && !canReadAudit.value ? 'logs' : tab
-  if (effectiveTab !== 'logs' && detailDrawerOpen.value) {
+const logFilterKeys = ['module', 'action', 'status', 'target_id', 'q', 'hours'] as const
+
+function currentLogQuery() {
+  const query = { ...route.query }
+  for (const key of logFilterKeys) {
+    const value = logFilters[key]
+    if (value) query[key] = String(value)
+    else delete query[key]
+  }
+  return query
+}
+
+function applyLogFilters() {
+  logFilters.page = 1
+  const query = currentLogQuery()
+  // 路由变化时由下方的 watcher 加载，避免同一次筛选请求两次。
+  if (logFilterKeys.some(key => query[key] !== route.query[key])) {
+    void router.replace({ path: route.path, query, hash: route.hash })
+  } else {
+    void loadLogs()
+  }
+}
+
+function switchTab(tab: string) {
+  const query = currentLogQuery()
+  query.tab = tab
+  delete query.sub
+  void router.replace({ path: route.path, query, hash: route.hash })
+}
+
+function loadActiveTab() {
+  const tab = activeTab.value
+  if (tab !== 'logs' && detailDrawerOpen.value) {
     closeLogDrawer()
   }
-  activeTab.value = effectiveTab
   stopRunningPoll()
-  if (syncUrl && String(route.query.tab || '') !== effectiveTab) {
-    const nextQuery: Record<string, any> = { ...route.query, tab: effectiveTab }
-    delete nextQuery.sub
-    void router.replace({ path: route.path, query: nextQuery })
-  }
-  if (effectiveTab === 'logs') loadLogs()
-  else if (effectiveTab === 'scheduler') loadQuota()
-  else if (effectiveTab === 'probes') loadProbesAndMetrics()
-  else if (effectiveTab === 'backup') loadBackupAndSecurity()
+  if (tab === 'logs') loadLogs()
+  else if (tab === 'scheduler') loadQuota()
+  else if (tab === 'probes') loadProbesAndMetrics()
+  else if (tab === 'backup') loadBackupAndSecurity()
 }
 
 function applyRouteQueryFilters() {
@@ -831,20 +845,32 @@ function applyRouteQueryFilters() {
   }
 }
 
+function changeLogModule() {
+  logFilters.action = ''
+  applyLogFilters()
+}
+
 function quickSelectModule(mod: string, status = '') {
   logFilters.module = mod
   logFilters.status = status
   logFilters.target_id = ''
   logFilters.action = ''
-  logFilters.page = 1
-  void loadLogs()
+  if (!mod && !status) {
+    logFilters.hours = null
+    logFilters.q = ''
+  }
+  applyLogFilters()
+}
+
+function clearHoursFilter() {
+  logFilters.hours = null
+  applyLogFilters()
 }
 
 function clearTargetFilter() {
   logFilters.target_id = ''
   logFilters.q = ''
-  logFilters.page = 1
-  void loadLogs()
+  applyLogFilters()
 }
 
 async function maybeAutoAckFromRoute() {
@@ -867,7 +893,7 @@ watch(
     applyRouteQueryFilters()
     void maybeAutoAckFromRoute()
     if (activeTab.value !== prevTab) {
-      switchTab(activeTab.value, false)
+      loadActiveTab()
     } else if (activeTab.value === 'logs') {
       loadLogs()
     }
@@ -878,7 +904,7 @@ onMounted(() => {
   pageDisposed = false
   applyRouteQueryFilters()
   void maybeAutoAckFromRoute()
-  switchTab(activeTab.value, false)
+  loadActiveTab()
 })
 
 onBeforeUnmount(() => {
@@ -895,14 +921,15 @@ onBeforeUnmount(() => {
       :icon="ScrollText"
     />
 
-    <div class="mx-auto max-w-7xl px-4 pb-8 sm:px-6">
+    <!-- 日志、审计和播放共用底部留白，连同主区域的留白避开右下角助手。 -->
+    <div class="mx-auto max-w-[1680px] px-4 pb-56 sm:px-6">
       <PageFrame>
       <SettingsSubRail
         :items="visibleTabs"
         :model-value="activeTab"
         :top-divider="false"
         aria-label="运维与日志导航"
-        @update:model-value="switchTab($event as OpsTab, true)"
+        @update:model-value="switchTab"
       >
       <div class="space-y-6">
       <!-- ================= Tab: 播放记录与质量分析 ================= -->
@@ -929,6 +956,9 @@ onBeforeUnmount(() => {
           <div class="glass-tile">
             <div class="glass-tile__top"><span class="glass-tile__label">失败</span></div>
             <div class="glass-tile__value text-rose-500">{{ logsSummary?.by_status?.failed ?? 0 }}</div>
+            <p v-if="logsSummary?.scope_detail" class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
+              {{ logsSummary.scope_detail }}
+            </p>
           </div>
           <div class="glass-tile">
             <div class="glass-tile__top"><span class="glass-tile__label">部分/跳过/停止</span></div>
@@ -947,25 +977,38 @@ onBeforeUnmount(() => {
           <div class="flex flex-wrap items-center gap-1.5 text-xs">
             <button
               v-for="pill in [
-                { key: 'all', label: '全部日志', mod: '', st: '' },
-                { key: 'drive', label: '💽 网盘账号', mod: 'drive_account', st: '' },
-                { key: 'organize', label: '📂 监控整理', mod: 'monitor_organize', st: '' },
-                { key: 'notify', label: '🔔 通知推送', mod: 'notify', st: '' },
-                { key: 'failed', label: '⚠️ 仅看失败', mod: logFilters.module, st: 'failed' },
+                { key: 'all', label: '全部日志', icon: null, mod: '', st: '' },
+                { key: 'drive', label: '网盘账号', icon: HardDrive, mod: 'drive_account', st: '' },
+                { key: 'organize', label: '监控整理', icon: FolderSync, mod: 'monitor_organize', st: '' },
+                { key: 'notify', label: '通知推送', icon: Bell, mod: 'notify', st: '' },
+                { key: 'failed', label: '仅看失败', icon: AlertTriangle, mod: logFilters.module, st: 'failed' },
               ]"
               :key="pill.key"
               type="button"
-              class="rounded-full border px-3 py-1 transition-colors cursor-pointer"
+              class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 transition-colors cursor-pointer"
               :class="
                 (pill.key === 'failed'
                   ? logFilters.status === 'failed'
-                  : logFilters.module === pill.mod && logFilters.status === pill.st)
+                  : pill.key === 'all'
+                    ? !logFilterKeys.some(key => logFilters[key])
+                    : logFilters.module === pill.mod && logFilters.status === pill.st)
                   ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.14)] font-medium text-[hsl(var(--primary))]'
                   : 'border-[hsl(var(--border))] bg-[hsl(var(--background))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
               "
               @click="quickSelectModule(pill.mod, pill.st)"
             >
-              {{ pill.label }}
+              <component :is="pill.icon" v-if="pill.icon" class="h-3.5 w-3.5 shrink-0" />
+              <span>{{ pill.label }}</span>
+            </button>
+            <button
+              v-if="logFilters.hours"
+              type="button"
+              class="inline-flex items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 font-medium text-sky-600 hover:opacity-75 dark:text-sky-300"
+              :aria-label="`清除近 ${logFilters.hours} 小时筛选`"
+              @click="clearHoursFilter"
+            >
+              近 {{ logFilters.hours }} 小时
+              <X class="h-3 w-3" aria-hidden="true" />
             </button>
             <span
               v-if="logFilters.target_id"
@@ -982,7 +1025,7 @@ onBeforeUnmount(() => {
             <select
               v-model="logFilters.module"
               class="h-9 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-3 text-xs text-[hsl(var(--foreground))]"
-              @change="logFilters.page = 1; loadLogs()"
+              @change="changeLogModule"
             >
               <option value="">全部模块</option>
               <option v-for="opt in moduleSelectOptions" :key="opt.code" :value="opt.code">{{ opt.label }}</option>
@@ -990,7 +1033,7 @@ onBeforeUnmount(() => {
             <select
               v-model="logFilters.status"
               class="h-9 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-3 text-xs text-[hsl(var(--foreground))]"
-              @change="logFilters.page = 1; loadLogs()"
+              @change="applyLogFilters"
             >
               <option value="">全部状态</option>
               <option value="running">进行中</option>
@@ -1022,9 +1065,9 @@ onBeforeUnmount(() => {
               v-model="logFilters.q"
               placeholder="搜索摘要 / 目标名称..."
               class="h-9 w-56 text-xs"
-              @keyup.enter="logFilters.page = 1; loadLogs()"
+              @keyup.enter="applyLogFilters"
             />
-            <Button size="sm" variant="outline" :disabled="logsLoading" @click="loadLogs">
+            <Button size="sm" variant="outline" :disabled="logsLoading" @click="loadLogs(true)">
               <RefreshCw class="mr-1 h-3.5 w-3.5" :class="logsLoading ? 'animate-spin' : ''" />
               刷新
             </Button>
@@ -1055,7 +1098,7 @@ onBeforeUnmount(() => {
                 >
                   <div class="flex items-center justify-between gap-2">
                     <span class="rounded-md bg-[hsl(var(--muted)/0.7)] px-2 py-0.5 text-[11px] font-medium text-[hsl(var(--foreground))]">
-                      {{ item.module_label || moduleLabel(item.module) }}
+                      {{ moduleLabelFor(item.module, item.module_label) }}
                     </span>
                     <div class="flex items-center gap-2">
                       <span
@@ -1070,7 +1113,7 @@ onBeforeUnmount(() => {
                   <div class="break-words text-[13px] font-medium text-[hsl(var(--foreground))]">{{ item.name }}</div>
                   <div class="space-y-1 text-xs text-[hsl(var(--muted-foreground))]">
                     <div class="flex items-center justify-between gap-2">
-                      <span class="truncate">{{ item.stage || item.action }}<span v-if="formatRunningProgressText(item)"> · {{ formatRunningProgressText(item) }}</span></span>
+                      <span class="truncate" :title="actionLabel(item.stage || item.action)">{{ actionLabel(item.stage || item.action) }}<span v-if="formatRunningProgressText(item)"> · {{ formatRunningProgressText(item) }}</span></span>
                       <span v-if="getRunningProgressPercent(item) !== null" class="shrink-0 text-[11px] font-medium text-indigo-400">
                         {{ getRunningProgressPercent(item) }}%
                       </span>
@@ -1079,7 +1122,7 @@ onBeforeUnmount(() => {
                       <div class="h-full rounded-full bg-indigo-500 transition-all duration-300" :style="{ width: `${getRunningProgressPercent(item)}%` }" />
                     </div>
                   </div>
-                  <div class="text-[11px] text-[hsl(var(--muted-foreground))]">来源：{{ item.source }}</div>
+                  <div class="text-[11px] text-[hsl(var(--muted-foreground))]" :title="item.source">来源：{{ runningSourceLabel(item.source) }}</div>
                 </div>
               </div>
 
@@ -1098,12 +1141,12 @@ onBeforeUnmount(() => {
                 </thead>
                 <tbody class="divide-y divide-[hsl(var(--border)/0.45)]">
                   <tr v-for="item in filteredRunningItems" :key="item.id" class="hover:bg-[hsl(var(--accent)/0.4)]">
-                    <td class="whitespace-nowrap py-2.5 pr-3 font-medium">{{ item.module_label || moduleLabel(item.module) }}</td>
+                    <td class="whitespace-nowrap py-2.5 pr-3 font-medium">{{ moduleLabelFor(item.module, item.module_label) }}</td>
                     <td class="max-w-xs truncate py-2.5 pr-3" :title="item.name">{{ item.name }}</td>
                     <td class="py-2.5 pr-3 text-[hsl(var(--muted-foreground))]">
                       <div class="space-y-1 min-w-[180px]">
                         <div class="flex items-center justify-between gap-2 text-xs">
-                          <span class="truncate">{{ item.stage || item.action }}<span v-if="formatRunningProgressText(item)"> · {{ formatRunningProgressText(item) }}</span></span>
+                          <span class="truncate" :title="actionLabel(item.stage || item.action)">{{ actionLabel(item.stage || item.action) }}<span v-if="formatRunningProgressText(item)"> · {{ formatRunningProgressText(item) }}</span></span>
                           <span
                             v-if="getRunningProgressPercent(item) !== null"
                             class="shrink-0 text-[11px] font-medium text-indigo-400"
@@ -1122,7 +1165,7 @@ onBeforeUnmount(() => {
                         </div>
                       </div>
                     </td>
-                    <td class="whitespace-nowrap py-2.5 pr-3 text-[hsl(var(--muted-foreground))]">{{ item.source }}</td>
+                    <td class="whitespace-nowrap py-2.5 pr-3 text-[hsl(var(--muted-foreground))]" :title="item.source">{{ runningSourceLabel(item.source) }}</td>
                     <td class="whitespace-nowrap py-2.5 pr-3">
                       <span
                         class="inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium"
@@ -1158,14 +1201,14 @@ onBeforeUnmount(() => {
                   <div class="flex items-center justify-between gap-2">
                     <div class="flex min-w-0 items-center gap-1.5">
                       <span class="shrink-0 font-medium text-xs text-[hsl(var(--foreground))]">{{ moduleLabel(item.module) }}</span>
-                      <span class="truncate text-[11px] text-[hsl(var(--muted-foreground))]">· {{ item.action }}</span>
+                      <span class="truncate text-[11px] text-[hsl(var(--muted-foreground))]" :title="actionLabel(item.action)">· {{ actionLabel(item.action) }}</span>
                     </div>
                     <span class="inline-flex shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium" :class="statusBadgeClass(item.status)">
                       {{ statusLabel(item.status) }}
                     </span>
                   </div>
                   <div class="line-clamp-2 break-words text-xs text-[hsl(var(--foreground)/0.9)]">
-                    {{ item.summary || item.target_name || '-' }}
+                    {{ logTargetText(item.summary || item.target_name) || '-' }}
                   </div>
                   <div class="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
                     <span>{{ formatTime(item.created_at) }} · {{ item.duration_ms }} ms</span>
@@ -1198,13 +1241,13 @@ onBeforeUnmount(() => {
                   >
                     <td class="whitespace-nowrap py-2 pr-2 text-[11px] text-[hsl(var(--muted-foreground))]">{{ formatTime(item.created_at) }}</td>
                     <td class="whitespace-nowrap py-2 pr-2 font-medium">{{ moduleLabel(item.module) }}</td>
-                    <td class="max-w-[110px] truncate py-2 pr-2 text-[hsl(var(--muted-foreground))]" :title="item.action">{{ item.action }}</td>
+                    <td class="max-w-[110px] truncate py-2 pr-2 text-[hsl(var(--muted-foreground))]" :title="actionLabel(item.action)">{{ actionLabel(item.action) }}</td>
                     <td class="whitespace-nowrap py-2 pr-2">
                       <span class="inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium" :class="statusBadgeClass(item.status)">
                         {{ statusLabel(item.status) }}
                       </span>
                     </td>
-                    <td class="max-w-[230px] truncate py-2 pr-2 xl:max-w-sm" :title="item.summary || ''">{{ item.summary || item.target_name || '-' }}</td>
+                    <td class="max-w-[230px] truncate py-2 pr-2 xl:max-w-sm" :title="logTargetText(item.summary)">{{ logTargetText(item.summary || item.target_name) || '-' }}</td>
                     <td class="whitespace-nowrap py-2 pr-2 text-right text-[11px] tabular-nums text-[hsl(var(--muted-foreground))]">{{ formatDurationMs(item.duration_ms) }}</td>
                     <td class="whitespace-nowrap py-2 text-right">
                       <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" @click.stop="openLogDetail(item)">查看</Button>
@@ -1256,7 +1299,7 @@ onBeforeUnmount(() => {
                       </span>
                     </div>
                     <div v-if="selectedLogDetail" class="mt-0.5 truncate text-xs text-[hsl(var(--muted-foreground))]">
-                      {{ moduleLabel(selectedLogDetail.module) }} / {{ selectedLogDetail.action }} · {{ formatTime(selectedLogDetail.created_at) }}
+                      {{ moduleLabel(selectedLogDetail.module) }} / {{ actionLabel(selectedLogDetail.action) }} · {{ formatTime(selectedLogDetail.created_at) }}
                     </div>
                   </div>
                   <div class="flex shrink-0 items-center gap-1">
@@ -1305,7 +1348,7 @@ onBeforeUnmount(() => {
                       <div class="rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.35)] px-3 py-2">
                         <div class="text-[11px] text-[hsl(var(--muted-foreground))]">模块 / 动作</div>
                         <div class="mt-0.5 font-medium truncate">
-                          {{ moduleLabel(selectedLogDetail.module) }} · {{ selectedLogDetail.action }}
+                          {{ moduleLabel(selectedLogDetail.module) }} · {{ actionLabel(selectedLogDetail.action) }}
                         </div>
                       </div>
                       <div class="rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.35)] px-3 py-2">
@@ -1314,8 +1357,8 @@ onBeforeUnmount(() => {
                       </div>
                       <div class="rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.35)] px-3 py-2 col-span-2 sm:col-span-1">
                         <div class="text-[11px] text-[hsl(var(--muted-foreground))]">目标</div>
-                        <div class="mt-0.5 font-medium truncate" :title="selectedLogDetail.target_name || ''">
-                          {{ selectedLogDetail.target_name || selectedLogDetail.target_id || '-' }}
+                        <div class="mt-0.5 font-medium truncate" :title="logTargetText(selectedLogDetail.target_name)">
+                          {{ logTargetText(selectedLogDetail.target_name) || selectedLogDetail.target_id || '-' }}
                         </div>
                       </div>
                     </div>
@@ -1323,7 +1366,7 @@ onBeforeUnmount(() => {
                     <div class="space-y-1.5">
                       <div class="text-xs font-semibold text-[hsl(var(--foreground))]">摘要</div>
                       <div class="rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.3)] p-3 text-xs leading-relaxed break-words">
-                        {{ selectedLogDetail.summary || '无摘要' }}
+                        {{ logTargetText(selectedLogDetail.summary) || '无摘要' }}
                       </div>
                     </div>
 
@@ -1334,7 +1377,7 @@ onBeforeUnmount(() => {
                       </div>
                       <div class="max-h-72 overflow-y-auto overscroll-contain rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.4)] p-3 font-mono text-[11px] leading-relaxed space-y-1">
                         <div v-for="e in selectedLogDetail.entries" :key="e.id" class="break-all">
-                          <span class="font-semibold" :class="logEntryLevelClass(e.level)">[{{ e.level.toUpperCase() }}]</span>
+                          <span class="font-semibold" :class="logEntryLevelClass(e.level)">[{{ logEntryLevelLabel(e.level) }}]</span>
                           {{ e.message }}
                         </div>
                       </div>
@@ -1437,7 +1480,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="text-xs text-[hsl(var(--muted-foreground))]">{{ p.message }}</div>
             <div class="flex items-center justify-between gap-2 pt-0.5">
-              <div class="text-[11px] text-[hsl(var(--muted-foreground))]">延迟：{{ p.latency_ms }} ms</div>
+              <div class="text-[11px] text-[hsl(var(--muted-foreground))]">延迟：{{ p.latency_ms }} 毫秒</div>
               <button
                 v-if="p.fix_route"
                 type="button"
@@ -1477,7 +1520,8 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- ================= Tab 5: 缓存与数据库维护 ================= -->
-      <div v-if="activeTab === 'cache'">
+      <div v-if="activeTab === 'cache'" class="space-y-6">
+        <RuntimeMemoryProfileCard />
         <CacheSection />
       </div>
 
@@ -1485,9 +1529,18 @@ onBeforeUnmount(() => {
       <div v-if="activeTab === 'backup'" class="space-y-6">
         <CredentialsHealthCard :can-write="canWriteUser" />
         <BackupScheduleCard :can-write-task="canWriteTask" :can-write-user="canWriteUser" />
-        <SettingCard title="一键备份与恢复" description="打包 SQLite 在线快照、加密密钥文件与系统配置，并附带完整性校验清单" :icon="Archive">
+        <SettingCard title="一键备份与恢复" description="手动快照默认不含密钥，只能用于恢复配置。" :icon="Archive">
+          <div v-if="canWriteUser" class="space-y-1 text-xs">
+            <label class="inline-flex items-center gap-2">
+              <input v-model="manualIncludeSecrets" type="checkbox" class="rounded" :disabled="creatingBackup" />
+              本次附带网盘和系统密钥（用于整机迁移与恢复）
+            </label>
+            <p v-if="manualIncludeSecrets" role="alert" class="text-amber-700 dark:text-amber-400">
+              备份包将包含网盘和系统密钥，打开时无需密码。请妥善保管，切勿外传。
+            </p>
+          </div>
           <div class="flex flex-wrap items-center gap-2.5">
-            <Input v-model="backupTag" placeholder="可选标签（如 before-upgrade）" class="h-9 w-56 text-xs" />
+            <Input v-model="backupTag" placeholder="可选标签（如升级前）" class="h-9 w-56 text-xs" />
             <Button size="sm" :disabled="!canWriteUser || creatingBackup" @click="handleCreateBackup">
               <Archive class="mr-1 h-3.5 w-3.5" />
               {{ creatingBackup ? '打包中...' : '立即创建快照' }}
@@ -1544,6 +1597,7 @@ onBeforeUnmount(() => {
                 </Button>
                 <Button
                   v-if="canWriteUser && (b.files || []).includes('database.sqlite3')"
+                  :disabled="backupPreview?.filename === b.filename && !backupPreview.can_full_database_restore"
                   size="sm"
                   variant="destructive"
                   @click="handleRestoreBackup(b.filename, false, 'full_database')"
@@ -1565,7 +1619,7 @@ onBeforeUnmount(() => {
               <div class="font-semibold">
                 预检结果：{{ backupPreview.filename }}
                 <span class="ml-1.5 font-normal text-[hsl(var(--muted-foreground))]">
-                  （{{ backupPreview.has_database_snapshot ? '支持：整库快照恢复 / 仅恢复配置' : '仅支持：仅恢复配置' }}）
+                  （{{ restoreScope(backupPreview) }}）
                 </span>
               </div>
               <Button size="sm" variant="ghost" @click="backupPreview = null">关闭</Button>
@@ -1663,8 +1717,11 @@ onBeforeUnmount(() => {
             <div v-for="s in sessions" :key="s.id" class="flex items-center justify-between gap-3 py-2">
               <div class="min-w-0">
                 <div class="font-medium">
-                  {{ s.ip || '未知 IP' }}
+                  {{ maskSessionIp(s.ip) }} · 会话 #{{ s.id }}
                   <span v-if="s.is_current" class="ml-1.5 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-500">当前设备</span>
+                </div>
+                <div class="my-0.5 text-[11px] tabular-nums text-muted-foreground">
+                  最近使用 {{ formatTime(s.last_used_at) }} · 创建 {{ formatTime(s.created_at) }}
                 </div>
                 <div class="truncate text-[11px] text-[hsl(var(--muted-foreground))]">{{ s.user_agent || '-' }}</div>
               </div>

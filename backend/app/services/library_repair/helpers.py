@@ -78,7 +78,8 @@ def _pick_account_and_adapter(db: Session, account_id: int | None = None, accoun
 
     cfg = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
     cookie = AdapterRegistry.serialize_config(account.drive_type, cfg)
-    adapter = AdapterFactory.create_adapter(account.drive_type, cookie, config=cfg, account_name=account.name)
+    adapter = AdapterFactory.create_adapter(account.drive_type, cookie, config=cfg, account_name=account.name,
+                                            generation=(account.id, account.credential_epoch))
     if adapter is None:
         raise bad_request("ADAPTER_UNAVAILABLE", f"账号「{account.name}」驱动实例创建失败")
     if not getattr(adapter, "is_active", False):

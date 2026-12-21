@@ -153,7 +153,7 @@ def _tool_search_cloud_resources(db: Session, _current: CurrentUser, args: dict[
         "notice": notice,
         "items": [
             {
-                "title": it.get("title") or it.get("name"),
+                "title": it.get("taskname") or it.get("title") or it.get("name"),
                 "drive_type": it.get("drive_type"),
                 "url": it.get("url") or it.get("shareurl"),
                 "source": it.get("source"),

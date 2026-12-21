@@ -21,12 +21,14 @@ def start_sms_auth_session_for_adapter(
     drive_type: str,
     phone_override: str,
     already_valid_msg: str,
+    initiator_user_id: int,
 ) -> Any:
     """统一处理适配器短信登录初始化（优先调用 start_sms_login，缺失时安全回退 init() 且阻断静默返回 False 误报已在线）。"""
     try:
         if hasattr(adapter, "start_sms_login"):
             sms_payload = adapter.start_sms_login(phone=phone_override)
             return create_auth_session(
+                initiator_user_id=initiator_user_id,
                 account_id=account_id,
                 drive_type=drive_type,
                 method="sms",
@@ -37,6 +39,7 @@ def start_sms_auth_session_for_adapter(
             init_res = adapter.init()
         except DriveAuthRequired as exc:
             return create_auth_session(
+                initiator_user_id=initiator_user_id,
                 account_id=account_id,
                 drive_type=drive_type,
                 method=exc.method,
@@ -236,7 +239,7 @@ def schedule_ensure_default_dirs_and_rebuild(
     from app.services.drive_account_lsdir_scan import rebuild_drive_account_lsdir_cache_for_current_302_path
     from app.services.drive_accounts import log_drive_cache_refresh_result
 
-    def _run() -> None:
+    def _run(_ctx: Any = None) -> None:
         _ensure_dirs_and_log(
             account_id=account_id,
             account_name=account_name,
@@ -297,7 +300,7 @@ def schedule_post_probe_init_and_cache_rebuild(
 
     dirs_to_ensure = extract_default_business_dirs(account) if (was_first_probe or not was_active) else []
 
-    def _run_init_and_rebuild() -> None:
+    def _run_init_and_rebuild(_ctx: Any = None) -> None:
         _ensure_dirs_and_log(
             account_id=account_id,
             account_name=account_name,

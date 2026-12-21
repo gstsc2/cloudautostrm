@@ -738,6 +738,8 @@ def _validate_dedup_delete_plan(
         if not valid_deletes:
             continue
         for dr in valid_deletes:
+            if not keep_row.fid or not dr.fid or str(dr.fid).strip() == str(keep_row.fid).strip():
+                raise bad_request("LIBRARY_DEDUP_SAFETY_BLOCKED", "保留副本与待删文件标识相同或缺失")
             dr_path = _norm_cloud_path(str(dr.full_path or ""))
             dr_name = str(dr.name or posixpath.basename(dr_path)).strip()
             dr_ext = posixpath.splitext(dr_name)[1].lower()
@@ -769,7 +771,7 @@ def _validate_dedup_delete_plan(
             planned_bytes += sz
             per_account[acc_id].append(
                 {
-                    "id": int(dr.id),
+                    "id": int(dr.id), "keep_path": keep_path, "keep_fid": str(keep_row.fid),
                     "fid": str(dr.fid or ""),
                     "path": dr_path,
                     "name": dr_name,
@@ -778,6 +780,9 @@ def _validate_dedup_delete_plan(
                 }
             )
 
+    for group in per_account.values():
+        if {item["keep_fid"] for item in group} & {item["fid"] for item in group}:
+            raise bad_request("LIBRARY_DEDUP_SAFETY_BLOCKED", "保留副本同时出现在其他组的待删列表中")
     if not per_account:
         raise bad_request("VALIDATION_ERROR", "未匹配到可执行的有效重复文件，请重新扫描后再试")
     return per_account, planned_bytes
@@ -805,9 +810,7 @@ def _execute_dedup_job(
     processed = 0
     paused = False
     testing_fast = os.getenv("XXM_TESTING") == "1"
-
     _update_job(job_id, status="running", stage="deleting", message=f"开始清理 {total_planned} 个重复云盘文件（移入回收站）...")
-
     for acc_id, items in per_account.items():
         if cancel_ev.is_set() or ctx.cancelled:
             paused = True
@@ -824,7 +827,6 @@ def _execute_dedup_job(
             drive_type = str(acc_meta.drive_type or "").lower()
             lock_key = normalize_account_key(acc_name)
             pace_sec = 0.0 if testing_fast else (0.8 if drive_type == "115" else 0.4)
-
         for offset in range(0, len(items), _TRASH_CHUNK_SIZE):
             if cancel_ev.is_set() or ctx.cancelled:
                 paused = True
@@ -835,7 +837,7 @@ def _execute_dedup_job(
             try:
                 with acquire_account_write(
                     lock_key,
-                    paths=chunk_paths,
+                    paths=chunk_paths + [it["keep_path"] for it in chunk],
                     owner="library_dedup:execute",
                     wait_seconds=10.0,
                 ):
@@ -845,10 +847,14 @@ def _execute_dedup_job(
                             failed_count += len(chunk)
                             errors.append(f"账号 id={acc_id} 已停用")
                         else:
+                            from app.services.trash_verification import verify_targets
+                            _, adapter = drive_trash._load_account_and_adapter(db, acc_id)
+                            keep = {it["keep_path"]: it["keep_fid"] for it in chunk}
+                            verify_targets(adapter, [dict(path=p, fid=fid) for p, fid in keep.items()])
                             trash_res = drive_trash.trash_drive_files(
                                 db,
                                 account_id=acc_id,
-                                fids=chunk_fids or None,
+                                adapter_override=adapter, fids=chunk_fids or None,
                                 paths=chunk_paths,
                                 dry_run=False,
                                 confirm=True,
@@ -886,7 +892,7 @@ def _execute_dedup_job(
                                         parent_dirs,
                                         write_through_done=True,
                                         invalidate_adapter_cache=True,
-                                        source="library_dedup:execute",
+                                        source="library_dedup:execute", wake_monitor=False,
                                     )
                                 db.commit()
                             if trashed_now < len(chunk):
@@ -919,17 +925,14 @@ def _execute_dedup_job(
             )
             if pace_sec > 0 and offset + _TRASH_CHUNK_SIZE < len(items):
                 time.sleep(pace_sec)
-
     rebuild_scheduled = False
     if sync_strm and needs_full_rebuild and deleted_cloud > 0:
         try:
             from app.services.dl302_strm_parts.jobs import submit_strm_rebuild_job
-
             with SessionLocal() as rb_db:
                 rebuild_scheduled = bool(submit_strm_rebuild_job(rb_db, trigger="library_dedup.needs_full_rebuild"))
         except Exception as rb_exc:
             logger.warning("library_dedup schedule 0-API STRM rebuild failed err=%s", rb_exc)
-
     final_status = "paused" if paused else ("completed" if failed_count == 0 else "partial")
     summary = (
         f"{'已安全暂停' if paused else '媒体库重复去重完成'}：云端移入回收站 {deleted_cloud}/{total_planned} 个"

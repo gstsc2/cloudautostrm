@@ -7,6 +7,7 @@ from sqlalchemy import Engine, event
 from sqlalchemy.pool import NullPool, QueuePool
 
 from app.db.drivers.base import DatabaseDriver
+from app.db.memory_profile import apply_sqlite_profile
 
 
 def _sqlite_busy_timeout_ms(default_ms: int = 15000) -> int:
@@ -44,13 +45,15 @@ class SQLiteDriver(DatabaseDriver):
         if app_role == "playback":
             pool_size, max_overflow = 2, 2
         else:
-            pool_size, max_overflow = 4, 4
+            pool_size, max_overflow = 4, 6
         return {
             "future": True,
             "poolclass": QueuePool,
             "pool_size": pool_size,
             "max_overflow": max_overflow,
             "pool_timeout": 30,
+            "pool_recycle": 300,
+            "pool_use_lifo": True,
         }
 
     def prepare_environment(self) -> None:
@@ -63,15 +66,15 @@ class SQLiteDriver(DatabaseDriver):
         @event.listens_for(engine, "connect")
         def _set_sqlite_pragmas(dbapi_connection, _connection_record):
             cur = dbapi_connection.cursor()
-            # 连接级 PRAGMA 统一下沉到 connect 钩子：synchronous=NORMAL + 8 MiB 页缓存 + 128 MiB mmap + 内存临时表
             cur.execute("PRAGMA synchronous=NORMAL")
-            cur.execute("PRAGMA cache_size=-8192")
-            cur.execute("PRAGMA mmap_size=134217728")
             cur.execute("PRAGMA temp_store=MEMORY")
             cur.execute(f"PRAGMA busy_timeout={_sqlite_busy_timeout_ms()}")
             # R2-95: 显式启用 SQLite 外键约束，保证 ON DELETE CASCADE / SET NULL 生效
             cur.execute("PRAGMA foreign_keys=ON")
             cur.close()
+
+        event.listen(engine, "connect", apply_sqlite_profile)
+        event.listen(engine, "checkout", apply_sqlite_profile)
 
     def is_lock_error(self, exc: Exception) -> bool:
         msg = str(exc).lower()

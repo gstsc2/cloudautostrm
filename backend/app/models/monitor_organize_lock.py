@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from sqlalchemy import Boolean, Float, ForeignKey, Integer, String
+from sqlalchemy import Boolean, ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.db.base import Base
+from app.db.base import Base, EPOCH_SECONDS
 
 
 class MonitorOrganizeTaskLock(Base):
@@ -22,8 +22,8 @@ class MonitorOrganizeTaskLock(Base):
     run_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
     owner: Mapped[str] = mapped_column(String(64), nullable=False)
     stop_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="0")
-    locked_at_epoch: Mapped[float] = mapped_column(Float, nullable=False)
-    expires_at_epoch: Mapped[float] = mapped_column(Float, nullable=False)
+    locked_at_epoch: Mapped[float] = mapped_column(EPOCH_SECONDS, nullable=False)
+    expires_at_epoch: Mapped[float] = mapped_column(EPOCH_SECONDS, nullable=False)
 
 
 __all__ = ["MonitorOrganizeTaskLock"]

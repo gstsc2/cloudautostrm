@@ -1,9 +1,131 @@
+<script lang="ts">
+import { computed, onBeforeUnmount, onMounted, onScopeDispose, ref } from 'vue'
+import { createSharedComposable } from '@vueuse/core'
+import {
+  getBasicDeployment,
+  updateBasicDeployment,
+  type BasicDeploymentState,
+  type BasicDeploymentUpdatePayload,
+} from '@/api/dl302'
+import { useToast } from '@/composables/useToast'
+
+// 两个面板通过 v-show 切换，共享已保存的配置与写锁，模式草稿只留在基础卡片。
+const useDeploymentStore = createSharedComposable(() => {
+  const state = ref<(BasicDeploymentState & { expected_revision?: number }) | null>(null)
+  const loading = ref(false)
+  const saving = ref(false)
+  const { toast } = useToast()
+  let reqSeq = 0
+  let controller: AbortController | null = null
+
+  async function request(payload?: BasicDeploymentUpdatePayload) {
+    if (loading.value || saving.value) return false
+    const seq = ++reqSeq
+    controller = new AbortController()
+    const { signal } = controller
+    const pending = payload ? saving : loading
+    pending.value = true
+    try {
+      // PUT 封装只接收请求体，取消后丢弃回包。
+      const revision = state.value?.expected_revision ?? state.value?.saved_revision
+      const change = payload && { ...payload, expected_revision: revision }
+      if (change && (revision == null || !Number.isSafeInteger(revision) || revision < 0)) {
+        toast.error('尚未取得最新设置，请刷新页面后再保存。')
+        return false
+      }
+      const data = change ? await updateBasicDeployment(change) : await getBasicDeployment(signal)
+      if (signal.aborted || seq !== reqSeq) return false
+      state.value = data
+      if (payload) {
+        if (data.go_snapshot_synced === false) toast.info('配置已保存，等待播放服务同步')
+        else toast.success(payload.trusted_proxy_cidrs ? '可信反代白名单已更新并生效' : '基础运行模式已保存并同步生效')
+      }
+      return true
+    } catch (err: any) {
+      if (!signal.aborted && seq === reqSeq) {
+        if (payload && err?.response?.status === 409) {
+          // Reload while holding the shared write lock. Never replay a stale draft.
+          try {
+            const latest = await getBasicDeployment(signal)
+            if (signal.aborted || seq !== reqSeq) return false
+            state.value = latest
+            toast.error('其他窗口已更新设置，本次未保存。已加载最新设置，请核对后再保存。')
+          } catch {
+            if (!signal.aborted && seq === reqSeq) toast.error('设置已变更，本次未保存。请刷新页面后重新核对。')
+          }
+          return false
+        }
+        toast.error(err?.response?.data?.message || err?.message || '基础运行模式请求失败')
+      }
+      return false
+    } finally {
+      if (seq === reqSeq) {
+        pending.value = false
+        controller = null
+      }
+    }
+  }
+
+  onScopeDispose(() => {
+    reqSeq++
+    controller?.abort()
+  })
+
+  const trustedProxies = computed(() => state.value?.trusted_proxy_cidrs ?? [])
+  const detectedProxySuggestions = computed(() => {
+    const det = state.value?.proxy_detection
+    if (!det) return []
+    const candidates = [...(det.playback_suggested_cidrs || [])]
+    if (det.requires_confirmation && det.egress_trust === 'ambiguous') candidates.unshift(det.suggested_cidr)
+    return [...new Set(candidates.map(v => v.trim()).filter(v => v && !trustedProxies.value.includes(v)))]
+  })
+  return { state, loading, saving, request, trustedProxies, detectedProxySuggestions }
+})
+
+export function useTrustedProxies(canWrite: () => boolean) {
+  const store = useDeploymentStore()
+  const { state, request, trustedProxies } = store
+  const customTrustedInput = ref('')
+  let disposed = false
+  onMounted(() => {
+    if (!state.value) void request()
+  })
+  onBeforeUnmount(() => {
+    disposed = true
+  })
+
+  function saveTrusted(next: string[]) {
+    const cur = state.value
+    if (!cur || !canWrite() || disposed) return false
+    return request({
+      environment: cur.environment,
+      verified_home_egress: cur.environment === 'home_nas' ? cur.verified_home_egress : undefined,
+      trusted_proxy_cidrs: next,
+    })
+  }
+
+  function mergeTrusted(items: string[]) {
+    return saveTrusted([...new Set([...trustedProxies.value, ...items])])
+  }
+
+  async function addCustomTrustedProxies() {
+    const items = customTrustedInput.value.split(/[\s,，;；\r\n]+/).filter(Boolean)
+    if (items.length && await mergeTrusted(items) && !disposed) customTrustedInput.value = ''
+  }
+
+  function removeTrustedProxy(cidr: string) {
+    return saveTrusted(trustedProxies.value.filter(item => item !== cidr))
+  }
+
+  return { ...store, customTrustedInput, addCustomTrustedProxies, removeTrustedProxy, mergeTrusted, saveTrusted }
+}
+</script>
+
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SettingCard } from '@/components/ui/setting-card'
-import { Save, Server, Plus, Trash2, BookOpen, RefreshCw } from 'lucide-vue-next'
+import { Save, Server, Plus, Trash2, BookOpen, RefreshCw, ShieldCheck, X } from 'lucide-vue-next'
 import { fetchMediaTargets } from '@/api/mediaTargets'
 import type { MediaTargetItem } from '@/types/mediaTargets'
 import { useDl302Context } from './useDl302State'
@@ -25,12 +147,24 @@ const {
   saveProxy,
 } = useDl302Context()
 
+const {
+  state: basicDeploymentState, saving: savingTrusted, loading, request,
+  trustedProxies, detectedProxySuggestions, customTrustedInput,
+  addCustomTrustedProxies, removeTrustedProxy, mergeTrusted, saveTrusted,
+} = useTrustedProxies(() => canWrite.value)
+
+function applyLanTrustedPreset() {
+  return mergeTrusted(['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'])
+}
+
 const mediaTargets = ref<MediaTargetItem[]>([])
 const selectedImportTargetId = ref('')
 
 async function loadConfiguredMediaTargets() {
   try {
-    mediaTargets.value = (await fetchMediaTargets()).filter((t) => t.kind === 'emby' || t.kind === 'fnv')
+    mediaTargets.value = (await fetchMediaTargets()).filter((t) =>
+      ['emby', 'jellyfin', 'fnv'].includes(String(t.kind || '').toLowerCase()),
+    )
   } catch {
     // 非阻断
   }
@@ -261,7 +395,7 @@ onMounted(() => {
         </select>
       </div>
       <p class="text-xs text-[hsl(var(--muted-foreground))]">
-        类型说明：Emby/Jellyfin＝自动改写 PlaybackInfo + 流接口 302 劫持 + WebSocket 透传（已内置全部标准局域网段，自动识别 Lucky / Nginx / Docker 网桥的 <code class="rounded bg-[hsl(var(--muted))] px-1">X-Forwarded-For</code> 真实客户端 IP，并内置浏览器 Web 端 CORS / Mixed Content 单跳兜底）；飞牛影视＝响应改写模式；通用透传＝纯代理无干预。
+        类型说明：Emby/Jellyfin＝自动改写 PlaybackInfo + 流接口 302 劫持 + WebSocket 透传（如需经 Lucky / Nginx / Docker 网桥或外部反代转发 <code class="rounded bg-[hsl(var(--muted))] px-1">X-Forwarded-For</code> 真实客户端 IP，请在下方「可信反代 IP / 网段白名单」中一键添加或手动填写，并内置浏览器 Web 端 CORS / Mixed Content 单跳兜底）；飞牛影视＝响应改写模式；通用透传＝纯代理无干预。
       </p>
       <details class="rounded-lg border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.3)] px-3 py-2 text-xs text-[hsl(var(--muted-foreground))]">
         <summary class="cursor-pointer select-none font-medium text-[hsl(var(--foreground))]">
@@ -270,7 +404,7 @@ onMounted(() => {
         <div class="mt-2 space-y-1 leading-relaxed">
           <div>1. 默认 <code class="rounded bg-[hsl(var(--background))] px-1">REVERSE_PROXY_302_ENABLED=auto</code>（配目标即自动热启）；若使用 Docker bridge，请确认已映射 <code class="rounded bg-[hsl(var(--background))] px-1">8097:8097</code>；</div>
           <div>2. 添加 Emby/Jellyfin 目标：目标填原生地址（如 <code class="rounded bg-[hsl(var(--background))] px-1">http://192.168.1.100:8096</code>）、监听填 <code class="rounded bg-[hsl(var(--background))] px-1">:8097</code>、勾选「改写 PlaybackInfo」即可内外网统一 302 直连；</div>
-          <div>3. Lucky 把外网 Emby 域名后端从 <code class="rounded bg-[hsl(var(--background))] px-1">:8096</code> 改指到 <code class="rounded bg-[hsl(var(--background))] px-1">http://NAS_IP:8097</code>（保留默认透传 X-Forwarded-For，无需手动填写内网网段）。</div>
+          <div>3. Lucky 把外网 Emby 域名后端从 <code class="rounded bg-[hsl(var(--background))] px-1">:8096</code> 改指到 <code class="rounded bg-[hsl(var(--background))] px-1">http://NAS_IP:8097</code>（保留默认透传 X-Forwarded-For，并在下方「可信反代 IP / 网段白名单」填入反代 IP 或点击「填入常见内网段」）。</div>
         </div>
       </details>
       <template #footer>
@@ -281,5 +415,57 @@ onMounted(() => {
       </template>
     </SettingCard>
     </div>
+    <SettingCard
+      class="xl:col-span-12"
+      data-testid="reverse-proxy-trusted-cidrs-card"
+      title="可信反代 IP / 网段白名单"
+      description="仅白名单内的前端反代（Lucky / Nginx / Docker 网桥 / 外部公网反代）转发的 X-Forwarded-For 与 X-Real-IP 会被采信为真实客户端 IP，供 :8097 与 /dl2/ 共用并实时生效"
+      :icon="ShieldCheck"
+    >
+      <div v-if="basicDeploymentState" class="space-y-3 text-xs">
+        <div v-if="detectedProxySuggestions.length" class="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-amber-900 dark:text-amber-200">
+          <div v-for="cidr in detectedProxySuggestions" :key="cidr" class="flex flex-wrap items-center justify-between gap-2">
+            <span>检测到反代 <strong class="break-all font-mono">{{ cidr }}</strong>，请确认该地址属于你的反代服务器。</span>
+            <Button size="sm" variant="outline" :disabled="!canWrite || savingTrusted" @click="mergeTrusted([cidr])">
+              一键信任并生效
+            </Button>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <Input
+            v-model="customTrustedInput"
+            class="min-w-[min(12.5rem,100%)] flex-1"
+            data-testid="reverse-proxy-trusted-input"
+            placeholder="输入单个 IP 或网段，如 192.168.1.2、172.17.0.0/16 或公网反代 IP（支持逗号分隔）"
+            :disabled="!canWrite || savingTrusted"
+            @keyup.enter="addCustomTrustedProxies"
+          />
+          <Button size="sm" data-testid="reverse-proxy-trusted-add-btn"
+            :disabled="!canWrite || savingTrusted || !customTrustedInput.trim()" @click="addCustomTrustedProxies">
+            添加并生效
+          </Button>
+          <Button size="sm" variant="outline" data-testid="reverse-proxy-trusted-preset-lan-btn"
+            :disabled="!canWrite || savingTrusted" @click="applyLanTrustedPreset">
+            填入常见内网段
+          </Button>
+        </div>
+        <div v-if="trustedProxies.length" class="flex flex-wrap items-center gap-2">
+          <span v-for="cidr in trustedProxies" :key="cidr" class="inline-flex max-w-full items-center gap-1 rounded-full border px-2.5 py-1 font-mono">
+            <span class="break-all">{{ cidr }}</span>
+            <button v-if="canWrite" type="button" :aria-label="'移除反代 ' + cidr" :disabled="savingTrusted" @click="removeTrustedProxy(cidr)">
+              <X class="h-3.5 w-3.5" />
+            </button>
+          </span>
+          <Button v-if="canWrite" size="sm" variant="ghost" :disabled="savingTrusted" @click="saveTrusted([])">清空全部</Button>
+        </div>
+        <p v-else class="text-[hsl(var(--muted-foreground))]">当前白名单为空（仅直连客户端 IP 生效，不会采信前端反代转发的 X-Forwarded-For）</p>
+        <p class="leading-relaxed text-[hsl(var(--muted-foreground))]">
+          支持填写单个 IP（自动补全 /32，如 192.168.1.2 或公网反代 IP）及 CIDR 网段（如 172.17.0.0/16）；为防伪造 IP，严禁填写 0.0.0.0/0。
+          优先填写反代 IP。「填入常见内网段」会立即信任三个内网段中的所有设备。
+        </p>
+      </div>
+      <span v-else-if="loading" class="text-xs">正在读取白名单…</span>
+      <Button v-else size="sm" variant="outline" @click="request()">重新读取白名单</Button>
+    </SettingCard>
   </div>
 </template>

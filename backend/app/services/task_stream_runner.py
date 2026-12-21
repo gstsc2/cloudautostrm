@@ -4,7 +4,7 @@
 1. 统一封装 `run-all`、`run-all/stream`、`{task_id}/run`、`{task_id}/run/stream`、`run/stream`；
 2. 内部短事务统一走 `session_scope(bind=..., auto_commit=False)`，保持测试库与主库隔离；
    同时支持可选 `session_factory` 覆写以 100% 兼容既有单测对 `tasks_route.SessionLocal` 的 monkeypatch；
-3. 复用统一 SSE 生成器，彻底消除路由层裸 `threading.Thread` 与裸 `SessionLocal()`。
+3. 复用统一 SSE 生成器和受管后台作业。
 """
 
 from __future__ import annotations
@@ -12,9 +12,10 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
+
+from app.services.drama_run_policy import drama_runner
 import logging
 import queue
-import threading
 import time
 from typing import Any, Callable, Iterator
 import uuid
@@ -25,12 +26,13 @@ from sqlalchemy.orm import Session
 
 from app.db.session import session_scope
 from app.extensions.runtime.drama_orchestrator import DramaRunOrchestrator
-from app.extensions.runtime.execution_log import ExecutionLog
+from app.extensions.runtime.execution_log import ExecutionLog, safe_event_data
 from app.extensions.runtime.task_executor import TaskExecutor
 from app.models.drive_account import DriveAccount
 from app.models.task import Task
 from app.schemas.task import TaskCreateIn, TaskExecutionOut
 from app.services import audit
+from app.services.background_jobs import background_job_manager
 from app.services.drama_linked_pipeline import resolve_drama_linked_account_id, run_drama_linked_pipeline
 from app.services.drama_update_progress import maybe_auto_delete_completed_drama_task
 from app.services.notifications.sender import send_runtime_async
@@ -40,6 +42,7 @@ from app.services.notifications.task_notify import (
     build_task_quality_tg_reply_markup,
     build_task_section,
     extract_root_new_files,
+    summarize_saved_files_for_notify,
 )
 from app.services.sync_task_triggers import (
     should_trigger_linked_sync_for_drama_execution,
@@ -90,7 +93,8 @@ def _open_short_session(
 
 
 def _sse_bytes(event: str, data: object) -> bytes:
-    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8")
+    # 直接调用 emit_line / emit_done 的分支也必须经过同一出口。
+    return f"event: {event}\ndata: {json.dumps(safe_event_data(data), ensure_ascii=False)}\n\n".encode("utf-8")
 
 
 def _build_sse_streaming_response(
@@ -109,13 +113,13 @@ def _build_sse_streaming_response(
     def emit_done(payload: dict[str, Any]) -> None:
         q.put(("done", payload))
 
-    def _runner() -> None:
+    def _runner(_ctx) -> None:
         try:
             worker_builder(emit_line, emit_stage, emit_done)
         finally:
             q.put(("done_sentinel", done_sentinel))
 
-    threading.Thread(target=_runner, daemon=True).start()
+    background_job_manager.submit("drama_stream", _runner, name="追剧流式执行", stoppable=False)
 
     def _gen():
         yield _sse_bytes("init", init_payload)
@@ -144,6 +148,25 @@ def _build_sse_streaming_response(
     )
 
 
+def execution_destination(task, execution):
+    data = getattr(execution, "_runtime_task_data", None) or {}
+    name = data.get("_runtime_account_name") or data.get("account_name") or getattr(task, "account_name", None)
+    path = data.get("savepath") or getattr(task, "savepath", None)
+    return str(name or "").strip(), str(path or "").strip()
+
+
+def execution_handoff(db, task, execution, action):
+    from app.services.ingest_ownership import resolve_ingest_ownership
+
+    data = getattr(execution, "_runtime_task_data", None) or {}
+    for key in (f"_ingest_handoff_{action}", "_ingest_handoff_rename"):
+        if key in data:
+            return bool(data[key])
+    name, path = execution_destination(task, execution)
+    ownership = resolve_ingest_ownership(db, account_name=name, savepath=path)
+    return getattr(ownership, f"handoff_{action}")
+
+
 def _extract_linked_context(
     task: Any,
     execution: Any,
@@ -153,14 +176,19 @@ def _extract_linked_context(
 ) -> tuple[str, int | None, str, list[str]]:
     tid_val = int(getattr(task, "id", 0) or 0)
     drama_uid = str(getattr(task, "task_uid", "") or "").strip() or (f"task-{tid_val}" if tid_val > 0 else "")
-    savepath = str(getattr(task, "savepath", "") or "").strip() or str(
-        (getattr(execution, "_runtime_task_data", None) or {}).get("savepath") or ""
-    ).strip()
+    _, savepath = execution_destination(task, execution)
     tree = getattr(execution, "_runtime_tree", None)
     changed_dirs = getattr(tree, "_changed_relative_dirs", None) if tree is not None else None
     changed_relative_dirs = changed_dirs if isinstance(changed_dirs, list) else []
-    with _open_short_session(bind=bind, session_factory=session_factory) as tdb:
-        account_id = resolve_drama_linked_account_id(tdb, task=task, execution=execution)
+    data = getattr(execution, "_runtime_task_data", None) or {}
+    account_id = data.get("_runtime_account_id")
+    if not account_id:
+        with _open_short_session(bind=bind, session_factory=session_factory) as tdb:
+            runtime_name = data.get("_runtime_account_name") or data.get("account_name")
+            if runtime_name:
+                account_id = tdb.scalar(select(DriveAccount.id).where(DriveAccount.name == runtime_name))
+            else:
+                account_id = resolve_drama_linked_account_id(tdb, task=task, execution=execution)
     return drama_uid, (int(account_id) if account_id else None), savepath, changed_relative_dirs
 
 
@@ -423,6 +451,7 @@ def run_single_task(
     actor_user: Any,
     client_ip: str | None,
     session_factory: Callable[[], Any] | None = None,
+    audit_source: str = audit.SOURCE_MANUAL,
 ) -> TaskExecutionOut:
     bind_engine = db.get_bind()
     task = get_task(db, task_id)
@@ -434,7 +463,7 @@ def run_single_task(
         keep_runtime_tree=is_drama,
         repair_banned_after=True,
         audit_actor=actor_user,
-        audit_source=audit.SOURCE_MANUAL,
+        audit_source=audit_source,
         audit_ip=client_ip,
     )
     with _open_short_session(bind=bind_engine, session_factory=session_factory) as adb:
@@ -445,15 +474,9 @@ def run_single_task(
                 ex_status = str(getattr(execution, "status", "") or "success").lower()
                 quality_waiting_cnt = int(getattr(execution, "_quality_waiting_count", 0) or 0)
                 tg_markup = build_task_quality_tg_reply_markup(task, execution)
-                from app.services.ingest_ownership import resolve_ingest_ownership
-
-                ownership = resolve_ingest_ownership(
-                    adb,
-                    account_name=getattr(task, "account_name", None),
-                    savepath=getattr(task, "savepath", None),
-                )
+                account_name, savepath = execution_destination(task, execution)
                 # v2.66.0 (INV-32): 追剧目录落入活跃监控源时将入库通知权移交监控整理，仅失败/待画质时通知
-                if ownership.handoff_notify and ex_status == "success" and quality_waiting_cnt <= 0:
+                if execution_handoff(adb, task, execution, "notify") and ex_status == "success" and quality_waiting_cnt <= 0:
                     should_notify = False
                 if should_notify and (saved_cnt > 0 or ex_status != "success" or quality_waiting_cnt > 0):
                     ev_key = (
@@ -465,7 +488,9 @@ def run_single_task(
                     mt_val = str(getattr(task, "tmdb_media_type", "") or "").lower()
                     mt_lbl = "电影" if mt_val == "movie" else ("剧集" if mt_val == "tv" else "追剧")
                     upgrade_sec, waiting_sec = build_quality_sections(task, execution)
-                    file_preview = _append_quality_sections_to_preview(section[:260], upgrade_sec, waiting_sec)
+                    new_files = extract_root_new_files(getattr(execution, "tree_summary", None))
+                    season_episode, detail_preview = summarize_saved_files_for_notify(new_files)
+                    file_preview = _append_quality_sections_to_preview(detail_preview or section[:260], upgrade_sec, waiting_sec)
                     send_runtime_async(
                         DRAMA_NOTIFY_TITLE,
                         section,
@@ -473,6 +498,7 @@ def run_single_task(
                         ctx={
                             "task_name": tname,
                             "title_year": tname,
+                            "season_episode": season_episode,
                             "media_type_label": mt_lbl,
                             "type": mt_lbl,
                             "category": "追剧转存",
@@ -480,9 +506,9 @@ def run_single_task(
                             "file_count": saved_cnt,
                             "status": ex_status,
                             "reason": section,
-                            "account": str(getattr(task, "account_name", "") or ""),
-                            "storage_label": str(getattr(task, "account_name", "") or "云盘"),
-                            "save_path": str(getattr(task, "savepath", "") or ""),
+                            "account": account_name,
+                            "storage_label": account_name or "云盘",
+                            "save_path": savepath,
                             "file_list_preview": file_preview,
                         },
                         bind=bind_engine or adb.get_bind(),
@@ -502,7 +528,7 @@ def run_single_task(
             linked_started = True
             tid_for_auto_del = int(getattr(task, "id", 0) or 0)
 
-            def _linked_worker() -> None:
+            def _linked_worker(_ctx) -> None:
                 log = ExecutionLog()
                 try:
                     run_drama_linked_pipeline(
@@ -533,9 +559,10 @@ def run_single_task(
                         job_name=f"联动异常:{drama_uid[:16]}",
                     )
 
-            threading.Thread(target=_linked_worker, daemon=True).start()
+            background_job_manager.submit("drama_linked", _linked_worker, name=f"追剧联动:{drama_uid}", stoppable=False)
 
     if (not linked_started) and is_drama:
+        _emit_direct_save(task, execution, bind=bind_engine, session_factory=session_factory)
         _try_auto_delete_completed(
             int(getattr(task, "id", 0) or 0),
             execution,
@@ -562,7 +589,6 @@ def _append_quality_sections_to_preview(base_preview: str, upgrade_section: str,
 def _send_drama_run_notification(db: Session, task: Any, execution: Any) -> None:
     """v2.41.4: 统一追剧执行（同步/流式/运行一次）富文本通知，透出片名、新增文件与转存/入库状态。"""
     from app.services.dl302_strm import is_staging_path
-    from app.services.notifications.task_notify import extract_root_new_files
 
     section, should_notify = build_task_section(task, execution)
     ex_status = str(getattr(execution, "status", "") or "success").lower()
@@ -570,14 +596,8 @@ def _send_drama_run_notification(db: Session, task: Any, execution: Any) -> None
     saved_cnt = max(int(getattr(execution, "saved_count", 0) or 0), len(new_files))
     quality_waiting_cnt = int(getattr(execution, "_quality_waiting_count", 0) or 0)
     tg_markup = build_task_quality_tg_reply_markup(task, execution)
-    from app.services.ingest_ownership import resolve_ingest_ownership
-
-    ownership = resolve_ingest_ownership(
-        db,
-        account_name=getattr(task, "account_name", None),
-        savepath=getattr(task, "savepath", None),
-    )
-    if ownership.handoff_notify and ex_status == "success" and quality_waiting_cnt <= 0:
+    account_name, sp_raw = execution_destination(task, execution)
+    if execution_handoff(db, task, execution, "notify") and ex_status == "success" and quality_waiting_cnt <= 0:
         return
     if not should_notify or (saved_cnt <= 0 and ex_status == "success" and quality_waiting_cnt <= 0):
         return
@@ -589,13 +609,9 @@ def _send_drama_run_notification(db: Session, task: Any, execution: Any) -> None
     tname = str(getattr(task, "taskname", "") or "")
     mt_val = str(getattr(task, "tmdb_media_type", "") or "").lower()
     mt_lbl = "电影" if mt_val == "movie" else ("剧集" if mt_val == "tv" else "追剧")
-    sp_raw = str(getattr(task, "savepath", "") or "").strip()
     ingest_note = "已落转存目录（等待监控整理入库）" if (sp_raw and is_staging_path(sp_raw)) else "已直达媒体库（将自动同步 STRM/刷库）"
-    preview_lines = "、".join(new_files[:5]) + (f" 等 {len(new_files)} 个" if len(new_files) > 5 else "")
-    if preview_lines:
-        preview_lines = f"{preview_lines}\n状态：{ingest_note}"
-    else:
-        preview_lines = f"{section[:220]}\n状态：{ingest_note}"
+    season_episode, detail_preview = summarize_saved_files_for_notify(new_files)
+    preview_lines = f"{detail_preview or section[:220]}\n状态：{ingest_note}"
     upgrade_sec, waiting_sec = build_quality_sections(task, execution)
     preview_lines = _append_quality_sections_to_preview(preview_lines, upgrade_sec, waiting_sec)
     send_runtime_async(
@@ -605,6 +621,7 @@ def _send_drama_run_notification(db: Session, task: Any, execution: Any) -> None
         ctx={
             "task_name": tname,
             "title_year": tname,
+            "season_episode": season_episode,
             "media_type_label": mt_lbl,
             "type": mt_lbl,
             "category": "追剧转存",
@@ -612,8 +629,8 @@ def _send_drama_run_notification(db: Session, task: Any, execution: Any) -> None
             "file_count": saved_cnt,
             "status": ex_status,
             "reason": section,
-            "account": str(getattr(task, "account_name", "") or ""),
-            "storage_label": str(getattr(task, "account_name", "") or "云盘"),
+            "account": account_name,
+            "storage_label": account_name or "云盘",
             "save_path": sp_raw,
             "file_list_preview": preview_lines,
         },
@@ -658,41 +675,38 @@ def _post_process_stream_drama(
                 log=log,
                 sync_task_uids=sync_task_uids or None,
             )
-        elif sync_task_uids:
+            return
+        if sync_task_uids:
             trigger_sync_tasks_by_sync_uids(list(sync_task_uids), source=source_tag)
-    else:
-        # v2.66.0: 追剧直存媒体库（非活跃监控源目录）且有新增文件时，统一经 StorageMutationEvent 局部刷库
-        saved_cnt = _resolve_execution_saved_count(execution)
-        sp_raw = str(getattr(wtask, "savepath", "") or "").strip()
-        if saved_cnt > 0 and sp_raw:
-            try:
-                from app.services.dl302_strm import is_staging_path
-                from app.services.ingest_ownership import resolve_ingest_ownership
-                from app.services.storage_mutation_bus import emit_simple_mutation
+            return
+    _emit_direct_save(wtask, execution, source_tag=source_tag, session_factory=session_factory)
 
-                with _open_short_session(session_factory=session_factory) as sdb:
-                    own = resolve_ingest_ownership(
-                        sdb,
-                        account_name=getattr(wtask, "account_name", None),
-                        savepath=sp_raw,
-                    )
-                    acc_id = int(resolve_drama_linked_account_id(sdb, task=wtask, execution=execution) or 0)
-                    if not own.handoff_media_refresh and not is_staging_path(sp_raw):
-                        src_name = "drama:run_all" if source_tag == "drama:run_all" else "drama:direct_save"
-                        emit_simple_mutation(
-                            source=src_name,
-                            ops=["create"],
-                            paths=[sp_raw],
-                            account_id=acc_id,
-                            account_name=str(getattr(wtask, "account_name", "") or ""),
-                            write_through_done=False,
-                            flush_cache_first=False,
-                            rebuild_strm=True,
-                            refresh_media=True,
-                            db=sdb,
-                        )
-            except Exception as sync_exc:
-                logger.debug("drama direct save mutation bus skipped: %s", sync_exc)
+
+def _emit_direct_save(task, execution, *, source_tag="drama:direct_save", bind=None, session_factory=None) -> None:
+    if _resolve_execution_saved_count(execution) <= 0:
+        return
+    try:
+        from app.services.dl302_strm import is_staging_path
+        from app.services.drive_account_lsdir_scan import _build_target_paths
+        from app.services.storage_mutation_bus import emit_simple_mutation
+
+        _, account_id, savepath, changed_relative_dirs = _extract_linked_context(
+            task, execution, bind=bind, session_factory=session_factory,
+        )
+        if not savepath or is_staging_path(savepath):
+            return
+        account_name, _ = execution_destination(task, execution)
+        with _open_short_session(bind=bind, session_factory=session_factory) as db:
+            if execution_handoff(db, task, execution, "media_refresh"):
+                return
+            paths = _build_target_paths(savepath, changed_relative_dirs, recursive_savepath=False)
+            emit_simple_mutation(
+                source="drama:run_all" if source_tag == "drama:run_all" else "drama:direct_save",
+                ops=["create"], paths=[path for path, _ in paths], account_id=account_id or 0,
+                account_name=account_name, write_through_done=False, db=db,
+            )
+    except Exception as exc:
+        logger.warning("drama direct save mutation bus skipped: %s", exc)
 
 
 def stream_run_task(
@@ -805,6 +819,7 @@ def _materialize_payload_task(
     existing_task_id = 0
     existing_shareurl_list_json: str | None = None
     existing_task_type: str | None = None
+    row = None
     if str(payload.task_uid or "").strip():
         with _open_short_session(session_factory=session_factory) as wdb:
             row = wdb.execute(select(Task).where(Task.task_uid == task_uid)).scalars().first()
@@ -839,13 +854,30 @@ def _materialize_payload_task(
         extra_json=json.dumps(payload.extra or {}, ensure_ascii=False),
     )
     payload_shareurls = [str(x or "").strip() for x in (getattr(payload, "shareurls", None) or []) if str(x or "").strip()]
-    if payload_shareurls:
+    if drama_runner(payload.extra or {}).selected:
+        if not wtask.shareurl and payload_shareurls:
+            wtask.shareurl = payload_shareurls[0]
+        wtask.shareurl_list_json = json.dumps([_new_share_link(wtask.shareurl)] if wtask.shareurl else [])
+    elif payload_shareurls:
         if not str(wtask.shareurl or "").strip():
             wtask.shareurl = payload_shareurls[0]
         wtask.shareurl_list_json = json.dumps([_new_share_link(u) for u in payload_shareurls], ensure_ascii=False)
     elif existing_shareurl_list_json:
         wtask.shareurl_list_json = existing_shareurl_list_json
     wtask.id = existing_task_id
+    if row is not None and wtask.task_type == "drama" and wtask.shareurl == row.shareurl:
+        # “运行一次”仅临时覆盖日程。保留已保存任务的封禁状态、集组和并发核验依据。
+        if not drama_runner(payload.extra or {}).selected:
+            wtask.shareurl_ban = row.shareurl_ban
+        wtask.episode_order_mode, wtask.tmdb_episode_group_id = row.episode_order_mode, row.tmdb_episode_group_id
+        wtask.created_at, wtask.updated_at = row.created_at, row.updated_at
+        if wtask.account_name == row.account_name and wtask.savepath == row.savepath:
+            wtask.transferred_history_json = row.transferred_history_json
+    if wtask.account_name and wtask.shareurl:
+        from app.services.tasks import _check_share_account
+
+        with _open_short_session(session_factory=session_factory) as db:
+            _check_share_account(db, wtask.account_name, wtask.shareurl)
     return wtask, existing_task_id
 
 
@@ -892,7 +924,7 @@ def stream_run_task_by_payload(
                 log=log,
                 keep_runtime_tree=keep_tree,
                 persist_execution=bool(existing_task_id > 0),
-                repair_banned_after=bool(existing_task_id > 0),
+                repair_banned_after=bool(existing_task_id > 0 and not drama_runner(payload.extra or {}).selected),
                 audit_enabled=is_run_once,
                 audit_actor=audit.user_actor(actor_user_id, actor_username),
                 audit_source=audit.SOURCE_MANUAL,

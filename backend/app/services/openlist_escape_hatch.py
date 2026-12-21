@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.db.session import session_scope
 from app.extensions.plugins.openlist import OpenListEdgeReadonlyDriver
+from app.services import pro_engine_bridge as _pro
 from app.services.openlist_settings import (
     get_openlist_fallback_mappings,
     get_openlist_setting_readonly,
@@ -148,7 +149,9 @@ def resolve_openlist_readonly_download_spec(
     mappings: dict[str, str] | None = None,
     timeout_seconds: float = 10.0,
 ) -> dict[str, Any] | None:
-    """API-7 播放取链只读回退：短只读会话取快照后关闭 DB，再出网返回标准 DownloadSpec，绝不写原生盘缓存或 fid。"""
+    """API-7 播放兜底回退只读取链（Pro 能力）：短只读会话取快照后关闭 DB，再出网返回标准 DownloadSpec，绝不写原生盘缓存或 fid。"""
+    if not _pro.enabled("openlist"):
+        return None
     env_map: dict[str, str] = {}
     if mappings is None:
         env_raw = os.getenv("OPENLIST_PLAYBACK_MAPPINGS", "").strip()

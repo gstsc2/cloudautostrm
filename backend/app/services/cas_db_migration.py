@@ -18,7 +18,7 @@ import sqlite3
 import threading
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import Row, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -108,7 +108,7 @@ def _is_existing_newer(existing_updated_at: Any, incoming_updated_at: Any) -> bo
 # ---------------------------------------------------------------------------
 
 def _apply_hash_fields(row: CasHashCache, data: dict[str, Any], *, fp_stored: str) -> None:
-    row.file_id = str(data.get("file_id") or row.file_id or "")
+    row.file_id = str(data.get("file_id") or "")
     row.file_path = fp_stored
     row.file_size = int(data.get("file_size") or 0)
     for k in ("md5", "sha1", "sha256", "pre_sha1", "pre_md5", "slice_md5", "updated_at"):
@@ -251,7 +251,7 @@ def upsert_cas_task_item_primary(
 # 双读过渡（主库优先 → 未命中只读旧 dl302.db → 命中惰性写回主库）
 # ---------------------------------------------------------------------------
 
-def _hash_row_to_dict(row: CasHashCache) -> dict[str, Any]:
+def _hash_row_to_dict(row: CasHashCache | Row) -> dict[str, Any]:
     return {
         "account_id": int(row.account_id), "file_id": row.file_id, "file_path": row.file_path,
         "file_size": int(row.file_size or 0), "md5": row.md5, "sha1": row.sha1, "sha256": row.sha256,
@@ -281,12 +281,28 @@ def _item_row_to_dict(r: Dl302CasTaskItem) -> dict[str, Any]:
     }
 
 
-def _commit_lazy_hash_writeback(bind: Any, ld: dict[str, Any], *, fallback_aid: int, fallback_fp: str) -> dict[str, Any]:
+def matches_hash_identity(row: Any, file_id: str, file_size: int | None) -> bool:
+    """Check the returned object too, including ORM identity-map and writeback winners."""
+    if row is None or not file_id or not file_id.strip():
+        return False
+    if isinstance(row, dict):
+        fid, size = row.get("file_id"), row.get("file_size", row.get("size"))
+    else:
+        fid, size = row.file_id, row.file_size
+    return fid == file_id and (file_size is None or size == int(file_size))
+
+
+def _commit_lazy_hash_writeback(
+    bind: Any, ld: dict[str, Any], *, fallback_aid: int, fallback_fp: str, file_id: str,
+    file_size: int | None = None,
+) -> dict[str, Any] | None:
+    if not matches_hash_identity(ld, file_id, file_size):
+        return None
     out = {
         "account_id": int(ld.get("account_id") or fallback_aid),
         "file_id": str(ld.get("file_id") or ""),
         "file_path": str(ld.get("file_path") or fallback_fp),
-        "file_size": int(ld.get("size") or ld.get("file_size") or 0),
+        "file_size": int(ld.get("file_size", ld.get("size")) or 0),
         "md5": str(ld.get("md5") or ""),
         "sha1": str(ld.get("sha1") or ""),
         "sha256": str(ld.get("sha256") or ""),
@@ -312,7 +328,8 @@ def _commit_lazy_hash_writeback(bind: Any, ld: dict[str, Any], *, fallback_aid: 
                 updated_at=out["updated_at"],
                 preserve_newer=True,
             )
-            return _hash_row_to_dict(lazy_row)
+            # A newer version at this path can retain its FID but change size.
+            return _hash_row_to_dict(lazy_row) if matches_hash_identity(lazy_row, file_id, out["file_size"]) else None
     except Exception as exc:
         logger.debug("lazy hash writeback skipped: %s", exc)
         return out
@@ -323,22 +340,27 @@ def read_cas_hash_dual(
     *,
     account_id: int,
     file_path: str,
+    file_id: str = "",
     file_size: int | None = None,
     legacy_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """主库优先读 cas_hash_cache；若处于回填过渡窗口未命中则只读回退旧 dl302.db 并经独立短事务惰性写回主库。"""
+    if not file_id or not file_id.strip():
+        return None
     aid = int(account_id or 0)
     fp = str(file_path or "")
     fp_hash = compute_file_path_hash(fp)
-    stmt = select(CasHashCache).where(
+    # Read the unique path's columns directly, bypassing retained ORM instances.
+    # A different FID on that path must still block fallback to an older legacy row.
+    stmt = select(CasHashCache.__table__).where(
         CasHashCache.account_id == aid,
         CasHashCache.file_path_hash == fp_hash,
     )
-    if file_size is not None and int(file_size) > 0:
+    if file_size is not None:
         stmt = stmt.where(CasHashCache.file_size == int(file_size))
-    hit = db.execute(stmt).scalars().first()
+    hit = db.execute(stmt).first()
     if hit is not None:
-        return _hash_row_to_dict(hit)
+        return _hash_row_to_dict(hit) if matches_hash_identity(hit, file_id, file_size) else None
 
     lp = legacy_path or resolve_legacy_dl302_db_path()
     if not is_dual_read_active(db, legacy_path=lp):
@@ -348,22 +370,25 @@ def read_cas_hash_dual(
         try:
             if not _legacy_table_exists(conn, "cas_hash_cache"):
                 return None
-            if file_size is not None and int(file_size) > 0:
+            if file_size is not None:
                 lrow = conn.execute(
-                    "SELECT * FROM cas_hash_cache WHERE account_id = ? AND file_path = ? AND size = ? LIMIT 1",
-                    (aid, fp, int(file_size)),
+                    "SELECT * FROM cas_hash_cache WHERE account_id = ? AND file_path = ? "
+                    "AND file_id = ? COLLATE BINARY AND size = ? LIMIT 1",
+                    (aid, fp, file_id, int(file_size)),
                 ).fetchone()
             else:
                 lrow = conn.execute(
-                    "SELECT * FROM cas_hash_cache WHERE account_id = ? AND file_path = ? ORDER BY id DESC LIMIT 1",
-                    (aid, fp),
+                    "SELECT * FROM cas_hash_cache WHERE account_id = ? AND file_path = ? "
+                    "AND file_id = ? COLLATE BINARY ORDER BY id DESC LIMIT 1",
+                    (aid, fp, file_id),
                 ).fetchone()
             if lrow is None:
                 return None
             ld = dict(lrow)
         finally:
             conn.close()
-        return _commit_lazy_hash_writeback(db.get_bind(), ld, fallback_aid=aid, fallback_fp=fp)
+        return _commit_lazy_hash_writeback(
+            db.get_bind(), ld, fallback_aid=aid, fallback_fp=fp, file_id=file_id, file_size=file_size)
     except Exception as exc:
         logger.debug("read_cas_hash_dual legacy fallback skipped: %s", exc)
         return None
@@ -379,19 +404,21 @@ def read_cas_hash_by_fid_dual(
 ) -> dict[str, Any] | None:
     """按 (account_id, file_id, file_size) 主库优先读，过渡窗口未命中只读回退旧 dl302.db 并惰性写回。"""
     aid = int(account_id or 0)
-    fid = str(file_id or "").strip()
+    fid = str(file_id or "")
     fsize = int(file_size or 0)
-    if not fid or fsize <= 0:
+    if not fid.strip() or fsize <= 0:
         return None
     hit = db.execute(
         select(CasHashCache).where(
             CasHashCache.account_id == aid,
             CasHashCache.file_id == fid,
+            # Keep the indexed predicate, but disambiguate MySQL's collation before LIMIT.
+            func.hex(CasHashCache.file_id) == func.hex(fid),
             CasHashCache.file_size == fsize,
         ).order_by(CasHashCache.id.desc()).limit(1)
     ).scalars().first()
     if hit is not None:
-        return _hash_row_to_dict(hit)
+        return _hash_row_to_dict(hit) if matches_hash_identity(hit, fid, fsize) else None
 
     lp = legacy_path or resolve_legacy_dl302_db_path()
     if not is_dual_read_active(db, legacy_path=lp):
@@ -402,7 +429,8 @@ def read_cas_hash_by_fid_dual(
             if not _legacy_table_exists(conn, "cas_hash_cache"):
                 return None
             lrow = conn.execute(
-                "SELECT * FROM cas_hash_cache WHERE account_id = ? AND file_id = ? AND size = ? ORDER BY id DESC LIMIT 1",
+                "SELECT * FROM cas_hash_cache WHERE account_id = ? AND file_id = ? COLLATE BINARY "
+                "AND size = ? ORDER BY id DESC LIMIT 1",
                 (aid, fid, fsize),
             ).fetchone()
             if lrow is None:
@@ -410,7 +438,8 @@ def read_cas_hash_by_fid_dual(
             ld = dict(lrow)
         finally:
             conn.close()
-        return _commit_lazy_hash_writeback(db.get_bind(), ld, fallback_aid=aid, fallback_fp=str(ld.get("file_path") or ""))
+        return _commit_lazy_hash_writeback(
+            db.get_bind(), ld, fallback_aid=aid, fallback_fp=str(ld.get("file_path") or ""), file_id=fid, file_size=fsize)
     except Exception as exc:
         logger.debug("read_cas_hash_by_fid_dual legacy fallback skipped: %s", exc)
         return None
@@ -420,21 +449,24 @@ def read_cas_hashes_cross_account_dual(
     db: Session,
     *,
     file_path: str,
+    file_id: str = "",
     file_size: int | None = None,
     limit: int = 10,
     legacy_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """跨账号按 (file_path_hash, [file_size]) 主库优先读，过渡窗口未命中时只读回退旧 dl302.db。"""
+    """跨账号按 (file_id, file_path_hash, [file_size]) 主库优先读，过渡窗口未命中时只读回退旧 dl302.db。"""
     fp = str(file_path or "").strip()
-    if not fp:
+    if not fp or not file_id or not file_id.strip():
         return []
     fp_hash = compute_file_path_hash(fp)
-    stmt = select(CasHashCache).where(CasHashCache.file_path_hash == fp_hash)
-    if file_size is not None and int(file_size) > 0:
+    stmt = select(CasHashCache).where(
+        CasHashCache.file_path_hash == fp_hash, CasHashCache.file_id == file_id,
+        func.hex(CasHashCache.file_id) == func.hex(file_id))
+    if file_size is not None:
         stmt = stmt.where(CasHashCache.file_size == int(file_size))
     rows = db.execute(stmt.order_by(CasHashCache.id.desc()).limit(max(1, int(limit or 10)))).scalars().all()
     if rows:
-        return [_hash_row_to_dict(r) for r in rows]
+        return [_hash_row_to_dict(r) for r in rows if matches_hash_identity(r, file_id, file_size)]
 
     lp = legacy_path or resolve_legacy_dl302_db_path()
     if not is_dual_read_active(db, legacy_path=lp):
@@ -444,20 +476,28 @@ def read_cas_hashes_cross_account_dual(
         try:
             if not _legacy_table_exists(conn, "cas_hash_cache"):
                 return []
-            if file_size is not None and int(file_size) > 0:
+            if file_size is not None:
                 lrows = conn.execute(
-                    "SELECT * FROM cas_hash_cache WHERE file_path = ? AND size = ? ORDER BY id DESC LIMIT ?",
-                    (fp, int(file_size), max(1, int(limit or 10))),
+                    "SELECT * FROM cas_hash_cache WHERE file_path = ? AND file_id = ? COLLATE BINARY "
+                    "AND size = ? ORDER BY id DESC LIMIT ?",
+                    (fp, file_id, int(file_size), max(1, int(limit or 10))),
                 ).fetchall()
             else:
                 lrows = conn.execute(
-                    "SELECT * FROM cas_hash_cache WHERE file_path = ? ORDER BY id DESC LIMIT ?",
-                    (fp, max(1, int(limit or 10))),
+                    "SELECT * FROM cas_hash_cache WHERE file_path = ? AND file_id = ? COLLATE BINARY ORDER BY id DESC LIMIT ?",
+                    (fp, file_id, max(1, int(limit or 10))),
                 ).fetchall()
             lds = [dict(r) for r in lrows]
         finally:
             conn.close()
-        return [_commit_lazy_hash_writeback(db.get_bind(), ld, fallback_aid=int(ld.get("account_id") or 0), fallback_fp=fp) for ld in lds]
+        results = []
+        for ld in lds:
+            row = _commit_lazy_hash_writeback(
+                db.get_bind(), ld, fallback_aid=int(ld.get("account_id") or 0), fallback_fp=fp,
+                file_id=file_id, file_size=file_size)
+            if row is not None:
+                results.append(row)
+        return results
     except Exception as exc:
         logger.debug("read_cas_hashes_cross_account_dual legacy fallback skipped: %s", exc)
         return []
@@ -766,10 +806,10 @@ def restore_or_cleanup_legacy_dl302_db(
             logger.debug("check restored primary dl302 migration state skipped: %s", exc)
 
     if has_dl302_snapshot and dl302_bytes and not primary_done:
-        lp.parent.mkdir(parents=True, exist_ok=True)
+        lp.parent.mkdir(parents=True, exist_ok=True)  # media-fs-perm: allowed-private-data
         with tempfile.TemporaryDirectory() as tmpdir:
             src_p = Path(tmpdir) / "dl302_restore.sqlite3"
-            src_p.write_bytes(dl302_bytes)
+            src_p.write_bytes(dl302_bytes)  # media-fs-perm: allowed-private-data
             src_c, dst_c = sqlite3.connect(str(src_p)), sqlite3.connect(str(lp))
             try:
                 src_c.backup(dst_c)

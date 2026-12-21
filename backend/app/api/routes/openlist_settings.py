@@ -25,7 +25,7 @@ from app.schemas.openlist_settings import (
     OpenListMountListIn,
     OpenListMountListOut,
 )
-from app.services import audit
+from app.services import audit, pro_engine_bridge as _pro
 from app.services.openlist_drive_plugin import get_openlist_drive_plugin_status, list_openlist_mounts
 from app.services.openlist_client_factory import get_openlist_client
 from app.services.openlist_settings import (
@@ -51,6 +51,7 @@ def get_openlist_config(db: Session = Depends(get_db)) -> OpenListConfigOut:
             url=None,
             has_token=False,
             fallback_mappings=get_openlist_fallback_mappings(db),
+            fallback_pro_licensed=bool(_pro.enabled("openlist")),
         )
     data = load_openlist_config(item, db=db)
     return OpenListConfigOut(**data)
@@ -181,7 +182,7 @@ def post_openlist_browse(payload: PathBrowseIn) -> PathBrowseOut:
     dependencies=[Depends(require_permissions_scoped(TASK_WRITE))],
 )
 async def post_openlist_test_escape_hatch(payload: OpenListEscapeHatchTestIn) -> OpenListEscapeHatchTestOut:
-    """v3.3.0 WP-8: 测试 OpenList 逃生舱连通性与全部映射可读性（强制 TASK_WRITE，零 Depends(get_db) 跨外网 I/O）。"""
+    """v3.3.0 WP-8: 测试 OpenList 连通性与播放兜底回退映射可读性（强制 TASK_WRITE，零 Depends(get_db) 跨外网 I/O）。"""
     result = await asyncio.to_thread(
         test_openlist_escape_hatch_scoped,
         url=payload.url,

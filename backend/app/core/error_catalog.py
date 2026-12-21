@@ -39,6 +39,58 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
         retryable=True,
         doc="ops/db-busy",
     ),
+    "ROUTING_REVISION_CONFLICT": _entry(
+        "分流与防风控配置已被其他窗口修改，请刷新后重试",
+        "点击刷新获取最新配置版本后再保存，避免覆盖并发修改。",
+        retryable=True,
+    ),
+    "ROUTING_ACCOUNT_ROLE_INVALID": _entry(
+        "网盘账号角色配置不合法",
+        "播放子号必须绑定同网盘有效主号或独立号，且不能绑定自身或形成循环绑定。",
+    ),
+    "ROUTING_MASTER_NO_FALLBACK": _entry(
+        "主号缺少可用的播放子号或跨盘容灾盘，已拦截开启纯存储禁播",
+        "请先为该主号绑定至少 1 个启用播放子号，或接入其他网盘用于跨盘容灾后再开启纯存储禁播，防止全库 503 断播。",
+    ),
+    "ROUTING_PARAM_INVALID": _entry(
+        "分流或防风控参数不合法",
+        "请检查策略选项、限流阈值或 CIDR 网段格式后重试。",
+    ),
+    "LICENSE_PRO_REQUIRED": _entry("此功能属于 Pro 进阶能力", "请前往设置中的授权与版本页面激活。"),
+    "ORPHAN_TASK_ROW": _entry(
+        "追剧任务分集记录状态不一致",
+        "检测到孤立追剧任务行，系统已自动拦截保护，不影响网盘文件；请在「追剧任务」中核对分集记录或重新编辑保存该任务。",
+    ),
+    "SEAT_LIMIT_REACHED": _entry("设备席位已满", "请选择要解绑的旧设备，再激活本机。"),
+    "SWAP_CONFLICT": _entry("换机席位状态已变化", "该席位已被其他设备变更，请刷新已绑设备列表后重试。", retryable=True),
+    "LICENSE_KEY_INVALID": _entry(
+        "授权码格式不正确",
+        "请核对 20 位授权码（形如 CAS-PRO-XXXXX-XXXXX-XXXXX-XXXXX），注意无易混淆字母 I/L/O。",
+    ),
+    "LICENSE_ACTIVATE_FAILED": _entry(
+        "授权激活失败",
+        "请检查网络连接、授权码有效性或已绑定席位数量（单授权限绑 1 台自用设备，可先解绑旧设备）。",
+        retryable=True,
+    ),
+    "LICENSE_SERVER_UNCONFIGURED": _entry(
+        "尚未配置授权服务地址",
+        "请联系服务提供方确认授权服务地址，或离线导入签名证书文件。",
+    ),
+    "RULES_BUNDLE_INVALID": _entry("签名规则包校验未通过，已保持内置规则运行", "规则包签名无效或内容损坏，系统已自动回落内置词典，不影响正常使用。"),
+    "RULES_APPROVAL_REQUIRED": _entry("规则包尚未完成审批", "规则包必须先经管理员审批确认摘要后才允许签发。"),
+    "RULES_CONTENT_TAMPERED": _entry("规则包内容与审批摘要不一致，已拒绝签发", "检测到规则内容在审批后发生改动，请重新发起审批。"),
+    "RULES_ROLLBACK_REJECTED": _entry("已拦截旧版本规则包回放", "目标规则包版本低于本机已接受的最高版本，已保留当前健康规则。"),
+    "RULES_BAD_BUNDLE_QUARANTINED": _entry("已拦截曾触发异常的历史坏规则包", "该版本规则包已被本机隔离，不会再次自动拉起。"),
+    "RULES_PERMISSION_DENIED": _entry("规则越权修改受保护系统策略，已拒绝加载", "规则包与人工规则仅允许调整识别、分类与建议，禁止触碰凭据、网络出口、授权、删源或自动入库开关。"),
+    "RULES_SANDBOX_TIMEOUT": _entry("规则试跑超时并已中止，已拒绝加载", "检测到规则存在高耗时或正则回溯风险，隔离进程已终止并保留当前规则。"),
+    "RULES_HEALTH_CHECK_FAILED": _entry("新规则健康检查未通过，已自动回退上一健康版本", "规则切换后健康观测失败，系统已回退至上一健康规则并隔离该坏包。"),
+    "RULES_GENERATION_MISMATCH": _entry("规则包已热更新，旧预览计划已失效", "请基于最新生效规则重新预览确认后再提交执行。"),
+    "PT_QB_PLUGIN_DISABLED": _entry("PT 下载与保种未启用", "请先在插件扩展中开启此模块。"),
+    "PT_QB_CROSS_ORIGIN_SECRET_REQUIRED": _entry("地址变更需要新的凭据", "请重新填写密码或站点密钥。"),
+    "PT_QB_SSRF_BLOCKED": _entry("目标地址受保护", "请检查地址、端口及站点的局域网设置。"),
+    "PT_QB_DISK_SPACE_LOW": _entry("下载磁盘空间不足", "请清理磁盘或调整空间阈值。"),
+    "PT_QB_CROSS_DEVICE_HARDLINK": _entry("无法跨卷硬链接", "请检查媒体库和下载目录的挂载。"),
+    "PT_QB_UPSTREAM_ERROR": _entry("站点或下载器响应异常", "请检查服务连接和返回格式。", retryable=True),
     "OPENLIST_DRIVE_PLUGIN_DISABLED": _entry(
         "OpenList 边缘网盘驱动未启用",
         "需在部署环境变量开启 ENABLE_OPENLIST_DRIVE_PLUGIN=1，并在「插件扩展 → 官方内建扩展模块」打开 OpenList 边缘网盘驱动卡片。",
@@ -357,6 +409,11 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
         "为防止并发改名或移动互相踩踏，系统已自动隔离冲突写操作，请稍候重试；可在「运维与日志 → 探针与诊断 → 诊断模式与写锁」查看当前实时占锁任务与目录。",
         retryable=True,
     ),
+    "EXTERNAL_WRITES_FROZEN": _entry(
+        "系统当前处于备份恢复只读保护状态，暂不允许执行外部写入",
+        "整库备份恢复切换尚未完成双面就绪校验，或已进入人工介入保护态，已自动暂停网盘与本地媒体写入；请等待服务恢复就绪或在备份与安全状态中确认后再试。",
+        retryable=True,
+    ),
     "DIAGNOSTIC_BUNDLE_BUSY": _entry(
         "正在打包另一份诊断包，请稍后重试",
         "同一时刻仅允许执行一次诊断包流式压缩，避免并发重复打包占用过高磁盘或 CPU，等待前一次完成后再下载即可。",
@@ -487,6 +544,11 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
         "为防止配置读取失败导致鉴权绕过，本次请求已按安全失败策略拒绝，请稍后重试。",
         retryable=True,
     ),
+    "CORE_EXTERNAL_PROXY_REQUIRED": _entry(
+        "播放路径需要转发至外置核心",
+        "请在反向代理中将播放与 WebDAV 路径转发至 CORE_BASE_URL。",
+        retryable=False,
+    ),
     "CORE_ENGINE_UNAVAILABLE": _entry(
         "未检测到 cloudautostrm-core 播放与 CAS 核心边车服务",
         "请使用包含完整核心引擎的官方镜像，或接入符合 CORE_PROTOCOL 契约的边车服务并配置 CORE_BASE_URL。",
@@ -511,6 +573,11 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
         "检测到旧版 CASX 哈希侧车（尚未转换为多源播放清单）",
         "该 .cas 仅包含 sha256/size 哈希信息且缺少 sources 播放源，请先在「CAS 管理」执行旧版 CASX 迁移转换。",
         retryable=False,
+    ),
+    "MEDIAINFO_SYNC_ALREADY_RUNNING": _entry(
+        "MediaInfo 同步任务正在运行",
+        "请使用返回的 job_id 查看当前任务进度，待任务结束后再提交。",
+        retryable=True,
     ),
     "LIBRARY_HEALTH_ROOT_NOT_FOUND": _entry(
         "指定的媒体库健康扫描目录不存在或无缓存记录",
@@ -651,6 +718,7 @@ _KNOWN_CODES: tuple[str, ...] = (
     "MEDIA_TARGET_URL_INVALID",
     "MONITOR_ADAPTER_ERROR",
     "MONITOR_DIR_NOT_FOUND",
+    "MONITOR_ITEM_ALREADY_APPLIED",
     "MONITOR_OVERRIDE_NOT_FOUND",
     "MONITOR_PLAN_ITEM_NOT_FOUND",
     "MONITOR_REDUNDANT_PATH_INVALID",
@@ -914,6 +982,8 @@ _V219_EXTRA_CATALOG: dict[str, dict[str, Any]] = {
         retryable=False,
     ),
     "DL2_DRIVE_UNSUPPORTED": _entry("自研 302 暂不支持该网盘驱动（当前支持 189 / 115 / 139 / 123 / aliyun）", "请继续使用现有 /dl/ 通道或切换支持的网盘。", retryable=False),
+    "NOT_FOUND": _entry("未找到记录", "请刷新列表后重试。", retryable=False),
+    "DL2_ADMISSION_DENIED": _entry("播放请求受到账号保护限制", "请检查工作台的账号冷却与副本状态。", retryable=True),
     "DL2_NO_ACCOUNT": _entry("旁路 302 无可用的已启用网盘账号", "请前往「设置 → 网盘账号」检查对应网盘账号是否已启用。", retryable=False),
     "DL2_UPSTREAM_FAILED": _entry("旁路 302 上游换链失败或超时", "请稍后重试或检查网盘账号登录态是否有效。", retryable=True),
     "DL2_UPSTREAM_TIMEOUT": _entry("旁路 302 同路径并发解析等待超时", "上游换链耗时较长，请稍后重试。", retryable=True),
@@ -1174,6 +1244,18 @@ _V219_EXTRA_CATALOG: dict[str, dict[str, Any]] = {
         "请先在「账号群组监控」页完成手机号验证码登录。",
         retryable=False,
     ),
+    "NOTIFY_EVENT_CATEGORY_INVALID": _entry(
+        "通知渠道的事件类别无效", "请从支持的通知类别中选择，或清空列表以暂停接收自动通知。", retryable=False,
+    ),
+    "TG_USER_RESOLVE_CHAT_INVALID": _entry(
+        "Telegram 群组或频道无效", "请输入群组或频道链接、邀请链接、用户名或群组 ID。", retryable=False,
+    ),
+    "TG_USER_RESOLVE_CHAT_NEED_JOIN": _entry(
+        "需要先加入该群组或频道", "请先用已登录的账号加入，或开启自动加入。", retryable=False,
+    ),
+    "TG_USER_RESOLVE_CHAT_FAILED": _entry(
+        "解析 Telegram 群组或频道失败", "请检查链接、账号权限和网络连接，稍后重试。", retryable=True,
+    ),
     "TG_USER_DIALOGS_FAILED": _entry(
         "拉取 Telegram 群组/频道列表失败",
         "请检查代理连通性或确认会话是否仍有效。",
@@ -1187,6 +1269,11 @@ _V219_EXTRA_CATALOG: dict[str, dict[str, Any]] = {
     "CAS_AUTO_CONFIG_INVALID": _entry(
         "CAS 自动化配置参数无效",
         "请核对时间窗口格式（HH:MM）、防抖秒数与单轮预算上限后重试。",
+        retryable=False,
+    ),
+    "WEBDAV_PROXY_FORBIDDEN": _entry(
+        "此 WebDAV 账号禁止中转播放",
+        "请选择可直接播放的文件，或联系管理员开启中转权限。",
         retryable=False,
     ),
     "WEBDAV_CONFIG_INVALID": _entry(
@@ -1332,6 +1419,31 @@ _V219_EXTRA_CATALOG: dict[str, dict[str, Any]] = {
     "BLURAY_MIGRATE_JOB_BUSY": _entry(
         "已有蓝光原盘归集任务正在运行",
         "请等待当前任务完成或点击「安全暂停」后再发起新任务。",
+        retryable=True,
+    ),
+    "ACCOUNT_CONFIG_UNREADABLE": _entry(
+        "账号配置无法解密或格式损坏，已拒绝覆写",
+        "为防止丢失原账号凭据与目录配置，请先在「凭据安全」核查主密钥或重新编辑该账号凭据后再调整分流参数。",
+        retryable=False,
+    ),
+    "COORD_BROKER_TARGET_NOT_FOUND": _entry(
+        "指定的媒体服目标不存在或不可访问",
+        "请确认目标 ID 有效后重试。",
+        retryable=False,
+    ),
+    "COORD_BROKER_INVALID_PATH": _entry(
+        "坐标路径格式非法或超出安全边界",
+        "请传入合法的相对路径或受管目录路径，勿包含穿越段。",
+        retryable=False,
+    ),
+    "DRIVE_PROTOCOL_OVERRIDE_INVALID": _entry(
+        "网盘协议参数覆写校验未通过",
+        "仅允许覆写白名单内非敏感字段，且自定义域名须命中官方域名后缀白名单并使用 HTTPS。",
+        retryable=False,
+    ),
+    "DRIVE_PROTOCOL_OVERRIDE_CONFLICT": _entry(
+        "网盘协议参数覆写版本冲突",
+        "配置已被其他操作更新，请刷新获取最新 revision 后重试。",
         retryable=True,
     ),
 }

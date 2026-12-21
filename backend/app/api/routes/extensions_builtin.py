@@ -57,6 +57,16 @@ def patch_builtin_extension_module(
         write_perms = spec["write_permissions"]
         if not any(p in current.permissions for p in write_perms):
             raise forbidden("AUTH_FORBIDDEN", "权限不足", detail="|".join(write_perms))
+    if spec and spec.get("pro_required") and payload.enabled:
+        from app.services import pro_engine_bridge
+
+        if module_key == "openlist_drive":
+            from app.services.openlist_drive_plugin import OPENLIST_PRO_MESSAGE
+
+            if not pro_engine_bridge.enabled("openlist"):
+                raise forbidden("LICENSE_PRO_REQUIRED", OPENLIST_PRO_MESSAGE)
+        else:
+            pro_engine_bridge.require_pro(f"{spec['name']}属于 Pro 进阶能力，请在『设置 → 授权与版本』激活授权后使用")
     result = builtin_extensions.set_builtin_extension_enabled(
         db,
         module_key=module_key,
@@ -79,6 +89,10 @@ def patch_builtin_extension_module(
             task_scheduler_manager,
             library_health_enabled=bool(payload.enabled),
         )
+    elif module_key == "pt_qb":
+        builtin_extensions.sync_pt_qb_schedules(task_scheduler_manager)
+    elif module_key == "music_strm":
+        builtin_extensions.sync_music_strm_schedules(task_scheduler_manager)
     elif module_key == "openlist_drive":
         from app.services.openlist_drive_plugin import notify_openlist_plugin_state_changed
 

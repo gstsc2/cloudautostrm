@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+import time
 
 logger = logging.getLogger(__name__)
 from sqlalchemy import func, select
@@ -18,7 +18,6 @@ from app.core.errors import ApiError, bad_request, not_found
 from app.extensions.adapters.adapter_factory import AdapterFactory
 from app.extensions.adapters.aliyun_adapter import AliyunAdapter
 from app.extensions.adapters.drive_auth import DriveAuthRequired
-from app.extensions.runtime.account_manager import DatabaseAccountManager
 from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.models.drive_account import DriveAccount
 from app.models.notification_setting import NotificationSetting
@@ -59,8 +58,11 @@ from app.services.notifications.settings import (
     get_runtime_notification_config,
     update_notification_setting,
 )
+from app.services.offline_downloads import resolve_default_offline_savepath, resolve_offline_account
 from app.services.openlist_client_factory import get_openlist_client
+from app.services.resource_share_identity import normalize_share_identity, sanitize_share_url
 from app.services.share_preview_batch import preview_share_batch
+from app.services.share_preview_outcome import is_preview_usable_for_binding, preview_link_status
 from app.services.openlist_settings import get_or_create_openlist_setting, load_openlist_config, update_openlist_setting
 from app.services.resource_search import fetch_task_suggestions, list_sources, update_source
 from app.schemas.task_browse import DriveBrowseIn, SharePreviewBatchIn, SharePreviewIn
@@ -135,47 +137,27 @@ def _loads_json_detail(value: str | None) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
+def _pick_ingest_account(db: Session, drive_type: str | None = None) -> DriveAccount | None:
+    from app.services.drive_account_roles import get_account_role, is_non_ingest_role
+
+    stmt = select(DriveAccount).where(DriveAccount.enabled.is_(True))
+    if drive_type:
+        stmt = stmt.where(DriveAccount.drive_type == drive_type)
+    stmt = stmt.order_by(DriveAccount.priority.asc(), DriveAccount.is_default.desc(), DriveAccount.id.asc())
+    writable = [a for a in db.execute(stmt).scalars().all() if not is_non_ingest_role(get_account_role(a))]
+    if not writable:
+        return None
+    active = next((a for a in writable if str(a.runtime_status or "").strip().lower() == "active"), None)
+    return active if active is not None else writable[0]
+
+
 def _pick_default_account_name(db: Session, drive_type: str) -> str | None:
-    active = (
-        db.execute(
-            select(DriveAccount)
-            .where(DriveAccount.enabled.is_(True), DriveAccount.drive_type == drive_type, DriveAccount.runtime_status == "active")
-            .order_by(DriveAccount.is_default.desc(), DriveAccount.id.asc())
-        )
-        .scalars()
-        .first()
-    )
-    if active is not None:
-        return str(active.name)
-    fallback = (
-        db.execute(
-            select(DriveAccount)
-            .where(DriveAccount.enabled.is_(True), DriveAccount.drive_type == drive_type)
-            .order_by(DriveAccount.is_default.desc(), DriveAccount.id.asc())
-        )
-        .scalars()
-        .first()
-    )
-    return None if fallback is None else str(fallback.name)
+    acc = _pick_ingest_account(db, drive_type=drive_type)
+    return None if acc is None else str(acc.name)
 
 
 def _pick_any_default_account(db: Session) -> DriveAccount | None:
-    active = (
-        db.execute(
-            select(DriveAccount)
-            .where(DriveAccount.enabled.is_(True), DriveAccount.runtime_status == "active")
-            .order_by(DriveAccount.is_default.desc(), DriveAccount.id.asc())
-        )
-        .scalars()
-        .first()
-    )
-    if active is not None:
-        return active
-    return (
-        db.execute(select(DriveAccount).where(DriveAccount.enabled.is_(True)).order_by(DriveAccount.is_default.desc(), DriveAccount.id.asc()))
-        .scalars()
-        .first()
-    )
+    return _pick_ingest_account(db)
 
 
 def _get_active_account(db: Session, account_name: str) -> DriveAccount | None:
@@ -292,56 +274,21 @@ def _first_http_url(text: str) -> str | None:
     return str(match.group(0) or "").strip() or None
 
 
-def _all_http_urls(text: str) -> list[str]:
+def _all_resource_urls(text: str) -> list[str]:
     normalized = str(text or "").strip().replace("？", "?").replace("＆", "&")
-    urls = [str(x or "").strip() for x in re.findall(r"https?://[^\s]+", normalized)]
+    urls = re.findall(r"(?:https?://|magnet:\?)[^\s]+", normalized, re.IGNORECASE)
     return list(dict.fromkeys([x for x in urls if x]))
 
 
 def _extract_share_fid(shareurl: str) -> str | None:
-    url = str(shareurl or "").strip()
-    if not url:
-        return None
-    match_query = re.search(r"(?:\?|&)fid=([^&#]+)", url)
-    if match_query:
-        fid = str(match_query.group(1) or "").strip()
-        if fid and fid not in ("0", "root"):
-            return fid
-    match_hash = re.search(r"#/list/share/([a-zA-Z0-9]{6,64})", url)
-    if match_hash:
-        return str(match_hash.group(1) or "").strip() or None
-    match_tail = re.search(r"/([a-fA-F0-9]{32})-?[^/]*$", url)
-    if match_tail:
-        return str(match_tail.group(1) or "").strip() or None
-    return None
+    identity = normalize_share_identity(shareurl)
+    return (identity[2] or None) if identity else None
 
 
 def _rewrite_shareurl_with_fid(shareurl: str, fid: str | None) -> str:
-    raw = str(shareurl or "").strip()
-    target_fid = str(fid or "").strip()
-    if not raw:
-        return raw
-    if any(h in raw.lower() for h in ("yun.139.com", "caiyun.139.com", "mcloud.139.com")) or ("cloud.189.cn" in raw.lower() and ("#/t/" in raw or "#/s/" in raw)):
-        parsed = urlsplit(raw)
-        if parsed.fragment:
-            frag_path, frag_query = (parsed.fragment.split("?", 1) + [""])[:2]
-            frag_pairs = [(k, v) for k, v in parse_qsl(frag_query, keep_blank_values=True) if str(k).lower() != "fid"]
-            if target_fid and target_fid not in ("0", "root"):
-                frag_pairs.append(("fid", target_fid))
-            rebuilt_fragment = frag_path if not frag_pairs else f"{frag_path}?{urlencode(frag_pairs)}"
-            return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, rebuilt_fragment)).strip()
-        query_pairs = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if str(k).lower() != "fid"]
-        if target_fid and target_fid not in ("0", "root"):
-            query_pairs.append(("fid", target_fid))
-        return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query_pairs), parsed.fragment)).strip()
-    if not target_fid or target_fid == "0":
-        match = re.search(r".*s/[a-zA-Z0-9\-_]+(\?[^#]*)?", raw)
-        return str(match.group(0) if match else raw.split("#")[0]).strip()
-    if target_fid in raw:
-        match = re.search(rf".*/{re.escape(target_fid)}[^/]*", raw)
-        if match:
-            return str(match.group(0) or "").strip() or raw
-    return f"{raw.split('#')[0]}#/list/share/{target_fid}"
+    from app.services.telegram_bot.handlers_helpers import task_shareurl
+
+    return task_shareurl(shareurl, fid)
 
 
 def _is_video_filename(name: str) -> bool:
@@ -576,6 +523,7 @@ def _sync_task_to_dict(db: Session, task: SyncTask) -> dict[str, Any]:
 @dataclass
 class TelegramBotActions:
     db: Session
+    initiator_user_id: str | None = None
 
     def build_status_summary(self) -> dict[str, Any]:
         drama = build_drama_overview(self.db, days=30)
@@ -599,16 +547,17 @@ class TelegramBotActions:
 
     def list_tasks(self, *, page: int = 1, page_size: int = 8, task_type: str | None = None) -> dict[str, Any]:
         page = max(1, int(page or 1))
-        items = list_tasks_recent_executions(self.db, limit=3)
-        if task_type:
-            items = [x for x in items if str(getattr(x, "task_type", "") or "") == task_type]
-        total = len(items)
-        start = (page - 1) * page_size
-        sliced = items[start : start + page_size]
-        return {"items": [_task_to_dict(self.db, x) for x in sliced], "total": total, "page": page, "page_size": page_size}
+        page_size = max(1, min(int(page_size), 200))
+        count = select(func.count()).select_from(Task)
+        total = self.db.scalar(count.where(Task.task_type == task_type) if task_type else count)
+        items = list_tasks_recent_executions(self.db, limit=3, page=page, page_size=page_size, task_type=task_type)
+        return {"items": [_task_to_dict(self.db, x) for x in items], "total": total, "page": page, "page_size": page_size}
 
     def get_task_detail(self, task_id: int) -> dict[str, Any]:
-        return _task_to_dict(self.db, get_task(self.db, int(task_id)))
+        rows = list_tasks_recent_executions(self.db, task_id=int(task_id), limit=1)
+        if not rows:
+            raise not_found("TASK_NOT_FOUND", "任务不存在")
+        return _task_to_dict(self.db, rows[0])
 
     def toggle_task(self, task_id: int) -> dict[str, Any]:
         task = get_task(self.db, int(task_id))
@@ -666,49 +615,68 @@ class TelegramBotActions:
         )
         return [_task_execution_summary(x) or {} for x in rows]
 
-    def search_resources(self, keyword: str, *, drive_type: str | None = None) -> dict[str, Any]:
-        items, changed, message = fetch_task_suggestions(self.db, keyword=keyword, deep=0, drive_type=drive_type)
+    def search_resources(
+        self,
+        keyword: str,
+        *,
+        drive_type: str | None = None,
+        tmdb_id: int | None = None,
+        media_type: str | None = None,
+    ) -> dict[str, Any]:
+        from sqlalchemy.orm import sessionmaker
+        from app.core.net_safety import scrub_sensitive_text
+
+        use_db = self.db if self.db.in_transaction() else None
+        sf = None if use_db is not None else sessionmaker(bind=self.db.get_bind(), autoflush=False, autocommit=False)
+        items, changed, message = fetch_task_suggestions(
+            use_db,
+            keyword=keyword,
+            deep=0,
+            drive_type=drive_type,
+            tmdb_id=tmdb_id,
+            media_type=media_type,
+            session_factory=sf,
+        )
         verified_items: list[dict[str, Any]] = [dict(x) for x in items]
-        shareurls = [str(x.get("shareurl") or "").strip() for x in items if str(x.get("shareurl") or "").strip()]
+        shareurls = [
+            str(x.get("shareurl") or "").strip()
+            for x in items
+            if str(x.get("shareurl") or "").strip() and not str(x.get("shareurl") or "").strip().lower().startswith("magnet:?")
+        ][:12]
         if shareurls:
             preview_map: dict[str, Any] = {}
-            batch_size = 50
             preview_failed = False
-            for offset in range(0, len(shareurls), batch_size):
-                chunk = shareurls[offset : offset + batch_size]
-                if not chunk:
-                    continue
-                try:
-                    batch_out, preview_changed = preview_share_batch(self.db, SharePreviewBatchIn(shareurls=chunk, account_name=None))
-                except Exception:
-                    preview_failed = True
-                    continue
+            try:
+                batch_out, preview_changed = preview_share_batch(
+                    self.db, SharePreviewBatchIn(shareurls=shareurls, account_name=None),
+                    per_item_timeout_s=4.0, total_budget_s=6.0,
+                )
                 if preview_changed:
                     changed = True
                 for row in batch_out.items or []:
                     key = str(row.shareurl or "").strip()
                     if key:
                         preview_map[key] = row
+            except Exception:
+                preview_failed = True
+            checked_set = set(shareurls)
             ok_count = 0
             fail_count = 0
             for item in verified_items:
                 shareurl = str(item.get("shareurl") or "").strip()
-                if not shareurl:
+                if not shareurl or shareurl not in checked_set:
                     continue
                 preview_item = preview_map.get(shareurl)
+                status = item["status"] = preview_link_status(preview_item)
+                item["verify"] = None if status == "unknown" else status == "ok"
                 if preview_item is None:
-                    item["verify"] = False
-                    fail_count += 1
                     continue
-                item["verify"] = bool(preview_item.ok)
                 item["pdir_fid"] = str(preview_item.pdir_fid or preview_item.resolved_pdir_fid or "") or None
                 item["resolved_pdir_fid"] = str(preview_item.resolved_pdir_fid or preview_item.pdir_fid or "") or None
-                item["latest_video"] = preview_item.latest_video.model_dump(mode="json") if preview_item.latest_video is not None else None
+                item["latest_video"] = preview_item.latest_video.model_dump(mode="json") if hasattr(preview_item.latest_video, "model_dump") else preview_item.latest_video
                 item["suggested_account_name"] = str(preview_item.suggested_account_name or "") or None
-                if item["verify"]:
-                    ok_count += 1
-                else:
-                    fail_count += 1
+                ok_count += status == "ok"
+                fail_count += status == "invalid"
             max_size = max([int((x.get("latest_video") or {}).get("size") or 0) for x in verified_items] or [0])
             for item in verified_items:
                 size = int((item.get("latest_video") or {}).get("size") or 0)
@@ -719,17 +687,15 @@ class TelegramBotActions:
                     str(x.get("taskname") or ""),
                 )
             )
-            if ok_count or fail_count:
-                extra = f"链接校验: 可用 {ok_count} / 不可用 {fail_count}"
+            if checked_set:
+                extra = f"链接校验: 可用 {ok_count} / 不可用 {fail_count} / 未知 {len(checked_set) - ok_count - fail_count}"
                 message = f"{message}; {extra}" if message else extra
             if preview_failed:
                 extra = "部分链接校验失败，已跳过异常批次"
                 message = f"{message}; {extra}" if message else extra
-        else:
-            verified_items = [dict(x) for x in items]
         if changed:
             self.db.commit()
-        return {"items": verified_items, "message": message}
+        return {"items": verified_items, "message": scrub_sensitive_text(message) if message else None}
 
     def inspect_share_text(self, text: str) -> dict[str, Any] | None:
         raw_text = str(text or "").strip()
@@ -745,9 +711,11 @@ class TelegramBotActions:
         raw_text = str(text or "").strip()
         if not raw_text:
             return []
-        urls = _all_http_urls(raw_text)
         candidates: list[dict[str, Any]] = []
-        for url in urls:
+        for url in _all_resource_urls(raw_text):
+            if url.lower().startswith("magnet:?"):
+                candidates.append({"shareurl": url.rstrip(".,;!?）)】]"), "drive_type": "magnet"})
+                continue
             drive_type = AdapterRegistry.detect_drive_type(url)
             if drive_type is None:
                 continue
@@ -760,22 +728,43 @@ class TelegramBotActions:
         extracted_url = _first_http_url(raw_text) or raw_text
         return [{"shareurl": extracted_url, "drive_type": drive_type}]
 
-    def inspect_share_candidate(self, text: str, shareurl: str) -> dict[str, Any] | None:
+    def inspect_share_candidate(self, text: str, shareurl: str, *, editing: bool = False) -> dict[str, Any] | None:
         raw_text = str(text or "").strip()
         picked_shareurl = str(shareurl or "").strip()
         if not raw_text or not picked_shareurl:
             return None
+        from app.services.telegram_capture import (
+            TG_PREVIEW_SECONDS, infer_title_from_text, preview_telegram_share, with_share_passcode,
+        )
+
+        if picked_shareurl.lower().startswith("magnet:?"):
+            try:
+                account = resolve_offline_account(self.db, None)
+            except ApiError:
+                account = None
+            return {
+                "raw_text": raw_text, "drive_type": "magnet", "parsed": True,
+                "shareurl": picked_shareurl, "resolved_shareurl": picked_shareurl,
+                "preview_ok": True, "preview_message": "",
+                "suggested_taskname": infer_title_from_text(raw_text, picked_shareurl),
+                "suggested_account_name": account.name if account else None,
+                "suggested_savepath": resolve_default_offline_savepath(self.db, account) if account else "/离线下载",
+            }
         drive_type = AdapterRegistry.detect_drive_type(picked_shareurl) or AdapterRegistry.detect_drive_type(raw_text)
         if drive_type is None:
             return None
-        extracted_url = picked_shareurl
+        extracted_url = sanitize_share_url(picked_shareurl)
         adapter = AdapterFactory.create_adapter(str(drive_type), no_login=True, account_name="tg_share_text")
         pwd_id: str | None = None
         passcode = ""
         extracted_pdir_fid: Any = None
         if adapter is not None:
             try:
-                pwd_id, passcode, extracted_pdir_fid, _ = adapter.extract_url(raw_text)
+                # Scope adjacent passcodes to the selected link in multi-link posts.
+                context = raw_text
+                if len(_all_resource_urls(raw_text)) > 1 or picked_shareurl not in raw_text:
+                    context = picked_shareurl + raw_text.partition(picked_shareurl)[2]
+                pwd_id, passcode, extracted_pdir_fid, _ = adapter.extract_url(context)
             except Exception:
                 pwd_id = None
                 passcode = ""
@@ -794,28 +783,28 @@ class TelegramBotActions:
                 "latest_video": None,
             }
 
-        shareurl_value = extracted_url
-        preview_changed = False
-        preview_item = None
+        shareurl_value = with_share_passcode(extracted_url, drive_type, passcode)
+        candidates = [raw_text, extracted_url, shareurl_value]
+        task = self.db.scalar(select(Task).where(Task.shareurl.in_(candidates)).order_by(Task.id.asc()).limit(1))
+        matched = _task_to_dict(self.db, task) if task is not None else None
+        deadline = time.monotonic() + TG_PREVIEW_SECONDS
         try:
-            preview_out, preview_changed = preview_share_batch(self.db, SharePreviewBatchIn(shareurls=[raw_text], account_name=None))
-            preview_item = (preview_out.items or [None])[0]
-        except Exception as exc:
-            preview_item = {"ok": False, "message": str(exc)}
-        if preview_changed:
-            self.db.commit()
-
-        candidate_urls = [raw_text, extracted_url, shareurl_value]
-        candidate_urls = [str(x).strip() for x in candidate_urls if str(x).strip()]
-        candidate_urls = list(dict.fromkeys(candidate_urls))
-        task = None
-        if candidate_urls:
-            task = (
-                self.db.execute(select(Task).where(Task.shareurl.in_(candidate_urls)).order_by(Task.id.asc()))
-                .scalars()
-                .first()
+            preview_item = preview_telegram_share(
+                self.db, shareurl_value, None, identify=not editing and task is None,
+                deadline=deadline, preview=preview_share_batch,
             )
-
+        except Exception:
+            logger.warning("读取分享链接失败", exc_info=True)
+            preview_item = None
+        usable = is_preview_usable_for_binding(preview_item)
+        identity = preview_item if usable and not editing and task is None else None
+        fid = getattr(preview_item, "resolved_pdir_fid", None)
+        if usable and fid is None:
+            fid = getattr(preview_item, "pdir_fid", None)
+        # 旧版只返回已解析的链接范围。显式半扫、失败或空目录都不能改写范围。
+        if not usable and any(hasattr(preview_item, key) for key in ("preview_complete", "preview_state", "video_count", "ok")):
+            fid = None
+        resolved = _rewrite_shareurl_with_fid(shareurl_value, str(fid)) if fid is not None else shareurl_value
         latest_video: dict[str, Any] | None = None
         if preview_item is not None:
             latest_raw = getattr(preview_item, "latest_video", None)
@@ -824,17 +813,28 @@ class TelegramBotActions:
         return {
             "raw_text": raw_text,
             "shareurl": shareurl_value,
-            "resolved_shareurl": _rewrite_shareurl_with_fid(shareurl_value, getattr(preview_item, "resolved_pdir_fid", None) or str(extracted_pdir_fid or "") or None),
+            "resolved_shareurl": resolved, "preview_deadline": deadline,
             "drive_type": drive_type,
             "parsed": True,
             "pwd_id": pwd_id,
             "passcode": passcode,
-            "preview_ok": bool(getattr(preview_item, "ok", False)),
-            "preview_message": getattr(preview_item, "message", None),
+            "preview_ok": usable, "preview_status": preview_link_status(preview_item),
+            "preview_complete": getattr(preview_item, "preview_complete", False),
+            "preview_state": getattr(preview_item, "preview_state", None),
+            "video_count": getattr(preview_item, "video_count", 0),
+            "preview_message": getattr(preview_item, "message", None) if preview_item else "暂时无法预览，请稍后重试",
             "suggested_account_name": getattr(preview_item, "suggested_account_name", None),
-            "resolved_pdir_fid": getattr(preview_item, "resolved_pdir_fid", None) or str(extracted_pdir_fid or "") or None,
+            "share_title": getattr(preview_item, "share_title", None),
+            "identified_title": getattr(identity, "identified_title", None),
+            "identified_tmdb_id": getattr(identity, "identified_tmdb_id", None),
+            "identified_media_type": getattr(identity, "identified_media_type", None),
+            "identified_year": getattr(identity, "identified_year", None),
+            "identified_aliases": getattr(identity, "identified_aliases", None),
+            "identified_stage": getattr(identity, "identified_stage", None),
+            "root_dir_names": list(getattr(preview_item, "root_dir_names", None) or []),
+            "resolved_pdir_fid": str(fid) if fid is not None else None,
             "latest_video": latest_video,
-            "matched_task": _task_to_dict(self.db, task) if task is not None else None,
+            "matched_task": matched,
         }
 
     def preview_task_share(
@@ -921,16 +921,10 @@ class TelegramBotActions:
             "total_results": total_results,
         }
 
-    def replace_task_shareurl(
-        self,
-        task_id: int,
-        shareurl: str,
-        *,
-        account_name: str | None = None,
-        tmdb_id: int | None = None,
-        tmdb_media_type: str | None = None,
-    ) -> dict[str, Any]:
+    def replace_task_shareurl(self, task_id: int, shareurl: str, *, account_name: str | None = None, tmdb_id: int | None = None, tmdb_media_type: str | None = None) -> dict[str, Any]:
         """换主链接：新链接接管主位，旧主链接降为备用（同盘时），并清空封禁与 startfid。"""
+        from app.services.task_drama_ops import verify_manual_drama_share_switch
+
         new_url = str(shareurl or "").strip()
         if not new_url:
             raise ValueError("分享链接不能为空")
@@ -943,7 +937,7 @@ class TelegramBotActions:
             payload["tmdb_media_type"] = str(tmdb_media_type)
         task = get_task(self.db, int(task_id))
         if str(getattr(task, "task_type", "") or "") == "drama":
-            # 走多链接服务层：保留同盘备用链接，避免换链丢掉已配置的其余链接
+            verify_manual_drama_share_switch(self.db, task, new_url)
             _svc_replace_active_link(self.db, task, new_url, source="manual")
         else:
             payload["shareurl"] = new_url
@@ -1006,34 +1000,38 @@ class TelegramBotActions:
         urls = list(dict.fromkeys(x for x in urls if x))
         if not urls:
             return []
-        out, changed = preview_share_batch(self.db, SharePreviewBatchIn(shareurls=urls, account_name=account_name or None))
+        out, changed = preview_share_batch(
+            self.db, SharePreviewBatchIn(shareurls=urls, account_name=account_name or None),
+            per_item_timeout_s=4.0, total_budget_s=6.0,
+        )
         if changed:
             self.db.commit()
         by_url = {str(getattr(x, "shareurl", "") or "").strip(): x for x in (out.items or [])}
         results: list[dict[str, Any]] = []
         for url in urls:
             row = by_url.get(url)
-            ok = bool(getattr(row, "ok", False)) if row is not None else False
+            ok = is_preview_usable_for_binding(row)
             message = (str(getattr(row, "message", "") or "").strip() or None) if row is not None else "验证无结果"
-            results.append({"url": url, "ok": ok, "message": None if ok else message, "status": "ok" if ok else "invalid"})
+            results.append({"url": url, "ok": ok, "message": None if ok else message, "status": preview_link_status(row)})
         return results
 
     def promote_task_share_link(self, task_id: int, shareurl: str) -> dict[str, Any]:
-        """把已保存任务的某条链接切为主链接（同时清空封禁与已失效的 startfid）。"""
+        """把已保存任务的某条链接切为主链接（强制过身份与版本锁保护，清空封禁与 startfid）。"""
+        from app.services.drama_share_expiry import redact_share_url_for_log
+        from app.services.task_drama_ops import verify_manual_drama_share_switch
+
         task = get_task(self.db, int(task_id))
         url = str(shareurl or "").strip()
-        if not _svc_promote_link(self.db, int(task.id), url):
+        if url not in {x["url"] for x in load_share_links(task)}:
+            raise ValueError("该链接不在任务的链接列表中")
+        verify_manual_drama_share_switch(self.db, task, url)
+        if not _svc_promote_link(self.db, int(task.id), url, source="manual"):
             raise ValueError("该链接不在任务的链接列表中")
         audit.audit_log(
-            self.db,
-            actor=audit.SystemActor("Telegram 机器人"),
-            action="task.shareurl_switch",
-            summary=audit.action_label("task.shareurl_switch"),
-            target_type="task",
-            target_id=task.id,
-            target_name=str(task.taskname or ""),
-            source=audit.SOURCE_MANUAL,
-            detail=f"Telegram 机器人切换主链接：{url}",
+            self.db, actor=audit.SystemActor("Telegram 机器人"), action="task.shareurl_switch",
+            summary=audit.action_label("task.shareurl_switch"), target_type="task", target_id=task.id,
+            target_name=str(task.taskname or ""), source=audit.SOURCE_MANUAL,
+            detail=f"Telegram 机器人切换主链接：{redact_share_url_for_log(url)}",
         )
         self.db.commit()
         self.db.refresh(task)
@@ -1088,17 +1086,8 @@ class TelegramBotActions:
         return items
 
     def list_drama_task_options(self) -> list[dict[str, Any]]:
-        items = list_tasks_recent_executions(self.db, limit=1)
-        return [
-            {
-                "id": int(item.id),
-                "task_uid": str(item.task_uid or ""),
-                "taskname": str(item.taskname or ""),
-                "enabled": bool(item.enabled),
-            }
-            for item in items
-            if str(getattr(item, "task_type", "") or "") == "drama"
-        ]
+        stmt = select(Task.id, Task.task_uid, Task.taskname, Task.enabled).where(Task.task_type == "drama")
+        return [dict(row) for row in self.db.execute(stmt.order_by(Task.id.desc())).mappings()]
 
     def get_sync_task_detail(self, sync_task_id: int) -> dict[str, Any]:
         item = _sync_task_to_dict(self.db, get_sync_task(self.db, int(sync_task_id)))
@@ -1193,15 +1182,15 @@ class TelegramBotActions:
             account = set_drive_account_enabled(self.db, int(account_id), False)
         else:
             self.db.rollback()
-            account = probe_drive_account(self.db, int(account_id))
+            account = probe_drive_account(self.db, int(account_id), initiator_user_id=self.initiator_user_id)
             if getattr(account, "runtime_status", None) == "active":
-                account.enabled = True
+                set_drive_account_enabled(self.db, int(account_id), True)
         self.db.commit()
         self.db.refresh(account)
         return serialize_drive_account(account)
 
     def probe_account(self, account_id: int) -> dict[str, Any]:
-        account = probe_drive_account(self.db, int(account_id))
+        account = probe_drive_account(self.db, int(account_id), initiator_user_id=self.initiator_user_id)
         self.db.commit()
         self.db.refresh(account)
         return serialize_drive_account(account)
@@ -1212,7 +1201,7 @@ class TelegramBotActions:
         return result
 
     def refresh_accounts(self) -> list[dict[str, Any]]:
-        items = refresh_drive_account_profiles(self.db)
+        items = refresh_drive_account_profiles(self.db, owner_user_id=self.initiator_user_id)
         self.db.commit()
         for item in items:
             self.db.refresh(item)
@@ -1232,12 +1221,18 @@ class TelegramBotActions:
         return supported_drive_types()
 
     def list_account_names(self) -> list[str]:
+        from app.services.drive_account_roles import get_account_role, is_non_ingest_role
+
         rows = (
-            self.db.execute(select(DriveAccount.name).where(DriveAccount.enabled.is_(True)).order_by(DriveAccount.is_default.desc(), DriveAccount.id.asc()))
+            self.db.execute(
+                select(DriveAccount)
+                .where(DriveAccount.enabled.is_(True))
+                .order_by(DriveAccount.priority.asc(), DriveAccount.is_default.desc(), DriveAccount.id.asc())
+            )
             .scalars()
             .all()
         )
-        return [str(x) for x in rows if x]
+        return [str(x.name) for x in rows if x.name and not is_non_ingest_role(get_account_role(x))]
 
     def list_magic_regex_rules(self) -> list[dict[str, str]]:
         return [dict(item) for item in list_enabled_effective_rules_for_picker(self.db)]
@@ -1250,33 +1245,11 @@ class TelegramBotActions:
         shareurl: str | None = None,
         max_items: int = 100,
     ) -> dict[str, Any]:
-        drive_type: str | None = None
-        chosen_account = str(account_name or "").strip() or None
-        if chosen_account:
-            account = _get_active_account(self.db, chosen_account)
-            if account is None:
-                raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "指定账号不存在或不可用")
-            drive_type = str(account.drive_type)
-        if not chosen_account:
-            if shareurl:
-                drive_type = AdapterRegistry.detect_drive_type(str(shareurl))
-                if drive_type is None:
-                    raise bad_request("TASK_SHAREURL_INVALID", "无法识别的网盘分享链接")
-                chosen_account = _pick_default_account_name(self.db, drive_type)
-            else:
-                any_default = _pick_any_default_account(self.db)
-                if any_default is not None:
-                    chosen_account = str(any_default.name)
-                    drive_type = str(any_default.drive_type)
-        if not chosen_account:
-            raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "没有可用的驱动账号")
+        from app.services.drive_browse import directory_items, resolve_directory_account, resolve_directory_adapter
 
-        manager = DatabaseAccountManager(self.db)
-        task_payload = {"shareurl": shareurl or "", "account_name": chosen_account}
-        manager.init_for_tasks([task_payload])
-        adapter = manager.get_adapter_for_task(task_payload)
-        if adapter is None:
-            raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "没有可用的驱动账号")
+        account = resolve_directory_account(self.db, account_name, shareurl)
+        chosen_account, drive_type = account.name, account.drive_type
+        adapter = resolve_directory_adapter(self.db, account)
 
         raw_dir_path = str(dir_path or "").strip() or "/"
         is_fid_mode = ("/" not in raw_dir_path) and (raw_dir_path not in ("/", "0"))
@@ -1329,7 +1302,7 @@ class TelegramBotActions:
             }
 
         listing = adapter.ls_dir(str(pdir_fid), max_items=int(max_items))
-        raw_items = (((listing or {}).get("data") or {}).get("list")) or []
+        raw_items = directory_items(listing)
         items: list[dict[str, Any]] = []
         for raw in raw_items[: int(max_items)]:
             fid = _pick_fid(raw)
@@ -1450,6 +1423,7 @@ class TelegramBotActions:
                 raise bad_request("DRIVE_ACCOUNT_AUTH_FAILED", "生成二维码失败", detail=str((resp or {}).get("message") or ""))
             data = resp.get("data") or {}
             session = create_auth_session(
+                initiator_user_id=self.initiator_user_id,
                 account_id=account.id, drive_type=account.drive_type, method="qrcode",
                 adapter={"t": data.get("t") or "", "ck": data.get("ck") or "", "proxy_url": proxy_url},
                 payload={"qrcode_url": data.get("qrCodeUrl") or "", "status": "NEW"},
@@ -1462,7 +1436,7 @@ class TelegramBotActions:
                 "payload": dict(session.payload or {}),
             }
         try:
-            probe_drive_account(self.db, int(account_id))
+            probe_drive_account(self.db, int(account_id), initiator_user_id=self.initiator_user_id)
             self.db.commit()
         except ApiError as exc:
             if exc.code == "DRIVE_ACCOUNT_AUTH_REQUIRED":
@@ -1474,7 +1448,7 @@ class TelegramBotActions:
         return {"account_id": int(account.id), "drive_type": str(account.drive_type or ""), "method": "done", "account": serialize_drive_account(account)}
 
     def get_account_auth_status(self, session_id: str) -> dict[str, Any]:
-        session = get_auth_session(session_id)
+        session = get_auth_session(session_id, initiator_user_id=self.initiator_user_id)
         if session is None:
             raise not_found("DRIVE_ACCOUNT_AUTH_SESSION_NOT_FOUND", "认证会话已失效")
         return {
@@ -1486,7 +1460,7 @@ class TelegramBotActions:
         }
 
     def poll_account_auth_qrcode(self, session_id: str) -> dict[str, Any]:
-        session = get_auth_session(session_id)
+        session = get_auth_session(session_id, initiator_user_id=self.initiator_user_id)
         if session is None:
             raise not_found("DRIVE_ACCOUNT_AUTH_SESSION_NOT_FOUND", "认证会话已失效")
         if session.method != "qrcode":
@@ -1497,15 +1471,15 @@ class TelegramBotActions:
             raise bad_request("DRIVE_ACCOUNT_AUTH_FAILED", "查询二维码状态失败", detail=str((resp or {}).get("message") or ""))
         data = resp.get("data") or {}
         if str(data.get("status") or "") == "CONFIRMED" and str(data.get("refresh_token") or ""):
-            delete_auth_session(session_id)
+            delete_auth_session(session_id, initiator_user_id=self.initiator_user_id)
             account = self.db.get(DriveAccount, int(session.account_id))
             if account is None:
-                raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "驱动账号不存在")
+                raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "网盘账号不存在")
             config = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
             config["refresh_token"] = str(data.get("refresh_token") or "")
             update_drive_account(self.db, account.id, config=config)
             self.db.commit()
-            account = probe_drive_account(self.db, account.id)
+            account = probe_drive_account(self.db, account.id, initiator_user_id=self.initiator_user_id)
             self.db.commit()
             self.db.refresh(account)
             return {"done": True, "account": serialize_drive_account(account)}
@@ -1521,7 +1495,7 @@ class TelegramBotActions:
         }
 
     def send_account_auth_sms(self, session_id: str) -> dict[str, Any]:
-        session = get_auth_session(session_id)
+        session = get_auth_session(session_id, initiator_user_id=self.initiator_user_id)
         if session is None:
             raise not_found("DRIVE_ACCOUNT_AUTH_SESSION_NOT_FOUND", "认证会话已失效")
         if session.method != "sms":
@@ -1531,15 +1505,16 @@ class TelegramBotActions:
         return result if isinstance(result, dict) else {"ok": True, "message": str(result)}
 
     def submit_account_auth_code(self, session_id: str, code: str) -> dict[str, Any]:
-        session = get_auth_session(session_id)
+        session = get_auth_session(session_id, initiator_user_id=self.initiator_user_id)
         if session is None:
             raise not_found("DRIVE_ACCOUNT_AUTH_SESSION_NOT_FOUND", "认证会话已失效")
         if session.method == "captcha":
             try:
                 session.adapter.submit_captcha(code)
             except DriveAuthRequired as exc:
-                delete_auth_session(session_id)
+                delete_auth_session(session_id, initiator_user_id=self.initiator_user_id)
                 new_session = create_auth_session(
+                    initiator_user_id=self.initiator_user_id,
                     account_id=int(session.account_id),
                     drive_type=str(session.drive_type or ""),
                     method=exc.method,
@@ -1558,17 +1533,17 @@ class TelegramBotActions:
             session.adapter.submit_sms(code)
         else:
             raise bad_request("DRIVE_ACCOUNT_AUTH_METHOD_MISMATCH", "认证方式不匹配")
-        delete_auth_session(session_id)
+        delete_auth_session(session_id, initiator_user_id=self.initiator_user_id)
         account = self.db.get(DriveAccount, int(session.account_id))
         if account is None:
-            raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "驱动账号不存在")
+            raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "网盘账号不存在")
         update_drive_account(
             self.db,
             int(session.account_id),
             config=merge_runtime_account_config(account, session.adapter.export_runtime_config()),
         )
         self.db.commit()
-        account = probe_drive_account(self.db, int(session.account_id))
+        account = probe_drive_account(self.db, int(session.account_id), initiator_user_id=self.initiator_user_id)
         self.db.commit()
         self.db.refresh(account)
         return {"done": True, "account": serialize_drive_account(account)}

@@ -268,7 +268,10 @@ def sync_plugin_definitions(db: Session) -> list[PluginDefinition]:
             definition.installed = True
 
         if definition.config is None:
-            default_enabled = descriptor.source_type != CUSTOM_SOURCE_TYPE
+            default_enabled = (
+                descriptor.source_type != CUSTOM_SOURCE_TYPE
+                and str(descriptor.plugin_key or "").strip().lower() != "openlist"
+            )
             db.add(
                 PluginConfig(
                     plugin_definition_id=definition.id,

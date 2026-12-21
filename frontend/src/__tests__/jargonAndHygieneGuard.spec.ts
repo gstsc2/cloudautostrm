@@ -131,4 +131,80 @@ describe('v3.2.1 UI Jargon, Links, Clipboard & Copy Hygiene Guard', () => {
     }
     expect(hits).toEqual([])
   })
+
+  it('enforces 100% pure-Chinese copy with zero internal keys or jargon across Workflow V2 UI and catalog', async () => {
+    const workflowJargonPatterns: Array<[string, RegExp]> = [
+      ['internal_field', /\b(?:new_files|issues_count|missing_mediainfo|strm_written|mediainfo_written|seeded_replicas|freed_space_mb|deadlinks_found|pt_pushed_count|pt_retired_count|workflow_name|trigger_source|playback_error_spike|pt_download_done|replica_space_high|deadlink_confirmed|offline_done|pt_qb|dry_run|st_nlink)\b/],
+      ['CAS', /\bCAS\b/],
+      ['LRU', /\bLRU\b/],
+      ['STRM', /\bSTRM\b/i],
+      ['MediaInfo', /\bMediaInfo\b/i],
+      ['Cron', /\bCron\b/i],
+      ['qB', /\bqB\b/],
+      ['HR', /H&R|\bHR\b/],
+      ['TG', /\bTG\b/],
+      ['ID_label', /\bID\b/],
+    ]
+    const workflowVueFiles = sourceEntries.filter(
+      ({ rel }) =>
+        rel === 'pages/WorkflowsPage.vue' ||
+        (rel.startsWith('components/business/workflows/') && rel.endsWith('.vue')),
+    )
+    const hits: string[] = []
+    for (const { rel, content } of workflowVueFiles) {
+      for (const row of extractVisibleTemplateLines(content)) {
+        for (const [name, rx] of workflowJargonPatterns) {
+          if (rx.test(row.text)) {
+            hits.push(`${rel}:${row.line} [${name}] -> ${row.text.slice(0, 80)}`)
+          }
+        }
+      }
+    }
+
+    const catalog = await import('@/components/business/workflows/workflowCatalogZh')
+    const catalogTexts: Array<[string, string]> = [
+      ...Object.entries(catalog.WORKFLOW_TRIGGER_NAMES).map(([k, v]) => [`trigger:${k}`, v] as [string, string]),
+      ...Object.entries(catalog.WORKFLOW_STATUS_LABELS).map(([k, v]) => [`status:${k}`, v] as [string, string]),
+      ...catalog.WORKFLOW_CATEGORIES.flatMap((c) => [
+        [`category:${c.id}:label`, c.label] as [string, string],
+        [`category:${c.id}:desc`, c.shortDesc] as [string, string],
+      ]),
+      ...catalog.WORKFLOW_ACTIONS.flatMap((a) => [
+        [`action:${a.type}:name`, a.name] as [string, string],
+        [`action:${a.type}:desc`, a.description] as [string, string],
+        ...a.keywords.map((kw, i) => [`action:${a.type}:kw:${i}`, kw] as [string, string]),
+      ]),
+      ...catalog.WORKFLOW_EVENTS.flatMap((e) => [
+        [`event:${e.type}:label`, e.label] as [string, string],
+        [`event:${e.type}:desc`, e.description] as [string, string],
+      ]),
+      ...Object.entries(catalog.WORKFLOW_METRICS).map(([k, v]) => [`metric:${k}`, v] as [string, string]),
+      ...Object.entries(catalog.WORKFLOW_NOTIFY_CATEGORIES).map(([k, v]) => [`notifyCat:${k}`, v] as [string, string]),
+      ...catalog.WORKFLOW_NOTIFY_TOKENS.flatMap((t) => [
+        [`token:${t.label}`, t.label] as [string, string],
+        [`token:${t.token}`, t.token] as [string, string],
+      ]),
+      ...Object.entries(catalog.WORKFLOW_SOURCE_FILTER_LABELS).map(([k, v]) => [`sourceFilter:${k}`, v] as [string, string]),
+      ...catalog.WORKFLOW_ACTIONS.flatMap((a) =>
+        catalog
+          .summarizeStepConfigZh({
+            id: 's1',
+            type: a.type,
+            name: a.name,
+            enabled: true,
+            on_error: 'abort',
+            config: catalog.createDefaultStepConfig(a.type),
+          })
+          .map((pill, i) => [`summary:${a.type}:${i}`, pill] as [string, string]),
+      ),
+    ]
+    for (const [key, text] of catalogTexts) {
+      for (const [name, rx] of workflowJargonPatterns) {
+        if (rx.test(text)) {
+          hits.push(`workflowCatalogZh:${key} [${name}] -> ${text}`)
+        }
+      }
+    }
+    expect(hits).toEqual([])
+  })
 })

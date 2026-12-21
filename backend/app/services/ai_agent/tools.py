@@ -1,6 +1,8 @@
-"""AI 智能体（Agent）全项目业务工具注册表与执行入口（P2 拆薄至 tool_groups/ 5 域）。"""
+"""AI 智能体（Agent）业务工具注册表与执行入口。"""
 
 from __future__ import annotations
+
+from app.services import pro_engine_bridge as _pro
 
 import logging
 from typing import Any
@@ -8,12 +10,14 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser
+from app.core.net_safety import mask_secrets, scrub_sensitive_text
 from app.services.ai_agent.tool_groups import (
     drives_ops,
     notifications_wecom,
     organize_library,
     strm_emby,
     tasks_workflows,
+    v3_ops,
 )
 from app.services.ai_agent.tool_groups.common import (
     AgentToolSpec,
@@ -69,6 +73,11 @@ _TOOL_DISPLAY_ORDER: tuple[str, ...] = (
     'get_wecom_agent_config',
     'update_wecom_agent_config',
     'test_wecom_agent_connection',
+    'inspect_routing_and_cooldowns',
+    'inspect_runtime_and_schedule',
+    'list_visual_workflows',
+    'trigger_visual_workflow',
+    'cleanup_cas_or_replica_cache',
 )
 
 
@@ -80,6 +89,7 @@ def _build_registry() -> list[AgentToolSpec]:
         tasks_workflows.build_tool_specs,
         drives_ops.build_tool_specs,
         notifications_wecom.build_tool_specs,
+        v3_ops.build_v3_ops_tools,
     ):
         for spec in builder():
             if spec.name in collected:
@@ -117,20 +127,22 @@ def execute_tool(
     tool_name: str,
     arguments: dict[str, Any],
 ) -> dict[str, Any]:
+    _pro.require_assistant()
     spec = TOOL_MAP.get(tool_name)
     if spec is None:
         return {"ok": False, "error": f"未知工具：{tool_name}"}
     if not _has_perm(current, spec.required_permission):
-        return {"ok": False, "error": f"当前账号缺少执行 `{tool_name}` 所需权限（{spec.required_permission}）"}
+        return {"ok": False, "http_status": 403, "error": f"当前账号缺少执行 `{tool_name}` 所需权限（{spec.required_permission}）"}
     try:
         return spec.handler(db, current, arguments or {})
     except Exception as exc:
         try:
             db.rollback()
         except Exception as rb_exc:
-            logger.debug("AI Agent 工具失败回滚会话异常 tool=%s err=%s", tool_name, rb_exc)
-        logger.warning("AI Agent 执行工具失败 tool=%s err=%s", tool_name, exc)
-        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            logger.debug("AI Agent 工具失败回滚会话异常 tool=%s err=%s", tool_name, type(rb_exc).__name__)
+        error = scrub_sensitive_text(mask_secrets(str(exc)))
+        logger.warning("AI Agent 执行工具失败 tool=%s err=%s", tool_name, error)
+        return {"ok": False, "error": f"{type(exc).__name__}: {error}"}
 
 
 __all__ = [

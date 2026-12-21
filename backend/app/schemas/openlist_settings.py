@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -7,6 +9,7 @@ class OpenListConfigOut(BaseModel):
     url: str | None = None
     has_token: bool = False
     fallback_mappings: dict[str, str] = Field(default_factory=dict)
+    fallback_pro_licensed: bool = True
 
 
 class OpenListConfigUpdateIn(BaseModel):
@@ -53,9 +56,12 @@ class OpenListMountItemOut(BaseModel):
     path: str
     name: str
     native_drive_hint: bool = False
+    probe_status: Literal["verified", "unverified", "failed"] = "unverified"
 
 
 class OpenListMountListOut(BaseModel):
+    partial: bool = False
+    truncated: bool = False
     ok: bool = True
     base_url: str = ""
     mounts: list[OpenListMountItemOut] = Field(default_factory=list)

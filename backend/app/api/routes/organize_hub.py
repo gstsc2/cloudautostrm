@@ -39,10 +39,16 @@ class RecordDeletePreviewIn(BaseModel):
 
 
 class RecordDeleteExecuteIn(BaseModel):
+    preview_token: str = ""
+    truncated: bool = False
     record_ids: list[str] = Field(default_factory=list)
     mode: Literal["record_only", "record_and_media", "thorough"] = "record_only"
     pause_related_tasks: bool = True
     allow_permanent_delete: bool = False
+
+
+class RecordIgnoreIn(BaseModel):
+    record_ids: list[str] = Field(default_factory=list)
 
 
 class ManualOrganizeItemIn(BaseModel):
@@ -133,6 +139,8 @@ class FileEvictGhostIn(BaseModel):
 
 class FileDeleteItemIn(BaseModel):
     path: str
+    size: int | None = None
+    updated_at: str | None = None
     name: str = ""
     fid: str = ""
     is_dir: bool = False
@@ -145,6 +153,8 @@ class FileDeletePreviewIn(BaseModel):
 
 
 class FileDeleteExecuteIn(BaseModel):
+    preview_token: str = ""
+    truncated: bool = False
     source_key: str
     items: list[FileDeleteItemIn] = Field(default_factory=list)
     mode: Literal["record_only", "record_and_media", "thorough"] = "record_and_media"
@@ -215,6 +225,7 @@ def api_execute_record_delete(
     _: None = Depends(require_permissions_scoped(TASK_WRITE)),
 ) -> dict[str, Any]:
     return organize_hub_short_session.execute_thorough_delete_short_session(
+        preview_token=body.preview_token if not body.truncated else "",
         record_ids=body.record_ids,
         mode=body.mode,
         pause_related_tasks=body.pause_related_tasks,
@@ -224,6 +235,29 @@ def api_execute_record_delete(
         ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
     )
+
+
+@router.post("/records/ignore")
+def api_ignore_organize_records(
+    request: Request,
+    body: RecordIgnoreIn,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(require_permissions(TASK_WRITE)),
+) -> dict[str, Any]:
+    """温和消除失败/待确认红点（仅更新记录状态，绝不触碰网盘文件或 STRM）。"""
+    res = organize_records.ignore_organize_records(db, record_ids=body.record_ids)
+    audit.write_audit_log(
+        db,
+        actor_user_id=_actor_user_id(user),
+        action="organize_hub.records.ignore",
+        target_type="organize_records",
+        target_id=f"count:{int(res.get('ignored') or 0)}",
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=True,
+    )
+    db.commit()
+    return res
 
 
 @router.get("/library-index")
@@ -473,7 +507,7 @@ def api_preview_storage_delete(
     db: Session = Depends(get_db),
     _: CurrentUser = Depends(require_permissions(TASK_READ)),
 ) -> dict[str, Any]:
-    return file_manager.preview_storage_delete(
+    return organize_hub_short_session.preview_storage_delete(
         db,
         source_key=body.source_key,
         items=[it.model_dump() for it in body.items],
@@ -489,6 +523,7 @@ def api_execute_storage_delete(
     _: None = Depends(require_permissions_scoped(TASK_WRITE)),
 ) -> dict[str, Any]:
     return organize_hub_short_session.execute_storage_delete_short_session(
+        preview_token=body.preview_token, truncated=body.truncated,
         source_key=body.source_key,
         items=[it.model_dump() for it in body.items],
         mode=body.mode,

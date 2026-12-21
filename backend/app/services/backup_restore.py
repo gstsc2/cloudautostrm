@@ -11,21 +11,23 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
-import stat
+from app.services.backup_restore_parts.scrub_sqlite import scrub_slot_runtime
 import tempfile
+import threading
 from typing import Any
 import zipfile
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.archive_safety import validate_member_path
 from app.core.crypto import decrypt_secret, encrypt_secret, is_encrypted
 from app.core.net_safety import (
     is_masked_secret_placeholder,
-    is_path_within,
     is_same_origin,
     is_secret_key,
     mask_secrets,
+    mask_url_credentials,
     merge_preserved_secrets,
     validate_local_organize_path,
     validate_outbound_url,
@@ -45,11 +47,19 @@ from app.services import operation_logs, quota_scheduler
 
 logger = logging.getLogger(__name__)
 
-_BACKUP_FILENAME_RE = re.compile(r"^cloudautostrm-backup-[0-9]{8}-[0-9]{6}(?:-[A-Za-z0-9_-]{1,24})?\.zip$")
+_BACKUP_FILENAME_RE = re.compile(r"^cloudautostrm-backup-[0-9]{8}-[0-9]{6}(?:-[A-Za-z0-9_-]{1,32})?\.zip$")
+
+
+def _require_strict_bool(value: Any, *, field_name: str, default: bool | None = None) -> bool:
+    if value is None and default is not None:
+        return default
+    if not isinstance(value, bool):
+        raise ValueError(f"{field_name} 必须为布尔值（true/false），禁止传入字符串或数字")
+    return value
 
 _DECLARATIVE_CONFIG_SECTIONS: tuple[str, ...] = (
     "system_configs",
-    "dl302_settings", "openlist_settings",
+    "dl302_settings", "openlist_settings", "routing_policy_v2",
     "quota_scheduler",
     "monitor_sources",
     "monitor_organize_tasks",
@@ -116,7 +126,10 @@ _DECLARATIVE_ALLOWED_SYSTEM_CONFIG_KEYS: frozenset[str] = frozenset(
     {
         "save_rules",
         "drama_quality_policy",
+        "runtime_memory_profile",
         "playback_first_play_config",
+        "mediainfo_cache_service_config",
+        "playback_risk_alert_config",
         "monitor_organize",
         "monitor_organize.redundant_account_dirs",
         "quota_scheduler_config",
@@ -142,6 +155,8 @@ _DECLARATIVE_ALLOWED_SYSTEM_CONFIG_KEYS: frozenset[str] = frozenset(
         "openlist.fallback_mappings",
         "drama_source_reputation",
         "builtin_extensions_config",
+        "pt_qb_plugin_config",
+        "music_strm_plugin_config",
         "learned_title_aliases",
     }
 )
@@ -269,17 +284,41 @@ def _assert_no_inherited_secrets_recursive(
                 )
 
 
+def _url_origin_tuple(url: str) -> tuple[str, str, int | None] | None:
+    text = str(url or "").strip()
+    if not text:
+        return None
+    from urllib.parse import urlparse
+
+    p = urlparse(text)
+    scheme = (p.scheme or "").lower()
+    if scheme not in {"http", "https", "socks5", "socks5h", "socks4", "socks4a"}:
+        return None
+    host = (p.hostname or "").lower()
+    if not host:
+        return None
+    port = p.port
+    if port is None:
+        if scheme == "http":
+            port = 80
+        elif scheme == "https":
+            port = 443
+    return (scheme, host, port)
+
+
 def _validate_declarative_system_config_node(
     config_key: str, incoming_node: Any, old_node: Any, *, db: Session | None = None, _is_root: bool = True
-) -> None:
-    """P0-R6: 递归校验 system_configs 中的内嵌 URL（SSRF + 跨源禁继承旧密钥）与本地路径。"""
+) -> bool:
+    """P0-R6 / Phase 4-3 (D-03): 递归校验 system_configs 内嵌 URL（含 socks5、子层级上浮、两步清空绕过）与本地路径。"""
     if isinstance(incoming_node, list):
         old_list = old_node if isinstance(old_node, list) else []
+        any_changed = False
         for idx, item in enumerate(incoming_node):
-            _validate_declarative_system_config_node(config_key, item, old_list[idx] if idx < len(old_list) else None, _is_root=False)
-        return
+            if _validate_declarative_system_config_node(config_key, item, old_list[idx] if idx < len(old_list) else None, _is_root=False):
+                any_changed = True
+        return any_changed
     if not isinstance(incoming_node, dict):
-        return
+        return False
     if _is_root and config_key == "emby_webhook":
         from app.services.emby_webhook_deep_delete import resolve_emby_webhook_strm_root, validate_emby_webhook_config_dict
         validate_emby_webhook_config_dict(incoming_node, strm_root=resolve_emby_webhook_strm_root(db))
@@ -289,7 +328,8 @@ def _validate_declarative_system_config_node(
     for k, v in incoming_node.items():
         kl = str(k or "").strip().lower()
         if isinstance(v, dict):
-            _validate_declarative_system_config_node(config_key, v, old_dict.get(k), _is_root=False)
+            if _validate_declarative_system_config_node(config_key, v, old_dict.get(k), _is_root=False):
+                origin_changed = True
             continue
         if isinstance(v, list):
             if kl in _DECLARATIVE_LOCAL_PATH_KEYS and config_key != "save_rules":
@@ -306,12 +346,16 @@ def _validate_declarative_system_config_node(
                         if isinstance(elem, str) and elem.strip():
                             validate_local_organize_path(elem.strip(), field_name=f"{config_key}.{k}")
             else:
-                _validate_declarative_system_config_node(config_key, v, old_dict.get(k), _is_root=False)
+                if _validate_declarative_system_config_node(config_key, v, old_dict.get(k), _is_root=False):
+                    origin_changed = True
             continue
         if not isinstance(v, str):
             continue
         text = v.strip()
         if not text:
+            # Phase 4-3 (D-03): 清空已有 URL 字段时视为变更，触发旧密钥清零/禁止继承检查
+            if _is_declarative_url_key(kl) and str(old_dict.get(k) or "").strip():
+                origin_changed = True
             continue
 
         if kl == "strm_root_dir":
@@ -321,14 +365,16 @@ def _validate_declarative_system_config_node(
             validate_local_organize_path(text, field_name=f"{config_key}.{k}")
             continue
 
-        is_url_field = _is_declarative_url_key(kl) or text.lower().startswith(("http://", "https://", "socks5://", "socks5h://"))
+        is_url_field = _is_declarative_url_key(kl) or text.lower().startswith(("http://", "https://", "socks5://", "socks5h://", "socks4://", "socks4a://"))
         if is_url_field:
             _validate_declarative_url_value(text, field_label=f"{config_key}.{k}")
-            if text.lower().startswith(("http://", "https://")):
+            new_origin = _url_origin_tuple(text)
+            if new_origin is not None:
                 prev_url_raw = str(old_dict.get(k) or "").strip()
                 if not prev_url_raw:
                     prev_url_raw = _SYSTEM_CONFIG_DEFAULT_ORIGINS.get((config_key, kl), "")
-                if prev_url_raw and prev_url_raw.lower().startswith(("http://", "https://")) and not is_same_origin(text, prev_url_raw):
+                prev_origin = _url_origin_tuple(prev_url_raw) if prev_url_raw else None
+                if prev_origin is None or new_origin != prev_origin:
                     origin_changed = True
 
     if origin_changed and old_dict:
@@ -338,11 +384,12 @@ def _validate_declarative_system_config_node(
             has_in_node=True,
             context_label=f"system_configs.{config_key}",
         )
+    return origin_changed
 
 
 def backup_dir() -> Path:
     root = Path(settings.resolved_app_data_dir) / "backups"
-    root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(parents=True, exist_ok=True)  # media-fs-perm: allowed-private-data
     try:
         os.chmod(root, 0o700)
     except OSError as exc:
@@ -395,20 +442,9 @@ def _target_cas_store_dir() -> Path:
     return Path(settings.resolved_app_data_dir) / "cas_store"
 
 
-def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
-    mode_bits = (int(info.external_attr or 0) >> 16) & 0o170000
-    return stat.S_ISLNK(mode_bits)
-
-
 def _validate_zip_member_path(raw_name: str, *, require_cas_store: bool = False) -> str:
-    name = str(raw_name or "")
-    if not name or "\x00" in name or "\\" in name or name.startswith("/"):
-        raise ValueError(f"安全限制：备份包包含非法路径条目 {raw_name!r}")
+    name = validate_member_path(str(raw_name or ""))
     segs = name.split("/")
-    if not segs or any(s in ("", ".", "..") for s in segs):
-        raise ValueError(f"安全限制：备份包包含路径穿越或空段 {raw_name!r}")
-    if ":" in segs[0]:
-        raise ValueError(f"安全限制：备份包包含非法盘符路径 {raw_name!r}")
     if require_cas_store:
         if len(segs) < 2 or segs[0] != "cas_store" or not segs[-1].lower().endswith(".cas"):
             raise ValueError(f"安全限制：cas_store 仅允许合法 .cas 文件条目 {raw_name!r}")
@@ -433,6 +469,7 @@ _SENSITIVE_FIELD_TOKENS: tuple[str, ...] = (
     "encoding_aes_key",
     "corp_secret",
     "bot_token",
+    "rss_url",
     "webhook_url",
     "authorization",
     "p256dh",
@@ -503,15 +540,16 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
     sys_cfgs = {
         r.config_key: (r.config_json if include_secrets else _redact_system_config_value(r.config_key, r.config_json))
         for r in db.scalars(select(SystemConfig).order_by(SystemConfig.config_key.asc())).all()
-        if r.config_key in _DECLARATIVE_ALLOWED_SYSTEM_CONFIG_KEYS
+        if r.config_key in _DECLARATIVE_ALLOWED_SYSTEM_CONFIG_KEYS and (include_secrets or not r.config_key.startswith("license_"))
     }
 
     from app.core.net_safety import mask_url_credentials
     from app.services import system_settings as sys_settings
-    from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
+    from app.services.dl302_settings import get_dl302_setting_readonly, load_dl302_config
     from app.services.openlist_settings import export_openlist_declarative_section
 
-    dl302_raw = load_dl302_config(get_or_create_dl302_setting(db))
+    from app.services.backup_restore_parts.system_config_validators import export_routing_settings
+    dl302_raw = load_dl302_config(get_dl302_setting_readonly(db))
     dl302_export: dict[str, Any] = {}
     for dk in _DECLARATIVE_DL302_KEYS:
         if dk not in dl302_raw:
@@ -536,6 +574,7 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
         else:
             dl302_export[dk] = val
 
+    routing = export_routing_settings(db, dl302_export)
     return {
         "schema_version": 1,
         "app": APP_BRAND,
@@ -544,6 +583,7 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
         "include_secrets": bool(include_secrets),
         "system_configs": sys_cfgs, "openlist_settings": export_openlist_declarative_section(db, include_secrets=include_secrets),
         "dl302_settings": dl302_export,
+        **routing,
         "quota_scheduler": quota_scheduler.load_quota_config(db),
         "monitor_sources": [
             {
@@ -597,7 +637,7 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
             {
                 "name": mt.name,
                 "kind": mt.kind,
-                "url": mt.url,
+                "url": mt.url if include_secrets else mask_url_credentials(str(mt.url or "")),
                 "library_id_or_path": mt.library_id_or_path,
                 "path_prefix": mt.path_prefix,
                 "extra_config_json": (
@@ -610,13 +650,24 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
             }
             for mt in targets
         ],
-        "notification_channels": [
-            {
-                "channel": getattr(n, "channel", None) or getattr(n, "provider", None) or str(n.id),
-                "enabled": bool(getattr(n, "enabled", False)),
-            }
-            for n in notifs
-        ],
+        "notification_channels": (
+            [
+                {"channel": str(ch_k), "enabled": bool(ch_v)}
+                for ch_k, ch_v in sorted(
+                    (
+                        (
+                            json.loads(notifs[0].config_json).get("__channel_enabled")
+                            if notifs and notifs[0].config_json
+                            else {}
+                        )
+                        or {}
+                    ).items()
+                )
+                if str(ch_k).strip() and not str(ch_k).strip().isdigit()
+            ]
+            if notifs
+            else []
+        ),
     }
 
 
@@ -712,6 +763,16 @@ def import_declarative_config(
     builtin_ext_changed = False
 
     # 0. SystemConfig 键值对（白名单校验 + 递归保留已加密/明文旧密钥，拆至薄模块过棘轮）
+    dl = config.get("dl302_settings")
+    video_root = None
+    if isinstance(dl, dict) and "strm_root_dir" in dl:
+        from app.services.music_strm.config_store import CONFIG, check_video_change
+
+        video_root = dl["strm_root_dir"] or "/strm"
+        if not isinstance(video_root, str):
+            raise ValueError("影视目录须为完整路径。")
+        if not isinstance(config.get("system_configs"), dict) or CONFIG not in config["system_configs"]:
+            check_video_change(db, video_root)
     if isinstance(config.get("system_configs"), dict):
         from app.services.backup_restore_parts.system_config_validators import import_declarative_system_configs
 
@@ -719,6 +780,7 @@ def import_declarative_config(
             db,
             config["system_configs"],
             allowed_keys=_DECLARATIVE_ALLOWED_SYSTEM_CONFIG_KEYS,
+            video_root=video_root,
             dry_run=dry_run,
             ignore_non_whitelisted=ignore_non_whitelisted_system_configs,
             diff_entry=diff["system_configs"],
@@ -737,15 +799,12 @@ def import_declarative_config(
         from app.services.backup_restore_parts.system_config_validators import import_declarative_dl302_settings
 
         dl302_changed, dl302_proxy_changed = import_declarative_dl302_settings(
-            db,
-            config["dl302_settings"],
-            allowed_keys=_DECLARATIVE_DL302_KEYS,
-            bool_keys=_DECLARATIVE_DL302_BOOL_KEYS,
-            dry_run=dry_run,
-            diff_entry=diff["dl302_settings"],
-            validate_url_fn=_validate_declarative_url_value,
-            validate_strm_root_fn=validate_strm_root_path,
+            db, config["dl302_settings"], allowed_keys=_DECLARATIVE_DL302_KEYS,
+            bool_keys=_DECLARATIVE_DL302_BOOL_KEYS, dry_run=dry_run, diff_entry=diff["dl302_settings"],
+            validate_url_fn=_validate_declarative_url_value, validate_strm_root_fn=validate_strm_root_path,
         )
+    from app.services.backup_restore_parts.system_config_validators import import_routing_settings
+    warnings = import_routing_settings(db, config, diff, dry_run=dry_run)
 
     # 1. 配额中心配置
     if isinstance(config.get("quota_scheduler"), dict):
@@ -777,11 +836,12 @@ def import_declarative_config(
                 validate_local_organize_path(next_dir, field_name="dir_path")
             next_mode = raw_mode or str(getattr(row, "monitor_mode", "auto") or "auto").strip().lower() or "auto"
             next_account_name = str(item["account_name"]) if "account_name" in item and item["account_name"] is not None else row.account_name
+            src_enabled = _require_strict_bool(item.get("enabled", True), field_name=f"monitor_sources.{name}.enabled", default=True)
             changed = (
                 row.dir_path != next_dir
                 or row.account_name != next_account_name
                 or str(getattr(row, "monitor_mode", "auto") or "auto") != next_mode
-                or bool(row.enabled) != bool(item.get("enabled", True))
+                or bool(row.enabled) != src_enabled
             )
             if changed:
                 diff["monitor_sources"]["update"] += 1
@@ -789,10 +849,11 @@ def import_declarative_config(
                     row.dir_path = next_dir
                     row.account_name = next_account_name
                     row.monitor_mode = next_mode
-                    row.enabled = bool(item.get("enabled", True))
+                    row.enabled = src_enabled
             else:
                 diff["monitor_sources"]["unchanged"] += 1
         else:
+            src_enabled = _require_strict_bool(item.get("enabled", True), field_name=f"monitor_sources.{name}.enabled", default=True)
             src_type = str(item.get("source_type") or "account").strip().lower()
             dir_path = str(item.get("dir_path") or "/")
             if src_type == "local":
@@ -806,7 +867,7 @@ def import_declarative_config(
                         account_name=str(item.get("account_name") or ""),
                         dir_path=dir_path,
                         monitor_mode=raw_mode or "auto",
-                        enabled=bool(item.get("enabled", True)),
+                        enabled=src_enabled,
                     )
                 )
 
@@ -914,12 +975,18 @@ def import_declarative_config(
                     and bool(cur_ov["tmdb_season_skip_unmatched"]) != bool(parsed_ov["tmdb_season_skip_unmatched"])
                 )
             )
+            t_use_tmdb = _require_strict_bool(item.get("use_tmdb", True), field_name=f"monitor_organize_tasks.{name}.use_tmdb", default=True)
+            t_ai_enabled = _require_strict_bool(item.get("ai_enabled", True), field_name=f"monitor_organize_tasks.{name}.ai_enabled", default=True)
+            t_period_tag = _require_strict_bool(item.get("period_tag", True), field_name=f"monitor_organize_tasks.{name}.period_tag", default=True)
+            t_clean_empty = _require_strict_bool(item.get("clean_empty_dirs", False), field_name=f"monitor_organize_tasks.{name}.clean_empty_dirs", default=False)
+            t_move_sidecars = _require_strict_bool(item.get("move_sidecars", False), field_name=f"monitor_organize_tasks.{name}.move_sidecars", default=False)
+            t_enabled = _require_strict_bool(item.get("enabled", True), field_name=f"monitor_organize_tasks.{name}.enabled", default=True)
             changed = (
                 row.target_root != target_root
                 or row.mode != str(item.get("mode") or row.mode)
                 or row.conflict_policy != str(item.get("conflict_policy") or row.conflict_policy or "skip")
                 or row.dedupe_policy != str(item.get("dedupe_policy") or row.dedupe_policy or "off")
-                or bool(row.enabled) != bool(item.get("enabled", True))
+                or bool(row.enabled) != t_enabled
                 or row.post_actions_json != post_json
                 or ("redundant_config" in item and row.redundant_config != validated_rc)
                 or ov_changed
@@ -933,16 +1000,16 @@ def import_declarative_config(
                     row.media_type = str(item.get("media_type") or row.media_type or "auto")
                     row.dir_layout = str(item.get("dir_layout") or row.dir_layout or "auto")
                     row.conflict_policy = str(item.get("conflict_policy") or row.conflict_policy or "skip")
-                    row.use_tmdb = bool(item.get("use_tmdb", True))
-                    row.ai_enabled = bool(item.get("ai_enabled", True))
-                    row.period_tag = bool(item.get("period_tag", True))
-                    row.clean_empty_dirs = bool(item.get("clean_empty_dirs", False))
+                    row.use_tmdb = t_use_tmdb
+                    row.ai_enabled = t_ai_enabled
+                    row.period_tag = t_period_tag
+                    row.clean_empty_dirs = t_clean_empty
                     row.dedupe_policy = str(item.get("dedupe_policy") or row.dedupe_policy or "off")
-                    row.move_sidecars = bool(item.get("move_sidecars", False))
+                    row.move_sidecars = t_move_sidecars
                     row.post_actions_json = post_json
                     if "redundant_config" in item:
                         row.redundant_config = validated_rc
-                    row.enabled = bool(item.get("enabled", True))
+                    row.enabled = t_enabled
                     if src_obj is not None:
                         row.source_id = int(src_obj.id)
                     if ov_changed:
@@ -978,6 +1045,12 @@ def import_declarative_config(
                 target_root=new_target_root,
                 local=(eff_src_type == "local"),
             )
+            t_use_tmdb = _require_strict_bool(item.get("use_tmdb", True), field_name=f"monitor_organize_tasks.{name}.use_tmdb", default=True)
+            t_ai_enabled = _require_strict_bool(item.get("ai_enabled", True), field_name=f"monitor_organize_tasks.{name}.ai_enabled", default=True)
+            t_period_tag = _require_strict_bool(item.get("period_tag", True), field_name=f"monitor_organize_tasks.{name}.period_tag", default=True)
+            t_clean_empty = _require_strict_bool(item.get("clean_empty_dirs", False), field_name=f"monitor_organize_tasks.{name}.clean_empty_dirs", default=False)
+            t_move_sidecars = _require_strict_bool(item.get("move_sidecars", False), field_name=f"monitor_organize_tasks.{name}.move_sidecars", default=False)
+            t_enabled = _require_strict_bool(item.get("enabled", True), field_name=f"monitor_organize_tasks.{name}.enabled", default=True)
             if src_obj is None and not dry_run:
                 continue
             diff["monitor_organize_tasks"]["create"] += 1
@@ -991,15 +1064,15 @@ def import_declarative_config(
                     media_type=str(item.get("media_type") or "auto"),
                     dir_layout=str(item.get("dir_layout") or "auto"),
                     conflict_policy=str(item.get("conflict_policy") or "skip"),
-                    use_tmdb=bool(item.get("use_tmdb", True)),
-                    ai_enabled=bool(item.get("ai_enabled", True)),
-                    period_tag=bool(item.get("period_tag", True)),
-                    clean_empty_dirs=bool(item.get("clean_empty_dirs", False)),
+                    use_tmdb=t_use_tmdb,
+                    ai_enabled=t_ai_enabled,
+                    period_tag=t_period_tag,
+                    clean_empty_dirs=t_clean_empty,
                     dedupe_policy=str(item.get("dedupe_policy") or "off"),
-                    move_sidecars=bool(item.get("move_sidecars", False)),
+                    move_sidecars=t_move_sidecars,
                     post_actions_json=item.get("post_actions_json"),
                     redundant_config=validated_new_rc,
-                    enabled=bool(item.get("enabled", True)),
+                    enabled=t_enabled,
                 )
                 db.add(new_task)
                 db.flush()
@@ -1062,28 +1135,57 @@ def import_declarative_config(
         tkind = str(item.get("kind") or "emby").strip()
         tlib = item.get("library_id_or_path")
         tprefix = item.get("path_prefix")
-        tenabled = bool(item.get("enabled", True))
-        raw_tok = item.get("token")
-        tok_valid = raw_tok if (isinstance(raw_tok, str) and raw_tok.strip() and not is_masked_secret_placeholder(raw_tok)) else None
+        tenabled = _require_strict_bool(item.get("enabled", True), field_name=f"media_targets.{tname}.enabled", default=True)
+        # Phase 4-3 (D-01): Parse ALL 4 secret columns + unify extra_config / extra_config_json
+        secret_updates: dict[str, str | None] = {}
+        for sf in ("token", "password", "secret", "api_key"):
+            raw_sv = item.get(sf)
+            secret_updates[sf] = (
+                raw_sv.strip()
+                if (
+                    isinstance(raw_sv, str)
+                    and raw_sv.strip()
+                    and not is_masked_secret_placeholder(raw_sv)
+                    and "****" not in raw_sv
+                )
+                else None
+            )
+        has_extra_key = ("extra_config" in item and item["extra_config"] is not None) or (
+            "extra_config_json" in item and item["extra_config_json"] is not None
+        )
+        unified_extra_obj: Any = None
+        unified_extra_str: str | None = None
+        if "extra_config" in item and item["extra_config"] is not None:
+            raw_ec = item["extra_config"]
+            if isinstance(raw_ec, (dict, list)):
+                unified_extra_obj = raw_ec
+                unified_extra_str = json.dumps(raw_ec, ensure_ascii=False)
+            elif isinstance(raw_ec, str) and raw_ec.strip() and not is_masked_secret_placeholder(raw_ec):
+                unified_extra_str = raw_ec.strip()
+                try:
+                    unified_extra_obj = json.loads(unified_extra_str)
+                except (TypeError, ValueError):
+                    unified_extra_obj = None
+        elif "extra_config_json" in item and item["extra_config_json"] is not None:
+            raw_ex = item["extra_config_json"]
+            if isinstance(raw_ex, (dict, list)):
+                unified_extra_obj = raw_ex
+                unified_extra_str = json.dumps(raw_ex, ensure_ascii=False)
+            elif isinstance(raw_ex, str) and raw_ex.strip() and not is_masked_secret_placeholder(raw_ex):
+                unified_extra_str = raw_ex.strip()
+                try:
+                    unified_extra_obj = json.loads(unified_extra_str)
+                except (TypeError, ValueError):
+                    unified_extra_obj = None
         if tname in existing_targets:
             row = existing_targets[tname]
-            if row.url and not is_same_origin(turl, row.url):
+            is_cross_origin = bool(row.url and not is_same_origin(turl, row.url))
+            if is_cross_origin:
                 for sf in ("token", "password", "secret", "api_key"):
                     existing_secret = getattr(row, sf, None)
                     if not (isinstance(existing_secret, str) and existing_secret.strip()):
                         continue
-                    raw_sv = item.get(sf)
-                    sv_valid = (
-                        raw_sv.strip()
-                        if (
-                            isinstance(raw_sv, str)
-                            and raw_sv.strip()
-                            and not is_masked_secret_placeholder(raw_sv)
-                            and "****" not in raw_sv
-                        )
-                        else None
-                    )
-                    if sv_valid is None:
+                    if secret_updates[sf] is None:
                         raise ValueError(
                             f"更换媒体库目标 {tname} 的地址时必须提供新的 {sf}（安全策略禁止将已保存密钥发往其他主机）"
                         )
@@ -1095,30 +1197,21 @@ def import_declarative_config(
                     except (TypeError, ValueError):
                         prev_extra_obj = None
                 if isinstance(prev_extra_obj, (dict, list)):
-                    in_extra_obj: Any = None
-                    has_in_extra = False
-                    if isinstance(item.get("extra_config"), (dict, list)):
-                        in_extra_obj = item["extra_config"]
-                        has_in_extra = True
-                    elif isinstance(item.get("extra_config_json"), str) and item["extra_config_json"].strip():
-                        try:
-                            in_extra_obj = json.loads(item["extra_config_json"])
-                            has_in_extra = isinstance(in_extra_obj, (dict, list))
-                        except (TypeError, ValueError):
-                            in_extra_obj = None
                     _assert_no_inherited_secrets_recursive(
                         prev_extra_obj,
-                        in_extra_obj,
-                        has_in_node=has_in_extra,
+                        unified_extra_obj,
+                        has_in_node=isinstance(unified_extra_obj, (dict, list)),
                         context_label=f"media_targets.{tname}.extra_config",
                     )
             next_extra_json = row.extra_config_json
-            if "extra_config_json" in item and item["extra_config_json"] is not None:
-                raw_ex = item["extra_config_json"]
-                if isinstance(raw_ex, dict):
-                    next_extra_json = json.dumps(raw_ex, ensure_ascii=False)
-                elif isinstance(raw_ex, str) and not is_masked_secret_placeholder(raw_ex):
-                    next_extra_json = raw_ex
+            if has_extra_key and unified_extra_str is not None:
+                next_extra_json = unified_extra_str
+            elif is_cross_origin:
+                next_extra_json = None
+            secret_changed = any(
+                (secret_updates[sf] is not None and getattr(row, sf, None) != secret_updates[sf])
+                for sf in ("token", "password", "secret", "api_key")
+            )
             changed = (
                 row.kind != tkind
                 or row.url != turl
@@ -1126,7 +1219,7 @@ def import_declarative_config(
                 or row.path_prefix != tprefix
                 or row.extra_config_json != next_extra_json
                 or bool(row.enabled) != tenabled
-                or (tok_valid is not None and row.token != tok_valid)
+                or secret_changed
             )
             if changed:
                 diff["media_targets"]["update"] += 1
@@ -1137,17 +1230,14 @@ def import_declarative_config(
                     row.path_prefix = tprefix
                     row.extra_config_json = next_extra_json
                     row.enabled = tenabled
-                    if tok_valid is not None:
-                        row.token = tok_valid
+                    for sf in ("token", "password", "secret", "api_key"):
+                        if secret_updates[sf] is not None:
+                            setattr(row, sf, secret_updates[sf])
+                        elif is_cross_origin:
+                            setattr(row, sf, None)
             else:
                 diff["media_targets"]["unchanged"] += 1
         else:
-            raw_ex_new = item.get("extra_config_json")
-            new_extra_json = (
-                json.dumps(raw_ex_new, ensure_ascii=False)
-                if isinstance(raw_ex_new, dict)
-                else (raw_ex_new if isinstance(raw_ex_new, str) and not is_masked_secret_placeholder(raw_ex_new) else None)
-            )
             diff["media_targets"]["create"] += 1
             if not dry_run:
                 db.add(
@@ -1157,9 +1247,12 @@ def import_declarative_config(
                         url=turl,
                         library_id_or_path=tlib,
                         path_prefix=tprefix,
-                        extra_config_json=new_extra_json,
+                        extra_config_json=unified_extra_str,
                         enabled=tenabled,
-                        token=tok_valid,
+                        token=secret_updates["token"],
+                        password=secret_updates["password"],
+                        secret=secret_updates["secret"],
+                        api_key=secret_updates["api_key"],
                     )
                 )
 
@@ -1176,7 +1269,7 @@ def import_declarative_config(
             ch_key = str(item.get("channel") or "").strip()
             if not ch_key or ch_key.isdigit():
                 continue
-            want = bool(item.get("enabled", False))
+            want = _require_strict_bool(item.get("enabled", False), field_name=f"notification_channels.{ch_key}.enabled", default=False)
             if ch_key in enabled_map:
                 if bool(enabled_map[ch_key]) != want:
                     diff["notification_channels"]["update"] += 1
@@ -1200,71 +1293,70 @@ def import_declarative_config(
             summary=f"声明式配置导入完成：{json.dumps(diff, ensure_ascii=False)}",
             detail=diff,
         )
-        # v2.50.0 (M-19): 导入生效后自动热同步监控源索引、本地实时监听、调度器与播放面缓存
         ms_changed = (diff["monitor_sources"]["create"] + diff["monitor_sources"]["update"]) > 0
-        if ms_changed:
+        from app.db.session import after_session_commit
+        from app.services.builtin_extensions import is_builtin_module_enabled
+        library_health = builtin_ext_changed and is_builtin_module_enabled(db, "library_health")
+        openlist_drive = builtin_ext_changed and is_builtin_module_enabled(db, "openlist_drive")
+
+        def reload_after_commit():
+            if ms_changed:
+                try:
+                    from app.extensions.runtime.task_scheduler import task_scheduler_manager
+                    from app.services.monitor_organize.internal_hook import invalidate_monitor_source_index
+                    from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
+
+                    invalidate_monitor_source_index()
+                    local_monitor_watch_manager.sync_watches()
+                    task_scheduler_manager.reload()
+                except Exception as exc:
+                    logger.debug("config_import post-hook monitor reload skipped err=%s", exc)
+            if accel_config_changed:
+                try:
+                    from app.services import core_client
+                    from app.services.playback_sync import notify_playback_sync
+
+                    # 单进程（inprocess）下 notify_playback_sync(accel_only=True) 故意短路不刷新本地缓存，
+                    # 故先走 core_client 失效本地再保留兼容通知；双进程与 CORE_BASE_URL 外部模式仅发 1 次 HTTP 推送。
+                    if core_client.get_core_mode() == "inprocess":
+                        core_client.notify_core_sync(accel_only=True)
+                    notify_playback_sync(accel_only=True)
+                except Exception as exc:
+                    logger.debug("config_import post-hook playback_accel sync skipped err=%s", exc)
+            if dl302_changed:
+                try:
+                    from app.services.playback_sync import notify_playback_sync
+
+                    notify_playback_sync(reload_reverse_proxy=dl302_proxy_changed, clear_dl2_cache=True)
+                except Exception as exc:
+                    logger.debug("config_import post-hook playback sync skipped err=%s", exc)
+            if builtin_ext_changed:
+                try:
+                    from app.extensions.runtime.task_scheduler import task_scheduler_manager
+                    from app.services.builtin_extensions import apply_builtin_extension_schedules
+
+                    apply_builtin_extension_schedules(task_scheduler_manager, library_health_enabled=library_health)
+                    from app.services.openlist_drive_plugin import notify_openlist_plugin_state_changed
+
+                    notify_openlist_plugin_state_changed(enabled=openlist_drive)
+                except Exception as exc:
+                    logger.debug("config_import post-hook builtin_extensions schedule sync skipped err=%s", exc)
             try:
-                from app.extensions.runtime.task_scheduler import task_scheduler_manager
-                from app.services.monitor_organize.internal_hook import invalidate_monitor_source_index
-                from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
+                from app.services import offline_downloads
+                from app.services.dl302_strm_parts.audit import invalidate_strm_prefix_audit_cache
 
-                invalidate_monitor_source_index()
-                local_monitor_watch_manager.sync_watches()
-                task_scheduler_manager.reload()
+                offline_downloads.mark_pending_offline_tasks_dirty()
+                invalidate_strm_prefix_audit_cache()
             except Exception as exc:
-                logger.debug("config_import post-hook monitor reload skipped err=%s", exc)
-        if accel_config_changed:
-            try:
-                from app.services import core_client
-                from app.services.playback_sync import notify_playback_sync
-
-                # 单进程（inprocess）下 notify_playback_sync(accel_only=True) 故意短路不刷新本地缓存，
-                # 故先走 core_client 失效本地再保留兼容通知；双进程与 CORE_BASE_URL 外部模式仅发 1 次 HTTP 推送。
-                if core_client.get_core_mode() == "inprocess":
-                    core_client.notify_core_sync(accel_only=True)
-                notify_playback_sync(accel_only=True)
-            except Exception as exc:
-                logger.debug("config_import post-hook playback_accel sync skipped err=%s", exc)
-        if dl302_changed:
-            try:
-                from app.services.playback_sync import notify_playback_sync
-
-                notify_playback_sync(reload_reverse_proxy=dl302_proxy_changed, clear_dl2_cache=True)
-            except Exception as exc:
-                logger.debug("config_import post-hook playback sync skipped err=%s", exc)
-        if builtin_ext_changed:
-            try:
-                from app.extensions.runtime.task_scheduler import task_scheduler_manager
-                from app.services.builtin_extensions import (
-                    apply_builtin_extension_schedules,
-                    is_builtin_module_enabled,
-                )
-
-                apply_builtin_extension_schedules(
-                    task_scheduler_manager,
-                    library_health_enabled=is_builtin_module_enabled(db, "library_health"),
-                )
-                from app.services.openlist_drive_plugin import notify_openlist_plugin_state_changed
-
-                notify_openlist_plugin_state_changed(
-                    enabled=is_builtin_module_enabled(db, "openlist_drive"),
-                )
-            except Exception as exc:
-                logger.debug("config_import post-hook builtin_extensions schedule sync skipped err=%s", exc)
-        try:
-            from app.services import offline_downloads
-            from app.services.dl302_strm_parts.audit import invalidate_strm_prefix_audit_cache
-
-            offline_downloads.mark_pending_offline_tasks_dirty()
-            invalidate_strm_prefix_audit_cache()
-        except Exception as exc:
-            logger.debug("config_import post-hook state invalidation skipped err=%s", exc)
+                logger.debug("config_import post-hook state invalidation skipped err=%s", exc)
+        after_session_commit(db, reload_after_commit)
     return {
         "ok": True,
         "dry_run": bool(dry_run),
         "diff": diff,
         "applied": {} if dry_run else diff,
         "skipped_system_config_keys": skipped_system_config_keys,
+        "warnings": warnings,
     }
 
 
@@ -1291,239 +1383,196 @@ _BACKUP_SECRET_CONFIG_KEYS = {
 
 
 def _scrub_sqlite_snapshot_secrets(conn: sqlite3.Connection) -> None:
-    """v2.38.0 凭据硬化：include_secrets=False 时对临时快照副本全表脱敏，不触碰线上主库。"""
-    cur = conn.cursor()
-    tables = {row[0] for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    """v2.38.0 / Phase 4-3 (C-03): include_secrets=False 时对临时快照副本全表脱敏，不触碰线上主库。"""
+    from app.services.backup_restore_parts.scrub_sqlite import scrub_sqlite_snapshot_secrets_full
 
-    def _table_cols(tbl: str) -> set[str]:
-        return {str(r[1]) for r in cur.execute(f'PRAGMA table_info("{tbl}")').fetchall()}
+    scrub_sqlite_snapshot_secrets_full(
+        conn, backup_secret_config_keys=_BACKUP_SECRET_CONFIG_KEYS,
+        redact_nested_fn=_redact_nested_secrets, redact_system_config_fn=_redact_system_config_value,
+    )
 
-    if "drive_accounts" in tables:
-        rows = cur.execute("SELECT id, config_json FROM drive_accounts").fetchall()
-        for acc_id, raw_cfg in rows:
-            cleaned_cfg: dict[str, Any] = {}
-            if raw_cfg:
-                try:
-                    parsed = json.loads(raw_cfg)
-                    if isinstance(parsed, dict):
-                        for k, v in parsed.items():
-                            kl = str(k).lower()
-                            if kl in _BACKUP_SECRET_CONFIG_KEYS or any(
-                                w in kl for w in ("cookie", "password", "token", "secret", "authorization")
-                            ):
-                                continue
-                            cleaned_cfg[k] = v
-                except Exception as exc:
-                    logger.debug("脱敏备份副本 drive_accounts.config_json 失败 id=%s err=%s", acc_id, exc)
-            cur.execute(
-                "UPDATE drive_accounts SET cookie = '', config_json = ? WHERE id = ?",
-                (json.dumps(cleaned_cfg, ensure_ascii=False), acc_id),
-            )
-    if "drive_account_token_locks" in tables:
-        cur.execute("DELETE FROM drive_account_token_locks")
-    for mt_tbl in ("external_media_targets", "media_targets"):
-        if mt_tbl in tables:
-            cols = _table_cols(mt_tbl)
-            sets = [f"{c} = ''" for c in ("token", "password", "secret", "api_key") if c in cols]
-            if sets:
-                cur.execute(f"UPDATE {mt_tbl} SET " + ", ".join(sets))
-            if "extra_config_json" in cols:
-                extra_rows = cur.execute(
-                    f"SELECT id, extra_config_json FROM {mt_tbl} WHERE extra_config_json IS NOT NULL AND extra_config_json != ''"
-                ).fetchall()
-                for mt_id, raw_extra in extra_rows:
-                    try:
-                        parsed_extra = json.loads(raw_extra)
-                        cleaned_extra = _redact_nested_secrets(parsed_extra)
-                        cur.execute(
-                            f"UPDATE {mt_tbl} SET extra_config_json = ? WHERE id = ?",
-                            (json.dumps(cleaned_extra, ensure_ascii=False), mt_id),
-                        )
-                    except Exception as exc:
-                        logger.debug("脱敏备份副本 %s.extra_config_json 失败 id=%s err=%s", mt_tbl, mt_id, exc)
-                        cur.execute(f"UPDATE {mt_tbl} SET extra_config_json = '{{}}' WHERE id = ?", (mt_id,))
-    if "notification_settings" in tables:
-        cur.execute("UPDATE notification_settings SET config_json = '{}' WHERE config_json IS NOT NULL")
-    if "system_configs" in tables:
-        sc_rows = cur.execute("SELECT id, config_key, config_json FROM system_configs").fetchall()
-        for sc_id, sc_key, sc_raw in sc_rows:
-            if sc_raw is None:
-                continue
-            if is_encrypted(sc_raw):
-                cur.execute("UPDATE system_configs SET config_json = '{}' WHERE id = ?", (sc_id,))
-            else:
-                redacted = _redact_system_config_value(str(sc_key or ""), str(sc_raw))
-                cur.execute("UPDATE system_configs SET config_json = ? WHERE id = ?", (redacted, sc_id))
-    if "users" in tables:
-        cur.execute("UPDATE users SET hashed_password = ''")
-    if "refresh_tokens" in tables:
-        cur.execute("DELETE FROM refresh_tokens")
-    if "workflows" in tables:
-        cols = _table_cols("workflows")
-        if "webhook_token" in cols:
-            cur.execute("UPDATE workflows SET webhook_token = NULL WHERE webhook_token IS NOT NULL")
-    if "push_subscriptions" in tables:
-        cur.execute("DELETE FROM push_subscriptions")
-    if "tmdb_settings" in tables:
-        cur.execute("UPDATE tmdb_settings SET config_json = '{}' WHERE config_json IS NOT NULL")
-    if "openlist_settings" in tables:
-        cols = _table_cols("openlist_settings")
-        if "token" in cols:
-            cur.execute("UPDATE openlist_settings SET token = NULL WHERE token IS NOT NULL")
-    if "resource_search_sources" in tables:
-        rs_rows = cur.execute("SELECT id, config_json FROM resource_search_sources").fetchall()
-        for rs_id, rs_raw in rs_rows:
-            if not rs_raw:
-                continue
-            try:
-                parsed = json.loads(rs_raw)
-                cleaned = _redact_nested_secrets(parsed)
-                cur.execute(
-                    "UPDATE resource_search_sources SET config_json = ? WHERE id = ?",
-                    (json.dumps(cleaned, ensure_ascii=False), rs_id),
-                )
-            except Exception as exc:
-                logger.debug("脱敏备份副本 resource_search_sources 失败 id=%s err=%s", rs_id, exc)
-                cur.execute("UPDATE resource_search_sources SET config_json = '{}' WHERE id = ?", (rs_id,))
-    if "hdhive_accounts" in tables:
-        cols = _table_cols("hdhive_accounts")
-        sets = [f"{c} = NULL" for c in ("app_secret", "access_token", "refresh_token") if c in cols]
-        if sets:
-            cur.execute("UPDATE hdhive_accounts SET " + ", ".join(sets))
-    for cfg_tbl in ("plugin_configs", "sync_plugin_configs", "subreq_channel_states"):
-        if cfg_tbl in tables:
-            cur.execute(f"UPDATE {cfg_tbl} SET config_json = '{{}}' WHERE config_json IS NOT NULL")
-    if "subreq_requests" in tables:
-        cols = _table_cols("subreq_requests")
-        if "reply_token" in cols:
-            cur.execute("UPDATE subreq_requests SET reply_token = NULL WHERE reply_token IS NOT NULL")
-    if "dl302_settings" in tables:
-        cols = _table_cols("dl302_settings")
-        if "config_kv" in cols:
-            from app.core.net_safety import mask_url_credentials
-            from app.services.dl302_settings import (
-                DL302_DL2_URL_TOKEN_KEY,
-                DL302_PROXY_URL_KEY,
-                parse_dl302_config_kv,
-                serialize_dl302_config_kv,
-            )
 
-            dl_rows = cur.execute("SELECT id, config_kv FROM dl302_settings").fetchall()
-            for dl_id, dl_kv in dl_rows:
-                if not dl_kv:
-                    continue
-                kv_map = parse_dl302_config_kv(str(dl_kv))
-                dirty_kv = False
-                if DL302_DL2_URL_TOKEN_KEY in kv_map:
-                    kv_map.pop(DL302_DL2_URL_TOKEN_KEY, None)
-                    dirty_kv = True
-                if DL302_PROXY_URL_KEY in kv_map:
-                    raw_p = str(kv_map.get(DL302_PROXY_URL_KEY) or "")
-                    if "@" in raw_p:
-                        kv_map[DL302_PROXY_URL_KEY] = mask_url_credentials(raw_p)
-                        dirty_kv = True
-                if dirty_kv:
-                    cur.execute(
-                        "UPDATE dl302_settings SET config_kv = ? WHERE id = ?",
-                        (serialize_dl302_config_kv(kv_map), dl_id),
-                    )
-    if "edge_gateway_nodes" in tables:
-        cols = _table_cols("edge_gateway_nodes")
-        edge_sets: list[str] = []
-        if "secret_encrypted" in cols:
-            edge_sets.append("secret_encrypted = ''")
-        if "prev_secret_encrypted" in cols:
-            edge_sets.append("prev_secret_encrypted = NULL")
-        if "prev_secret_expires_at" in cols:
-            edge_sets.append("prev_secret_expires_at = NULL")
-        if edge_sets:
-            cur.execute("UPDATE edge_gateway_nodes SET " + ", ".join(edge_sets))
-    conn.commit()
-    try:
-        conn.execute("VACUUM")
-    except Exception as exc:
-        logger.debug("脱敏备份副本 VACUUM 略过: %s", exc)
+def _sha256_file_stream(path: Path, *, chunk_size: int = 65536) -> str:
+    """分块流式计算文件 SHA-256（PM-19：避免大体积 SQLite/ZIP 整包读入内存）。"""
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        while True:
+            chunk = fp.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _stream_file_to_zip_and_sha256(
+    zf: zipfile.ZipFile,
+    fpath: Path,
+    arcname: str,
+    *,
+    max_member_bytes: int,
+    remaining_total_bytes: int,
+) -> tuple[str, int]:
+    """单遍流式写入 ZIP 并同步计算 SHA-256 与恢复容量契约校验（避免双读 TOCTOU 及超限快照发布）。"""
+    h = hashlib.sha256()
+    written = 0
+    cap = min(max_member_bytes, max(0, remaining_total_bytes))
+    with fpath.open("rb") as src, zf.open(arcname, "w") as dst:
+        while True:
+            chunk = src.read(256 * 1024)
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > cap:
+                raise ValueError(f"安全限制：备份成员或总体积超出恢复上限（{arcname}）")
+            h.update(chunk)
+            dst.write(chunk)
+    return h.hexdigest(), written
 
 
 def create_backup_snapshot(db: Session, *, tag: str | None = None, include_secrets: bool = False) -> dict[str, Any]:
-    """创建一致性 ZIP 备份快照（默认 include_secrets=False 不含 secrets.json 与 cookie/token 凭据）。"""
+    """创建一致性 ZIP 备份快照（默认 include_secrets=False 不含 secrets.json 与 cookie/token 凭据；PM-19 同盘原子发布 + 单遍流式哈希 + 统一恢复上限校验）。"""
+    import secrets
+    from app.services.backup_upload import (
+        MAX_BACKUP_MANIFEST_BYTES,
+        MAX_BACKUP_MEMBER_BYTES,
+        MAX_BACKUP_UNCOMPRESSED_BYTES,
+        MAX_BACKUP_ZIP_ENTRIES,
+    )
+
+    root_dir = backup_dir()
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     clean_tag = re.sub(r"[^A-Za-z0-9_-]+", "", str(tag or "").strip())[:24]
-    filename = f"cloudautostrm-backup-{ts}{('-' + clean_tag) if clean_tag else ''}.zip"
-    target = backup_dir() / filename
+    uniq = secrets.token_hex(3)
+    filename = f"cloudautostrm-backup-{ts}-{uniq}{('-' + clean_tag) if clean_tag else ''}.zip"
+    target = root_dir / filename
 
-    config_bytes = json.dumps(export_declarative_config(db, include_secrets=False), ensure_ascii=False, indent=2).encode("utf-8")
+    with Session(db.get_bind(), autoflush=False) as reader:
+        config_bytes = json.dumps(export_declarative_config(reader, include_secrets=bool(include_secrets)),
+                                  ensure_ascii=False, indent=2).encode("utf-8")
+    if len(config_bytes) > MAX_BACKUP_MEMBER_BYTES or len(config_bytes) > MAX_BACKUP_UNCOMPRESSED_BYTES:
+        raise ValueError("安全限制：config_export.json 体积超出恢复上限")
+    total_written = len(config_bytes)
     checksums: dict[str, str] = {"config_export.json": _sha256_bytes(config_bytes)}
     included_files: list[str] = ["config_export.json"]
 
     sqlite_path = _resolve_sqlite_path()
     cas_store_dir = _target_cas_store_dir()
     secrets_path = Path(settings.resolved_app_data_dir) / "secrets.json"
+    db_dialect = str(getattr(getattr(db.get_bind(), "dialect", None), "name", "sqlite3") or "sqlite3")
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_zip = Path(tmpdir) / filename
-        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("config_export.json", config_bytes)
+    tmp_zip = root_dir / f".tmpcreate-{secrets.token_hex(6)}.zip"
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+                zf.writestr("config_export.json", config_bytes)
+                del config_bytes
 
-            if sqlite_path is not None and sqlite_path.exists():
-                snap_db = Path(tmpdir) / "database.sqlite3"
-                src_conn = sqlite3.connect(str(sqlite_path))
-                dst_conn = sqlite3.connect(str(snap_db))
-                try:
-                    src_conn.backup(dst_conn)
-                    if not include_secrets:
-                        _scrub_sqlite_snapshot_secrets(dst_conn)
-                finally:
-                    dst_conn.close()
-                    src_conn.close()
-                db_bytes = snap_db.read_bytes()
-                zf.writestr("database.sqlite3", db_bytes)
-                checksums["database.sqlite3"] = _sha256_bytes(db_bytes)
-                included_files.append("database.sqlite3")
+                if sqlite_path is not None and sqlite_path.exists():
+                    snap_db = Path(tmpdir) / "database.sqlite3"
+                    src_conn = sqlite3.connect(str(sqlite_path), timeout=30.0)
+                    dst_conn = sqlite3.connect(str(snap_db))
+                    try:
+                        src_conn.backup(dst_conn)
+                        if include_secrets:
+                            scrub_slot_runtime(dst_conn)
+                        else:
+                            _scrub_sqlite_snapshot_secrets(dst_conn)
+                    finally:
+                        dst_conn.close()
+                        src_conn.close()
+                    digest_db, n_db = _stream_file_to_zip_and_sha256(
+                        zf, snap_db, "database.sqlite3",
+                        max_member_bytes=MAX_BACKUP_MEMBER_BYTES,
+                        remaining_total_bytes=MAX_BACKUP_UNCOMPRESSED_BYTES - total_written,
+                    )
+                    total_written += n_db
+                    checksums["database.sqlite3"] = digest_db
+                    included_files.append("database.sqlite3")
+                elif sqlite_path is None:
+                    from app.services.backup_restore_parts.mysql_logical_snapshot import write_mysql_logical_snapshot
 
-            if cas_store_dir.exists() and cas_store_dir.is_dir() and not cas_store_dir.is_symlink():
-                cas_root_resolved = cas_store_dir.resolve()
-                cas_files: list[tuple[str, Path]] = []
-                for dirpath, dirnames, filenames in os.walk(cas_root_resolved, followlinks=False):
-                    dirnames[:] = sorted(d for d in dirnames if not (Path(dirpath) / d).is_symlink())
-                    for fname in sorted(filenames):
-                        fpath = Path(dirpath) / fname
-                        if fpath.is_symlink() or not fpath.is_file():
-                            continue
-                        if fpath.suffix.lower() != ".cas":
-                            continue
-                        if not is_path_within(fpath, cas_root_resolved, strict_child=True):
-                            continue
-                        rel_posix = fpath.resolve().relative_to(cas_root_resolved).as_posix()
-                        cas_files.append((f"cas_store/{rel_posix}", fpath))
-                for arcname, fpath in sorted(cas_files, key=lambda x: x[0]):
-                    c_bytes = fpath.read_bytes()
-                    zf.writestr(arcname, c_bytes)
-                    checksums[arcname] = _sha256_bytes(c_bytes)
-                    included_files.append(arcname)
+                    mysql_tmp = Path(tmpdir) / "database.mysql.json"
+                    with mysql_tmp.open("wb") as target_stream:  # media-fs-perm: allowed-private-data
+                        write_mysql_logical_snapshot(
+                            db, target_stream, include_secrets=include_secrets,
+                            max_bytes=min(MAX_BACKUP_MEMBER_BYTES, MAX_BACKUP_UNCOMPRESSED_BYTES - total_written),
+                        )
+                    digest_my, n_my = _stream_file_to_zip_and_sha256(
+                        zf, mysql_tmp, "database.mysql.json",
+                        max_member_bytes=MAX_BACKUP_MEMBER_BYTES,
+                        remaining_total_bytes=MAX_BACKUP_UNCOMPRESSED_BYTES - total_written,
+                    )
+                    total_written += n_my
+                    checksums["database.mysql.json"] = digest_my
+                    included_files.append("database.mysql.json")
 
-            if include_secrets and secrets_path.exists() and secrets_path.is_file():
-                sec_bytes = secrets_path.read_bytes()
-                zf.writestr("secrets.json", sec_bytes)
-                checksums["secrets.json"] = _sha256_bytes(sec_bytes)
-                included_files.append("secrets.json")
+                if cas_store_dir.exists() and cas_store_dir.is_dir() and not cas_store_dir.is_symlink():
+                    from app.services.backup_restore_parts.archive import cas_backup_files
 
-            all_archive_files = [*included_files, "manifest.json"]
-            manifest = {
-                "app": APP_BRAND,
-                "version": APP_VERSION,
-                "created_at": datetime.now(timezone.utc).isoformat(),
-                "include_secrets": bool(include_secrets),
-                "files": all_archive_files,
-                "sha256": checksums,
-            }
-            zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
+                    files = cas_backup_files(cas_store_dir, MAX_BACKUP_ZIP_ENTRIES - len(included_files) - 2)
+                    for arcname, fpath in files:
+                        digest_cas, n_cas = _stream_file_to_zip_and_sha256(
+                            zf,
+                            fpath,
+                            arcname,
+                            max_member_bytes=MAX_BACKUP_MEMBER_BYTES,
+                            remaining_total_bytes=MAX_BACKUP_UNCOMPRESSED_BYTES - total_written,
+                        )
+                        total_written += n_cas
+                        checksums[arcname] = digest_cas
+                        included_files.append(arcname)
 
-        target.write_bytes(tmp_zip.read_bytes())
-        try:
-            os.chmod(target, 0o600)
-        except OSError as exc:
-            logger.debug("设置备份文件 600 权限略过: %s", exc)
+                if include_secrets:
+                    from app.services import license_runtime
+                    for name, data in license_runtime.backup_files().items():
+                        total_written += len(data)
+                        if total_written > MAX_BACKUP_UNCOMPRESSED_BYTES or len(included_files) + 3 > MAX_BACKUP_ZIP_ENTRIES:
+                            raise ValueError("授权备份超出恢复上限")
+                        zf.writestr(name, data)
+                        checksums[name] = _sha256_bytes(data)
+                        included_files.append(name)
+                if include_secrets and secrets_path.exists() and secrets_path.is_file():
+                    sec_bytes = secrets_path.read_bytes()
+                    if len(sec_bytes) > MAX_BACKUP_MEMBER_BYTES:
+                        raise ValueError("安全限制：secrets.json 体积超出单成员恢复上限")
+                    total_written += len(sec_bytes)
+                    if total_written > MAX_BACKUP_UNCOMPRESSED_BYTES:
+                        raise ValueError("安全限制：备份包总解压体积超出恢复上限")
+                    zf.writestr("secrets.json", sec_bytes)
+                    checksums["secrets.json"] = _sha256_bytes(sec_bytes)
+                    included_files.append("secrets.json")
+
+                all_archive_files = [*included_files, "manifest.json"]
+                generation_id = f"gen-{ts}-{uniq}"
+                manifest = {
+                    "app": APP_BRAND,
+                    "version": APP_VERSION,
+                    "schema_version": 2,
+                    "generation_id": generation_id,
+                    "db_dialect": db_dialect,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "include_secrets": bool(include_secrets),
+                    "files": all_archive_files,
+                    "sha256": checksums,
+                }
+                manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+                if len(manifest_bytes) > MAX_BACKUP_MANIFEST_BYTES or len(manifest_bytes) > MAX_BACKUP_MEMBER_BYTES:
+                    raise ValueError("安全限制：manifest.json 体积超出恢复上限")
+                if total_written + len(manifest_bytes) > MAX_BACKUP_UNCOMPRESSED_BYTES:
+                    raise ValueError("安全限制：备份包总解压体积超出恢复上限")
+                zf.writestr("manifest.json", manifest_bytes)
+
+            try:
+                os.chmod(tmp_zip, 0o600)
+            except OSError as exc:
+                logger.debug("设置备份临时文件 600 权限略过: %s", exc)
+            os.replace(str(tmp_zip), str(target))
+    finally:
+        if tmp_zip.exists():
+            try:
+                tmp_zip.unlink()
+            except OSError as exc:
+                logger.debug("清理备份临时文件略过: %s", exc)
 
     size_bytes = target.stat().st_size
     operation_logs.write_operation_log(
@@ -1555,7 +1604,8 @@ def list_backup_snapshots() -> list[dict[str, Any]]:
         manifest: dict[str, Any] = {}
         archive_names: list[str] = []
         try:
-            with zipfile.ZipFile(p, "r") as zf:
+            from app.services.backup_restore_parts.archive import open_backup_zip
+            with open_backup_zip(p) as zf:
                 archive_names = list(zf.namelist())
                 if "manifest.json" in archive_names:
                     from app.services.backup_upload import read_bounded_zip_manifest
@@ -1578,12 +1628,12 @@ def list_backup_snapshots() -> list[dict[str, Any]]:
     return items
 
 
-def _inspect_sqlite_snapshot(db_bytes: bytes) -> dict[str, Any]:
-    """校验备份包内 SQLite 快照完整性并统计核心业务表记录数。"""
+def _inspect_sqlite_snapshot_file(snap_path: Path) -> dict[str, Any]:
+    """从磁盘流式临时文件校验 SQLite 快照完整性并统计核心表记录数（零全包内存缓冲）。"""
     summary: dict[str, Any] = {
         "integrity_ok": False,
         "integrity_message": "",
-        "size_bytes": len(db_bytes),
+        "size_bytes": int(snap_path.stat().st_size) if snap_path.exists() else 0,
         "tables": {},
     }
     key_tables = (
@@ -1594,49 +1644,88 @@ def _inspect_sqlite_snapshot(db_bytes: bytes) -> dict[str, Any]:
         "operation_logs",
         "playback_records",
     )
+    conn = sqlite3.connect(str(snap_path))
+    try:
+        row = conn.execute("PRAGMA integrity_check").fetchone()
+        msg = str(row[0]) if row else "unknown"
+        summary["integrity_ok"] = msg.lower() == "ok"
+        summary["integrity_message"] = msg
+        existing = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        counts: dict[str, int] = {}
+        for tbl in key_tables:
+            if tbl in existing:
+                cnt_row = conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()
+                counts[tbl] = int(cnt_row[0] if cnt_row else 0)
+        summary["tables"] = counts
+    finally:
+        conn.close()
+    return summary
+
+
+def _inspect_sqlite_snapshot(db_bytes: bytes) -> dict[str, Any]:
+    """校验备份包内 SQLite 快照完整性并统计核心业务表记录数。"""
     with tempfile.TemporaryDirectory() as tmpdir:
         snap_path = Path(tmpdir) / "inspect.sqlite3"
-        snap_path.write_bytes(db_bytes)
-        conn = sqlite3.connect(str(snap_path))
-        try:
-            row = conn.execute("PRAGMA integrity_check").fetchone()
-            msg = str(row[0]) if row else "unknown"
-            summary["integrity_ok"] = msg.lower() == "ok"
-            summary["integrity_message"] = msg
-            existing = {
-                str(r[0])
-                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-            }
-            counts: dict[str, int] = {}
-            for tbl in key_tables:
-                if tbl in existing:
-                    cnt_row = conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()
-                    counts[tbl] = int(cnt_row[0] if cnt_row else 0)
-            summary["tables"] = counts
-        finally:
-            conn.close()
+        snap_path.write_bytes(db_bytes)  # media-fs-perm: allowed-private-data
+        return _inspect_sqlite_snapshot_file(snap_path)
+
+
+def _inspect_dl302_sqlite_snapshot_file(snap_path: Path) -> dict[str, Any]:
+    summary: dict[str, Any] = {
+        "integrity_ok": False,
+        "integrity_message": "",
+        "size_bytes": int(snap_path.stat().st_size) if snap_path.exists() else 0,
+    }
+    conn = sqlite3.connect(str(snap_path))
+    try:
+        row = conn.execute("PRAGMA integrity_check").fetchone()
+        msg = str(row[0]) if row else "unknown"
+        summary["integrity_ok"] = msg.lower() == "ok"
+        summary["integrity_message"] = msg
+    finally:
+        conn.close()
     return summary
 
 
 def _inspect_dl302_sqlite_snapshot(db_bytes: bytes) -> dict[str, Any]:
     """校验备份包内 dl302.sqlite3 快照完整性。"""
-    summary: dict[str, Any] = {
-        "integrity_ok": False,
-        "integrity_message": "",
-        "size_bytes": len(db_bytes),
-    }
     with tempfile.TemporaryDirectory() as tmpdir:
         snap_path = Path(tmpdir) / "inspect_dl302.sqlite3"
-        snap_path.write_bytes(db_bytes)
-        conn = sqlite3.connect(str(snap_path))
-        try:
-            row = conn.execute("PRAGMA integrity_check").fetchone()
-            msg = str(row[0]) if row else "unknown"
-            summary["integrity_ok"] = msg.lower() == "ok"
-            summary["integrity_message"] = msg
-        finally:
-            conn.close()
-    return summary
+        snap_path.write_bytes(db_bytes)  # media-fs-perm: allowed-private-data
+        return _inspect_dl302_sqlite_snapshot_file(snap_path)
+
+
+def _restored_sync_key_changed(secrets_bytes: bytes | None) -> bool:
+    if not secrets_bytes or (os.environ.get("CREDENTIAL_ENCRYPTION_KEY") or "").strip():
+        return False
+    try:
+        payload = json.loads(secrets_bytes)
+    except (ValueError, RecursionError):
+        return True
+    restored_key = payload.get("credential_encryption_key") if isinstance(payload, dict) else None
+    return not isinstance(restored_key, str) or restored_key.strip() != (settings.credential_encryption_key or "").strip()
+
+
+def _migrate_restored_sync_plugins(engine, secrets_bytes: bytes | None) -> None:
+    """整库快照才包含同步插件。跨实例恢复须等重启加载新密钥，避免误判密文损坏。"""
+    from app.services.sync_plugin_legacy_migration import (
+        migrate_retired_legacy_media_sync_plugins, set_deferred_legacy_sync_migration,
+    )
+
+    try:
+        if _restored_sync_key_changed(secrets_bytes):
+            set_deferred_legacy_sync_migration()
+            logger.info("恢复包凭据密钥已变更，重启后迁移旧同步插件")
+            return
+        with Session(engine) as restored:
+            migrate_retired_legacy_media_sync_plugins(restored)
+            restored.commit()
+    except Exception as exc:
+        # 更早的快照可能尚无目标表，重启完成既有数据库升级后再执行。
+        logger.warning("整库恢复后旧同步插件待重启迁移 (%s)", type(exc).__name__)
 
 
 def _run_full_database_restore_post_hooks() -> None:
@@ -1649,12 +1738,12 @@ def _run_full_database_restore_post_hooks() -> None:
         logger.debug("full_database restore post-hook playback sync skipped err=%s", sync_exc)
     try:
         from app.extensions.runtime.task_scheduler import task_scheduler_manager
-        from app.services import offline_downloads
         from app.services.builtin_extensions import apply_builtin_extension_schedules
         from app.services.dl302_strm_parts.audit import invalidate_strm_prefix_audit_cache
         from app.services.monitor_organize.learned_aliases import invalidate_learned_aliases_cache
 
-        offline_downloads.mark_pending_offline_tasks_dirty()
+        # Phase 4-3 (P0-2): Do NOT call offline_downloads.mark_pending_offline_tasks_dirty()
+        # after full_database restore — in-flight offline tasks were intentionally aborted on restore!
         invalidate_strm_prefix_audit_cache()
         invalidate_learned_aliases_cache()
         apply_builtin_extension_schedules(task_scheduler_manager)
@@ -1670,7 +1759,7 @@ def restore_backup_snapshot(
     mode: str = "config_only",
     confirm: bool = False,
 ) -> dict[str, Any]:
-    """R2-92 / v2.62.0: 校验备份清单 SHA256 与路径安全，支持 `config_only` 与 `full_database`（含 dl302.db 与 cas_store/*.cas）。"""
+    """R2-92 / v2.62.0 / Phase 4-3: 流式校验备份清单 SHA256 与路径安全，脱敏包硬禁全库恢复，支持 SQLite/MySQL 8.0 整代恢复。"""
     norm_mode = str(mode or "config_only").strip().lower()
     if norm_mode not in {"config_only", "full_database"}:
         raise ValueError(f"不支持的恢复模式：{mode}（可选 config_only / full_database）")
@@ -1679,353 +1768,205 @@ def restore_backup_snapshot(
     if not target.exists():
         raise FileNotFoundError(f"备份文件不存在：{filename}")
 
-    _MAX_ZIP_MEMBER_BYTES = 512 * 1024 * 1024  # 单成员上限 512 MiB（防 ZIP 炸弹）
-    _MAX_ZIP_TOTAL_BYTES = 1024 * 1024 * 1024  # 总解压上限 1 GiB（防 ZIP 炸弹）
-    _MAX_ZIP_MEMBERS = 10000
+    from app.services.backup_restore_parts.archive import stream_verify_backup
 
-    db_bytes: bytes | None = None
-    dl302_bytes: bytes | None = None
-    secrets_bytes: bytes | None = None
-    cas_store_files: dict[str, bytes] = {}
-    with zipfile.ZipFile(target, "r") as zf:
-        infos = zf.infolist()
-        if len(infos) > _MAX_ZIP_MEMBERS:
-            raise ValueError(f"安全限制：备份包成员数过多（{len(infos)} > {_MAX_ZIP_MEMBERS}）")
-        info_by_name: dict[str, zipfile.ZipInfo] = {}
-        declared_total_bytes = 0
-        for info in infos:
-            if _is_zip_symlink(info):
-                raise ValueError(f"安全限制：备份包包含非法符号链接条目 {info.filename}")
-            if info.is_dir():
-                continue
-            _validate_zip_member_path(
-                info.filename,
-                require_cas_store=info.filename.startswith("cas_store/"),
+    with tempfile.TemporaryDirectory() as stream_dir_str:
+        stream_dir = Path(stream_dir_str)
+        verified = stream_verify_backup(target, dry_run=dry_run, extract_dir=stream_dir)
+        manifest = verified["manifest"]
+        config_data = verified["config_data"]
+        verified_payloads = verified["verified_payloads"]
+        verified_files = verified["verified_files"]
+        sqlite_stream_path: Path | None = verified["sqlite_path"]
+        dl302_stream_path: Path | None = verified["dl302_path"]
+        mysql_json_path: Path | None = verified["mysql_json_path"]
+        secrets_bytes = verified_payloads.get("secrets.json")
+        has_db_snapshot = bool(verified["has_db_snapshot"] and sqlite_stream_path is not None and sqlite_stream_path.exists())
+        has_mysql_snapshot = bool(verified["has_mysql_snapshot"] and mysql_json_path is not None and mysql_json_path.exists())
+        has_dl302_snapshot = bool(verified["has_dl302_snapshot"] and dl302_stream_path is not None and dl302_stream_path.exists())
+        cas_store_count = int(verified["cas_store_count"] or 0)
+        has_cas_store_snapshot = cas_store_count > 0
+        has_secrets = bool(secrets_bytes and len(secrets_bytes) > 0)
+        include_secrets_manifest = manifest.get("include_secrets") is True
+
+        db_summary = _inspect_sqlite_snapshot_file(sqlite_stream_path) if has_db_snapshot and sqlite_stream_path is not None else None
+        dl302_summary = _inspect_dl302_sqlite_snapshot_file(dl302_stream_path) if has_dl302_snapshot and dl302_stream_path is not None else None
+        if has_mysql_snapshot and mysql_json_path is not None and db_summary is None:
+            try:
+                from .backup_restore_parts.mysql_logical_snapshot import inspect_mysql_snapshot
+                db_summary = inspect_mysql_snapshot(mysql_json_path)
+            except Exception as exc:
+                db_summary = {"integrity_ok": False, "integrity_message": str(exc), "size_bytes": 0, "tables": {}}
+
+        sqlite_target = _resolve_sqlite_path()
+        can_restore_main_sqlite = bool(include_secrets_manifest and has_db_snapshot and sqlite_target is not None and (db_summary or {}).get("integrity_ok"))
+        can_restore_mysql = bool(include_secrets_manifest and has_mysql_snapshot and sqlite_target is None and (db_summary or {}).get("integrity_ok"))
+        can_restore_dl302 = bool(has_dl302_snapshot and (dl302_summary or {}).get("integrity_ok"))
+        can_restore_cas_assets = bool(can_restore_dl302 or has_cas_store_snapshot)
+        can_full_restore = bool(include_secrets_manifest and (can_restore_main_sqlite or can_restore_mysql or (sqlite_target is None and can_restore_cas_assets)))
+        if has_mysql_snapshot and not (db_summary or {}).get("within_budget", False):
+            can_full_restore = False
+
+        sections_text = " / ".join(_DECLARATIVE_CONFIG_SECTIONS)
+        sections_count = len(_DECLARATIVE_CONFIG_SECTIONS)
+        mode_descriptions = [
+            {
+                "mode": "config_only",
+                "label": "仅恢复配置（安全合并）",
+                "available": config_data is not None,
+                "scope": f"仅恢复 {sections_text} 共 {sections_count} 类声明式配置；不会覆盖追剧任务、网盘账号、订阅、运行日志与播放记录。",
+            },
+            {
+                "mode": "full_database",
+                "label": "整库快照恢复（完整灾备还原）",
+                "available": can_full_restore,
+                "scope": (
+                    "完整恢复整代数据库、secrets.json 与 CAS 资产；恢复前自动留存回退锚点并执行旁路解密校验。"
+                    if include_secrets_manifest
+                    else "脱敏备份快照（include_secrets=false）严禁执行整库恢复，请改用「仅恢复配置」按白名单导入。"
+                ),
+            },
+        ]
+
+        if dry_run:
+            preview = (
+                import_declarative_config(
+                    db,
+                    config_data or {},
+                    dry_run=True,
+                    ignore_non_whitelisted_system_configs=True,
+                )
+                if config_data
+                else {"diff": {}, "skipped_system_config_keys": []}
             )
-            if info.filename in info_by_name:
-                raise ValueError(f"安全限制：备份包包含重复成员名 {info.filename}")
-            if int(info.file_size or 0) > _MAX_ZIP_MEMBER_BYTES:
-                raise ValueError(f"安全限制：备份成员体积超过上限（{info.filename}）")
-            declared_total_bytes += max(0, int(info.file_size or 0))
-            if declared_total_bytes > _MAX_ZIP_TOTAL_BYTES:
-                raise ValueError("安全限制：备份包总解压体积超过上限，拒绝恢复")
-            info_by_name[info.filename] = info
-        names = set(info_by_name.keys())
-        if "manifest.json" not in names:
-            raise ValueError("备份包缺少 manifest.json，拒绝恢复")
+            return {
+                "ok": True,
+                "dry_run": True,
+                "filename": filename,
+                "mode": norm_mode,
+                "restore_mode": norm_mode,
+                "include_secrets": include_secrets_manifest,
+                "has_database_snapshot": has_db_snapshot or has_mysql_snapshot,
+                "has_mysql_snapshot": has_mysql_snapshot,
+                "has_dl302_snapshot": has_dl302_snapshot,
+                "has_cas_store_snapshot": has_cas_store_snapshot,
+                "has_secrets": has_secrets,
+                "can_full_database_restore": can_full_restore,
+                "available_modes": mode_descriptions,
+                "database_summary": db_summary,
+                "dl302_summary": dl302_summary,
+                "cas_store_files_count": cas_store_count,
+                "files": verified_files,
+                "verified_files": verified_files,
+                "config_diff": preview.get("diff"),
+                "warnings": preview.get("warnings", []),
+                "skipped_system_config_keys": preview.get("skipped_system_config_keys") or [],
+                "warning": (
+                    "脱敏备份快照（include_secrets=false）禁止整库恢复，请改用 mode=config_only 预览后白名单导入"
+                    if norm_mode == "full_database" and not include_secrets_manifest
+                    else (
+                        "整库快照恢复将切换整代数据库、secrets.json 与 CAS 资产，必须传入 confirm=true 执行"
+                        if norm_mode == "full_database"
+                        else f"当前为「仅恢复配置」模式（仅同步 {sections_count} 类声明式配置，不还原数据库任务/账号/CAS 资产/日志）；如需整库还原请选择 mode=full_database"
+                    )
+                ),
+            }
 
-        def _read_bounded_member(member_name: str, remaining_budget: int) -> bytes:
-            cap = min(_MAX_ZIP_MEMBER_BYTES, max(0, remaining_budget))
-            with zf.open(info_by_name[member_name], "r") as fp:
-                chunks: list[bytes] = []
-                got = 0
-                while True:
-                    chunk = fp.read(65536)
-                    if not chunk:
-                        break
-                    got += len(chunk)
-                    if got > cap:
-                        raise ValueError(f"安全限制：备份成员实际解压体积超过上限（{member_name}）")
-                    chunks.append(chunk)
-            return b"".join(chunks)
+        if norm_mode == "full_database":
+            return _restore_full_database(
+                db, filename, confirm, sqlite_target, has_db_snapshot, sqlite_stream_path, can_restore_cas_assets,
+                db_summary, has_dl302_snapshot, dl302_summary, dl302_stream_path, secrets_bytes, has_cas_store_snapshot,
+                stream_dir / "cas_store", cas_store_count, verified_payloads, manifest,
+                has_mysql_snapshot=has_mysql_snapshot, mysql_json_path=mysql_json_path,
+            )
 
-        actual_total_bytes = 0
-        manifest_raw = _read_bounded_member("manifest.json", _MAX_ZIP_TOTAL_BYTES)
-        actual_total_bytes += len(manifest_raw)
-        manifest = json.loads(manifest_raw.decode("utf-8"))
-        if not isinstance(manifest, dict):
-            raise ValueError("备份包 manifest.json 格式非法")
-        expected_hashes = manifest.get("sha256")
-        if not isinstance(expected_hashes, dict):
-            raise ValueError("备份包 manifest.json 缺少 sha256 校验清单")
-
-        non_manifest_members = {n for n in names if n != "manifest.json"}
-        unsigned_members = sorted(n for n in non_manifest_members if n not in expected_hashes)
-        if unsigned_members:
-            raise ValueError(f"备份包包含未纳入清单校验的成员：{unsigned_members[0]}")
-
-        verified_payloads: dict[str, bytes] = {}
-        for rel, exp in expected_hashes.items():
-            rel_str = str(rel or "")
-            _validate_zip_member_path(rel_str, require_cas_store=rel_str.startswith("cas_store/"))
-            if rel_str not in names:
-                raise ValueError(f"备份包缺失文件：{rel_str}")
-            member_bytes = _read_bounded_member(rel_str, _MAX_ZIP_TOTAL_BYTES - actual_total_bytes)
-            actual_total_bytes += len(member_bytes)
-            if actual_total_bytes > _MAX_ZIP_TOTAL_BYTES:
-                raise ValueError("安全限制：备份包总解压体积超过上限，拒绝恢复")
-            actual = _sha256_bytes(member_bytes)
-            if not isinstance(exp, str) or actual != exp:
-                raise ValueError(f"备份文件校验失败（SHA256 不匹配）：{rel_str}")
-            verified_payloads[rel_str] = member_bytes
-            if rel_str.startswith("cas_store/"):
-                cas_store_files[rel_str[len("cas_store/"):]] = member_bytes
-
-        config_data = (
-            json.loads(verified_payloads["config_export.json"].decode("utf-8"))
-            if "config_export.json" in verified_payloads
-            else None
-        )
-        if "database.sqlite3" in verified_payloads:
-            db_bytes = verified_payloads["database.sqlite3"]
-        if "dl302.sqlite3" in verified_payloads:
-            dl302_bytes = verified_payloads["dl302.sqlite3"]
-        if "secrets.json" in verified_payloads:
-            secrets_bytes = verified_payloads["secrets.json"]
-
-    has_db_snapshot = db_bytes is not None and len(db_bytes) > 0
-    has_dl302_snapshot = dl302_bytes is not None and len(dl302_bytes) > 0
-    has_cas_store_snapshot = len(cas_store_files) > 0
-    has_secrets = secrets_bytes is not None and len(secrets_bytes) > 0
-    db_summary = _inspect_sqlite_snapshot(db_bytes) if has_db_snapshot and db_bytes is not None else None
-    dl302_summary = _inspect_dl302_sqlite_snapshot(dl302_bytes) if has_dl302_snapshot and dl302_bytes is not None else None
-    sqlite_target = _resolve_sqlite_path()
-    can_restore_main_sqlite = bool(has_db_snapshot and sqlite_target is not None and (db_summary or {}).get("integrity_ok"))
-    can_restore_dl302 = bool(has_dl302_snapshot and (dl302_summary or {}).get("integrity_ok"))
-    can_restore_cas_assets = bool(can_restore_dl302 or has_cas_store_snapshot)
-    can_full_restore = bool(can_restore_main_sqlite or (sqlite_target is None and can_restore_cas_assets))
-
-    sections_text = " / ".join(_DECLARATIVE_CONFIG_SECTIONS)
-    sections_count = len(_DECLARATIVE_CONFIG_SECTIONS)
-    mode_descriptions = [
-        {
-            "mode": "config_only",
-            "label": "仅恢复配置（安全合并）",
-            "available": config_data is not None,
-            "scope": f"仅恢复 {sections_text} 共 {sections_count} 类声明式配置；不会覆盖追剧任务、网盘账号、订阅、运行日志与播放记录。",
-        },
-        {
-            "mode": "full_database",
-            "label": "整库快照恢复（完整灾备还原）",
-            "available": can_full_restore,
-            "scope": "完整恢复包内 database.sqlite3、dl302.sqlite3 与 cas_store/*.cas（以及 secrets.json，若存在），覆盖全部任务、账号、订阅、CAS 资产与日志；恢复前会自动备份当前数据库，完成后建议重启容器。",
-        },
-    ]
-
-    if dry_run:
-        preview = (
+        pre_backup = create_backup_snapshot(db, tag="pre-restore", include_secrets=True)
+        import_res = (
             import_declarative_config(
-                db,
-                config_data or {},
-                dry_run=True,
-                ignore_non_whitelisted_system_configs=True,
+                db, config_data or {}, dry_run=False, ignore_non_whitelisted_system_configs=True,
             )
             if config_data
             else {"diff": {}, "skipped_system_config_keys": []}
         )
-        vfiles = list(expected_hashes.keys())
-        return {
-            "ok": True,
-            "dry_run": True,
-            "filename": filename,
-            "mode": norm_mode,
-            "restore_mode": norm_mode,
-            "has_database_snapshot": has_db_snapshot,
-            "has_dl302_snapshot": has_dl302_snapshot,
-            "has_cas_store_snapshot": has_cas_store_snapshot,
-            "has_secrets": has_secrets,
-            "can_full_database_restore": can_full_restore,
-            "available_modes": mode_descriptions,
-            "database_summary": db_summary,
-            "dl302_summary": dl302_summary,
-            "cas_store_files_count": len(cas_store_files),
-            "files": vfiles,
-            "verified_files": vfiles,
-            "config_diff": preview.get("diff"),
-            "skipped_system_config_keys": preview.get("skipped_system_config_keys") or [],
-            "warning": (
-                "整库快照恢复将覆盖当前 SQLite 数据库及 CAS 资产（dl302.db / cas_store），必须传入 confirm=true 执行"
-                if norm_mode == "full_database"
-                else f"当前为「仅恢复配置」模式（仅同步 {sections_count} 类声明式配置，不还原数据库任务/账号/CAS 资产/日志）；如需整库还原请选择 mode=full_database"
-            ),
-        }
-
-    if norm_mode == "full_database":
-        if not confirm:
-            raise ValueError("整库快照恢复属于高危覆盖操作，必须显式传入 confirm=true")
-        if sqlite_target is not None:
-            if not has_db_snapshot or db_bytes is None:
-                if not can_restore_cas_assets:
-                    raise ValueError("该备份包不含 database.sqlite3 整库快照，无法执行整库恢复")
-            elif not (db_summary or {}).get("integrity_ok"):
-                raise ValueError(f"备份包内 SQLite 快照完整性校验未通过：{(db_summary or {}).get('integrity_message')}")
-        else:
-            if not can_restore_cas_assets:
-                raise ValueError("当前部署未使用本地 SQLite 文件数据库，且备份包不含 dl302.sqlite3 或 cas_store 快照，无法执行整库恢复")
-        if has_dl302_snapshot and not (dl302_summary or {}).get("integrity_ok"):
-            raise ValueError(f"备份包内 dl302.sqlite3 快照完整性校验未通过：{(dl302_summary or {}).get('integrity_message')}")
-
-        pre_backup = create_backup_snapshot(db, tag="pre-restore", include_secrets=True)
-        restored_items: list[str] = []
-        main_sqlite_restored = False
-
-        if sqlite_target is not None and has_db_snapshot and db_bytes is not None:
-            try:
-                db.commit()
-            except Exception:
-                db.rollback()
-            # 释放当前 SQLAlchemy 连接池，再用 SQLite 在线 backup API 原子写回数据库文件
-            bind_engine = db.get_bind()
-            db.close()
-            if hasattr(bind_engine, "dispose"):
-                bind_engine.dispose()
-
-            with tempfile.TemporaryDirectory() as tmpdir:
-                src_path = Path(tmpdir) / "restore_source.sqlite3"
-                src_path.write_bytes(db_bytes)
-                src_conn = sqlite3.connect(str(src_path))
-                dst_conn = sqlite3.connect(str(sqlite_target))
-                try:
-                    src_conn.backup(dst_conn)
-                finally:
-                    dst_conn.close()
-                    src_conn.close()
-
-            restored_items.append("database.sqlite3")
-            main_sqlite_restored = True
-            if secrets_bytes is not None:
-                secrets_path = Path(settings.resolved_app_data_dir) / "secrets.json"
-                secrets_path.write_bytes(secrets_bytes)
-                restored_items.append("secrets.json")
-        from app.services.cas_db_migration import restore_or_cleanup_legacy_dl302_db
-        if restore_or_cleanup_legacy_dl302_db(has_dl302_snapshot=has_dl302_snapshot, dl302_bytes=dl302_bytes, sqlite_target=sqlite_target):
-            restored_items.append("dl302.sqlite3")
-
-        if has_cas_store_snapshot:
-            cas_target = _target_cas_store_dir()
-            cas_target.parent.mkdir(parents=True, exist_ok=True)
-            staging_cas = Path(tempfile.mkdtemp(prefix=".cas_store_restore_", dir=str(cas_target.parent)))
-            staging_cas_resolved = staging_cas.resolve()
-            backup_old_cas: Path | None = None
-            try:
-                for rel_posix, raw_cas in cas_store_files.items():
-                    dest_file = (staging_cas_resolved / rel_posix).resolve()
-                    if not is_path_within(dest_file, staging_cas_resolved, strict_child=True):
-                        raise ValueError(f"安全限制：cas_store 目标路径越界 {rel_posix}")
-                    dest_file.parent.mkdir(parents=True, exist_ok=True)
-                    dest_file.write_bytes(raw_cas)
-                if cas_target.exists() or cas_target.is_symlink():
-                    backup_old_cas = Path(
-                        tempfile.mkdtemp(prefix=".cas_store_old_", dir=str(cas_target.parent))
-                    )
-                    backup_old_cas.rmdir()
-                    os.replace(cas_target, backup_old_cas)
-                try:
-                    os.replace(staging_cas, cas_target)
-                except Exception:
-                    if backup_old_cas is not None and backup_old_cas.exists() and not cas_target.exists():
-                        os.replace(backup_old_cas, cas_target)
-                    raise
-            except Exception:
-                if staging_cas.exists():
-                    shutil.rmtree(staging_cas, ignore_errors=True)
-                raise
-            finally:
-                if backup_old_cas is not None and backup_old_cas.exists():
-                    shutil.rmtree(backup_old_cas, ignore_errors=True)
-            restored_items.append("cas_store")
-        elif has_dl302_snapshot:
-            # 快照包含 dl302.sqlite3 但不含任何 cas_store/*.cas 时，清空目标残留 .cas 防止状态漂移
-            cas_target = _target_cas_store_dir()
-            if cas_target.exists() and cas_target.is_dir():
-                cas_target_resolved = cas_target.resolve()
-                cleared_cnt = 0
-                for old_cas in list(cas_target_resolved.rglob("*.cas")):
-                    try:
-                        resolved_old = old_cas.resolve()
-                        if is_path_within(resolved_old, cas_target_resolved, strict_child=True) and resolved_old.is_file():
-                            resolved_old.unlink()
-                            cleared_cnt += 1
-                    except OSError as clr_exc:
-                        logger.debug("clear stale cas manifest after restore skipped path=%s err=%s", old_cas, clr_exc)
-                if cleared_cnt > 0:
-                    restored_items.append(f"cas_store_cleared({cleared_cnt})")
-
-        _run_full_database_restore_post_hooks()
-
         operation_logs.write_operation_log(
-            None if main_sqlite_restored else db,
+            db,
             module="backup",
-            action="snapshot_restore_full",
+            action="snapshot_restore",
             status="success",
             target_type="backup",
             target_name=filename,
-            summary=f"已完成整库快照恢复 {filename}（恢复前已自动留存 {pre_backup['filename']}，建议重启服务）",
+            summary=f"已校验并恢复 {sections_count} 类声明式配置 {filename}（已自动留存恢复前快照 {pre_backup['filename']}）",
             detail={
                 "filename": filename,
-                "mode": "full_database",
+                "mode": "config_only",
                 "pre_backup": pre_backup["filename"],
-                "restored": restored_items,
-                "database_summary": db_summary,
-                "dl302_summary": dl302_summary,
-                "cas_store_files_count": len(cas_store_files),
+                "diff": import_res.get("diff"),
+                "skipped_system_config_keys": import_res.get("skipped_system_config_keys") or [],
             },
         )
         return {
             "ok": True,
             "dry_run": False,
-            "mode": "full_database",
-            "restore_mode": "full_database",
+            "mode": "config_only",
+            "restore_mode": "config_only",
             "filename": filename,
+            "has_database_snapshot": has_db_snapshot or has_mysql_snapshot,
             "safety_backup": pre_backup["filename"],
             "pre_restore_backup": pre_backup["filename"],
-            "restored": restored_items,
-            "database_summary": db_summary,
-            "dl302_summary": dl302_summary,
-            "cas_store_files_count": len(cas_store_files),
-            "restart_recommended": True,
-            "message": f"已完成整库快照恢复（{filename}），恢复前安全快照：{pre_backup['filename']}，建议重启容器以确保内存缓存同步",
-        }
-
-    pre_backup = create_backup_snapshot(db, tag="pre-restore", include_secrets=True)
-    import_res = (
-        import_declarative_config(
-            db,
-            config_data or {},
-            dry_run=False,
-            ignore_non_whitelisted_system_configs=True,
-        )
-        if config_data
-        else {"diff": {}, "skipped_system_config_keys": []}
-    )
-    operation_logs.write_operation_log(
-        db,
-        module="backup",
-        action="snapshot_restore",
-        status="success",
-        target_type="backup",
-        target_name=filename,
-        summary=f"已校验并恢复 {sections_count} 类声明式配置 {filename}（已自动留存恢复前快照 {pre_backup['filename']}）",
-        detail={
-            "filename": filename,
-            "mode": "config_only",
-            "pre_backup": pre_backup["filename"],
-            "diff": import_res.get("diff"),
+            "restored": ["config_export.json"],
+            "config_diff": import_res.get("diff"),
+            "warnings": import_res.get("warnings", []),
             "skipped_system_config_keys": import_res.get("skipped_system_config_keys") or [],
-        },
-    )
-    return {
-        "ok": True,
-        "dry_run": False,
-        "mode": "config_only",
-        "restore_mode": "config_only",
-        "filename": filename,
-        "has_database_snapshot": has_db_snapshot,
-        "safety_backup": pre_backup["filename"],
-        "pre_restore_backup": pre_backup["filename"],
-        "restored": ["config_export.json"],
-        "config_diff": import_res.get("diff"),
-        "skipped_system_config_keys": import_res.get("skipped_system_config_keys") or [],
-        "message": f"已恢复 {sections_count} 类声明式配置（{filename}）；未覆盖数据库任务/账号/日志，如需整库还原请使用 mode=full_database",
-    }
+            "message": f"已恢复 {sections_count} 类声明式配置（{filename}）；未覆盖数据库任务/账号/日志，如需整库还原请使用 mode=full_database",
+        }
 
 
 # ---------------------------------------------------------------- F-048 安全状态汇总
 
 
+def _advance_restored_credentials(source: sqlite3.Connection, live: sqlite3.Connection) -> None:
+    """Fence restored logins before the staged SQLite copy replaces the live database."""
+    scrub_slot_runtime(source)
+    columns = {row[1] for row in source.execute("PRAGMA table_info(drive_accounts)")}
+    if not columns:
+        return
+    if "credential_epoch" not in columns:
+        source.execute("ALTER TABLE drive_accounts ADD COLUMN credential_epoch INTEGER NOT NULL DEFAULT 0")
+    current = {}
+    if any(row[1] == "credential_epoch" for row in live.execute("PRAGMA table_info(drive_accounts)")):
+        current = dict(live.execute("SELECT id, credential_epoch FROM drive_accounts"))
+    with source:
+        source.executemany(
+            "UPDATE drive_accounts SET credential_epoch = max(credential_epoch, ?) + 1 WHERE id = ?",
+            [(current.get(aid, 0), aid) for (aid,) in source.execute("SELECT id FROM drive_accounts")],
+        )
+
+
+def _restore_full_database(
+    db, filename, confirm, sqlite_target, has_db_snapshot, sqlite_stream_path, can_restore_cas_assets,
+    db_summary, has_dl302_snapshot, dl302_summary, dl302_stream_path, secrets_bytes, has_cas_store_snapshot,
+    cas_stage_dir, cas_store_count, verified_payloads, manifest,
+    *, has_mysql_snapshot=False, mysql_json_path=None,
+):
+    from app.services.backup_restore_parts.full_restore_runner import execute_full_database_restore
+    if has_mysql_snapshot and mysql_json_path is not None:
+        from .backup_restore_parts.mysql_logical_snapshot import require_restore_budget
+        require_restore_budget(mysql_json_path)
+    return execute_full_database_restore(
+        db, filename, confirm, sqlite_target, has_db_snapshot, sqlite_stream_path, can_restore_cas_assets,
+        db_summary, has_dl302_snapshot, dl302_summary, dl302_stream_path, secrets_bytes, has_cas_store_snapshot,
+        cas_stage_dir, cas_store_count, verified_payloads, manifest,
+        has_mysql_snapshot=has_mysql_snapshot, mysql_json_path=mysql_json_path,
+    )
 def get_security_status(db: Session) -> dict[str, Any]:
     accounts = list(db.scalars(select(DriveAccount)).all())
-    encrypted_accounts = sum(1 for a in accounts if is_encrypted(a.cookie) or is_encrypted(a.config_json))
+    # Phase 4-3 (B-03): 检查底层存储密文列 _cookie_stored/_config_json_stored，而非已透明解密的 hybrid_property
+    encrypted_accounts = sum(
+        1
+        for a in accounts
+        if is_encrypted(getattr(a, "_cookie_stored", None))
+        or is_encrypted(getattr(a, "_config_json_stored", None))
+    )
     now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
     active_rows = list(db.scalars(select(RefreshToken).where(RefreshToken.revoked_at.is_(None))).all())
     active_sessions = sum(

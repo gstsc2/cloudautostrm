@@ -15,7 +15,13 @@ from datetime import datetime
 
 import requests
 
-from app.extensions.adapters.base_adapter import BaseCloudDriveAdapter
+from app.core.net_safety import scrub_sensitive_text
+from app.extensions.adapters.adapter_pagination import stalled_page, truncated_listing
+from ._parts_a1b import thunder
+from ._parts_a1b.ownership import valid_id, validate_receipt
+from app.extensions.adapters.base_adapter import AdapterProtocolError, BaseCloudDriveAdapter
+from app.extensions.adapters.xunlei_download import XunleiDownloadMixin
+from app.extensions.adapters.xunlei_qrcode_auth import XunleiQrcodeAuthMixin
 
 
 logger = logging.getLogger(__name__)
@@ -117,7 +123,7 @@ def set_config_saver(config_path: str):
         _global_config_saver = _config_saver_factory(config_path)
 
 
-class XunleiAdapter(BaseCloudDriveAdapter):
+class XunleiAdapter(XunleiQrcodeAuthMixin, XunleiDownloadMixin, BaseCloudDriveAdapter):
     """迅雷网盘适配器"""
 
     DRIVE_TYPE = "xunlei"
@@ -126,6 +132,7 @@ class XunleiAdapter(BaseCloudDriveAdapter):
     CONFIG_FORMAT = "raw"
     default_config = {
         "refresh_token": "",
+        "download_user_agent": "",
         "lsdir_cache_path": "",
         "static_lsdir_cache_path": "",
         "strm_scan_path": "",
@@ -140,6 +147,12 @@ class XunleiAdapter(BaseCloudDriveAdapter):
             "required": True,
             "secret": True,
             "placeholder": "refresh_token",
+        },
+        {
+            "key": "download_user_agent",
+            "label": "下载 User-Agent（可选）",
+            "description": "仅用于服务器中转播放，留空使用默认下载标识。",
+            "input_type": "text", "required": False, "secret": False,
         },
         {
             "key": "lsdir_cache_path",
@@ -190,7 +203,8 @@ class XunleiAdapter(BaseCloudDriveAdapter):
         super().__init__(cookie, index, config=config, no_login=no_login)
         self._session: requests.Session = self._apply_proxy_to_session(requests.Session())
         self._session.headers.update(XUNLEI_HEADERS)
-        self._save_task_contexts: dict[str, dict[str, Any]] = {}
+        self._verified_paths = threading.local()
+        self._save_task_contexts: dict[str, tuple] = {}
 
         # refresh_token 存储在 cookie 字段中
         self._refresh_token: str = str(self.config.get("refresh_token") or self.cookie or "").strip()
@@ -227,23 +241,34 @@ class XunleiAdapter(BaseCloudDriveAdapter):
 
     # ==================== Token 管理 ====================
 
-    def _refresh_access_token(self) -> bool:
-        """刷新 access_token（v2.42.1：进程内 RLock + 前置跨进程 drive_token_lock + 双检复用最新库内令牌）"""
+    def _refresh_access_token(self, *, failed_token: str = "") -> bool:
+        """刷新 access_token（v2.42.1 / Phase 4-3：进程内 RLock + 内存双检 + 前置跨进程锁 + 任一令牌更新即复用）"""
+        # 下载组件在收到 401 后调用无参刷新，仍在有效期内的旧令牌也必须淘汰。
+        failed_token = failed_token or self._access_token
         with self._token_lock:
+            if failed_token and self._access_token and self._access_token != failed_token and time.time() < self._access_token_expire:
+                return True
             if not self._refresh_token:
                 logger.error("[Xunlei] 没有 refresh_token，无法刷新")
                 return False
 
-            from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
+            from app.extensions.runtime.adapter_credential_store import (
+                record_refresh_dispatch,
+                record_refresh_unknown_outcome,
+                token_refresh_lock_context,
+            )
 
             acc_name = str(getattr(self, "account_name", "") or self._account_name or "").strip() or None
             with token_refresh_lock_context("xunlei", acc_name) as latest_cfg:
                 if isinstance(latest_cfg, dict):
                     db_refresh = str(latest_cfg.get("refresh_token") or "").strip()
                     db_access = str(latest_cfg.get("access_token") or "").strip()
-                    if db_access and db_access != self._access_token and db_refresh and db_refresh != self._refresh_token:
+                    if db_access and db_access != failed_token and (
+                        db_access != self._access_token or (db_refresh and db_refresh != self._refresh_token)
+                    ):
                         self._access_token = db_access
-                        self._refresh_token = db_refresh
+                        if db_refresh:
+                            self._refresh_token = db_refresh
                         self._access_token_expire = time.time() + 3600
                         self._session.headers["Authorization"] = f"Bearer {self._access_token}"
                         logger.info("[Xunlei] 检测到同账号已被其他进程刷新，直接复用最新令牌")
@@ -267,12 +292,14 @@ class XunleiAdapter(BaseCloudDriveAdapter):
                         "User-Agent": XUNLEI_UA,
                     }
 
-                    resp = self._request_with_account_proxy("POST", url, json=data, headers=headers, timeout=30)
+                    if not record_refresh_dispatch("xunlei", acc_name, self._refresh_token):
+                        logger.warning("[Xunlei] 单次刷新派发留痕落库失败，已中止外发刷新请求 account=%s", acc_name)
+                        return False
+                    resp = self._request_with_account_proxy("POST", url, json=data, headers=headers, timeout=30, allow_redirects=False)
                     result = resp.json()
 
-                    if "access_token" not in result:
-                        error = result.get("error_description", result.get("error", "未知错误"))
-                        logger.error(f"[Xunlei] 刷新 access_token 失败: {error}")
+                    if not result.get("access_token") or result["access_token"] == failed_token:
+                        logger.error("%s", scrub_sensitive_text("[Xunlei] 刷新授权失败"))
                         return False
 
                     self._access_token = result["access_token"]
@@ -295,11 +322,17 @@ class XunleiAdapter(BaseCloudDriveAdapter):
                     # access_token 与轮转后的 refresh_token 一并落库，重启后可直接复用
                     self._save_refresh_token()
 
-                    logger.debug(f"[Xunlei] access_token 刷新成功，用户: {self._user_name or self._user_id}")
+                    logger.debug("[Xunlei] 刷新授权成功")
                     return True
 
                 except Exception as e:
-                    logger.error(f"[Xunlei] 刷新 access_token 异常: {e}")
+                    record_refresh_unknown_outcome(
+                        "xunlei",
+                        acc_name,
+                        self._refresh_token,
+                        reason=f"迅雷云盘单次刷新令牌请求异常（{type(e).__name__}），结果未知，已停止自动重放",
+                    )
+                    logger.error("%s", scrub_sensitive_text(f"[Xunlei] 刷新授权异常 {type(e).__name__}"))
                     return False
 
     def _refresh_captcha_token(self) -> bool:
@@ -326,12 +359,11 @@ class XunleiAdapter(BaseCloudDriveAdapter):
                 "User-Agent": XUNLEI_UA,
             }
 
-            resp = self._request_with_account_proxy("POST", url, json=data, headers=headers, timeout=30)
+            resp = self._request_with_account_proxy("POST", url, json=data, headers=headers, timeout=30, allow_redirects=False)
             result = resp.json()
 
             if "captcha_token" not in result:
-                error = result.get("error_description", result.get("error", "未知错误"))
-                logger.error(f"[Xunlei] 获取 captcha_token 失败: {error}")
+                logger.error("%s", scrub_sensitive_text("[Xunlei] 获取验证信息失败"))
                 return False
 
             self._captcha_token = result["captcha_token"]
@@ -344,7 +376,7 @@ class XunleiAdapter(BaseCloudDriveAdapter):
             return True
 
         except Exception as e:
-            logger.error(f"[Xunlei] 获取 captcha_token 异常: {e}")
+            logger.error("%s", scrub_sensitive_text(f"[Xunlei] 获取验证信息异常 {type(e).__name__}"))
             return False
 
     def _ensure_tokens_valid(self) -> bool:
@@ -380,7 +412,7 @@ class XunleiAdapter(BaseCloudDriveAdapter):
             _global_config_saver(self.export_runtime_config(), acc_name)
             self._token_updated_at = time.time()
         except Exception as e:
-            logger.warning(f"[Xunlei] 持久化 token 失败: {e}")
+            logger.warning("%s", scrub_sensitive_text(f"[Xunlei] 保存授权异常 {type(e).__name__}"))
 
     def _sync_runtime_config(self) -> None:
         self.config["refresh_token"] = self._refresh_token
@@ -407,24 +439,28 @@ class XunleiAdapter(BaseCloudDriveAdapter):
         req_kw: dict[str, Any] = {"params": params, "timeout": 30}
         if req_method != "GET":
             req_kw["json"] = body
-        retry_codes = (429, 500, 502, 503, 504) if req_method in {"GET", "HEAD"} else (429, 502, 503, 504)
-
+        read_only = req_method in {"GET", "HEAD"}
         try:
-            resp = self._request_with_retry(
-                req_method,
-                url,
-                session=self._session,
-                attempts=3,
-                retry_on=retry_codes,
-                backoff=(0.6, 1.4),
-                throttle=True,
-                raise_on_retry_exhausted=False,
-                **req_kw,
-            )
-            return resp.json()
+            for attempt in range(2):
+                previous = self._access_token
+                resp = self._request_with_retry(
+                    req_method, url, session=self._session, attempts=3, idempotent=read_only,
+                    headers={"Authorization": f"Bearer {previous}"}, allow_redirects=False,
+                    raise_on_retry_exhausted=False, **req_kw,
+                )
+                if resp.status_code != 401:
+                    data = resp.json()
+                    if not 200 <= resp.status_code < 300:
+                        data["error_code"] = resp.status_code
+                    return data
+                if (attempt or not read_only or not self._refresh_access_token(failed_token=previous)
+                        or not self._access_token or self._access_token == previous):
+                    break
+            return {"error": "TokenInvalid", "error_code": 401, "error_description": "迅雷登录已失效"}
         except Exception as e:
-            logger.error("[Xunlei] HTTP 请求失败: %s", e)
-            return {"error": "RequestError", "error_description": str(e)}
+            message = scrub_sensitive_text(f"[Xunlei] HTTP 请求失败 {type(e).__name__}")
+            logger.error("%s", message)
+            return {"error": "RequestError", "error_description": message}
 
     def _get_error_message(self, result: Dict) -> str:
         """从响应中提取错误信息"""
@@ -439,7 +475,9 @@ class XunleiAdapter(BaseCloudDriveAdapter):
 
     def _has_error(self, result: Dict) -> bool:
         """检查响应是否包含错误"""
-        return "error" in result or "error_code" in result
+        return (not isinstance(result, dict) or bool(result.get("error")) or result.get("success") is False
+                or result.get("error_code") not in (None, 0, "0")
+                or result.get("code") not in (None, 0, "0", 200, "200"))
 
     # ==================== 数据格式转换 ====================
 
@@ -477,7 +515,7 @@ class XunleiAdapter(BaseCloudDriveAdapter):
             logger.error("[Xunlei] 未配置 refresh_token")
             return False
 
-        if not self._refresh_access_token():
+        if not (self._access_token and time.time() < self._access_token_expire - 60) and not self._refresh_access_token():
             return False
 
         if not self._refresh_captcha_token():
@@ -707,6 +745,8 @@ class XunleiAdapter(BaseCloudDriveAdapter):
             return {"code": 1, "message": "Token 无效", "data": {"list": []}}
 
         try:
+            from ._parts_a1b.native_pages import PageEvidence
+            hints = PageEvidence()
             file_list = []
             seen_fids: set[str] = set()
             seen_tokens: set[str] = set()
@@ -749,11 +789,15 @@ class XunleiAdapter(BaseCloudDriveAdapter):
                         "data": {"list": []},
                     }
                 files = result["files"]
+                hints.cursor_page(result, "next_page_token", files, params["limit"])
+                if hints.invalid:
+                    return hints.failure(truncated_listing())
                 added_in_page = 0
                 for item in files:
                     row = self._convert_xunlei_item(item)
                     fid_key = str(row.get("fid") or "")
                     if fid_key and fid_key in seen_fids:
+                        hints.invalid = True
                         continue
                     if fid_key:
                         seen_fids.add(fid_key)
@@ -768,22 +812,15 @@ class XunleiAdapter(BaseCloudDriveAdapter):
                     break
 
                 next_token = str(result.get("next_page_token") or "")
-                if not next_token or next_token in seen_tokens or not files or added_in_page == 0:
+                if stalled_page(added_in_page, continued=bool(seen_tokens), cursor=next_token, seen=seen_tokens):
+                    return truncated_listing()
+                if not next_token:
                     break
                 if page_idx >= max_pages:
-                    return {
-                        "code": 1,
-                        "message": f"迅雷云盘目录分页达到上限({max_pages}页)仍有余量，拒绝返回截断列表",
-                        "data": {"list": []},
-                    }
+                    return truncated_listing()
                 page_token = next_token
 
-            return {
-                "code": 0,
-                "message": "success",
-                "data": {"list": file_list},
-                "metadata": {"_total": len(file_list)},
-            }
+            return hints.finish(file_list, max_items)
 
         except Exception as e:
             logger.error(f"[Xunlei] 列出目录失败: {e}")
@@ -804,7 +841,7 @@ class XunleiAdapter(BaseCloudDriveAdapter):
 
         try:
             parent_id = to_pdir_fid if to_pdir_fid and str(to_pdir_fid) != "0" else ""
-            before_items = self.snapshot_dest_dir_items(parent_id, max_items=1000) if file_names else {}
+            before_items = self.snapshot_dest_dir_items(parent_id) if file_names else None
 
             body = {
                 "parent_id": parent_id,
@@ -822,34 +859,13 @@ class XunleiAdapter(BaseCloudDriveAdapter):
                 return {"code": 1, "message": msg, "data": {}}
 
             # 提取 task_id
-            task_id = result.get("restore_task_id", "")
-            if not task_id:
-                # 没有 task_id 说明是同步完成的
-                aligned = self.align_saved_fids_from_dir(
-                    parent_id,
-                    file_names,
-                    before_items=before_items,
-                    max_items=1000,
-                    timeout_seconds=20,
-                    interval_seconds=0.5,
-                    accept_partial_best=True,
-                ) if file_names else []
-                return {
-                    "code": 0,
-                    "message": "success",
-                    "data": {
-                        "task_id": f"xunlei_sync_{pwd_id}_{int(time.time() * 1000)}",
-                        "save_as_top_fids": aligned,
-                        "_sync": True,
-                    },
-                }
-
-            if file_names:
-                self._save_task_contexts[task_id] = {
-                    "pdir_fid": str(parent_id),
-                    "file_names": [str(name or "") for name in file_names],
-                    "before_items": before_items,
-                }
+            task_id = result.get("restore_task_id")
+            if not valid_id(task_id):
+                return {"code": 1, "message": "迅雷未返回转存任务编号，无法确认结果", "data": {}}
+            task_id = str(task_id).strip()
+            if len(self._save_task_contexts) >= 512:
+                self._save_task_contexts.pop(next(iter(self._save_task_contexts)), None)
+            self._save_task_contexts[task_id] = (frozenset(before_items) if before_items is not None else None, tuple(fid_list))
 
             return {
                 "code": 0,
@@ -865,15 +881,8 @@ class XunleiAdapter(BaseCloudDriveAdapter):
 
     def query_task(self, task_id: str) -> Dict:
         """查询任务状态"""
-        # 同步任务直接返回成功
-        if task_id.startswith("xunlei_sync_"):
-            return {
-                "status": 200,
-                "code": 0,
-                "data": {"status": 2, "task_title": "转存文件"},
-                "message": "success",
-            }
-
+        if not valid_id(task_id) or str(task_id).startswith("xunlei_sync_"):
+            return {"status": 400, "code": 1, "message": "迅雷任务编号无效", "data": {"status": -1}}
         retry_index = 0
         max_retries = 60
 
@@ -885,42 +894,25 @@ class XunleiAdapter(BaseCloudDriveAdapter):
                     msg = self._get_error_message(result)
                     return {"status": 500, "code": 1, "message": msg, "data": {"status": 0}}
 
-                progress = result.get("progress", 0)
-                phase = result.get("phase", "")
-
-                # 任务完成
-                if progress == 100 or phase == "PHASE_TYPE_COMPLETE":
-                    # 提取转存后的文件ID
-                    save_as_top_fids = []
-                    params = result.get("params", {})
-                    trace_ids_str = params.get("trace_file_ids", "")
-                    if trace_ids_str:
-                        try:
-                            trace_data = json.loads(trace_ids_str)
-                            if isinstance(trace_data, dict):
-                                save_as_top_fids = list(trace_data.values())
-                            elif isinstance(trace_data, list):
-                                save_as_top_fids = trace_data
-                        except (TypeError, ValueError) as exc:
-                            logger.debug("[Xunlei] parse trace_file_ids failed: %s", exc)
-
-                    ctx = self._save_task_contexts.pop(str(task_id), None)
-                    if ctx:
-                        aligned = self.align_saved_fids_from_dir(
-                            str(ctx.get("pdir_fid") or ""),
-                            ctx.get("file_names") or [],
-                            before_items=ctx.get("before_items") or {},
-                            max_items=1000,
-                            timeout_seconds=20,
-                            interval_seconds=0.5,
-                            accept_partial_best=True,
-                        )
-                        if sum(1 for fid in aligned if str(fid or "").strip()) >= sum(1 for fid in save_as_top_fids if str(fid or "").strip()):
-                            save_as_top_fids = aligned
-
-                    if retry_index > 0:
-                        logger.debug("")
-
+                phase = result.get("phase")
+                if (str(result.get("id", task_id)) != str(task_id)
+                        or phase in {"PHASE_TYPE_ERROR", "PHASE_TYPE_CANCELED", "PHASE_TYPE_CANCELLED", "PHASE_TYPE_FAILED"}):
+                    self._save_task_contexts.pop(str(task_id), None)
+                    return {"status": 500, "code": 1, "message": "迅雷转存任务失败", "data": {"status": -1}}
+                if not phase:
+                    return {"code": 1, "message": "迅雷未返回任务状态", "data": {"status": -1}}
+                if phase == "PHASE_TYPE_COMPLETE":
+                    before, sources = self._save_task_contexts.get(str(task_id), (None, ()))
+                    trace = (result.get("params") or {}).get("trace_file_ids")
+                    values = json.loads(trace) if isinstance(trace, str) and trace else trace or []
+                    if isinstance(values, dict):
+                        if not sources or set(values) != set(map(str, sources)):
+                            raise ValueError("迅雷转存回执与原文件不匹配")
+                        values = [values[str(source)] for source in sources]
+                    save_as_top_fids = validate_receipt(values, before, sources)
+                    if sources and (len(save_as_top_fids) != len(sources) or not all(save_as_top_fids)):
+                        raise ValueError("迅雷转存回执不完整")
+                    self._save_task_contexts.pop(str(task_id), None)
                     return {
                         "status": 200,
                         "code": 0,
@@ -931,11 +923,6 @@ class XunleiAdapter(BaseCloudDriveAdapter):
                         },
                         "message": "success",
                     }
-
-                # 任务失败
-                if phase == "PHASE_TYPE_ERROR":
-                    msg = result.get("message", "任务执行失败")
-                    return {"status": 500, "code": 1, "message": msg, "data": {"status": -1}}
 
                 # 任务进行中
                 if retry_index == 0:
@@ -992,6 +979,8 @@ class XunleiAdapter(BaseCloudDriveAdapter):
                     return {"code": 1, "message": msg}
 
                 parent_id = result.get("file", {}).get("id", "") or result.get("id", "")
+                if not valid_id(parent_id):
+                    raise ValueError("迅雷未返回新目录的编号，已停止创建")
                 created_id = parent_id
                 created_name = name
 
@@ -1004,24 +993,9 @@ class XunleiAdapter(BaseCloudDriveAdapter):
             logger.error(f"[Xunlei] 创建目录失败: {e}")
             return {"code": 1, "message": str(e)}
 
-    def _find_by_name(self, parent_id: str, name: str, kind: str = None) -> Optional[Dict]:
-        """在指定目录下按名称查找文件/文件夹"""
-        try:
-            params = {
-                "parent_id": parent_id,
-                "filters": FILE_LIST_FILTERS,
-                "limit": 100,
-            }
-            result = self._request("GET", f"{API_BASE}/drive/v1/files", params=params)
-
-            for item in result.get("files", []):
-                if item.get("name") == name:
-                    if kind is None or item.get("kind") == kind:
-                        return item
-            return None
-        except Exception as exc:
-            logger.debug("[Xunlei] find item by name failed parent_id=%s name=%s: %s", parent_id, name, exc)
-            return None
+    def _find_by_name(self, parent_id: str, name: str, kind: str = None, *, for_download: bool = False) -> Optional[Dict]:
+        return thunder.find_child(self, f"{API_BASE}/drive/v1/files", FILE_LIST_FILTERS,
+                                  parent_id, name, kind, for_download)
 
     def rename(self, fid: str, file_name: str) -> Dict:
         """重命名文件"""
@@ -1041,12 +1015,15 @@ class XunleiAdapter(BaseCloudDriveAdapter):
             logger.error(f"[Xunlei] 重命名失败: {e}")
             return {"code": 1, "message": str(e)}
 
-    def delete(self, filelist: List[str]) -> Dict:
+    def delete(self, filelist: List[str], *, expected_parent_fid: str | None = None, permanent: bool = False) -> Dict:
         """删除文件"""
+        if permanent is not True:
+            return {"code": 403, "message": "迅雷没有回收站，必须明确确认彻底删除"}
         if not self._ensure_tokens_valid():
             return {"code": 1, "message": "Token 无效"}
 
         try:
+            thunder.check_delete(self, f"{API_BASE}/drive/v1/files", filelist, expected_parent_fid)
             body = {"ids": filelist, "space": ""}
             result = self._request("POST", f"{API_BASE}/drive/v1/files:batchDelete", body=body)
 
@@ -1059,13 +1036,13 @@ class XunleiAdapter(BaseCloudDriveAdapter):
             logger.error(f"[Xunlei] 删除失败: {e}")
             return {"code": 1, "message": str(e)}
 
-    def get_fids(self, file_paths: List[str]) -> List[Dict]:
+    def get_fids(self, file_paths: List[str], *, for_download: bool = False) -> List[Dict]:
         """根据路径获取文件 ID"""
-        if not self._ensure_tokens_valid():
-            return []
-
+        if not for_download:
+            self._verified_paths.bindings = {}
+            if not self._ensure_tokens_valid():
+                return []
         results = []
-
         for path in file_paths:
             if not path or path == "/":
                 results.append({"file_path": "/", "fid": ""})
@@ -1073,17 +1050,22 @@ class XunleiAdapter(BaseCloudDriveAdapter):
 
             parts = [p for p in path.strip("/").split("/") if p]
             parent_id = ""
-            found = True
-
-            for name in parts:
-                item = self._find_by_name(parent_id, name)
-                if item:
-                    parent_id = item.get("id", "")
-                else:
-                    found = False
+            for index, name in enumerate(parts):
+                kind = "drive#folder" if index < len(parts) - 1 else None
+                try:
+                    item = self._find_by_name(parent_id, name, kind, for_download=for_download)
+                except AdapterProtocolError:
+                    if for_download:
+                        raise
                     break
-
-            if found:
+                if not item or not valid_id(item.get("id")) or (kind and item.get("kind") != kind):
+                    break
+                fid = str(item["id"])
+                if not kind and not for_download:
+                    bindings = self._verified_paths.bindings
+                    bindings[fid] = (parent_id, name, item.get("kind"))
+                parent_id = fid
+            else:
                 results.append({"file_path": path, "fid": parent_id})
 
         return results

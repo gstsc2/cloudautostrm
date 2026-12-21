@@ -17,7 +17,7 @@ import logging
 from typing import Any, Iterator
 
 from app.core.errors import ApiError, bad_request
-from app.core.net_safety import is_masked_secret_placeholder, normalize_account_proxy_url
+from app.core.net_safety import is_masked_secret_placeholder, is_secret_key, normalize_account_proxy_url
 from app.extensions.adapters.adapter_factory import AdapterFactory, iter_adapter_sessions
 from app.extensions.runtime.adapter_credential_store import (
     ephemeral_preview_credential_guard,
@@ -68,6 +68,62 @@ _NON_CREDENTIAL_PREVIEW_KEYS: frozenset[str] = frozenset(PREVIEW_STRIP_PATH_KEYS
 )
 
 
+_CREDENTIAL_PREVIEW_KEYS: frozenset[str] = frozenset(
+    {
+        "cookie",
+        "cookies",
+        "cookiejar",
+        "web_cookie",
+        "app_cookie",
+        "refresh_token",
+        "refreshToken",
+        "access_token",
+        "accessToken",
+        "open_refresh_token",
+        "open_access_token",
+        "tv_refresh_token",
+        "tv_access_token",
+        "query_token",
+        "token",
+        "auth_token",
+        "authorization",
+        "Authorization",
+        "password",
+        "username",
+        "user_name",
+        "phone",
+        "mobile",
+        "ssoncookie",
+        "SSON",
+        "BDUSS",
+        "STOKEN",
+        "UID",
+        "CID",
+        "SEID",
+        "KID",
+        "sessionKey",
+        "sessionSecret",
+        "session_key",
+        "session_secret",
+        "client_secret",
+        "open_client_secret",
+        "app_secret",
+        "api_key",
+        "base_url",
+        "server_url",
+    }
+)
+
+
+def _is_credential_preview_key(key: str) -> bool:
+    clean = str(key or "").strip()
+    if not clean or clean in _NON_CREDENTIAL_PREVIEW_KEYS:
+        return False
+    if clean in _CREDENTIAL_PREVIEW_KEYS or clean.lower() in {k.lower() for k in _CREDENTIAL_PREVIEW_KEYS}:
+        return True
+    return is_secret_key(clean)
+
+
 def has_unsaved_credential_override(
     drive_type: str,
     *,
@@ -76,7 +132,13 @@ def has_unsaved_credential_override(
     existing_config_json: str | None = None,
     existing_cookie: str | None = None,
 ) -> bool:
-    """判断编辑态目录预览是否携带了相对 DB 存量尚未保存的新凭据草稿。"""
+    """判断编辑态目录预览是否携带了相对 DB 存量尚未保存的新凭据草稿。
+
+    Phase 4-3 (A-06): 采用正向凭据键白名单 + `is_secret_key` 判定，避免任何非凭据选项
+    （如 `use_open_api`/`family_id`/`device_id`/`drive_id`/`quark_intranet_transport`/
+    `guangya_transport`/`pan123_ephemeral_play_mode`/`client_type`/`device_name`/`user_id`）
+    误把已落库真实账号降级为草稿守卫而丢弃旋转后的 `refresh_token`。
+    """
     if cookie is not None:
         raw_c = str(cookie).strip()
         if raw_c and not is_masked_secret_placeholder(raw_c) and raw_c != str(existing_cookie or "").strip():
@@ -86,7 +148,7 @@ def has_unsaved_credential_override(
     persisted = AdapterRegistry.parse_config_json(str(drive_type or "").strip(), existing_config_json, existing_cookie)
     for k, v in config.items():
         key = str(k or "").strip()
-        if not key or key in _NON_CREDENTIAL_PREVIEW_KEYS:
+        if not _is_credential_preview_key(key):
             continue
         if v is None:
             continue

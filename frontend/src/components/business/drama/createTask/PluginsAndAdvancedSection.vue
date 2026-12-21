@@ -201,7 +201,7 @@ const {
           </select>
         </div>
         <div>
-          <label class="field-label">目标画质（target）</label>
+          <label class="field-label">目标画质</label>
           <select v-model="state.quality_target" class="field-input">
             <option value="4k">4K / 2160p</option>
             <option value="1080p">1080p</option>
@@ -209,7 +209,7 @@ const {
           </select>
         </div>
         <div>
-          <label class="field-label">洗版封顶（cutoff）</label>
+          <label class="field-label">洗版封顶</label>
           <select v-model="state.quality_cutoff" class="field-input">
             <option value="4k">4K / 2160p</option>
             <option value="1080p">1080p</option>
@@ -221,19 +221,19 @@ const {
           <Input v-model.number="state.quality_wait_max_hours" type="number" min="0" max="72" step="1" />
         </div>
         <div>
-          <label class="field-label">黄金兜底时刻（HH:MM 或留空）</label>
+          <label class="field-label">最晚等待时间（可留空）</label>
           <Input v-model="state.quality_wait_cutoff_time" type="text" placeholder="如 19:30" class="font-mono" />
         </div>
         <div>
-          <label class="field-label">HDR / 杜比视界偏好</label>
+          <label class="field-label">高动态范围与杜比视界偏好</label>
           <select v-model="state.quality_hdr_preference" class="field-input">
             <option value="any">不限</option>
-            <option value="prefer_hdr_dv">优先 HDR / DV</option>
+            <option value="prefer_hdr_dv">优先高动态范围或杜比视界</option>
             <option value="exclude_dv_only">排除纯杜比视界</option>
           </select>
         </div>
         <div>
-          <label class="field-label">单文件上限 GiB（0=不限）</label>
+          <label class="field-label">单个文件大小上限（单位为吉字节，填 0 不限）</label>
           <Input v-model.number="state.quality_max_file_size_gb" type="number" min="0" max="500" step="0.5" />
         </div>
         <label class="sm:col-span-2 flex items-center gap-2 text-xs text-[hsl(var(--foreground))] cursor-pointer">
@@ -242,7 +242,7 @@ const {
             type="checkbox"
             class="h-4 w-4 rounded border-[hsl(var(--border))] text-[hsl(var(--primary))]"
           />
-          自动拦截枪版 / TS / 盗摄片源（自动放行正规片源与 [TC] 繁体字幕）
+          自动拦截影院偷拍片源，保留正规片源和繁体字幕版本
         </label>
       </div>
     </div>

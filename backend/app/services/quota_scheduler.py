@@ -9,8 +9,11 @@ import threading
 import time
 from typing import Any, Iterator
 
+from sqlalchemy import event
 from sqlalchemy.orm import Session
 
+from app.services.account_write_coordinator import normalize_account_key
+from app.services.routing_v2.background_budget import background_slot, BudgetBusy, lanes
 from app.services.system_config_store import read_config_raw, write_config_raw
 
 logger = logging.getLogger(__name__)
@@ -34,6 +37,13 @@ _THROTTLED_TOTAL = 0
 _WAIT_QUEUE_DEPTH = 0
 
 
+def _canon_account_key(raw: Any) -> str:
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        return "default"
+    return normalize_account_key(cleaned).casefold()[:128] or "default"
+
+
 def _normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     data = dict(raw or {})
     paused = bool(data.get("paused", data.get("scheduler_paused", False)))
@@ -45,9 +55,10 @@ def _normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     overrides: dict[str, dict[str, Any]] = {}
     if isinstance(overrides_in, dict):
         for k, v in overrides_in.items():
-            key = str(k or "").strip()[:128]
-            if not key or not isinstance(v, dict):
+            raw_k = str(k or "").strip()[:128]
+            if not raw_k or not isinstance(v, dict):
                 continue
+            key = _canon_account_key(raw_k)
             overrides[key] = {
                 "qps": max(0.2, min(50.0, float(v.get("qps") or default_qps))),
                 "concurrency": max(1, min(16, int(v.get("concurrency") or default_conc))),
@@ -66,18 +77,23 @@ def _normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def load_quota_config(db: Session) -> dict[str, Any]:
+def _apply_cached_config(cfg: dict[str, Any]) -> None:
     global _CACHED_CONFIG
+    with _STATE_LOCK:
+        _CACHED_CONFIG = dict(cfg)
+
+
+def load_quota_config(db: Session) -> dict[str, Any]:
     raw = read_config_raw(db, QUOTA_CONFIG_KEY)
     parsed = raw if isinstance(raw, dict) else {}
     cfg = _normalize_config(parsed)
-    with _STATE_LOCK:
-        _CACHED_CONFIG = cfg
+    # 同一未提交事务内写后再读（read-your-writes）不得提前污染全局内存缓存
+    if not bool(getattr(db, "info", {}).get("_quota_dirty")):
+        _apply_cached_config(cfg)
     return dict(cfg)
 
 
 def save_quota_config(db: Session, patch: dict[str, Any]) -> dict[str, Any]:
-    global _CACHED_CONFIG
     current = load_quota_config(db)
     clean_patch = {k: v for k, v in patch.items() if v is not None}
     if "scheduler_paused" in clean_patch and "paused" not in clean_patch:
@@ -89,8 +105,30 @@ def save_quota_config(db: Session, patch: dict[str, Any]) -> dict[str, Any]:
     merged = {**current, **clean_patch}
     cfg = _normalize_config(merged)
     write_config_raw(db, QUOTA_CONFIG_KEY, cfg, commit=False)
-    with _STATE_LOCK:
-        _CACHED_CONFIG = cfg
+    # v3.5.0 止血：配对注册 after_commit / after_rollback，回滚时立即摘除并清脏标记，杜绝延迟或同事务读污染全局缓存
+    if db.in_transaction():
+        db.info["_quota_dirty"] = True
+        snapshot = dict(cfg)
+        armed = {"ok": True}
+
+        def _on_commit(session: Session) -> None:
+            session.info.pop("_quota_dirty", None)
+            if armed["ok"]:
+                armed["ok"] = False
+                _apply_cached_config(snapshot)
+            if event.contains(session, "after_rollback", _on_rollback):
+                event.remove(session, "after_rollback", _on_rollback)
+
+        def _on_rollback(session: Session) -> None:
+            session.info.pop("_quota_dirty", None)
+            armed["ok"] = False
+            if event.contains(session, "after_commit", _on_commit):
+                event.remove(session, "after_commit", _on_commit)
+
+        event.listen(db, "after_commit", _on_commit, once=True)
+        event.listen(db, "after_rollback", _on_rollback, once=True)
+    else:
+        _apply_cached_config(cfg)
     return dict(cfg)
 
 
@@ -109,6 +147,7 @@ def get_runtime_status(db: Session | None = None) -> dict[str, Any]:
             "ok": True,
             "config": cfg,
             "active_global": _GLOBAL_ACTIVE,
+            "background": {k: v.status() for k, v in lanes.items()},
             "active_by_account": acct_active,
             "tracked_accounts": len(acct_active),
             "runtime": {
@@ -121,10 +160,14 @@ def get_runtime_status(db: Session | None = None) -> dict[str, Any]:
         }
 
 
-def wait_account_qps(account_key: str, *, qps_override: float | None = None) -> float:
+class SchedulerPaused(RuntimeError):
+    pass
+
+
+def wait_account_qps(account_key: str, *, deadline: float | None = None, qps_override: float | None = None) -> float:
     """按账号级 QPS 限流等待；返回实际等待秒数。"""
     global _THROTTLED_TOTAL
-    key = str(account_key or "default").strip() or "default"
+    key = _canon_account_key(account_key)
     with _STATE_LOCK:
         cfg = _CACHED_CONFIG
         ov = (cfg.get("account_overrides") or {}).get(key) or {}
@@ -133,13 +176,15 @@ def wait_account_qps(account_key: str, *, qps_override: float | None = None) -> 
         qps = float(qps_override or ov.get("qps") or cfg.get("default_qps") or 2.0)
         interval = 1.0 / max(0.2, qps)
         now = time.monotonic()
-        last = _ACCOUNT_LAST_TS.get(key, 0.0)
+        last = _ACCOUNT_LAST_TS.get(key, now - interval)
         wait_sec = max(0.0, (last + interval) - now)
         if wait_sec > 0:
             _THROTTLED_TOTAL += 1
+        if deadline is not None and now + wait_sec > deadline:
+            raise TimeoutError("Account QPS deadline exceeded")
         _ACCOUNT_LAST_TS[key] = max(now, last + interval)
     if wait_sec > 0:
-        time.sleep(min(wait_sec, 5.0))
+        time.sleep(wait_sec)
     return wait_sec
 
 
@@ -147,15 +192,15 @@ def wait_account_qps(account_key: str, *, qps_override: float | None = None) -> 
 def acquire_account_slot(account_key: str, *, timeout_seconds: float = 30.0) -> Iterator[None]:
     """全局 + 账号级并发闸门；获取后自动做一次 QPS 令牌等待。"""
     global _GLOBAL_ACTIVE, _WAIT_QUEUE_DEPTH, _THROTTLED_TOTAL
-    key = str(account_key or "default").strip() or "default"
-    deadline = time.monotonic() + max(1.0, float(timeout_seconds))
-    queued = False
+    key = _canon_account_key(account_key)
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    queued = acquired = False
     try:
         while True:
             with _STATE_LOCK:
                 cfg = _CACHED_CONFIG
                 if cfg.get("paused"):
-                    raise RuntimeError("全局调度与配额中心已暂停")
+                    raise SchedulerPaused("全局调度与配额中心已暂停")
                 ov = (cfg.get("account_overrides") or {}).get(key) or {}
                 if ov.get("paused"):
                     raise RuntimeError(f"账号「{key}」配额已暂停")
@@ -168,6 +213,7 @@ def acquire_account_slot(account_key: str, *, timeout_seconds: float = 30.0) -> 
                         queued = False
                     _GLOBAL_ACTIVE += 1
                     _ACCOUNT_ACTIVE[key] = a_cur + 1
+                    acquired = True
                     break
                 if not queued:
                     _WAIT_QUEUE_DEPTH += 1
@@ -177,16 +223,32 @@ def acquire_account_slot(account_key: str, *, timeout_seconds: float = 30.0) -> 
                 raise TimeoutError(f"获取账号并发配额超时（account={key}）")
             time.sleep(0.05)
 
-        wait_account_qps(key)
+        wait_account_qps(key, deadline=deadline)
         yield
     finally:
         with _STATE_LOCK:
             if queued:
                 _WAIT_QUEUE_DEPTH = max(0, _WAIT_QUEUE_DEPTH - 1)
-            elif _ACCOUNT_ACTIVE.get(key, 0) > 0:
+            if acquired:
                 _GLOBAL_ACTIVE = max(0, _GLOBAL_ACTIVE - 1)
                 nxt = max(0, _ACCOUNT_ACTIVE.get(key, 0) - 1)
                 if nxt == 0:
                     _ACCOUNT_ACTIVE.pop(key, None)
                 else:
                     _ACCOUNT_ACTIVE[key] = nxt
+
+
+@contextmanager
+def resolution_slot(aid, prewarm):
+    from app.core.playback_contract import Dl2AdmissionDeniedError
+    entered = False
+    try:
+        with (background_slot("prewarm") if prewarm else acquire_account_slot(str(aid), timeout_seconds=2)):
+            entered = True
+            yield
+    except (RuntimeError, TimeoutError) as exc:
+        if entered:
+            raise
+        reason = "scheduler_paused" if isinstance(exc, SchedulerPaused) else (
+            "slot_timeout" if isinstance(exc, TimeoutError) else "account_paused")
+        raise Dl2AdmissionDeniedError(reason) from exc

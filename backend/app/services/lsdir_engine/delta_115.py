@@ -37,28 +37,35 @@ from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.services.drive_account_lsdir_cache import (
-    _migrate_renamed_directory_descendants,
+    _migrate_renamed_directory_descendants, _set_relocated_path,
     _normalize_parent_path,
     delete_drive_account_lsdir_cache_subtree_by_path,
     upsert_drive_account_lsdir_items,
 )
 from app.services.dl302_strm_parts.incremental_ops import IncrementalStrmOp, apply_incremental_strm_ops
+from .cache_versions import generation, match_paths, path_fields, real_path
 
 logger = logging.getLogger(__name__)
 
-# M-2: 单账号 115 生活事件同步互斥锁，防止定时轮询、实时守护与手动触发并发竞写游标
-_ACCOUNT_DELTA_LOCKS_GUARD = threading.Lock()
-_ACCOUNT_DELTA_LOCKS: dict[int, threading.Lock] = {}
 # v2.50.0 (M-21): 游标文件读写进程内互斥锁，配合唯一临时文件名防 Windows 竞态
 _CURSOR_IO_LOCK = threading.Lock()
 _SETOPTION_FAILURE_BACKOFF_SECONDS = 6 * 3600
 
 
-def _get_account_delta_lock(account_id: int) -> threading.Lock:
-    """v2.66.0: 与全量扫统一共用 CacheScheduler 账号扫描锁域，消除 delta_115 与全量扫并发冲突。"""
-    from app.services.cache_freshness_coordinator import _get_account_scan_lock
-
-    return _get_account_scan_lock(int(account_id))
+def _busy_delta_result(account_id: int) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "skipped_busy": True,
+        "account_id": int(account_id),
+        "total_events": 0,
+        "mutation_events": 0,
+        "direct_ops": 0,
+        "refreshed_dirs": 0,
+        "cached_items": 0,
+        "failed_dirs": 0,
+        "strm_triggered": False,
+        "message": "该账号正在扫描目录或同步生活事件，本次跳过，稍后再试",
+    }
 
 
 def cleanup_115_account_runtime_state(account_id: int) -> None:
@@ -71,8 +78,6 @@ def cleanup_115_account_runtime_state(account_id: int) -> None:
                 path.unlink()
         except OSError as exc:
             logger.debug("cleanup 115 life cursor file skipped account_id=%s err=%s", aid, exc)
-    with _ACCOUNT_DELTA_LOCKS_GUARD:
-        _ACCOUNT_DELTA_LOCKS.pop(aid, None)
     try:
         from app.services.lsdir_engine.life_115_daemon import life_115_realtime_daemon
 
@@ -123,9 +128,9 @@ def _cursor_file_path(account_id: int) -> Path:
 
 
 def _write_cursor_payload_locked(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)  # media-fs-perm: allowed-private-data
     tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
-    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")  # media-fs-perm: allowed-private-data
     os.replace(tmp_path, path)
 
 
@@ -328,7 +333,7 @@ def _resolve_affected_cached_dirs(
         rows = db.execute(
             select(
                 DriveAccountLsdirCache.fid,
-                DriveAccountLsdirCache.full_path,
+                real_path(),
                 DriveAccountLsdirCache.is_dir,
             ).where(
                 DriveAccountLsdirCache.account_id == int(account_id),
@@ -388,7 +393,7 @@ def _ensure_ancestor_dirs(
                 db.execute(
                     select(DriveAccountLsdirCache).where(
                         DriveAccountLsdirCache.account_id == int(account_id),
-                        DriveAccountLsdirCache.full_path == pnorm,
+                        match_paths(db, [pnorm]),
                     )
                 )
                 .scalars()
@@ -401,7 +406,7 @@ def _ensure_ancestor_dirs(
                         drive_type="115",
                         parent_fid=prev_fid,
                         fid=fstr,
-                        full_path=pnorm,
+                        **path_fields(pnorm, mysql=db.get_bind().dialect.name in ("mysql", "mariadb")),
                         name=pnorm.rsplit("/", 1)[-1][:512],
                         is_dir=True,
                         scanned_at=now_dt,
@@ -572,7 +577,7 @@ def _resolve_dir_path_tristate(
 
     row = _lookup_row_by_fid(db, account_id, fstr)
     if row is not None and bool(row.is_dir):
-        pnorm = _normalize_parent_path(row.full_path)
+        pnorm = _normalize_parent_path(row.full_path_overflow or row.full_path)
         dir_fid_cache[fstr] = ("in_scope", pnorm)
         return "in_scope", pnorm
 
@@ -643,21 +648,16 @@ def _upsert_single_event_row(
     now_dt = datetime.now(timezone.utc)
     remote_dt = _ts_to_dt(update_time)
     row = _lookup_row_by_fid(db, account_id, file_id)
-    by_path = (
-        db.execute(
-            select(DriveAccountLsdirCache).where(
-                DriveAccountLsdirCache.account_id == int(account_id),
-                DriveAccountLsdirCache.full_path == full_path,
-            )
-        )
-        .scalars()
-        .first()
-    )
+    fields = path_fields(full_path, mysql=db.get_bind().dialect.name in ("mysql", "mariadb"))
+    by_path = db.scalar(select(DriveAccountLsdirCache).where(
+        DriveAccountLsdirCache.account_id == int(account_id),
+        match_paths(db, [full_path]),
+    ))
     if row is not None and by_path is not None and row.id != by_path.id:
         # v2.50.0 (m-07): 冲突目标为目录时连带清理旧目录子树，避免残留孤儿后代
         if bool(by_path.is_dir):
             delete_drive_account_lsdir_cache_subtree_by_path(
-                db, account_id=int(account_id), full_path=_normalize_parent_path(by_path.full_path)
+                db, account_id=int(account_id), full_path=_normalize_parent_path(by_path.full_path_overflow or by_path.full_path)
             )
         else:
             db.delete(by_path)
@@ -671,7 +671,7 @@ def _upsert_single_event_row(
             fid=str(file_id),
             pick_code=str(pick_code or "")[:128] or None,
             content_hash=str(sha1 or "")[:128] or None,
-            full_path=full_path,
+            **fields, source_epoch=generation(now_dt),
             name=str(file_name)[:512],
             is_dir=bool(is_dir),
             size=None if is_dir else max(0, int(file_size or 0)),
@@ -680,10 +680,11 @@ def _upsert_single_event_row(
         )
         db.add(target)
     else:
-        old_path = _normalize_parent_path(target.full_path)
+        old_path = _normalize_parent_path(target.full_path_overflow or target.full_path)
         target.parent_fid = str(parent_fid or "0")
         target.fid = str(file_id)
-        target.full_path = full_path
+        target.full_path, target.full_path_overflow = fields["full_path"], fields["full_path_overflow"]
+        target.source_epoch = (target.source_epoch or 0) + 1
         target.name = str(file_name)[:512]
         target.is_dir = bool(is_dir)
         if pick_code:
@@ -793,7 +794,7 @@ def _apply_semantic_life_events(
         if btype in LIFE_DELETE_TYPES:
             existing = _lookup_row_by_fid(db, account_id, fid) if fid else None
             if existing is not None:
-                old_path = _normalize_parent_path(existing.full_path)
+                old_path = _normalize_parent_path(existing.full_path_overflow or existing.full_path)
                 old_parent = _parent_posix(old_path)
                 if bool(existing.is_dir):
                     delete_drive_account_lsdir_cache_subtree_by_path(db, account_id=account_id, full_path=old_path)
@@ -833,7 +834,7 @@ def _apply_semantic_life_events(
         elif btype in LIFE_RENAME_TYPES:
             existing = _lookup_row_by_fid(db, account_id, fid) if fid else None
             if existing is not None and fname:
-                old_path = _normalize_parent_path(existing.full_path)
+                old_path = _normalize_parent_path(existing.full_path_overflow or existing.full_path)
                 parent_path = _parent_posix(old_path)
                 new_path = _join_posix(parent_path, fname)
                 if new_path != old_path:
@@ -841,7 +842,7 @@ def _apply_semantic_life_events(
                         db.execute(
                             select(DriveAccountLsdirCache).where(
                                 DriveAccountLsdirCache.account_id == int(account_id),
-                                DriveAccountLsdirCache.full_path == new_path,
+                                match_paths(db, [new_path]),
                                 DriveAccountLsdirCache.id != existing.id,
                             )
                         )
@@ -851,14 +852,14 @@ def _apply_semantic_life_events(
                     if dup is not None:
                         if bool(dup.is_dir):
                             delete_drive_account_lsdir_cache_subtree_by_path(
-                                db, account_id=account_id, full_path=_normalize_parent_path(dup.full_path)
+                                db, account_id=account_id, full_path=_normalize_parent_path(dup.full_path_overflow or dup.full_path)
                             )
-                            _prune_dir_fid_cache_prefix(dir_fid_cache, _normalize_parent_path(dup.full_path))
+                            _prune_dir_fid_cache_prefix(dir_fid_cache, _normalize_parent_path(dup.full_path_overflow or dup.full_path))
                         else:
                             db.delete(dup)
                         db.flush()
                     existing.name = fname[:512]
-                    existing.full_path = new_path
+                    _set_relocated_path(existing, new_path)
                     if utime > 0:
                         existing.updated_at_remote = _ts_to_dt(utime)
                     existing.scanned_at = datetime.now(timezone.utc)
@@ -929,7 +930,7 @@ def _apply_semantic_life_events(
                 else ("unresolved", None)
             )
             if existing is not None and dst_status == "in_scope" and new_parent_path is not None:
-                old_path = _normalize_parent_path(existing.full_path)
+                old_path = _normalize_parent_path(existing.full_path_overflow or existing.full_path)
                 old_parent = _parent_posix(old_path)
                 eff_name = fname or existing.name
                 new_path = _upsert_single_event_row(
@@ -968,7 +969,7 @@ def _apply_semantic_life_events(
                 action_note = "moved"
             elif existing is not None and dst_status == "out_of_scope":
                 # 仅在远端明确确认目标目录在同步范围外时才移除旧缓存与 .strm（B-14）
-                old_path = _normalize_parent_path(existing.full_path)
+                old_path = _normalize_parent_path(existing.full_path_overflow or existing.full_path)
                 old_parent = _parent_posix(old_path)
                 if bool(existing.is_dir):
                     delete_drive_account_lsdir_cache_subtree_by_path(db, account_id=account_id, full_path=old_path)
@@ -985,7 +986,7 @@ def _apply_semantic_life_events(
                 action_note = "moved_out_removed"
             elif existing is not None and dst_status == "unresolved":
                 # B-14 Fail-Closed: 目标目录反查失败/额度耗尽，严禁删除本地缓存与 .strm，留待下次定向对账
-                old_path = _normalize_parent_path(existing.full_path)
+                old_path = _normalize_parent_path(existing.full_path_overflow or existing.full_path)
                 old_parent = _parent_posix(old_path)
                 counts["unresolved_dirs"] += 1
                 unresolved_parent_paths.add(old_parent)
@@ -1191,9 +1192,8 @@ def _refresh_queued_dirs(
     for dfid, (dpath, rec) in sorted_items:
         queue.append((dfid, dpath, 0, rec))
 
-    refreshed_dirs = 0
-    cached_items = 0
-    failed_dirs = 0
+    seen_gen = time.time_ns() // 1000
+    refreshed_dirs = cached_items = failed_dirs = 0
     refreshed_paths: list[str] = []
     errors: list[str] = []
     truncated_dirs: list[str] = []
@@ -1207,6 +1207,7 @@ def _refresh_queued_dirs(
         try:
             from app.extensions.runtime.drive_op import ProtocolDriftError, infer_adapter_channel
             from app.services.drive_account_lsdir_cache import normalize_lsdir_items
+            from .completeness import require_complete
             from app.services.lsdir_engine.cliff_guard import (
                 extract_listing_items_strict,
                 record_and_alert_protocol_drift,
@@ -1220,6 +1221,7 @@ def _refresh_queued_dirs(
                 continue
             ch = infer_adapter_channel(adapter, None)
             try:
+                require_complete(listing, drive_type="115", channel=ch, require_evidence=True)
                 items = extract_listing_items_strict("ls_dir", listing, drive_type="115", channel=ch)
             except ProtocolDriftError as drift_exc:
                 failed_dirs += 1
@@ -1254,11 +1256,9 @@ def _refresh_queued_dirs(
                 continue
             upserted = upsert_drive_account_lsdir_items(
                 db,
-                account_id=int(account_id),
-                drive_type="115",
-                parent_fid=dir_fid,
-                parent_path=dir_path,
-                items=items,
+                account_id=int(account_id), drive_type="115",
+                parent_fid=dir_fid, parent_path=dir_path,
+                items=items, seen_gen=seen_gen, prune_missing=True,
             )
             db.commit()
             refreshed_dirs += 1
@@ -1306,22 +1306,11 @@ def sync_115_life_behavior_delta(
     delete_sync_strm: bool | None = None,
 ) -> dict[str, Any]:
     """拉取 115 生活事件并按事件类型语义化增量更新本地目录缓存，可选联动 STRM 与监控整理。"""
-    acc_lock = _get_account_delta_lock(int(account_id))
-    if not acc_lock.acquire(blocking=False):
-        return {
-            "ok": True,
-            "skipped_busy": True,
-            "account_id": int(account_id),
-            "total_events": 0,
-            "mutation_events": 0,
-            "direct_ops": 0,
-            "refreshed_dirs": 0,
-            "cached_items": 0,
-            "failed_dirs": 0,
-            "strm_triggered": False,
-            "message": "同账号 115 生活事件增量正在执行中，本次跳过避免重复竞写",
-        }
-    try:
+    from app.services.cache_freshness_coordinator import acquire_account_scan_domain
+
+    with acquire_account_scan_domain(account_id, owner="delta_115", blocking=False) as acquired:
+        if not acquired:
+            return _busy_delta_result(account_id)
         return _sync_115_life_behavior_delta_impl(
             db,
             account_id,
@@ -1334,8 +1323,6 @@ def sync_115_life_behavior_delta(
             ensure_calendar_option=ensure_calendar_option,
             delete_sync_strm=delete_sync_strm,
         )
-    finally:
-        acc_lock.release()
 
 
 def _resolve_life_delta_window(
@@ -2006,22 +1993,11 @@ def _run_115_life_delta_split_sessions(
     from app.db.session import SessionLocal
     from app.services import audit
 
-    acc_lock = _get_account_delta_lock(int(account_id))
-    if not acc_lock.acquire(blocking=False):
-        return {
-            "ok": True,
-            "skipped_busy": True,
-            "account_id": int(account_id),
-            "total_events": 0,
-            "mutation_events": 0,
-            "direct_ops": 0,
-            "refreshed_dirs": 0,
-            "cached_items": 0,
-            "failed_dirs": 0,
-            "strm_triggered": False,
-            "message": "同账号 115 生活事件增量正在执行中，本次跳过避免重复竞写",
-        }
-    try:
+    from app.services.cache_freshness_coordinator import acquire_account_scan_domain
+
+    with acquire_account_scan_domain(account_id, owner="delta_115", blocking=False) as acquired:
+        if not acquired:
+            return _busy_delta_result(account_id)
         # Phase 1: 短会话读取账号配置并立即关闭连接
         with SessionLocal() as db:
             account = db.get(DriveAccount, int(account_id))
@@ -2092,57 +2068,54 @@ def _run_115_life_delta_split_sessions(
             )
 
         # Phase 3: 短会话语义落库 + 定向刷新 + O(1) STRM + 审计
-        with SessionLocal() as db:
+        with SessionLocal() as db, _commit_before_cursor(db, account_id):
             account = db.get(DriveAccount, int(account_id))
             if account is None:
                 raise not_found("DRIVE_ACCOUNT_NOT_FOUND", f"未找到网盘账号 id={account_id}")
-            res = _apply_life_events_and_finalize(
-                db,
-                account=account,
-                saved_cursor=saved_cursor,
-                pull_data=pull_data,
-                begin_time=begin_time,
-                from_id=from_id,
-                now_ts=now_ts,
-                trigger_strm=bool(trigger_strm),
-                max_dirs=_MAX_DIRS_PER_DELTA,
-                delete_sync_strm=None,
-                pre_resolved=pre_resolved,
-            )
+            res = _apply_life_events_and_finalize(db, account=account, saved_cursor=saved_cursor, pull_data=pull_data,
+                begin_time=begin_time, from_id=from_id, now_ts=now_ts, trigger_strm=bool(trigger_strm),
+                max_dirs=_MAX_DIRS_PER_DELTA, delete_sync_strm=None, pre_resolved=pre_resolved)
             if actor_user_id is not None:
-                audit.write_audit_log(
-                    db,
-                    actor_user_id=int(actor_user_id),
-                    action="drive_account.115_life_delta",
-                    target_type="drive_account",
-                    target_id=str(account_id),
-                    ip=ip,
-                    user_agent=user_agent,
-                    success=bool(res.get("ok")),
-                    detail=str(res.get("message") or "")[:200],
-                )
-                db.commit()
+                audit.write_audit_log(db, actor_user_id=int(actor_user_id), action="drive_account.115_life_delta",
+                    target_type="drive_account", target_id=str(account_id), ip=ip, user_agent=user_agent,
+                    success=bool(res.get("ok")), detail=str(res.get("message") or "")[:200])
             return res
-    finally:
-        acc_lock.release()
 
 
-def run_115_life_delta_short_session(
-    account_id: int,
-    *,
-    since_ts: int | None = None,
-    lookback_hours: int | None = None,
-    reset_cursor: bool = False,
-    trigger_strm: bool = True,
-) -> dict[str, Any]:
+def _short_session_cursor(save):
+    """Defer the shared finalizer's cursor only in the polling account's context."""
+    from contextlib import ExitStack, contextmanager
+    from contextvars import ContextVar
+    from functools import wraps
+    current = ContextVar("pending_115_life_cursor", default=None)
+
+    @wraps(save)
+    def stage(account_id, cursor_ts, **fields):
+        pending = current.get()
+        if pending is None or pending["account_id"] != account_id:
+            return save(account_id, cursor_ts, **fields)
+        pending.update(cursor_ts=cursor_ts, **fields)
+
+    @contextmanager
+    def commit(db, account_id):
+        pending = {"account_id": int(account_id)}
+        with ExitStack() as scope:
+            scope.callback(current.reset, current.set(pending))
+            yield
+        db.commit()
+        if "cursor_ts" in pending:
+            save(**pending)
+    return stage, commit
+
+
+save_115_life_cursor, _commit_before_cursor = _short_session_cursor(save_115_life_cursor)
+
+
+def run_115_life_delta_short_session(account_id: int, *, since_ts: int | None = None,
+    lookback_hours: int | None = None, reset_cursor: bool = False, trigger_strm: bool = True) -> dict[str, Any]:
     """供内部调度调用的三段式短会话包装，避免长时 HTTP 期间持有 DB 连接。"""
-    return _run_115_life_delta_split_sessions(
-        int(account_id),
-        since_ts=since_ts,
-        lookback_hours=lookback_hours,
-        reset_cursor=reset_cursor,
-        trigger_strm=trigger_strm,
-    )
+    return _run_115_life_delta_split_sessions(int(account_id), since_ts=since_ts, lookback_hours=lookback_hours,
+        reset_cursor=reset_cursor, trigger_strm=trigger_strm)
 
 
 def run_115_life_delta_for_api(

@@ -86,6 +86,10 @@ class ScrapeItemSnap:
     has_nfo: bool
     has_poster: bool
 
+    @property
+    def needs_match(self) -> bool:
+        return self.status == "doubt" or (self.has_nfo and not self.tmdb_id)
+
 
 @dataclass(slots=True)
 class ScrapeItemOutcome:
@@ -256,6 +260,9 @@ def group_scrape_items_by_work(
                 show_dir = dkey
             kind = "movie"
 
+        if is_tv and it.needs_match:
+            # Only unmatched episodes without sidecars may share a fresh lookup.
+            gkey = f"tv_item:{it.rel_path}" if it.has_nfo or it.tmdb_id else f"unmatched:{gkey}"
         grp = groups_map.get(gkey)
         if grp is None:
             grp = WorkGroup(key=gkey, kind=kind, show_dir_rel=show_dir, items=[])
@@ -518,20 +525,14 @@ def process_work_group(
     group_resolved_title: str | None = None
     group_resolved_year: int | None = None
 
-    # 1) 优先复用组内已锁定或已有 tmdb_id 的条目
-    for it in group.items:
-        if it.locked and it.tmdb_id and it.media_type in ("movie", "tv"):
-            group_mtype = it.media_type
-            group_tmdb_id = int(it.tmdb_id)
-            break
-    if group_tmdb_id is None:
-        for it in group.items:
-            if it.tmdb_id and it.media_type in ("movie", "tv"):
-                group_mtype = it.media_type
-                group_tmdb_id = int(it.tmdb_id)
-                break
+    # Explicit rematches have their own ID. A changed FID has none until identified independently.
+    rep = group.items[0]
+    known = (it for it in group.items if it.tmdb_id and it.media_type in ("movie", "tv"))
+    preferred = max(known, key=lambda it: it.locked, default=None)
+    if preferred:
+        group_mtype, group_tmdb_id = preferred.media_type, int(preferred.tmdb_id)
     # 2) 复用同目录已刮削兄弟条目的 tmdb_id（0 API）
-    if group_tmdb_id is None and group.kind == "tv" and group.show_dir_rel:
+    if not rep.needs_match and group_tmdb_id is None and group.kind == "tv" and group.show_dir_rel:
         sib = sibling_tmdb_by_dir.get(group.show_dir_rel)
         if sib is not None:
             group_mtype, group_tmdb_id = sib[0], int(sib[1])
@@ -539,13 +540,11 @@ def process_work_group(
 
     # 3) 若仍未知，尝试本地现成 tvshow.nfo / movie.nfo 里的 <tmdbid>（0 API）
     #    注意：扁平多电影目录（movie_file:）禁止误读同目录共享 movie.nfo，仅当存在同名 <stem>.nfo 时才复用
-    rep = group.items[0]
-    local_nfo_dir = _resolve_local_nfo_dir(root, rep.dir_rel, group.show_dir_rel)
+    local_nfo_dir = "" if rep.needs_match else _resolve_local_nfo_dir(root, rep.dir_rel, group.show_dir_rel)
     stem_name = Path(rep.file_name).stem
-    allow_local_nfo_reuse = bool(local_nfo_dir) and (
-        not group.key.startswith("movie_file:") or (Path(local_nfo_dir) / f"{stem_name}.nfo").is_file()
-    )
-    if group_tmdb_id is None and allow_local_nfo_reuse and local_nfo_dir:
+    if local_nfo_dir and group.key.startswith("movie_file:") and not (Path(local_nfo_dir) / f"{stem_name}.nfo").is_file():
+        local_nfo_dir = ""
+    if group_tmdb_id is None and local_nfo_dir:
         try:
             from app.services.monitor_organize.identify_normalizers import read_tmdbid_from_local_nfo
 
@@ -616,11 +615,10 @@ def process_work_group(
             outcomes.append(ScrapeItemOutcome(item_id=it.id, rel_path=it.rel_path, outcome="skipped", mutate_db=False))
             continue
 
-        # 单条已锁定优先走自己锁定的 tmdb_id，否则共享作品组解析结果
-        eff_mtype = it.media_type if (it.locked and it.media_type in ("movie", "tv")) else (it.media_type or group_mtype)
-        if eff_mtype not in ("movie", "tv"):
-            eff_mtype = group_mtype if group_mtype in ("movie", "tv") else None
-        eff_tid = int(it.tmdb_id) if (it.locked and it.tmdb_id) else (int(it.tmdb_id) if it.tmdb_id else group_tmdb_id)
+        eff_mtype = it.media_type if it.media_type in ("movie", "tv") else group_mtype
+        eff_tid = int(it.tmdb_id) if it.tmdb_id else group_tmdb_id
+        if it.needs_match and not it.tmdb_id and not (rep.needs_match and rep_identify_res):
+            eff_tid = None  # A caller-supplied mixed group must not bypass the independent lookup.
 
         eff_title = it.title
         eff_year = it.year

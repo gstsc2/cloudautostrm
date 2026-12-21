@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 import logging
-import os
 import re
 
 import anitopy
 
+from app.services.community_rules_bundle import get_compiled_community_rules
 from app.services.media_parser._dirty_dict import (
+    CONDITIONAL_BRACKET_GROUPS,
     DIRTY_CJK_NOISE_TOKENS,
     EXTRA_ANIME_SUBGROUP_HINTS,
+    PT_RELEASE_GROUPS,
+    RE_PACK_COUNT,
+    RE_POST_SE_YEAR,
     has_substantive_outside_title,
+    is_promo_tag,
+    is_release_tag,
+    strip_bracket_promos,
+    strip_community_filename_tags,
 )
 from app.services.media_parser._edition_and_disc import (
     extract_explicit_edition,
@@ -19,6 +27,7 @@ from app.services.media_parser._edition_and_disc import (
     strip_crc32_brackets,
 )
 from app.services.media_parser._tech_tags import extract_arc_key, extract_tech_profile
+from app.services.media_parser._video_markers import RE_EP_CN, RE_SE, RES_NUMBERS
 from app.services.media_parser.normalizers import (
     has_anti_censor_obfuscation,
     normalize_title_key,
@@ -33,8 +42,8 @@ logger = logging.getLogger(__name__)
 _MAX_PARSE_LEN = 512
 
 _RE_BRACKET_BLOCK = re.compile(r"\[([^\]]{1,80})\]|【([^】]{1,80})】")
+_RE_NESTED_BRACKET = re.compile(r"[\[【(（][^\[\]【】()（）]*[\[【(（]")
 _RE_CJK = re.compile(r"[\u4e00-\u9fff]")
-_RE_LEADING_ANIME_BRACKET = re.compile(r"^\s*(?:[\[【][^\]】]{1,40}[\]】])")
 _RE_ANIME_SIGNALS = re.compile(
     r"(?:CHS\s*[&＆/+]\s*CHT|CHT\s*[&＆/+]\s*CHS|\bBIG5\b|\bBaha\b|\bV2\b|"
     r"★\s*\d{1,2}月新番|【\s*\d{1,2}月新番\s*】|第\s*[0-9一二两三四五六七八九十百]{1,5}\s*[话話]|"
@@ -43,6 +52,8 @@ _RE_ANIME_SIGNALS = re.compile(
 )
 _RE_VARIETY_GUARD = re.compile(r"(?:第\s*\d{1,8}\s*期|沉浸版|加更版|抢鲜版|抢先版|纯享版)")
 _RE_STANDARD_DOT_TV = re.compile(r"^[A-Za-z0-9][\w.\-']+\.S\d{1,2}E\d{1,4}\.", re.I)
+_RE_GROUP_DASH_EP = re.compile(r"\s+[-–—]\s+\d{1,4}(?:v\d)?(?![A-Za-z0-9])", re.I)
+_RE_RELEASE_YEAR = re.compile(r"(?:^|[.\s_(（])(?:19[2-9]\d|20[0-3]\d)(?=$|[.\s_)）])")
 _RE_EXTRA_ANIME_HARD = re.compile(
     r"(?<![A-Za-z0-9])(?:NCOP\d*|NCED\d*)(?![A-Za-z0-9])|"
     r"[\[【(（]\s*(?:PV\d*|CM\d*|OP\d*|ED\d*|Preview|Trailer|Teaser|Menu)\s*[\]】)）]|"
@@ -59,6 +70,12 @@ _RE_SPECIAL_ANIME = re.compile(
     re.I,
 )
 _RE_BRACKET_YEAR = re.compile(r"^(?:19|20)\d{2}$")
+_RE_BRACKET_EP_END = re.compile(r"\[(\d{1,4})(?:v\d)?\s*(?:END|FIN|FINAL|完结?)\]", re.I)
+_RE_TITLE_DIGIT_EP = re.compile(r"\s(\d)\s*\[(\d{1,4})(?:v\d)?\]", re.I)
+_RE_BRACKET_PACK = re.compile(r"(?:\d{1,4}\s*[-~～]\s*\d{1,4}\s*)?合集")
+_RE_SEASON_PACK = re.compile(r"S\d{1,2}\s*[-~～]\s*S\d{1,2}\s*合集", re.I)
+_RE_FRACTION = re.compile(r"(\d{1,4})(\.5)")
+_RE_DASH_EP_SUFFIX = re.compile(r"(?<=\s)[-–—]\s+(\d{1,4})(\.5|[话話集])(?=$|[\s\[【(（])")
 _RE_BRACKET_EP = re.compile(
     r"^(?:(?:第\s*)?([0-9]{1,4}|[一二两三四五六七八九十百千零〇]{1,6})\s*[集话話]?|"
     r"[Ee][Pp]?\s*(\d{1,4})|(\d{1,4})\s*[-~～]\s*(\d{1,4})|(\d{1,4})v\d)$",
@@ -72,6 +89,8 @@ _RE_ANIME_CATEGORY_TAGS = (
             "国漫", "日漫", "日番", "新番", "动漫", "动画", "番剧", "剧场版", "ova", "oad", "sp",
             "bdrip", "webrip", "web-dl", "baha", "big5", "chs", "cht", "chs&cht", "cht&chs",
             "gb", "jpn", "简日", "繁日", "简繁", "简繁日", "中字", "内封", "内嵌", "双语", "国语", "日语",
+            "简体内嵌", "繁体内嵌", "简繁内嵌", "简日内嵌", "繁日内嵌", "双语内嵌",
+            "内嵌中字", "内封中字", "外挂字幕", "简繁外挂", "官中", "简繁日内封",
             "1080p", "2160p", "720p", "4k", "hevc", "avc", "x265", "x264", "h265", "h264", "10bit", "8bit",
             "aac", "flac", "opus", "ddp", "hdr", "dv", "sdr", "mp4", "mkv", "fin", "end", "complete",
         }
@@ -93,44 +112,89 @@ _RE_TECH_ONLY_SEGMENT = re.compile(
 )
 _RE_EP_INT = re.compile(r"^0*(\d{1,4})(?:v\d)?$", re.I)
 _RE_EP_RANGE = re.compile(r"^0*(\d{1,4})\s*[-~～]\s*0*(\d{1,4})$")
-_RE_CN_SEASON_IN_TITLE = re.compile(r"\s*第\s*([0-9一二两三四五六七八九十]{1,3})\s*季\s*$")
+_RE_CN_SEASON_IN_TITLE = re.compile(r"第\s*([0-9一二两三四五六七八九十]{1,3})\s*季(?:\s+-[A-Za-z][A-Za-z '’-]*)?$")
 _RE_S_SEASON_IN_TITLE = re.compile(r"(?:\s+|[\._\-])S(\d{1,2})\s*$", re.I)
 _RE_ORDINAL_SEASON_IN_TITLE = re.compile(r"\s*(\d{1,2})(?:st|nd|rd|th)\s+Season\s*$", re.I)
 _RE_SEASON_WORD_IN_TITLE = re.compile(r"\s*Season\s+(\d{1,2})\s*$", re.I)
 _RE_NOISE_RESIDUE = re.compile(r"(?:(?<![A-Za-z0-9])(?:webrip|web-dl|bdrip|1080p|2160p|720p|4k|hevc|10bit|aac|flac)(?![A-Za-z0-9]))", re.I)
 
 
+def _is_video_release(base: str, brackets: list[str]) -> bool:
+    """区分方括号发布组与字幕组。发行年只看括号外，集号和特典优先。"""
+    if _RE_GROUP_DASH_EP.search(base) or _RE_SPECIAL_ANIME.search(base):
+        return False
+    # [2024] 是年份，不能像 [01] 一样将普通发布组转入番剧通道。
+    if any(_RE_BRACKET_SE.fullmatch(b) or _RE_FRACTION.fullmatch(b) or _RE_SEASON_PACK.fullmatch(b)
+           or (_RE_BRACKET_EP.fullmatch(b) and not _RE_BRACKET_YEAR.fullmatch(b))
+           for b in brackets[1:]):
+        return False
+    cn_ep = RE_EP_CN.search(base)
+    if cn_ep and cn_ep[0].endswith(("话", "話")):
+        return False
+    tag = brackets[0].lower()
+    if tag in PT_RELEASE_GROUPS or is_promo_tag(tag):
+        return True
+    outside = _RE_BRACKET_BLOCK.sub(" ", base)
+    if RE_SE.search(outside):
+        return not (_RE_ANIME_SIGNALS.search(base) or any(hint in tag for hint in _RE_SUBGROUP_HINTS)
+                    or tag.casefold() in get_compiled_community_rules().subgroup_fold_set)
+    return bool(_RE_RELEASE_YEAR.search(outside) and not (cn_ep or RE_PACK_COUNT.search(base)))
+
+
+def _anime_leaf(file_name: str) -> str:
+    """保留双语标题及括号内的斜杠，同时去掉前面的目录。"""
+    name = unescape_media_name(file_name).strip().replace("\\", "/")
+    if "/" not in name:
+        return name
+    start = depth = 0
+    for i, ch in enumerate(name):
+        if ch in "【[（(":
+            depth += 1
+        elif ch in "】]）)":
+            depth = max(0, depth - 1)
+        elif ch == "/" and not depth and name[i - 1:i + 2] != " / ":
+            start = i + 1
+    return name[start:]
+
+
 def is_anime(file_name: str, parent_dir: str = "") -> bool:
     """判定文件名是否应走番剧/字幕组专用解析通道（严格排除综艺与标准美剧点分命名）。"""
-    raw = unescape_media_name(file_name).strip()
-    if not raw:
+    base = strip_known_media_ext(_anime_leaf(file_name))
+    if not base:
         return False
-    base = strip_known_media_ext(raw.replace("\\", "/").rsplit("/", 1)[-1])
-    if not base or len(base) > _MAX_PARSE_LEN:
-        base = base[:_MAX_PARSE_LEN]
+    base = base[:_MAX_PARSE_LEN]
 
     if _RE_VARIETY_GUARD.search(base):
         return False
     if _RE_STANDARD_DOT_TV.match(base):
         return False
-    if has_anti_censor_obfuscation(base):
+    # 保留平级括号的位置，避免把组名后的唯一片名误当成首段发布组。
+    without_promos = strip_bracket_promos(base)
+    if has_anti_censor_obfuscation(without_promos):
         return False
+    if _RE_NESTED_BRACKET.search(base):
+        base = without_promos
 
-    brackets = [m.group(1) or m.group(2) or "" for m in _RE_BRACKET_BLOCK.finditer(base)]
+    brackets = [(m[1] or m[2]).strip() for m in _RE_BRACKET_BLOCK.finditer(base)]
     # 单方括号汉字外壳（如 `【后会友期】` / `H【后会友期】`）交给防和谐视频通道
     if len(brackets) == 1:
         outside = _RE_BRACKET_BLOCK.sub("", base).strip(" ._-")
         if len(outside) <= 2 and _RE_CJK.search(brackets[0]):
             return False
 
+    first_m = _RE_BRACKET_BLOCK.match(base)
+    if _RE_BRACKET_EP_END.search(base) and not RE_SE.search(base):
+        return True
+    if first_m and _is_video_release(base, brackets):
+        return False
+
     # 3+ 连续方括号（国漫/字幕组多标签块）直接命中
-    if len(brackets) >= 3:
+    if len(brackets) >= 3 or any(_is_episode_marker(b) for b in brackets):
         return True
 
     # 行首字幕组方括号且后有实质片名（[P0-1]: 外部仅剩年份/分辨率/集号时交给视频通道防误拆与 anitopy 崩溃）
-    first_m = _RE_LEADING_ANIME_BRACKET.match(base)
-    if first_m and brackets:
-        first = brackets[0].strip()
+    if first_m:
+        first = brackets[0]
         after = _RE_BRACKET_BLOCK.sub("", base, count=1).strip(" ._-")
         if (
             after
@@ -142,7 +206,7 @@ def is_anime(file_name: str, parent_dir: str = "") -> bool:
             return True
 
     # 番剧强特征标签（CHS&CHT / BIG5 / Baha / 新番 / 第N话 / 尾部 [01]）
-    if _RE_ANIME_SIGNALS.search(base):
+    if _RE_ANIME_SIGNALS.search(base) or _RE_DASH_EP_SUFFIX.search(base):
         return True
 
     return False
@@ -155,6 +219,8 @@ def _is_group_or_tag_segment(seg: str, idx: int) -> bool:
     if low in _RE_ANIME_CATEGORY_TAGS or _RE_TECH_ONLY_SEGMENT.fullmatch(low):
         return True
     if re.fullmatch(r"(?:19|20)?\d{0,2}年?\d{1,2}月新番", low):
+        return True
+    if is_release_tag(seg):
         return True
     if idx == 0 and any(h in low for h in _RE_SUBGROUP_HINTS):
         return True
@@ -169,7 +235,9 @@ def _is_group_or_tag_segment(seg: str, idx: int) -> bool:
 _RE_KANA = re.compile(r"[\u3040-\u30ff]")
 _RE_CJK_LEAD_LATIN_TAIL = re.compile(r"^([\u4e00-\u9fff][^A-Za-z]*?[\u4e00-\u9fff!！?？]?)\s+([A-Za-z][A-Za-z0-9 :'!.\-]*[A-Za-z0-9!.])$")
 _RE_ANIME_TITLE_RESIDUE = re.compile(
-    r"\s*第\s*[0-9一二两三四五六七八九十百千零〇]{1,6}\s*[集话話]|\s*\d{2,3}\s*帧|\s+(?:MP4|MKV)\b|\s*[-－]\s*(?:OVA|OAD)\s*$",
+    r"第\s*[0-9一二两三四五六七八九十百千零〇]{1,6}\s*[集话話]|"
+    r"(?<!\d)(?:24|25|30|50|60|120)\s*(?:帧(?!绮|享)(?:高码率?|率)?|fps)\b|"
+    r"(?<=\s)(?:MP4|MKV)\b|[-－]\s*(?:OVA|OAD)\s*$|(?<=\s)总集篇$",
     re.IGNORECASE,
 )
 
@@ -213,14 +281,24 @@ def _parse_multi_bracket_chinese_anime(
 ) -> ParsedMedia | None:
     """国漫/字幕组多方括号快路径（防 anitopy 吞中文主标题，如 `[GM-Team][国漫][凡人修仙传][2020][125]`）。"""
     matches = list(_RE_BRACKET_BLOCK.finditer(base))
-    if len(matches) < 3:
+    if len(matches) < 2:
         return None
     outside = _RE_BRACKET_BLOCK.sub(" ", base).strip(" ._-")
-    if len(outside) > 4:
+    if len(outside) > 4 or (len(matches) == 2 and outside):
         return None
 
     segments = [(m.group(1) or m.group(2) or "").strip() for m in matches]
-    title_candidates: list[str] = []
+    if outside and any(_is_episode_marker(seg) for seg in segments):
+        return None
+    outside_title = (
+        outside and _RE_CJK.search(outside) and not _is_group_or_tag_segment(outside, 1)
+        and not _RE_BRACKET_EP.fullmatch(outside) and not _RE_BRACKET_SEASON.fullmatch(outside)
+        and not _RE_SPECIAL_ANIME.fullmatch(outside)
+    )
+    groups = get_compiled_community_rules().subgroup_fold_set
+    title_candidates: list[str] = [outside] if outside_title else []
+    possible_title = ""
+    is_pack = False
     year: int | None = None
     season: int | None = None
     has_explicit_season = False
@@ -233,6 +311,9 @@ def _parse_multi_bracket_chinese_anime(
     for idx, seg in enumerate(segments):
         if not seg:
             continue
+        if RE_PACK_COUNT.fullmatch(seg) or _RE_BRACKET_PACK.fullmatch(seg) or _RE_SEASON_PACK.fullmatch(seg):
+            is_pack = True
+            continue
         if _RE_BRACKET_YEAR.fullmatch(seg):
             year = int(seg)
             continue
@@ -244,7 +325,7 @@ def _parse_multi_bracket_chinese_anime(
             if m_se.group(3):
                 ep_end = int(m_se.group(3))
             continue
-        m_s = _RE_BRACKET_SEASON.fullmatch(seg)
+        m_s = _RE_BRACKET_SEASON.fullmatch(seg) or _RE_ORDINAL_SEASON_IN_TITLE.fullmatch(seg)
         if m_s:
             g = m_s.group(1) or m_s.group(2) or m_s.group(3)
             sv = parse_cn_number(g)
@@ -277,10 +358,20 @@ def _parse_multi_bracket_chinese_anime(
             if ev is not None and 0 < ev <= 9999 and ev not in (480, 576, 720, 1080, 2160):
                 ep_start = ev
                 continue
-        if _is_group_or_tag_segment(seg, idx):
+        if idx in (0, len(segments) - 1) and seg.casefold() in groups:
+            possible_title = possible_title or seg
             continue
-        title_candidates.append(seg)
+        if _is_group_or_tag_segment(seg, idx):
+            # 发布者后缀也可能是片名的一部分。只有集号和技术标签时保留唯一候选。
+            if _RE_CJK.search(seg) and (is_release_tag(seg) or seg.lower() in CONDITIONAL_BRACKET_GROUPS):
+                possible_title = seg
+            continue
+        # 括号外已有作品名时，集号之后的尾标也不应作为外文别名。
+        if not outside_title or ep_start is None:
+            title_candidates.append(seg)
 
+    if not title_candidates and possible_title:
+        title_candidates.append(possible_title)
     if not title_candidates:
         return None
     # 优先选含中文的候选作为主标题，其余作 alt_title
@@ -297,7 +388,7 @@ def _parse_multi_bracket_chinese_anime(
         has_explicit_season = True
 
     arc_key = extract_arc_key(primary)
-    media_type = None if is_extra else ("tv" if (ep_start is not None or season is not None or is_special) else "movie")
+    media_type = None if is_extra else ("tv" if (ep_start is not None or season is not None or is_special or is_pack) else "movie")
     return ParsedMedia(
         raw_name=raw_name,
         clean_title=primary,
@@ -324,6 +415,7 @@ def _parse_multi_bracket_chinese_anime(
         embedded_season=embedded.season if embedded else None,
         embedded_episode=embedded.episode if embedded else None,
         is_extra=is_extra,
+        is_pack=is_pack,
         has_explicit_episode=ep_start is not None and not is_extra,
         has_explicit_season=has_explicit_season,
         channel="anime",
@@ -373,31 +465,68 @@ def _parse_anitopy_episode(raw_ep: object) -> tuple[int | None, int | None]:
     return None, None
 
 
+def _is_episode_marker(token: str) -> bool:
+    return bool(_RE_SEASON_PACK.fullmatch(token) or _RE_FRACTION.fullmatch(token)
+                or _RE_ORDINAL_SEASON_IN_TITLE.fullmatch(token))
+
+
+def _strip_edge_groups(work: str) -> str:
+    """Remove only whole edge tags with a separate, substantive outside title."""
+    matches = list(_RE_BRACKET_BLOCK.finditer(work))
+    if not matches or not _RE_BRACKET_BLOCK.sub("", work).strip(" ._-"):
+        return work
+    groups = get_compiled_community_rules().subgroup_fold_set
+    for m in reversed(matches):
+        if m.start() and m.end() != len(work):
+            continue
+        if (m[1] or m[2]).strip().casefold() in groups and has_substantive_outside_title(work, m.start(), m.end()):
+            work = (work[:m.start()] + work[m.end():]).strip()
+    return work
+
+
 def parse_anime_name(file_name: str, *, parent_dir: str = "") -> ParsedMedia:
     """解析番剧/动漫文件名，统一输出不可变 ParsedMedia IR。"""
     raw = str(file_name or "")
-    unescaped = unescape_media_name(raw).strip().replace("\\", "/")
-    leaf = unescaped
-    if "/" in unescaped:
-        _h, _t = unescaped.rsplit("/", 1)
-        if not any(_h.count(o) > _h.count(c) for o, c in (("【", "】"), ("[", "]"), ("（", "）"), ("(", ")"))) and not (_h.endswith(" ") and _t.startswith(" ")):
-            leaf = _t
+    leaf = _anime_leaf(raw)
     embedded = extract_embedded_meta_tag(leaf, parent_dir)
     base_no_ext = strip_known_media_ext(leaf) or leaf
     base_clean = strip_embedded_meta_tags(base_no_ext)[:_MAX_PARSE_LEN]
     tech = extract_tech_profile(base_clean)
 
     # 剥离新番前缀（★10月新番 / 【7月新番】）、8位CRC32与显式 edition 标签
-    work = strip_anime_release_prefixes(base_clean)
+    work = strip_anime_release_prefixes(strip_community_filename_tags(base_clean))
+    if _RE_NESTED_BRACKET.search(work):
+        work = strip_bracket_promos(work)
     work = strip_crc32_brackets(work)
     work, explicit_edition = extract_explicit_edition(work)
+    work = _strip_edge_groups(work)
+    # 两条解析路径共用普通方括号集号，避免把完结标记当成片名或合集。
+    work = _RE_BRACKET_EP_END.sub(r"[\1]", work)
+    markers = [(m[1] or m[2]).strip() for m in _RE_BRACKET_BLOCK.finditer(work)]
+    fraction = next((m for tag in markers if (m := _RE_FRACTION.fullmatch(tag))), None)
+    if fraction:
+        work = _RE_BRACKET_BLOCK.sub(
+            lambda m: f"[{fraction[1]}]" if (m[1] or m[2]).strip() == fraction[0] else m[0], work,
+        )
+    elif (dash := _RE_DASH_EP_SUFFIX.search(work)) and not RE_SE.search(work):
+        # 让 anitopy 按普通 "- 12" 取集号，半集沿用方括号的 Season 00 语义。
+        if dash[2] == ".5":
+            fraction = dash
+        work = work[:dash.start(2)] + work[dash.end():]
 
-    # 1. 优先尝试国漫/多方括号快路径（彻底防 anitopy 吞中文主标题）
-    multi_hit = _parse_multi_bracket_chinese_anime(work, raw, tech=tech, embedded=embedded, explicit_edition=explicit_edition)
-    if multi_hit is not None:
-        return multi_hit
+    result = _parse_multi_bracket_chinese_anime(work, raw, tech=tech, embedded=embedded, explicit_edition=explicit_edition)
+    if result is None:
+        result = _parse_anitopy_name(work, raw, tech, embedded, explicit_edition, markers)
+    if (fraction and not result.is_extra and not result.is_special and not result.is_pack
+            and result.ep_start in (None, int(fraction[1])) and not RE_SE.search(work)):
+        return result.with_updates(ep_start=int(fraction[1]), episode_fraction=fraction[2], media_type_hint="tv",
+                                   is_special=True, special_tag="半集", season=0, has_explicit_season=True,
+                                   has_explicit_episode=True, abs_ep=None)
+    return result
 
-    # 2. 走纯 Python anitopy 解析（先取明确正片集号，再结合位置守卫判定花絮/特别篇，防误杀《迷宫饭》Menu 1..24 等单集标题）
+
+def _parse_anitopy_name(work, raw, tech, embedded, explicit_edition, markers) -> ParsedMedia:
+    """先取明确正片集号，再结合位置守卫判定花絮/特别篇。"""
     try:
         parsed_map = anitopy.parse(work) or {}
     except Exception as exc:
@@ -406,10 +535,16 @@ def parse_anime_name(file_name: str, *, parent_dir: str = "") -> ParsedMedia:
     raw_title = str(parsed_map.get("anime_title") or "").strip()
     raw_title = _RE_NOISE_RESIDUE.sub(" ", raw_title)
     raw_title = re.sub(r"\s+", " ", raw_title).strip(" ._-[]【】()")
-    raw_title = _polish_anime_title(raw_title) or raw_title
+    is_pack = bool(RE_PACK_COUNT.search(work)) or any(
+        _RE_BRACKET_PACK.fullmatch(tag) or _RE_SEASON_PACK.fullmatch(tag) for tag in markers)
+    raw_title = _polish_anime_title(RE_PACK_COUNT.sub(" ", raw_title)) or raw_title
 
     season: int | None = None
     has_explicit_season = False
+    for tag in markers:
+        if ordinal := _RE_ORDINAL_SEASON_IN_TITLE.fullmatch(tag):
+            season, has_explicit_season = int(ordinal[1]), True
+            break
     raw_season = parsed_map.get("anime_season")
     if isinstance(raw_season, list) and raw_season:
         raw_season = raw_season[0]
@@ -431,6 +566,17 @@ def parse_anime_name(file_name: str, *, parent_dir: str = "") -> ParsedMedia:
         has_explicit_season = True
 
     ep_start, ep_end = _parse_anitopy_episode(parsed_map.get("episode_number"))
+    # anitopy 有时把片名尾数当正集、方括号当备选集。只修正紧邻且被吞掉的单个数字。
+    if (clean_title and ep_end is None and (pair := _RE_TITLE_DIGIT_EP.search(work))
+            and ep_start == int(pair[1]) and not _RE_BRACKET_YEAR.fullmatch(pair[2])
+            and int(pair[2]) not in RES_NUMBERS and not RE_SE.search(work)
+            and work[:pair.start()].casefold().endswith(raw_title.casefold())):
+        ep_start = int(pair[2])
+        digit = int(pair[1])
+        if digit > 0 and season is None:
+            season, has_explicit_season = digit, True
+        elif digit != season or digit == 0:
+            clean_title = f"{clean_title} {digit}"
     # 保护两位数字片名（86 / 24）防 anitopy 吞标题或误把片名当集号
     if not clean_title or clean_title in ("86", "24"):
         rescued = rescue_short_numeric_anime_title(work)
@@ -464,9 +610,10 @@ def parse_anime_name(file_name: str, *, parent_dir: str = "") -> ParsedMedia:
         if raw_spn and raw_spn.isdigit():
             sp_num = int(raw_spn)
 
-    year: int | None = None
+    post_se = RE_POST_SE_YEAR.match(work, m_se.end()) if m_se else None
+    year = int(post_se[1]) if post_se else None
     raw_year = parsed_map.get("anime_year")
-    if raw_year is not None and str(raw_year).isdigit():
+    if year is None and raw_year is not None and str(raw_year).isdigit():
         yv = int(str(raw_year))
         if 1900 <= yv <= 2099:
             year = yv
@@ -507,7 +654,7 @@ def parse_anime_name(file_name: str, *, parent_dir: str = "") -> ParsedMedia:
         ep_end = None
     elif embedded is not None and embedded.media_type in ("tv", "movie"):
         media_type = embedded.media_type
-    elif is_special or ep_start is not None or season is not None:
+    elif is_special or ep_start is not None or season is not None or is_pack:
         media_type = "tv"
     elif "MOVIE" in anime_type or "剧场版" in work or year is not None:
         media_type = "movie"
@@ -544,6 +691,7 @@ def parse_anime_name(file_name: str, *, parent_dir: str = "") -> ParsedMedia:
         has_explicit_episode=ep_start is not None and not is_extra,
         has_explicit_season=has_explicit_season,
         channel="anime",
+        is_pack=is_pack,
         arc_key=arc_key,
         cleaned_name=clean_title,
         reason="检测到预告/花絮/制作特辑，已排除正片入库（需人工确认）" if is_extra else (

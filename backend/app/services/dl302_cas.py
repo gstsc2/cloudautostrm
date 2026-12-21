@@ -281,7 +281,7 @@ def resolve_account(
 ) -> DriveAccount:
     account = db.get(DriveAccount, int(account_id))
     if account is None:
-        raise not_found("DL302_CAS_ACCOUNT_NOT_FOUND", "驱动账号不存在")
+        raise not_found("DL302_CAS_ACCOUNT_NOT_FOUND", "网盘账号不存在")
     drive_type = str(getattr(account, "drive_type", "") or "").strip()
     if drive_type not in {"115", "123pan", "aliyun", "cloud139", "cloud189", "quark", "uc", "guangya"}:
         raise bad_request("DL302_CAS_DRIVE_UNSUPPORTED", "当前账号类型不支持 CAS 生成")
@@ -354,10 +354,11 @@ def _ensure_media_lsdir_cache_ready(
                 )
         return
 
-    queued = False
+    queued = rejected = False
     for base_path in empty_paths:
+        outcome = {}
         queued = trigger_drive_account_lsdir_refresh_async(
-            account_id,
+            account_id, outcome=outcome,
             savepath=base_path,
             relative_dir_paths=[],
             recursive_savepath=True,
@@ -367,7 +368,10 @@ def _ensure_media_lsdir_cache_ready(
             status_kind=KIND_TARGETED,
             skip_if_duplicate=True,
         ) or queued
+        rejected |= outcome.get("reason") in {"queue_full", "cancelled"}
     hint = "，已自动触发缓存刷新，请待账号缓存刷新完成后重试" if queued else "，账号缓存刷新正在进行中，请等待完成后重试"
+    if rejected:
+        hint = "，存在未能入队的目录，请稍后重试"
     raise bad_request(
         "DL302_CAS_LSDIR_CACHE_NOT_READY",
         f"媒体目录缓存为空：{', '.join(empty_paths)}{hint}",
@@ -494,7 +498,7 @@ def refresh_dl302_cas_output_directory_cache(
         .first()
     )
     if row is None:
-        raise not_found("DL302_CAS_REFRESH_ACCOUNT_NOT_FOUND", "未找到对应的驱动账号")
+        raise not_found("DL302_CAS_REFRESH_ACCOUNT_NOT_FOUND", "未找到对应的网盘账号")
 
     config = load_dl302_config(get_or_create_dl302_setting(db))
     cas_root_dir = _normalize_media_base_path(config.get("cas_root_dir"))
@@ -513,8 +517,9 @@ def refresh_dl302_cas_output_directory_cache(
     recursive_savepath = not normalized_relative_dirs
 
     account_id = int(getattr(row, "id", 0) or 0)
+    outcome = {}
     queued = trigger_drive_account_lsdir_refresh_async(
-        account_id,
+        account_id, outcome=outcome,
         savepath=cas_root_dir,
         relative_dir_paths=normalized_relative_dirs,
         recursive_savepath=recursive_savepath,
@@ -524,8 +529,17 @@ def refresh_dl302_cas_output_directory_cache(
         status_kind=KIND_CAS_OUTPUT,
         skip_if_duplicate=True,
     )
+    reason = outcome.get("reason", "queued" if queued else "duplicate")
+    messages = {
+        "queued": "CAS 输出目录缓存刷新已入队",
+        "merged": "CAS 输出目录缓存刷新已合并到待执行任务",
+        "duplicate": "相同的 CAS 输出目录缓存刷新正在进行中",
+        "queue_full": "刷新队列已满，本次未入队，请稍后重试",
+        "cancelled": "刷新任务已取消，请稍后重试",
+    }
     return {
-        "ok": True,
+        "ok": bool(queued) or reason == "duplicate",
+        "reason": reason,
         "account_id": account_id,
         "drive_type": drive_type_text,
         "account": account_name,
@@ -535,7 +549,7 @@ def refresh_dl302_cas_output_directory_cache(
         "recursive": bool(recursive_savepath),
         "scanned_dirs": 0,
         "cached_items": 0,
-        "message": "CAS 输出目录缓存刷新已入队" if queued else "CAS 输出目录缓存刷新已在进行中，本次请求合并",
+        "message": messages[reason],
     }
 
 

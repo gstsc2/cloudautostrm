@@ -9,6 +9,7 @@ import threading
 import time
 from typing import Any
 
+from app.core.net_safety import scrub_sensitive_text
 from app.extensions.runtime.drive_op import (
     DriveErrorKind,
     account_health_gatekeeper,
@@ -66,8 +67,8 @@ def run_bfs_scan_waves(
     DirectoryScanError = scan_mod.DirectoryScanError
     _LocalDbPersistError = scan_mod._LocalDbPersistError
 
-    queue = prep.queue
-    visited_paths = prep.visited_paths
+    seen_gen = time.time_ns() // 1000
+    queue, visited_paths = prep.queue, prep.visited_paths
     static_signature = lsdir_scope.get("static_signature")
     channel = infer_adapter_channel(adapter, adapter_cfg if isinstance(adapter_cfg, dict) else None)
 
@@ -102,19 +103,29 @@ def run_bfs_scan_waves(
         *,
         extra_items: list[tuple[str, Any, tuple[str, bool]]] | None = None,
     ) -> None:
+        queued_keys: set[tuple[str, bool]] = {(str(f), bool(s.is_static)) for f, s in queue}
         if extra_items:
             for e_fid, e_spec, e_vkey in reversed(extra_items):
                 visited_paths.pop(e_vkey, None)
-                queue.appendleft((str(e_fid), e_spec))
+                qk = (str(e_fid), bool(e_spec.is_static))
+                if qk not in queued_keys:
+                    queued_keys.add(qk)
+                    queue.appendleft((str(e_fid), e_spec))
         if dead_letter_dirs:
             for dl_fid, dl_spec, dl_vkey, _dl_err in reversed(dead_letter_dirs):
                 visited_paths.pop(dl_vkey, None)
-                queue.appendleft((str(dl_fid), dl_spec))
+                qk = (str(dl_fid), bool(dl_spec.is_static))
+                if qk not in queued_keys:
+                    queued_keys.add(qk)
+                    queue.appendleft((str(dl_fid), dl_spec))
             dead_letter_dirs.clear()
         if final_failed_queue:
             for ff_fid, ff_spec in reversed(list(final_failed_queue)):
-                visited_paths.pop((str(ff_fid), bool(ff_spec.is_static)), None)
-                queue.appendleft((str(ff_fid), ff_spec))
+                qk = (str(ff_fid), bool(ff_spec.is_static))
+                visited_paths.pop(qk, None)
+                if qk not in queued_keys:
+                    queued_keys.add(qk)
+                    queue.appendleft((str(ff_fid), ff_spec))
             final_failed_queue.clear()
 
     def _record_terminal_failed_dir(pfid_val: str, sp_val: Any, err_obj: Exception | str) -> None:
@@ -142,7 +153,7 @@ def run_bfs_scan_waves(
             if p_norm and p_norm not in stats.cliff_frozen_paths and len(stats.cliff_frozen_paths) < 50:
                 stats.cliff_frozen_paths.append(p_norm)
             reason = (
-                f"cliff_drop_frozen: {p_norm} 原有缓存 {existing_cnt} 条突变为 0 条，"
+                f"cliff_drop_frozen: {p_norm} 原有缓存至少 {existing_cnt} 条，本次仅返回 {len(entry.raw_items)} 条，"
                 "已冻结缓存清空并禁删本地 .strm（如确认目录已手动清空，请勾选强制覆写后重扫）"
             )
             _record_terminal_failed_dir(entry.parent_fid, entry.spec, reason)
@@ -196,6 +207,41 @@ def run_bfs_scan_waves(
             if stats.scanned_dirs % scan_mod._CHECKPOINT_SAVE_INTERVAL == 0:
                 _persist_cp()
 
+    def _persist_entries(entries: list[PendingDirPersist]) -> None:
+        from app.services import cache_freshness_coordinator
+
+        pruned_paths: set[str] = set()
+        cliff_frozen: list[tuple[PendingDirPersist, int]] = []
+        stale: list[PendingDirPersist] = []
+        persisted = scan_mod._persist_with_local_db_backoff(
+            lambda: persist_dir_batch_in_single_tx(
+                account_id=int(account_id),
+                drive_type=str(drive_type or ""),
+                entries=entries,
+                enable_mtime_prune=bool(prune_unchanged_dirs),
+                acc_write_key=acc_write_key,
+                pruned_paths_out=pruned_paths,
+                force_empty_overwrite=bool(force_empty_overwrite),
+                cliff_frozen_out=cliff_frozen,
+                aba_stale_out=stale,
+            ),
+            is_paused=lambda: scan_mod._is_pause_requested(account_id, cancel_event),
+            delays=local_db_backoffs,
+        )
+        if stale:
+            stats.aba_skipped_dirs += len(stale)
+            cache_freshness_coordinator.notify_mutation(
+                {"id": account_id, "name": eff_account_name, "drive_type": drive_type},
+                list(dict.fromkeys(e.parent_path for e in stale)),
+                write_through_done=False, invalidate_adapter_cache=False,
+                source="lsdir.aba_stale", wake_monitor=False,
+            )
+        if cliff_frozen:
+            _record_cliff_frozen(cliff_frozen)
+        if not persisted and not stale and not cliff_frozen:
+            persisted = [(entry, []) for entry in entries]
+        _enqueue_children(persisted, pruned_paths)
+
     def _flush_batch_buffer(
         *,
         force: bool = False,
@@ -207,51 +253,13 @@ def run_bfs_scan_waves(
         if not force and not batch_buffer.should_flush():
             return True
         pending_entries = batch_buffer.pop_all()
-        pruned_paths: set[str] = set()
-        cliff_frozen: list[tuple[PendingDirPersist, int]] = []
         try:
-            persisted = scan_mod._persist_with_local_db_backoff(
-                lambda: persist_dir_batch_in_single_tx(
-                    account_id=int(account_id),
-                    drive_type=str(drive_type or ""),
-                    entries=pending_entries,
-                    enable_mtime_prune=bool(prune_unchanged_dirs),
-                    acc_write_key=acc_write_key,
-                    pruned_paths_out=pruned_paths,
-                    force_empty_overwrite=bool(force_empty_overwrite),
-                    cliff_frozen_out=cliff_frozen,
-                ),
-                is_paused=lambda: scan_mod._is_pause_requested(account_id, cancel_event),
-                delays=local_db_backoffs,
-            )
-            if cliff_frozen:
-                _record_cliff_frozen(cliff_frozen)
-            if not persisted and pending_entries and not cliff_frozen:
-                persisted = [(e, []) for e in pending_entries]
-            _enqueue_children(persisted, pruned_paths)
+            _persist_entries(pending_entries)
             return True
         except _LocalDbPersistError:
             for entry_idx, entry in enumerate(pending_entries):
-                single_pruned: set[str] = set()
-                single_frozen: list[tuple[PendingDirPersist, int]] = []
                 try:
-                    one_persisted = scan_mod._persist_with_local_db_backoff(
-                        lambda e=entry, sp=single_pruned, sf=single_frozen: persist_dir_batch_in_single_tx(
-                            account_id=int(account_id),
-                            drive_type=str(drive_type or ""),
-                            entries=[e],
-                            enable_mtime_prune=bool(prune_unchanged_dirs),
-                            acc_write_key=acc_write_key,
-                            pruned_paths_out=sp,
-                            force_empty_overwrite=bool(force_empty_overwrite),
-                            cliff_frozen_out=sf,
-                        ),
-                        is_paused=lambda: scan_mod._is_pause_requested(account_id, cancel_event),
-                        delays=local_db_backoffs,
-                    )
-                    if single_frozen:
-                        _record_cliff_frozen(single_frozen)
-                    _enqueue_children(one_persisted, single_pruned)
+                    _persist_entries([entry])
                 except _LocalDbPersistError as single_exc:
                     if bool(getattr(single_exc, "deterministic", False)):
                         _record_terminal_failed_dir(entry.parent_fid, entry.spec, single_exc)
@@ -417,69 +425,11 @@ def run_bfs_scan_waves(
             visited_key = outcome.visited_key
             parent_path = spec.full_path
 
-            if outcome.aba_stale:
-                stats.aba_skipped_dirs += 1
-                if parent_path not in aba_dirty_dirs:
-                    aba_dirty_dirs.append(parent_path)
-                logger.info(
-                    "lsdir scan skipped stale ABA overwrite account_id=%s account=%s path=%s",
-                    account_id,
-                    eff_account_name,
-                    parent_path,
-                )
-                consecutive_failures = 0
-                continue
-
-            if outcome.risk_dir_names:
-                stats.failed_dirs += len(outcome.risk_dir_names)
-                if parent_path not in stats.failed_dir_paths:
-                    stats.failed_dir_paths.append(parent_path)
-                account_health_gatekeeper.record_risk_control(
-                    health_key,
-                    cooldown_sec=eff_scan.profile.risk_cooldown_sec,
-                    reason=f"115_risk_dir:{parent_path}",
-                )
-                logger.warning(
-                    "lsdir scan detected 115 risk-controlled dir names=%s account_id=%s path=%s (orphan prune locked)",
-                    outcome.risk_dir_names,
-                    account_id,
-                    parent_path,
-                )
-                # F-M06: 115 目录仅含 `**` 风控占位项且剥离后为空时直接跳过落盘，保留旧缓存且绝不误触发 cliff_guard 报 PROTOCOL_DRIFT
-                if not outcome.raw_items:
-                    continue
-
-            if outcome.error is None and outcome.raw_items is not None:
-                consecutive_failures = 0
-                if visited_key in dead_letter_active_keys:
-                    dead_letter_active_keys.discard(visited_key)
-                    stats.recovered_failed_dirs += 1
-                current_rps = scan_pacer.current_rps
-                batch_buffer.add(
-                    PendingDirPersist(
-                        parent_fid=str(parent_fid),
-                        parent_path=parent_path,
-                        raw_items=outcome.raw_items,
-                        scanned_at=outcome.scanned_at or utc_naive_now(),
-                        spec=spec,
-                        visited_key=visited_key,
-                    )
-                )
-                if batch_buffer.should_flush():
-                    sibling_rem = [
-                        (rem_o.parent_fid, rem_o.spec, rem_o.visited_key)
-                        for rem_o in outcomes[idx_o + 1 :]
-                    ]
-                    _flush_batch_buffer(force=True, extra_unprocessed=sibling_rem)
-                continue
-
             dir_exc: Exception | None = outcome.error
             is_fatal_auth = False
             is_protocol_drift = False
             auth_reinit_tried = False
             max_attempts = 1 + len(backoffs)
-            recovered_items: list[dict[str, Any]] | None = None
-            recovered_at = None
 
             for attempt in range(max_attempts):
                 if dir_exc is None:
@@ -488,7 +438,6 @@ def run_bfs_scan_waves(
                 if classified.kind == DriveErrorKind.PROTOCOL_DRIFT:
                     is_protocol_drift = True
                     stats.protocol_drift_events += 1
-                    from app.core.net_safety import scrub_sensitive_text
 
                     record_and_alert_protocol_drift(
                         account_key=health_key,
@@ -504,7 +453,7 @@ def run_bfs_scan_waves(
                         drive_type,
                         channel,
                         parent_path,
-                        dir_exc,
+                        scrub_sensitive_text(str(dir_exc)),
                     )
                     break
 
@@ -552,9 +501,13 @@ def run_bfs_scan_waves(
                                 extract_items_fn=scan_mod._extract_listing_items,
                                 testing_fast=testing_fast,
                             )[0]
-                            if retry_out.error is None and retry_out.raw_items is not None:
-                                recovered_items = retry_out.raw_items
-                                recovered_at = retry_out.scanned_at
+                            if retry_out.paused:
+                                _restore_in_flight(extra_items=[
+                                    (o.parent_fid, o.spec, o.visited_key) for o in outcomes[idx_o:]
+                                ])
+                                return _handle_manual_pause()
+                            if retry_out.error is None:
+                                outcome = retry_out
                                 dir_exc = None
                                 break
                             dir_exc = retry_out.error
@@ -573,7 +526,7 @@ def run_bfs_scan_waves(
                     account_health_gatekeeper.record_risk_control(
                         health_key,
                         cooldown_sec=classified.retry_after or eff_scan.profile.risk_cooldown_sec,
-                        reason=str(dir_exc)[:160],
+                        reason=scrub_sensitive_text(str(dir_exc), max_len=160),
                     )
                     active_concurrency = 1
                     current_rps = scan_pacer.record_rate_limit(
@@ -593,7 +546,7 @@ def run_bfs_scan_waves(
                         account_health_gatekeeper.record_rate_limit(
                             health_key,
                             cooldown_sec=classified.retry_after or eff_scan.profile.rate_limit_cooldown_sec,
-                            reason=str(dir_exc)[:160],
+                            reason=scrub_sensitive_text(str(dir_exc), max_len=160),
                         )
                     current_rps = scan_pacer.record_rate_limit(
                         retry_after=classified.retry_after,
@@ -614,7 +567,7 @@ def run_bfs_scan_waves(
                         max_attempts,
                         current_rps,
                         delay,
-                        dir_exc,
+                        scrub_sensitive_text(str(dir_exc)),
                     )
                     sleep_end = time.monotonic() + delay
                     while time.monotonic() < sleep_end:
@@ -646,26 +599,59 @@ def run_bfs_scan_waves(
                         ]
                         _restore_in_flight(extra_items=rem_extra)
                         return _handle_manual_pause()
-                    if retry_out.error is None and retry_out.raw_items is not None:
-                        recovered_items = retry_out.raw_items
-                        recovered_at = retry_out.scanned_at
+                    if retry_out.error is None:
+                        outcome = retry_out
                         dir_exc = None
                         break
                     dir_exc = retry_out.error
                     continue
                 break
 
-            if dir_exc is None and recovered_items is not None:
+            if outcome.aba_stale:
+                stats.aba_skipped_dirs += 1
+                if parent_path not in aba_dirty_dirs:
+                    aba_dirty_dirs.append(parent_path)
+                logger.info(
+                    "lsdir scan skipped stale ABA overwrite account_id=%s account=%s path=%s",
+                    account_id,
+                    eff_account_name,
+                    parent_path,
+                )
+                consecutive_failures = 0
+                continue
+
+            if outcome.risk_dir_names:
+                _record_terminal_failed_dir(parent_fid, spec, "risk_controlled_directory")
+                if parent_path not in stats.failed_dir_paths:
+                    stats.failed_dir_paths.append(parent_path)
+                account_health_gatekeeper.record_risk_control(
+                    health_key,
+                    cooldown_sec=eff_scan.profile.risk_cooldown_sec,
+                    reason=f"115_risk_dir:{parent_path}",
+                )
+                logger.warning(
+                    "lsdir scan detected 115 risk-controlled dir names=%s account_id=%s path=%s (orphan prune locked)",
+                    outcome.risk_dir_names,
+                    account_id,
+                    parent_path,
+                )
+                # F-M06: 115 目录仅含 `**` 风控占位项且剥离后为空时直接跳过落盘，保留旧缓存且绝不误触发 cliff_guard 报 PROTOCOL_DRIFT
+                continue
+
+            if outcome.error is None and outcome.raw_items is not None:
                 consecutive_failures = 0
                 if visited_key in dead_letter_active_keys:
                     dead_letter_active_keys.discard(visited_key)
                     stats.recovered_failed_dirs += 1
+                current_rps = scan_pacer.current_rps
                 batch_buffer.add(
                     PendingDirPersist(
                         parent_fid=str(parent_fid),
                         parent_path=parent_path,
-                        raw_items=recovered_items,
-                        scanned_at=recovered_at or utc_naive_now(),
+                        raw_items=outcome.raw_items,
+                        scan_incomplete=outcome.scan_incomplete,
+                        epoch_before=outcome.epoch_before, seen_gen=seen_gen,
+                        scanned_at=outcome.scanned_at or utc_naive_now(),
                         spec=spec,
                         visited_key=visited_key,
                     )
@@ -698,6 +684,8 @@ def run_bfs_scan_waves(
                     or is_root_first_fail
                 )
                 if must_abort:
+                    detail = scrub_sensitive_text(str(dir_exc))
+                    _record_terminal_failed_dir(parent_fid, spec, dir_exc)
                     rem_extra = [
                         (rem_o.parent_fid, rem_o.spec, rem_o.visited_key)
                         for rem_o in outcomes[idx_o:]
@@ -720,24 +708,27 @@ def run_bfs_scan_waves(
                             str(drive_type or ""),
                             base_path=prep.checkpoint_base_path,
                             signature=prep.checkpoint_signature,
-                            error=str(dir_exc),
+                            error=detail,
                             checkpoint=saved_state.get("checkpoint"),
                         )
-                    if spec.is_static:
+                    elif not prep.scoped and scan_mod.scan_is_complete(account_id=account_id, drive_type=drive_type):
+                        scan_mod.mark_lsdir_scan_failed(account_id, drive_type, base_path=spec.full_path,
+                                                       signature=None, error="partial_scan_failed")
+                    if not prep.scoped and spec.is_static:
                         scan_mod.mark_static_scan_failed(
                             int(account_id),
                             str(drive_type or ""),
                             static_path=spec.full_path,
                             signature=str(static_signature or "") or None,
-                            error=str(dir_exc),
+                            error=detail,
                         )
                     raise DirectoryScanError(
                         str(parent_fid),
-                        f"refresh directory failed fid={parent_fid} path={parent_path}: {dir_exc}",
+                        f"refresh directory failed fid={parent_fid} path={parent_path}: {detail}", stats=stats,
                     ) from dir_exc
 
                 if dead_letter_round < scan_mod._DEAD_LETTER_RECOVERY_ROUNDS:
-                    dead_letter_dirs.append((str(parent_fid), spec, visited_key, str(dir_exc)))
+                    dead_letter_dirs.append((str(parent_fid), spec, visited_key, scrub_sensitive_text(str(dir_exc))))
                     logger.warning(
                         "lsdir scan queued failed dir for end-of-scan recovery account_id=%s drive_type=%s fid=%s path=%s pending_recovery=%s consecutive=%s err=%s",
                         account_id,
@@ -746,7 +737,7 @@ def run_bfs_scan_waves(
                         parent_path,
                         len(dead_letter_dirs),
                         consecutive_failures,
-                        dir_exc,
+                        scrub_sensitive_text(str(dir_exc)),
                     )
                 else:
                     _record_terminal_failed_dir(str(parent_fid), spec, dir_exc)

@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from app.extensions.adapters.adapter_factory import AccountManager
 from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.models.drive_account import DriveAccount
+from app.services.drive_account_roles import get_account_role
 from app.services.account_selector import extract_free_ratio_from_profile_json
 
 
@@ -23,11 +24,14 @@ class DatabaseAccountManager:
             .scalars()
             .all()
         )
+        self.account_generations = {row.name: (row.id, row.credential_epoch) for row in rows}
         payload = {
             'accounts': [
                 {
                     'id': int(item.id),
+                    'credential_epoch': item.credential_epoch,
                     'name': item.name,
+                    'account_role': get_account_role(item),
                     'drive_type': item.drive_type,
                     'priority': int(getattr(item, 'priority', 100) or 100),
                     'runtime_status': str(getattr(item, 'runtime_status', '') or '').strip().lower(),

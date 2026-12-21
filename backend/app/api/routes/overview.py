@@ -13,12 +13,19 @@ from fastapi import APIRouter, Body, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.core.deps import require_permissions, require_permissions_scoped
-from app.core.permissions import TASK_READ, TASK_WRITE
+from app.core.deps import (
+    CurrentUser,
+    get_current_user,
+    require_any_permission,
+    require_permissions,
+    require_permissions_scoped,
+)
+from app.core.permissions import DRIVE_ACCOUNT_READ, TASK_READ, TASK_WRITE
 from app.core.settings import settings
 from app.db.session import get_db, session_scope
 from app.services.account_write_coordinator import snapshot_active_writes
 from app.services.background_jobs import background_job_manager
+from app.services.quick_search import search_workspace_entities
 from app.services.retention_cleanup import run_retention_cleanup
 from app.services.system_overview import (
     collect_db_table_counts,
@@ -148,6 +155,16 @@ def get_system_overview(
     with _OVERVIEW_LOCK:
         _OVERVIEW_CACHE[hours] = payload
     return payload
+
+
+@router.get("/quick-search", dependencies=[Depends(require_any_permission(TASK_READ, DRIVE_ACCOUNT_READ))])
+def get_quick_search(
+    q: str = Query(default="", max_length=100),
+    limit: int = Query(default=5, ge=1, le=10),
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return search_workspace_entities(db, query=q, permissions=set(current.permissions or ()), limit_per_group=limit)
 
 
 @router.get("/retention", dependencies=[Depends(require_permissions(TASK_READ))])

@@ -34,6 +34,7 @@ import {
 import { useMagicRegexRulesQuery, useTMDBConfigQuery } from '@/hooks/queries/settings'
 import { usePatchTMDBConfigMutation } from '@/hooks/mutations/settings'
 import { useToast } from '@/composables/useToast'
+import { confirmSettingsReload, registerSettingsDirtyChecker } from '@/composables/useSettingsDirtyGuard'
 import { TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { useAuthStore } from '@/stores/auth'
@@ -44,7 +45,7 @@ const router = useRouter()
 const queryClient = useQueryClient()
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
-const { toast } = useToast()
+const { toast, toasts } = useToast()
 
 type CenterTab = 'identify_words' | 'naming_style' | 'specials_policy' | 'quality_policy'
 
@@ -88,7 +89,6 @@ watch(
 )
 
 function switchTab(tab: CenterTab) {
-  activeTab.value = tab
   void router.replace({
     path: '/settings',
     query: { ...route.query, section: 'magic_regex', sub: tab },
@@ -116,6 +116,7 @@ const namingForm = reactive({
   preset: 'standard' as 'standard' | 'multi_version' | 'custom',
   tvTemplate: BUILTIN_TEMPLATES.standard.tv as string,
   movieTemplate: BUILTIN_TEMPLATES.standard.movie as string,
+  appendFolderTmdbId: false,
 })
 
 // 多套自定义命名模板（持久化于 naming-center/advanced JSON，零迁移）
@@ -127,10 +128,24 @@ const renamingTplId = ref<string | null>(null)
 const renamingTplName = ref('')
 const savingCustomList = ref(false)
 const restoringStyle = ref(false)
+const savedNaming = ref({ ...namingForm })
+const savedTemplateId = ref<string | null>(null)
+const namingDirty = computed(() =>
+  activeCustomTemplateId.value !== savedTemplateId.value
+  || JSON.stringify(namingForm) !== JSON.stringify(savedNaming.value),
+)
+
+// 首次加载期间也能输入，只用返回的设置填充还没改过的字段。
+function applyUntouched<T extends object>(form: T, saved: T, loaded: T) {
+  for (const key in loaded) {
+    if (form[key] === saved[key]) form[key] = loaded[key]
+  }
+}
 
 const TEMPLATE_CHIPS = [
   { token: '{title}', label: '片名' },
   { token: '{year}', label: '年份' },
+  { token: '[tmdbid={tmdb_id}]', label: 'TMDB 编号' },
   { token: '{season}', label: '季号' },
   { token: '{episode}', label: '集号' },
   { token: '{media_tags}', label: '自动画质合集' },
@@ -143,23 +158,21 @@ const TEMPLATE_CHIPS = [
 
 watch(
   tmdbData,
-  (d) => {
-    if (!d) return
-    namingForm.tvTemplate = d.guessit_tmdb_tv_rename_template || BUILTIN_TEMPLATES.standard.tv
-    namingForm.movieTemplate = d.guessit_tmdb_movie_rename_template || BUILTIN_TEMPLATES.standard.movie
-    if (
-      namingForm.tvTemplate === BUILTIN_TEMPLATES.multi_version.tv
-      && namingForm.movieTemplate === BUILTIN_TEMPLATES.multi_version.movie
-    ) {
-      namingForm.preset = 'multi_version'
-    } else if (
-      namingForm.tvTemplate === BUILTIN_TEMPLATES.standard.tv
-      && namingForm.movieTemplate === BUILTIN_TEMPLATES.standard.movie
-    ) {
-      namingForm.preset = 'standard'
-    } else {
-      namingForm.preset = 'custom'
+  (d, previous) => {
+    if (!d || (previous && namingDirty.value) || restoringStyle.value) return
+    const tvTemplate = d.guessit_tmdb_tv_rename_template || BUILTIN_TEMPLATES.standard.tv
+    const movieTemplate = d.guessit_tmdb_movie_rename_template || BUILTIN_TEMPLATES.standard.movie
+    const builtin = (['standard', 'multi_version'] as const).find(key =>
+      tvTemplate === BUILTIN_TEMPLATES[key].tv && movieTemplate === BUILTIN_TEMPLATES[key].movie,
+    )
+    const loaded: typeof namingForm = {
+      preset: savedTemplateId.value ? 'custom' : builtin ?? 'custom',
+      tvTemplate,
+      movieTemplate,
+      appendFolderTmdbId: d.append_folder_tmdb_id === true,
     }
+    applyUntouched(namingForm, savedNaming.value, loaded)
+    savedNaming.value = loaded
   },
   { immediate: true },
 )
@@ -198,6 +211,7 @@ async function persistCustomTemplates(nextList: CustomNamingTemplate[], nextActi
     })
     customTemplates.value = saved.custom_naming_templates || []
     activeCustomTemplateId.value = saved.active_custom_template_id ?? null
+    savedTemplateId.value = activeCustomTemplateId.value
     void queryClient.invalidateQueries({ queryKey: ['naming-center', 'advanced'] })
     void queryClient.invalidateQueries({ queryKey: ['manual-organize', 'options'] })
   } finally {
@@ -278,6 +292,7 @@ async function deleteCustomTemplate(tpl: CustomNamingTemplate) {
 }
 
 async function restoreBuiltinDefault(target: 'standard' | 'multi_version' = 'standard', autoSave = true) {
+  if (namingDirty.value && !(await confirmSettingsReload('命名模板', '还原模板'))) return
   const def = BUILTIN_TEMPLATES[target]
   namingForm.preset = target
   activeCustomTemplateId.value = null
@@ -302,6 +317,8 @@ async function restoreBuiltinDefault(target: 'standard' | 'multi_version' = 'sta
       naming_style_preset: target,
       active_custom_template_id: null,
     })
+    savedNaming.value = { ...savedNaming.value, preset: target, tvTemplate: def.tv, movieTemplate: def.movie }
+    savedTemplateId.value = null
     void queryClient.invalidateQueries({ queryKey: ['naming-center', 'advanced'] })
     void queryClient.invalidateQueries({ queryKey: ['manual-organize', 'options'] })
     toast.success(`已一键还原为「${def.label}」内置默认模板并保存生效`)
@@ -324,16 +341,24 @@ function appendChip(field: 'tvTemplate' | 'movieTemplate', token: string) {
 
 function renderSample(tpl: string, vars: Record<string, string>): string {
   let out = tpl
-  for (const [k, v] of Object.entries(vars)) {
+  for (const [k, v] of Object.entries({ tmdb_id: '', ...vars })) {
     out = out.split(`{${k}}`).join(v)
   }
-  return out.replace(/\.{2,}/g, '.').replace(/\s+/g, ' ').trim()
+  return out
+    .replace(/\[tmdbid[=-]\]|\{tmdbid[=-]\}/gi, '')
+    .replace(/\.+\s*-\s+/g, ' - ')
+    .replace(/\s*\.\s*/g, '.')
+    .replace(/\.{2,}/g, '.')
+    .replace(/\s*-\s*(?=\.)/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[. -]+|[. -]+$/g, '')
 }
 
 const livePreviews = computed(() => {
   const movieSample = renderSample(namingForm.movieTemplate || '{title_dot}.{year}{ext}', {
     title: '沙丘2',
     title_dot: '沙丘2',
+    tmdb_id: '693134',
     year: '2024',
     media_tags: '2160p.WEB-DL.DV.HDR10.H265.Atmos',
     screen_size: '2160p',
@@ -345,6 +370,7 @@ const livePreviews = computed(() => {
   const tvSample = renderSample(namingForm.tvTemplate || '{title}.S{season}E{episode}{ext}', {
     title: '庆余年',
     title_dot: '庆余年',
+    tmdb_id: '95594',
     year: '2019',
     season: '02',
     episode: '03',
@@ -359,6 +385,7 @@ const livePreviews = computed(() => {
   const varietyBase = renderSample(namingForm.tvTemplate || '{title}.S{season}E{episode}{ext}', {
     title: '后会友期',
     title_dot: '后会友期',
+    tmdb_id: '258001',
     year: '2026',
     season: '01',
     episode: varietyEp,
@@ -369,10 +396,13 @@ const livePreviews = computed(() => {
     video_codec: 'H265',
     ext: '',
   })
+  const movieFolder = namingForm.appendFolderTmdbId ? '沙丘2 (2024) [tmdbid=693134]' : '沙丘2 (2024)'
+  const tvFolder = namingForm.appendFolderTmdbId ? '庆余年 (2019) [tmdbid=95594]' : '庆余年 (2019)'
+  const varietyFolder = namingForm.appendFolderTmdbId ? '后会友期 (2026) [tmdbid=258001]' : '后会友期 (2026)'
   return [
-    { label: '电影示例', path: `电影/华语与外语/沙丘2 (2024)/${movieSample}` },
-    { label: '剧集示例', path: `剧集/国产剧/庆余年 (2019)/Season 02/${tvSample}` },
-    { label: '综艺分版示例', path: `剧集/综艺/后会友期 (2026)/Season 01/${varietyBase} - 上 抢鲜版.mp4` },
+    { label: '电影示例', path: `电影/华语与外语/${movieFolder}/${movieSample}` },
+    { label: '剧集示例', path: `剧集/国产剧/${tvFolder}/Season 02/${tvSample}` },
+    { label: '综艺分版示例', path: `剧集/综艺/${varietyFolder}/Season 01/${varietyBase} - 上 抢鲜版.mp4` },
   ]
 })
 
@@ -380,32 +410,39 @@ const savingStyle = ref(false)
 async function saveNamingStyle() {
   savingStyle.value = true
   try {
-    const tvTpl = namingForm.tvTemplate.trim() || BUILTIN_TEMPLATES.standard.tv
-    const mvTpl = namingForm.movieTemplate.trim() || BUILTIN_TEMPLATES.standard.movie
+    const submitted = { ...namingForm }
+    const templateId = submitted.preset === 'custom' ? activeCustomTemplateId.value : null
+    const tvTpl = submitted.tvTemplate.trim() || BUILTIN_TEMPLATES.standard.tv
+    const mvTpl = submitted.movieTemplate.trim() || BUILTIN_TEMPLATES.standard.movie
     await new Promise<void>((resolve, reject) => {
       tmdbMutation.mutate(
         {
           guessit_tmdb_tv_rename_template: tvTpl,
           guessit_tmdb_movie_rename_template: mvTpl,
+          append_folder_tmdb_id: submitted.appendFolderTmdbId,
         },
         { onSuccess: () => resolve(), onError: (err) => reject(err) },
       )
     })
     let nextCustomList = customTemplates.value
-    if (namingForm.preset === 'custom' && activeCustomTemplateId.value) {
+    if (templateId) {
       nextCustomList = customTemplates.value.map((item) => (
-        item.id === activeCustomTemplateId.value
+        item.id === templateId
           ? { ...item, tv_template: tvTpl, movie_template: mvTpl }
           : item
       ))
     }
     const savedAdv = await updateNamingCenterAdvanced({
-      naming_style_preset: namingForm.preset,
+      naming_style_preset: submitted.preset,
       custom_naming_templates: nextCustomList,
-      active_custom_template_id: namingForm.preset === 'custom' ? activeCustomTemplateId.value : null,
+      active_custom_template_id: templateId,
     })
     customTemplates.value = savedAdv.custom_naming_templates || []
-    activeCustomTemplateId.value = savedAdv.active_custom_template_id ?? null
+    savedTemplateId.value = savedAdv.active_custom_template_id ?? null
+    if (activeCustomTemplateId.value === templateId) activeCustomTemplateId.value = savedTemplateId.value
+    savedNaming.value = { ...submitted, tvTemplate: tvTpl, movieTemplate: mvTpl }
+    if (namingForm.tvTemplate === submitted.tvTemplate) namingForm.tvTemplate = tvTpl
+    if (namingForm.movieTemplate === submitted.movieTemplate) namingForm.movieTemplate = mvTpl
     void queryClient.invalidateQueries({ queryKey: ['naming-center', 'advanced'] })
     void queryClient.invalidateQueries({ queryKey: ['manual-organize', 'options'] })
     toast.success('全站输出命名风格已保存（追剧任务、监控整理与手动整理立即同步生效）')
@@ -427,22 +464,68 @@ const policyForm = reactive({
   allowHdrCoexist: false,
   restoreDisguisedIso: false,
 })
+const savedPolicy = ref({ ...policyForm })
+const policyDirty = computed(() => JSON.stringify(policyForm) !== JSON.stringify(savedPolicy.value))
+
+// 画质面板自行加载和保存，不对外提供表单。只记录用户操作，保存失败时保留提醒。
+const qualityDirty = ref(false)
+watch(() => toasts?.value.length, (count, previous) => {
+  if (count <= previous || !qualityDirty.value) return
+  const item = toasts.value.at(-1)
+  if (item?.variant === 'success' && item.title === '全局画质等待与洗版策略已保存生效') {
+    qualityDirty.value = false
+  }
+}, { flush: 'sync' })
+
+async function onQualityClick(event: MouseEvent) {
+  const button = (event.target as Element).closest('button')
+  if (!button || button.disabled) return
+  if (button.getAttribute('role') === 'switch') qualityDirty.value = true
+  if (!qualityDirty.value || button.textContent?.trim() !== '还原') return
+  event.stopPropagation()
+  if (await confirmSettingsReload('画质设置', '还原')) {
+    qualityDirty.value = false
+    button.click()
+  }
+}
+
+registerSettingsDirtyChecker(
+  () => namingDirty.value || policyDirty.value || qualityDirty.value
+    || (creatingCustomTpl.value && !!newCustomTplName.value)
+    || (renamingTplId.value !== null && renamingTplName.value !== customTemplates.value.find(t => t.id === renamingTplId.value)?.name),
+  () => {
+    Object.assign(namingForm, savedNaming.value)
+    activeCustomTemplateId.value = savedTemplateId.value
+    creatingCustomTpl.value = false
+    newCustomTplName.value = ''
+    cancelRenameCustomTemplate()
+    Object.assign(policyForm, savedPolicy.value)
+    qualityDirty.value = false
+  },
+)
 
 async function loadPolicies() {
   loadingPolicy.value = true
   try {
     const [ep, adv] = await Promise.all([fetchEpisodeMode(), fetchNamingCenterAdvanced()])
-    policyForm.varietyMode = (ep.mode || 'per_period') as VarietyEpisodeMode
-    policyForm.varietyExtraPolicy = (ep.extra_policy || 'same_season') as VarietyExtraPolicy
-    policyForm.varietyExtraKeywordsText = (ep.extra_keywords || []).join(', ')
-    policyForm.tvSpecialPolicy = adv.tv_special_policy || 'season00'
-    policyForm.allowHdrCoexist = Boolean(adv.allow_hdr_variants_coexist)
-    policyForm.restoreDisguisedIso = Boolean(adv.restore_disguised_iso)
-    if (adv.naming_style_preset) {
-      namingForm.preset = adv.naming_style_preset
+    const loaded: typeof policyForm = {
+      varietyMode: ep.mode || 'per_period',
+      varietyExtraPolicy: ep.extra_policy || 'same_season',
+      varietyExtraKeywordsText: (ep.extra_keywords || []).join(', '),
+      tvSpecialPolicy: adv.tv_special_policy || 'season00',
+      allowHdrCoexist: Boolean(adv.allow_hdr_variants_coexist),
+      restoreDisguisedIso: Boolean(adv.restore_disguised_iso),
     }
+    applyUntouched(policyForm, savedPolicy.value, loaded)
+    savedPolicy.value = loaded
     customTemplates.value = adv.custom_naming_templates || []
-    activeCustomTemplateId.value = adv.active_custom_template_id ?? null
+    const preset = adv.naming_style_preset ?? savedNaming.value.preset
+    if (!namingDirty.value) {
+      namingForm.preset = preset
+      activeCustomTemplateId.value = adv.active_custom_template_id ?? null
+    }
+    savedNaming.value.preset = preset
+    savedTemplateId.value = adv.active_custom_template_id ?? null
   } catch (error) {
     toast.error(extractErrorMessage(error, '加载分版与特别篇策略失败'))
   } finally {
@@ -453,6 +536,7 @@ async function loadPolicies() {
 async function savePolicies() {
   savingPolicy.value = true
   try {
+    const submitted = { ...policyForm }
     const kws = policyForm.varietyExtraKeywordsText
       .split(/[,，\n]+/)
       .map((s) => s.trim())
@@ -469,6 +553,7 @@ async function savePolicies() {
         restore_disguised_iso: policyForm.restoreDisguisedIso,
       }),
     ])
+    savedPolicy.value = submitted
     toast.success('分版与特别篇策略已保存（追剧与整理同步生效）')
   } catch (error) {
     toast.error(extractErrorMessage(error, '保存分版策略失败'))
@@ -499,7 +584,12 @@ onMounted(() => void loadPolicies())
       <IdentifyWordsSection v-if="activeTab === 'identify_words'" />
 
       <!-- Step 4: 全局画质等待与自动洗版策略 -->
-      <DramaQualityPolicyPanel v-else-if="activeTab === 'quality_policy'" />
+      <DramaQualityPolicyPanel
+        v-else-if="activeTab === 'quality_policy'"
+        @input="qualityDirty = true"
+        @change="qualityDirty = true"
+        @click.capture="onQualityClick"
+      />
 
     <!-- Step 2: 输出命名风格（3 张人话卡片 + 3 条实时中文预览） -->
     <div v-else-if="activeTab === 'naming_style'" class="space-y-4">
@@ -761,6 +851,26 @@ onMounted(() => void loadPolicies())
               </button>
             </div>
           </div>
+        </div>
+
+        <!-- v3.5.0-beta.4: 全局作品文件夹自动追加 [tmdbid=ID] 开关 -->
+        <div
+          data-testid="append-folder-tmdb-id-card"
+          class="flex items-start justify-between gap-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.22)] px-3.5 py-3"
+        >
+          <div class="min-w-0 space-y-0.5">
+            <div class="text-xs font-semibold text-[hsl(var(--foreground))]">
+              作品文件夹自动追加 <code>[tmdbid=ID]</code>
+            </div>
+            <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+              开启后，新整理的作品会在最外层文件夹名末尾加上 <code>[tmdbid=ID]</code>，已有文件夹不变。想让视频文件名也带上 TMDB 编号，可以点击上方文件名模板下的「+ TMDB 编号」。
+            </p>
+          </div>
+          <ToggleSwitch
+            v-model="namingForm.appendFolderTmdbId"
+            aria-label="作品文件夹自动追加 [tmdbid=ID]"
+            :disabled="!canWrite || savingStyle"
+          />
         </div>
 
         <!-- 3 条实时中文示例预览 -->

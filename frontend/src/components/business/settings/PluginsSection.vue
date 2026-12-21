@@ -14,8 +14,8 @@ import {
   Clock,
   Download,
   FileText,
-  FolderTree,
   HardDrive,
+  Music,
   Network,
   Play,
   Puzzle,
@@ -71,6 +71,12 @@ const LibraryHealthSection = defineAsyncComponent(
 const OpenListSection = defineAsyncComponent(
   () => import('@/components/business/settings/system/OpenListSection.vue'),
 )
+const PtQbModalPanel = defineAsyncComponent(
+  () => import('@/components/business/settings/ptQb/PtQbModalPanel.vue'),
+)
+const MusicStrmModalPanel = defineAsyncComponent(
+  () => import('@/components/business/settings/musicStrm/MusicStrmModalPanel.vue'),
+)
 
 const route = useRoute()
 const router = useRouter()
@@ -89,18 +95,26 @@ const canReadBuiltinModules = computed(() => canReadTask.value || canReadSync.va
 const { toast } = useToast()
 const { confirm: confirmDialog } = useConfirmDialog()
 
-const VALID_BUILTIN_KEYS: readonly BuiltinExtensionModuleKey[] = [
-  'edge_gateway',
-  'site_checkin',
-  'library_health',
-  'openlist_bridge',
-  'openlist_drive',
-]
+type BuiltinModalKey = Exclude<BuiltinExtensionModuleKey, 'openlist_bridge'>
 
 const BUILTIN_MODAL_META: Record<
-  BuiltinExtensionModuleKey,
+  BuiltinModalKey,
   { title: string; subtitle: string; width: string; icon: any; tone: string }
 > = {
+  pt_qb: {
+    title: 'PT 下载与保种',
+    subtitle: 'RSS / Torznab 搜种、PT 追剧订阅、qBittorrent 分类推种与同卷硬链保种管理',
+    width: 'max-w-5xl',
+    icon: Download,
+    tone: 'bg-amber-500/14 text-amber-600 dark:text-amber-400',
+  },
+  music_strm: {
+    title: '音乐流 STRM',
+    subtitle: '从网盘创建独立音乐库，同步歌曲、歌词与专辑封面',
+    width: 'max-w-4xl',
+    icon: Music,
+    tone: 'bg-rose-400/10 text-rose-600 dark:text-[#E5B869]',
+  },
   edge_gateway: {
     title: '外部 302 边缘网关',
     subtitle: '配对与管理外部 strmedge 边缘节点、心跳与失效 Webhook',
@@ -122,30 +136,59 @@ const BUILTIN_MODAL_META: Record<
     icon: Activity,
     tone: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400',
   },
-  openlist_bridge: {
-    title: 'OpenList 辅助连接',
-    subtitle: '配置 OpenList 服务地址、只读 Token 与播放逃生舱映射',
-    width: 'max-w-2xl',
-    icon: FolderTree,
-    tone: 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-400',
-  },
   openlist_drive: {
-    title: 'OpenList 边缘网盘驱动',
-    subtitle: '通过外部 OpenList 聚合挂载长尾网盘（PikPak / OneDrive / GD / SMB），支持 302/流代双模播放',
-    width: 'max-w-2xl',
+    title: 'OpenList 海外与边缘网盘与播放兜底',
+    subtitle: 'Pro 专享：海外与边缘网盘挂载，以及原生 302 失败时的只读播放兜底回退',
+    width: 'max-w-3xl',
     icon: HardDrive,
-    tone: 'bg-amber-500/14 text-amber-600 dark:text-amber-400',
+    tone: 'bg-amber-500/14 text-amber-600 dark:text-[#E5B869]',
   },
 }
 
-function canReadBuiltinKey(key: BuiltinExtensionModuleKey): boolean {
-  if (key === 'openlist_bridge' || key === 'openlist_drive') return canReadSync.value || canReadTask.value
+function canReadBuiltinKey(key: BuiltinModalKey): boolean {
+  if (key === 'music_strm') return canReadTask.value || canReadSync.value
+  if (key === 'openlist_drive') return canReadSync.value || canReadTask.value
   return canReadTask.value
 }
 
 const { data: builtinModulesRaw } = useBuiltinExtensionModulesQuery(() => canReadBuiltinModules.value)
 const builtinModules = computed<BuiltinExtensionModuleItem[]>(() => builtinModulesRaw.value || [])
-const activeBuiltinKey = ref<BuiltinExtensionModuleKey | null>(null)
+
+interface BuiltinDisplayCard {
+  key: BuiltinModalKey
+  primary: BuiltinExtensionModuleItem
+  displayName: string
+  isPro: boolean
+  isLicensed: boolean
+}
+
+const displayBuiltinCards = computed<BuiltinDisplayCard[]>(() => {
+  const cards: BuiltinDisplayCard[] = []
+  for (const mod of builtinModules.value) {
+    if (mod.module_key === 'openlist_bridge') continue
+    const isOpenList = mod.module_key === 'openlist_drive'
+    cards.push({
+      key: mod.module_key,
+      primary: mod,
+      displayName: isOpenList ? 'OpenList 海外与边缘网盘' : mod.name,
+      isPro: Boolean(mod.pro_required ?? isOpenList),
+      isLicensed: mod.licensed !== false,
+    })
+  }
+  return cards
+})
+
+const enabledBuiltinCardCount = computed(
+  () => displayBuiltinCards.value.filter((card) => card.primary.enabled).length,
+)
+
+function isProEnableLocked(card: BuiltinDisplayCard): boolean {
+  return card.isPro && !card.isLicensed && !card.primary.enabled
+}
+
+const activeBuiltinKey = ref<BuiltinModalKey | null>(null)
+const activeBuiltin = computed(() => builtinModules.value.find(item => item.module_key === activeBuiltinKey.value))
+const badgeClass = 'inline-flex shrink-0 items-center rounded-full border border-[#E5B869]/45 bg-[#E5B869]/15 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-[#E5B869]'
 const activeBuiltinMeta = computed(() =>
   activeBuiltinKey.value ? BUILTIN_MODAL_META[activeBuiltinKey.value] : null,
 )
@@ -154,16 +197,18 @@ const activeBuiltinWidth = computed(() => activeBuiltinMeta.value?.width || 'max
 watch(
   () => route.query.builtin,
   (raw) => {
-    const k = String(raw || '').trim() as BuiltinExtensionModuleKey
-    if (VALID_BUILTIN_KEYS.includes(k) && canReadBuiltinKey(k)) {
-      activeBuiltinKey.value = k
-    }
+    openBuiltinModal(String(raw || '').trim())
   },
   { immediate: true },
 )
 
-function openBuiltinModal(key: BuiltinExtensionModuleKey) {
-  if (!canReadBuiltinKey(key)) return
+function isBuiltinModalKey(key: string): key is BuiltinModalKey {
+  return Object.hasOwn(BUILTIN_MODAL_META, key)
+}
+
+function openBuiltinModal(raw: string) {
+  const key = raw === 'openlist_bridge' ? 'openlist_drive' : raw
+  if (!isBuiltinModalKey(key) || !canReadBuiltinKey(key)) return
   activeBuiltinKey.value = key
 }
 
@@ -188,12 +233,25 @@ const toggleBuiltinMutation = useMutation({
     toast.success(`${res.name}已${res.enabled ? '启用' : '停用'}`)
   },
   onError: (err: any) => {
-    toast.error(err?.response?.data?.message || '切换内建扩展状态失败')
+    const serverMsg = err?.response?.data?.message || err?.response?.data?.detail
+    if (serverMsg) {
+      toast.error(String(serverMsg))
+      return
+    }
+    if (err?.response?.status === 403) {
+      toast.error('该能力为 Pro 专享，请先激活授权')
+      return
+    }
+    toast.error('切换内建扩展状态失败')
   },
 })
 
 function handleToggleBuiltin(mod: BuiltinExtensionModuleItem, nextVal: boolean) {
   if (!mod.can_write || toggleBuiltinMutation.isPending.value) return
+  if (nextVal && Boolean(mod.pro_required) && mod.licensed === false) {
+    toast.info('该能力为 Pro 专享，请先激活授权')
+    return
+  }
   toggleBuiltinMutation.mutate({ moduleKey: mod.module_key, enabled: nextVal })
 }
 
@@ -237,13 +295,26 @@ const { data: uploadPolicy } = useQuery({
   staleTime: 60_000,
 })
 
+function isLegacyMediaPlugin(plugin: PluginItem) {
+  return plugin.source_type !== 'custom_py' && ['emby', 'plex'].includes(plugin.plugin_key)
+}
+
+const manualMediaPlugins = computed(() => (syncPlugins.value || [])
+  .filter((p) => isLegacyMediaPlugin(p) && p.runtime_status === 'migration_needs_manual')
+  .map((p) => p.plugin_key === 'emby' ? 'Emby' : 'Plex'))
+
 const allPlugins = computed<PluginItem[]>(() => {
-  const casList = (casPlugins.value || []).map((p) => ({
-    ...p,
-    trigger_type: (p.trigger_type || 'cas') as PluginTriggerType,
-    category: p.category || '联动与工具',
-  }))
-  const syncList = (syncPlugins.value || []).map((p) => ({
+  const casList = (casPlugins.value || [])
+    .filter((p) => {
+      if (p.plugin_key !== 'openlist') return true
+      return Boolean(p.enabled && p.config?.url && p.config?.storage_id)
+    })
+    .map((p) => ({
+      ...p,
+      trigger_type: (p.trigger_type || 'cas') as PluginTriggerType,
+      category: p.category || '联动与工具',
+    }))
+  const syncList = (syncPlugins.value || []).filter((p) => !isLegacyMediaPlugin(p)).map((p) => ({
     ...p,
     trigger_type: 'sync' as PluginTriggerType,
     category: p.category || '联动与工具',
@@ -526,8 +597,8 @@ async function openPluginLogs(plugin: PluginItem) {
 
 <template>
   <div class="space-y-6">
-    <!-- 第一层：官方内建低频扩展模块（4 张即开即用卡片 + 居中毛玻璃 BaseModal 配置，零嵌套 Tab） -->
-    <section v-if="builtinModules.length > 0" class="space-y-3">
+    <!-- 第一层：官方内建低频扩展模块（即开即用卡片 + 居中毛玻璃 BaseModal 配置，零嵌套 Tab） -->
+    <section v-if="displayBuiltinCards.length > 0" class="space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 class="text-base font-semibold text-[hsl(var(--foreground))]">官方内建扩展模块</h2>
@@ -536,58 +607,83 @@ async function openPluginLogs(plugin: PluginItem) {
           </p>
         </div>
         <Badge variant="outline" class="text-[11px]">
-          已启用 {{ builtinModules.filter((m) => m.enabled).length }} / {{ builtinModules.length }}
+          已启用 {{ enabledBuiltinCardCount }} / {{ displayBuiltinCards.length }}
         </Badge>
       </div>
 
       <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
         <div
-          v-for="mod in builtinModules"
-          :key="mod.module_key"
+          v-for="card in displayBuiltinCards"
+          :key="card.key"
           class="flex flex-col justify-between gap-3 rounded-2xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--card))] p-4 shadow-xs transition hover:border-[hsl(var(--primary)/0.35)]"
         >
           <div class="flex items-start justify-between gap-3">
             <div class="flex min-w-0 items-start gap-3">
               <span
                 class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl"
-                :class="BUILTIN_MODAL_META[mod.module_key]?.tone"
+                :class="BUILTIN_MODAL_META[card.key]?.tone"
               >
-                <component :is="BUILTIN_MODAL_META[mod.module_key]?.icon || Puzzle" class="h-4.5 w-4.5" />
+                <component :is="BUILTIN_MODAL_META[card.key]?.icon || Puzzle" class="h-4.5 w-4.5" />
               </span>
               <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-1.5">
-                  <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">{{ mod.name }}</h3>
-                  <Badge variant="outline" class="text-[10px]">{{ mod.category }}</Badge>
-                  <Badge :variant="mod.enabled ? 'default' : 'outline'" class="text-[10px]">
-                    {{ mod.enabled ? '已启用' : '未启用' }}
+                  <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">{{ card.displayName }}</h3>
+                  <span v-if="card.primary.badge_label" :class="badgeClass">{{ card.primary.badge_label }}</span>
+                  <Badge variant="outline" class="text-[10px]">{{ card.primary.category }}</Badge>
+                  <Badge :variant="card.primary.enabled ? 'default' : 'outline'" class="text-[10px]">
+                    {{ card.primary.enabled ? '已启用' : '未启用' }}
                   </Badge>
                 </div>
                 <p class="mt-1 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-                  {{ mod.description }}
+                  {{ card.key === 'openlist_drive'
+                    ? '通过外部服务挂载海外与边缘网盘，并支持原生 302 失败时的只读播放兜底回退（Pro 专享）。'
+                    : card.primary.description }}
+                </p>
+                <p
+                  v-if="card.isPro && !card.isLicensed"
+                  class="mt-1.5 text-[11px] font-medium text-amber-700 dark:text-[#E5B869]"
+                >
+                  该能力为 Pro 专享，请先激活授权
                 </p>
               </div>
             </div>
-            <ToggleSwitch
-              :model-value="mod.enabled"
-              :disabled="!mod.can_write || toggleBuiltinMutation.isPending.value"
-              @update:model-value="(v: boolean) => handleToggleBuiltin(mod, v)"
-            />
+            <div class="flex shrink-0 flex-col items-end gap-1.5">
+              <span
+                v-if="card.isPro"
+                class="inline-flex items-center rounded-full border border-[#E5B869]/65 bg-[#E5B869]/18 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-amber-800 dark:text-[#E5B869]"
+              >
+                Pro
+              </span>
+              <ToggleSwitch
+                :model-value="card.primary.enabled"
+                :disabled="!card.primary.can_write || toggleBuiltinMutation.isPending.value || isProEnableLocked(card)"
+                :title="isProEnableLocked(card) ? '该能力为 Pro 专享，请先激活授权' : undefined"
+                @update:model-value="(v: boolean) => handleToggleBuiltin(card.primary, v)"
+              />
+            </div>
           </div>
 
-          <div class="flex items-center justify-between gap-2 border-t border-[hsl(var(--border)/0.55)] pt-2.5">
-            <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
-              {{ mod.enabled ? '后台与配置入口已就绪' : '关闭时后台自动静音，可随时打开配置' }}
-            </span>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              class="h-7 rounded-full px-3 text-xs"
-              @click="openBuiltinModal(mod.module_key)"
-            >
-              <Settings2 class="mr-1 h-3.5 w-3.5" />
-              {{ mod.action_label }}
-            </Button>
+          <div class="space-y-2.5 border-t border-[hsl(var(--border)/0.55)] pt-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                <template v-if="card.isPro && !card.isLicensed && !card.primary.enabled">
+                  激活 Pro 授权后即可开启使用
+                </template>
+                <template v-else>
+                  {{ card.primary.enabled ? '后台与配置入口已就绪' : '关闭时后台自动静音，可随时打开配置' }}
+                </template>
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                class="h-7 rounded-full px-3 text-xs"
+                @click="openBuiltinModal(card.primary.module_key)"
+              >
+                <Settings2 class="mr-1 h-3.5 w-3.5" />
+                {{ card.key === 'openlist_drive' ? '管理与兜底配置' : card.primary.action_label }}
+              </Button>
+            </div>
           </div>
         </div>
       </div>
@@ -595,6 +691,10 @@ async function openPluginLogs(plugin: PluginItem) {
 
     <!-- 第二/三层：自定义 Python 插件与官方精选配方市场（严格受 PLUGIN_READ 守卫，零 403） -->
     <div v-if="canReadPlugin" class="space-y-5">
+      <div v-if="manualMediaPlugins.length" role="alert" class="rounded-lg border border-amber-500 bg-amber-500/10 p-4 text-sm">
+        <strong>{{ manualMediaPlugins.join('、') }} 需要手动核对</strong>
+        <p>旧同步插件已停用，原配置已保留。请前往「媒体库与刮削补全 → 媒体库目标」核对服务器地址和访问令牌，确认后再启用刷新。</p>
+      </div>
     <div class="flex flex-wrap items-center justify-between gap-2.5">
       <div class="flex flex-wrap items-center gap-3">
         <div>
@@ -1131,13 +1231,21 @@ async function openPluginLogs(plugin: PluginItem) {
       body-class="p-5"
       @close="closeBuiltinModal"
     >
+      <template v-if="activeBuiltin?.badge_label" #header-extra>
+        <span :class="badgeClass">{{ activeBuiltin.badge_label }}</span>
+      </template>
       <Dl302EdgeGatewayPanel v-if="activeBuiltinKey === 'edge_gateway'" />
+      <PtQbModalPanel v-else-if="activeBuiltinKey === 'pt_qb'" />
+      <MusicStrmModalPanel
+        v-else-if="activeBuiltinKey === 'music_strm'"
+        :can-write="!!activeBuiltin?.can_write && activeBuiltin?.licensed !== false"
+      />
       <SiteCheckinModalPanel v-else-if="activeBuiltinKey === 'site_checkin'" />
       <LibraryHealthSection v-else-if="activeBuiltinKey === 'library_health'" />
-      <OpenListSection v-else-if="activeBuiltinKey === 'openlist_bridge'" />
       <div v-else-if="activeBuiltinKey === 'openlist_drive'" class="space-y-4 text-xs leading-relaxed">
         <div class="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-amber-800 dark:text-amber-200">
-          开启该扩展后，即可在「网盘账号 → 添加账号」中新增 <b>OpenList 边缘网盘</b>，点选具体影视挂载子目录（强制禁选根目录 <code class="font-mono">/</code>），并自动接入 <code class="font-mono">/dl2/openlist/</code> 302/流代双模播放与防自挂载回环熔断。
+          <h4 class="mb-1 font-semibold">海外与边缘网盘挂载</h4>
+          开启扩展后，在「网盘账号 → 添加账号」中新增 <b>OpenList 边缘网盘</b>，选择具体的影视子目录，不能选择根目录。支持 302 直连与代理播放，系统会自动阻止循环挂载。
         </div>
         <ul class="list-disc space-y-1.5 pl-4 text-[hsl(var(--muted-foreground))]">
           <li>仅用于聚合挂载 PikPak / OneDrive / Google Drive / SMB 等长尾存储；原生 10 盘（115/夸克/123 等）请优先使用原生驱动。</li>
@@ -1152,6 +1260,9 @@ async function openPluginLogs(plugin: PluginItem) {
           >
             前往网盘账号管理
           </Button>
+        </div>
+        <div class="border-t border-[hsl(var(--border)/0.7)] pt-4">
+          <OpenListSection mode="pro_fallback" />
         </div>
       </div>
     </BaseModal>

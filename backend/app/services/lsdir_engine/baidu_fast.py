@@ -31,21 +31,56 @@ from app.services.drive_account_lsdir_cache import (
 logger = logging.getLogger(__name__)
 
 
+def _read_scope(response, parent, *, recursive=False):
+    """Reject incomplete or misplaced rows before splitting a subtree into sibling sets."""
+    from .cliff_guard import extract_listing_items_strict
+    from .completeness import require_complete
+
+    try:
+        items = extract_listing_items_strict("ls_dir", response, drive_type="baidu")
+        if response.get("code") not in (0, "0"):
+            return None, False
+        prefix = parent.rstrip("/") + "/"
+        dirs = {parent}
+        parents = set()
+        for row in items:
+            path = _normalize_parent_path(str(row.get("path") or row.get("fid") or ""))
+            if not path.startswith(prefix) or path == parent:
+                return None, False
+            parents.add(posixpath.dirname(path))
+            if recursive and row.get("dir"):
+                dirs.add(path)
+        if not parents.issubset(dirs):
+            return None, False
+    except RuntimeError as exc:
+        logger.info("baidu fast scan rejected listing path=%s err=%s", parent, exc)
+        return None, False
+    try:
+        require_complete(response, drive_type="baidu", require_evidence=True)
+    except RuntimeError:
+        # Legacy adapters may return only rows. Never infer deletions from those.
+        return items, False
+    return items, True
+
+
 def _persist_dir_groups(
     session_factory: Callable[[], Any],
     *,
     account_id: int,
     dir_groups: list[tuple[str, list[dict[str, Any]]]],
+    prune_missing: bool,
+    excluded_subtrees: tuple[str, ...],
     batch_size: int = 12,
     force_empty_overwrite: bool = False,
     cliff_frozen_out: list[str] | None = None,
+    seen_gen: int | None = None,
 ) -> tuple[int, int]:
     """按小事务批量落库分组后的目录项，内置 SQLite 写锁退避重试与归零断崖保护。"""
     from app.services.drive_account_lsdir_cache import normalize_lsdir_items
     from app.services.lsdir_engine.cliff_guard import should_freeze_cliff_drop
 
-    scanned_dirs = 0
-    cached_items = 0
+    seen_gen = seen_gen if seen_gen is not None else time.time_ns() // 1000
+    scanned_dirs = cached_items = 0
     for idx in range(0, len(dir_groups), max(1, int(batch_size or 12))):
         chunk = dir_groups[idx : idx + max(1, int(batch_size or 12))]
         last_exc: Exception | None = None
@@ -58,31 +93,35 @@ def _persist_dir_groups(
                     for parent_dir, items in chunk:
                         norm_parent = _normalize_parent_path(parent_dir)
                         norm_items = normalize_lsdir_items(norm_parent, items)
-                        if not norm_items:
+                        if prune_missing:
                             frozen, existing_cnt = should_freeze_cliff_drop(
                                 db,
                                 account_id=int(account_id),
                                 parent_fid=norm_parent,
                                 parent_path=norm_parent,
-                                incoming_count=0,
+                                incoming_count=len(norm_items),
                                 force_empty_overwrite=bool(force_empty_overwrite),
                             )
                             if frozen:
                                 local_frozen.append(norm_parent)
                                 logger.warning(
-                                    "baidu fast listall cliff-drop froze empty overwrite account_id=%s path=%s existing=%s",
+                                    "baidu fast listall cliff-drop froze overwrite account_id=%s path=%s existing=%s",
                                     account_id,
                                     norm_parent,
                                     existing_cnt,
                                 )
                                 continue
+                        # An omitted excluded root must not lose its cached descendants.
+                        paths = {it["full_path"] for it in norm_items}
+                        protected = any(posixpath.dirname(ex) == norm_parent and ex not in paths
+                                        for ex in excluded_subtrees)
                         upserted = upsert_drive_account_lsdir_items(
                             db,
                             account_id=int(account_id),
                             drive_type="baidu",
                             parent_fid=norm_parent,
                             parent_path=norm_parent,
-                            items=items,
+                            items=items, seen_gen=seen_gen, prune_missing=prune_missing and not protected,
                         )
                         batch_dirs += 1
                         batch_items += len(upserted)
@@ -234,15 +273,17 @@ def scan_baidu_divided_listall(
         result["paused"] = True
         return result
     root_res = adapter.ls_dir(norm_base, max_items=0)
-    if not isinstance(root_res, dict) or int(root_res.get("code", 1)) != 0:
-        result["error"] = str((root_res or {}).get("message") or "baidu depth-0 ls_dir failed")
+    root_items, complete = _read_scope(root_res, norm_base)
+    if root_items is None:
+        result["error"] = "百度网盘根目录列表不完整"
         result["fallback_subtrees"] = [norm_base]
         return result
-    root_items = list(((root_res.get("data") or {}).get("list")) or [])
+    seen_gen = time.time_ns() // 1000
     sd, ci = _persist_dir_groups(
         sf,
         account_id=account_id,
         dir_groups=[(norm_base, root_items)],
+        prune_missing=complete, excluded_subtrees=excluded_subtrees, seen_gen=seen_gen,
         force_empty_overwrite=bool(force_empty_overwrite),
         cliff_frozen_out=result["cliff_frozen_paths"],
     )
@@ -267,15 +308,16 @@ def scan_baidu_divided_listall(
             result["fallback_subtrees"].extend(level2_dirs)
             return result
         l1_res = adapter.ls_dir(l1_path, max_items=0)
-        if not isinstance(l1_res, dict) or int(l1_res.get("code", 1)) != 0:
+        l1_items, complete = _read_scope(l1_res, l1_path)
+        if l1_items is None:
             result["fallback_subtrees"].append(l1_path)
             continue
-        l1_items = list(((l1_res.get("data") or {}).get("list")) or [])
         sd, ci = _persist_dir_groups(
             sf,
             account_id=account_id,
             dir_groups=[(l1_path, l1_items)],
             force_empty_overwrite=bool(force_empty_overwrite),
+            prune_missing=complete, excluded_subtrees=excluded_subtrees, seen_gen=seen_gen,
             cliff_frozen_out=result["cliff_frozen_paths"],
         )
         result["scanned_dirs"] += sd
@@ -295,16 +337,16 @@ def scan_baidu_divided_listall(
             result["fallback_subtrees"].extend(level2_dirs[idx:])
             return result
         sub_res = adapter.list_subtree_listall(l2_path, max_pages=max_pages_per_subtree)
-        if not isinstance(sub_res, dict) or int(sub_res.get("code", 1)) != 0 or bool(sub_res.get("truncated")):
+        raw_descendants, complete = _read_scope(sub_res, l2_path, recursive=True)
+        if raw_descendants is None or not complete:
             logger.info(
                 "baidu divided listall fallback to BFS account_id=%s subtree=%s reason=%s",
                 account_id,
                 l2_path,
-                (sub_res or {}).get("message") or "truncated_or_failed",
+                "incomplete_or_failed",
             )
             result["fallback_subtrees"].append(l2_path)
             continue
-        raw_descendants = list(((sub_res.get("data") or {}).get("list")) or [])
         dir_groups = _group_listall_descendants(
             l2_path,
             raw_descendants,
@@ -315,6 +357,7 @@ def scan_baidu_divided_listall(
             account_id=account_id,
             dir_groups=dir_groups,
             force_empty_overwrite=bool(force_empty_overwrite),
+            prune_missing=complete, excluded_subtrees=excluded_subtrees, seen_gen=seen_gen,
             cliff_frozen_out=result["cliff_frozen_paths"],
         )
         result["scanned_dirs"] += sd

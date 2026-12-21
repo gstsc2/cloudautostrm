@@ -13,13 +13,14 @@ from app.extensions.runtime.drama_executor import SkipTask
 from app.extensions.runtime.execution_log import ExecutionLog
 from app.extensions.runtime.plugin_hooks import plugin_key_from_definition
 from app.extensions.runtime.task_executor_parts.drama_links_runner import SHARE_LINK_STAGES
+from app.services.drama_share_expiry import is_invalid_share
 from app.extensions.runtime.task_executor_parts.history_and_state import (
     ExecutionPayload,
     _plugin_meta_value,
     _truncate,
 )
 from app.models.task import Task
-from app.services import audit
+from app.services import audit, drama_autosource_ephemeral as ephemeral
 
 logger = logging.getLogger(__name__)
 
@@ -113,18 +114,22 @@ class TaskBodyFinalizeMixin:
             except Exception as partial_log_exc:
                 logger.debug("写入配额降级 partial 日志失败 task_id=%s err=%s", task_id, partial_log_exc)
 
+        for row in getattr(tree, "_transferred_history_entries", ()) or ():
+            if row.get("source_share_ref"):
+                log.line(f"来源 S{row.get('season')}E{row.get('episode')} {row['source_share_ref']}")
         log.set_stage("end")
         log.section("程序结束")
         finished_at_local = datetime.now(timezone.utc).replace(tzinfo=None)
         duration_s = (finished_at_local - log.started_at).total_seconds()
         log.line(f"状态: {final_status}")
         log.line(f"运行时长: {duration_s:.2f}s")
+        redact = ephemeral.safe_log if ephemeral.is_linkless_autosource(task) else str
         payload = ExecutionPayload(
             status=final_status,
-            message=final_message,
-            tree_summary=str(getattr(tree, "_combined_summary", None) or tree),
+            message=redact(final_message),
+            tree_summary=redact(str(getattr(tree, "_combined_summary", None) or tree)),
             stage=log.stage,
-            run_log=log.render(),
+            run_log=redact(log.render()),
             adapter_snapshot={
                 'name': getattr(adapter, 'nickname', ''),
                 'drive_type': getattr(adapter, 'DRIVE_TYPE', ''),
@@ -158,11 +163,12 @@ class TaskBodyFinalizeMixin:
         audit_source: str,
         audit_ip: str | None,
     ) -> ExecutionPayload:
-        status = "failed"
-        message = ""
+        linkless = task_data.get("_linkless") or ephemeral.is_linkless_autosource(task)
         status = 'skipped' if isinstance(exc, SkipTask) else 'failed'
         stage = log.stage or "unknown"
         message = str(exc).strip() or type(exc).__name__
+        if linkless:
+            message = ephemeral.safe_log(message)
         try:
             if isinstance(exc, SkipTask):
                 logger.info(
@@ -187,7 +193,10 @@ class TaskBodyFinalizeMixin:
         if (
             status == "failed"
             and str(getattr(task, "task_type", "") or "") == "drama"
+            and not linkless and "selected_fids" not in (task_data.get("extra") or {})
             and stage in SHARE_LINK_STAGES
+            and not task_data.get("_retryable_link_failure")
+            and is_invalid_share(message)
             and not str(getattr(task, "shareurl_ban", "") or "").strip()
         ):
             if persist_execution and task_id > 0:
@@ -204,6 +213,7 @@ class TaskBodyFinalizeMixin:
 
         if (
             repair_banned_after
+            and not linkless and "selected_fids" not in (task_data.get("extra") or {})
             and persist_execution
             and task_id > 0
             and str(getattr(task, "task_type", "") or "") == "drama"
@@ -221,9 +231,11 @@ class TaskBodyFinalizeMixin:
                     se = ""
                     if item.get("season") is not None and item.get("episode") is not None:
                         se = f" S{int(item['season']):02d}E{int(item['episode']):02d}"
+                    from app.services.drama_share_expiry import redact_share_url_for_log
+
                     log.line(
                         "OK: 已自动修复换链"
-                        f"{se} new={str(item.get('new_shareurl') or '').strip()}"
+                        f"{se} new={redact_share_url_for_log(item.get('new_shareurl'))}"
                     )
                 elif int((repair_result or {}).get("checked") or 0) > 0:
                     log.line("跳过: 未找到可用的替换链接")
@@ -248,7 +260,7 @@ class TaskBodyFinalizeMixin:
             message=f"阶段={stage}：{message}",
             tree_summary=None,
             stage=stage,
-            run_log=log.render(),
+            run_log=ephemeral.safe_log(log.render()) if linkless else log.render(),
             adapter_snapshot={
                 'name': getattr(adapter, 'nickname', ''),
                 'drive_type': getattr(adapter, 'DRIVE_TYPE', ''),

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, onMounted, reactive, ref } from 'vue'
+import { computed, defineAsyncComponent, inject, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { copyToClipboard } from '@/lib/clipboard'
 import {
   Activity,
@@ -46,7 +46,9 @@ import { TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import EdgeNodeDialog, { type EdgeDialogMode } from './EdgeNodeDialog.vue'
 import { DL302_CTX_KEY } from './useDl302State'
+import type { EdgeFleetDashboard, EdgeFleetNode } from '@/api/dl302Edge'
 
+const EdgeFleetDashboardCards = defineAsyncComponent(() => import('./EdgeFleetDashboardCards.vue'))
 const dl302Ctx = inject(DL302_CTX_KEY, null)
 const auth = useAuthStore()
 const canWrite = computed(() =>
@@ -240,14 +242,70 @@ function onlineBadgeClass(status: EdgeOnlineStatus): string {
   }
 }
 
+const dashboard = ref<EdgeFleetDashboard | null>(null)
+const fleetUnavailable = ref(false)
+let reqSeq = 0
+let inFlight = false
+let controller: AbortController | undefined
+let fleetTimer: ReturnType<typeof setInterval> | undefined
+const lifetime = new AbortController()
+
+async function loadFleet(restart = false) {
+  if (lifetime.signal.aborted || (inFlight && !restart)) return
+  controller?.abort()
+  controller = new AbortController()
+  const { signal } = controller
+  const seq = ++reqSeq
+  inFlight = true
+  try {
+    const { fetchEdgeFleetDashboard } = await import('@/api/dl302Edge')
+    if (signal.aborted) return
+    const snapshot = await fetchEdgeFleetDashboard(signal)
+    if (seq !== reqSeq || signal.aborted) return
+    dashboard.value = snapshot
+    fleetUnavailable.value = false
+    const live = new Map(snapshot.nodes.map(n => [n.node_id, n]))
+    for (const node of nodes.value) {
+      const current = live.get(node.node_id)
+      if (!current) continue
+      node.online_status = current.online_status
+      node.heartbeat_meta = { ...node.heartbeat_meta, ...current.live_metrics }
+    }
+  } catch {
+    if (seq === reqSeq && !signal.aborted) fleetUnavailable.value = true
+  } finally {
+    if (seq === reqSeq) inFlight = false
+  }
+}
+
+async function redirectOnly(node: EdgeFleetNode) {
+  if (!canWrite.value || togglingIds[node.node_id] || node.scope !== 'stream_headers') return
+  togglingIds[node.node_id] = true
+  try {
+    const updated = await updateEdgeNode(node.node_id, { scope: 'redirect_only' })
+    if (lifetime.signal.aborted) return
+    const idx = nodes.value.findIndex(n => n.node_id === node.node_id)
+    if (idx >= 0) nodes.value[idx] = updated
+    node.scope = updated.scope
+    toast.success(`「${node.name}」已切换为仅直连`)
+    void loadFleet(true)
+  } catch (err) {
+    toast.error(extractErrorMessage(err, '切换直连模式失败'))
+  } finally {
+    togglingIds[node.node_id] = false
+  }
+}
+
 async function loadNodes() {
+  if (lifetime.signal.aborted) return
+  void loadFleet(true)
   loading.value = true
   try {
-    nodes.value = await fetchEdgeNodes()
+    nodes.value = await fetchEdgeNodes({ signal: lifetime.signal })
     const validIds = new Set(nodes.value.map((n) => n.node_id))
     selectedIds.value = selectedIds.value.filter((id) => validIds.has(id))
   } catch (err) {
-    toast.error(extractErrorMessage(err, '加载边缘网关节点失败'))
+    if (!lifetime.signal.aborted) toast.error(extractErrorMessage(err, '加载边缘网关节点失败'))
   } finally {
     loading.value = false
   }
@@ -267,6 +325,7 @@ async function handleToggleEnabled(node: EdgeGatewayNode, nextEnabled: boolean) 
     const idx = nodes.value.findIndex((item) => item.node_id === node.node_id)
     if (idx >= 0) {
       nodes.value[idx] = updated
+      void loadFleet(true)
     } else {
       await loadNodes()
     }
@@ -359,14 +418,22 @@ async function copyNodeId(nodeId: string) {
 
 onMounted(() => {
   void loadNodes()
+  fleetTimer = setInterval(() => void loadFleet(), 15000)
+})
+
+onBeforeUnmount(() => {
+  clearInterval(fleetTimer)
+  reqSeq++
+  controller?.abort()
+  lifetime.abort()
 })
 </script>
 
 <template>
-  <div class="space-y-5">
+  <div class="min-w-0 space-y-5">
     <!-- 1. 协议概览与一键配对入口 -->
     <SettingCard
-      title="外部边缘网关（External Edge Protocol v1.1）"
+      title="外部边缘网关（External Edge Protocol v1.2）"
       description="完全中立、文档公开的 HTTP / HMAC-SHA256 / 心跳遥测 / Webhook 开放接入协议：第三方 Go / Rust / Nginx 边缘网关可按协议配对接入直链解析、实时状态上报与缓存失效推送。"
       :icon="Network"
     >
@@ -411,7 +478,13 @@ onMounted(() => {
             一键全节点清缓存
           </Button>
         </div>
-        <div class="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+        <p v-if="fleetUnavailable" role="status" class="text-xs text-amber-700 dark:text-[#E5B869]">
+          看板更新失败，{{ dashboard ? '当前显示上次数据，' : '' }}稍后自动重试。
+        </p>
+        <EdgeFleetDashboardCards
+          v-if="dashboard" :dashboard="dashboard" :can-write="canWrite" :pending="togglingIds" @redirect="redirectOnly"
+        />
+        <div v-else class="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
           <div class="rounded-xl border border-[hsl(var(--border)/0.85)] bg-[hsl(var(--muted)/0.3)] px-3 py-2.5">
             <div class="text-[11px] text-[hsl(var(--muted-foreground))]">已注册节点</div>
             <div class="mt-0.5 flex items-baseline gap-1.5">
@@ -715,7 +788,7 @@ onMounted(() => {
                       {{ node.allowed_drives }}
                     </span>
                     <span v-if="(node.max_resolve_qps || 0) > 0" class="pill pill--muted font-mono">
-                      {{ node.max_resolve_qps }} QPS
+                      每秒 {{ node.max_resolve_qps }} 次
                     </span>
                   </div>
                 </td>
@@ -828,7 +901,7 @@ onMounted(() => {
                     网盘: {{ node.allowed_drives }}
                   </span>
                   <span v-if="(node.max_resolve_qps || 0) > 0" class="pill pill--muted font-mono">
-                    限流: {{ node.max_resolve_qps }} QPS
+                    每秒最多 {{ node.max_resolve_qps }} 次
                   </span>
                   <span v-if="hasSecretIssue(node)" class="pill pill--danger">
                     <AlertTriangle class="h-3 w-3" />
@@ -989,7 +1062,7 @@ onMounted(() => {
 
     <!-- 3. 可折叠接入协议速查（无 Tab 套 Tab） -->
     <SettingCard
-      title="协议签名与接入速查（External Edge Protocol v1.1）"
+      title="协议签名与接入速查（External Edge Protocol v1.2）"
       description="供第三方 Go / Rust / Nginx 网关开发者对照 HMAC-SHA256 签名格式、定时心跳上报、Webhook ping 探活与 Failover 约定；完整规范见 docs/EXTERNAL_EDGE_PROTOCOL_V1.md。"
       :icon="BookOpen"
     >
@@ -1024,16 +1097,16 @@ onMounted(() => {
 
         <div class="grid gap-3 md:grid-cols-2">
           <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] p-3 space-y-1">
-            <div class="font-semibold text-[hsl(var(--foreground))]">v1.1 定时心跳与 Webhook 探活</div>
+            <div class="font-semibold text-[hsl(var(--foreground))]">v1.2 定时心跳与 Webhook 探活</div>
             <p class="text-[11px]">
-              边缘节点每 30–60 秒调用 <code class="font-mono">POST /api/dl2/edge/heartbeat</code> 上报版本、活跃会话、带宽与 L1/L2 命中率（超过 180 秒静默标为离线，向下兼容 <code class="font-mono">drive="__ping__"</code>）；管理台「测 Webhook」发送 <code class="font-mono">event="ping"</code> 且 <code class="font-mono">clear_all=false</code>，不误清线上缓存。
+              边缘节点每 30–60 秒调用 <code class="font-mono">POST /api/dl2/edge/heartbeat</code> 上报策略版本、活跃会话、带宽、解析延迟与 L1/L2 命中率（超过 180 秒静默标为离线，向下兼容 <code class="font-mono">drive="__ping__"</code>）；管理台「测 Webhook」发送 <code class="font-mono">event="ping"</code> 且 <code class="font-mono">clear_all=false</code>，不误清线上缓存。
             </p>
           </div>
 
           <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] p-3 space-y-1">
-            <div class="font-semibold text-[hsl(var(--foreground))]">Failover 重试与多盘调度</div>
+            <div class="font-semibold text-[hsl(var(--foreground))]">链接失效时切换账号或网盘</div>
             <p class="text-[11px]">
-              当边缘网关拉取主站返回的直链遭遇上游 <code class="font-mono">403/410/429/5xx</code> 且响应 <code class="font-mono">failover_available=true</code> 时，可携带 <code class="font-mono">"nocache": true</code> 与 <code class="font-mono">"exclude_account_ids": [account_id]</code> 再次调用 <code class="font-mono">POST /api/dl2/edge/resolve</code>，自动切换同网盘备用账号或 CAS 备源。
+              播放链接失效、网盘限制访问或服务异常时，如果有其他可用来源，节点可跳过原账号和旧链接，重新获取同一网盘其他账号或其他网盘的播放链接。
             </p>
           </div>
         </div>

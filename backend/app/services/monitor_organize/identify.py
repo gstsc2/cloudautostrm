@@ -14,17 +14,21 @@ TMDB 阶做「精确 → original_title → 中/英片段」的降级搜索；AI
 
 from __future__ import annotations
 
+from app.services import pro_engine_bridge as _pro
+
 from dataclasses import dataclass, field
 from datetime import date as _date
 from difflib import SequenceMatcher
+from functools import partial
 import logging
 import os
 import re
 import threading
+import time
 from typing import Any, Callable
 
 from sqlalchemy.orm import Session
-
+from app.services.monitor_organize.identify_pyramid import PyramidContext
 from app.services.media_discovery import tmdb_search
 from app.services.media_parser import (
     STOP_ROOT_DIRS,
@@ -55,6 +59,7 @@ logger = logging.getLogger(__name__)
 
 _RE_SEASON_EPISODE = re.compile(r"[Ss](\d{1,2})[\s._\-]*[Ee](\d{1,6})")
 _RE_YEAR = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
+_RE_AIR_DATE = re.compile(r"(?<!\d)(?:199\d|20\d{2})\d{4}(?!\d)")
 _LIBRARY_DIR_NAMES = STOP_ROOT_DIRS
 
 _TECH_TOKENS = frozenset(
@@ -119,6 +124,12 @@ class ParseResult:
     episode_group_id: str | None = None
 
     @property
+    def explicit_season(self) -> int | None:
+        if self.has_explicit_season and not self.season_from_dir and (self.season or 0) >= 2:
+            return self.season
+        return None
+
+    @property
     def type_label(self) -> str:
         if self.media_type == "tv":
             return "episode"
@@ -164,9 +175,12 @@ class IdentifyResult:
     parse: ParseResult | None = None
     cache_hit: bool = False
     cache_source: str | None = None
-    tmdb_score: float = 1.0
+    tmdb_score: float = 0.0
     ai_verified_tmdb_score: float = 0.0
     learned_alias_hit: bool = False
+    verified_detail: bool = False
+    evidence_source: str = ""
+    season_years: tuple[tuple[int, int], ...] = ()
     episode_group_id: str | None = None
 
     @property
@@ -189,7 +203,7 @@ class IdentifyResult:
             "version_tag": self.version_tag, "content_variant": self.content_variant, "part": self.part,
             "period_no": self.period_no, "date_period": self.date_period, "has_explicit_episode": self.has_explicit_episode,
             "episode_group_id": self.episode_group_id, "reason": self.reason, "candidates": self.candidates,
-            "learned_alias_hit": bool(self.learned_alias_hit),
+            "learned_alias_hit": bool(self.learned_alias_hit), "tmdb_score": self.tmdb_score,
             "cache": {"hit": bool(self.cache_hit), "source": self.cache_source},
         }
 
@@ -227,14 +241,32 @@ def parse_media_name(
     fallback_title: str = "",
     directory_title: str = "",
 ) -> ParseResult:
-    """规则阶：全量委托 `app.services.media_parser.parse_media_path` 转为向后兼容 ParseResult。"""
+    """将通用解析结果转为整理用的季集、播出日期和版本信息。"""
+    raw = os.path.basename(str(file_name or "").replace("\\", "/"))
+    token = _RE_AIR_DATE.search(raw)
+    air_date = None
+    leading_title = ""
+    if token:
+        try:
+            air_date = _date.fromisoformat(token[0])
+        except ValueError:
+            logger.debug("忽略无效播出日期 %s", token[0])
+        # 片首独立的节目名与《大侦探》的衍生版标签同名。只解析其后的日期和版本词。
+        prefix = raw[:token.start()].rstrip().removesuffix("第").strip(" ._-")
+        if prefix == "名侦探俱乐部":
+            leading_title = prefix
+            file_name = raw.strip(" ._-")[len(prefix):].lstrip(" ._-")
+            parent_dir = directory_title = fallback_title = ""
+        if air_date and air_date.year < 2000:
+            # 通用解析器只识别 20xx 年的紧凑日期，避免将 199x 日期拼入标题。
+            file_name = file_name.replace(token[0], " ", 1)
     ir = parse_media_path(
         file_name,
         parent_dir=parent_dir,
         fallback_title=fallback_title,
         directory_title=directory_title,
     )
-    return ParseResult(
+    parsed = ParseResult(
         cleaned_name=ir.cleaned_name or ir.clean_title, title=ir.clean_title, alt_title=ir.alt_title,
         media_type=ir.media_type_hint, year=ir.year, season=ir.season, episode=ir.ep_start,
         episode_range=ir.episode_range, screen_size=ir.quality_tier or None, is_pack=ir.is_pack,
@@ -245,6 +277,23 @@ def parse_media_name(
         has_explicit_episode=ir.has_explicit_episode, has_explicit_season=ir.has_explicit_season,
         season_from_dir=ir.season_from_dir, content_variant=ir.content_variant, episode_group_id=ir.episode_group_id,
     )
+    if leading_title:
+        parsed.title = parsed.cleaned_name = leading_title
+        parsed.title_from = "name"
+    if token and not parsed.is_extra and (ir.variety_date == int(token[0]) or (air_date and air_date.year < 2000)):
+        value = int(token[0])
+        parsed.date_period = value if air_date else None
+        if air_date:
+            parsed.media_type, parsed.is_variety = "tv", True
+        # 保留显式「第N期」的旧期号语义；独立播出日期不能充当集号或期号。
+        if not air_date or not re.search(r"第\s*" + token[0] + r"\s*期", raw):
+            if parsed.period_no == value:
+                parsed.period_no = None
+            if parsed.episode == value:
+                parsed.episode, parsed.has_explicit_episode = None, False
+            if parsed.episode is None:
+                parsed.reason = "播出日期，缺少明确集号" if air_date else "无效播出日期"
+    return parsed
 
 
 def _extract_candidate_titles(candidate: dict[str, Any]) -> list[str]:
@@ -295,7 +344,10 @@ def _strip_arc_for_compare(title: str) -> str:
     return ""
 
 
-def _score_candidate(candidate: dict[str, Any], *, title: str, alt_title: str, year: int | None, media_type: str | None) -> float:
+def _score_candidate(
+    candidate: dict[str, Any], *, title: str, alt_title: str, year: int | None,
+    media_type: str | None, explicit_season: int | None = None,
+) -> float:
     """给 TMDB 候选打分：精确标题为主（支持繁简归一与 TMDB alternative_titles），年份与类型做加权。"""
     titles = _extract_candidate_titles(candidate)
     arc_base = _strip_arc_for_compare(title)
@@ -340,7 +392,7 @@ def _score_candidate(candidate: dict[str, Any], *, title: str, alt_title: str, y
             best += 0.03 if exact_title_hit else -0.10
         else:
             best -= 0.12 if exact_title_hit else 0.20
-    return best
+    return _adjust_season_score(best, candidate, explicit_season)
 
 
 def _candidate_year(candidate: dict[str, Any]) -> int | None:
@@ -375,63 +427,19 @@ def _is_exact_title_match(candidate: dict[str, Any], title: str, alt_title: str)
 
 
 def _expand_bilingual_queries(title: str, alt_title: str) -> list[str]:
-    """R2-29 + v2.39.11: 拆分双语标题并补入繁转简查询词（如 `進擊的巨人` → `进击的巨人`）供二次检索。"""
-    queries: list[str] = []
+    return _pro.call("identify",
+        "_expand_bilingual_queries",
+        list(dict.fromkeys(t for t in (title, alt_title) if t)),
+        title,
+        alt_title)
 
-    def _add(val: str) -> None:
-        v = str(val or "").strip()
-        if not v or _is_residue_title(v) or is_structural_or_library_dir(v):
-            return
-        if v not in queries:
-            queries.append(v)
 
-    for raw in (title, alt_title):
-        text = str(raw or "").strip()
-        if not text:
-            continue
-        _add(text)
-        simp = trad_to_simp(text)
-        if simp and simp != text:
-            _add(simp)
-        # 提取括号内别名与括号外主名
-        for inner in re.findall(r"[\(（]([^()（）]+)[\)）]", text):
-            _add(inner)
-        outer = re.sub(r"[\(（][^()（）]*[\)）]", " ", text).strip()
-        if outer and outer != text:
-            _add(outer)
-        # 若中英混排且未分隔，拆出纯中文与纯英文片段
-        cjk_part = "".join(re.findall(r"[\u4e00-\u9fff0-9\s]+", outer)).strip()
-        latin_part = " ".join(re.findall(r"[A-Za-z][A-Za-z0-9'\-]*", outer)).strip()
-        if cjk_part and latin_part:
-            _add(cjk_part)
-            _add(latin_part)
-        # 冒号副标题降级：如 `侏罗纪世界3：统治霸权` → 补查 `侏罗纪世界3` / `统治霸权`；`暗夜博士：莫比亚斯` → `莫比亚斯`
-        if ":" in outer or "：" in outer:
-            colon_parts = [p.strip() for p in re.split(r"[:：]", outer, maxsplit=1)]
-            if len(colon_parts) == 2:
-                head_p, tail_p = colon_parts
-                if len(head_p) >= 2:
-                    _add(head_p)
-                    head_simp = trad_to_simp(head_p)
-                    if head_simp and head_simp != head_p:
-                        _add(head_simp)
-                if len(tail_p) >= 2:
-                    _add(tail_p)
-                    tail_simp = trad_to_simp(tail_p)
-                    if tail_simp and tail_simp != tail_p:
-                        _add(tail_simp)
-        # M-3: 含独立篇章副标题（如 `鬼灭之刃 游郭篇` / `死神 千年血战篇-相克谭`）时补入去篇章主剧名检索词
-        from app.services.media_parser._tech_tags import extract_arc_key
-
-        arc_hit = extract_arc_key(outer)
-        if arc_hit and arc_hit in outer:
-            base_no_arc = re.sub(r"[\s._\-:：]+$", "", outer.replace(arc_hit, " ")).strip()
-            if len(base_no_arc) >= 2 and base_no_arc != outer:
-                _add(base_no_arc)
-                base_simp = trad_to_simp(base_no_arc)
-                if base_simp and base_simp != base_no_arc:
-                    _add(base_simp)
-    return queries
+def check_identify_budget(db):
+    """调用方已停止等待时，隔离会话不再开启下一次外部查询。"""
+    info = getattr(db, "info", None)
+    deadline = info.get("identify_deadline_mono") if isinstance(info, dict) else None
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("budget_exhausted")
 
 
 def _search_candidates(
@@ -448,6 +456,7 @@ def _search_candidates(
     - `"ok"`：已完成 TMDB 检索（candidates 可能为空）
     """
     configured = False
+    had_upstream_error = False
     queries = _expand_bilingual_queries(parse.title, parse.alt_title)
     if not queries:
         return "skipped_invalid", []
@@ -460,15 +469,21 @@ def _search_candidates(
 
     best_pool: dict[str, dict[str, Any]] = {}
 
+    from app.services.media_discovery import tmdb_search_strict_errors
+
     def _run_round(search_queries: list[str], search_types: list[str], year_val: str | None, limit_pool: int = 8) -> bool:
-        nonlocal configured
+        nonlocal configured, had_upstream_error
         for query in search_queries:
             for st in search_types:
+                check_identify_budget(db)
                 try:
-                    ok, results, _page, _total_pages, _total = tmdb_search(
-                        db, q=query, search_type=st, year=year_val
-                    )
+                    with tmdb_search_strict_errors():
+                        ok, results, _page, _total_pages, _total = tmdb_search(
+                            db, q=query, search_type=st, year=year_val
+                        )
                 except Exception as exc:
+                    configured = True
+                    had_upstream_error = True
                     logger.warning("TMDB 搜索失败 q=%s type=%s year=%s: %s", query, st, year_val, exc)
                     continue
                 if not ok:
@@ -486,14 +501,14 @@ def _search_candidates(
         return "unconfigured", []
 
     # R2-29 二次检索：当首轮无结果或最高分不足 0.75 时，放宽年份（±1 / 无年份）并补查 multi 双通道
-    top_score = max(
-        (
-            _score_candidate(item, title=parse.title, alt_title=parse.alt_title, year=parse.year, media_type=parse.media_type)
+    def _top_score() -> float:
+        return max((
+            _score_candidate(item, title=parse.title, alt_title=parse.alt_title, year=parse.year,
+                             media_type=parse.media_type, explicit_season=parse.explicit_season)
             for item in best_pool.values()
-        ),
-        default=0.0,
-    )
-    if not best_pool or top_score < 0.75:
+        ), default=0.0)
+
+    if _top_score() < 0.75:
         fallback_types = list(dict.fromkeys([*primary_types, "multi"]))
         year_candidates: list[str | None] = [None]
         if parse.year:
@@ -501,26 +516,22 @@ def _search_candidates(
         for y_val in year_candidates:
             if not _run_round(queries, fallback_types, y_val, limit_pool=12):
                 break
-            cur_top = max(
-                (
-                    _score_candidate(item, title=parse.title, alt_title=parse.alt_title, year=parse.year, media_type=parse.media_type)
-                    for item in best_pool.values()
-                ),
-                default=0.0,
-            )
-            if cur_top >= 0.85:
+            if _top_score() >= 0.85:
                 break
 
+    if not best_pool and had_upstream_error:
+        return "upstream_error", []
     return ("ok" if configured else "unconfigured"), list(best_pool.values())
 
 
 def _fetch_details_with_status(
-    db: Session, *, media_type: str, tmdb_id: int
+    db: Session, *, media_type: str, tmdb_id: int, read_only: bool = False,
 ) -> tuple[bool, dict[str, Any] | None, bool]:
     """返回 `(configured, details, had_error)`，区分 TMDB 未配置、上游异常/刷新忙与明确 404 不存在。"""
+    check_identify_budget(db)
     try:
         configured, details, _uw, _ew, row = get_tmdb_detail_cached(
-            db, media_type=media_type, tmdb_id=tmdb_id  # type: ignore[arg-type]
+            db, media_type=media_type, tmdb_id=tmdb_id, **({"read_only": True} if read_only else {})
         )
     except Exception as exc:
         logger.warning("TMDB 详情失败 %s:%s -> %s", media_type, tmdb_id, exc)
@@ -536,8 +547,8 @@ def _fetch_details_with_status(
     return True, None, False
 
 
-def _fetch_details(db: Session, *, media_type: str, tmdb_id: int) -> dict[str, Any] | None:
-    _configured, details, _had_error = _fetch_details_with_status(db, media_type=media_type, tmdb_id=tmdb_id)
+def _fetch_details(db: Session, *, media_type: str, tmdb_id: int, read_only: bool = False) -> dict[str, Any] | None:
+    _configured, details, _had_error = _fetch_details_with_status(db, media_type=media_type, tmdb_id=tmdb_id, read_only=read_only)
     return details
 
 
@@ -555,16 +566,41 @@ def _parse_positive_int(raw: Any) -> int | None:
 
 def _fetch_details_with_aliases(db: Session, *, media_type: str, tmdb_id: int) -> dict[str, Any] | None:
     """获取含 alternative_titles / translations 的轻量 TMDB 详情（首次 404/空直接返回，绝不发二次 force_refresh 或放大全季请求）。"""
+    check_identify_budget(db)
     if get_tmdb_detail_cached is _DEFAULT_GET_TMDB_DETAIL_CACHED:
         try:
             return fetch_tmdb_detail_lightweight(db, media_type=media_type, tmdb_id=int(tmdb_id))  # type: ignore[arg-type]
         except Exception as exc:
             logger.debug("TMDB 轻量别名详情获取跳过 %s:%s -> %s", media_type, tmdb_id, exc)
             return None
-    details = _fetch_details(db, media_type=media_type, tmdb_id=tmdb_id)
+    details = _fetch_details(db, media_type=media_type, tmdb_id=tmdb_id, read_only=True)
     if details is None:
         return None
     return details if isinstance(details, dict) else None
+
+
+def _verified_detail(details, tmdb_id):
+    return bool(details and str(details.get("id")) == str(tmdb_id) and (details.get("title") or details.get("name")))
+
+
+def _season_years(details):
+    details = details or {}
+    years = {}
+    for key in ("seasons_full", "seasons"):
+        for row in details.get(key) or ():
+            if isinstance(row, dict) and str(row.get("season_number")).isdecimal():
+                year = str(row.get("air_date") or "")[:4]
+                if len(year) == 4 and year.isdecimal():
+                    years.setdefault(int(row["season_number"]), int(year))
+    return tuple(years.items())
+
+
+def _cached_season_years(payload):
+    pairs = payload.get("season_years")
+    if not isinstance(pairs, (list, tuple)):
+        return _season_years(payload.get("details") or {})
+    return tuple(tuple(pair) for pair in pairs if isinstance(pair, (list, tuple)) and len(pair) == 2
+                 and all(type(v) is int for v in pair))
 
 
 def _details_to_classify(details: dict[str, Any] | None) -> dict[str, Any]:
@@ -574,7 +610,70 @@ def _details_to_classify(details: dict[str, Any] | None) -> dict[str, Any]:
         "genre_ids": [g.get("id") for g in details.get("genres") or [] if isinstance(g, dict)],
         "original_language": details.get("original_language"),
         "origin_country": details.get("origin_country"),
+        "number_of_seasons": _season_count(details),
     }
+
+
+def _season_count(item: dict[str, Any]) -> int | None:
+    if not isinstance(item, dict):
+        return None
+    raw = item.get("number_of_seasons")
+    if str(raw) == "0":
+        return 0
+    count = _parse_positive_int(raw)
+    if count is not None:
+        return count
+    rows = item.get("seasons") or item.get("seasons_full")
+    if not isinstance(rows, list):
+        return None
+    return max((
+        _parse_positive_int(row.get("season_number")) or 0 for row in rows if isinstance(row, dict)
+    ), default=0) or None
+
+
+def _adjust_season_score(score: float, item: dict[str, Any], season: int | None) -> float:
+    if season:
+        count = _season_count(item)
+        if item.get("media_type") == "movie" or (count is not None and count < season):
+            return score - 1.0
+    return score
+
+
+def _rank_by_season(
+    db: Session,
+    scored: list[tuple[float, dict[str, Any]]],
+    prefetched: dict[tuple[str, int], dict[str, Any]],
+    parse: ParseResult,
+) -> list[tuple[float, dict[str, Any]]]:
+    """搜索结果常无季数。只核验靠前的可用候选，复用别名查询，避免逐个拉取全季。"""
+    season = parse.explicit_season
+    if not season:
+        return scored
+    ranked = []
+    probes_left = 3
+    for score, item in scored:
+        count = _season_count(item)
+        tid = _parse_positive_int(item.get("id"))
+        if tid and item.get("media_type", "tv") == "tv" and count is None and score >= 0.55:
+            key = ("tv", tid)
+            if key not in prefetched and probes_left:
+                probes_left -= 1
+                details = _fetch_details_with_aliases(db, media_type="tv", tmdb_id=tid)
+                if details:
+                    prefetched[key] = details
+            details = prefetched.get(key) or {}
+            count = _season_count(details)
+            if count and count >= season and not _is_exact_title_match(item, parse.title, parse.alt_title):
+                # 轻量详情可能包含搜索摘要中没有的正式别名。
+                item = {**details, **item}
+                score = _score_candidate(item, title=parse.title, alt_title=parse.alt_title,
+                                         year=parse.year, media_type=parse.media_type)
+        if count is not None:
+            item = dict(item, number_of_seasons=count)
+            if count >= season:
+                probes_left = 0
+        ranked.append((_adjust_season_score(score, item, season), item))
+    return sorted(ranked, key=lambda pair: pair[0], reverse=True)
 
 
 def _clean_special_subtitle_for_match(file_name: str, show_title: str = "") -> str:
@@ -771,32 +870,16 @@ def _is_hard_year_mismatch_for_cache(
     media_type: str | None,
     result_year: int | None,
     details: dict[str, Any] | None,
+    season_years: tuple[tuple[int, int], ...] = (),
 ) -> bool:
     """GAP-03: 校验文件名硬年份与 TMDB 结果年份是否严重失配（>1 年）；允许剧集多季续作命中对应季首播年。"""
     if parse.year is None or result_year is None:
         return False
     if abs(int(parse.year) - int(result_year)) <= 1:
         return False
-    if str(media_type or "").lower() == "tv" and isinstance(details, dict):
-        seasons = details.get("seasons_full") or details.get("seasons") or []
-        if isinstance(seasons, list):
-            for s_row in seasons:
-                if not isinstance(s_row, dict):
-                    continue
-                if parse.season is not None:
-                    raw_sn = s_row.get("season_number")
-                    if raw_sn is None:
-                        continue
-                    try:
-                        if int(raw_sn) != int(parse.season):
-                            continue
-                    except (TypeError, ValueError) as exc:
-                        logger.debug("identify_cache season_number parse skipped raw=%r err=%s", raw_sn, exc)
-                        continue
-                air_raw = str(s_row.get("air_date") or "").strip()
-                m_y = _RE_YEAR.search(air_raw)
-                if m_y and abs(int(parse.year) - int(m_y.group(1))) <= 1:
-                    return False
+    if str(media_type or "").lower() == "tv":
+        return not any((parse.season is None or sn == parse.season) and abs(int(parse.year) - year) <= 1
+                       for sn, year in season_years or _season_years(details))
     return True
 
 
@@ -807,62 +890,13 @@ def _enrich_low_score_aliases(
     parse: ParseResult,
     media_type_hint: str,
 ) -> tuple[list[tuple[float, dict[str, Any]]], dict[tuple[str, int], dict[str, Any]]]:
-    prefetched_details: dict[tuple[str, int], dict[str, Any]] = {}
-    if not scored or scored[0][0] >= 0.75:
-        return scored, prefetched_details
-    alias_targets: list[int] = []
-    if parse.year is not None:
-        for idx_s, (_sc, cand_item) in enumerate(scored):
-            cy = _candidate_year(cand_item)
-            if cy is not None and abs(cy - parse.year) <= 1:
-                alias_targets.append(idx_s)
-                if len(alias_targets) >= 2:
-                    break
-    if not alias_targets and len(scored) <= 3:
-        alias_targets = list(range(min(2, len(scored))))
-    if not alias_targets:
-        return scored, prefetched_details
-
-    updated_scored = list(scored)
-    any_enriched = False
-    for idx_s in alias_targets:
-        _sc, cand_item = updated_scored[idx_s]
-        cid_raw = cand_item.get("id")
-        cmt = str(
-            cand_item.get("media_type")
-            or parse.media_type
-            or (media_type_hint if media_type_hint in ("movie", "tv") else "")
-        )
-        if not cid_raw or cmt not in ("movie", "tv"):
-            continue
-        try:
-            cid_int = int(cid_raw)
-        except (TypeError, ValueError) as exc:
-            logger.debug("TMDB 别名核验跳过非法候选 ID cid=%r err=%s", cid_raw, exc)
-            continue
-        det = _fetch_details_with_aliases(db, media_type=cmt, tmdb_id=cid_int)
-        if not isinstance(det, dict):
-            continue
-        prefetched_details[(cmt, cid_int)] = det
-        enriched = dict(cand_item)
-        if det.get("alternative_titles") is not None:
-            enriched["alternative_titles"] = det.get("alternative_titles")
-        if det.get("translations") is not None:
-            enriched["translations"] = det.get("translations")
-        new_sc = _score_candidate(
-            enriched,
-            title=parse.title,
-            alt_title=parse.alt_title,
-            year=parse.year,
-            media_type=parse.media_type,
-        )
-        if new_sc > _sc:
-            updated_scored[idx_s] = (new_sc, enriched)
-            any_enriched = True
-    if any_enriched:
-        updated_scored.sort(key=lambda pair: pair[0], reverse=True)
-        return updated_scored, prefetched_details
-    return scored, prefetched_details
+    return _pro.call("identify",
+        "_enrich_low_score_aliases",
+        (scored, {}),
+        db,
+        scored,
+        parse=parse,
+        media_type_hint=media_type_hint)
 
 
 def _execute_tmdb_lookup_core(
@@ -877,12 +911,20 @@ def _execute_tmdb_lookup_core(
     base_confidence: float,
     caller_needs_confirm: bool,
     dir_episode_count: int | None = None,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     status, candidates = _search_candidates(db, parse=parse, media_type_hint=media_type_hint)
     if status == "skipped_invalid":
         raw_hint = (parse.title or parse.alt_title or "").strip()
         msg = f"标题无效（残留 `{raw_hint}`），已跳过 TMDB 检索" if raw_hint else "标题无效，已跳过 TMDB 检索"
         return {"matched": False, "needs_confirm": True, "candidates": None, "reason_note": msg}
+    if status == "upstream_error":
+        return {
+            "matched": False,
+            "needs_confirm": True,
+            "candidates": None,
+            "reason_note": "TMDB 服务暂时不可用，已暂停自动匹配，请稍后重试或人工确认",
+        }
     if status == "unconfigured" or not candidates:
         msg = "TMDB 未配置" if status == "unconfigured" else "TMDB 无候选"
         return {"matched": False, "needs_confirm": False, "candidates": None, "reason_note": msg}
@@ -893,30 +935,45 @@ def _execute_tmdb_lookup_core(
     ]
     scored.sort(key=lambda pair: pair[0], reverse=True)
     scored, prefetched_details = _enrich_low_score_aliases(db, scored, parse=parse, media_type_hint=media_type_hint)
+    scored = _rank_by_season(db, scored, prefetched_details, parse)
+    season = parse.explicit_season
+    raw_scored = list(scored)
+    raw_top1 = float(raw_scored[0][0])
+    raw_top2 = float(raw_scored[1][0]) if len(raw_scored) >= 2 else 0.0
+    raw_gap = raw_top1 - raw_top2
     from app.services.monitor_organize.dir_consensus import apply_episode_structure_tiebreak
-    scored = apply_episode_structure_tiebreak(scored, dir_episode_count=dir_episode_count)
+    if _pro.enabled("identify"):
+        scored = apply_episode_structure_tiebreak(scored, dir_episode_count=dir_episode_count)
     brief_candidates = [_to_candidate_brief(item) for _score, item in scored[:8]]
     best_score, best = scored[0]
     best_year = _candidate_year(best)
     exact_hit = _is_exact_title_match(best, parse.title, parse.alt_title)
 
+    if season and (count := _season_count(best)) is not None and count < season:
+        return {
+            "matched": False, "needs_confirm": True, "candidates": brief_candidates,
+            "reason_note": f"TMDB 候选仅有 {count} 季，与文件名 S{season:02d} 冲突，需人工确认",
+        }
     if best_score < 0.55:
         return {"matched": False, "needs_confirm": True, "candidates": brief_candidates, "reason_note": f"TMDB 候选置信度不足({best_score:.2f})"}
     if best_score < 0.75:
         year_exact = parse.year is not None and best_year is not None and parse.year == best_year
-        if not year_exact:
+        if not (year_exact and exact_hit):
             return {
                 "matched": False,
                 "needs_confirm": True,
                 "candidates": brief_candidates,
-                "reason_note": f"TMDB 候选分值偏低({best_score:.2f})且年份未精确匹配，需人工确认",
+                "reason_note": f"TMDB 候选分值偏低({best_score:.2f})且非精确片名匹配，需人工确认",
             }
 
     no_year_ambiguous = False
     if parse.year is None:
         if not exact_hit:
             no_year_ambiguous = True
-        elif len(scored) >= 2 and scored[1][0] >= 0.75 and (best_score - scored[1][0]) < 0.15:
+        elif (
+            (len(raw_scored) >= 2 and raw_scored[1][0] >= 0.75 and raw_gap < 0.15)
+            or (len(scored) >= 2 and scored[1][0] >= 0.75 and (best_score - scored[1][0]) < 0.15)
+        ):
             no_year_ambiguous = True
     if no_year_ambiguous and not exact_hit:
         return {
@@ -932,7 +989,7 @@ def _execute_tmdb_lookup_core(
         return {"matched": False, "needs_confirm": False, "candidates": brief_candidates, "reason_note": ""}
 
     details = prefetched_details.get((media_type, int(tmdb_id))) or _fetch_details(
-        db, media_type=media_type, tmdb_id=int(tmdb_id)
+        db, media_type=media_type, tmdb_id=int(tmdb_id), **({"read_only": True} if read_only else {})
     )
     title = None
     year = best_year
@@ -947,26 +1004,38 @@ def _execute_tmdb_lookup_core(
     eff_year = year or fallback_year
     eff_conf = max(base_confidence, min(0.98, 0.6 + best_score * 0.35))
     eff_details = _details_to_classify(details)
-    eff_needs_confirm = True if no_year_ambiguous else (False if parse.media_type is None else caller_needs_confirm)
+    if season and eff_details.get("number_of_seasons") is None:
+        eff_details["number_of_seasons"] = _season_count(best)
+    # F-05: 绝不因 parse.media_type is None（如合集包 is_pack=True）强行清零 caller_needs_confirm
+    eff_needs_confirm = bool(no_year_ambiguous or caller_needs_confirm)
     reason_note = (
         f"无年份存在多个 TMDB 候选，默认匹配 {best.get('title') or best.get('name')} ({tmdb_id})，需人工确认"
         if no_year_ambiguous
         else f"TMDB 命中 {best.get('title') or best.get('name')} ({tmdb_id}) 分数{best_score:.2f}"
     )
 
-    # F-046 + GAP-03: 仅在 stage=='tmdb'、无需确认、非无年份歧义且无硬年份严重失配时才写入 90 天持久缓存
+    # F-046 + GAP-03 + F-05: 90 天长缓存硬门禁（精确片名或 >=0.78、原始 Top1-Top2 分差 >=0.12、无需确认且无年份严重失配）
     hard_year_mismatch = _is_hard_year_mismatch_for_cache(
         parse,
         media_type=media_type,
         result_year=eff_year,
         details=details,
     )
+    if hard_year_mismatch:
+        return dict(matched=False, needs_confirm=True, candidates=brief_candidates,
+                    reason_note="文件年份与作品年份不符，需人工确认")
+    cache_score_ok = bool(exact_hit or best_score >= 0.78)
+    second_exact = bool(len(raw_scored) >= 2 and _is_exact_title_match(raw_scored[1][1], parse.title, parse.alt_title))
+    cache_gap_ok = bool(len(raw_scored) < 2 or raw_gap >= 0.12 or (exact_hit and not second_exact))
     if (
         cache_key
         and tmdb_id
         and not eff_needs_confirm
+        and not caller_needs_confirm
         and not no_year_ambiguous
-        and not hard_year_mismatch
+        and (not season or (eff_details.get("number_of_seasons") or 0) >= season)
+        and cache_score_ok
+        and cache_gap_ok
     ):
         identify_cache.save_identify_cache(
             db,
@@ -979,7 +1048,8 @@ def _execute_tmdb_lookup_core(
             stage="tmdb",
             confidence=eff_conf,
             payload={
-                "details": eff_details,
+                "details": eff_details, "tmdb_score": float(best_score),
+                "verified_detail": _verified_detail(details, tmdb_id), "season_years": list(_season_years(details)),
                 "candidates": brief_candidates,
                 "no_year_ambiguous": no_year_ambiguous,
             },
@@ -989,6 +1059,7 @@ def _execute_tmdb_lookup_core(
         "matched": True, "media_type": media_type, "tmdb_id": tmdb_id, "title": eff_title,
         "year": eff_year, "confidence": eff_conf, "tmdb_score": float(best_score),
         "details": eff_details, "candidates": brief_candidates,
+        "verified_detail": _verified_detail(details, tmdb_id), "season_years": _season_years(details),
         "no_year_ambiguous": no_year_ambiguous, "reason_note": reason_note,
     }
 
@@ -1000,6 +1071,7 @@ def _apply_tmdb_stage(
     *,
     media_type_hint: str,
     dir_episode_count: int | None = None,
+    write_cache: bool = True,
 ) -> None:
     cache_title = (parse.title or result.title or "").strip()
     cache_media_type = (
@@ -1010,7 +1082,7 @@ def _apply_tmdb_stage(
     cache_year = parse.year if parse.year is not None else result.year
     cache_season = result.season if cache_media_type == "tv" else None
     cache_key = ""
-    if cache_title and not _is_residue_title(cache_title) and not is_structural_or_library_dir(cache_title):
+    if write_cache and cache_title and not _is_residue_title(cache_title) and not is_structural_or_library_dir(cache_title):
         cache_key = identify_cache.build_identify_cache_key(
             title=cache_title,
             media_type=cache_media_type,
@@ -1018,6 +1090,17 @@ def _apply_tmdb_stage(
             season=cache_season,
         )
         cached = identify_cache.lookup_identify_cache(db, cache_key=cache_key)
+        # 旧缓存可能只有同名匹配，没有校验过季数。
+        if cached is not None and parse.explicit_season and (
+            _season_count(cached.payload.get("details") or {}) or 0
+        ) < parse.explicit_season:
+            cached = None
+        cached_years = _cached_season_years(cached.payload) if cached is not None else ()
+        if cached is not None and _is_hard_year_mismatch_for_cache(
+            parse, media_type=cached.media_type, result_year=cached.year, details=cached.payload.get("details") or {},
+            season_years=cached_years,
+        ):
+            cached = None
         if cached is not None:
             payload = cached.payload
             no_year_ambiguous = bool(payload.get("no_year_ambiguous"))
@@ -1031,6 +1114,9 @@ def _apply_tmdb_stage(
             result.confidence = max(result.confidence, float(cached.confidence or 0.0))
             result.cache_hit = True
             result.cache_source = cached.source
+            result.tmdb_score = float(payload.get("tmdb_score") or 0)
+            result.verified_detail = payload.get("verified_detail") is True
+            result.season_years = cached_years
             if isinstance(cached_details, dict):
                 result.details = cached_details
             if isinstance(cached_candidates, list):
@@ -1064,6 +1150,7 @@ def _apply_tmdb_stage(
             base_confidence=result.confidence,
             caller_needs_confirm=bool(result.needs_confirm),
             dir_episode_count=dir_episode_count,
+            read_only=not write_cache,
         ),
     )
 
@@ -1083,8 +1170,10 @@ def _apply_tmdb_stage(
     result.year = outcome.get("year") or result.year
     result.stage = "tmdb"
     result.confidence = max(result.confidence, float(outcome.get("confidence") or 0.0))
-    result.tmdb_score = float(outcome.get("tmdb_score", 1.0) or 0.0)
+    result.tmdb_score = float(outcome.get("tmdb_score") or 0.0)
     result.details = outcome.get("details") or {}
+    result.verified_detail = bool(outcome.get("verified_detail"))
+    result.season_years = outcome.get("season_years") or ()
     if outcome.get("no_year_ambiguous"):
         result.needs_confirm = True
     elif parse.media_type is None:
@@ -1101,6 +1190,7 @@ def _apply_locked_tmdb_id(
     media_type_hint: str | None = None,
     forced_season: int | None = None,
     reason_label: str = "",
+    read_only: bool = False,
 ) -> bool:
     """防线 1 / 2：命中显式 `{tmdb-ID}` 或自定义识别词直绑时，直接拉取 TMDB 详情强锁定，跳过模糊搜索与 AI。"""
     if tmdb_id <= 0:
@@ -1117,11 +1207,13 @@ def _apply_locked_tmdb_id(
     had_error = False
     if db is not None:
         for mt in order:
-            configured, fetched, err = _fetch_details_with_status(db, media_type=mt, tmdb_id=int(tmdb_id))
+            configured, fetched, err = _fetch_details_with_status(db, media_type=mt, tmdb_id=int(tmdb_id), read_only=read_only)
             if configured:
                 any_configured = True
             if err:
                 had_error = True
+                # 同号电影和剧集彼此独立。仅明确不存在时才尝试另一类型。
+                break
             if isinstance(fetched, dict) and fetched:
                 details = fetched
                 chosen_mt = mt
@@ -1143,6 +1235,8 @@ def _apply_locked_tmdb_id(
         if len(date_str) >= 4 and date_str[:4].isdigit():
             result.year = int(date_str[:4])
         result.details = _details_to_classify(details)
+        result.verified_detail = _verified_detail(details, tmdb_id)
+        result.season_years = _season_years(details)
     if chosen_mt == "tv" and forced_season is not None:
         result.season = int(forced_season)
     elif chosen_mt == "tv" and result.season is None and result.episode is not None:
@@ -1159,13 +1253,7 @@ def prepare_ai_stage_inputs(
     *,
     parent_dir: str,
 ) -> tuple[str, str, list[dict[str, Any]]]:
-    """纯内存构造 AI 兜底请求上下文（零 DB 依赖），返回 `(homophone_hint, ai_parent, ai_candidates)`。"""
-    homophone_hint = extract_homophone_dir_hint(parent_dir, skip_names=_LIBRARY_DIR_NAMES)
-    ai_parent = f"{parent_dir}（去符号合并为完整谐音词：{homophone_hint}）" if homophone_hint else parent_dir
-    # 防噪声误导：当目录触发谐音合并提示且 TMDB 阶未命中时，不喂入无关低分候选（如「油期」误搜出「同期酱」），
-    # 让 AI 专心按完整中文读音反推真实片名，再由程序拿反推正名去 TMDB 二次精确核验
-    ai_candidates = [] if (homophone_hint and result.stage != "tmdb") else result.candidates
-    return homophone_hint, ai_parent, ai_candidates
+    return _pro.call("identify", "prepare_ai_stage_inputs", ("", parent_dir, []), result, parent_dir=parent_dir)
 
 
 def apply_ai_result_with_tmdb(
@@ -1177,160 +1265,15 @@ def apply_ai_result_with_tmdb(
     homophone_hint: str = "",
     input_candidates: list[dict[str, Any]] | None = None,
 ) -> None:
-    """将 AI 返回结果与 TMDB 二次检索/别名核验合并写入 `IdentifyResult`（供 `_apply_ai_stage` 与 `ai_assist` 共享）。"""
-    if not ai_result:
-        result.reason = (result.reason + "；" if result.reason else "") + "AI 未给出可信结果"
-        return
-
-    media_type = ai_result.get("media_type") or result.media_type
-    raw_ai_tid = _parse_positive_int(ai_result.get("tmdb_id"))
-    ai_title = str(ai_result.get("title") or "").strip()
-    ai_year = _parse_positive_int(ai_result.get("year"))
-    details: dict[str, Any] | None = None
-
-    # 防 AI 幻觉护栏：AI 直接输出的 tmdb_id 必须命中输入候选白名单，否则一律丢弃并强制走片名 TMDB 二次核验
-    cand_pool = input_candidates if input_candidates is not None else result.candidates
-    allowed_cand_ids: set[int] = set()
-    for c in cand_pool or ():
-        if not isinstance(c, dict):
-            continue
-        cid_ok = _parse_positive_int(c.get("id") if c.get("id") is not None else c.get("tmdb_id"))
-        if cid_ok is not None:
-            allowed_cand_ids.add(cid_ok)
-
-    tmdb_id: int | None = None
-    ai_verified_score = 0.0
-    cand_by_id: dict[int, dict[str, Any]] = {}
-    for c in cand_pool or ():
-        if isinstance(c, dict):
-            cid_ok2 = _parse_positive_int(c.get("id") if c.get("id") is not None else c.get("tmdb_id"))
-            if cid_ok2 is not None:
-                cand_by_id[cid_ok2] = c
-    if raw_ai_tid is not None:
-        if raw_ai_tid in allowed_cand_ids:
-            tmdb_id = raw_ai_tid
-            if raw_ai_tid in cand_by_id:
-                ai_verified_score = _score_candidate(cand_by_id[raw_ai_tid], title=ai_title or (result.title or ""), alt_title="", year=ai_year or result.year, media_type=media_type)
-        else:
-            logger.info("AI 直出 tmdb_id=%s 不在候选白名单内（size=%d），回落片名 TMDB 二次核验", raw_ai_tid, len(allowed_cand_ids))
-
-    # Item 5.2 + Item 7.3 + v2.58.2 防 AI 幻觉护栏：AI 反推出片名或双语检索词但未给合法候选 tmdb_id 时，
-    # 由程序拿 title + search_queries 去 TMDB 二次交叉核验（含异语别名核验），严禁 AI 凭空编造 tmdb_id
-    ai_queries: list[str] = []
-    for q_cand in [ai_title, *(ai_result.get("search_queries") or [])]:
-        q_clean = str(q_cand or "").strip()
-        if q_clean and q_clean not in ai_queries:
-            ai_queries.append(q_clean)
-
-    if not tmdb_id and ai_queries and db is not None:
-        try:
-            search_mt = media_type if media_type in ("movie", "tv") else "multi"
-            all_ai_cands: list[dict[str, Any]] = []
-            seen_ai_keys: set[tuple[str, str]] = set()
-            for q_text in ai_queries[:3]:
-                for q_year in ([str(ai_year), None] if ai_year else [None]):
-                    ok_s, cands, _, _, _ = tmdb_search(db, q=q_text, search_type=search_mt, year=q_year)
-                    if ok_s and cands:
-                        for c in cands:
-                            if not isinstance(c, dict):
-                                continue
-                            ck = (str(c.get("media_type") or search_mt), str(c.get("id") or ""))
-                            if ck not in seen_ai_keys:
-                                seen_ai_keys.add(ck)
-                                all_ai_cands.append(c)
-                        break
-            if all_ai_cands:
-                alt_ai_title = ai_queries[1] if len(ai_queries) >= 2 else ""
-                scored_ai = [
-                    (_score_candidate(c, title=ai_queries[0], alt_title=alt_ai_title, year=ai_year, media_type=media_type), c)
-                    for c in all_ai_cands
-                ]
-                scored_ai.sort(key=lambda pair: pair[0], reverse=True)
-                prefetched_ai_det: dict[tuple[str, int], dict[str, Any]] = {}
-                # 异语候选（如 AI 给出中文正名「电锯人」而 TMDB 主标题为日文「チェンソーマン」且排在第 2/3 位）
-                # 对前 3 名低分候选补充轻量别名表核验后重排，避免总集篇/同名异片挤占首位导致漏检
-                if scored_ai[0][0] < 0.72:
-                    updated_ai = list(scored_ai)
-                    any_ai_enriched = False
-                    for idx_s in range(min(3, len(updated_ai))):
-                        cand_sc, cand_c = updated_ai[idx_s]
-                        cid_int = _parse_positive_int(cand_c.get("id"))
-                        cand_mt = str(cand_c.get("media_type") or media_type or "")
-                        if cid_int is None or cand_mt not in ("movie", "tv"):
-                            continue
-                        det_alias = _fetch_details_with_aliases(db, media_type=cand_mt, tmdb_id=cid_int)
-                        if not isinstance(det_alias, dict):
-                            continue
-                        prefetched_ai_det[(cand_mt, cid_int)] = det_alias
-                        enriched = dict(cand_c)
-                        if det_alias.get("alternative_titles") is not None:
-                            enriched["alternative_titles"] = det_alias.get("alternative_titles")
-                        if det_alias.get("translations") is not None:
-                            enriched["translations"] = det_alias.get("translations")
-                        new_sc = _score_candidate(
-                            enriched,
-                            title=ai_queries[0],
-                            alt_title=alt_ai_title,
-                            year=ai_year,
-                            media_type=media_type,
-                        )
-                        if new_sc > cand_sc:
-                            updated_ai[idx_s] = (new_sc, enriched)
-                            any_ai_enriched = True
-                    if any_ai_enriched:
-                        updated_ai.sort(key=lambda pair: pair[0], reverse=True)
-                        scored_ai = updated_ai
-                result.candidates = [_to_candidate_brief(c) for _sc, c in scored_ai[:8]]
-                top_score, best_c = scored_ai[0]
-                best_y = _candidate_year(best_c)
-                year_exact = bool(ai_year and best_y and int(ai_year) == int(best_y))
-                # 仅在达阈值采纳候选后才写 tmdb_id 与 details，严禁被拒低分候选污染 result.title / result.details
-                if top_score >= 0.72 or (top_score >= 0.65 and year_exact):
-                    accepted_tid = _parse_positive_int(best_c.get("id"))
-                    if accepted_tid is not None:
-                        tmdb_id, ai_verified_score = accepted_tid, float(top_score)
-                        media_type = str(best_c.get("media_type") or media_type or "tv")
-                        if media_type in ("movie", "tv"):
-                            details = prefetched_ai_det.get((media_type, accepted_tid))
-        except Exception as exc:
-            logger.debug("AI 反推片名 TMDB 二次核验跳过 title=%r err=%s", ai_title, exc)
-
-    if tmdb_id is not None and media_type in ("movie", "tv") and details is None and db is not None:
-        details = _fetch_details(db, media_type=media_type, tmdb_id=int(tmdb_id))
-    if tmdb_id is not None and details is not None and ai_verified_score < 0.78:
-        ai_verified_score = max(ai_verified_score, _score_candidate(details, title=ai_title or (result.title or ""), alt_title="", year=ai_year or result.year, media_type=media_type))
-    result.ai_verified_tmdb_score = float(ai_verified_score) if tmdb_id is not None else 0.0
-
-    result.media_type = media_type
-    result.tmdb_id = str(tmdb_id) if tmdb_id is not None else result.tmdb_id
-    result.title = (details.get("title") or details.get("name") if details else None) or ai_title or result.title
-    result.year = ai_year or result.year
-    if media_type == "tv":
-        result.season = ai_result.get("season") if ai_result.get("season") is not None else result.season
-        if ai_result.get("episode") is not None:
-            result.episode = ai_result.get("episode")
-            result.has_explicit_episode = True
-    if ai_result.get("is_pack"):
-        # 整季合集：集号必须留空，交给人工确认（现网就是因为硬套 S01E01 出错的）
-        result.is_pack = True
-        result.episode = None
-    if ai_result.get("is_variety"):
-        result.is_variety = True
-    result.stage = "ai"
-    try:
-        conf_val = float(ai_result.get("confidence") or result.confidence)
-    except (TypeError, ValueError):
-        conf_val = float(result.confidence or 0.0)
-    if not (conf_val == conf_val and abs(conf_val) != float("inf")):
-        conf_val = 0.0
-    result.confidence = conf_val
-    # 严守防幻觉护栏：若 AI 输出经 TMDB 核验仍无匹配 tmdb_id 且未达高置信，必须停在待确认
-    result.needs_confirm = (result.confidence < config.min_confidence) or (not result.tmdb_id and bool(homophone_hint))
-    if details:
-        result.details = _details_to_classify(details)
-    raw_ai_reason = ai_result.get("reason")
-    ai_reason_txt = raw_ai_reason.strip() if isinstance(raw_ai_reason, str) else (str(raw_ai_reason).strip() if raw_ai_reason else "")
-    result.reason = (result.reason + "；" if result.reason else "") + f"AI 命中 {result.title or ai_title} 置信度{result.confidence:.2f} {ai_reason_txt}".strip()
+    return _pro.call("identify",
+        "apply_ai_result_with_tmdb",
+        None,
+        db,
+        result,
+        ai_result=ai_result,
+        config=config,
+        homophone_hint=homophone_hint,
+        input_candidates=input_candidates)
 
 
 def _apply_ai_stage(
@@ -1341,29 +1284,18 @@ def _apply_ai_stage(
     file_name: str,
     parent_dir: str,
     sibling_names: list[str] | None = None,
+    read_only: bool = False,
 ) -> None:
-    config = ai_provider.load_ai_config(db)
-    if not config.available:
-        tip = "AI 未配置完成（缺少接口地址/模型/API Key）" if config.enabled else "AI 未启用"
-        result.reason = (result.reason + "；" if result.reason else "") + tip
-        return
-
-    homophone_hint, ai_parent, ai_candidates = prepare_ai_stage_inputs(result, parent_dir=parent_dir)
-    ai_result = ai_provider.identify_with_ai(
-        file_name=file_name,
-        parent_dir=ai_parent,
-        candidates=ai_candidates,
-        config=config,
-        sibling_names=sibling_names,
-    )
-    apply_ai_result_with_tmdb(
+    return _pro.call("identify",
+        "_apply_ai_stage",
+        None,
         db,
         result,
-        ai_result=ai_result,
-        config=config,
-        homophone_hint=homophone_hint,
-        input_candidates=ai_candidates,
-    )
+        parse,
+        file_name=file_name,
+        parent_dir=parent_dir,
+        read_only=read_only,
+        sibling_names=sibling_names)
 
 
 from app.services.monitor_organize.identify_post_match import (
@@ -1372,6 +1304,52 @@ from app.services.monitor_organize.identify_post_match import (
     post_match_variety_air_date as _post_match_variety_air_date_impl,
     post_resolve_season_5tier as _post_resolve_season_5tier_impl,
 )
+
+
+def _preserve_explicit_season(result: IdentifyResult, parse: ParseResult, *, use_tmdb: bool) -> IdentifyResult:
+    season = parse.explicit_season
+    if not season:
+        return result
+    changed = result.season != season
+    if changed:
+        # 跨季反查得到的集号也属于另一季，不可与原始季号拼接。
+        result.season, result.episode = season, parse.episode
+        result.has_explicit_episode = parse.has_explicit_episode
+    count = _season_count(result.details)
+    if changed or (use_tmdb and (not result.tmdb_id or count is None or count < season)):
+        result.needs_confirm = True
+        result.confidence = min(result.confidence, 0.6)
+        if f"S{season:02d}" not in result.reason:
+            note = f"无法核实文件名指定的第 {season} 季，保留 S{season:02d}，需人工确认"
+            result.reason = "；".join(filter(None, (result.reason, note)))
+    return result
+
+
+def _check_external_detail(db, result, parse, write_cache):
+    if result.stage == "ai" and not result.verified_detail and db is not None:
+        tid = _parse_positive_int(result.tmdb_id)
+        details = _fetch_details(db, media_type=result.media_type, tmdb_id=tid, read_only=not write_cache) if tid and result.media_type else None
+        result.verified_detail = _verified_detail(details, tid)
+        result.season_years = _season_years(details)
+        if result.verified_detail:
+            result.year = _candidate_year(details) or result.year
+    if result.stage not in {"tmdb", "ai"} or not result.tmdb_id:
+        return
+    if _is_hard_year_mismatch_for_cache(parse, media_type=result.media_type, result_year=result.year, details={}, season_years=result.season_years):
+        result.needs_confirm = True
+        result.reason = "文件年份与作品年份不符，需人工确认"
+
+
+def _initial_confidence(parse):
+    if parse.media_type == "tv" and parse.episode is not None and parse.title:
+        return 0.9
+    if parse.media_type == "movie" and parse.year and parse.title:
+        return 0.8
+    if parse.is_pack:
+        return 0.45
+    if parse.is_variety and parse.episode is None and parse.date_period is not None:
+        return 0.35
+    return 0.6 if parse.media_type and parse.title else 0.2
 
 
 def identify_file(
@@ -1392,11 +1370,13 @@ def identify_file(
     source_id: int | None = None,
     current_fid: str = "",
     persist_learned: bool = False,
+    write_cache: bool = True,
+    pyramid_ctx: PyramidContext | None = None,
 ) -> IdentifyResult:
     """三阶识别入口（5 层防线）：`{[tmdbid=...]}`/`{tmdb-ID}` → 全局识别词 → 本地学习别名 → media_parser → TMDB → AI。"""
-    from app.services.monitor_organize import learned_aliases
+    from app.services.community_rules_bundle import resolve_community_obfuscated_for_identify
+    from app.services.monitor_organize import identify_pyramid, learned_aliases
     from app.services.monitor_organize.identify_words import apply_global_identify_words, apply_pending_mpv2_offset_words, get_global_identify_words
-
     emb_tag = extract_embedded_meta_tag(file_name=file_name, parent_dir=parent_dir or directory_title)
     explicit_tmdb_id = emb_tag.tmdb_id if emb_tag else None
     explicit_mtype = emb_tag.media_type if emb_tag else None
@@ -1453,19 +1433,7 @@ def identify_file(
         result.reason = parse.reason or "检测到预告/花絮/制作特辑，已排除正片入库（需人工确认）"
         return result
 
-    if parse.media_type == "tv" and parse.episode is not None and parse.title:
-        result.confidence = 0.9
-    elif parse.media_type == "movie" and parse.year and parse.title:
-        result.confidence = 0.8
-    elif parse.is_pack:
-        result.confidence = 0.45
-    elif parse.is_variety and parse.episode is None and parse.date_period is not None:
-        result.confidence = 0.35
-    elif parse.media_type and parse.title:
-        result.confidence = 0.6
-    else:
-        result.confidence = 0.2
-
+    result.confidence = _initial_confidence(parse)
     path_type_conflict = False
     path_type = media_type_from_path(path_hint, parent_dir)
     if path_type:
@@ -1489,32 +1457,47 @@ def identify_file(
 
     nfo_tmdb_id = read_tmdbid_from_local_nfo(local_nfo_dir, stem=os.path.splitext(os.path.basename(str(file_name or "")))[0], root_boundary=path_hint) if (not explicit_tmdb_id and local_nfo_dir) else None
     locked_tmdb_id = explicit_tmdb_id or nfo_tmdb_id or words_outcome.bound_tmdb_id
+    if not locked_tmdb_id and not explicit_tmdb_id and db is not None and pyramid_ctx and not words_outcome.matched_rules and not emb_tag:
+        if hit := identify_pyramid.pre_identify(db, pyramid_ctx):
+            result = identify_pyramid.apply_hit(result, hit, must_confirm, db=db if use_tmdb else None)
+            return _preserve_explicit_season(result, parse, use_tmdb=use_tmdb)
     locked_mt = explicit_mtype or words_outcome.bound_media_type or (media_type_hint if media_type_hint in ("movie", "tv") else None)
     learned_hit = None if (locked_tmdb_id or db is None) else learned_aliases.lookup_learned_alias(db, file_name=eff_file_name, parent_dir=eff_parent_dir, directory_title=eff_dir_title, parsed_title=parse.title, year=parse.year, media_type_hint=locked_mt, record_hit=persist_learned)
     if learned_hit:
         locked_tmdb_id, locked_mt = int(learned_hit["tmdb_id"]), learned_hit["media_type"]
+    obf_hit = None if (locked_tmdb_id or emb_tag or words_outcome.matched_rules) else resolve_community_obfuscated_for_identify(file_name=eff_file_name, parent_dir=eff_parent_dir, directory_title=eff_dir_title, parsed_title=parse.title, year=parse.year, media_type_hint=locked_mt)
+    if obf_hit:
+        result.title = parse.title = obf_hit.canonical_title
+        result.year, result.media_type = (result.year or obf_hit.year), obf_hit.media_type
+        if obf_hit.media_type == "movie" and result.episode is not None and not result.is_variety: result.episode = None
+        if obf_hit.tmdb_id: locked_tmdb_id, locked_mt = int(obf_hit.tmdb_id), obf_hit.media_type
     locked_applied = False
     if locked_tmdb_id:
-        lock_label = f"显式标记强锁 {explicit_tag}" if explicit_tmdb_id else (f"同目录 .nfo 复用 TMDB:{nfo_tmdb_id}" if nfo_tmdb_id else (f"全局识别词强锁 TMDB:{locked_tmdb_id}" if words_outcome.bound_tmdb_id else f"本地学习别名直中 TMDB:{locked_tmdb_id}"))
-        locked_applied = _apply_locked_tmdb_id(db if use_tmdb else None, result, tmdb_id=int(locked_tmdb_id), media_type_hint=locked_mt, forced_season=words_outcome.bound_season, reason_label=lock_label)
+        lock_label = f"显式标记强锁 {explicit_tag}" if explicit_tmdb_id else (f"同目录 .nfo 复用 TMDB:{nfo_tmdb_id}" if nfo_tmdb_id else (f"全局识别词强锁 TMDB:{locked_tmdb_id}" if words_outcome.bound_tmdb_id else (f"本地学习别名直中 TMDB:{locked_tmdb_id}" if learned_hit else f"社区防和谐规则直中 {obf_hit.canonical_title} (TMDB:{locked_tmdb_id})")))
+        locked_applied = _apply_locked_tmdb_id(db if use_tmdb else None, result, tmdb_id=int(locked_tmdb_id), media_type_hint=locked_mt, forced_season=words_outcome.bound_season, reason_label=lock_label, read_only=not write_cache)
         if locked_applied:
             result.needs_confirm = bool(must_confirm and not result.episode)
-            if learned_hit:
-                result.learned_alias_hit = True
+            result.learned_alias_hit = bool(learned_hit)
+            result.evidence_source = ("explicit" if explicit_tmdb_id else "nfo" if nfo_tmdb_id else
+                                      "learned_alias" if learned_hit else "rule")
     if not locked_applied:
-        if use_tmdb and result.title:
-            _apply_tmdb_stage(db, result, parse, media_type_hint=media_type_hint, dir_episode_count=(len(sibling_names) if sibling_names else None))
+        if use_tmdb and db is not None and pyramid_ctx and not locked_tmdb_id:
+            identify_pyramid.apply_head_hint(db, pyramid_ctx, result, parse)
+        if use_tmdb and (result.title or (pyramid_ctx and result.alt_title and "head_probe" in result.details)):
+            apply_tmdb = _apply_tmdb_stage if write_cache else partial(_apply_tmdb_stage, write_cache=False)
+            apply_tmdb(db, result, parse, media_type_hint=media_type_hint, dir_episode_count=(len(sibling_names) if sibling_names else None))
             from app.services.monitor_organize.meta_bridge import bridge_low_confidence_with_external_meta
-            bridge_low_confidence_with_external_meta(db, result, parse, media_type_hint=media_type_hint, dir_episode_count=(len(sibling_names) if sibling_names else None), apply_tmdb_fn=_apply_tmdb_stage)
+            if _pro.enabled("identify"):
+                bridge_low_confidence_with_external_meta(db, result, parse, media_type_hint=media_type_hint, dir_episode_count=(len(sibling_names) if sibling_names else None), apply_tmdb_fn=apply_tmdb)
             if result.stage == "tmdb":
                 if must_confirm or not result.title:
                     result.needs_confirm = True
                 elif "需人工确认" not in (result.reason or ""):
                     result.needs_confirm = False
         from app.services.monitor_organize.identify_enhancements import run_ai_stage_with_copy_guard, should_trigger_ai_fallback
-        if should_trigger_ai_fallback(result, ai_enabled=ai_enabled):
-            run_ai_stage_with_copy_guard(db, result, parse, file_name=eff_file_name, parent_dir=eff_parent_dir, sibling_names=(sibling_names[:5] if sibling_names else None), use_tmdb=use_tmdb, apply_ai_fn=_apply_ai_stage)
-
+        if _pro.enabled("identify") and should_trigger_ai_fallback(result, ai_enabled=ai_enabled):
+            apply_ai = _apply_ai_stage if write_cache else partial(_apply_ai_stage, read_only=True)
+            run_ai_stage_with_copy_guard(db, result, parse, file_name=eff_file_name, parent_dir=eff_parent_dir, sibling_names=(sibling_names[:5] if sibling_names else None), use_tmdb=use_tmdb, apply_ai_fn=apply_ai)
     if result.tmdb_id:
         try:
             result.tmdb_id = str(int(float(result.tmdb_id)))
@@ -1522,13 +1505,15 @@ def identify_file(
             logger.debug("规范化 tmdb_id 失败 %r: %s", result.tmdb_id, exc)
 
     if db is not None:
-        _post_match_variety_air_date_impl(db, result, parse, file_name=file_name, date_only_variety=date_only_variety, path_type_conflict=path_type_conflict, get_detail_fn=get_tmdb_detail_cached)
-        _post_match_special_s00_impl(db, result, parse, file_name=file_name, get_detail_fn=get_tmdb_detail_cached, match_special_fn=match_tmdb_special_episode)
+        check_identify_budget(db)
+        get_detail = get_tmdb_detail_cached if write_cache else partial(get_tmdb_detail_cached, read_only=True)
+        _post_match_variety_air_date_impl(db, result, parse, file_name=file_name, date_only_variety=date_only_variety, path_type_conflict=path_type_conflict, get_detail_fn=get_detail)
+        _post_match_special_s00_impl(db, result, parse, file_name=file_name, get_detail_fn=get_detail, match_special_fn=match_tmdb_special_episode)
         manual_ep_adj = bool((emb_tag and emb_tag.episode is not None) or words_outcome.episode_override is not None or words_outcome.episode_offset)
         eff_group_id = (emb_tag.episode_group_id if emb_tag else None) or words_outcome.episode_group_id or result.episode_group_id
-        resolved_or_abs = _post_resolve_season_5tier_impl(db, result, file_name=eff_file_name, parent_dir=eff_parent_dir, sibling_names=sibling_names, bound_season=words_outcome.bound_season, get_detail_fn=get_tmdb_detail_cached, manual_ep_adjusted=manual_ep_adj, episode_group_id=eff_group_id, source_id=source_id, current_fid=current_fid)
+        resolved_or_abs = _post_resolve_season_5tier_impl(db, result, file_name=eff_file_name, parent_dir=eff_parent_dir, sibling_names=sibling_names, bound_season=words_outcome.bound_season, get_detail_fn=get_detail, manual_ep_adjusted=manual_ep_adj, episode_group_id=eff_group_id, source_id=source_id, current_fid=current_fid)
         if not resolved_or_abs and not manual_ep_adj:
-            _post_convert_absolute_episode_impl(db, result, file_name=file_name, get_detail_fn=get_tmdb_detail_cached, convert_abs_fn=convert_absolute_episode_via_seasons)
+            _post_convert_absolute_episode_impl(db, result, file_name=file_name, get_detail_fn=get_detail, convert_abs_fn=convert_absolute_episode_via_seasons)
 
     if result.media_type == "tv" and result.season is None and not result.is_pack:
         result.season = 1
@@ -1541,6 +1526,8 @@ def identify_file(
             result.reason = "；".join(filter(None, (result.reason, "剧集缺少有效集号，需人工确认")))
     if not result.media_type or not result.title or must_confirm:
         result.needs_confirm = True
+    _preserve_explicit_season(result, parse, use_tmdb=use_tmdb)
+    _check_external_detail(db, result, parse, write_cache)
     if persist_learned and db is not None and result.stage == "ai" and not result.needs_confirm:
         learned_aliases.maybe_learn_alias_from_result(db, result, file_name=eff_file_name, parent_dir=eff_parent_dir, directory_title=eff_dir_title, persist_learned=True)
     return result
@@ -1551,11 +1538,11 @@ def parse_variety_tags(file_name: str) -> dict[str, Any]:
     raw = str(file_name or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
     stem, ext = os.path.splitext(raw)
     base = stem if ext.lower() in (_VIDEO_EXTS | {".strm", ".nfo"}) else raw
-    ir = parse_media_path(base)
+    ir = parse_media_name(base)
     period_no = ir.period_no
-    date_period = ir.variety_date
+    date_period = ir.date_period
     part = ir.part
-    version_tag = ir.variety_tag
+    version_tag = ir.version_tag
     return {
         "period_no": period_no,
         "date_period": date_period,
@@ -1613,6 +1600,16 @@ def enrich_payload(result: IdentifyResult, *, db: Session | None = None, file_na
     if title and result.media_type in ("movie", "tv"):
         preview_ep = result.episode
         preview_slot = False
+        tags = suffix_tags(result)
+        # 兼容历史「第YYYYMMDD期」期号和旧识别结果，试认时只把完整日期作为日期标签。
+        if preview_ep and preview_ep >= 10000000 and preview_ep == (
+            result.date_period or (result.parse and result.parse.date_period)
+        ):
+            preview_ep = payload["episode"] = None
+            payload["has_explicit_episode"] = False
+            payload["needs_confirm"] = True
+            payload["confidence"] = min(payload["confidence"], 0.35)
+            payload["reason"] = "；".join(filter(None, (result.reason, "播出日期，缺少明确集号")))
         if (
             result.media_type == "tv"
             and preview_ep is None
@@ -1637,7 +1634,10 @@ def enrich_payload(result: IdentifyResult, *, db: Session | None = None, file_na
                     preview_ep = slot_ep
                     preview_slot = True
             if preview_ep is None:
-                preview_ep = int(getattr(result, "date_period"))
+                if result.date_period >= 10000000:
+                    tags.insert(0, str(result.date_period))
+                else:
+                    preview_ep = result.date_period
         plan = naming.build_name_plan(
             media_type=result.media_type,
             title=title,
@@ -1647,7 +1647,7 @@ def enrich_payload(result: IdentifyResult, *, db: Session | None = None, file_na
             ext=ext,
             tmdb_id=result.tmdb_id,
             templates=templates,
-            suffix_tags=suffix_tags(result),
+            suffix_tags=tags,
             period_no=getattr(result, "period_no", None),
             part=getattr(result, "part", "") or "",
             variant=getattr(result, "version_tag", "") or "",

@@ -1,17 +1,19 @@
 <script setup lang="ts">
 import BaseModal from '@/components/ui/BaseModal.vue'
-import { ref, reactive, computed, watch, nextTick } from 'vue'
+import { ref, reactive, computed, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Search, Loader2, X, History, Trash2, CheckCircle2, XCircle, HelpCircle, Eye, Square, CheckSquare, RefreshCw } from 'lucide-vue-next'
 import { previewShare } from '@/api/tasks'
-import { fetchTaskSuggestions, verifyTaskSuggestions } from '@/api/resourceSearch'
+import { useSearchRequest, isSearchCanceled } from '@/lib/searchRequest'
+import { useAuthStore } from '@/stores/auth'
+import { TASK_WRITE } from '@/constants/permissions'
+import { enableBuiltinSources, fetchTaskSuggestions, verifyTaskSuggestions } from '@/api/resourceSearch'
 import { fetchResourceSearchHealth, type ResourceSearchHealthResult } from '@/api/opsCenter'
 import { RESOURCE_SEARCH_SOURCE_LABELS, type TaskSuggestionItem } from '@/types/resourceSearch'
 import { detectDriveTypeByUrl, getDriveTypeLabel } from '@/utils/driveType'
-import { buildSubdirShareurl } from '@/utils/shareUrl'
 import DriveIcon from '@/components/business/drive/DriveIcon.vue'
 import SharePreviewDialog, { type SharePreviewAction, type SharePreviewContext } from '@/components/business/drama/SharePreviewDialog.vue'
 
@@ -84,7 +86,6 @@ const search = reactive({
   loading: false,
   verifying: false,
   deep: 0 as 0 | 1,
-  runId: 0,
   message: '',
   items: [] as TaskSuggestionItem[],
   searched: false,
@@ -97,33 +98,71 @@ const history = ref<string[]>(loadHistory())
 const sourceHealth = ref<ResourceSearchHealthResult | null>(null)
 const probingHealth = ref(false)
 
+const auth = useAuthStore()
+const enabling = ref(false)
+const healthRequest = useSearchRequest(() => { probingHealth.value = false })
+const enableRequest = useSearchRequest(() => { enabling.value = false })
+const searchRequest = useSearchRequest(() => {
+  search.loading = false
+  search.verifying = false
+})
+let activeSearch: ReturnType<typeof searchRequest.start> | undefined
+
+function cancelAll() {
+  searchRequest.cancel()
+  healthRequest.cancel()
+  enableRequest.cancel()
+}
+
 async function loadSourceHealth(force = false) {
-  if (probingHealth.value) return
+  if (!props.visible) return
+  const req = healthRequest.start()
   probingHealth.value = true
   try {
-    sourceHealth.value = await fetchResourceSearchHealth(force)
-  } catch {
-    if (!force) sourceHealth.value = null
+    const result = await fetchResourceSearchHealth(force, req.signal)
+    if (req.current() && props.visible) sourceHealth.value = result
+  } catch (err) {
+    if (!req.ignore(err) && props.visible && !force) sourceHealth.value = null
   } finally {
-    probingHealth.value = false
+    if (req.current()) probingHealth.value = false
+  }
+}
+
+async function enableSources() {
+  const req = enableRequest.start()
+  searchRequest.cancel()
+  healthRequest.cancel()
+  enabling.value = true
+  try {
+    await enableBuiltinSources(req.signal)
+    if (!req.current() || !props.visible) return
+    void loadSourceHealth(true)
+    await doSearch(search.deep, false, true)
+  } catch (err) {
+    if (!req.ignore(err) && props.visible) search.message = '未能启用全部搜索源，请检查搜索源设置'
+  } finally {
+    if (req.current()) enabling.value = false
   }
 }
 
 // 多选状态（按 shareurl 去重）
-const selectedUrls = ref<Set<string>>(new Set())
+const selectedUrls = ref(new Map<string, string>())
 const selectedItems = computed(() =>
-  search.items.filter((x) => x.shareurl && selectedUrls.value.has(x.shareurl)),
+  search.items.filter(x => x.shareurl && selectedUrls.value.has(x.shareurl)).map(item => {
+    const target = selectedUrls.value.get(item.shareurl)
+    return target ? { ...item, shareurl: target, directorySelected: true } : item
+  }),
 )
 
 function isSelected(item: TaskSuggestionItem): boolean {
   return Boolean(item.shareurl && selectedUrls.value.has(item.shareurl))
 }
 
-function toggleSelect(item: TaskSuggestionItem) {
+function toggleSelect(item: TaskSuggestionItem, target = '') {
   if (!item.shareurl || item.verify === false) return
-  const next = new Set(selectedUrls.value)
+  const next = new Map(selectedUrls.value)
   if (next.has(item.shareurl)) next.delete(item.shareurl)
-  else next.add(item.shareurl)
+  else next.set(item.shareurl, target)
   selectedUrls.value = next
 }
 
@@ -168,14 +207,10 @@ function openItemPreview(item: TaskSuggestionItem) {
   previewVisible.value = true
 }
 
-function handlePreviewShareAction(payload: { key: string; shareurl: string; pdir_fid?: string | null; dir_name?: string | null }) {
+function handlePreviewShareAction(payload: { key: string; shareurl: string }) {
   const item = previewItem.value
   if (!item) return
-  const baseUrl = String(payload.shareurl || item.shareurl || '').trim()
-  const effectiveUrl = payload.pdir_fid
-    ? buildSubdirShareurl(baseUrl, { fid: payload.pdir_fid, name: payload.dir_name })
-    : baseUrl
-  const effectiveItem: TaskSuggestionItem = { ...item, shareurl: effectiveUrl }
+  const effectiveItem: TaskSuggestionItem = { ...item, shareurl: payload.shareurl, directorySelected: true }
 
   if (payload.key === '__select__') {
     previewVisible.value = false
@@ -197,9 +232,9 @@ function handlePreviewShareAction(payload: { key: string; shareurl: string; pdir
   close()
 }
 
-function handlePreviewToggleSelect() {
+function handlePreviewToggleSelect(target: string) {
   if (!previewItem.value) return
-  toggleSelect(previewItem.value)
+  toggleSelect(previewItem.value, target)
 }
 
 // 按分享链接缓存网盘类型，避免 computed 中重复正则探测
@@ -244,10 +279,51 @@ function clearHistory() {
 }
 
 // ===== Derived =====
+const SOURCE_KEY_BY_LABEL = new Map<string, string>(
+  Object.entries(RESOURCE_SEARCH_SOURCE_LABELS).map(([k, v]) => [v.trim().toLowerCase(), k]),
+)
+
+function resolveSourceKey(raw: string): string {
+  const t = raw.trim()
+  if (!t) return 'unknown'
+  const lower = t.toLowerCase()
+  if (RESOURCE_SEARCH_SOURCE_LABELS[t]) return t
+  if (RESOURCE_SEARCH_SOURCE_LABELS[lower]) return lower
+  return SOURCE_KEY_BY_LABEL.get(lower) || t
+}
+
+function itemSources(item: TaskSuggestionItem): Array<{ key: string; label: string }> {
+  const out: Array<{ key: string; label: string }> = []
+  const seen = new Set<string>()
+  const push = (rawKey?: string | null, rawLabel?: string | null) => {
+    const base = String(rawKey || '').trim() || String(rawLabel || '').trim()
+    if (!base) return
+    const key = resolveSourceKey(base)
+    if (seen.has(key)) return
+    seen.add(key)
+    const label = RESOURCE_SEARCH_SOURCE_LABELS[key] || String(rawLabel || '').trim() || String(rawKey || '').trim() || key
+    out.push({ key, label })
+  }
+  push(item.source_key, item.source)
+  if (Array.isArray(item.merged_sources)) {
+    for (const s of item.merged_sources) push(s, s)
+  }
+  if (!out.length) out.push({ key: 'unknown', label: 'unknown' })
+  return out
+}
+
+function itemDisplaySources(item: TaskSuggestionItem): Array<{ key: string; label: string }> {
+  const list = itemSources(item)
+  if (list.length === 1 && list[0].key === 'unknown' && !item.source && !(item.merged_sources && item.merged_sources.length)) {
+    return []
+  }
+  return list
+}
+
 // 渠道/网盘两个维度叠加筛选；各自的计数基于另一维度筛选后的结果
 function matchSource(item: TaskSuggestionItem) {
   if (selectedSource.value === 'all') return true
-  return (String(item.source_key || item.source || '').trim() || 'unknown') === selectedSource.value
+  return itemSources(item).some((s) => s.key === selectedSource.value)
 }
 
 function matchDrive(item: TaskSuggestionItem) {
@@ -259,11 +335,11 @@ const sourceOptions = computed(() => {
   const map = new Map<string, { key: string; label: string; count: number }>()
   for (const item of search.items) {
     if (!matchDrive(item)) continue
-    const key = String(item.source_key || item.source || '').trim() || 'unknown'
-    const label = RESOURCE_SEARCH_SOURCE_LABELS[key] || String(item.source || key)
-    const entry = map.get(key) || { key, label, count: 0 }
-    entry.count += 1
-    map.set(key, entry)
+    for (const src of itemSources(item)) {
+      const entry = map.get(src.key) || { key: src.key, label: src.label, count: 0 }
+      entry.count += 1
+      map.set(src.key, entry)
+    }
   }
   return [...map.values()]
 })
@@ -326,9 +402,13 @@ function sanitizeQuery(value: string) {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 // ===== Search =====
-async function doSearch(deep: 0 | 1, force = false) {
+async function doSearch(deep: 0 | 1, force = false, refresh = search.searched) {
   const q = sanitizeQuery(query.value)
-  if (q.length < 2) return
+  if (q.length < 2 || !props.visible) return
+  const req = searchRequest.start()
+  activeSearch = req
+  selectedUrls.value = new Map()
+  if (!sourceHealth.value && !probingHealth.value) void loadSourceHealth()
   search.loading = true
   search.searched = true
   search.deep = deep
@@ -337,27 +417,26 @@ async function doSearch(deep: 0 | 1, force = false) {
   selectedSource.value = 'all'
   selectedDrive.value = 'all'
   visibleCount.value = PAGE_SIZE
-  search.runId += 1
-  const runId = search.runId
   pushHistory(q)
   try {
     const res = await fetchTaskSuggestions(q, deep, props.driveType, null, props.driveTypes, force, {
+      signal: req.signal, refresh,
       tmdb_id: props.tmdbId,
       media_type: props.mediaType,
       season: props.season,
     })
-    if (runId !== search.runId) return
+    if (!req.current() || !props.visible) return
     search.message = String(res?.message || '').trim()
     search.items = (res?.data || [])
       .filter((x) => x && x.shareurl)
       .map((x) => ({ ...x, verify: null, verifyStatus: 'unverified' as const }))
     if (search.items.length) {
-      void verifyItems(runId, search.items.slice(0, PREVERIFY_TOP_N))
+      void verifyItems(req, search.items.slice(0, PREVERIFY_TOP_N))
     }
-  } catch {
-    if (runId === search.runId) search.message = '搜索失败，请稍后重试'
+  } catch (err) {
+    if (!req.ignore(err) && props.visible) search.message = '搜索失败，请稍后重试'
   } finally {
-    if (runId === search.runId) search.loading = false
+    if (req.current() && props.visible) search.loading = false
   }
 }
 
@@ -368,10 +447,10 @@ async function verifyRemainingFiltered() {
     (x) => (x.verify === null || x.verify === undefined) && x.verifyStatus !== 'verifying',
   )
   if (!targets.length) return
-  await verifyItems(search.runId, targets)
+  if (activeSearch?.current()) await verifyItems(activeSearch, targets)
 }
 
-async function verifyItems(runId: number, targetItems: TaskSuggestionItem[]) {
+async function verifyItems(req: ReturnType<typeof searchRequest.start>, targetItems: TaskSuggestionItem[]) {
   const pendingItems = targetItems.filter((x) => x.shareurl && (x.verify === null || x.verify === undefined))
   if (!pendingItems.length) return
   search.verifying = true
@@ -397,11 +476,11 @@ async function verifyItems(runId: number, targetItems: TaskSuggestionItem[]) {
   driveGroups.sort((a, b) => a.drive_type.localeCompare(b.drive_type))
 
   for (const { shareurls } of driveGroups) {
-    if (runId !== search.runId || !props.visible) return
+    if (!req.current() || !props.visible) return
     const urlSet = new Set(shareurls)
     try {
-      const res = await verifyTaskSuggestions(shareurls)
-      if (runId !== search.runId) return
+      const res = await verifyTaskSuggestions(shareurls, null, req.signal)
+      if (!req.current() || !props.visible) return
       const mapping = new Map((res.items || []).map((it) => [it.shareurl, it]))
       for (const it of search.items) {
         if (!it.shareurl || !urlSet.has(it.shareurl)) continue
@@ -415,8 +494,9 @@ async function verifyItems(runId: number, targetItems: TaskSuggestionItem[]) {
         }
       }
       markLargestAndSort(search.items)
-    } catch {
-      if (runId !== search.runId) return
+    } catch (err) {
+      if (!req.current() || !props.visible) return
+      if (isSearchCanceled(err, req.signal)) break
       for (const it of search.items) {
         if (it.shareurl && urlSet.has(it.shareurl) && it.verifyStatus === 'verifying') {
           it.verifyStatus = 'unverified'
@@ -430,18 +510,19 @@ async function verifyItems(runId: number, targetItems: TaskSuggestionItem[]) {
   }
 
   for (const url of unknown) {
-    if (runId !== search.runId || !props.visible) return
+    if (!req.current() || !props.visible) return
     try {
-      await previewShare({ shareurl: url, max_items: 1 })
-      if (runId !== search.runId) return
+      await previewShare({ shareurl: url, max_items: 1 }, req.signal)
+      if (!req.current() || !props.visible) return
       for (const it of search.items) {
         if (it.shareurl === url) {
           it.verify = true
           it.verifyStatus = 'verified'
         }
       }
-    } catch {
-      if (runId !== search.runId) return
+    } catch (err) {
+      if (!req.current() || !props.visible) return
+      if (isSearchCanceled(err, req.signal)) break
       for (const it of search.items) {
         if (it.shareurl === url) {
           it.verify = false
@@ -451,7 +532,7 @@ async function verifyItems(runId: number, targetItems: TaskSuggestionItem[]) {
     }
   }
 
-  if (runId === search.runId) {
+  if (req.current() && props.visible) {
     for (const it of search.items) {
       if (it.verifyStatus === 'verifying') {
         it.verifyStatus = it.verify === null || it.verify === undefined ? 'unverified' : 'verified'
@@ -492,7 +573,7 @@ function selectItem(item: TaskSuggestionItem) {
 }
 
 function close() {
-  search.runId += 1
+  cancelAll()
   emit('update:visible', false)
 }
 
@@ -519,9 +600,17 @@ watch([selectedSource, selectedDrive], () => {
   if (listRef.value) listRef.value.scrollTop = 0
 })
 
+watch(query, () => {
+  cancelAll()
+  search.items = []
+  search.searched = false
+  search.message = ''
+  selectedUrls.value = new Map()
+}, { flush: 'sync' })
+
 watch(
-  () => props.visible,
-  (val) => {
+  [() => props.visible, () => props.initialQuery],
+  ([val]) => {
     if (val) {
       query.value = sanitizeQuery(props.initialQuery || '')
       search.items = []
@@ -530,23 +619,21 @@ watch(
       selectedSource.value = 'all'
       selectedDrive.value = 'all'
       visibleCount.value = PAGE_SIZE
-      selectedUrls.value = new Set()
+      selectedUrls.value = new Map()
       addedBackupUrls.value = new Set()
       lastPreviewedUrl.value = ''
       previewItem.value = null
       previewVisible.value = false
       history.value = loadHistory()
       void loadSourceHealth()
-      nextTick(() => {
-        if (query.value.length >= 2) doSearch(0)
-      })
+      if (query.value.length >= 2) void doSearch(0)
     } else {
-      search.runId += 1
-      search.loading = false
-      search.verifying = false
+      cancelAll()
+      sourceHealth.value = null
       previewVisible.value = false
     }
   },
+  { immediate: true, flush: 'sync' },
 )
 </script>
 
@@ -555,7 +642,7 @@ watch(
     :open="visible"
     hide-header
     width="max-w-3xl"
-    z-class="z-[100]"
+    z-class="z-[90]"
     content-class="h-[92dvh] sm:h-[85dvh]"
     @close="close"
   >
@@ -589,17 +676,18 @@ watch(
                 @keydown.enter="doSearch(0)"
               />
             </div>
-            <Button size="sm" :disabled="sanitizeQuery(query).length < 2 || search.loading" @click="doSearch(0)">
+            <Button size="sm" :disabled="sanitizeQuery(query).length < 2" @click="doSearch(0)">
               <Loader2 v-if="search.loading && search.deep === 0" class="mr-1 h-3.5 w-3.5 animate-spin" />
               <Search v-else class="mr-1 h-3.5 w-3.5" />
               搜索
             </Button>
-            <Button size="sm" variant="outline" :disabled="sanitizeQuery(query).length < 2 || search.loading" @click="doSearch(1)">
+            <Button size="sm" variant="outline" :disabled="sanitizeQuery(query).length < 2" @click="doSearch(1)">
               <Loader2 v-if="search.loading && search.deep === 1" class="mr-1 h-3.5 w-3.5 animate-spin" />
               深度搜索
             </Button>
           </div>
 
+          <button v-if="search.loading" type="button" class="mt-2 text-xs underline" @click="cancelAll(); search.searched = false">取消搜索</button>
           <!-- Search history -->
           <div v-if="history.length && !search.items.length && !search.loading" class="mt-2.5 flex flex-wrap items-center gap-1.5">
             <History class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
@@ -743,7 +831,10 @@ watch(
               <span>重试探活</span>
             </button>
             <div v-if="sourceHealth.healthy_count === 0" class="flex flex-wrap items-center gap-2 text-amber-700 dark:text-amber-300">
-              <span>当前无可用搜索源，请前往「系统设置 → 资源搜索」配置 CloudSaver / PanSou / TG 频道 / HDHive</span>
+              <span>暂无可用搜索源</span>
+              <Button v-if="auth.permissions.includes(TASK_WRITE)" size="sm" :disabled="enabling" @click="enableSources">
+                一键启用内置免配源
+              </Button>
               <button
                 type="button"
                 data-testid="goto-search-source-settings"
@@ -761,7 +852,9 @@ watch(
           v-if="search.message"
           class="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-700 dark:text-amber-300 sm:px-5"
         >
-          <span>{{ search.message }}</span>
+          <span>{{ search.message.replace('（如需强制尝试请传 force=true）', '，可选择下方按钮重试') }}</span>
+          <button v-if="search.message.includes('出站代理')" type="button" class="underline"
+            @click="close(); router.push('/settings?section=system&sub=network')">去配置出站代理 →</button>
           <Button
             v-if="search.message.includes('已按适用网盘跳过') || search.message.includes('force=true')"
             size="sm"
@@ -838,8 +931,8 @@ watch(
               :title="item.content || ''"
               @click="selectItem(item)"
             >
-              <div class="flex items-center justify-between gap-2">
-                <div class="flex min-w-0 items-center gap-1.5">
+              <div class="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-2">
+                <div class="flex min-w-0 flex-1 items-center gap-1.5">
                   <component
                     v-if="multiSelect"
                     :is="isSelected(item) ? CheckSquare : Square"
@@ -872,27 +965,32 @@ watch(
                     已添备用
                   </Badge>
                 </div>
-                <div class="flex shrink-0 items-center gap-1">
-                  <Badge v-if="item.quality_label" variant="outline" class="border-violet-300 bg-violet-500/10 text-[10px] text-violet-700 dark:text-violet-300">
+                <div class="flex min-w-0 flex-wrap items-center gap-1 sm:shrink-0 sm:justify-end sm:pl-0" :class="multiSelect ? 'pl-5' : ''">
+                  <Badge v-if="item.quality_label" variant="outline" class="shrink-0 border-violet-300 bg-violet-500/10 text-[10px] text-violet-700 dark:text-violet-300">
                     {{ item.quality_label }}
                   </Badge>
-                  <Badge v-if="item.episode_hint" variant="outline" class="border-emerald-300 bg-emerald-500/10 text-[10px] text-emerald-700 dark:text-emerald-300">
+                  <Badge v-if="item.episode_hint" variant="outline" class="shrink-0 border-emerald-300 bg-emerald-500/10 text-[10px] text-emerald-700 dark:text-emerald-300">
                     {{ item.episode_hint }}
                   </Badge>
-                  <Badge v-if="item.requires_offline" variant="outline" class="border-pink-300 bg-pink-500/10 text-[10px] text-pink-600 dark:text-pink-300">
+                  <Badge v-if="item.requires_offline" variant="outline" class="shrink-0 border-pink-300 bg-pink-500/10 text-[10px] text-pink-600 dark:text-pink-300">
                     需离线下载
                   </Badge>
-                  <Badge v-if="(item.group_size || 1) > 1" variant="outline" class="border-sky-300 bg-sky-500/10 text-[10px] text-sky-600 dark:text-sky-300">
+                  <Badge v-if="(item.group_size || 1) > 1" variant="outline" class="shrink-0 border-sky-300 bg-sky-500/10 text-[10px] text-sky-600 dark:text-sky-300">
                     {{ item.group_size }} 个网盘
                   </Badge>
-                  <Badge v-if="item.priority != null && item.priority < 100" variant="outline" class="border-amber-300 bg-amber-500/10 text-[10px] text-amber-600 dark:text-amber-300">
+                  <Badge v-if="item.priority != null && item.priority < 100" variant="outline" class="shrink-0 border-amber-300 bg-amber-500/10 text-[10px] text-amber-600 dark:text-amber-300">
                     优先级 {{ item.priority }}
                   </Badge>
-                  <Badge v-if="item.isLargest" variant="outline" class="border-amber-200 bg-amber-50 text-[10px] text-amber-600">最大</Badge>
-                  <span v-if="item.maxFileSize" class="text-[10px] text-[hsl(var(--muted-foreground))]">{{ formatSize(item.maxFileSize) }}</span>
-                  <Badge v-if="item.source" variant="outline" class="text-[10px]">{{ item.source }}</Badge>
+                  <Badge v-if="item.isLargest" variant="outline" class="shrink-0 border-amber-200 bg-amber-50 text-[10px] text-amber-600">最大</Badge>
+                  <span v-if="item.maxFileSize" class="shrink-0 text-[10px] text-[hsl(var(--muted-foreground))]">{{ formatSize(item.maxFileSize) }}</span>
+                  <Badge
+                    v-for="src in itemDisplaySources(item)"
+                    :key="src.key"
+                    variant="outline"
+                    class="shrink-0 text-[10px]"
+                  >{{ src.label }}</Badge>
                   <button
-                    class="icon-action h-6 w-auto gap-0.5 px-1.5 text-[10px]"
+                    class="icon-action h-6 w-auto shrink-0 gap-0.5 px-1.5 text-[10px]"
                     title="预览分享内容"
                     @click.stop="openItemPreview(item)"
                   >

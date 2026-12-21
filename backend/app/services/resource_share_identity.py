@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import html
 import json
 import logging
@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, unquote, urlparse, urlunparse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.extensions.adapters.adapter_factory import AdapterFactory
 from app.models.drama_episode_progress_index import DramaEpisodeProgressIndex
 from app.services.drama_quality_policy import parse_media_quality
 from app.services.drama_update_progress import resolve_tmdb_latest_aired_episode
@@ -36,7 +37,7 @@ _MAGNET_BTIH_RE = re.compile(r"(?:^|[?&])xt=urn:btih:([A-Za-z0-9]+)", re.IGNOREC
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _BASE32_32_RE = re.compile(r"^[A-Z2-7]{32}$")
 _LIST_SHARE_FID_RE = re.compile(r"/list/share/([^?#]+)", re.IGNORECASE)
-_QUARK_UC_FID_LABEL_RE = re.compile(r"^([A-Za-z0-9_]{2,128})-(.+)$")
+_LIST_SHARE_FID_LABEL_RE = re.compile(r"^([A-Za-z0-9_]{2,128})-(.+)$")
 _ALIYUN_FOLDER_RE = re.compile(r"/s/([A-Za-z0-9_-]+)/folder/([A-Za-z0-9_-]{2,128})", re.IGNORECASE)
 _SHARE_CODE_S_RE = re.compile(r"/(?:s|ps|123pan)/([A-Za-z0-9_-]{3,128})", re.IGNORECASE)
 _ALIYUN_SHARE_RE = re.compile(r"/(?:s|t)/([A-Za-z0-9_-]{3,128})", re.IGNORECASE)
@@ -44,12 +45,26 @@ _CLOUD189_T_RE = re.compile(r"/(?:t|s)/([A-Za-z0-9_-]{3,128})", re.IGNORECASE)
 _CLOUD139_WI_RE = re.compile(r"/(?:(?:w|m)/i|share|s)/([A-Za-z0-9_-]{3,128})", re.IGNORECASE)
 
 _SEASON_MARKER_RE = re.compile(
-    r"(?:第\s*(?:\d{1,2}|[一二三四五六七八九十]+)\s*季|\bS0?\d{1,2}\b|\bSeason\s*\d{1,2}\b)",
-    re.IGNORECASE,
+    r"(?:第\s*(?:\d{1,2}|[一二三四五六七八九十]+)\s*季|\bS0?\d{1,2}\b|\bSeason\s*\d{1,2}\b)", re.IGNORECASE,
 )
 _CN_SEASON_RE = re.compile(r"第\s*(\d{1,2}|[一二三四五六七八九十]+)\s*季")
 _FULL_SERIES_RE = re.compile(r"(?:全\s*(\d{1,4})\s*[集话話期]|全集|完结|完結|complete|full\s*season)", re.IGNORECASE)
 _UPDATED_TO_EP_RE = re.compile(r"(?:更(?:新)?至|连载至|已更)\s*第?\s*(\d{1,4})\s*[集话話期]?", re.IGNORECASE)
+# 综艺日期更新线索：避免把 `更新至1217期` / `更至12.17` / `更新20261217期` / `2026-12-17` 误判成假集号
+_UPDATED_DATE_FULL_RE = re.compile(
+    r"(?:(更(?:新)?(?:至)?|连载至|已更)\s*)?((?:19|20)\d{2})[-./年](1[0-2]|0?[1-9])[-./月]([12]\d|3[01]|0?[1-9])(?![\d])日?\s*期?",
+    re.IGNORECASE,
+)
+_UPDATED_DATE_COMPACT8_RE = re.compile(
+    r"(?:(更(?:新)?(?:至)?|连载至|已更)\s*)?((?:19|20)\d{2})(1[0-2]|0[1-9])([12]\d|3[01]|0[1-9])\s*期?", re.IGNORECASE,
+)
+_UPDATED_DATE_DOT_RE = re.compile(
+    r"(?:更(?:新)?(?:至)?|连载至|已更)\s*(1[0-2]|0?[1-9])[.\-/月]([12]\d|3[01]|0?[1-9])(?![\d集话話])日?\s*期?(?![集话話])",
+    re.IGNORECASE,
+)
+_UPDATED_DATE_MMDD_RE = re.compile(
+    r"(?:更(?:新)?(?:至)?|连载至|已更)\s*(1[0-2]|0[1-9])([12]\d|3[01]|0[1-9])\s*期(?![集话話])", re.IGNORECASE,
+)
 _EP_RANGE_RE = re.compile(r"\bE(?:P)?\s*(\d{1,4})\s*[-~～]\s*E?(?:P)?\s*(\d{1,4})\b", re.IGNORECASE)
 _TRAILER_NOISE_RE = re.compile(
     r"(?:预告|預告|花絮|先导片|先導片|样片|樣片|片花|特辑|\btrailer\b|\bteaser\b|\bsample\b|\bpv\b|\bcm\b)",
@@ -57,89 +72,16 @@ _TRAILER_NOISE_RE = re.compile(
 )
 
 _CN_DIGIT_MAP = {
-    "一": 1,
-    "二": 2,
-    "三": 3,
-    "四": 4,
-    "五": 5,
-    "六": 6,
-    "七": 7,
-    "八": 8,
-    "九": 9,
-    "十": 10,
+    "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+    "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
 }
 
-_HOST_DRIVE_MAP: tuple[tuple[str, str], ...] = (
-    ("pan.quark.cn", "quark"),
-    ("drive.uc.cn", "uc"),
-    ("fast.uc.cn", "uc"),
-    ("115.com", "115"),
-    ("115cdn.com", "115"),
-    ("anxia.com", "115"),
-    ("115vod.com", "115"),
-    ("123pan.com", "123"),
-    ("123pan.cn", "123"),
-    ("123684.com", "123"),
-    ("123684.cn", "123"),
-    ("123685.com", "123"),
-    ("123685.cn", "123"),
-    ("123865.com", "123"),
-    ("123865.cn", "123"),
-    ("123864.com", "123"),
-    ("123864.cn", "123"),
-    ("123912.com", "123"),
-    ("123912.cn", "123"),
-    ("123952.com", "123"),
-    ("123952.cn", "123"),
-    ("123592.com", "123"),
-    ("123592.cn", "123"),
-    ("123565.com", "123"),
-    ("123565.cn", "123"),
-    ("123242.com", "123"),
-    ("123242.cn", "123"),
-    ("alipan.com", "aliyun"),
-    ("alipan.cn", "aliyun"),
-    ("aliyundrive.com", "aliyun"),
-    ("aliyundrive.cn", "aliyun"),
-    ("cloud.189.cn", "cloud189"),
-    ("content.21cn.com", "cloud189"),
-    ("caiyun.139.com", "cloud139"),
-    ("yun.139.com", "cloud139"),
-    ("mcloud.139.com", "cloud139"),
-    ("pan.baidu.com", "baidu"),
-    ("yun.baidu.com", "baidu"),
-    ("pan.xunlei.com", "xunlei"),
-    ("guangya", "guangya"),
-)
-
-_DRIVE_ALIAS_MAP = {
-    "ali": "aliyun",
-    "alipan": "aliyun",
-    "aliyundrive": "aliyun",
-    "189": "cloud189",
-    "tianyi": "cloud189",
-    "139": "cloud139",
-    "caiyun": "cloud139",
-    "mobile": "cloud139",
-    "123pan": "123",
-    "baidupan": "baidu",
-    "bd": "baidu",
-    "xl": "xunlei",
-    "gy": "guangya",
-}
+from app.services.drive_type_aliases import DRIVE_TYPE_ALIAS_MAP as _DRIVE_ALIAS_MAP, normalize_drive_type
 
 
 def _canonical_drive(raw: str | None) -> str:
-    s = str(raw or "").strip().lower()
-    return _DRIVE_ALIAS_MAP.get(s, s)
-
-
-def _detect_drive_from_host(host: str, hint: str | None = None) -> str:
-    h = host.lower().strip()
-    for suffix, dt in _HOST_DRIVE_MAP:
-        if h == suffix or h.endswith("." + suffix) or (suffix == "guangya" and "guangya" in h):
-            return dt
-    return _canonical_drive(hint)
+    norm = normalize_drive_type(raw) or str(raw or "").strip().lower()
+    return "123" if norm == "123pan" else norm
 
 
 def _clean_subdir_fid(raw: str | None, *, from_list_share: bool = False, drive_type: str = "") -> str:
@@ -154,13 +96,14 @@ def _clean_subdir_fid(raw: str | None, *, from_list_share: bool = False, drive_t
             s = parts[-1]
         else:
             s = "/".join(parts)
-    if from_list_share and "-" in s:
-        m_lbl = _QUARK_UC_FID_LABEL_RE.match(s)
-        if m_lbl:
-            fid_part, label_part = m_lbl.group(1), m_lbl.group(2)
-            # 夸克/UC `<fid>-<目录显示名>` 统一剥离显示名后缀；非 ASCII 显示名或 32 位十六进制 fid 亦剥离
-            if drive_type in ("quark", "uc") or any(ord(ch) > 127 or ch.isspace() for ch in label_part) or len(fid_part) == 32:
-                s = fid_part
+    if from_list_share and (m_lbl := _LIST_SHARE_FID_LABEL_RE.match(s)):
+        fid_part, label = m_lbl.groups()
+        numeric_fid = drive_type in ("guangya", "115", "123", "123pan") and fid_part.isdigit() and len(fid_part) >= 4
+        hex_fid = drive_type in ("", "quark", "uc") and re.fullmatch(r"[0-9a-fA-F]{32}", fid_part)
+        # 夸克和 UC 的短目录编号仍可带明确的中文或带空格的显示名。
+        display_label = drive_type in ("quark", "uc") and len(fid_part) < 32 and re.search(r"[^\x00-\x7f]|\s", label)
+        if numeric_fid or hex_fid or display_label:
+            s = fid_part
     return "" if s.lower() in _ROOT_FID_TOKENS else s
 
 
@@ -183,62 +126,183 @@ def _parse_fragment_query(fragment: str) -> tuple[str, dict[str, list[str]]]:
     return frag, {}
 
 
+_INVISIBLE = str.maketrans("", "", "\u00ad\u200b\u200c\u200d\u200e\u200f\ufeff\u2060")
+_PROBE_CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u202a-\u202e\u2061-\u206f]")
+_FULLWIDTH_SEPARATORS = {"？": "?", "＝": "=", "＆": "&", "＃": "#"}
+_URL_SEPARATOR_RE = re.compile(r"[？＆](?=[\w.-]+[=＝]|提取码|访问码|密码|口令)|[＝＃](?=[A-Za-z0-9_/-])")
+# 只在独立主机的边界补协议，不能截取用户信息、其他域名、路径或参数里的网盘域名。
+_DRIVE_HOST = (
+    r"(?<![a-z0-9.@/\\=+-])(?://)?(?:[a-z0-9-]+\.)*(?:"
+    + "|".join(AdapterFactory.URL_PATTERNS) + r")\.?(?=[:/?#\s]|$)"
+)
+_SHARE_START_RE = re.compile(r"https?://|(?P<bare>" + _DRIVE_HOST + ")", re.I | re.ASCII)
+_NEXT_URL_RE = re.compile(r"(?:https?|ftp)://|" + _DRIVE_HOST, re.I | re.ASCII)
+_HASH_PWD_NOTE_RE = re.compile(r"#[A-Za-z0-9]{4,8}(?=[（(【\[，。；：、！《\u4e00-\u9fff])")
+_PWD_NOISE = frozenset({"http", "https", "ftp", "www", "none", "null", "无", "暂无"})
 _EXTRACT_CODE_INLINE_RE = re.compile(
-    r"(?:提取码|访问码|密码|口令|pwd|passcode|password)\s*[:：=]?\s*([A-Za-z0-9]{4,8})",
+    r"(?:提取码|访问码|密码|口令|pwd|passcode|password)[^\S\r\n]*(?:[:：=][^\S\r\n]*)?([A-Za-z0-9]{4,8})(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
-# v3.2.0: 匹配直接粘连在 URL 尾部/参数值上的中文或百分号编码访问码（含前导 %20/+、全半角圆/方/六角括号）
+# 从关键词起匹配，前导空白和左括号只在命中后向前剥离，避免反复尝试空白的不同切分。
+_GLUED_OPEN_RE = re.compile(r"(?:%EF%BC%88|%28|%E3%80%90|%5B|[（(\[【])\Z", re.I)
 _GLUED_PASSCODE_IN_URL_RE = re.compile(
-    r"(?:%20|\+)*"
-    r"(?:%EF%BC%88|%28|%E3%80%90|%5B|[（(\[【])?"
-    r"(?:%20|\+)*"
     r"(?:%E8%AE%BF%E9%97%AE%E7%A0%81|%E6%8F%90%E5%8F%96%E7%A0%81|%E5%AF%86%E7%A0%81|%E5%8F%A3%E4%BB%A4|访问码|提取码|密码|口令)"
-    r"(?:%EF%BC%9A|%3A|%3D|%20|\+|[：:=\s])*"
-    r"([A-Za-z0-9]{4,8})"
-    r"(?:%20|\+)*"
+    r"(?:%EF%BC%9A|%3A|%3D|%20|\+|[：:=\t ])*+"
+    r"([A-Za-z0-9]{4,8})(?![A-Za-z0-9])"
+    r"(?:%20|\+)*+"
     r"(?:%EF%BC%89|%29|%E3%80%91|%5D|[)）\]】])?",
     re.IGNORECASE,
 )
-_HTTP_URL_IN_TEXT_RE = re.compile(r"https?://[^\s\"'<>《》「」【】（）()，,；;！!]+", re.IGNORECASE)
-_HAS_QUERY_PWD_RE = re.compile(r"(?:[?&](?:pwd|password|passcode|passwd|accesscode|receive_code)=)", re.IGNORECASE)
+_MAGNET_IN_TEXT_RE = re.compile(r"""magnet:\?[^\s"'<>《》「」【】，,；;！!。？、（）]+""", re.I)
+_HTTP_URL_BODY = r"""[^\x00-\x20\x7f-\U0010ffff"'<>;,!]+"""
+_HTTP_URL_IN_TEXT_RE = re.compile(r"https?://" + _HTTP_URL_BODY, re.I | re.ASCII)
+_GLUED_FRAGMENT_RE = re.compile("#" + _HTTP_URL_BODY)
+_HTTP_AUTHORITY_RE = re.compile(r"https?://([^/?#\s]*)", re.I | re.ASCII)
+_BARE_AUTHORITY_RE = re.compile(r"(?://)?([^/?#\s]+)(?=[/?#]|$)")
+_SUBDIR_LABEL_RE = re.compile(r"(?:#/list/share/[^?#]*|[?&](?:path|dir)=[^&#]*)\Z", re.I)
+_SUBDIR_TEXT_RE = re.compile(r"""[^\s"'<>《》「」【】，,；;！!]+""")
+_LEADING_SCHEME_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9+.-]*)\s*:")
+_SHARE_SCHEMES = frozenset({"http", "https", "magnet", "ed2k"})
+_CHAT_LINK_LABEL_RE = re.compile(r"^(?:Link|URL|Pan):(?i:https?)://")
+_KNOWN_URI_SCHEMES = frozenset({
+    "javascript", "vbscript", "data", "file", "gopher", "blob", "about", "ftp", "ftps", "sftp",
+    "ssh", "telnet", "mailto", "chrome", "edge", "view-source", "filesystem",
+    "chrome-extension", "moz-extension", "tel", "sms", "ws", "wss", "intent", "ms-msdt",
+    "smb", "ldap", "ldaps", "dict", "jar", "php", "expect", "itms", "itms-services",
+    "market", "weixin", "alipays", "thunder",
+})
+_PWD_KEYS = ("pwd", "password", "passcode", "receive_code", "accesscode", "sharepwd", "passwd")
+_QUERY_PWD_RE = re.compile(r"([?&](?:" + "|".join(_PWD_KEYS) + r")=)([^&#]*)", re.I)
+_PWD_PREFIX_RE = re.compile(r"[A-Za-z0-9_-]{1,16}")
+
+
+def _normalize_separators(text: str) -> str:
+    return _URL_SEPARATOR_RE.sub(lambda m: _FULLWIDTH_SEPARATORS[m[0]], text)
+
+
+def _clean_password(value: str) -> str:
+    # 显式参数是区分大小写的口令。聊天文案中的占位词由 _is_copy_passcode 排除。
+    prefix = _PWD_PREFIX_RE.match(value)
+    return prefix[0] if prefix and "://" not in value else ""
+
+
+def is_short_share_passcode(fragment: str) -> bool:
+    return fragment.lower() not in _PWD_NOISE and bool(re.fullmatch(r"[A-Za-z0-9]{4,8}", fragment))
+
+
+def _is_copy_passcode(cand: str, *, structured: bool = False) -> bool:
+    # 官方分享模板和紧贴链接的括号注记有明确的口令字段，允许恰好拼作占位词的短码。
+    if structured and cand.lower() in {"none", "null"}:
+        return True
+    return is_short_share_passcode(cand) and not re.fullmatch(r"(?:19|20)\d{2}|\d{3,4}p", cand, re.I)
+
+
+def _strip_glued_passcode_prefix(prefix: str) -> str:
+    """只移动下标，避免每剥离一个 %20 就复制整段 URL。"""
+    def skip_spaces(end: int) -> int:
+        while end:
+            if prefix[end - 1] == "+":
+                end -= 1
+            elif prefix.endswith("%20", 0, end):
+                end -= 3
+            else:
+                break
+        return end
+
+    end = skip_spaces(len(prefix))
+    if opener := _GLUED_OPEN_RE.search(prefix, 0, end):
+        end = skip_spaces(opener.start())
+    return prefix[:end]
 
 
 def _detach_glued_passcode_from_url(url: str) -> tuple[str, str]:
     """拆离直接粘在 URL 路径或查询值尾部的中文/URL 编码「（访问码：xxxx）」「（提取码：xxxx）」。"""
+    if note := _HASH_PWD_NOTE_RE.search(url):
+        url = url[:note.end()]
     m = _GLUED_PASSCODE_IN_URL_RE.search(url)
     if not m:
         return url, ""
-    cand = str(m.group(1) or "").strip()
-    cleaned = (url[: m.start()] + url[m.end() :]).rstrip("?&")
+    prefix = _strip_glued_passcode_prefix(url[:m.start()])
+    cand = m[1]
+    if cand.lower() in _PWD_NOISE and url.startswith("://", m.end()):
+        return prefix.rstrip("?&"), ""
+    cleaned = (prefix + url[m.end():]).rstrip("?&")
     cleaned = re.sub(r"\?&+", "?", cleaned)
     cleaned = re.sub(r"&{2,}", "&", cleaned)
-    if cand and not re.fullmatch(r"(?:19|20)\d{2}", cand) and not re.fullmatch(r"\d{3,4}p", cand, re.I):
+    if _is_copy_passcode(cand, structured=True):
         return cleaned, cand
     return cleaned, ""
 
 
 def extract_share_url_from_text(raw_text: str | None) -> str:
     """从网盘官方复制的整段分享文案中抽取纯净链接，并将周边或尾部粘连的「提取码/访问码/密码/口令」合入 URL query。"""
-    text = html.unescape(str(raw_text or "").strip())
+    raw = str(raw_text or "").strip()
+    text = html.unescape(raw).translate(_INVISIBLE).strip()
     if not text or text.lower().startswith(("magnet:", "ed2k:")):
         return text
-    if not re.search(r"\s", text) and text.lower().startswith(("http://", "https://")):
-        cleaned, glued_pwd = _detach_glued_passcode_from_url(text)
-        if glued_pwd:
-            if not _HAS_QUERY_PWD_RE.search(cleaned):
-                before_hash, hash_sep, frag = cleaned.partition("#")
-                sep = "&" if "?" in before_hash else "?"
-                return f"{before_hash}{sep}pwd={glued_pwd}{hash_sep}{frag}"
-            return cleaned
-        return text
-    m_url = _HTTP_URL_IN_TEXT_RE.search(text)
+    # 仅探测串移除控制符，保留原文换行用于区分提取码和下一条消息。
+    probe = _PROBE_CONTROLS.sub("", text)
+    # 仅兼容三种原样紧贴官方链接的群聊标签，不放行经混淆或嵌套的协议。
+    if leading := _LEADING_SCHEME_RE.match(probe):
+        scheme = leading[1].lower()
+        pos = leading.end()
+        if scheme not in _SHARE_SCHEMES:
+            attached = pos < len(probe) and not probe[pos].isspace()
+            if scheme in _KNOWN_URI_SCHEMES:
+                return ""
+            if attached and not (_CHAT_LINK_LABEL_RE.match(raw) and AdapterFactory.get_drive_type_by_url(raw[pos:])):
+                return ""
+    text = _normalize_separators(text)
+    start = _SHARE_START_RE.search(text)
+    if not start or start.start() > 0:
+        # 无协议链接也拒绝用户信息，且不能从其他主机的路径或参数里截取链接。
+        authority = _BARE_AUTHORITY_RE.match(text)
+        if authority and (not start or authority.end() <= start.start()):
+            if "@" in authority[1] or "\\" in authority[1]:
+                return ""
+            if start and ("." in authority[1] or text.startswith("//")):
+                return ""
+    if not start:
+        magnet = _MAGNET_IN_TEXT_RE.search(text)
+        return magnet[0] if magnet else text
+    if start["bare"]:
+        text = text[:start.start()] + "https://" + text[start.start():].removeprefix("//")
+    # 在聊天标点截断前检查整个授权段，避免用户信息中的标点隐藏 @。
+    authority = _HTTP_AUTHORITY_RE.match(text, start.start())
+    if not authority or "@" in authority[1] or "\\" in authority[1]:
+        return ""
+    m_url = _HTTP_URL_IN_TEXT_RE.match(text, start.start())
     if not m_url:
-        return text
-    url = m_url.group(0).rstrip(".,;!?）)】]>\"'，。；：:")
-    url, glued_pwd = _detach_glued_passcode_from_url(url)
-    tail = text[m_url.end():]
+        return ""
     head = text[:m_url.start()]
-    pwd = glued_pwd
+    tail = text[m_url.end():]
+    url = m_url[0].rstrip(".,;!?()]>\"'")
+    # 仅子目录的显示名允许中文和括号。保留群聊里的 fid-名称，普通参数在文案前截止。
+    if _SUBDIR_LABEL_RE.search(url) and (label := _SUBDIR_TEXT_RE.match(tail)):
+        url = m_url[0] + label[0]
+        tail = tail[label.end():]
+    if next_url := _NEXT_URL_RE.search(tail):
+        tail = tail[:next_url.start()]
+    # ASCII 链接在中文处截止。仅接回紧贴的提取码和子目录锚点，兼容 ?提取码%EF%BC%9Axxxx#/list/share/...
+    offset = 1 if tail.startswith(("（", "【")) else 0
+    if glued := _GLUED_PASSCODE_IN_URL_RE.match(tail, offset):
+        fragment = _GLUED_FRAGMENT_RE.match(tail, glued.end())
+        end = fragment.end() if fragment else glued.end()
+        url += tail[:end]
+        tail = tail[end:]
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        if not host or ":" in host or re.fullmatch(r"[\d.]+", host):
+            return ""
+        if parsed.netloc.endswith(":") or parsed.port == 0:
+            return ""
+    except ValueError as exc:
+        logger.debug("share url malformed during extraction: %s", type(exc).__name__)
+        return ""
+    if head and _NEXT_URL_RE.search(head):
+        head = ""
+    url, pwd = _detach_glued_passcode_from_url(url)
     if not pwd:
         for chunk in (tail, head):
             if not chunk:
@@ -246,10 +310,15 @@ def extract_share_url_from_text(raw_text: str | None) -> str:
             m_pwd = _EXTRACT_CODE_INLINE_RE.search(chunk)
             if m_pwd:
                 cand = str(m_pwd.group(1) or "").strip()
-                if cand and not re.fullmatch(r"(?:19|20)\d{2}", cand) and not re.fullmatch(r"\d{3,4}p", cand, re.I):
+                structured = chunk == tail and (
+                    chunk.startswith(("（", "【", "(", "[")) or ("分享" in head and "链接" in head)
+                )
+                if _is_copy_passcode(cand, structured=structured):
                     pwd = cand
                     break
-    if pwd and not _HAS_QUERY_PWD_RE.search(url) and not extract_passcode_from_url_parts(url):
+    if _QUERY_PWD_RE.search(url):
+        url = _QUERY_PWD_RE.sub(lambda m: m[1] + _clean_password(unquote(m[2]).strip()), url)
+    elif pwd and not extract_passcode_from_url_parts(url):
         before_hash, hash_sep, frag = url.partition("#")
         sep = "&" if "?" in before_hash else "?"
         url = f"{before_hash}{sep}pwd={pwd}{hash_sep}{frag}"
@@ -264,7 +333,12 @@ def sanitize_share_url(raw_url: str | None) -> str:
     text = text.rstrip(".,;!?）)】]>\"'")
     if not text or text.lower().startswith("magnet:"):
         return text
-    parsed = urlparse(text)
+    try:
+        parsed = urlparse(text)
+        _ = parsed.hostname
+    except ValueError as exc:
+        logger.debug("share url malformed during sanitize: %s", type(exc).__name__)
+        return ""
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         return text
     clean_query = (parsed.query or "").rstrip("&")
@@ -288,9 +362,9 @@ def extract_passcode_from_url_parts(query: str, fragment: str = "") -> str:
     for raw_part in (query, fragment):
         if not raw_part:
             continue
-        decoded = unquote(html.unescape(str(raw_part)))
+        decoded = _normalize_separators(unquote(html.unescape(str(raw_part))).translate(_INVISIBLE))
         m = _EXTRACT_CODE_INLINE_RE.search(decoded)
-        if m:
+        if m and m[1].lower() not in _PWD_NOISE:
             return str(m.group(1) or "").strip()
     return ""
 
@@ -305,7 +379,11 @@ def normalize_share_identity(url: str, drive_type: str | None = None) -> tuple[s
     raw = sanitize_share_url(url)
     if not raw:
         return None
-    if raw.lower().startswith("magnet:"):
+    dt = _canonical_drive(AdapterFactory.get_drive_type_by_url(raw))
+    requested = _canonical_drive(drive_type)
+    if not dt or (requested and dt != requested):
+        return None
+    if dt == "magnet":
         m = _MAGNET_BTIH_RE.search(raw)
         if not m:
             return None
@@ -321,12 +399,12 @@ def normalize_share_identity(url: str, drive_type: str | None = None) -> tuple[s
             norm_hash = btih
         return ("magnet", norm_hash, "", "")
 
-    parsed = urlparse(raw)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-        return None
-
-    dt = _detect_drive_from_host(parsed.hostname or "", hint=drive_type)
-    if not dt:
+    try:
+        parsed = urlparse(raw)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or "@" in parsed.netloc:
+            return None
+    except ValueError as exc:
+        logger.debug("share url malformed during normalize: %s", type(exc).__name__)
         return None
 
     path = parsed.path or ""
@@ -335,12 +413,10 @@ def normalize_share_identity(url: str, drive_type: str | None = None) -> tuple[s
 
     share_code = ""
     subdir_fid = ""
-    pwd = _first_param(qs, ("pwd", "password", "passcode", "receive_code", "accesscode", "sharepwd", "passwd"))
-    if not pwd:
-        pwd = _first_param(frag_qs, ("pwd", "password", "passcode", "receive_code", "accesscode", "sharepwd", "passwd"))
+    pwd = _first_param(qs, _PWD_KEYS) or _first_param(frag_qs, _PWD_KEYS)
     if not pwd:
         pwd = extract_passcode_from_url_parts(parsed.query or "", parsed.fragment or "")
-    if not pwd and dt in ("115", "baidu", "cloud189") and re.fullmatch(r"[A-Za-z0-9]{4,8}", frag_path):
+    if not pwd and dt in ("115", "baidu", "cloud189") and is_short_share_passcode(frag_path):
         pwd = frag_path
 
     if dt == "aliyun":
@@ -398,10 +474,6 @@ def normalize_share_identity(url: str, drive_type: str | None = None) -> tuple[s
             if m_gy:
                 share_code = m_gy.group(1)
         subdir_fid = _clean_subdir_fid(_first_param(qs, ("parentid", "parent_id", "pdir_fid", "fid", "fileid")) or _first_param(frag_qs, ("parentid", "parent_id", "pdir_fid", "fid", "fileid")))
-        if not subdir_fid and frag_path:
-            m_gy_f = re.search(r"(?:^|/)share/([A-Za-z0-9_-]{2,128})", frag_path, re.IGNORECASE)
-            if m_gy_f:
-                subdir_fid = _clean_subdir_fid(m_gy_f.group(1))
     else:
         m_s = _SHARE_CODE_S_RE.search(path)
         if m_s:
@@ -413,25 +485,23 @@ def normalize_share_identity(url: str, drive_type: str | None = None) -> tuple[s
         return None
 
     # 通用 `#/list/share/<subdir_fid>` 及显式 query fid 提取
-    if not subdir_fid:
-        m_ls = _LIST_SHARE_FID_RE.search(frag_path)
-        if m_ls:
-            subdir_fid = _clean_subdir_fid(m_ls.group(1), from_list_share=True, drive_type=dt)
+    if not subdir_fid and (m_ls := _LIST_SHARE_FID_RE.search(frag_path)):
+        subdir_fid = _clean_subdir_fid(m_ls.group(1), from_list_share=True, drive_type=dt)
+    elif not subdir_fid and dt == "guangya":
+        m_gy_f = re.search(r"(?:^|/)share/([A-Za-z0-9_-]{2,128})", frag_path, re.IGNORECASE)
+        if m_gy_f:
+            subdir_fid = _clean_subdir_fid(m_gy_f.group(1))
     if not subdir_fid:
         subdir_fid = _clean_subdir_fid(
             _first_param(qs, ("fid", "cid", "parentfileid", "parent_id"))
             or _first_param(frag_qs, ("fid", "cid", "parentfileid", "parent_id"))
         )
 
-    return (dt, share_code, subdir_fid, pwd)
+    return (dt, share_code, subdir_fid, _clean_password(pwd))
 
 
 _QUARK_PATH_SEG_RE = re.compile(r"/(\w{32})-?([^/?#]+)?")
 _BARE_LINK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
-_SCHEMELESS_DRIVE_HOST_RE = re.compile(
-    r"(?:(?:yun|caiyun|mcloud)\.139\.com|(?:[a-z0-9-]+\.)?cloud\.189\.cn|content\.21cn\.com|(?:www\.|app\.)?(?:guangyapan\.com|guangya\.cn))[^\s\"'<>《》「」【】（）()，,；;！!]*",
-    re.IGNORECASE,
-)
 
 
 def extract_share_url_for_adapter(
@@ -448,7 +518,7 @@ def extract_share_url_for_adapter(
 
     统一收口 query + fragment + 大小写无关密码键 + 整段文案/编码括号粘连，消除适配器各自手写正则漂移。
     """
-    raw = str(url or "").strip()
+    raw = str(url or "").translate(_INVISIBLE).strip()
     if not raw:
         return None, "", default_pdir_fid, []
 
@@ -456,13 +526,7 @@ def extract_share_url_for_adapter(
     if allow_bare_code and "/" not in raw and _BARE_LINK_ID_RE.fullmatch(raw):
         return raw, "", default_pdir_fid, []
 
-    candidate = raw
-    if not re.search(r"https?://", candidate, re.IGNORECASE):
-        m_host = _SCHEMELESS_DRIVE_HOST_RE.search(candidate)
-        if m_host:
-            candidate = candidate[: m_host.start()] + "https://" + candidate[m_host.start() :]
-
-    clean_url = sanitize_share_url(candidate)
+    clean_url = sanitize_share_url(raw)
     ident = normalize_share_identity(clean_url, drive_type=canon_dt)
     if not ident:
         return None, "", default_pdir_fid, []
@@ -581,7 +645,7 @@ def _parse_cn_or_int_season(token: str) -> int | None:
     t = str(token or "").strip()
     if t.isdigit():
         val = int(t)
-        return val if 1 <= val <= 50 else None
+        return val if 0 <= val <= 50 else None
     if t in _CN_DIGIT_MAP:
         return _CN_DIGIT_MAP[t]
     if t.startswith("十") and len(t) == 2 and t[1] in _CN_DIGIT_MAP:
@@ -598,7 +662,7 @@ def _parse_datetime_utc(raw: str | None) -> datetime | None:
         try:
             dt = datetime.fromisoformat(candidate)
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
             return dt.astimezone(timezone.utc)
         except ValueError as exc:
             logger.debug("resource_share_identity skip datetime candidate=%r: %s", candidate, exc)
@@ -649,13 +713,39 @@ def compute_suggestion_rank_score(
     ep_score = 30
     episode_hint = ""
     m_full = _FULL_SERIES_RE.search(combined)
+    m_date_full = _UPDATED_DATE_FULL_RE.search(combined)
+    m_date_c8 = _UPDATED_DATE_COMPACT8_RE.search(combined)
+    m_date_dot = _UPDATED_DATE_DOT_RE.search(combined)
+    m_date_mmdd = _UPDATED_DATE_MMDD_RE.search(combined)
     m_upd = _UPDATED_TO_EP_RE.search(combined)
     m_rng = _EP_RANGE_RE.search(combined)
+
+    prefixed_date_hint = ""
+    bare_date_hint = ""
+    if m_date_full:
+        fmt = f"更至 {int(m_date_full.group(3)):02d}.{int(m_date_full.group(4)):02d}"
+        if m_date_full.group(1):
+            prefixed_date_hint = fmt
+        else:
+            bare_date_hint = fmt
+    elif m_date_c8:
+        fmt = f"更至 {int(m_date_c8.group(3)):02d}.{int(m_date_c8.group(4)):02d}"
+        if m_date_c8.group(1):
+            prefixed_date_hint = fmt
+        else:
+            bare_date_hint = fmt
+    elif m_date_dot:
+        prefixed_date_hint = f"更至 {int(m_date_dot.group(1)):02d}.{int(m_date_dot.group(2)):02d}"
+    elif m_date_mmdd:
+        prefixed_date_hint = f"更至 {int(m_date_mmdd.group(1)):02d}.{int(m_date_mmdd.group(2)):02d}"
 
     if m_full:
         ep_score = 210
         cnt = m_full.group(1)
         episode_hint = f"全{cnt}集" if cnt else "全集"
+    elif prefixed_date_hint:
+        ep_score = 130
+        episode_hint = prefixed_date_hint
     elif m_upd:
         ep_num = int(m_upd.group(1))
         ep_score = min(220, 100 + min(120, ep_num * 3))
@@ -664,10 +754,13 @@ def compute_suggestion_rank_score(
         e1, e2 = int(m_rng.group(1)), int(m_rng.group(2))
         ep_score = min(220, 100 + min(120, max(e1, e2) * 3))
         episode_hint = f"E{e1:02d}-E{e2:02d}"
+    elif bare_date_hint and (detected_season is not None or "期" in combined or "综艺" in combined):
+        ep_score = 130
+        episode_hint = bare_date_hint
     elif parsed.ep_end is not None and parsed.ep_start is not None and parsed.ep_end > parsed.ep_start:
         ep_score = min(220, 100 + min(120, parsed.ep_end * 3))
         episode_hint = f"E{parsed.ep_start:02d}-E{parsed.ep_end:02d}"
-    elif parsed.ep_start is not None:
+    elif parsed.ep_start is not None and not (1900 <= int(parsed.ep_start) <= 2099):
         ep_score = min(180, 80 + min(100, parsed.ep_start * 2))
         episode_hint = f"E{parsed.ep_start:02d}"
 
@@ -676,7 +769,7 @@ def compute_suggestion_rank_score(
     elif detected_season is not None:
         episode_hint = f"S{detected_season:02d}"
 
-    if target_season is not None and target_season > 0:
+    if target_season is not None:
         if detected_season == target_season:
             ep_score += 120
         elif detected_season is not None and detected_season != target_season:
@@ -701,7 +794,7 @@ def compute_suggestion_rank_score(
             fresh_score = 10
 
     # 4. 预告/花絮/样片惩罚（-200）与非精确相关标题降权（-220，保证精确同剧永远高于衍生/续作）
-    penalty = 0
+    penalty = 300 if re.search(r"\.(?:exe|apk|bat)\b", combined, re.I) else 0
     if _TRAILER_NOISE_RE.search(combined) and not m_full and not m_upd and not m_rng:
         penalty += 200
     if str(item.get("title_match_tier") or "").strip().lower() == "related":
@@ -777,16 +870,17 @@ def filter_and_annotate_suggestions_by_title(
         if len(c_raw) >= 2 and c_raw not in target_compacts:
             target_compacts.append(c_raw)
 
+    from app.services.resource_search_builtin import is_hard_spam_search_entry
+
+    clean = [x for x in items if isinstance(x, dict) and not is_hard_spam_search_entry(x.get("taskname"), x.get("content"))]
+    removed = len(items) - len(clean)
     if not target_compacts:
-        return list(items), 0
+        return clean, removed
 
     kept: list[dict[str, Any]] = []
-    removed = 0
     tid_int = int(tmdb_id) if (tmdb_id is not None and int(tmdb_id) > 0) else None
 
-    for item in items:
-        if not isinstance(item, dict):
-            continue
+    for item in clean:
         item_tid = item.get("tmdb_id") or item.get("tmdbId")
         if tid_int is not None and item_tid is not None:
             try:
@@ -958,11 +1052,8 @@ def build_re0_openapi_params(keyword: str, deep: int, cfg: dict[str, Any] | None
 
 
 def prioritize_re0_detail_paths(
-    html_search: str,
-    detail_paths: list[str],
-    *,
-    tmdb_id: Any = None,
-    keyword: str = "",
+    html_search: str, detail_paths: list[str], *,
+    tmdb_id: Any = None, keyword: str = "",
 ) -> list[str]:
     """RE0 Cookie 网页检索模式优先挑选附近包含目标 `tmdb_id` 或精确片名的详情链接。"""
     if not detail_paths or len(detail_paths) <= 1:
@@ -1019,16 +1110,16 @@ def derive_target_season_for_task(
 ) -> int | None:
     """推导追剧任务当前目标季号（严禁访问不存在的 `task.season` 列）。"""
     extra = _parse_task_extra(task)
-    for key in ("target_season", "season", "only_after_season"):
-        val = extra.get(key)
-        if val is not None and not isinstance(val, bool):
-            try:
-                iv = int(val)
-                if iv > 0:
-                    return iv
-            except (TypeError, ValueError) as exc:
-                logger.debug("resource_share_identity skip non-int season key=%s: %s", key, exc)
-                continue
+    locked = _configured_target_season(extra)
+    if locked is not None:
+        return locked
+    floor = extra.get("only_after_season")
+    if floor is not None and not isinstance(floor, bool):
+        try:
+            if int(floor) > 0:
+                return int(floor)
+        except (TypeError, ValueError) as exc:
+            logger.debug("resource_share_identity skip non-int only_after_season: %s", exc)
 
     task_id = int(getattr(task, "id", 0) or 0)
     max_season: int | None = None
@@ -1106,19 +1197,28 @@ _RE_EXPLICIT_SEASON_RANGE_CN = re.compile(
 )
 _RE_EXPLICIT_SEASON_ALL_N_CN = re.compile(r"全\s*([0-9一二两三四五六七八九十]{1,3})\s*季")
 _RE_EXPLICIT_SEASON_SINGLE_S = re.compile(r"(?<![A-Za-z0-9])S0*(\d{1,2})(?:E\d{1,4})?(?![A-Za-z0-9])", re.IGNORECASE)
-_RE_EXPLICIT_SEASON_SINGLE_EN = re.compile(r"\bSeason\s*0*(\d{1,2})\b", re.IGNORECASE)
+_RE_JOINED_SEASON_EPISODE = re.compile(r"(?<=[a-z0-9])S(\d{1,2})E\d{1,4}(?!\d)", re.I)
+# 与媒体解析器的 2x01 季集标记一致，禁止截取 1920x1080 的末两位作为季号。
+_RE_X_SEASON_EPISODE = re.compile(r"(?<!\d)(\d{1,2})x\d{1,6}(?!\d)", re.I)
+_RE_EXPLICIT_SEASON_SINGLE_EN = re.compile(r"(?<![a-z])Season[ ._-]*0*(\d{1,2})(?!\d)", re.IGNORECASE)
+_RE_SPECIALS = re.compile(r"(?<![a-z])Specials(?![a-z])|特别篇|特別篇", re.I)
 _RE_EXPLICIT_SEASON_SINGLE_CN = re.compile(r"第\s*([0-9一二两三四五六七八九十百零〇]{1,4})\s*季")
 
 
 def extract_explicit_target_season(task: Any) -> int | None:
     """INV-67 (Issue #11): 仅提取用户显式锁定的目标季（`extra['target_season']` / `extra['season']`），绝不把 `only_after_season` 当死锁。"""
-    extra = _parse_task_extra(task)
+    return _configured_target_season(_parse_task_extra(task))
+
+
+def _configured_target_season(extra: dict[str, Any]) -> int | None:
     for key in ("target_season", "season"):
         val = extra.get(key)
-        if val is not None and not isinstance(val, bool):
+        if isinstance(val, bool):
+            return None  # 配置类型错误，不能将开关或其旧字段解释为季号。
+        if val is not None:
             try:
                 iv = int(val)
-                if iv > 0:
+                if iv >= 0:
                     return iv
             except (TypeError, ValueError) as exc:
                 logger.debug("extract_explicit_target_season skip non-int key=%s: %s", key, exc)
@@ -1152,27 +1252,30 @@ def extract_explicit_seasons_from_texts(texts: Iterable[str]) -> set[int]:
         txt = str(raw or "").strip()
         if not txt:
             continue
+        if _RE_SPECIALS.search(txt):
+            seasons.add(0)
         for pat in (_RE_EXPLICIT_SEASON_RANGE_S, _RE_EXPLICIT_SEASON_RANGE_EN):
             for m in pat.finditer(txt):
                 a, b = int(m.group(1)), int(m.group(2))
-                if 1 <= a <= b <= 99 and (b - a) <= 30:
+                if 0 <= a <= b <= 99 and (b - a) <= 30:
                     seasons.update(range(a, b + 1))
         for m in _RE_EXPLICIT_SEASON_RANGE_CN.finditer(txt):
             a, b = parse_cn_number(m.group(1)), parse_cn_number(m.group(2))
-            if a and b and 1 <= a <= b <= 99 and (b - a) <= 30:
+            if a is not None and b is not None and 0 <= a <= b <= 99 and (b - a) <= 30:
                 seasons.update(range(a, b + 1))
         for m in _RE_EXPLICIT_SEASON_ALL_N_CN.finditer(txt):
             n = parse_cn_number(m.group(1))
             if n and 2 <= n <= 30:
                 seasons.update(range(1, n + 1))
-        for pat in (_RE_EXPLICIT_SEASON_SINGLE_S, _RE_EXPLICIT_SEASON_SINGLE_EN):
+        for pat in (_RE_EXPLICIT_SEASON_SINGLE_S, _RE_JOINED_SEASON_EPISODE,
+                    _RE_X_SEASON_EPISODE, _RE_EXPLICIT_SEASON_SINGLE_EN):
             for m in pat.finditer(txt):
                 v = int(m.group(1))
-                if 1 <= v <= 99:
+                if 0 <= v <= 99:
                     seasons.add(v)
         for m in _RE_EXPLICIT_SEASON_SINGLE_CN.finditer(txt):
             v = parse_cn_number(m.group(1))
-            if v and 1 <= v <= 99:
+            if v is not None and 0 <= v <= 99:
                 seasons.add(v)
     return seasons
 
@@ -1183,12 +1286,13 @@ def is_foreign_explicit_season_candidate(
     *,
     max_tmdb_season: int | None = None,
 ) -> bool:
-    """INV-67 (Issue #11): 仅当候选显式季集合非空且不含目标季（或全超 TMDB 季数上限）时淘汰，完整保护多季合集包与无季标真源。"""
+    """无季标可继续预览，S00 拒绝混季，常规季保留包含目标季的合集。"""
     seasons = extract_explicit_seasons_from_texts(texts)
     if not seasons:
         return False
-    if explicit_target_season is not None and int(explicit_target_season) > 0:
-        if int(explicit_target_season) not in seasons:
+    if explicit_target_season is not None:
+        target = int(explicit_target_season)
+        if target not in seasons or (target == 0 and seasons != {0}):
             return True
     if max_tmdb_season is not None and int(max_tmdb_season) > 0:
         if min(seasons) > int(max_tmdb_season):
@@ -1232,10 +1336,12 @@ def adjust_multi_season_title_progress(
       无 `tv_seasons` 时返回 `(None, None)` 送入 `unknown_candidates` 交由目录预览确认。
     """
     explicit_seasons = extract_explicit_seasons_from_texts([title])
+    if explicit_target_season == 0:
+        return (0, episode) if explicit_seasons == {0} else (None, None)
     if len(explicit_seasons) < 2:
         return season, episode
     max_s = max(explicit_seasons)
-    if explicit_target_season is not None and int(explicit_target_season) > 0:
+    if explicit_target_season is not None:
         target_s = int(explicit_target_season)
         if target_s in explicit_seasons and target_s < max_s:
             ep_cnt = _lookup_tv_season_episode_count(tv_seasons, target_s)
@@ -1252,6 +1358,40 @@ def adjust_multi_season_title_progress(
     return season, episode
 
 
+def confirmed_special_episodes(preview: Any) -> dict[str, int]:
+    """只取文件或其所属目录明确标为 S00 的集号，不借用帖子、任务或默认季号。"""
+    from app.services import drama_variety as variety
+    from app.services.library_episode_dedup import extract_episode_signature
+    from app.services.media_parser import is_video_filename
+    from app.services.task_savepath_snapshot import is_whole_episode
+
+    latest = getattr(preview, "latest_video", None)
+    read = latest.get if isinstance(latest, dict) else lambda key: getattr(latest, key, None)
+    roots = getattr(preview, "root_dir_names", None) or []
+    paths = getattr(preview, "sample_directories", None) or {}
+    names = dict.fromkeys(filter(None, [read("name"), *(getattr(preview, "sample_names", None) or []), *paths]))
+    texts = [getattr(preview, "share_title", ""), *roots, *names, *(d for dirs in paths.values() for d in dirs)]
+    if (extract_explicit_seasons_from_texts(texts) != {0} or read("season") not in (None, 0)
+            or any(sn != 0 for sn, _ in getattr(preview, "episode_pairs", None) or ())):
+        return {}
+    confirmed = {}
+    for name in names:
+        dirs = paths.get(name, roots if len(roots) == 1 else [])
+        if extract_explicit_seasons_from_texts([name, *dirs]) != {0}:
+            continue
+        # 仅在明确锁定第 0 季时将“特别篇”视为季标。预告、花絮与分段仍不放行。
+        clean = _RE_SPECIALS.sub("S00", name)
+        if (not is_video_filename(name) or not is_whole_episode(clean) or variety.period_of(name)
+                or variety.excluded(clean, [_RE_SPECIALS.sub("S00", d) for d in dirs])):
+            continue
+        ep = extract_episode_signature(clean).get("episode")
+        if ep is None and name == read("name"):
+            ep = read("episode")
+        if ep is not None and int(ep) > 0:
+            confirmed[name] = int(ep)
+    return confirmed
+
+
 def resolve_explicit_season_candidate_progress(
     *,
     title: str,
@@ -1265,11 +1405,19 @@ def resolve_explicit_season_candidate_progress(
     tv_seasons: list[dict[str, Any]] | None = None,
 ) -> tuple[int | None, int | None]:
     """INV-67 ([P1-4]): 提取候选源中真实属于 `explicit_target_season` 的 `(season, episode)`，严禁跨季嫁接集号。"""
-    if explicit_target_season is None or int(explicit_target_season) <= 0:
+    if explicit_target_season == 0:
+        if is_foreign_explicit_season_candidate([title], 0):
+            return None, None
+        ep = max(confirmed_special_episodes(preview).values(), default=None)
+        return (0, ep) if ep is not None else (None, None)
+    if explicit_target_season is None:
         adj_ts, adj_te = adjust_multi_season_title_progress(
             title, title_season, title_episode, explicit_target_season=None, tv_seasons=tv_seasons
         )
-        return (adj_ts or latest_season or fallback_season), (adj_te or latest_episode)
+        if latest_season == 0:
+            return 0, latest_episode
+        sn = adj_ts if adj_ts is not None else latest_season
+        return (sn if sn is not None else fallback_season), (adj_te or latest_episode)
 
     from app.services.library_episode_dedup import extract_episode_signature
 
@@ -1301,13 +1449,16 @@ def resolve_explicit_season_candidate_progress(
             logger.debug("resolve_explicit_season_candidate_progress skip name=%s err=%s", nm, exc)
     if latest is not None:
         try:
-            ls_raw = int(getattr(latest, "season", None) or 0)
+            raw_season = getattr(latest, "season", None)
+            ls_raw = int(raw_season) if raw_season is not None else None
             le_raw = int(getattr(latest, "episode", None) or 0)
             if ls_raw == target_s and le_raw > 0 and (sample_target_ep is None or le_raw > sample_target_ep):
                 sample_target_ep = le_raw
         except (TypeError, ValueError) as exc:
             logger.debug("resolve_explicit_season_candidate_progress skip latest int err=%s", exc)
 
+    if sample_target_ep is None and (latest_season == 0 or getattr(latest, "season", None) == 0):
+        return None, None
     if len(cand_seasons) >= 2:
         max_s = max(cand_seasons)
         if target_s < max_s and target_s in cand_seasons:

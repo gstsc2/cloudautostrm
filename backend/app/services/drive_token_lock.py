@@ -13,7 +13,7 @@ from contextlib import contextmanager
 import time
 from typing import Any, Iterator
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, insert, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -55,11 +55,11 @@ def acquire_token_lock(
         db.flush()
         return True
 
-    # 2. 若行尚不存在则通过 SAVEPOINT 原子插入；若被他人持有效锁占用则主键冲突安全回退 False
+    # 2. 若行尚不存在则通过 SAVEPOINT + Core insert 原子插入（避免 ORM Identity Map 冲突告警）
     try:
         with db.begin_nested():
-            db.add(
-                DriveAccountTokenLock(
+            db.execute(
+                insert(DriveAccountTokenLock).values(
                     account_id=aid,
                     owner=owner,
                     refresh_token=refresh_token,
@@ -74,6 +74,23 @@ def acquire_token_lock(
         return False
 
 
+def verify_token_lock_owner(
+    db: Session,
+    *,
+    account_id: int,
+    owner: str,
+) -> bool:
+    """Verify the DB token lock row is still validly held by `owner` (fencing check)."""
+    row = db.scalar(
+        select(DriveAccountTokenLock)
+        .where(DriveAccountTokenLock.account_id == int(account_id))
+        .execution_options(populate_existing=True)
+    )
+    if row is None or row.owner != owner:
+        return False
+    return float(row.expires_at_epoch or 0.0) > time.time()
+
+
 def renew_token_lock(
     db: Session,
     *,
@@ -81,13 +98,19 @@ def renew_token_lock(
     owner: str,
     ttl_seconds: float = 30.0,
 ) -> bool:
-    row = db.get(DriveAccountTokenLock, int(account_id))
-    if row is None or row.owner != owner:
-        return False
     now = time.time()
-    row.expires_at_epoch = now + max(1.0, float(ttl_seconds))
+    exp = now + max(1.0, float(ttl_seconds))
+    res = db.execute(
+        update(DriveAccountTokenLock)
+        .where(
+            DriveAccountTokenLock.account_id == int(account_id),
+            DriveAccountTokenLock.owner == owner,
+            DriveAccountTokenLock.expires_at_epoch > now,
+        )
+        .values(expires_at_epoch=exp)
+    )
     db.flush()
-    return True
+    return int(getattr(res, "rowcount", 0) or 0) == 1
 
 
 def release_token_lock(db: Session, *, account_id: int, owner: str | None = None) -> bool:
@@ -130,11 +153,15 @@ def acquire_token_lock_with_wait(
     ttl_seconds: float = 30.0,
     wait_seconds: float = 3.0,
     poll_interval: float = 0.1,
+    allow_rollback: bool = True,
 ) -> bool:
     deadline = time.time() + max(0.0, float(wait_seconds))
     while True:
-        # P1-1 (B-02): 每次轮询前先结束旧读事务快照，确保 MySQL 下实时感知其他会话释放/更新的锁
-        db.rollback()
+        # P1-1 (B-02): 独立会话每次轮询前结束旧快照，共享会话仅 expire_all 绝不静默回滚调用方事务
+        if allow_rollback:
+            db.rollback()
+        else:
+            db.expire_all()
         if acquire_token_lock(
             db,
             account_id=account_id,
@@ -144,7 +171,8 @@ def acquire_token_lock_with_wait(
         ):
             return True
         # 抢锁失败后立即释放本次探测事务与锁，严禁带活跃事务 sleep 阻塞持锁方释放
-        db.rollback()
+        if allow_rollback:
+            db.rollback()
         if time.time() >= deadline:
             return False
         time.sleep(max(0.02, float(poll_interval)))

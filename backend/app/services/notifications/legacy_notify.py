@@ -888,6 +888,64 @@ def normalize_channel_id(raw: str | None) -> str:
     return _func_channel_id(text.lower())
 
 
+PLAYBACK_RISK_TEMPLATES = {
+    "playback_risk_freeze": {
+        "enabled": True, "label": "网盘账号风控冻结", "title": "播放账号已隔离 · {account_name}",
+        "body": "{drive_type} 网盘 · {account_name} 已冻结 {freeze_seconds} 秒\n触发原因：{reason}\n{action_advice}",
+    },
+    "playback_115_ip_conflict": {
+        "enabled": True, "label": "115 跨出口拦截", "title": "115 播放出口冲突 · {account_name}",
+        "body": "{reason}\n{action_advice}",
+    },
+    "playback_123_50006_surge": {
+        "enabled": True, "label": "123 网盘临时副本异常", "title": "123 网盘播放受限 · {account_name}",
+        "body": "{reason}\n{action_advice}",
+    },
+    "playback_failure_spike": {
+        "enabled": True, "label": "起播失败率告警与恢复", "title": "{drive_type} 起播{status} · 失败率 {failure_rate_pct}%",
+        "body": "{sample_total} 次起播，成功 {count} 次，失败 {failed_count} 次\n{reason}\n{action_advice}",
+    },
+}
+
+NOTIFY_EVENT_CATEGORIES = {
+    "subscription": "订阅追剧",
+    "transfer": "资源转存",
+    "organize": "整理入库",
+    "strm_sync": "同步与 STRM",
+    "health": "媒体库巡检",
+    "risk_alert": "播放风控告警",
+    "system": "系统与插件",
+}
+_EVENT_CATEGORY_BY_KEY = {
+    key: category
+    for category, keys in {
+        "subscription": ("sub_added", "sub_completed", "daily_subscription_digest"),
+        "transfer": ("drama_saved", "task_done", "task_partial"),
+        "organize": ("organize_done", "organize_failed", "organize_needs_confirm"),
+        "strm_sync": ("reconcile_partial", "strm_broken"),
+        "health": ("library_health_weekly",),
+        "risk_alert": ("account_offline", "edge_node_offline", "edge_webhook_failed", *PLAYBACK_RISK_TEMPLATES),
+        "system": ("backup_failed",),
+    }.items()
+    for key in keys
+}
+
+
+def resolve_event_category(event_key: str | None, ctx: dict[str, object] | None = None) -> str:
+    override = (ctx or {}).get("event_category")
+    if isinstance(override, str) and override in NOTIFY_EVENT_CATEGORIES:
+        return override
+    return _EVENT_CATEGORY_BY_KEY.get(str(event_key or "").strip(), "system")
+
+
+def channel_accepts_category(config: dict[str, object], channel_id: str, category: str) -> bool:
+    routes = config.get("__channel_event_routes")
+    if not isinstance(routes, dict):
+        return True
+    allowed = routes.get(normalize_channel_id(channel_id))
+    return allowed is None or (isinstance(allowed, list) and category in allowed)
+
+
 def list_configured_channel_ids(config: dict[str, object] | None) -> list[str]:
     """无锁返回给定配置下已填写凭据的内部 channel_id 列表（避免阻塞首页 /overview 等读路径）。"""
     merged = dict(DEFAULT_PUSH_CONFIG)

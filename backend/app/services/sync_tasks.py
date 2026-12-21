@@ -11,12 +11,14 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.errors import bad_request, not_found
+from app.core.path_utils import ensure_local_sync_root
 from app.models.drive_account import DriveAccount
 from app.models.task import Task
 from app.models.sync_execution import SyncExecution
 from app.models.sync_execution_file import SyncExecutionFile
 from app.models.sync_task import SyncTask
 from app.models.sync_task_drama_link import SyncTaskDramaLink
+from app.schemas.sync_task import SyncEndpoint
 from app.services.dl302_settings import extract_dl302_sync_base_path
 
 
@@ -118,15 +120,20 @@ def _validate_endpoint(db: Session, tp: str, path: str, account_id: Any = None, 
     if tp not in {"local", "openlist", "netdisk"}:
         raise bad_request("SYNC_ENDPOINT_INVALID", "无效的同步端点类型")
     if tp == "local":
-        root = _local_sync_root()
-        root.mkdir(parents=True, exist_ok=True)
+        local_sync_root()
         if account_id not in (None, "", 0, "0"):
             raise bad_request("SYNC_LOCAL_ACCOUNT_FORBIDDEN", "本地端点不允许绑定网盘账号")
         return tp, _validate_local_relative(path), None
     if tp == "openlist":
         if account_id not in (None, "", 0, "0"):
             raise bad_request("SYNC_OPENLIST_ACCOUNT_FORBIDDEN", "OpenList 端点不允许绑定网盘账号")
-        return tp, _normalize_posix_abs_path(path, error_code="SYNC_OPENLIST_PATH_INVALID", error_message="OpenList 路径不能为空"), None
+        from app.services.openlist_mount_mappings import strict_path
+
+        raw = str(path or "").strip()
+        normalized = strict_path(raw if raw.startswith("/") else "/" + raw)
+        if not normalized and raw != "/":
+            raise bad_request("SYNC_OPENLIST_PATH_INVALID", "OpenList 目录路径无效，请检查目录层级")
+        return tp, normalized or "/", None
     account = _validate_netdisk_account(db, account_id, account_name)
     netdisk_path = _normalize_posix_abs_path(path, error_code="SYNC_NETDISK_PATH_INVALID", error_message="网盘路径不能为空")
     base_path = get_netdisk_sync_base_path(account)
@@ -144,6 +151,31 @@ def _validate_endpoint_combo(source_type: str, target_type: str) -> None:
             "SYNC_BACKEND_UNAVAILABLE",
             "暂不支持「本地 ↔ 原生网盘」直连同步；如需本地与网盘互传，请将网盘端改选为「OpenList」并在同步页右上角配置 OpenList 地址",
         )
+
+
+def validate_sync_task(
+    task: SyncTask, *, source: tuple[str, str, int | None] | None = None,
+    target: tuple[str, str, int | None] | None = None, mode: str | None = None,
+) -> None:
+    """保存和执行共用同一套规则。局部修改先与原任务合并，校验通过后再写入。"""
+    from app.extensions.runtime.sync_openlist_delete_guard import check_roots
+
+    st, sp, sa = source or (task.source_type, task.source_path, task.source_account_id)
+    tt, tp, ta = target or (task.target_type, task.target_path, task.target_account_id)
+    mode = task.mode if mode is None else mode
+    _validate_endpoint_combo(st, tt)
+    if mode not in {"one_way", "two_way"}:
+        raise bad_request("SYNC_MODE_INVALID", "无效的同步模式")
+    if st == tt == "netdisk" and mode == "two_way":
+        raise bad_request("SYNC_MODE_INVALID", "网盘之间暂不支持双向同步，请改为单向同步。")
+    try:
+        check_roots(
+            SyncEndpoint(type=st, path=sp, account_id=sa),
+            SyncEndpoint(type=tt, path=tp, account_id=ta),
+            _local_sync_root(),
+        )
+    except RuntimeError as exc:
+        raise bad_request("SYNC_ENDPOINT_COMBO_INVALID", str(exc)) from exc
 
 
 def list_sync_tasks(db: Session) -> list[SyncTask]:
@@ -179,10 +211,7 @@ def create_sync_task(
 
         ensure_account_allows_ingest(db, account=db.get(DriveAccount, int(sa)), scene="跨盘同步源账号")
     tt, tp, ta = _validate_endpoint(db, target.get("type"), target.get("path"), target.get("account_id"), target.get("account_name", ""))
-    _validate_endpoint_combo(st, tt)
     mode = str(mode or "one_way").strip() or "one_way"
-    if mode not in {"one_way", "two_way"}:
-        raise bad_request("SYNC_MODE_INVALID", "无效的同步模式")
     task = SyncTask(
         uid=uuid.uuid4().hex,
         name=str(name or "").strip(),
@@ -199,6 +228,7 @@ def create_sync_task(
         created_at=datetime.now(timezone.utc).replace(tzinfo=None),
         updated_at=datetime.now(timezone.utc).replace(tzinfo=None)
     )
+    validate_sync_task(task)
     db.add(task)
     db.flush()
     _replace_drama_links(db, sync_task_uid=str(task.uid), drama_task_uids=drama_task_uids)
@@ -207,26 +237,25 @@ def create_sync_task(
 
 def update_sync_task(db: Session, sync_task_id: int, **payload: Any) -> SyncTask:
     task = get_sync_task(db, sync_task_id)
-    if "name" in payload and payload["name"] is not None:
+    source = target = None
+    if payload.get("source") is not None:
+        src = payload["source"]
+        source = _validate_endpoint(db, src.get("type"), src.get("path"), src.get("account_id"), src.get("account_name", ""))
+    if payload.get("target") is not None:
+        dst = payload["target"]
+        target = _validate_endpoint(db, dst.get("type"), dst.get("path"), dst.get("account_id"), dst.get("account_name", ""))
+    mode = task.mode if payload.get("mode") is None else str(payload["mode"] or "").strip() or "one_way"
+    validate_sync_task(task, source=source, target=target, mode=mode)
+
+    if payload.get("name") is not None:
         task.name = str(payload["name"]).strip()
-    if "enabled" in payload and payload["enabled"] is not None:
+    if payload.get("enabled") is not None:
         task.enabled = bool(payload["enabled"])
-    if "mode" in payload and payload["mode"] is not None:
-        mode = str(payload["mode"] or "").strip() or "one_way"
-        if mode not in {"one_way", "two_way"}:
-            raise bad_request("SYNC_MODE_INVALID", "无效的同步模式")
-        task.mode = mode
-    if "source" in payload and payload["source"] is not None:
-        st, sp, sa = _validate_endpoint(db, payload["source"].get("type"), payload["source"].get("path"), payload["source"].get("account_id"), payload["source"].get("account_name", ""))
-        task.source_type = st
-        task.source_path = sp
-        task.source_account_id = sa
-    if "target" in payload and payload["target"] is not None:
-        tt, tp, ta = _validate_endpoint(db, payload["target"].get("type"), payload["target"].get("path"), payload["target"].get("account_id"), payload["target"].get("account_name", ""))
-        task.target_type = tt
-        task.target_path = tp
-        task.target_account_id = ta
-    _validate_endpoint_combo(task.source_type, task.target_type)
+    task.mode = mode
+    if source:
+        task.source_type, task.source_path, task.source_account_id = source
+    if target:
+        task.target_type, task.target_path, task.target_account_id = target
     if "strategy" in payload and payload["strategy"] is not None:
         task.strategy_json = json.dumps(payload["strategy"] or {}, ensure_ascii=False)
     if "addition" in payload and payload["addition"] is not None:
@@ -329,12 +358,13 @@ def _cancel_running_executions(db: Session, sync_task_id: int) -> list[str]:
     return cancelled
 
 
-def delete_sync_task(db: Session, sync_task_id: int) -> None:
+def delete_sync_task(db: Session, sync_task_id: int) -> str:
     task = get_sync_task(db, sync_task_id)
     _cancel_running_executions(db, sync_task_id)
     db.query(SyncTaskDramaLink).filter(SyncTaskDramaLink.sync_task_uid == str(task.uid)).delete(synchronize_session=False)
     db.delete(task)
     db.flush()
+    return task.name
 
 
 def list_sync_executions(db: Session, sync_task_id: int, *, limit: int = 20) -> list[SyncExecution]:
@@ -414,7 +444,7 @@ def list_sync_execution_files_page(
 
 def local_sync_root() -> Path:
     root = _local_sync_root()
-    root.mkdir(parents=True, exist_ok=True)
+    ensure_local_sync_root(root)
     return root
 
 

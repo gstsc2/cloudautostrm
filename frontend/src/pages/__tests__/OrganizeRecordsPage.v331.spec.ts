@@ -18,4 +18,11 @@ describe('OrganizeRecordsPage v3.3.1 WP-B2 guards', () => {
     expect(source).toContain('hasMixedBatchSelection')
     expect(source).toContain('批量重整不支持跨网盘账号或云盘与本地混选')
   })
+
+  it('provides gentle mark-ignored action for failed and needs_confirm records', () => {
+    expect(source).toContain('ignoreOrganizeRecords')
+    expect(source).toContain('record-ignore-btn')
+    expect(source).toContain('标记已忽略')
+    expect(source).toContain('不会改动任何网盘文件或 STRM')
+  })
 })

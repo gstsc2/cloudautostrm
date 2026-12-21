@@ -1,4 +1,4 @@
-import type { MonitorDirLayout, MonitorPostAction, OrganizeRunStats } from '@/types/monitorOrganize'
+import type { MonitorDirLayout, MonitorPostAction, OrganizeRunItem, OrganizeRunStats } from '@/types/monitorOrganize'
 import { parseServerDate } from '@/lib/datetime'
 
 /** 时间显示：后端返回 ISO 字符串（含无时区 naive UTC 自动补 Z），空值统一显示破折号 */
@@ -45,7 +45,7 @@ export function mediaTypeText(mediaType?: string | null): string {
 }
 
 export function stageText(stage?: string | null): string {
-  const map: Record<string, string> = { rule: '规则', tmdb: 'TMDB', ai: 'AI', manual: '人工锁定', none: '未识别' }
+  const map: Record<string, string> = { rule: '规则', tmdb: 'TMDB', ai: 'AI', manual: '人工锁定', lineage: '来源溯源', none: '未识别' }
   if (!stage) return '未知'
   return map[stage] || stage
 }
@@ -101,16 +101,50 @@ export function planStatusPill(status?: string | null): string {
   }
 }
 
-/** stats_json 是后端写的 JSON 字符串，解析失败就当没有 */
-export function parseRunStats(raw?: string | null): OrganizeRunStats | null {
+export function parseRunStats(raw?: OrganizeRunItem['stats_json']): OrganizeRunStats | null {
   if (!raw) return null
   try {
-    const parsed = JSON.parse(raw) as unknown
+    const parsed: unknown = typeof raw === 'string' ? JSON.parse(raw) : raw
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as OrganizeRunStats
     return null
   } catch {
     return null
   }
+}
+
+type RunSummary = Pick<OrganizeRunItem, 'status' | 'message' | 'stats_json'>
+
+export function isEmptyOrganizeRun(run: RunSummary): boolean {
+  if (run.status !== 'success') return false
+  const stats = parseRunStats(run.stats_json)
+  if (stats) {
+    const changes = [stats.new_files, stats.changed_files, stats.planned, stats.applied]
+    const counts = [...changes, stats.needs_confirm, stats.skipped, stats.failed,
+      stats.cleaned_dirs, stats.sidecars_moved, stats.redundant_moved]
+    if (stats.post_failed || stats.errors?.length || counts.some(n => n != null && n !== 0)) return false
+    if (changes.includes(0)) return true
+  }
+  return !!run.message?.includes('成功 0 / 跳过 0 / 失败 0')
+}
+
+export function organizeRunError(run: RunSummary & { log_text?: string | null }): string {
+  if (run.status !== 'failed') return ''
+  const stats = parseRunStats(run.stats_json)
+  if (stats?.failed) return ''
+  if (stats?.post_failed) return '整理后的操作未完成，请检查媒体库和通知设置。'
+  return organizeErrorText(run.message, stats?.errors?.[0] || run.log_text)
+}
+
+export function organizeErrorText(raw?: string | null, details?: string | null): string {
+  const message = raw?.trim().replace(/^运行异常[：:]\s*/, '') || ''
+  const cause = [message, details].join('\n')
+  if (/database is locked|database is busy/i.test(cause)) return '记录正在被其他任务使用，请稍后重试。'
+  if (/no space left|disk is full/i.test(cause)) return '存储空间不足，请清理空间后重试。'
+  if (/permission denied/i.test(cause)) return '无法访问目录，请检查读写权限。'
+  if (/sqlalchemy|sqlite|\[SQL:|transaction/i.test(cause)) return '读写整理记录时遇到问题，请稍后重新运行。'
+  if (/^[^\n]{1,120}$/.test(message) && /[\u4e00-\u9fff]/.test(message)
+    && !/失败\s*0|traceback|error|\w+_\w+|https?:/i.test(message)) return message
+  return '整理中途停止，请检查网盘连接和目录权限后重试。'
 }
 
 /** 运行详情抽屉里的 12 格统计 */
@@ -164,14 +198,19 @@ export function normalizeDirLayout(raw?: string | null): MonitorDirLayout {
 /** 目录布局 */
 export function dirLayoutText(layout?: string | null): string {
   const map: Record<string, string> = {
-    auto: '自动（分类/作品/季）',
+    auto: '自动',
+    rebuild: '自动',
+    tv: '电视剧',
+    movie: '电影',
+    anime: '动漫',
+    custom: '自定义',
     flat: '平铺（作品直接放目标库）',
     source: '沿用源目录结构',
     keep_category: '保留源分类一层',
   }
   const key = String(layout || '')
   if (!key) return '—'
-  return map[key] || key
+  return map[key] || '其他布局'
 }
 
 /** 洗版去重策略 */

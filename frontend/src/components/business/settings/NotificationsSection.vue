@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { fetchRiskAlertsConfig, updateRiskAlertsConfig, type RiskAlertsConfig } from '@/api/notifications'
 import BaseModal from '@/components/ui/BaseModal.vue'
-import { ref, computed, watch, onMounted, reactive } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount, reactive } from 'vue'
+import { createReusableTemplate } from '@vueuse/core'
 import { copyToClipboard } from '@/lib/clipboard'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -300,6 +302,55 @@ async function handleDeleteWecomMenu() {
   }
 }
 
+const riskConfig = ref<RiskAlertsConfig | null>(null)
+const riskBusy = ref(false)
+const riskController = new AbortController()
+const riskFields = [
+  { key: 'ip_conflict_window_seconds', label: '115 出口冲突统计时长（秒）', min: 1, max: 3600 },
+  { key: 'ip_conflict_threshold', label: '115 冲突次数', min: 1, max: 1000 },
+  { key: 'surge_window_seconds', label: '123 网盘拦截统计时长（秒）', min: 1, max: 3600 },
+  { key: 'surge_threshold', label: '123 网盘拦截次数', min: 1, max: 1000 },
+  { key: 'failure_window_seconds', label: '起播统计时长（秒）', min: 1, max: 3600 },
+  { key: 'failure_min_samples', label: '最少起播次数', min: 1, max: 10000 },
+  { key: 'failure_rate_pct', label: '起播失败率（%）', min: 0, max: 100 },
+  { key: 'cooldown_seconds', label: '重复告警间隔（秒）', min: 0, max: 86400 },
+] as const
+
+async function loadRiskConfig() {
+  if (!canReadNotify.value || riskBusy.value) return
+  riskBusy.value = true
+  try {
+    riskConfig.value = await fetchRiskAlertsConfig(riskController.signal)
+  } catch {
+    riskConfig.value = null
+  } finally {
+    riskBusy.value = false
+  }
+}
+
+async function saveRiskConfig() {
+  if (!canWriteNotify.value || !riskConfig.value || riskBusy.value) return
+  const draft = { ...riskConfig.value }
+  for (const { key, label, min, max } of riskFields) {
+    const n = draft[key]
+    if (!Number.isFinite(n) || n < min || n > max || (key === 'failure_rate_pct' ? n <= 0 : !Number.isInteger(n))) {
+      if (key === 'failure_rate_pct') return toast.info('起播失败率须大于 0 且不超过 100%')
+      return toast.info(`请检查${label}，范围为 ${min} 至 ${max}`)
+    }
+  }
+  riskBusy.value = true
+  try {
+    riskConfig.value = await updateRiskAlertsConfig(draft, riskController.signal)
+    if (!riskController.signal.aborted) toast.success('告警设置已保存')
+  } catch {
+    if (!riskController.signal.aborted) toast.error('保存告警设置失败，请稍后重试')
+  } finally {
+    riskBusy.value = false
+  }
+}
+
+onBeforeUnmount(() => riskController.abort())
+
 async function loadNotifyTemplates() {
   try {
     notifyTemplates.value = await fetchNotificationTemplates()
@@ -323,11 +374,48 @@ async function handleSaveTemplates() {
 
 onMounted(() => {
   if (canReadNotify.value) {
-    void loadNotifyTemplates()
+    if (props.mode !== 'channels') void loadNotifyTemplates()
+    void loadRiskConfig()
   }
   if (canReadTask.value) {
     void loadWecomAgentConfig()
   }
+})
+
+const [DefineEventPills, EventPills] = createReusableTemplate<{ channelId: string }>()
+const eventCategories = {
+  subscription: '订阅追剧',
+  transfer: '资源转存',
+  organize: '整理入库',
+  strm_sync: '同步与STRM',
+  health: '媒体库巡检',
+  risk_alert: '风控告警',
+  system: '系统与插件',
+}
+const allCategories = Object.keys(eventCategories)
+let routeTimer: ReturnType<typeof setTimeout> | undefined
+const fieldDraft = ref<Record<string, string>>({})
+const routesDisabled = computed(() => !canWriteNotify.value || !notifData.value || updateMutation.isPending.value)
+
+function selectedCategories(channelId: string): string[] {
+  const list = configData.value.__channel_event_routes?.[channelId]
+  return Array.isArray(list) ? list : allCategories
+}
+
+function changeCategory(channelId: string, key?: string) {
+  if (routesDisabled.value) return
+  const routes = { ...configData.value.__channel_event_routes }
+  const current = selectedCategories(channelId)
+  const next = key ? allCategories.filter(k => current.includes(k) !== (k === key)) : allCategories
+  if (next.length === allCategories.length) delete routes[channelId]
+  else routes[channelId] = next
+  configData.value.__channel_event_routes = routes
+  clearTimeout(routeTimer)
+  routeTimer = setTimeout(() => void saveConfig(true), 350)
+}
+
+onBeforeUnmount(() => {
+  if (routeTimer) void saveConfig(true)
 })
 
 // Sync remote data → local state
@@ -342,7 +430,8 @@ watch(
       const rawEnabled = merged.__channel_enabled
       merged.__channel_enabled =
         rawEnabled && typeof rawEnabled === 'object' && !Array.isArray(rawEnabled) ? { ...rawEnabled } : {}
-      configData.value = merged
+      if (routeTimer) merged.__channel_event_routes = configData.value.__channel_event_routes
+      configData.value = { ...merged, ...fieldDraft.value }
     }
   },
   { immediate: true },
@@ -623,6 +712,10 @@ function openChannelEditor(channelId: string) {
 }
 
 function closeChannelEditor() {
+  for (const key of Object.keys(fieldDraft.value)) {
+    configData.value[key] = notifData.value?.config?.[key] ?? notifData.value?.default_config?.[key]
+  }
+  fieldDraft.value = {}
   editingChannel.value = null
   revealedFields.value = {}
 }
@@ -649,14 +742,22 @@ function getFieldValue(key: string): string {
 }
 
 function setFieldValue(key: string, value: string) {
+  fieldDraft.value[key] = value
   configData.value[key] = value
 }
 
 // ─── Actions ──────────────────────────────────────────────────────
-async function saveConfig(): Promise<boolean> {
+async function saveConfig(routesOnly = false): Promise<boolean> {
+  clearTimeout(routeTimer)
+  routeTimer = undefined
+  if (routesOnly && !canWriteNotify.value) return false
   try {
     // Send a plain deep clone so no reactive/readonly proxy leaks into the request payload
-    const payload = JSON.parse(JSON.stringify(configData.value))
+    // Category autosave must never submit credentials still being edited.
+    const source = routesOnly
+      ? { ...notifData.value?.config, __channel_event_routes: configData.value.__channel_event_routes }
+      : configData.value
+    const payload = JSON.parse(JSON.stringify(source))
     const res: any = await updateMutation.mutateAsync(payload)
     const autoEvents: string[] = Array.isArray(res?.auto_enabled_events) ? res.auto_enabled_events : []
     if (autoEvents.length > 0) {
@@ -667,6 +768,7 @@ async function saveConfig(): Promise<boolean> {
     }
     return true
   } catch (e: any) {
+    if (routesOnly) configData.value.__channel_event_routes = notifData.value?.config?.__channel_event_routes
     toast.error(e?.response?.data?.message || '保存失败')
     return false
   }
@@ -737,9 +839,9 @@ async function testEventTemplate(eventKey: string) {
       event_key: eventKey,
     })
     if (result.ok) {
-      toast.success(result.message || `事件 ${eventKey} 测试通知已发送`)
+      toast.success(result.message || '事件测试通知已发送')
     } else {
-      toast.error(result.message || `事件 ${eventKey} 测试发送失败`)
+      toast.error(result.message || '事件测试发送失败')
     }
   } catch (e: any) {
     toast.error(e?.response?.data?.message || '事件模板测试发送失败')
@@ -777,7 +879,27 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
 
 <template>
   <div>
-    <!-- Header + 2-tab switcher (channels vs event templates & WebPush) -->
+    <DefineEventPills v-slot="{ channelId }">
+      <div class="flex flex-wrap items-center gap-1.5 text-[11px]" role="group" aria-label="通知类型" :data-channel="channelId">
+        <button
+          v-for="(label, key) in eventCategories" :key="key" type="button"
+          class="rounded-full border px-2.5 py-1 transition disabled:cursor-not-allowed"
+          :class="selectedCategories(channelId).includes(key)
+            ? 'border-[hsl(var(--primary)/0.48)] bg-[hsl(var(--primary)/0.13)] text-[hsl(var(--foreground))] font-medium'
+            : 'border-[hsl(var(--border))] bg-transparent text-[hsl(var(--muted-foreground)/0.75)] hover:text-[hsl(var(--foreground))]'"
+          :disabled="routesDisabled" :aria-pressed="selectedCategories(channelId).includes(key)"
+          @click="changeCategory(channelId, key)"
+        >{{ label }}</button>
+        <button
+          v-if="selectedCategories(channelId).length < allCategories.length"
+          type="button" class="ml-auto px-2 py-1 font-medium hover:underline"
+          :disabled="routesDisabled" @click="changeCategory(channelId)"
+        >全选</button>
+        <span v-if="!selectedCategories(channelId).length" class="w-full text-[hsl(var(--muted-foreground))]">已暂停自动通知</span>
+      </div>
+    </DefineEventPills>
+
+    <!-- Standalone section selector -->
     <div v-if="props.mode !== 'channels'" class="mb-4 flex flex-wrap items-center justify-between gap-3">
       <div>
         <h2 class="text-lg font-semibold text-[hsl(var(--foreground))]">🔔 通知与企微应用</h2>
@@ -788,37 +910,45 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
           {{ summary.total }} 个渠道
         </p>
       </div>
-      <div class="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--muted)/0.75)] p-1 text-xs">
-        <button
-          type="button"
-          class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
-          :class="
-            activeSubTab === 'channels'
-              ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
-              : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
-          "
-          @click="activeSubTab = 'channels'"
-        >
-          <Bell class="h-3.5 w-3.5" />
-          推送渠道与企微
-        </button>
-        <button
-          type="button"
-          class="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition cursor-pointer"
-          :class="
-            activeSubTab === 'templates'
-              ? 'bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs'
-              : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
-          "
-          @click="activeSubTab = 'templates'"
-        >
-          <Settings2 class="h-3.5 w-3.5" />
-          事件模板与浏览器推送
-        </button>
-      </div>
+      <select v-model="activeSubTab" aria-label="通知设置" class="rounded-xl border bg-[hsl(var(--card))] px-3 py-2 text-xs">
+        <option value="channels">推送渠道与企微</option>
+        <option value="templates">事件模板与浏览器推送</option>
+      </select>
     </div>
 
     <template v-if="props.mode === 'channels' || activeSubTab === 'channels'">
+    <section v-if="canReadNotify" class="mb-4 rounded-xl border bg-[hsl(var(--card))] p-4 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h3 class="flex items-center gap-2 text-sm font-semibold"><Bell class="h-4 w-4 text-[#E5B869]" />风控与起播异常主动告警</h3>
+        <label v-if="riskConfig" class="flex items-center gap-1.5">
+          <input v-model="riskConfig.enabled" type="checkbox" :disabled="!canWriteNotify || riskBusy" />启用告警
+        </label>
+      </div>
+      <p class="my-2 leading-relaxed text-[hsl(var(--muted-foreground))]">账号冻结、115 出口冲突、123 网盘频繁拦截或起播失败率过高时，通过已订阅「风控告警」的渠道通知。</p>
+      <template v-if="riskConfig">
+        <details class="rounded-lg bg-[hsl(var(--muted)/0.35)] px-3 py-2">
+          <summary class="cursor-pointer font-medium">触发条件与重复提醒间隔</summary>
+          <fieldset :disabled="!canWriteNotify || riskBusy" class="mt-3 grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <label v-for="field in riskFields" :key="field.key" class="flex flex-col justify-between gap-1">
+              {{ field.label }}
+              <input v-model.number="riskConfig[field.key]" type="number" :min="field.min" :max="field.max"
+                :step="field.key === 'failure_rate_pct' ? 'any' : 1" required
+                class="h-8 w-full rounded-lg border bg-[hsl(var(--background))] px-2 tabular-nums disabled:opacity-60" />
+            </label>
+          </fieldset>
+        </details>
+        <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
+          <label class="flex items-center gap-1.5">
+            <input v-model="riskConfig.bypass_quiet_hours_for_critical" type="checkbox" :disabled="!canWriteNotify || riskBusy" />
+            严重告警在静默时段也立即发送
+          </label>
+          <Button v-if="canWriteNotify" size="sm" class="h-8 text-xs" :disabled="riskBusy" @click="saveRiskConfig">保存告警设置</Button>
+        </div>
+      </template>
+      <p v-else-if="riskBusy">正在读取告警设置…</p>
+      <p v-else>暂时无法读取告警设置。<button type="button" class="underline" @click="loadRiskConfig">重试</button></p>
+    </section>
+
     <!-- 选型速览提示（解决企微机器人 vs 企微应用混淆） -->
     <div class="mb-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.3)] px-4 py-2.5 text-xs text-[hsl(var(--muted-foreground))] leading-relaxed">
       <strong class="text-[hsl(var(--foreground))]">怎么选？</strong>
@@ -895,6 +1025,8 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
               />
             </button>
           </div>
+
+          <div class="px-4 pb-3"><EventPills :channel-id="channel.id" /></div>
 
           <!-- Action Bar -->
           <div class="flex items-center gap-1 border-t border-[hsl(var(--border))] px-3 py-1.5 bg-[hsl(var(--muted))]/30">
@@ -993,7 +1125,7 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
       :open="Boolean(editingChannelDef)"
       hide-header
       :width="editingChannelDef?.id === 'wecom_app' ? 'max-w-2xl' : 'max-w-lg'"
-      z-class="z-[88]"
+      z-class="z-[80]"
       @close="closeChannelEditor"
     >
       <template v-if="editingChannelDef">
@@ -1016,6 +1148,7 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
 
           <!-- Body: 企业微信应用统一面板 -->
           <div v-if="editingChannelDef.id === 'wecom_app'" class="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+            <EventPills :channel-id="editingChannelDef.id" />
             <div v-if="wecomAgentLoading" class="py-6 text-center text-xs text-[hsl(var(--muted-foreground))]">
               正在加载企业微信应用配置...
             </div>
@@ -1263,6 +1396,7 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
 
           <!-- Body: 其它通知渠道通用配置 -->
           <div v-else class="flex-1 space-y-3.5 overflow-y-auto px-5 py-4">
+            <EventPills :channel-id="editingChannelDef.id" />
             <div
               v-if="editingChannelDef.usageNote"
               class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] px-3 py-2 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]"
@@ -1414,10 +1548,10 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
           <div class="flex flex-wrap items-center justify-between gap-2">
             <label class="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <input v-model="ev.enabled" type="checkbox" class="rounded" />
-              {{ ev.label || key }}
+              {{ ev.label || (String(key).startsWith('playback_') ? '播放告警' : key) }}
             </label>
             <div class="flex items-center gap-2">
-              <span class="font-mono text-[10px] text-[hsl(var(--muted-foreground))]">{{ key }}</span>
+              <span v-if="!String(key).startsWith('playback_')" class="font-mono text-[10px] text-[hsl(var(--muted-foreground))]">{{ key }}</span>
               <Button
                 size="sm"
                 variant="outline"

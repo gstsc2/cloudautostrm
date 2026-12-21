@@ -23,6 +23,7 @@ import uuid
 
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+from app.services.routing_v2.lifecycle import publish_after_commit
 
 from app.core.errors import bad_request, conflict, not_found
 from app.core.security import hash_password, verify_password
@@ -237,8 +238,9 @@ def save_webdav_global_config(db: Session, payload: dict[str, Any]) -> dict[str,
         if val < 3 or val > 120:
             raise bad_request("WEBDAV_CONFIG_INVALID", "每分钟失败限流阈值需在 3 ~ 120 之间")
         cfg.max_auth_failures_per_minute = val
-    _WEBDAV_STORE.save(db, cfg, commit=True)
+    publish_after_commit(db)
     _invalidate_auth_cache()
+    _WEBDAV_STORE.save(db, cfg, commit=True)
     return get_webdav_config_public(db)
 
 
@@ -276,8 +278,9 @@ def create_webdav_account(
         updated_at=now,
     )
     cfg.accounts.append(rec)
-    _WEBDAV_STORE.save(db, cfg, commit=True)
+    publish_after_commit(db)
     _invalidate_auth_cache(uname)
+    _WEBDAV_STORE.save(db, cfg, commit=True)
     return _serialize_account_public(rec, default_proxy_fallback=cfg.default_allow_proxy_fallback)
 
 
@@ -323,9 +326,10 @@ def update_webdav_account(
         target.note = str(note or "").strip()[:200]
     target.updated_at = _now_utc_iso()
 
-    _WEBDAV_STORE.save(db, cfg, commit=True)
+    publish_after_commit(db)
     _invalidate_auth_cache(old_username)
     _invalidate_auth_cache(target.username)
+    _WEBDAV_STORE.save(db, cfg, commit=True)
     return _serialize_account_public(target, default_proxy_fallback=cfg.default_allow_proxy_fallback)
 
 
@@ -335,8 +339,9 @@ def delete_webdav_account(db: Session, account_id: str) -> dict[str, Any]:
     if idx is None:
         raise not_found("WEBDAV_ACCOUNT_NOT_FOUND", "WebDAV 子账号不存在")
     removed = cfg.accounts.pop(idx)
-    _WEBDAV_STORE.save(db, cfg, commit=True)
+    publish_after_commit(db)
     _invalidate_auth_cache(removed.username)
+    _WEBDAV_STORE.save(db, cfg, commit=True)
     with _LOCK:
         _ACCESS_TELEMETRY.pop(removed.id, None)
     return {"deleted": True, "id": removed.id, "username": removed.username}

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
+import { useModalLeaveGuard } from '@/lib/useModalLeaveGuard'
 import { Check, Loader2, Pencil, X } from 'lucide-vue-next'
 import BaseModal from '@/components/ui/BaseModal.vue'
 import { Button } from '@/components/ui/button'
@@ -80,6 +81,9 @@ const form = reactive({
   max_per_run: 5,
 })
 
+const initialForm = ref('')
+const isDirty = computed(() => props.open && !!props.target && JSON.stringify(form) !== initialForm.value)
+
 watch(
   () => [props.open, props.target] as const,
   ([isOpen, t]) => {
@@ -128,9 +132,12 @@ watch(
       form.max_size_mb = Number(t.item.max_size_mb || 0)
       form.max_per_run = Number(t.item.max_per_run || 5)
     }
+    initialForm.value = JSON.stringify(form)
   },
   { immediate: true },
 )
+
+const requestClose = useModalLeaveGuard(isDirty, () => emit('close'))
 
 async function handleSave() {
   const t = props.target
@@ -240,7 +247,7 @@ async function handleSave() {
     width="max-w-xl"
     z-class="z-[85]"
     aria-label="编辑订阅"
-    @close="emit('close')"
+    @close="requestClose"
   >
     <div class="modal-header flex items-center justify-between gap-3 px-5 py-4 sm:px-6">
       <div class="flex min-w-0 items-center gap-2.5">
@@ -256,7 +263,7 @@ async function handleSave() {
         type="button"
         class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[hsl(var(--muted-foreground))] transition hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))] cursor-pointer"
         aria-label="关闭"
-        @click="emit('close')"
+        @click="requestClose"
       >
         <X class="h-4 w-4" />
       </button>
@@ -400,7 +407,7 @@ async function handleSave() {
     </div>
 
     <div class="modal-footer flex items-center justify-end gap-2 px-5 py-3.5 sm:px-6">
-      <Button variant="outline" size="sm" class="rounded-full" @click="emit('close')">取消</Button>
+      <Button variant="outline" size="sm" class="rounded-full" @click="requestClose">取消</Button>
       <Button size="sm" class="rounded-full" :disabled="saving" @click="handleSave">
         <Loader2 v-if="saving" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
         <Check v-else class="mr-1.5 h-3.5 w-3.5" />

@@ -14,71 +14,37 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def _pick_default_account_name(db: Session, drive_type: str) -> str | None:
-    active = (
-        db.execute(
-            select(DriveAccount)
-            .where(DriveAccount.enabled.is_(True), DriveAccount.drive_type == drive_type, DriveAccount.runtime_status == "active")
-            .order_by(DriveAccount.is_default.desc(), DriveAccount.id.asc())
-        )
-        .scalars()
-        .first()
-    )
-    if active is not None:
-        return active.name
-    fallback = (
-        db.execute(
-            select(DriveAccount)
-            .where(DriveAccount.enabled.is_(True), DriveAccount.drive_type == drive_type)
-            .order_by(DriveAccount.is_default.desc(), DriveAccount.id.asc())
-        )
-        .scalars()
-        .first()
-    )
-    return None if fallback is None else fallback.name
+def resolve_directory_account(db: Session, account_name: str | None, shareurl: str | None) -> DriveAccount:
+    from app.services.account_selector import is_in_cooldown
+    from app.services.drive_account_roles import get_account_role, is_non_ingest_role
 
-
-def _pick_any_default_account(db: Session) -> DriveAccount | None:
-    active = (
-        db.execute(
-            select(DriveAccount)
-            .where(DriveAccount.enabled.is_(True), DriveAccount.runtime_status == "active")
-            .order_by(DriveAccount.is_default.desc(), DriveAccount.id.asc())
-        )
-        .scalars()
-        .first()
-    )
-    if active is not None:
-        return active
-    return (
-        db.execute(select(DriveAccount).where(DriveAccount.enabled.is_(True)).order_by(DriveAccount.is_default.desc(), DriveAccount.id.asc()))
-        .scalars()
-        .first()
-    )
-
-
-def _get_active_account(db: Session, account_name: str) -> DriveAccount | None:
     name = str(account_name or "").strip()
-    if not name:
-        return None
-    active = (
-        db.execute(
-            select(DriveAccount).where(
-                DriveAccount.enabled.is_(True),
-                DriveAccount.name == name,
-                DriveAccount.runtime_status == "active",
-            )
-        )
-        .scalars()
-        .first()
-    )
-    if active is not None:
-        return active
-    return (
-        db.execute(select(DriveAccount).where(DriveAccount.enabled.is_(True), DriveAccount.name == name))
-        .scalars()
-        .first()
-    )
+    drive = AdapterRegistry.detect_drive_type(shareurl) if shareurl else None
+    if shareurl and not drive:
+        raise bad_request("TASK_SHAREURL_INVALID", "无法识别的网盘分享链接")
+    stmt = select(DriveAccount).where(DriveAccount.enabled.is_(True))
+    if name:
+        stmt = stmt.where(DriveAccount.name == name)
+    elif drive:
+        stmt = stmt.where(DriveAccount.drive_type == drive)
+    stmt = stmt.order_by((DriveAccount.runtime_status == "active").desc(),
+                         DriveAccount.is_default.desc(), DriveAccount.id.asc())
+    for account in db.scalars(stmt):
+        if name and account.name != name:
+            continue
+        if drive and account.drive_type != drive:
+            raise bad_request("TASK_SHAREURL_INVALID", f"分享链接与账号「{name}」的网盘不匹配，请更换账号或链接。")
+        if is_in_cooldown(account.name):
+            if name:
+                raise bad_request("DRIVE_ACCOUNT_UNAVAILABLE", f"账号「{name}」正在冷却，请稍后重试或手动更换账号。")
+            continue
+        if is_non_ingest_role(get_account_role(account)) or account.runtime_status in {"disabled", "inactive", "error"}:
+            if name:
+                raise bad_request("DRIVE_ACCOUNT_UNAVAILABLE", f"账号「{name}」暂不可用，请检查登录状态和入库权限。")
+            continue
+        return account
+    message = "指定账号不存在或已停用，请重新选择。" if name else "暂无可用的入库账号，请检查网盘账号设置。"
+    raise not_found("DRIVE_ACCOUNT_NOT_FOUND", message)
 
 
 def _bool_is_dir(payload: dict) -> bool:
@@ -148,48 +114,58 @@ def _pick_children_count(payload: dict) -> int | None:
     return None
 
 
+def resolve_directory_adapter(db: Session, account: DriveAccount, *, manager: DatabaseAccountManager | None = None):
+    """目录路径和缓存均属于指定账号，不能使用转存任务的故障回落。"""
+    name, drive = account.name, account.drive_type
+    generation = (account.id, account.credential_epoch)
+    manager = manager or DatabaseAccountManager(db)
+    adapter = manager.get_adapter(name)
+    if (manager.account_generations.get(name) != generation
+            or getattr(adapter, "account_name", None) != name or getattr(adapter, "DRIVE_TYPE", None) != drive
+            or getattr(adapter, "account_id", account.id) != account.id):
+        raise bad_request("DRIVE_ACCOUNT_UNAVAILABLE", f"账号「{name}」信息不匹配，请刷新账号列表后重试。")
+    if not adapter.is_active:
+        try:
+            ready = adapter.init()
+        except Exception as exc:
+            raise bad_request("DRIVE_ACCOUNT_INIT_FAILED", f"账号「{name}」登录失败，请检查网络或重新登录。") from exc
+        if not ready or not adapter.is_active:
+            raise bad_request("DRIVE_ACCOUNT_INIT_FAILED", f"账号「{name}」登录已失效，请重新登录。")
+    from app.services.ingest_account_guard import IngestAccountError, recheck_bound_account
+
+    try:
+        recheck_bound_account(db, adapter, name, drive, generation)
+    except IngestAccountError as exc:
+        raise bad_request("DRIVE_ACCOUNT_UNAVAILABLE", str(exc)) from exc
+    return adapter
+
+
+def drive_response_ok(response):
+    return (isinstance(response, dict) and str(response.get("code")) in {"0", "200"}
+            and str(response.get("status", 200)) in {"0", "200"}
+            and response.get("success") is not False and response.get("ok") is not False
+            and not response.get("error"))
+
+
+def directory_items(response):
+    data = response.get("data") if isinstance(response, dict) else None
+    items = data.get("list") if isinstance(data, dict) else None
+    if not drive_response_ok(response) or not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+        raise bad_request("DRIVE_ACCOUNT_UNAVAILABLE", "读取网盘目录失败，请检查登录状态和目录权限后重试。")
+    return items
+
+
 def browse_drive_directory(db: Session, payload: DriveBrowseIn) -> DriveBrowseOut:
-    drive_type: str | None = None
-    account_name = str(payload.account_name or "").strip() or None
-    if account_name:
-        account = _get_active_account(db, account_name)
-        if account is None:
-            raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "指定账号不存在或不可用")
-        drive_type = str(account.drive_type)
-    if not account_name:
-        if payload.shareurl:
-            drive_type = AdapterRegistry.detect_drive_type(payload.shareurl)
-            if drive_type is None:
-                raise bad_request("TASK_SHAREURL_INVALID", "无法识别的网盘分享链接")
-            account_name = _pick_default_account_name(db, drive_type)
-        else:
-            any_default = _pick_any_default_account(db)
-            if any_default:
-                account_name = any_default.name
-                drive_type = str(any_default.drive_type)
-    if not account_name:
-        raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "没有可用的驱动账号")
-
-    # BUG-030: 在 init_for_tasks 发网盘网络请求前先检查夸克 / UC 是否缺少网页 Cookie
-    resolved_account = _get_active_account(db, account_name)
-    if resolved_account is not None:
-        resolved_dt = str(resolved_account.drive_type or drive_type or "").strip().lower()
-        if resolved_dt in {"quark", "uc"}:
-            parsed_cfg = AdapterRegistry.parse_config_json(
-                resolved_account.drive_type, resolved_account.config_json, resolved_account.cookie
+    resolved_account = resolve_directory_account(db, payload.account_name, payload.shareurl)
+    account_name, drive_type = resolved_account.name, resolved_account.drive_type
+    if drive_type in {"quark", "uc"}:
+        parsed_cfg = AdapterRegistry.parse_config_json(drive_type, resolved_account.config_json, resolved_account.cookie)
+        if not str(parsed_cfg.get("cookie") or "").strip():
+            raise bad_request(
+                "DRIVE_ACCOUNT_COOKIE_MISSING",
+                f"账号「{account_name}」仅完成 TV 扫码，缺少网页 Cookie，请在「网盘账号」重新扫码认证或补填浏览器 Cookie。",
             )
-            if not str(parsed_cfg.get("cookie") or "").strip():
-                raise bad_request(
-                    "DRIVE_ACCOUNT_COOKIE_MISSING",
-                    f"账号「{account_name}」仅完成 TV 扫码（缺少网页 Cookie），无法浏览目录或云端整理；请在「网盘账号」点「扫码/认证」获取网页 Cookie，或点「编辑」粘贴浏览器 Cookie 后重试。",
-                )
-
-    manager = DatabaseAccountManager(db)
-    task_payload = {"shareurl": payload.shareurl or "", "account_name": account_name}
-    manager.init_for_tasks([task_payload])
-    adapter = manager.get_adapter_for_task(task_payload)
-    if adapter is None:
-        raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "没有可用的驱动账号")
+    adapter = resolve_directory_adapter(db, resolved_account)
 
     dir_path = str(payload.dir_path or "").strip() or "/"
     is_fid_mode = ("/" not in dir_path) and (dir_path not in ("/", "0"))
@@ -213,7 +189,7 @@ def browse_drive_directory(db: Session, payload: DriveBrowseIn) -> DriveBrowseOu
         accum_paths = ["/" + "/".join(segments[: i + 1]) for i in range(len(segments))] if segments else []
         fid_map: dict[str, str] = {}
         # v2.49.0: 先用本地缓存批量命中路径与祖先 fid（O(depth) 索引查询，避免每次选目录触发两次 get_fids 网络往返）
-        if resolved_account is not None and accum_paths:
+        if accum_paths:
             if prof.dir_id_mode == "path":
                 for ap in accum_paths:
                     fid_map[ap] = ap
@@ -264,12 +240,12 @@ def browse_drive_directory(db: Session, payload: DriveBrowseIn) -> DriveBrowseOu
     eff_max_items = min(int(payload.max_items or prof.browse_max_items), max(100, int(prof.browse_max_items)))
     with drive_op_priority(PRIORITY_INTERACTIVE):
         listing = adapter.ls_dir(str(pdir_fid), max_items=eff_max_items)
-    if isinstance(listing, dict) and listing.get("code") in {31001, 401}:
+    if isinstance(listing, dict) and str(listing.get("code")) in {"31001", "401"}:
         raise bad_request(
             "DRIVE_ACCOUNT_COOKIE_MISSING",
             f"账号「{account_name}」网盘登录态失效或缺少有效 Cookie（code={listing.get('code')}），请重新登录或补填浏览器 Cookie。",
         )
-    raw_items = (((listing or {}).get("data") or {}).get("list")) or []
+    raw_items = directory_items(listing)
     items: list[DriveBrowseItemOut] = []
     for raw in raw_items[: payload.max_items]:
         fid = _pick_fid(raw)

@@ -1,3 +1,111 @@
+<script lang="ts">
+import { computed, defineComponent, h, onBeforeUnmount, ref, watch, type PropType } from 'vue'
+import { episodeOrder, fetchTmdbEpisodeGroups, fetchTmdbEpisodeGroupDetail, type EpisodeOrder } from '@/api/tmdb'
+import type { TmdbEpisodeGroupItem } from '@/types/monitorOrganize'
+
+const typeLabels: Record<number, string> = {
+  1: '播出顺序', 2: '绝对集数', 3: 'DVD 顺序', 4: '数字发行', 5: '篇章分组', 6: '制作顺序', 7: '电视台顺序',
+}
+
+// 追剧、监控与人工修正共用同一选择器。显式选择与按类型自动匹配分别保存。
+export const TmdbEpisodeGroupSelect = defineComponent({
+  name: 'TmdbEpisodeGroupSelect',
+  props: {
+    tmdbId: { type: Number, required: true },
+    modelValue: { type: Object as PropType<EpisodeOrder>, required: true },
+  },
+  emits: { 'update:modelValue': (_value: EpisodeOrder) => true },
+  setup(props, { emit }) {
+    const groups = ref<TmdbEpisodeGroupItem[]>([])
+    const listHint = ref('')
+    const distribution = ref('')
+    const mode = computed(() => props.modelValue.episode_order_mode)
+    const groupId = computed(() => props.modelValue.tmdb_episode_group_id)
+    const previewId = computed(() => {
+      if (mode.value === 'episode_group') return groupId.value
+      const type = mode.value === 'dvd' ? 3 : mode.value === 'absolute' ? 2 : null
+      return groups.value.find(g => g.type === type && g.episode_count > 0)?.id
+    })
+    let reqSeq = 0
+    let detailSeq = 0
+    let listController: AbortController | undefined
+    let detailController: AbortController | undefined
+
+    watch(() => props.tmdbId, async id => {
+      const seq = ++reqSeq
+      listController?.abort()
+      groups.value = []
+      listHint.value = ''
+      if (!Number.isInteger(id) || id <= 0) return
+      listController = new AbortController()
+      listHint.value = '正在查询专属剧集组…'
+      try {
+        const data = await fetchTmdbEpisodeGroups(id, listController.signal)
+        if (seq !== reqSeq) return
+        groups.value = data.groups.filter(g => g.id && g.episode_count > 0)
+        listHint.value = data.error ? '剧集组查询失败' : data.configured === false ? '尚未配置 TMDB'
+          : groups.value.length ? '' : '本剧暂无专属剧集组'
+      } catch {
+        if (seq === reqSeq) listHint.value = '暂时无法查询剧集组，已有选择已保留'
+      }
+    }, { immediate: true })
+
+    watch([previewId, () => props.tmdbId], async ([id]) => {
+      const seq = ++detailSeq
+      detailController?.abort()
+      distribution.value = ''
+      if (!id) return
+      detailController = new AbortController()
+      distribution.value = '正在读取各季集数…'
+      try {
+        const data = await fetchTmdbEpisodeGroupDetail(id, detailController.signal, props.tmdbId)
+        if (seq !== detailSeq) return
+        if (data.error) {
+          distribution.value = '暂时无法预览各季集数'
+          return
+        }
+        distribution.value = data.distribution || (data.seasons ?? [])
+          .map(s => `S${String(s.season_number).padStart(2, '0')}(${s.episode_count}集)`).join(' · ') || '暂无各季集数'
+      } catch {
+        if (seq === detailSeq) distribution.value = '暂时无法预览各季集数'
+      }
+    }, { immediate: true })
+
+    onBeforeUnmount(() => {
+      reqSeq++
+      detailSeq++
+      listController?.abort()
+      detailController?.abort()
+    })
+
+    function choose(event: Event) {
+      const value = (event.target as HTMLSelectElement).value
+      emit('update:modelValue', value === 'aired' || value === 'dvd' || value === 'absolute'
+        ? episodeOrder({ episode_order_mode: value })
+        : episodeOrder({ episode_order_mode: 'episode_group', tmdb_episode_group_id: value }))
+    }
+
+    return () => h('label', { class: 'block min-w-0 space-y-1.5 text-xs' }, [
+      h('span', { class: 'font-medium' }, 'TMDB 剧集顺序'),
+      h('select', {
+        class: 'block h-9 w-full min-w-0 truncate rounded-xl border bg-[hsl(var(--background))] px-2.5 focus:border-[#E5B869]',
+        value: groupId.value || mode.value, onChange: choose, 'aria-label': 'TMDB 剧集顺序',
+      }, [
+        h('option', { value: 'aired' }, '默认播出顺序（TMDB 标准季）'),
+        h('option', { value: 'dvd' }, 'DVD 顺序'),
+        h('option', { value: 'absolute' }, '绝对集数折算'),
+        groupId.value && !groups.value.some(g => g.id === groupId.value)
+          ? h('option', { value: groupId.value }, `已选剧集组 · ${groupId.value}`) : null,
+        ...groups.value.map(g => h('option', { key: g.id, value: g.id },
+          `[${typeLabels[g.type] || '专属剧集组'}] ${g.name} · 共 ${g.group_count} 组 ${g.episode_count} 集`)),
+      ]),
+      listHint.value && h('span', { class: 'block text-[hsl(var(--muted-foreground))]' }, listHint.value),
+      distribution.value && h('span', { class: 'block break-words tabular-nums', role: 'status' }, distribution.value),
+    ])
+  },
+})
+</script>
+
 <script setup lang="ts">
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -84,6 +192,11 @@ const {
         </select>
       </div>
     </div>
+
+    <TmdbEpisodeGroupSelect
+      v-if="props.open && state.tmdb_media_type === 'tv' && Number(state.tmdb_id) > 0"
+      v-model="state.episodeOrder" :tmdb-id="Number(state.tmdb_id)"
+    />
 
     <!-- TMDB 搜索面板 -->
     <div v-if="showTmdbSearch" class="rounded-md border border-[hsl(var(--border))] p-3 space-y-2">
@@ -274,8 +387,11 @@ const {
     <div class="space-y-2.5 border-t border-[hsl(var(--border)/0.7)] pt-2.5">
       <div>
         <label class="field-label">排除关键词（不转存）</label>
-        <Input
+        <textarea
           v-model="state.exclude_keywords_text"
+          rows="2"
+          aria-label="排除关键词"
+          class="min-h-15 max-h-40 w-full resize-y field-sizing-content rounded-xl border border-[hsl(var(--input))] bg-[hsl(var(--background)/0.82)] px-3.5 py-2 text-sm focus-visible:outline-[hsl(var(--ring))]"
           placeholder="逗号/换行分隔，示例：彩蛋, 预告, 花絮"
         />
         <p class="mt-1 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">

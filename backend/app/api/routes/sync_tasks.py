@@ -40,6 +40,7 @@ from app.services.sync_tasks import (
     list_sync_tasks,
     update_sync_task,
     validate_netdisk_sync_account,
+    validate_sync_task,
 )
 from app.services.sync_execution_recovery import refresh_running_sync_execution
 from app.services.sync_tasks_queries import (
@@ -231,6 +232,7 @@ def post_sync_task(request: Request, payload: SyncTaskCreateIn, current: Current
         db,
         actor_user_id=current.user.id,
         action="sync_task.create",
+        target_name=task.name,
         target_type="sync_task",
         target_id=str(task.id),
         ip=get_client_ip(request),
@@ -250,6 +252,7 @@ def patch_sync_task(request: Request, sync_task_id: int, payload: SyncTaskUpdate
         db,
         actor_user_id=current.user.id,
         action="sync_task.update",
+        target_name=task.name,
         target_type="sync_task",
         target_id=str(sync_task_id),
         ip=get_client_ip(request),
@@ -264,11 +267,12 @@ def patch_sync_task(request: Request, sync_task_id: int, payload: SyncTaskUpdate
 
 @router.delete("/{sync_task_id:int}", dependencies=[Depends(require_permissions(SYNC_WRITE))])
 def delete_sync_task_by_id(request: Request, sync_task_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    delete_sync_task(db, sync_task_id)
+    task_name = delete_sync_task(db, sync_task_id)
     audit.write_audit_log(
         db,
         actor_user_id=current.user.id,
         action="sync_task.delete",
+        target_name=task_name,
         target_type="sync_task",
         target_id=str(sync_task_id),
         ip=get_client_ip(request),
@@ -454,6 +458,7 @@ def post_run_sync_task(
             logger.debug("sync run rejected sync_task_id=%s running_execution_id=%s", int(sync_task_id), int(running.id))
         raise ApiError(code="SYNC_TASK_RUNNING", message="同步任务正在执行", http_status=409, detail=str(running.id))
     task = get_sync_task(db, sync_task_id)
+    validate_sync_task(task)
     db.close()
     execution = SyncExecutor(db).run_sync_task(
         task,
@@ -496,6 +501,7 @@ def post_run_sync_task_stream(
     actor_user_id = int(getattr(current.user, "id", 0) or 0)
     actor_username = str(getattr(current.user, "username", "") or "") or None
     audit_ip = get_client_ip(request)
+    validate_sync_task(get_sync_task(db, sync_task_id))
     override = payload.strategy.model_dump(mode="json") if payload and payload.strategy else None
     if retry_execution_id is not None:
         failed_paths = _resolve_retry_failed_paths(db, sync_task_id, retry_execution_id)

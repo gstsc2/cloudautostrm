@@ -16,12 +16,13 @@ from typing import Dict, List, Tuple, Optional, Any
 # 添加父目录到路径，以便导入 quark_auto_save
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from app.extensions.adapters import quark_tasks
 from app.extensions.adapters.alibaba_web_tv_base import (
     AlibabaPlfInvalidError,
     AlibabaWebTvAdapterBase,
     normalize_m3u8_policy,
 )
-from app.extensions.adapters.base_adapter import AdapterProtocolError
+from app.extensions.adapters.base_adapter import AdapterProtocolError, safe_parse_json
 
 
 logger = logging.getLogger(__name__)
@@ -29,6 +30,25 @@ logger = logging.getLogger(__name__)
 
 class QuarkStreamingUnavailableError(RuntimeError):
     """夸克转码直链不可用且配置禁止降级原画下载时抛出。"""
+
+
+def _task_data(body: dict) -> dict | None:
+    """业务错误保留原始回执，成功响应缺载荷时禁止按目录推断结果。"""
+    raw_data = body.get("data")
+    if quark_tasks.error_code(body):
+        return None
+    if not isinstance(raw_data, dict) or not (raw_data or body.get("task_id") or body.get("taskId")):
+        raise AdapterProtocolError("夸克任务响应缺少有效 data", reason="missing_task_data", protocol_drift=True)
+    return raw_data
+
+
+def _new_saved_fids(data, before_items):
+    if not isinstance(data.get("save_as", {}), dict):
+        raise AdapterProtocolError("夸克转存结果格式异常", reason="invalid_save_as", protocol_drift=True)
+    fids = quark_tasks.saved_fids(data)
+    if any(fid in before_items for fid in fids):
+        raise AdapterProtocolError("夸克转存回执包含已有文件", reason="existing_fid")
+    return fids
 
 
 class QuarkAdapter(AlibabaWebTvAdapterBase):
@@ -93,7 +113,7 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
         {
             "key": "lsdir_cache_path",
             "label": "缓存路径",
-            "description": "lsdir 缓存刷新与网盘同步默认范围使用的根目录（网盘内路径）。",
+            "description": "目录缓存刷新与网盘同步默认范围使用的根目录（网盘内路径）。",
             "input_type": "text",
             "required": True,
             "secret": False,
@@ -102,7 +122,7 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
         {
             "key": "static_lsdir_cache_path",
             "label": "静态缓存路径",
-            "description": "只做一次首扫并生成 lsdir 缓存的静态目录，适合完结类资源；仅在首次成功扫描或修改此配置后重扫，若位于缓存路径子树内会被普通扫描自动忽略。",
+            "description": "只做一次首扫并生成目录缓存的静态目录，适合完结类资源；仅在首次成功扫描或修改此配置后重扫，若位于缓存路径子树内会被普通扫描自动忽略。",
             "input_type": "text",
             "required": False,
             "secret": False,
@@ -186,7 +206,7 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
         self.access_token = str(self.config.get("access_token") or "").strip()
         self.device_id = self._normalize_device_id(self.config.get("device_id"))
         self.query_token = str(self.config.get("query_token") or "").strip()
-        self._save_task_contexts: dict[str, dict[str, Any]] = {}
+        self._save_task_contexts: dict[str, set[str]] = {}
         self._tv_refresh_lock = threading.Lock()
         self.last_init_error: str | None = None
         import requests as _requests
@@ -398,27 +418,20 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
             response = session.request(method.upper(), f"{cls.TV_API_BASE_URL}{pathname}", headers=headers, params=query, json=json_body, timeout=30)
         else:
             response = cls.request_with_proxy(method.upper(), f"{cls.TV_API_BASE_URL}{pathname}", proxy_url=proxy_url, headers=headers, params=query, json=json_body, timeout=30)
-        payload: Any = None
-        try:
-            payload = response.json()
-        except ValueError as json_exc:
-            logger.debug("[quark-tv] 非 JSON 响应 (HTTP %s): %s", response.status_code, json_exc)
-        if isinstance(payload, dict):
-            errno = payload.get("errno")
-            error_info = str(payload.get("error_info") or "").strip()
-            status = payload.get("status")
-            if isinstance(errno, int) and errno != 0:
-                msg = error_info or cls._clean_message(payload, "TV 登录接口返回错误")
-                raise RuntimeError(f"[errno={errno}] {msg}")
-            if isinstance(status, int) and status >= 400:
-                msg = error_info or cls._clean_message(payload, "TV 登录接口请求失败")
-                raise RuntimeError(f"[status={status}] {msg}")
-            if response.status_code >= 400:
-                msg = error_info or cls._clean_message(payload, f"TV 登录接口返回 HTTP {response.status_code}")
-                raise RuntimeError(f"[HTTP {response.status_code}] {msg}")
-            return payload
-        response.raise_for_status()
-        raise RuntimeError("TV 登录接口响应格式错误")
+        payload = safe_parse_json(response, "夸克电视端")
+        errno = payload.get("errno")
+        error_info = str(payload.get("error_info") or "").strip()
+        status = payload.get("status")
+        if isinstance(errno, int) and errno != 0:
+            msg = error_info or cls._clean_message(payload, "TV 登录接口返回错误")
+            raise RuntimeError(f"[errno={errno}] {msg}")
+        if isinstance(status, int) and status >= 400:
+            msg = error_info or cls._clean_message(payload, "TV 登录接口请求失败")
+            raise RuntimeError(f"[status={status}] {msg}")
+        if response.status_code >= 400:
+            msg = error_info or cls._clean_message(payload, f"TV 登录接口返回 HTTP {response.status_code}")
+            raise RuntimeError(f"[HTTP {response.status_code}] {msg}")
+        return payload
 
     @classmethod
     def _tv_exchange_token(
@@ -440,10 +453,8 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
             response = session.post(f"{cls.TV_CODE_API_BASE_URL}{pathname}", json=body, timeout=30, headers=req_headers)
         else:
             response = cls.request_with_proxy("POST", f"{cls.TV_CODE_API_BASE_URL}{pathname}", proxy_url=proxy_url, json=body, timeout=30, headers=req_headers)
+        payload = safe_parse_json(response, "夸克电视端登录")
         response.raise_for_status()
-        payload = response.json()
-        if not isinstance(payload, dict):
-            raise RuntimeError("TV 换取令牌响应格式错误")
         if int(payload.get("code") or 0) != 200:
             raise RuntimeError(cls._clean_message(payload, "TV 换取令牌失败"))
         data = payload.get("data")
@@ -544,8 +555,8 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
                 },
                 timeout=15,
             )
+            payload = safe_parse_json(resp, "夸克扫码登录")
             resp.raise_for_status()
-            payload = resp.json()
         except Exception as exc:
             logger.warning("[quark-web-qr] 获取二维码 token 失败: %s", exc)
             return {
@@ -634,8 +645,8 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
                 },
                 timeout=15,
             )
+            payload = safe_parse_json(resp, "夸克扫码登录")
             resp.raise_for_status()
-            payload = resp.json()
         except requests.Timeout:
             return {
                 "success": True,
@@ -862,23 +873,39 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
         except Exception as persist_exc:
             logger.debug("[quark-tv] 刷新 TV 令牌后落库跳过: %s", persist_exc)
 
+    _TV_REFRESH_LOCK_INIT_GUARD = threading.Lock()
+
     def _refresh_tv_token_once(self, *, expected_old_access_token: str | None = None) -> None:
-        """v2.20 Q6 / P1-4 (M-27): 跨进程锁 + 实例锁双检安全刷新 TV access_token 并落库。"""
-        from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
+        """v2.20 Q6 / P1-4 (M-27) / Phase 4-3: 跨进程锁 + 实例锁双检安全刷新 TV access_token 并落库。"""
+        from app.extensions.runtime.adapter_credential_store import (
+            record_refresh_dispatch,
+            record_refresh_unknown_outcome,
+            token_refresh_lock_context,
+        )
 
         lock = getattr(self, "_tv_refresh_lock", None)
         if lock is None:
-            lock = threading.Lock()
-            self._tv_refresh_lock = lock
+            with self._TV_REFRESH_LOCK_INIT_GUARD:
+                lock = getattr(self, "_tv_refresh_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._tv_refresh_lock = lock
         with lock:
             cur_at = str(self.access_token or "").strip()
+            old_rt = str(self.refresh_token or "").strip()
             if expected_old_access_token is not None and cur_at and cur_at != expected_old_access_token:
                 # 已被其他并发线程抢先刷新成功，直接复用新 token 避免重复换票失效
                 return
-            with token_refresh_lock_context(self.DRIVE_TYPE, getattr(self, "account_name", None)) as latest_cfg:
+            acc_name = getattr(self, "account_name", None)
+            with token_refresh_lock_context(self.DRIVE_TYPE, acc_name) as latest_cfg:
                 if isinstance(latest_cfg, dict):
                     db_at = str(latest_cfg.get("access_token") or "").strip()
                     db_rt = str(latest_cfg.get("refresh_token") or "").strip()
+                    if db_rt and db_rt != old_rt:
+                        self.refresh_token = db_rt
+                        if db_at:
+                            self.access_token = db_at
+                            return
                     if expected_old_access_token is not None and db_at and db_at != expected_old_access_token:
                         self.access_token = db_at
                         if db_rt:
@@ -890,6 +917,9 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
                     self.last_init_error = "TV 令牌已失效，请重新扫码"
                     raise RuntimeError(self.last_init_error)
                 device_id = self.device_id or self._ensure_tv_device_id(self.config)
+                if not record_refresh_dispatch(self.DRIVE_TYPE, acc_name, self.refresh_token):
+                    self.last_init_error = "单次刷新令牌派发留痕落库失败，已中止外发刷新请求"
+                    raise RuntimeError(self.last_init_error)
                 try:
                     token_data = self._tv_exchange_token(
                         device_id=device_id,
@@ -898,6 +928,12 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
                         session=getattr(self, "_session", None),
                     )
                 except Exception as exc:
+                    record_refresh_unknown_outcome(
+                        self.DRIVE_TYPE,
+                        acc_name,
+                        self.refresh_token,
+                        reason=f"夸克 TV 单次刷新令牌请求异常（{type(exc).__name__}），结果未知，已停止自动重放",
+                    )
                     self.last_init_error = "TV 令牌已失效，请重新扫码"
                     raise RuntimeError(self.last_init_error) from exc
                 new_at = str((token_data or {}).get("access_token") or "").strip()
@@ -926,8 +962,9 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
         timeout_str = self._format_timeout_log(timeout_val)
         req_path = urlparse(url).path or url
 
+        default_headers = "headers" not in kwargs
         base_headers = {
-            "cookie": self.cookie,
+            "cookie": "",
             "content-type": "application/json",
             "user-agent": self.USER_AGENT,
         }
@@ -974,21 +1011,20 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
         tv_refreshed = False
 
         def _should_retry_business_code(resp_obj: Any) -> bool:
-            try:
-                maybe_json = resp_obj.json()
-            except Exception as parse_exc:
-                logger.debug("[quark] 业务风控码检查跳过非 JSON 响应: %s", parse_exc)
+            if getattr(resp_obj, "status_code", None) == 401:
                 return False
-            if not isinstance(maybe_json, dict):
-                return False
-            code_int = self._parse_int_code(maybe_json.get("code"))
+            payload = safe_parse_json(resp_obj, "夸克")
+            code_int = self._parse_int_code(payload.get("code"))
             return bool(code_int in self.RETRYABLE_BUSINESS_CODES)
 
         while True:
             # P1-R2: 在构造请求头/参数与发起网络请求前快照本次发出的 access_token，
             # 防止并发 401 返回后读到其他线程刚写回的新 token 击穿双检导致重复消耗 refresh_token
-            sent_access_token = str(self.access_token or "").strip()
+            request = self._cookie_request()
+            sent_access_token = request.access_token
             cur_headers = dict(base_headers)
+            if default_headers and "cookie" in cur_headers:
+                cur_headers["cookie"] = request.cookie
             cur_kwargs = dict(req_kwargs)
             if "params" in cur_kwargs and isinstance(cur_kwargs["params"], dict):
                 cur_kwargs["params"] = dict(cur_kwargs["params"])
@@ -1025,21 +1061,15 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
                 )
                 raise
 
-            parsed_json: dict[str, Any] | None = None
-            try:
-                maybe_json = response.json()
-                if isinstance(maybe_json, dict):
-                    parsed_json = maybe_json
-            except Exception as parse_exc:
-                logger.debug("[quark] 响应非 JSON path=%s status=%s err=%s", req_path, getattr(response, "status_code", None), parse_exc)
-
             is_tv_request = bool(
                 ("Authorization" in cur_headers)
                 or (isinstance(cur_kwargs.get("params"), dict) and "access_token" in cur_kwargs["params"])
-                or (not str(self.cookie or "").strip())
+                or not request.cookie
             )
-            # Q6 / P1-4 (M-27): 仅对 TV 凭据请求触发 401 自动续期并传入 expected_old_access_token，防止双凭据账号 Web 401 误刷 TV 令牌
-            if is_tv_request and self._is_tv_auth_expired_response(response, parsed_json) and self._has_tv_credentials():
+            # 电视端 401 可能没有正文，先允许按本次发出的令牌续期。
+            can_refresh = cur_kwargs.get("idempotent", True) and is_tv_request and self._has_tv_credentials()
+            parsed_json = {} if can_refresh and response.status_code == 401 else safe_parse_json(response, "夸克")
+            if can_refresh and self._is_tv_auth_expired_response(response, parsed_json):
                 if not tv_refreshed:
                     logger.warning("[quark] 命中 401/TV 令牌过期，尝试 refresh_token 自动续期并重放一次 path=%s", req_path)
                     self._refresh_tv_token_once(expected_old_access_token=sent_access_token)
@@ -1049,22 +1079,24 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
                 raise RuntimeError(self.last_init_error)
 
             # Q2: 非 0 业务码按码表翻译并保留原 code（透传真实 HTTP 状态码避免 401/31001 误判空间不足）
-            if parsed_json is not None:
-                code_int = self._parse_int_code(parsed_json.get("code"))
-                if code_int is not None and code_int != 0:
-                    before_msg = str(parsed_json.get("message") or "")
-                    self._translate_response_dict(
-                        parsed_json,
-                        status_code=int(getattr(response, "status_code", 0) or 0) or None,
-                    )
-                    if str(parsed_json.get("message") or "") != before_msg:
-                        try:
-                            response._content = _json.dumps(parsed_json, ensure_ascii=False).encode("utf-8")
-                        except Exception as ser_exc:
-                            logger.debug("[quark] 回写翻译后响应体失败 path=%s err=%s", req_path, ser_exc)
+            code_int = self._parse_int_code(parsed_json.get("code"))
+            if code_int is not None and code_int != 0:
+                before_msg = str(parsed_json.get("message") or "")
+                self._translate_response_dict(
+                    parsed_json,
+                    status_code=int(getattr(response, "status_code", 0) or 0) or None,
+                )
+                if str(parsed_json.get("message") or "") != before_msg:
+                    try:
+                        response._content = _json.dumps(parsed_json, ensure_ascii=False).encode("utf-8")
+                    except Exception as ser_exc:
+                        logger.debug("[quark] 回写翻译后响应体失败 path=%s err=%s", req_path, ser_exc)
 
-            self._capture_rotating_cookies(response)
+            self._capture_rotating_cookies(response, request=request)
             return response
+
+    def _request_json(self, method: str, url: str, **kwargs) -> dict[str, Any]:
+        return safe_parse_json(self._send_request(method, url, **kwargs), "夸克")
 
     def init(self) -> Any:
         """初始化账户（支持浏览器 Cookie，或在仅存 TV refresh_token 时验证 TV 令牌）。"""
@@ -1107,7 +1139,7 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
             self.last_init_error = f"夸克账号校验请求失败（{type(exc).__name__}）：{exc}"
             return False
         try:
-            response = raw_resp.json()
+            response = safe_parse_json(raw_resp, "夸克账号")
         except Exception as exc:
             self.last_init_error = f"夸克账号接口响应解析失败（HTTP {getattr(raw_resp, 'status_code', '?')}）：{exc}"
             return False
@@ -1186,7 +1218,7 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
             "_ch": "home",
             "fetch_identity": "true",
         }
-        response = self._send_request("GET", url, params=querystring).json()
+        response = self._request_json("GET", url, params=querystring)
         if response.get("code") == 0 and response.get("data"):
             return response
         return {}
@@ -1200,22 +1232,23 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
 
     @classmethod
     def _normalize_item_file_name(cls, item: Any) -> Any:
-        if isinstance(item, dict):
-            raw_name = item.get("file_name")
-            if isinstance(raw_name, str) and "&" in raw_name:
-                copied = dict(item)
-                copied["file_name"] = html.unescape(raw_name)
-                return copied
-        return item
+        if not isinstance(item, dict):
+            return item
+        row = dict(item)
+        if isinstance(row.get("file_name"), str):
+            row["file_name"] = html.unescape(row["file_name"])
+        if "updated_at" in row:
+            row["updated_at"] = cls.parse_remote_timestamp_ms(row["updated_at"])
+        return row
 
     def get_stoken(self, pwd_id: str, passcode: str = "") -> Dict:
         """获取分享令牌"""
         url = f"{self.BASE_URL}/1/clouddrive/share/sharepage/token"
         querystring = {"pr": "ucpro", "fr": "pc"}
         payload = {"pwd_id": pwd_id, "passcode": passcode}
-        response = self._send_request(
+        response = self._request_json(
             "POST", url, json=payload, params=querystring
-        ).json()
+        )
         return response
 
     def get_detail(
@@ -1227,10 +1260,7 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
         fetch_share_full_path: int = 0,
     ) -> Dict:
         """获取分享文件详情"""
-        list_merge = []
-        risk_names: list[str] = []
-        page = 1
-        while True:
+        def fetch(page: int, size: int):
             url = f"{self.BASE_URL}/1/clouddrive/share/sharepage/detail"
             querystring = {
                 "pr": "ucpro",
@@ -1240,7 +1270,7 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
                 "pdir_fid": pdir_fid,
                 "force": "0",
                 "_page": page,
-                "_size": "50",
+                "_size": str(size),
                 "_fetch_banner": "0",
                 "_fetch_share": _fetch_share,
                 "_fetch_total": "1",
@@ -1248,34 +1278,15 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
                 "ver": "2",
                 "fetch_share_full_path": fetch_share_full_path,
             }
-            response = self._send_request("GET", url, params=querystring).json()
-            if response["code"] != 0:
-                return response
-            for rname in self._extract_risk_file_names(response):
-                if rname not in risk_names:
-                    risk_names.append(rname)
-            if response["data"]["list"]:
-                list_merge += [self._normalize_item_file_name(it) for it in response["data"]["list"]]
-                page += 1
-            else:
-                break
-            if len(list_merge) >= response["metadata"]["_total"]:
-                break
-        response["data"]["list"] = list_merge
-        response["data"]["risk_file_count"] = len(risk_names)
-        if risk_names:
-            response["data"]["risk_file_names"] = risk_names
-        return response
+            return self._send_request("GET", url, params=querystring)
+
+        return self._list_pages(fetch, 50, 0, strict=False)
 
     def ls_dir(self, pdir_fid: str, max_items: int = 0, **kwargs) -> Dict:
-        """列出目录内容（复用 API-4 页码分页器 + _safe_json_dict；Q5 解析 risk_file_name）。"""
-        risk_names: list[str] = []
-        last_resp_box: dict[str, Any] = {"resp": {"code": 0, "data": {"list": []}}}
         page_size = self.get_effective_page_size(1000, max_size=1000)
         base_url = self.get_effective_base_url(self.BASE_URL)
-        early_box: dict[str, Any] = {"resp": None}
 
-        def _fetch(page: int, size: int) -> tuple[list[Any], Optional[int], Optional[bool]]:
+        def fetch(page: int, size: int):
             url = f"{base_url}/1/clouddrive/file/sort"
             querystring = {
                 "pr": "ucpro",
@@ -1291,51 +1302,52 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
                 "fetch_all_file": 1,
                 "fetch_risk_file_name": 1,
             }
-            raw_http = self._send_request("GET", url, params=querystring, long_op=True)
-            response = self._safe_json_dict(raw_http, context="quark")
-            last_resp_box["resp"] = response
-            if response.get("code") != 0:
-                early_box["resp"] = response
+            return self._send_request("GET", url, params=querystring, long_op=True)
+
+        return self._list_pages(fetch, page_size, max_items)
+
+    def _list_pages(self, request_page, page_size: int, max_items: int, *, strict=True) -> Dict:
+        from ._parts_a1b.native_pages import PageEvidence
+        hints = PageEvidence()
+        risk_names: list[str] = []
+        response = {}
+
+        def _fetch(page: int, size: int):
+            nonlocal response
+            response = self._safe_json_dict(request_page(page, size), required_keys=("code",), context="quark")
+            if response["code"] != 0:
                 raise StopIteration()
             for rname in self._extract_risk_file_names(response):
                 if rname not in risk_names:
                     risk_names.append(rname)
             data_obj = response.get("data")
-            if not isinstance(data_obj, dict) or "list" not in data_obj or not isinstance(data_obj.get("list"), list):
-                raise AdapterProtocolError(
-                    f"protocol_drift: 夸克网盘第 {page} 页响应缺少 data.list 列表字段",
-                    reason="missing_data_list",
-                    code=1,
-                    protocol_drift=True,
-                )
-            raw_total = (response.get("metadata") or {}).get("_total")
-            try:
-                total = int(raw_total) if raw_total is not None else 0
-            except (TypeError, ValueError):
-                total = 0
-            return data_obj["list"], total, None
+            if not isinstance(data_obj, dict) or not isinstance(data_obj.get("list"), list):
+                raise AdapterProtocolError(f"protocol_drift: 夸克网盘第 {page} 页响应缺少 data.list 列表字段",
+                                           reason="missing_data_list", code=1, protocol_drift=True)
+            if any(not isinstance(it, dict) or not it.get("fid") or not it.get("file_name") for it in data_obj["list"]):
+                raise AdapterProtocolError("夸克列表项格式异常", reason="invalid_list_row", protocol_drift=True)
+            total, more = hints.observe(response, data_obj, response.get("metadata", {}))
+            if hints.invalid:
+                raise AdapterProtocolError("夸克分页信息异常", reason="pagination_incomplete", protocol_drift=True)
+            return data_obj["list"], total, more
 
         try:
             list_merge = self._paginate_by_page(
-                _fetch,
-                convert_item=lambda it: self._normalize_item_file_name(it),
-                page_size=page_size,
-                max_pages=500,
-                max_items=max_items,
-                drive_label="夸克网盘",
+                _fetch, convert_item=self._normalize_item_file_name,
+                page_size=page_size, max_pages=500, max_items=max_items,
+                strict=strict, drive_label="夸克网盘",
             )
         except StopIteration:
-            return early_box["resp"]
+            return response
         except AdapterProtocolError as exc:
-            return exc.to_error_response()
+            return hints.failure(exc.to_error_response())
 
-        response = last_resp_box["resp"]
-        if not isinstance(response.get("data"), dict):
-            response["data"] = {}
-        response["data"]["list"] = list_merge
         response["data"]["risk_file_count"] = len(risk_names)
         if risk_names:
             response["data"]["risk_file_names"] = risk_names
+        if strict:
+            return hints.finish(list_merge, max_items, response, adapter=self)
+        response["data"]["list"] = list_merge
         return response
 
     def save_file(
@@ -1352,6 +1364,8 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
         from datetime import datetime
 
         before_items = self.snapshot_dest_dir_items(to_pdir_fid, max_items=1000) if file_names else {}
+        if before_items is None:
+            raise AdapterProtocolError("无法核实夸克目标目录，已停止转存", reason="missing_snapshot")
         url = f"{self.BASE_URL}/1/clouddrive/share/sharepage/save"
         querystring = {
             "pr": "ucpro",
@@ -1370,43 +1384,27 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
             "pdir_fid": "0",
             "scene": "link",
         }
-        response = self._send_request(
-            "POST", url, json=payload, params=querystring
-        ).json()
-        data = response.get("data") if isinstance(response, dict) else {}
-        task_id = str((data or {}).get("task_id") or response.get("task_id") or "").strip() if isinstance(response, dict) else ""
-        if file_names and isinstance(response, dict) and response.get("status") in (200, "200", None):
+        response = self._request_json(
+            "POST", url, json=payload, params=querystring, idempotent=False
+        )
+        data = _task_data(response)
+        if file_names and data is not None:
+            task_id = quark_tasks.task_id(response)
             if task_id:
-                self._save_task_contexts[task_id] = {
-                    "pdir_fid": str(to_pdir_fid),
-                    "file_names": [str(name or "") for name in file_names],
-                    "before_items": before_items,
-                }
+                self._save_task_contexts[task_id] = set(before_items)
             else:
-                aligned = self.align_saved_fids_from_dir(
-                    str(to_pdir_fid),
-                    file_names,
-                    before_items=before_items,
-                    max_items=1000,
-                    timeout_seconds=15,
-                    interval_seconds=0.5,
-                    accept_partial_best=True,
-                )
-                response_data = response.setdefault("data", {})
-                response_data["task_id"] = f"quark_sync_{int(time.time() * 1000)}"
-                response_data["save_as_top_fids"] = aligned
-                response_data["_sync"] = True
+                fids = _new_saved_fids(data, before_items)
+                if not fids:
+                    raise AdapterProtocolError("夸克同步转存缺少文件回执", reason="missing_saved_fids")
+                return {**response, "data": {**data, "task_id": f"quark_sync_{int(time.time() * 1000)}",
+                                              "save_as_top_fids": fids, "_sync": True}}
         return response
 
     def query_task(self, task_id: str) -> Dict:
         """查询任务状态"""
         if str(task_id or "").strip().startswith("quark_sync_"):
-            return {
-                "status": 200,
-                "code": 0,
-                "data": {"status": 2, "task_title": "转存文件", "save_as": {"save_as_top_fids": []}},
-                "message": "success",
-            }
+            return dict(status=200, code=0, data=dict(status=2, task_title="转存文件", save_as={"save_as_top_fids": []}),
+                        message="success")
         import time
         import random
         from datetime import datetime
@@ -1423,39 +1421,36 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
                 "__dt": int(random.uniform(1, 5) * 60 * 1000),
                 "__t": datetime.now().timestamp(),
             }
-            response = self._send_request("GET", url, params=querystring, long_op=True).json()
-            if response["status"] != 200:
-                logger.warning("查询任务状态失败：%s", response)
+            response = self._request_json("GET", url, params=querystring, long_op=True)
+            data = _task_data(response)
+            from ._parts_a1b.ownership import valid_id
+            from ._parts_a1b.native_pages import task_matches
+            if not valid_id(task_id) or not task_matches(response, task_id):
+                raise AdapterProtocolError("夸克任务编号不符", reason="task_mismatch", protocol_drift=True)
+            if data is None:
+                if quark_tasks.error_code(response) == "410004":
+                    self._save_task_contexts.pop(str(task_id), None)
                 return response
-            if response["data"]["status"] == 2:
-                ctx = self._save_task_contexts.pop(str(task_id), None)
-                if ctx:
-                    save_as = response["data"].get("save_as") or {}
-                    existing = save_as.get("save_as_top_fids")
-                    existing_fids = [str(x).strip() for x in existing] if isinstance(existing, list) else []
-                    aligned = self.align_saved_fids_from_dir(
-                        str(ctx.get("pdir_fid") or "0"),
-                        ctx.get("file_names") or [],
-                        before_items=ctx.get("before_items") or {},
-                        max_items=1000,
-                        timeout_seconds=15,
-                        interval_seconds=0.5,
-                        accept_partial_best=True,
-                    )
-                    if sum(1 for fid in aligned if fid) >= sum(1 for fid in existing_fids if fid):
-                        save_as["save_as_top_fids"] = aligned
-                        response["data"]["save_as"] = save_as
-                logger.info("任务[%s]执行完成", response["data"].get("task_title"))
+            status = quark_tasks.task_status(data)
+            if status is None:
+                raise AdapterProtocolError("夸克任务响应缺少有效状态", reason="missing_task_status", protocol_drift=True)
+            # 首次查询可能超时，只有收到终态才能消费转存前的目录快照。
+            if status == 2:
+                before_items = self._save_task_contexts.pop(str(task_id), None)
+                if before_items is not None:
+                    _new_saved_fids(data, before_items)
+                logger.info("任务[%s]执行完成", data.get("task_title"))
                 break
-            elif response["data"]["status"] in (-1, 3):
+            elif status in (-1, 3):
+                self._save_task_contexts.pop(str(task_id), None)
                 logger.warning("夸克异步任务失败 task_id=%s resp=%s", task_id, response)
                 break
             else:
                 if retry_index == 0:
-                    logger.debug("正在等待[%s]执行结果", response["data"].get("task_title"))
+                    logger.debug("正在等待[%s]执行结果", data.get("task_title"))
                 retry_index += 1
                 if retry_index >= 120:
-                    logger.warning("夸克异步任务轮询超时 task_id=%s status=%s", task_id, response["data"].get("status"))
+                    logger.warning("夸克异步任务轮询超时 task_id=%s status=%s", task_id, data.get("status"))
                     break
                 time.sleep(0.500)
         return response
@@ -1470,9 +1465,9 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
             "dir_path": dir_path,
             "dir_init_lock": False,
         }
-        response = self._send_request(
+        response = self._request_json(
             "POST", url, json=payload, params=querystring
-        ).json()
+        )
         return response
 
     def rename(self, fid: str, file_name: str) -> Dict:
@@ -1480,9 +1475,9 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
         url = f"{self.BASE_URL}/1/clouddrive/file/rename"
         querystring = {"pr": "ucpro", "fr": "pc", "uc_param_str": ""}
         payload = {"fid": fid, "file_name": file_name}
-        response = self._send_request(
+        response = self._request_json(
             "POST", url, json=payload, params=querystring
-        ).json()
+        )
         if isinstance(response, dict) and self._parse_int_code(response.get("code")) == 410048:
             response["message"] = self._clean_message(response, "文件名含非法字符", origin_name=file_name)
         return response
@@ -1492,9 +1487,9 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
         url = f"{self.BASE_URL}/1/clouddrive/file/delete"
         querystring = {"pr": "ucpro", "fr": "pc", "uc_param_str": ""}
         payload = {"action_type": 2, "filelist": filelist, "exclude_fids": []}
-        response = self._send_request(
-            "POST", url, json=payload, params=querystring
-        ).json()
+        response = self._request_json(
+            "POST", url, json=payload, params=querystring, idempotent=False
+        )
         return response
 
     def get_fids(self, file_paths: List[str]) -> List[Dict]:
@@ -1506,9 +1501,9 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
             querystring = {"pr": "ucpro", "fr": "pc"}
             batch = [self._unescape_file_name(p) for p in pending[:50]]
             payload = {"file_path": batch, "namespace": "0"}
-            response = self._send_request(
+            response = self._request_json(
                 "POST", url, json=payload, params=querystring
-            ).json()
+            )
             if response["code"] == 0:
                 for entry in (response.get("data") or []):
                     if isinstance(entry, dict):
@@ -1574,9 +1569,9 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
             "sign": self.mparam.get("sign"),
             "vcode": self.mparam.get("vcode"),
         }
-        response = self._send_request(
+        response = self._request_json(
             "GET", url, params=querystring
-        ).json()
+        )
         if response.get("data"):
             return response["data"]
         else:
@@ -1595,9 +1590,9 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
         payload = {
             "sign_cyclic": True,
         }
-        response = self._send_request(
+        response = self._request_json(
             "POST", url, json=payload, params=querystring
-        ).json()
+        )
         logger.info("执行签到: %s", response)
         if response.get("data"):
             return True, response["data"]["sign_daily_reward"]
@@ -1614,8 +1609,10 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
             "fr": "pc",
             "uc_param_str": "",
         }
-        response = self._send_request("GET", url, params=querystring).json()
-        raw_items = ((response or {}).get("data") or {}).get("list") or []
+        raw = self._send_request("GET", url, params=querystring)
+        raw_items = self._safe_json_dict(raw, required_keys=("data.list",), context="quark recycle")["data"]["list"]
+        if not isinstance(raw_items, list):
+            raise AdapterProtocolError("夸克回收站列表格式异常", reason="invalid_recycle_list", protocol_drift=True)
         return [self._normalize_item_file_name(item) for item in raw_items]
 
     def recycle_restore(self, record_list: List[str]) -> Dict:
@@ -1628,10 +1625,7 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
             "select_mode": 2,
             "record_list": list(record_list or []),
         }
-        raw_resp = self._send_request("POST", url, json=payload, params=querystring)
-        body = raw_resp.json()
-        if not isinstance(body, dict):
-            return {"status": getattr(raw_resp, "status_code", 500), "code": -1, "message": "夸克回收站还原响应异常"}
+        body = self._request_json("POST", url, json=payload, params=querystring)
         if body.get("status") not in (None, 200, "200") or body.get("code") not in (None, 0, "0"):
             return body
         data = body.get("data") if isinstance(body.get("data"), dict) else {}
@@ -1644,11 +1638,11 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
             while time.monotonic() < deadline:
                 time.sleep(0.8)
                 try:
-                    t_resp = self._send_request(
+                    t_resp = self._request_json(
                         "GET",
                         f"{self.BASE_URL}/1/clouddrive/task",
                         params={"pr": "ucpro", "fr": "pc", "uc_param_str": "", "task_id": task_id, "retry_index": retry_idx},
-                    ).json()
+                    )
                     retry_idx += 1
                     t_status = int(((t_resp or {}).get("data") or {}).get("status") or 0)
                     if t_status == 2:
@@ -1672,9 +1666,9 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
             "select_mode": 2,
             "record_list": record_list,
         }
-        response = self._send_request(
+        response = self._request_json(
             "POST", url, json=payload, params=querystring
-        ).json()
+        )
         return response
 
     def unarchive(self, fid, to_pdir_fid):
@@ -1688,9 +1682,9 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
             "pwd": "",
             "select_mode": 0,
         }
-        response = self._send_request(
+        response = self._request_json(
             "POST", url, json=payload, params=querystring
-        ).json()
+        )
         return response
 
     def move_files(self, fids, to_pdir_fid):
@@ -1709,7 +1703,7 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
                 "exclude_fids": [],
                 "action_type": 1,
             }
-            response = self._send_request("POST", url, json=payload, params=querystring).json()
+            response = self._request_json("POST", url, json=payload, params=querystring)
             last_resp = response if isinstance(response, dict) else {"code": 1, "message": "无效响应"}
             if last_resp.get("code") not in (0, None) or last_resp.get("status") not in (200, None):
                 return last_resp
@@ -1727,8 +1721,6 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
 
     def download(self, fids: List[str]) -> Tuple[Dict, str]:
         """获取下载链接（v2.61.3 PB-04：安全解析响应，遇 401/403/429/502 非 JSON 错页绝不裸爆 JSONDecodeError）。"""
-        from app.core.net_safety import mask_secrets
-
         url = f"{self.BASE_URL}/1/clouddrive/file/download"
         querystring = {"pr": "ucpro", "fr": "pc", "uc_param_str": ""}
         payload = {"fids": fids}
@@ -1736,24 +1728,14 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
         status_code = int(getattr(response, "status_code", 0) or 0)
         set_cookie = response.cookies.get_dict() if getattr(response, "cookies", None) is not None else {}
         cookie_str = "; ".join([f"{key}={value}" for key, value in set_cookie.items()])
-        try:
-            parsed = response.json()
-        except Exception as parse_exc:
-            raw_text = str(getattr(response, "text", "") or "").strip()
-            snippet = mask_secrets(raw_text)[:160]
-            raise RuntimeError(
-                f"夸克获取下载直链失败 (HTTP {status_code or 502}): {snippet or '非 JSON 响应'}"
-            ) from parse_exc
-        if isinstance(parsed, dict):
-            self._translate_response_dict(parsed, status_code=status_code or None)
-            if status_code >= 400:
-                msg = str(parsed.get("message") or "").strip()
-                if f"HTTP {status_code}" not in msg and str(status_code) not in msg:
-                    parsed["message"] = f"HTTP {status_code} {msg}".strip()
-                if parsed.get("code") in (None, 0, "0"):
-                    raise RuntimeError(parsed["message"] or f"夸克获取下载直链失败 (HTTP {status_code})")
-        elif status_code >= 400:
-            raise RuntimeError(f"夸克获取下载直链失败 (HTTP {status_code})")
+        parsed = safe_parse_json(response, "夸克下载")
+        self._translate_response_dict(parsed, status_code=status_code or None)
+        if status_code >= 400:
+            msg = str(parsed.get("message") or "").strip()
+            if f"HTTP {status_code}" not in msg and str(status_code) not in msg:
+                parsed["message"] = f"HTTP {status_code} {msg}".strip()
+            if parsed.get("code") in (None, 0, "0"):
+                raise RuntimeError(parsed["message"] or f"夸克获取下载直链失败 (HTTP {status_code})")
         return parsed, cookie_str
 
     def _merge_cookie_header(self, extra_cookie: str = "") -> str:
@@ -1798,6 +1780,7 @@ class QuarkAdapter(AlibabaWebTvAdapterBase):
                         quality=norm_q,
                         m3u8_policy=normalize_m3u8_policy(m3u8_policy),
                         requested_ext=requested_ext,
+                        allow_raw_fallback=allow_raw_fallback,
                     )
                 except Exception as stream_exc:
                     if not allow_raw_fallback and not isinstance(stream_exc, AlibabaPlfInvalidError):

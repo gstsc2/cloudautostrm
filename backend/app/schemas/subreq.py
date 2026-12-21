@@ -23,7 +23,7 @@ class SubreqCreateIn(BaseModel):
     tmdb_id: int | None = None
     title: str = Field(min_length=1, max_length=512)
     year: int | None = None
-    season: int | None = None
+    season: int | None = Field(default=None, ge=0, le=99)
     requested_account: str | None = Field(default=None, max_length=128)
     shareurl: str | None = Field(default=None, max_length=1024)
     savepath: str | None = Field(default=None, max_length=255)
@@ -31,6 +31,7 @@ class SubreqCreateIn(BaseModel):
 
 
 class SubreqApproveIn(BaseModel):
+    season: int | None = Field(default=None, ge=0, le=99)
     requested_account: str | None = Field(default=None, max_length=128)
     shareurl: str | None = Field(default=None, max_length=1024)
     savepath: str | None = Field(default=None, max_length=255)

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import {
   ChevronDown,
   Eye,
@@ -80,6 +80,7 @@ import SubscriptionItemsPreviewModal, {
 } from '@/components/business/subscriptions/SubscriptionItemsPreviewModal.vue'
 import MagnetSourcesModal from '@/components/business/subscriptions/MagnetSourcesModal.vue'
 import { useToast } from '@/composables/useToast'
+import { useSettingsDirtyGuard } from '@/composables/useSettingsDirtyGuard'
 import { SUBREQ_READ, TASK_RUN, TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatTime } from '@/lib/monitorOrganize'
@@ -172,7 +173,13 @@ const previewModalOpen = ref(false)
 const subreqExpanded = ref(String(route.query.tab || '') === 'subreq')
 const subreqSectionEl = ref<HTMLElement | null>(null)
 const subreqPendingCount = ref(0)
-const subreqRefreshKey = ref(0)
+const subreqSection = ref<InstanceType<typeof SubreqSection> | null>(null)
+const subreqOpened = ref(subreqExpanded.value)
+watch(subreqExpanded, expanded => {
+  if (expanded) subreqOpened.value = true
+})
+const { confirmLeaveIfDirty } = useSettingsDirtyGuard()
+onBeforeRouteLeave(() => confirmLeaveIfDirty('离开后，未保存的通道设置和未提交的求片内容将丢失。确定离开吗？'))
 
 const doubanSubs = ref<DoubanSub[]>([])
 const keywordSubs = ref<KeywordSubscriptionItem[]>([])
@@ -228,16 +235,16 @@ async function loadAllSubscriptions() {
     if (failedCount === 6) {
       toast.error('加载自动订阅列表失败')
     }
+    return failedCount
   } finally {
     loading.value = false
   }
 }
 
 async function handleRefreshAll() {
-  await Promise.all([loadAllSubscriptions(), peekSubreqPending()])
-  if (subreqExpanded.value) {
-    subreqRefreshKey.value += 1
-  }
+  const [failed] = await Promise.all([loadAllSubscriptions(), peekSubreqPending(), subreqSection.value?.refresh()])
+  if (!failed) toast.success('已刷新')
+  else if (failed < 6) toast.info('部分订阅未能刷新，请稍后重试')
 }
 
 const allRows = computed<UnifiedSubRow[]>(() => {
@@ -409,7 +416,18 @@ async function handleRunRow(row: UnifiedSubRow, dryRun = false) {
       else toast.error(res.message)
     } else if (row.source === 'keyword') {
       const res = await syncKeywordSub(Number(row.id))
-      toast.success(res.message || `已匹配 ${res.matched ?? 0} 条，建任务 ${res.created_tasks ?? 0} 个`)
+      const { matched = 0, created_tasks: created = 0, failed_sources: failed = 0 } = res
+      const error = res.error?.trim()
+      const summary = `已匹配 ${matched} 条，新建任务 ${created} 个`
+      if (res.ok === false || (error && !matched)) {
+        const reason = error && /^[\p{Script=Han}\d ，。、：“”「」（）]{1,80}$/u.test(error) ? error : ''
+        toast.error(reason ? `搜索失败：${reason}，请稍后重试` : '搜索超时或网盘/搜索源异常，请稍后重试')
+      } else if (res.partial || failed > 0 || res.warning || error) {
+        const sources = failed > 0 ? `${failed} 个搜索源` : '部分搜索源'
+        toast.info(`${summary}。${sources}未能完成搜索，请稍后重试`)
+      } else {
+        toast.success(`搜索完成：${summary}`)
+      }
     } else if (row.source === 'rss') {
       const res = await syncRssSub(Number(row.id))
       toast.success(res.message || `已抓取 ${res.fetched ?? 0} 条，新增 ${res.new_entries ?? 0} 条`)
@@ -430,7 +448,7 @@ async function handleRunRow(row: UnifiedSubRow, dryRun = false) {
     }
     if (!dryRun) await loadAllSubscriptions()
   } catch (e) {
-    toast.error(extractErrorMessage(e, '执行失败'))
+    toast.error(row.source === 'keyword' ? '搜索失败，请稍后重试' : extractErrorMessage(e, '执行失败'))
   } finally {
     busyActionKey.value = null
   }
@@ -638,8 +656,8 @@ onMounted(() => {
                 </button>
               </div>
 
-              <div v-if="subreqExpanded" class="border-t border-[hsl(var(--border)/0.65)] p-4">
-                <SubreqSection :key="`subreq-${subreqRefreshKey}`" />
+              <div v-if="subreqOpened" v-show="subreqExpanded" class="border-t border-[hsl(var(--border)/0.65)] p-4">
+                <SubreqSection ref="subreqSection" />
               </div>
             </div>
 
@@ -952,6 +970,7 @@ onMounted(() => {
 
     <!-- 居中毛玻璃：新建自动订阅弹窗 -->
     <CreateSubscriptionModal
+      v-if="createModalOpen"
       :open="createModalOpen"
       :initial-source="sourceFilter"
       @close="createModalOpen = false"

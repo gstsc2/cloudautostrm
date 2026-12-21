@@ -145,13 +145,16 @@ def _format_ep_span(ep_start: int | None, ep_end: int | None) -> str:
     return f"{int(ep_start):02d}"
 
 
-def _extract_season_from_ctx(parent_dir: str, default_season: int) -> int:
+def _extract_season_from_ctx(parent_dir: str, default_season: int | None) -> int | None:
     m = _RE_DIR_SEASON_HINT.search(str(parent_dir or ""))
     if m:
         g = m.group(1) or m.group(2) or m.group(3)
         if g and g.isdigit():
             return int(g)
-    return max(1, int(default_season or 1))
+    try:
+        return None if default_season is None else max(0, int(default_season))
+    except (TypeError, ValueError):
+        return 1
 
 
 def apply_global_ep_offset_to_slot(
@@ -400,11 +403,17 @@ def _upsert_lsdir_cache_file_row(
     full_path: str,
     fid: str,
     size: int = 0,
+    updated_at_remote=None,
 ) -> None:
+    from app.services.drive_account_lsdir_cache import compact_lsdir_cache_fid, _parse_remote_datetime
     norm = "/" + str(full_path or "").strip().replace("\\", "/").strip("/")
     if norm == "/" or not account_id:
         return
     fname = posixpath.basename(norm)
+    path_mode = drive_type in ("openlist", "baidu") or str(fid).startswith(("/", "olp:"))
+    stored = compact_lsdir_cache_fid(norm if path_mode else fid or norm, drive_type)
+    parent = compact_lsdir_cache_fid(posixpath.dirname(norm), drive_type) if path_mode else None
+    remote = _parse_remote_datetime(updated_at_remote)
     existing = db.scalars(
         select(DriveAccountLsdirCache).where(
             DriveAccountLsdirCache.account_id == int(account_id),
@@ -413,7 +422,11 @@ def _upsert_lsdir_cache_file_row(
     ).first()
     if existing is not None:
         if fid:
-            existing.fid = str(fid)[:128]
+            existing.fid = stored
+        if remote is not None:
+            existing.updated_at_remote = remote
+        if parent:
+            existing.parent_fid = parent
         existing.name = fname[:512]
         if drive_type:
             existing.drive_type = str(drive_type)[:64]
@@ -425,8 +438,8 @@ def _upsert_lsdir_cache_file_row(
             DriveAccountLsdirCache(
                 account_id=int(account_id),
                 drive_type=str(drive_type or "")[:64] or None,
-                full_path=norm[:750],
-                fid=str(fid or norm)[:128],
+                full_path=norm, parent_fid=parent, updated_at_remote=remote,
+                fid=stored,
                 name=fname[:512],
                 is_dir=False,
                 size=max(0, int(size or 0)),
@@ -457,6 +470,14 @@ def _evict_both_playback_caches(drive_type: str, old_full_path: str, new_full_pa
                 logger.debug("cross_format_wash evict playback cache skipped path=%s err=%s", clean, exc)
 
 
+def _wash_rebuild_request(account_id, norm_new, trigger):
+    from app.services.post_ingest_pipeline import PostIngestRequest
+    return PostIngestRequest(
+        account_id=account_id, storage_kind="cloud", changed_paths=[norm_new],
+        trigger=trigger, want_strm=True, want_media_refresh=True,
+    )
+
+
 def sync_strm_after_cross_format_wash(
     db: Session,
     *,
@@ -466,6 +487,7 @@ def sync_strm_after_cross_format_wash(
     new_full_path: str,
     new_fid: str,
     new_size: int = 0,
+    updated_at_remote=None,
     trigger: str = "cross_format_wash",
 ) -> dict[str, Any]:
     """[P0-6] 跨格式/异名洗版 `.strm` 双模严格顺序同步（同 Stem 原地保进度、异 Stem 先清缓存再删旧）。"""
@@ -487,7 +509,8 @@ def sync_strm_after_cross_format_wash(
                     DriveAccountLsdirCache.full_path == norm_old,
                 )
             )
-        _upsert_lsdir_cache_file_row(db, account_id=acc_id, drive_type=drive_type, full_path=norm_new, fid=new_fid, size=new_size)
+        _upsert_lsdir_cache_file_row(db, account_id=acc_id, drive_type=drive_type, full_path=norm_new, fid=new_fid, size=new_size,
+                                  updated_at_remote=updated_at_remote)
         upsert_res = apply_incremental_strm_ops(
             db,
             account=account,
@@ -499,15 +522,8 @@ def sync_strm_after_cross_format_wash(
         _evict_both_playback_caches(drive_type, norm_old, norm_new)
         if bool(upsert_res.get("needs_full_rebuild")) and os.getenv("XXM_TESTING") != "1" and not os.environ.get("PYTEST_CURRENT_TEST"):
             try:
-                from app.services.post_ingest_pipeline import PostIngestRequest, post_ingest_pipeline
-
-                post_ingest_pipeline.enqueue(
-                    PostIngestRequest(
-                        account_id=acc_id, storage_kind="cloud",
-                        changed_dirs=[posixpath.dirname(norm_new) or "/"],
-                        trigger=trigger, want_strm=True, want_media_refresh=True,
-                    )
-                )
+                from app.services.post_ingest_pipeline import post_ingest_pipeline
+                post_ingest_pipeline.enqueue(_wash_rebuild_request(acc_id, norm_new, trigger))
             except Exception as exc:
                 logger.debug("cross_format_wash auto mode strm rebuild enqueue skipped: %s", exc)
         return {
@@ -519,7 +535,8 @@ def sync_strm_after_cross_format_wash(
         }
 
     # 模式 B：异 Stem（如 .1080p.mp4 → .2160p.mkv）——顺序铁律：upsert 新 .strm → 先删 lsdir_cache 旧行 → delete_sync → 驱逐 302
-    _upsert_lsdir_cache_file_row(db, account_id=acc_id, drive_type=drive_type, full_path=norm_new, fid=new_fid, size=new_size)
+    _upsert_lsdir_cache_file_row(db, account_id=acc_id, drive_type=drive_type, full_path=norm_new, fid=new_fid, size=new_size,
+                                  updated_at_remote=updated_at_remote)
     upsert_res = apply_incremental_strm_ops(
         db,
         account=account,

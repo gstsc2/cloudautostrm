@@ -1,11 +1,217 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { BookOpen, Link as LinkIcon, ChevronDown, ArrowUp, ListTree } from 'lucide-vue-next'
+import {
+  BookOpen,
+  Link as LinkIcon,
+  ChevronDown,
+  ArrowUp,
+  ListTree,
+  Search,
+  X,
+  Home,
+  Cloud,
+  Tv,
+  LifeBuoy,
+  ArrowRight,
+  Sparkles,
+  CheckCircle2,
+} from 'lucide-vue-next'
 import BaseModal from '@/components/ui/BaseModal.vue'
 import { copyToClipboard } from '@/lib/clipboard'
 
 const route = useRoute()
+
+type OnboardingScenarioId = 'home_nas' | 'cloud_vps' | 'auto_drama'
+interface OnboardingStepItem {
+  num: string
+  title: string
+  desc: string
+  ctaLabel: string
+  to: string
+}
+interface OnboardingScenario {
+  id: OnboardingScenarioId
+  badge: string
+  title: string
+  subtitle: string
+  reassure: string
+  steps: OnboardingStepItem[]
+}
+
+const activeOnboardingScenario = ref<OnboardingScenarioId>('home_nas')
+const tocSearchQuery = ref('')
+
+const onboardingScenarios: OnboardingScenario[] = [
+  {
+    id: 'home_nas',
+    badge: '最推荐 · 开箱即用',
+    title: '家里 NAS + Emby / 飞牛影视 / VidHub',
+    subtitle: '适合飞牛、群晖、极空间、威联通等家庭设备，装好默认就是该模式，不用调复杂参数。',
+    reassure: '默认已自动配好夸克/光鸭多路提速与非 root 媒体库读写权限，绑定网盘生成索引即可开播。',
+    steps: [
+      {
+        num: '1',
+        title: '扫码或短信绑定第 1 个网盘',
+        desc: '支持夸克、UC、115、天翼、123、阿里、移动、光鸭等 10 大网盘，选好网盘里放电影剧集的根目录即可。',
+        ctaLabel: '去绑定网盘',
+        to: '/drives',
+      },
+      {
+        num: '2',
+        title: '填入影片资料库密钥（TMDB）',
+        desc: '填好后就能自动识别片名、季集、海报和播出日历；国内网络如果连不上，顺手在同页填一下代理即可。',
+        ctaLabel: '去填 TMDB',
+        to: '/settings?section=engines&sub=tmdb',
+      },
+      {
+        num: '3',
+        title: '一键生成小体积 STRM 索引',
+        desc: '确认播放地址前缀（填写与浏览器打开本管理台一致的局域网地址和端口），点一次「全量同步」就完成（每条仅几十至几百字节，不改动网盘原片）。',
+        ctaLabel: '去生成 STRM',
+        to: '/drives/strm',
+      },
+      {
+        num: '4',
+        title: '交给播放器直接开看',
+        desc: 'Emby / Jellyfin / 飞牛影视直接挂载 /strm 目录扫库；Infuse / VidHub 也可以直接连本机的 /dav/ 网盘地址播放。',
+        ctaLabel: '查看播放设置',
+        to: '/settings?section=dl302',
+      },
+    ],
+  },
+  {
+    id: 'cloud_vps',
+    badge: '省带宽 · 纯直连',
+    title: '小带宽云服务器 · 直连网盘看片',
+    subtitle: '适合上传带宽较小的主站。主站提供播放地址，播放器直接从网盘读取视频。',
+    reassure: '选「只直连网盘」后，主站不转发视频。百度、迅雷等需要中转的片源请先准备可直连的副本。',
+    steps: [
+      {
+        num: '1',
+        title: '先选「云服务器 · 只直连网盘」',
+        desc: '进入「302 路由与加速」，在「基础运行模式」中选好再保存。302 表示播放器会自动跳到网盘取片。',
+        ctaLabel: '去切部署环境',
+        to: '/settings?section=dl302',
+      },
+      {
+        num: '2',
+        title: '优先绑定支持真 302 直连的网盘',
+        desc: '推荐 115、123、天翼、移动 139、阿里云盘或夸克电视端直连；扫码或短信登录后选好影视根目录。',
+        ctaLabel: '去绑定网盘',
+        to: '/drives',
+      },
+      {
+        num: '3',
+        title: '填好外网访问地址并生成 STRM',
+        desc: '在 STRM 同步页把播放前缀填成你外网能打开的域名或公网地址，再点一次「全量同步」。',
+        ctaLabel: '去配置 STRM',
+        to: '/drives/strm',
+      },
+      {
+        num: '4',
+        title: '手机 / 电视外网流畅直连',
+        desc: '若希望外网客户端自动走 Emby 透明反代或隐藏内网地址，可在播放设置按需开启 8097 透明反代。',
+        ctaLabel: '查看外网方案',
+        to: '#external-playback',
+      },
+    ],
+  },
+  {
+    id: 'auto_drama',
+    badge: '全自动 · 省心追更',
+    title: '自动追剧 + 监控整理 + 刷库通知',
+    subtitle: '贴一条分享链接就能自动蹲更新、自动重命名分类、生成 STRM 并通知 Emby 刷新海报墙。',
+    reassure: '已内置乱序补齐与防误删保护：第 24 集先来、第 23 集后到也不会漏集或误删任务，中途重启自动续跑。',
+    steps: [
+      {
+        num: '1',
+        title: '配好 TMDB 与媒体库连接',
+        desc: '先填好 TMDB 密钥，再到媒体库目标里把 Emby / Jellyfin / 飞牛影视的地址和密钥测通。',
+        ctaLabel: '去配媒体库',
+        to: '/settings?section=media_library&sub=targets',
+      },
+      {
+        num: '2',
+        title: '建一条追剧任务或监控整理目录',
+        desc: '连载剧贴分享链接建「追剧任务」；平时丢进固定文件夹的片子建「监控整理」，可先点「试运行」预看结果。',
+        ctaLabel: '去建追剧任务',
+        to: '/tasks',
+      },
+      {
+        num: '3',
+        title: '一步串联生成 STRM、写简介与刷库',
+        desc: '在任务后处理里勾上生成索引、补齐海报简介与通知刷库，新集一到就会自动出现在你的媒体库里。',
+        ctaLabel: '去配监控整理',
+        to: '/organize/directories',
+      },
+      {
+        num: '4',
+        title: '绑定微信 / TG 接收追更提醒',
+        desc: '支持企业微信、Telegram、飞书、钉钉等通知渠道，哪部剧更新了、有没有异常手机第一时间知道。',
+        ctaLabel: '去配通知渠道',
+        to: '/settings?section=notifications',
+      },
+    ],
+  },
+]
+
+const currentOnboardingScenario = computed(
+  () => onboardingScenarios.find((s) => s.id === activeOnboardingScenario.value) ?? onboardingScenarios[0],
+)
+
+interface QuickRescueItem {
+  id: string
+  symptom: string
+  reason: string
+  ctaLabel: string
+  to: string
+}
+
+const quickRescueItems: QuickRescueItem[] = [
+  {
+    id: 'playback-slow-or-403',
+    symptom: '播不了 / 报 403 / 外网一直转圈',
+    reason: '常见原因是网盘登录过期，或外网宽带上行不足拉原画中转；先测活网盘，夸克外网建议开启转码清晰度。',
+    ctaLabel: '去查播放与网盘',
+    to: '/settings?section=dl302&sub=routes&focus=probe',
+  },
+  {
+    id: 'emby-cant-see',
+    symptom: 'Emby / 飞牛扫不到刚生成的影片',
+    reason: '通常是两边挂载的 /strm 宿主机目录不一致，或 STRM 播放前缀误填了 127.0.0.1；新版已自动保证非 root 可读。',
+    ctaLabel: '去核对 STRM',
+    to: '/drives/strm',
+  },
+  {
+    id: 'unverified-egress',
+    symptom: '提示「反代出口未加白」被拦截',
+    reason: '你前面套了 Lucky / Nginx / 群晖反代但还没把反代机器 IP 登记进去，补填一下可信反代地址立刻放行。',
+    ctaLabel: '去加白反代 IP',
+    to: '/settings?section=dl302&sub=proxy',
+  },
+  {
+    id: 'drama-stuck',
+    symptom: '追剧没更新，或担心跳集漏掉前面几集',
+    reason: '点开任务看最近一次运行日志即可定位分享失效还是缺集；系统会自动盯着中间缺集，不会因为最新集先到就误判完结。',
+    ctaLabel: '去查追剧任务',
+    to: '/tasks',
+  },
+  {
+    id: 'identify-wrong',
+    symptom: '影片识别错片名，或者海报墙是空的',
+    reason: '先确认 TMDB 密钥连通正常；遇到谐音片名或奇葩命名，在「片名纠正」里加一条直绑规则就能一直认准。',
+    ctaLabel: '去加片名纠正',
+    to: '/settings?section=magic_regex&sub=identify_words',
+  },
+  {
+    id: 'account-cooldown',
+    symptom: '115 / 网盘提示冷却保护或触发风控',
+    reason: '系统检测到频繁跨设备切 IP 或风控信号会自动进入短时保护，避免账号受限；有备源或子号时会自动无缝接力。',
+    ctaLabel: '去查账号状态',
+    to: '/drives',
+  },
+]
 
 // 目录按主题分组：后续新增主题（如网盘账号、同步任务等）直接往 tocGroups 里加一组即可，
 // 各 section 的 id 保持全局唯一，支持 /docs#id 直达。
@@ -15,10 +221,11 @@ type TocGroup = { id: string; label: string; emoji: string; children: TocSection
 const tocGroups: TocGroup[] = [
   {
     id: 'quick-start-guide',
-    label: '3 分钟开播指南',
+    label: '5 分钟新手通关与自救',
     emoji: '🚀',
     children: [
-      { id: 'quick-start', label: '4 步快速开播' },
+      { id: 'quick-start', label: '选场景 · 5 分钟开播向导' },
+      { id: 'quick-rescue', label: '新手翻车 1 秒自救卡' },
     ],
   },
   {
@@ -77,16 +284,36 @@ const tocGroups: TocGroup[] = [
   },
   {
     id: 'dl302-guide',
-    label: '302 / CAS / STRM',
+    label: '主站播放与分流风控',
     emoji: '🌐',
     children: [
-      { id: 'dl302-overview', label: '概念速览（高速播放引擎 + 控制面）' },
+      { id: 'dl302-overview', label: '单机播放还是加边缘云？' },
+      { id: 'multi-account-offload', label: '中转、固定账号与网盘保护' },
+      { id: 'proxy-settings', label: '主站 8097 反代与播放探针' },
+      { id: 'cas-settings', label: 'CAS 秒传与跨网盘备份' },
       { id: 'external-playback', label: '外网播放三大方案保姆级教程' },
-      { id: 'dl2-native', label: '自研 /dl2/ 8 盘播放与提速' },
-      { id: 'multi-account-offload', label: '同网盘主/子号分流与 CAS 容灾优先级' },
-      { id: 'cas-settings', label: '自研 CAS 秒传、自动化与跨盘搬运' },
+      { id: 'dl2-native', label: '自研 /dl2/ 10 盘播放与多路提速' },
       { id: 'strm-settings', label: 'STRM 参数与全量防护' },
-      { id: 'proxy-settings', label: 'Emby/Jellyfin 8097 反代参数说明' },
+    ],
+  },
+  {
+    id: 'strmedge-guide',
+    label: 'StrmEdge 边缘云网关',
+    emoji: '☁️',
+    children: [
+      { id: 'strmedge-deploy', label: '4 步部署与一键配对' },
+      { id: 'strmedge-nodes', label: '多节点分工与上线检查' },
+      { id: 'playback-clients', label: '播放器设置与 302、307 跳转' },
+      { id: 'strmedge-faq', label: '限速、导入、配对与后台排障' },
+    ],
+  },
+  {
+    id: 'automation-plugins-guide',
+    label: '工作流与 PT 扩展',
+    emoji: '⚡',
+    children: [
+      { id: 'visual-workflows', label: '可视化工作流 V2（6 套一键剧本）' },
+      { id: 'pt-qb-plugin', label: '极简 PT × qBittorrent 追剧与保种' },
     ],
   },
   {
@@ -104,8 +331,17 @@ const tocGroups: TocGroup[] = [
     label: 'AI 智能体助手',
     emoji: '🤖',
     children: [
-      { id: 'ai-agent-overview', label: '配置与 30 项业务工具' },
+      { id: 'ai-agent-overview', label: '配置与 35 项业务工具（基础版可用）' },
       { id: 'ai-agent-safety', label: '三档安全分级与审批机制' },
+    ],
+  },
+  {
+    id: 'license-rules-guide',
+    label: '版本权益与规则热更新',
+    emoji: '💎',
+    children: [
+      { id: 'license-tiers', label: '公益基础版与 Pro 赞助支持版权益' },
+      { id: 'rules-hot-update', label: '社区番剧与风控规则包在线热更新' },
     ],
   },
   {
@@ -155,8 +391,31 @@ const tocGroups: TocGroup[] = [
   },
 ]
 
-// 目录分组折叠状态：默认全部收起；hash 命中某组内条目时自动展开该组
-const collapsedGroups = ref<Set<string>>(new Set(tocGroups.map((g) => g.id)))
+// 目录分组折叠状态：默认仅展开「新手通关」，其余进阶目录收起防信息过载；hash 命中某组内条目时自动展开该组
+const collapsedGroups = ref<Set<string>>(
+  new Set(tocGroups.filter((g) => g.id !== 'quick-start-guide').map((g) => g.id)),
+)
+
+const chapterText = computed(() => {
+  const sections = pageRootRef.value?.querySelectorAll('section[id]') ?? []
+  return new Map(Array.from(sections, section => [section.id, section.textContent?.toLowerCase() ?? ''] as const))
+})
+
+const filteredTocGroups = computed(() => {
+  const q = tocSearchQuery.value.trim().toLowerCase()
+  if (!q) return tocGroups
+  return tocGroups
+    .map((group) => {
+      const groupMatched = group.label.toLowerCase().includes(q)
+      const matchedChildren = groupMatched
+        ? group.children
+        : group.children.filter(c => c.label.toLowerCase().includes(q)
+          || c.id.toLowerCase().includes(q) || chapterText.value.get(c.id)?.includes(q))
+      if (matchedChildren.length === 0) return null
+      return { ...group, children: matchedChildren }
+    })
+    .filter((g): g is TocGroup => g !== null)
+})
 
 const allGroupsCollapsed = computed(() => collapsedGroups.value.size >= tocGroups.length)
 
@@ -245,6 +504,73 @@ function copyAnchor(id: string) {
   void copyToClipboard(url)
 }
 
+const edgeSetup = [
+  {
+    id: 'import',
+    title: '1. 用终端导入离线包',
+    instructions: '在边缘云上装好 Docker 和 Compose（按配置文件启动服务的工具）。把与机器匹配的离线包上传到服务器，以管理员身份打开终端，进入上传目录。下面以常见的 Intel / AMD 服务器为例，ARM 机器用 arm64 包，文件名按实物改。',
+    blocks: [
+      { label: '导入镜像', code: 'docker load -i strmedge-v1.3.0-linux-amd64.tar.gz' },
+    ],
+    note: '宝塔用户请保留原始 .tar.gz 文件，不要用网页解压或网页导入。看到 Loaded image 后，记下后面的完整镜像名和版本，第三步要用。',
+  },
+  {
+    id: 'permissions',
+    title: '2. 首次启动前，给数据目录写入权限',
+    instructions: '在边缘云终端执行下面一整行。它只处理 StrmEdge 的专用数据目录，让运行服务的账号（编号 10001）能创建数据库。已有其他数据的目录请勿套用。',
+    blocks: [
+      { label: '创建数据目录并设置权限', code: 'mkdir -p /opt/strmedge/strmedge-data && chown -R 10001:10001 /opt/strmedge/strmedge-data && chmod 700 /opt/strmedge/strmedge-data' },
+    ],
+    note: '跳过这一步可能报 unable to open database file (14)，意思是服务无法打开数据库。请确认下方配置用的是同一个目录。',
+  },
+  {
+    id: 'pair',
+    title: '3. 主站一键配对，边缘云启动',
+    instructions: '在主站启用「外部 302 边缘网关」，点「新增边缘节点（一键配对）」。给这台机器起个好认的名字，主站地址填边缘云能访问的 cloudautostrm 地址，例如 https://main.example.com。先选「仅 307 跳转」，需要这台机器转发视频时再选「307 + 代理中转」。',
+    blocks: [
+      { label: 'docker-compose.yml', code: `services:
+  strmedge:
+    image: strmedge:v1.3.0
+    pull_policy: never
+    restart: unless-stopped
+    ports:
+      - "8097:8097"
+      - "127.0.0.1:8098:8098"
+    volumes:
+      - /opt/strmedge/strmedge-data:/data
+    environment:
+      TZ: "Asia/Shanghai"
+      STRMEDGE_DB: "/data/strmedge.db"
+      STRMEDGE_PROXY_ADDR: ":8097"
+      STRMEDGE_ADMIN_ADDR: ":8098"
+      STRMEDGE_ADMIN_TOKEN: "\${STRMEDGE_ADMIN_TOKEN:?请在 .env 填写管理员密钥}"
+      STRMEDGE_PAIR_TOKEN: "\${STRMEDGE_PAIR_TOKEN:?请在 .env 填写配对码}"` },
+      { label: '.env 文件（填好两行再启动）', code: `STRMEDGE_ADMIN_TOKEN=
+STRMEDGE_PAIR_TOKEN=` },
+      { label: '启动并检查状态', code: `cd /opt/strmedge && chmod 600 .env && docker compose up -d
+docker compose ps` },
+    ],
+    note: '首次启动会自动配对。等约一分钟，在主站「已注册边缘节点」确认这台机器在线。保留数据目录，正常重启无需重新配对。',
+  },
+  {
+    id: 'admin',
+    title: '4. 登录 :8098，接入媒体库并限制账号共享',
+    instructions: '示例只允许从边缘云本机访问后台。在自己的电脑打开终端，用下面的 SSH 命令建立加密通道，把用户名和域名换成登录服务器时用的值。保持终端开启，浏览器打开 http://127.0.0.1:8098，输入上一步自设的管理员密钥。',
+    blocks: [
+      { label: '在自己的电脑连接管理后台', code: 'ssh -N -L 8098:127.0.0.1:8098 用户名@边缘云域名' },
+    ],
+    note: '进入「播放与配置 → 媒体服务器」，选择 Emby 或 Jellyfin，填边缘云能直接访问的源站地址和媒体服务器密钥。例如两台机器已通过专用网络互通时可填 http://10.0.0.8:8096。别填节点自己的 :8097，否则请求会绕回原处。点「保存并应用」。',
+  },
+]
+
+const edgeCopyStatus = ref<Record<string, string>>({})
+
+async function copyEdgeBlock(label: string, code: string) {
+  edgeCopyStatus.value = {
+    [label]: await copyToClipboard(code) ? '已复制' : '请手动选中下方内容复制',
+  }
+}
+
 // 内置规则说明（与后端 MagicRename.magic_regex / builtin_magic_regex_labels 对齐）
 const builtinRuleDocs = [
   {
@@ -323,6 +649,7 @@ const tmdbVariableDocs = [
   { name: '{season_num}', desc: '季号数字（不补零）', example: '2' },
   { name: '{episode_num}', desc: '集号数字（不补零）', example: '3' },
   { name: '{year}', desc: '年份（电影为上映年，剧集/综艺为首播或匹配播出年）', example: '2025' },
+  { name: '{tmdb_id}', desc: 'TMDB 作品编号（推荐写成 [tmdbid={tmdb_id}]，无编号时自动清理空括号）', example: '庆余年 [tmdbid=95842].S02E03.mkv' },
   { name: '{air_date}', desc: '综艺/剧集匹配或解析出的播出日期（YYYY-MM-DD）', example: '2025-04-12' },
   { name: '{period}', desc: '综艺「第N期」期数（两位补零）', example: '05' },
   { name: '{part}', desc: '综艺上/中/下分段标记', example: '上' },
@@ -341,9 +668,7 @@ const tmdbVariableDocs = [
   { name: '{audio_codec} / {audioCodec}', desc: '音频编码（含 Atmos / TrueHD / DTS-HD.MA / DDP）', example: 'TrueHD.Atmos / DDP.Atmos' },
   { name: '{release_group} / {resourceTeam}', desc: '制作/发布组', example: 'FRDS / HHWEB' },
   { name: '{media_tags}', desc: 'MoviePilot 风格全自动组合画质标签（分辨率+片源+HDR/SDR/DV+帧率+编码+音轨，监控整理与追剧双端同步识别）', example: '2160p.WEB-DL.DV.HDR.60fps.H265.DDP.Atmos' },
-  { name: '{audio_codec}', desc: '音频编码', example: 'AAC' },
   { name: '{audio_channels}', desc: '声道数', example: '5.1' },
-  { name: '{release_group}', desc: '压制组', example: 'Group' },
   { name: '{container}', desc: '容器格式', example: 'mp4' },
   { name: '{language}', desc: '语言', example: '中文' },
   { name: '{subtitle_language}', desc: '字幕语言', example: '简中' },
@@ -374,9 +699,9 @@ const tmdbTemplateExamples = [
     result: '流浪地球.2.2023.mp4',
   },
   {
-    name: '电影带分辨率',
-    tpl: '{title_dot}.{year}.{screen_size}{ext}',
-    result: '流浪地球.2.2023.2160p.mp4',
+    name: '电影带分辨率与 TMDB 编号',
+    tpl: '{title_dot}.{year}.[tmdbid={tmdb_id}].{screen_size}{ext}',
+    result: '流浪地球.2.2023.[tmdbid=842675].2160p.mp4',
   },
 ]
 
@@ -393,16 +718,38 @@ const cronExamples = [
 
 <template>
   <div ref="pageRootRef" class="mx-auto max-w-6xl px-4 py-6 md:px-8">
-    <!-- Page header -->
-    <div class="mb-6 flex items-center gap-3">
-      <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-[hsl(var(--primary))]/10">
-        <BookOpen class="h-5 w-5 text-[hsl(var(--primary))]" />
+    <!-- Page header + Quick Search -->
+    <div class="mb-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+      <div class="flex items-center gap-3">
+        <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[hsl(var(--primary))]/10">
+          <BookOpen class="h-5 w-5 text-[hsl(var(--primary))]" />
+        </div>
+        <div>
+          <h1 class="text-xl font-bold text-[hsl(var(--foreground))]">用户手册与新手向导</h1>
+          <p class="text-xs text-[hsl(var(--muted-foreground))]">
+            先按场景 5 分钟开播，遇到问题看 1 秒自救卡；下方进阶百科按需查阅（同步至 v3.5.0），点击标题旁 🔗 可复制直达链接
+          </p>
+        </div>
       </div>
-      <div>
-        <h1 class="text-xl font-bold text-[hsl(var(--foreground))]">用户手册与功能说明</h1>
-        <p class="text-xs text-[hsl(var(--muted-foreground))]">
-          覆盖 3 分钟开播指南、Go 单二进制原生数据面（:5115/:8097//dav/）+ Python UDS 单控制面、302/CAS 2.0/WebDAV、签名锚点与伴随字幕镜像、115 生活事件与统一变更协调中枢、自适应监控整理、AI 智能体助手、全量备份恢复与排障速查（同步至 v3.2.0），点击标题旁 🔗 可复制直达链接
-        </p>
+
+      <div class="relative w-full sm:w-64">
+        <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
+        <input
+          v-model="tocSearchQuery"
+          type="text"
+          data-testid="docs-toc-search"
+          placeholder="搜章节：夸克 / WebDAV / 追剧 / 排障..."
+          class="w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] py-2 pl-8 pr-8 text-xs text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground))] focus:border-[hsl(var(--primary))] focus:outline-none"
+        />
+        <button
+          v-if="tocSearchQuery"
+          type="button"
+          class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer"
+          aria-label="清空搜索"
+          @click="tocSearchQuery = ''"
+        >
+          <X class="h-3.5 w-3.5" />
+        </button>
       </div>
     </div>
 
@@ -421,8 +768,11 @@ const cronExamples = [
               {{ allGroupsCollapsed ? '展开全部' : '收起全部' }}
             </button>
           </div>
+          <div v-if="filteredTocGroups.length === 0" class="px-2 py-4 text-center text-xs text-[hsl(var(--muted-foreground))]">
+            没有找到包含「{{ tocSearchQuery }}」的章节
+          </div>
           <div class="space-y-1">
-            <div v-for="group in tocGroups" :key="group.id">
+            <div v-for="group in filteredTocGroups" :key="group.id">
               <!-- 分组标题：点击折叠/展开 -->
               <button
                 type="button"
@@ -435,11 +785,11 @@ const cronExamples = [
                 </span>
                 <ChevronDown
                   class="h-3.5 w-3.5 shrink-0 text-[hsl(var(--muted-foreground))] transition-transform"
-                  :class="collapsedGroups.has(group.id) ? '-rotate-90' : ''"
+                  :class="!tocSearchQuery && collapsedGroups.has(group.id) ? '-rotate-90' : ''"
                 />
               </button>
               <!-- 组内条目 -->
-              <div v-if="!collapsedGroups.has(group.id)" class="mt-0.5 flex flex-wrap gap-1 lg:ml-3.5 lg:flex-col lg:gap-0.5 lg:border-l lg:border-[hsl(var(--border))] lg:pl-2.5">
+              <div v-if="tocSearchQuery || !collapsedGroups.has(group.id)" class="mt-0.5 flex flex-wrap gap-1 lg:ml-3.5 lg:flex-col lg:gap-0.5 lg:border-l lg:border-[hsl(var(--border))] lg:pl-2.5">
                 <a
                   v-for="item in group.children"
                   :key="item.id"
@@ -457,46 +807,158 @@ const cronExamples = [
 
       <!-- Content -->
       <div class="min-w-0 flex-1 space-y-6">
-        <!-- ================= 章节：3 分钟开播指南 ================= -->
+        <!-- ================= 章节：5 分钟新手通关与自救 ================= -->
         <div id="quick-start-guide" class="flex scroll-mt-4 items-center gap-2 pt-1">
-          <h2 class="text-lg font-bold text-[hsl(var(--foreground))]">🚀 3 分钟开播指南</h2>
+          <h2 class="text-lg font-bold text-[hsl(var(--foreground))]">🚀 5 分钟新手通关与 1 秒自救</h2>
           <div class="h-px flex-1 bg-[hsl(var(--border))]" />
         </div>
 
-        <section id="quick-start" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
-          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
-            🎬 4 步完成首次开播（新手最短路径）
-            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('quick-start')">
-              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
-            </button>
-          </h2>
-          <div class="grid gap-3 sm:grid-cols-2 text-sm">
-            <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] p-3.5 space-y-1.5">
-              <div class="font-semibold text-[hsl(var(--foreground))]">① 扫码绑定第 1 个网盘</div>
-              <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-                前往 <router-link to="/drives" class="font-medium text-[hsl(var(--primary))] hover:underline">网盘账号</router-link>，支持夸克 / UC / 115 / 天翼 / 阿里云盘直接扫码（免 F12 抓包），天翼 / 移动 / 光鸭支持短信验证码登录；选好「默认影视库根目录」即可。
-              </p>
-            </div>
-            <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] p-3.5 space-y-1.5">
-              <div class="font-semibold text-[hsl(var(--foreground))]">② 填写 TMDB API Key</div>
-              <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-                前往 <router-link to="/settings?section=engines&sub=tmdb" class="font-medium text-[hsl(var(--primary))] hover:underline">设置 → 引擎设置</router-link> 填入在 TMDB 官网申请的 API Key（国内网络若超时可顺手开启 HTTP 代理或镜像站），解锁精准识别、追剧日历与海报墙。
-              </p>
-            </div>
-            <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] p-3.5 space-y-1.5">
-              <div class="font-semibold text-[hsl(var(--foreground))]">③ 开启并生成 STRM</div>
-              <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-                前往 <router-link to="/drives/strm" class="font-medium text-[hsl(var(--primary))] hover:underline">STRM 同步</router-link>，确认 STRM 前缀与输出目录（默认 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code>），点击一次「全量同步」即可在本地生成零体积 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 索引。
-              </p>
-            </div>
-            <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] p-3.5 space-y-1.5">
-              <div class="font-semibold text-[hsl(var(--foreground))]">④ 接入播放器直接看片</div>
-              <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-                Emby / Jellyfin / 飞牛影视直接挂载容器 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code> 目录；Infuse / VidHub / SenPlayer 等直连播放器可直接挂载 <code class="rounded bg-[hsl(var(--muted))] px-1">/dav/</code> WebDAV 享受 302 原画直连。
+        <!-- 选你的场景 · 5 分钟开播向导 -->
+        <section
+          id="quick-start"
+          data-testid="docs-onboarding-wizard"
+          class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm"
+        >
+          <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="group flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+                🎬 选你的使用场景，照着点 4 步就能看片
+                <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('quick-start')">
+                  <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+                </button>
+              </h2>
+              <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+                不用先背完所有功能，先点选最贴近你的一条路线，其余进阶设置全部保持默认就行。
               </p>
             </div>
           </div>
+
+          <!-- 3 场景切换卡片 -->
+          <div class="mb-4 grid gap-2.5 sm:grid-cols-3">
+            <button
+              v-for="sc in onboardingScenarios"
+              :key="sc.id"
+              type="button"
+              :data-testid="`docs-scenario-${sc.id}`"
+              class="flex flex-col items-start rounded-xl border p-3 text-left transition-all cursor-pointer"
+              :class="
+                activeOnboardingScenario === sc.id
+                  ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary))]/8 shadow-xs'
+                  : 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.2)] hover:border-[hsl(var(--primary)/0.45)]'
+              "
+              @click="activeOnboardingScenario = sc.id"
+            >
+              <div class="flex w-full items-center justify-between gap-2">
+                <span class="inline-flex items-center gap-1.5 text-xs font-semibold text-[hsl(var(--primary))]">
+                  <Home v-if="sc.id === 'home_nas'" class="h-3.5 w-3.5" />
+                  <Cloud v-else-if="sc.id === 'cloud_vps'" class="h-3.5 w-3.5" />
+                  <Tv v-else class="h-3.5 w-3.5" />
+                  {{ sc.badge }}
+                </span>
+                <CheckCircle2 v-if="activeOnboardingScenario === sc.id" class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
+              </div>
+              <div class="mt-1.5 text-sm font-semibold text-[hsl(var(--foreground))]">{{ sc.title }}</div>
+            </button>
+          </div>
+
+          <!-- 当前场景说明 + 安心提示 -->
+          <div class="mb-4 rounded-xl border border-emerald-500/25 bg-emerald-500/8 px-3.5 py-2.5 text-xs leading-relaxed text-[hsl(var(--foreground))]">
+            <div class="font-medium text-emerald-700 dark:text-emerald-300">
+              <Sparkles class="mr-1 inline h-3.5 w-3.5 align-text-bottom" />
+              {{ currentOnboardingScenario.reassure }}
+            </div>
+            <p class="mt-1 text-[hsl(var(--muted-foreground))]">{{ currentOnboardingScenario.subtitle }}</p>
+          </div>
+
+          <!-- 4 步手把手卡片（每步带页面直达按钮） -->
+          <div class="grid gap-3 sm:grid-cols-2">
+            <div
+              v-for="step in currentOnboardingScenario.steps"
+              :key="`${currentOnboardingScenario.id}-${step.num}`"
+              class="flex flex-col justify-between rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] p-3.5"
+            >
+              <div class="space-y-1.5">
+                <div class="flex items-center gap-2">
+                  <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[hsl(var(--primary))] text-[11px] font-bold text-[hsl(var(--primary-foreground))]">
+                    {{ step.num }}
+                  </span>
+                  <span class="text-sm font-semibold text-[hsl(var(--foreground))]">{{ step.title }}</span>
+                </div>
+                <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+                  {{ step.desc }}
+                </p>
+              </div>
+              <div class="mt-3 pt-1">
+                <a
+                  v-if="step.to.startsWith('#')"
+                  :href="step.to"
+                  class="inline-flex items-center gap-1 rounded-lg bg-[hsl(var(--primary))]/10 px-2.5 py-1 text-xs font-medium text-[hsl(var(--primary))] transition-colors hover:bg-[hsl(var(--primary))]/20"
+                >
+                  <span>{{ step.ctaLabel }}</span>
+                  <ArrowRight class="h-3 w-3" />
+                </a>
+                <router-link
+                  v-else
+                  :to="step.to"
+                  class="inline-flex items-center gap-1 rounded-lg bg-[hsl(var(--primary))]/10 px-2.5 py-1 text-xs font-medium text-[hsl(var(--primary))] transition-colors hover:bg-[hsl(var(--primary))]/20"
+                >
+                  <span>{{ step.ctaLabel }}</span>
+                  <ArrowRight class="h-3 w-3" />
+                </router-link>
+              </div>
+            </div>
+          </div>
         </section>
+
+        <!-- 新手翻车 1 秒自救卡 -->
+        <section
+          id="quick-rescue"
+          data-testid="docs-quick-rescue"
+          class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm"
+        >
+          <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="group flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+                <LifeBuoy class="h-4 w-4 text-[hsl(var(--primary))]" />
+                新手翻车 1 秒自救卡（按症状直接点去修）
+                <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('quick-rescue')">
+                  <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+                </button>
+              </h2>
+              <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+                遇到下面 6 种最常见情况不用到处翻文档，点右下角按钮直达对应设置页就能解决。
+              </p>
+            </div>
+          </div>
+          <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <div
+              v-for="item in quickRescueItems"
+              :key="item.id"
+              class="flex flex-col justify-between rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.2)] p-3.5"
+            >
+              <div>
+                <div class="text-xs font-semibold text-[hsl(var(--foreground))]">{{ item.symptom }}</div>
+                <p class="mt-1.5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+                  {{ item.reason }}
+                </p>
+              </div>
+              <div class="mt-3 flex justify-end">
+                <router-link
+                  :to="item.to"
+                  class="inline-flex items-center gap-1 text-xs font-medium text-[hsl(var(--primary))] hover:underline"
+                >
+                  <span>{{ item.ctaLabel }}</span>
+                  <ArrowRight class="h-3 w-3" />
+                </router-link>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 进阶参考手册分隔提示 -->
+        <div class="rounded-xl border border-dashed border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.18)] px-4 py-3 text-xs text-[hsl(var(--muted-foreground))]">
+          <strong class="text-[hsl(var(--foreground))]">📚 以下为进阶百科与完整功能说明</strong>（正则重命名、TMDB 模板变量、多账号分流、CAS 秒传、工作流与定时任务等）——新手日常使用无需全看，需要查某一项时直接用右上角搜索框或左侧目录直达即可。
+        </div>
 
         <!-- ================= 章节：正则重命名 ================= -->
         <div id="regex-guide" class="flex scroll-mt-4 items-center gap-2 pt-1">
@@ -739,7 +1201,8 @@ const cronExamples = [
               <li><strong class="text-[hsl(var(--foreground))]">语言</strong>：刮削元数据（标题、简介）使用的语言，默认 zh-CN（中文）。</li>
               <li><strong class="text-[hsl(var(--foreground))]">海报语言</strong>：优先获取的海报语言，默认 zh-CN。无对应语言海报时自动回退英文。</li>
               <li><strong class="text-[hsl(var(--foreground))]">启用 Guessit 兜底重命名</strong>：当任务关联了 TMDB 但没有配置正则时，用 Guessit 解析文件名并按模板重命名（见下方说明）。关闭后未配正则的文件按原名转存。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">剧集 / 电影重命名模板</strong>：位于「系统设置 → 识别与命名 → 输出命名风格」，用于 Guessit 兜底重命名，支持<a href="#tmdb-variables" class="text-[hsl(var(--primary))] hover:underline">模板变量</a>。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">剧集 / 电影重命名模板与 TMDB 编号</strong>：位于「系统设置 → 识别与命名 → 输出命名风格」，全站追剧、监控整理与手动整理共用；支持一键开启<strong>作品文件夹自动追加 <code class="rounded bg-[hsl(var(--muted))] px-1">[tmdbid=ID]</code></strong>，也可点击「+ TMDB 编号」在视频文件名模板里直接插入 <code class="rounded bg-[hsl(var(--muted))] px-1">[tmdbid={tmdb_id}]</code>（详见<a href="#tmdb-variables" class="text-[hsl(var(--primary))] hover:underline">模板变量</a>）。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">TMDB 剧集组（播出顺序选择）</strong>：监控整理、手动重匹配、追剧任务与 NFO 刮削全链路支持「默认播出顺序 / DVD 顺序 / 绝对集数 / 专属 TMDB 剧集组」，动漫与跨季分版综艺可按剧集组精准归档。</li>
             </ul>
           </div>
         </section>
@@ -846,7 +1309,8 @@ const cronExamples = [
             <li><strong class="text-[hsl(var(--foreground))]">综艺命名与自定义模板全站同源</strong>：追剧任务、监控整理与手动整理共享「系统设置 → 识别与命名中心」中的输出命名风格、多套自定义模板方案、综艺命名策略（Emby 4 位槽位 <code class="rounded bg-[hsl(var(--muted))] px-1">slot</code> / 每文件 / 每期）与加更/衍生版策略（同季 / <code class="rounded bg-[hsl(var(--muted))] px-1">Season 00</code> / 排除）；单任务手写正则仅用于一次性过滤或特殊捕获改名。</li>
             <li><strong class="text-[hsl(var(--foreground))]">分享预览逐项勾选与卡片/列表双视图（v2.39.10）</strong>：打开分享链接预览弹窗可直接勾选任意文件，点击底部<strong>「仅转存选中 (N)」</strong>执行一次性精准转存（不影响任务持久化配置）或点<strong>「从第 X 集起追」</strong>一键填充 <code class="rounded bg-[hsl(var(--muted))] px-1">only_after_episode</code>；追剧页顶栏支持切换<strong>「卡片 | 列表」</strong>双视图，任务较多时列表模式可高密度单行速览。</li>
             <li><strong class="text-[hsl(var(--foreground))]">订阅完成后自动删除</strong>：每个追剧任务可单独开启「订阅完成后自动删除任务」；无论通过单卡运行、全部运行、定时调度还是「停止已完结」触发，只要确认已完成转存即自动清理该订阅任务（保留网盘文件与 STRM）。</li>
-            <li><strong class="text-[hsl(var(--foreground))]">高画质等待窗口与自动洗版（v2.59.0–v2.61.1）</strong>：在「系统设置 → 识别与命名中心 → 4. 画质等待与洗版」可按剧集/电影/动漫/综艺分档设定目标画质与黄金等待窗口；4K 识别支持文件名连写（<code class="rounded bg-[hsl(var(--muted))] px-1">4KHDR</code>/<code class="rounded bg-[hsl(var(--muted))] px-1">2160P60</code>）、中文超高清词、就近父目录与无标识单集体积保守兜底，并配四道护栏安全洗版；在 Web 卡片或 TG 通知点<strong>「⚡ 立刻转存」</strong>后会自动触发目录缓存刷新、STRM 增量同步与 Emby 局部刷库。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">首次建任务自动首跑、搜源日志合并与跨季续追</strong>：新建追剧任务后系统会自动触发首次执行（无需手动再点一次），且首次 0 集补库不受非播出日跳过限制；点击追剧卡片「日志」可同屏查看搜源、换源、磁力补位与转存全链路记录；支持按链接稳定度择优换源，并可在第一季完结后自动推进续追第二季及后续新季。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">高画质等待窗口与自动洗版</strong>：在「系统设置 → 识别与命名中心 → 4. 画质等待与洗版」可按剧集/电影/动漫/综艺分档设定目标画质与黄金等待窗口；4K 识别支持文件名连写（<code class="rounded bg-[hsl(var(--muted))] px-1">4KHDR</code>/<code class="rounded bg-[hsl(var(--muted))] px-1">2160P60</code>）、中文超高清词、就近父目录与无标识单集体积保守兜底，并配四道护栏安全洗版；在 Web 卡片或 TG 通知点<strong>「⚡ 立刻转存」</strong>后会自动触发目录缓存刷新、STRM 增量同步与 Emby 局部刷库。</li>
           </ul>
         </section>
 
@@ -892,7 +1356,7 @@ const cronExamples = [
           </h2>
           <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
             <li>镜像已内置 <code class="rounded bg-[hsl(var(--muted))] px-1">telethon</code>：填写从 <code class="rounded bg-[hsl(var(--muted))] px-1">my.telegram.org</code> 申请的 <code class="rounded bg-[hsl(var(--muted))] px-1">api_id</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">api_hash</code> 与手机号，通过验证码（含 2FA 两步验证）登录，密钥与会话全程经 Fernet 加密落库。</li>
-            <li>登录后一键「拉取我的群组与频道」，自由勾选任意公开或私密资源频道开启实时监听；也可在「捕获记录与测试」页粘贴频道帖子离线预演正则与链接提取效果，失败记录支持一键重试。</li>
+            <li>登录后一键「拉取我的群组与频道」，自由勾选任意公开或私密资源频道开启实时监听，也支持直接粘贴 <code class="rounded bg-[hsl(var(--muted))] px-1">t.me/xxx</code> 公开群或邀请链接一键解析并加入监控；在「捕获记录与测试」页可粘贴频道帖子离线预演正则与链接提取效果，失败记录支持一键重试。</li>
           </ul>
         </section>
 
@@ -979,28 +1443,89 @@ const cronExamples = [
 
         <!-- ================= 章节：302 代理 / CAS / STRM ================= -->
         <div id="dl302-guide" class="flex scroll-mt-4 items-center gap-2 pt-2">
-          <h2 class="text-lg font-bold text-[hsl(var(--foreground))]">🌐 自研 302 / CAS / STRM</h2>
+          <h2 class="text-lg font-bold text-[hsl(var(--foreground))]">🌐 主站播放与分流风控</h2>
           <div class="h-px flex-1 bg-[hsl(var(--border))]" />
         </div>
 
-        <!-- ===== 概念速览 ===== -->
         <section id="dl302-overview" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
           <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
-            🌐 概念速览（高速播放引擎 + 单控制面）
+            🌐 单机播放还是加边缘云？
             <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('dl302-overview')">
               <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
             </button>
           </h2>
-          <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
-            <p>自 <strong class="text-[hsl(var(--foreground))]">v3.0.0</strong> 起，官方完整镜像采用 <strong>Go 单二进制原生数据面（<code class="rounded bg-[hsl(var(--muted))] px-1">cloudautostrm-dataplane</code>）+ 单 Python 控制面（双向 UDS）</strong> 架构，退场 Nginx 与 <code class="rounded bg-[hsl(var(--muted))] px-1">:8001</code> 播放子进程，由 Go 统一承载 <code class="rounded bg-[hsl(var(--muted))] px-1">:5115</code> 入口网关、<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code> 302 与 8 MiB 流式代理、<code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code> Emby/Jellyfin 透明反代与原生只读 <code class="rounded bg-[hsl(var(--muted))] px-1">/dav/</code> WebDAV：</p>
-            <ul class="list-disc space-y-1 pl-5 text-[hsl(var(--muted-foreground))]">
-              <li><strong class="text-[hsl(var(--foreground))]">302 直连与流式反代（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code>）</strong>：天翼/115/移动/123/阿里、夸克 TV 与 <strong>UC TV（v3.0.0 解锁真 302）</strong> 支持直连网盘 CDN；需 Cookie/Referer 鉴权或外网防盗链场景自动走 Go 8 MiB 窗口流式代理 + Tier-1/Tier-2 片头缓存，不泄露 Cookie；支持 <code class="rounded bg-[hsl(var(--muted))] px-1">quark_m3u8_policy</code> 与反代 <code class="rounded bg-[hsl(var(--muted))] px-1">block_download_endpoints</code>（403 防批量下载，豁免直播流）。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">CAS（内容寻址秒传）</strong>：单遍流式计算多网盘哈希并写入本地 WAL 缓存（<code class="rounded bg-[hsl(var(--muted))] px-1">cas_hash_cache</code>）与 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 侧车清单，支持跨盘零流量秒传与 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/cas/</code> 多源故障转移播放。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">STRM</strong>：生成指向 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/...</code> 的 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 文本文件，供 Emby / Jellyfin / 飞牛影视扫描入库直接播放。</li>
+          <div class="space-y-3 break-words text-sm leading-relaxed text-[hsl(var(--foreground))]">
+            <p><strong>先把主站跑通。</strong>把 cloudautostrm 装在家里的网络存储设备（NAS）或小带宽服务器上。主站负责管理网盘、追剧、整理、生成 STRM（只记录播放地址的小文件），开播时再选账号、算出网盘直链。Emby / Jellyfin 扫描这些小文件，展示海报和剧集。</p>
+            <div class="grid gap-3 md:grid-cols-2">
+              <div class="space-y-2 rounded-lg border border-[hsl(var(--border))] p-3.5">
+                <h3 class="font-semibold">一台主站，家里和外面都能看</h3>
+                <p>只有一台机器也能用。播放器连<a href="#proxy-settings" class="text-[hsl(var(--primary))] hover:underline">主站 :8097</a>。能直连时，主站把网盘地址交给播放器。需要中转时，服务器替播放器取片再转发，消耗上传带宽。</p>
+              </div>
+              <div class="space-y-2 rounded-lg border border-primary/30 bg-primary/5 p-3.5">
+                <h3 class="font-semibold">40M 主站 + 多台 200M 边缘云</h3>
+                <p>只在公网大带宽机器上装 <a href="#strmedge-deploy" class="font-medium text-[hsl(var(--primary))] hover:underline">StrmEdge v1.3.0</a>，例如两台各有 200M 带宽的云服务器（VPS），其中一台可以在海外。每台都是一个播放入口，沿用同一主站和媒体库，无需重新绑盘或生成 STRM。</p>
+              </div>
+            </div>
+            <p class="text-[hsl(var(--muted-foreground))]">一台主站可同时挂多台边缘云。观众连哪台，就用哪台的线路。直连时视频从网盘到播放器，中转时才会用到转发机器的带宽。两台 200M 不会叠成一条 400M 线路。</p>
+          </div>
+        </section>
+
+        <section id="multi-account-offload" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            🔀 主站播放与分流风控推荐设置
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('multi-account-offload')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <div class="space-y-3 break-words text-sm leading-relaxed text-[hsl(var(--foreground))]">
+            <p>单账号先到 <router-link to="/settings?section=dl302&sub=routes" class="font-medium text-[hsl(var(--primary))] hover:underline">播放与 302 → 302 路由与加速</router-link> 选「家里 NAS · 默认播放」或「云服务器 · 只直连网盘」。有多个账号时，打开 Pro 的 <router-link to="/drives/routing" class="font-medium text-[hsl(var(--primary))] hover:underline">网盘 → 分流与风控</router-link>，先调顶部这三项。</p>
+            <ol class="list-decimal space-y-2 pl-5">
+              <li><strong>本机中转流量</strong>。40M 等小带宽主站优先选「只直连网盘」。带宽充足或确实需要中转，选「允许中转」，再到「中转与反向代理」勾选需要的网盘，限制同时播放路数和带宽。百度、迅雷需要中转才能播。</li>
+              <li><strong>多号分流方式，强烈推荐选「固定账号」</strong>。同一观众走同一条线路，拖动进度条、切集时尽量沿用同一个账号，减少 115 因观看地址（IP）频繁变化而限制播放的风险。账号受限时仍可能换号。</li>
+              <li><strong>换其他网盘播放</strong>。别的网盘也有同一部影片时，推荐「仅外网时换」，在家看原盘，出门优先看副本。想一直优先用原盘就选「仅出故障时换」。没有可用副本时，打开此项也不会凭空多出片源。</li>
+            </ol>
+            <div class="space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3.5">
+              <h3 class="font-semibold text-amber-700 dark:text-amber-300">115 防风控保护</h3>
+              <p>展开 115，点「一键开启推荐保护」，核对每个账号<strong>同时限 1 个 IP，换 IP 等 120 分钟</strong>。按钮只填空白项，已有设置请进「单号设置」检查。保存后再试播。手机从家里 Wi-Fi 换到移动网络也可能换 IP，保护期内请用其他可用账号或等候。</p>
+            </div>
+            <h3 class="font-semibold">哪些账号存片，哪些账号播放？</h3>
+            <p>主号负责存片、扫库和生成 STRM。播放子号绑定同网盘主号，分担播放，无需再建一套 STRM。先选「优先子号，主号接手」，子号不可用时让主号兜底。想让主号一起分担就选「主号正常参与播放」。</p>
+            <ul class="list-disc space-y-1.5 pl-5 text-[hsl(var(--muted-foreground))]">
+              <li><strong>123 云盘流量限额</strong>按账号在网盘侧的实际额度算。出现「流量耗尽」时，先查当天剩余额度，改用有余量的账号或副本。调大「单号缓存配额」只增加存片空间，不能增加播放流量。</li>
+              <li><strong>光鸭、百度、迅雷、阿里云盘</strong>建议仅用已有副本。先确认子号里有同一部影片，有复制选项时选「只播放子号已有的影片，不自动复制」。缺片时保留主号兜底，光鸭没有回收站，清理前先核对原片。</li>
+              <li><strong>需要保护主号</strong>时，先绑定能播的子号或确认其他网盘有可用副本，再选「只存片，不播放」。若开启了「其他账号都没有这部影片时，允许主号临时播放」，缺片时主号通过检查仍可临时播放。要求主号完全不播就关闭该项。</li>
+              <li><strong>禁用账号</strong>排在列表底部，不参与分流，角色、主号策略和单号设置等控件会锁定。要调整，请先回 <router-link to="/drives" class="text-[hsl(var(--primary))] hover:underline">网盘账号</router-link> 启用该账号。</li>
             </ul>
-            <p class="text-[hsl(var(--muted-foreground))]">
-              不建议把管理后台直接暴露公网；若需外网播放，推荐反向代理时按需仅开放 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code> 播放路径并配置 HTTPS。
-            </p>
+            <p>115、夸克、UC 可开「子号之间互传影片」，让已有影片的子号帮忙复制，减少主号分享次数。在「更多设置」查看每日分享上限，在「单号设置」留足网盘空间。「子号清理」用于清理播放副本，与跨盘备份分开管理。</p>
+            <details class="rounded-lg border border-[hsl(var(--border))] p-3.5 text-xs">
+              <summary class="cursor-pointer font-semibold">同时启用「同盘主/子号分流」与「跨盘分流 / CAS 灾备」时的播放优先级</summary>
+              <p class="mt-2">CAS 用文件内容识别同一部影片，方便在其他网盘找备份。保存后可用「模拟预演」查看选号结果。</p>
+              <ul class="mt-2 space-y-1.5 text-[hsl(var(--muted-foreground))]">
+                <li>第 0 层 · 主动跨盘分流。先看「换其他网盘播放」是否要求优先用其他盘。</li>
+                <li>第 1 层 · 同盘选号。按主号保护策略和账号可用情况选择播放账号。</li>
+                <li>第 2 层 · 故障换盘。原盘无法播放时，尝试已核对过的其他网盘副本，原 STRM 不用改。</li>
+                <li>第 3 层 · 防穿透保护。换盘后仍按目标盘的主号保护规则选号，避免绕过子号直接用主号。</li>
+              </ul>
+            </details>
+          </div>
+        </section>
+
+        <section id="proxy-settings" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            🔀 主站 :8097 反代与播放探针
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('proxy-settings')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <div class="space-y-3 break-words text-sm leading-relaxed text-[hsl(var(--foreground))]">
+            <p>反代就是让主站代收播放器的请求，再转给媒体库。单机用这个入口就能保留原有 STRM 里的内网地址。使用边缘云时，节点可直接连接原始媒体库，无需再串一次主站 :8097。</p>
+            <ol class="list-decimal space-y-2 pl-5">
+              <li>确认主站和媒体库能读到同一批 STRM 文件。用 Docker 安装的主站要把容器端口映射到机器上，写成 <code>8097:8097</code>，修改后重新创建容器。<a href="#external-playback" class="text-[hsl(var(--primary))] hover:underline">外网方案二有示例</a>。</li>
+              <li>打开 <router-link to="/settings?section=dl302&sub=proxy" class="font-medium text-[hsl(var(--primary))] hover:underline">播放器反代</router-link>，添加目标并选 Emby 或 Jellyfin。目标填媒体库原地址，如 <code>http://192.168.1.100:8096</code>，监听端口填 <code>:8097</code>。勾选「启用」和「改写 PlaybackInfo」（让播放器使用新入口），保存后确认「监听运行中」。路径映射先留空，多个目录同名匹配错时再填写两边对应的目录。</li>
+              <li>播放器改连 <code>http://192.168.1.100:8097</code>，示例地址请换成主站地址。外面还有 Lucky 或 Nginx 转发时，把播放域名指向主站 :8097，保留观众原地址和播放器标识。只把自己管理的转发机器地址加入「可信反代 IP / 网段白名单」。</li>
+              <li>打开 <router-link to="/settings?section=dl302&sub=routes&focus=probe" class="font-medium text-[hsl(var(--primary))] hover:underline">播放探针</router-link>，粘贴一条 .strm 文件里的完整播放地址，勾选「试读文件开头，检查是否可播放」，点「检查播放」。看到 <strong>206（分段试读正常）</strong>，说明主站能读到这部片的一段视频。</li>
+            </ol>
+            <p class="rounded-lg border border-primary/30 bg-primary/5 p-3.5">再用手机关闭 Wi-Fi，从播放域名登录，播放同一部片并拖动进度条。试读通过但手机打不开，先查域名转发和播放器填的端口。</p>
           </div>
         </section>
 
@@ -1046,8 +1571,8 @@ const cronExamples = [
               内置纯 Python 原生 CAS 引擎已是默认唯一引擎，开箱即用无需额外配置环境变量，默认启用 <code class="rounded bg-[hsl(var(--muted))] px-1">fast_compute=true</code> 优先复用本地缓存与网盘自带哈希，支持 8 大源盘流式多哈希校验（HTTP 200 忽略 Range 自动熔断 + 字节截断校验防毒化）、7 盘原生秒传（天翼 189 / 115 / 移动 139 / 123 / 夸克 / UC / 阿里云盘）、<strong>单文件只读秒传试算</strong>（严格区分 <code class="rounded bg-[hsl(var(--muted))] px-1">rapid_hit_drives</code> 与 <code class="rounded bg-[hsl(var(--muted))] px-1">rapid_ready_drives</code>），以及按目标盘权威算法严格对齐的 <code class="rounded bg-[hsl(var(--muted))] px-1">dedupe_strict=True</code> 去重（哈希或体积不匹配时严格拒绝穿透复用）。
             </div>
             <ul class="list-disc space-y-1 pl-5">
-              <li><strong class="text-[hsl(var(--foreground))]">各网盘原生哈希算法矩阵</strong>：<code class="rounded bg-[hsl(var(--muted))] px-1">123 / 189</code>＝MD5，<code class="rounded bg-[hsl(var(--muted))] px-1">quark / uc</code>＝MD5 + SHA1，<code class="rounded bg-[hsl(var(--muted))] px-1">115</code>＝SHA1 + 前 128 KiB <code class="rounded bg-[hsl(var(--muted))] px-1">pre_sha1</code>，<code class="rounded bg-[hsl(var(--muted))] px-1">aliyun</code>＝SHA1 + 8B <code class="rounded bg-[hsl(var(--muted))] px-1">proof_code</code>，<code class="rounded bg-[hsl(var(--muted))] px-1">139</code>＝SHA256（不同网盘秒传哈希体制不同，非同算法跨盘仍需单遍流式算哈希，不夸大跨异盘免算）。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">实事求是 3 大真实收益</strong>：① 打通 <strong>123 ↔ 189 跨盘零流量 MD5 秒传</strong>；② 通过统一 <code class="rounded bg-[hsl(var(--muted))] px-1">media_replicas</code> 副本账本，已内置同网盘多账号 0 流量秒传 JIT（如 <code class="rounded bg-[hsl(var(--muted))] px-1">123→123</code>、<code class="rounded bg-[hsl(var(--muted))] px-1">139→139</code>）能力；③ 为阿里云盘 / 139 / 189 解锁 <code class="rounded bg-[hsl(var(--muted))] px-1">dedupe_strict=True</code> 权威去重与本地缓存命中免重算。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">各网盘原生哈希算法矩阵与真实 0 流量互秒方向</strong>：<code class="rounded bg-[hsl(var(--muted))] px-1">123 / 189 / 百度 / 光鸭</code>＝整文件 MD5（其中天翼 189 对 <code class="rounded bg-[hsl(var(--muted))] px-1">&gt;10 MiB</code> 大文件额外要求 10 MiB 分片聚合 <code class="rounded bg-[hsl(var(--muted))] px-1">slice_md5</code>），<code class="rounded bg-[hsl(var(--muted))] px-1">quark / uc</code>＝MD5 + SHA1，<code class="rounded bg-[hsl(var(--muted))] px-1">115</code>＝SHA1 + 前 128 KiB <code class="rounded bg-[hsl(var(--muted))] px-1">pre_sha1</code>，<code class="rounded bg-[hsl(var(--muted))] px-1">aliyun</code>＝SHA1 + 8B <code class="rounded bg-[hsl(var(--muted))] px-1">proof_code</code>，<code class="rounded bg-[hsl(var(--muted))] px-1">139</code>＝SHA256。不同哈希家族无法靠中间网盘当跳板凭空转换（例如 115 与阿里云盘均只提供 SHA1，无法零流量转出 123/189/139 所需的 MD5 或 SHA256），异算法跨盘首次生成需由大宽带节点单遍流式算一次哈希并写入缓存。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">实事求是 3 大真实收益</strong>：① <strong>真正 0 流量跨盘秒传方向</strong>：<code class="rounded bg-[hsl(var(--muted))] px-1">天翼 189 / 夸克 / UC / 百度 / 光鸭 → 123 云盘</code>（MD5 直通）、<code class="rounded bg-[hsl(var(--muted))] px-1">115 ↔ 阿里云盘</code>（SHA1 直通，转 115 仅拉前 128 KiB）以及同盘互秒（<code class="rounded bg-[hsl(var(--muted))] px-1">123→123</code>、<code class="rounded bg-[hsl(var(--muted))] px-1">139→139</code>、<code class="rounded bg-[hsl(var(--muted))] px-1">115→115</code>）；② 跨盘 CAS（<code class="rounded bg-[hsl(var(--muted))] px-1">/cas/</code>）与风控工作台的同盘子号缓存（<code class="rounded bg-[hsl(var(--muted))] px-1">/_cloudautostrm_play_cache/</code>）目录、账本与写锁完全分离、互不冲突；③ 播放当前集时自动在后台静默预准备下两集，并支持 4 路并发加速与冷门副本定时瘦身（保留 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 清单，后续点播随时零流量秒传恢复，始终保护在播与热门影片）。</li>
               <li><strong class="text-[hsl(var(--foreground))]">生命周期联动与远端 <code class="rounded bg-[hsl(var(--muted))] px-1">/cas/</code> 孤儿清理</strong>：源视频删除、改名或追剧 4K 洗版替换旧文件时，自动把旧副本标为 <code class="rounded bg-[hsl(var(--muted))] px-1">orphaned</code> 并合并写 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 侧车（不误删他号副本、不播回旧版），删号同步级联清理；在「CAS 多源灾备资产看板」清理孤儿时支持先预演预览，并可按需勾选清理托管灾备目录内的远端孤儿副本（自动阻断迅雷/光鸭物理强删）。</li>
               <li><strong class="text-[hsl(var(--foreground))]">全量备份与恢复（统一主库 <code class="rounded bg-[hsl(var(--muted))] px-1">app.db</code> / MySQL + <code class="rounded bg-[hsl(var(--muted))] px-1">data/cas_store/*.cas</code>）</strong>：CAS 任务与哈希缓存表已并入统一主库（<code class="rounded bg-[hsl(var(--muted))] px-1">app.db</code> / MySQL），系统全量备份快照自动一致性纳入主库及 <code class="rounded bg-[hsl(var(--muted))] px-1">data/cas_store/*.cas</code> 清单并校验 <code class="rounded bg-[hsl(var(--muted))] px-1">sha256</code>；在 <code class="rounded bg-[hsl(var(--muted))] px-1">full_database</code> 模式下恢复将原子还原上述数据并热刷新引擎缓存（<code class="rounded bg-[hsl(var(--muted))] px-1">config_only</code> 模式保持不覆盖）。</li>
             </ul>
@@ -1058,8 +1583,8 @@ const cronExamples = [
             <ul class="list-disc space-y-1 pl-5">
               <li><strong class="text-[hsl(var(--foreground))]">模式 A · 入库事件防抖增量</strong>：追剧转存、监控整理或跨盘同步完成后，自动把新增视频路径投入 60 秒防抖队列合并去重，批量生成 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 备源；</li>
               <li><strong class="text-[hsl(var(--foreground))]">模式 B · 夜间低峰定时补漏</strong>：接入调度日历（默认每日 <code class="rounded bg-[hsl(var(--muted))] px-1">03:30</code>），自动巡检漏缺文件补齐秒传备源；</li>
-              <li><strong class="text-[hsl(var(--foreground))]">4 道防风控护栏</strong>：① <strong>仅零流量快算（默认开）</strong>：仅使用本地已缓存哈希或网盘同算法原生哈希，绝不发起大文件下载流；② <strong>单轮预算上限</strong>（默认 20 个文件 / 50 GB，超额顺延下一轮）；③ <strong>低峰时间窗</strong>（支持跨零点如 <code class="rounded bg-[hsl(var(--muted))] px-1">01:00–06:30</code>）；④ <strong>写入协调锁避让</strong>：正在整理/搬运的账号目录自动跳过不冲突；</li>
-              <li><strong class="text-[hsl(var(--foreground))]">外网 302 黄金搭配</strong>：把自动目标盘限定为 <strong>天翼 189 / 移动 139</strong>——123 ↔ 189 具备同算法 MD5 可直接零流量跨盘秒传；夸克 / UC / 115 等异算法源盘在命中本地哈希缓存或夜间低峰单遍流式算哈希后自动向 189 / 139 秒传备源，外网播放通过 WebDAV 或 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code> 反代即可自动升格真 302 直连，0 占家宽与 FRP 带宽。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">6 道防风控与防撑爆护栏</strong>：① <strong>仅零流量快算（默认开）</strong>：仅使用本地已缓存哈希或源盘自带同算法哈希，绝不发起大文件下载流；② <strong>小带宽云服务器自动锁零流量</strong>：在运行环境选「云服务器 · 小带宽纯 302」后自动跳过需整片下载算哈希的跨算法目标盘，绝不拖垮 VPS 带宽；③ <strong>目标账号空间与单文件体积上限预检</strong>：在发送任何秒传写请求前校验目标盘单文件上限、剩余空间（含 1.2 倍余量与最小预留）及批内累计写入量，超限直接提前跳过；④ <strong>单轮预算上限</strong>（默认 20 个文件 / 50 GB，超额顺延下一轮）；⑤ <strong>低峰时间窗</strong>（支持跨零点如 <code class="rounded bg-[hsl(var(--muted))] px-1">01:00–06:30</code>）；⑥ <strong>写入协调锁避让</strong>：正在整理/搬运/自动复制的账号目录自动跳过不冲突；</li>
+              <li><strong class="text-[hsl(var(--foreground))]">外网 302 黄金搭配</strong>：推荐在「目标网盘账号」明确仅勾选跨盘备源盘（如 <strong>移动 139 / 天翼 189 / 123</strong>，不要把 115 播放子号混选进跨盘目标）；追剧直存优先落 <strong>天翼 189</strong> 即可零流量顺手秒传至 <strong>123 云盘</strong>；家里大宽带 NAS 夜间低峰单遍流式算一次哈希后，115 / 夸克 / UC 也可秒传备源到 189 / 139，外网经 WebDAV 或 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code> 反代即可升格真 302 直连，0 占家宽与 FRP 带宽。</li>
             </ul>
           </div>
         </section>
@@ -1074,8 +1599,8 @@ const cronExamples = [
           </h2>
           <div class="space-y-4 text-sm leading-relaxed text-[hsl(var(--foreground))]">
             <div class="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-              <strong class="text-amber-700 dark:text-amber-300">💡 先懂原理（为什么裸 Lucky 反代 Emby 外网播不了内网 .strm？）：</strong>
-              点播放时，原生 Emby 会直接把 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 里写的地址（例如 <code class="rounded bg-[hsl(var(--muted))] px-1">http://192.168.1.100:5116/dl2/...</code>）原样通过 <code class="rounded bg-[hsl(var(--muted))] px-1">PlaybackInfo</code> 发给手机让其直连；手机在 4G/5G 外网根本连不上局域网 IP，因此一直转圈或报错。下面提供 <strong>3 套完整方案</strong>，按你的习惯任选其一即可：
+              <strong class="text-amber-700 dark:text-amber-300">为什么在外面能看到海报，却打不开影片？</strong>
+              媒体库能通过域名打开，但 .strm 里可能仍是家里的内网地址，手机在外面无法访问。下列三种方案任选一种。Lucky 是域名转发工具，FRP 可让外网通过云服务器连回家里的服务。
             </div>
 
             <!-- 三大方案对比表 -->
@@ -1137,44 +1662,15 @@ const cronExamples = [
               </ol>
             </div>
 
-            <!-- 方案二：内置 8097 Emby 反代 302 -->
-            <div class="rounded-lg border border-primary/30 bg-primary/5 p-4 space-y-2.5">
-              <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">方案二 · 内置 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code> Emby / Jellyfin 302 反代（保持 .strm 内网 IP 不改）</h3>
-              <p class="text-xs text-[hsl(var(--muted-foreground))]">
-                外网完整链路：<code class="rounded bg-[hsl(var(--muted))] px-1">外网 Emby 客户端 → Lucky (https://ys.你的域名:端口) → cloudautostrm :8097 → 原生 Emby :8096</code>。
-                当 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code> 收到播放请求时，内外网统一走 302 接管，自动完成两步无缝接管：① 改写 <code class="rounded bg-[hsl(var(--muted))] px-1">/Items/{id}/PlaybackInfo</code>，关闭内网 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 直连并改走 <code class="rounded bg-[hsl(var(--muted))] px-1">/Videos/{id}/stream</code>，同时将客户端媒体信息里的 <code class="rounded bg-[hsl(var(--muted))] px-1">Path</code> 脱敏为纯相对路径隐藏内网 IP 与 <code class="rounded bg-[hsl(var(--muted))] px-1">?token=</code>；② 拦截 <code class="rounded bg-[hsl(var(--muted))] px-1">/Videos/{id}/stream</code>，读取 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 并直接返回 <code class="rounded bg-[hsl(var(--muted))] px-1">302</code> 跳转到网盘 CDN。你的 <code class="rounded bg-[hsl(var(--muted))] px-1">StrmPrefixURL</code> 可以保持内网 IP 不变！
-              </p>
-              <ol class="list-decimal space-y-1.5 pl-5 text-xs text-[hsl(var(--muted-foreground))]">
-                <li>
-                  <strong class="text-[hsl(var(--foreground))]">在 NAS 的 <code class="rounded bg-[hsl(var(--muted))] px-1">docker-compose.yaml</code> 映射反代端口</strong>（默认 <code class="rounded bg-[hsl(var(--muted))] px-1">REVERSE_PROXY_302_ENABLED=auto</code>，添加有效目标即自动热启；如需强制禁用可设 <code class="rounded bg-[hsl(var(--muted))] px-1">=0</code>）：
-                  <pre class="mt-1.5 overflow-x-auto rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] p-2.5 font-mono text-[11px] text-[hsl(var(--foreground))]">environment:
+            <div class="space-y-2.5 rounded-lg border border-primary/30 bg-primary/5 p-4">
+              <h3 class="text-sm font-semibold">方案二 · 用主站 :8097 转发 Emby / Jellyfin 请求</h3>
+              <p class="text-xs text-[hsl(var(--muted-foreground))]">手机 → 播放域名 → Lucky → 主站 :8097 → 媒体库 :8096。主站把内网播放地址换成播放器能访问的地址，原 .strm 文件保持不变。</p>
+              <p class="text-xs">在主站的 Docker 配置中核对以下两项。保留原有端口和其他设置，只补缺少的内容。第一项表示保存有效目标后自动开启反代，第二项让播放器能连到 8097。</p>
+              <pre class="overflow-x-auto rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] p-2.5 font-mono text-xs">environment:
   - REVERSE_PROXY_302_ENABLED=auto
 ports:
-  - "5116:5115"
   - "8097:8097"</pre>
-                </li>
-                <li>
-                  <strong class="text-[hsl(var(--foreground))]">在管理台添加 Emby 反代目标</strong>：进入 <strong>系统设置 → 播放与 302 → 播放器反代</strong>，点击「添加反代目标」：
-                  <ul class="mt-1 list-disc space-y-0.5 pl-4">
-                    <li>名称：<code class="rounded bg-[hsl(var(--muted))] px-1">Emby 302 反代</code>，系统类型选 <code class="rounded bg-[hsl(var(--muted))] px-1">Emby</code>（Jellyfin 选 Jellyfin）；</li>
-                    <li>目标地址：填原生 Emby 的内网地址（例如 <code class="rounded bg-[hsl(var(--muted))] px-1">http://192.168.1.100:8096</code>）；</li>
-                    <li>监听端口：填 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code>（与 compose 映射端口一致），勾选 <strong>「启用」</strong> 与 <strong>「改写 PlaybackInfo」</strong> 即可内外网统一 302 直连；</li>
-                    <li><strong>STRM 容器路径映射</strong>：<strong>默认全自动自适应，直接留空即可</strong>（即使 Emby 挂载为 <code class="rounded bg-[hsl(var(--muted))] px-1">/media/strm/cloudautostrm/115/...</code> 而本容器为 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm/115/...</code> 也会自动匹配并缓存前缀；仅多网盘同名镜像冲突时才需手填 <code class="rounded bg-[hsl(var(--muted))] px-1">Emby路径 =&gt; 本容器路径</code>）；</li>
-                    <li>点击 <strong>「保存反代设置」</strong>，确认页面顶部状态栏变为绿色 <strong>「监听运行中」</strong> 且显示 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097 → http://...:8096 · PlaybackInfo</code>。</li>
-                  </ul>
-                </li>
-                <li>
-                  <strong class="text-[hsl(var(--foreground))]">修改 Lucky 里 Emby 规则的后端端口</strong>：把 <code class="rounded bg-[hsl(var(--muted))] px-1">https://ys.你的域名:端口</code> 的转发后端从原生 Emby 的 <code class="rounded bg-[hsl(var(--muted))] px-1">http://192.168.1.100:8096</code> 改成 <code class="rounded bg-[hsl(var(--muted))] px-1">http://192.168.1.100:8097</code>（保持 Lucky 默认的「透传客户端 IP / X-Forwarded-For」开启、<strong>切勿覆写或篡改 <code class="rounded bg-[hsl(var(--muted))] px-1">User-Agent</code></strong> 以免影响 115 直链 UA 绑定，并建议关闭大文件响应缓冲）。
-                </li>
-                <li>
-                  <strong class="text-[hsl(var(--foreground))]">双端验收</strong>：
-                  <ul class="mt-1 list-disc space-y-0.5 pl-4">
-                    <li><strong>手机 5G 外网</strong>打开 Emby（<code class="rounded bg-[hsl(var(--muted))] px-1">https://ys.你的域名:端口</code>）点播 189/115/139/123 影片 → 直接秒开且 NAS 上行流量几乎为 0；</li>
-                    <li><strong>家里 Wi-Fi 内网</strong>：同样走统一 302 直连网盘 CDN，无需切换服务器地址；</li>
-                    <li><strong>夸克 / UC 影片</strong>：建议在「302 路由与加速」把夸克设为「全场景转码 302」，或开启 CAS 自动秒传备源到 189/139，外网同样走真 302 零占家宽；未命中 302 时也会自动经 Emby 回退流式播放不报错。</li>
-                  </ul>
-                </li>
-              </ol>
+              <p class="text-xs">修改配置后重建主站容器，再按<a href="#proxy-settings" class="text-[hsl(var(--primary))] hover:underline">主站反代与播放探针</a>添加目标、配置转发并试播。若要把播放入口放在另一台大带宽服务器上，见<a href="#strmedge-deploy" class="text-[hsl(var(--primary))] hover:underline">边缘云部署</a>。</p>
             </div>
 
             <!-- 方案三：纯 .strm 公网前缀 -->
@@ -1203,7 +1699,7 @@ ports:
                   </tr>
                   <tr class="border-t border-[hsl(var(--border))]">
                     <td class="px-3 py-2 font-medium">方案二外网点播放依然连内网 IP 或 115 报 403</td>
-                    <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">① 确认 Lucky 已将 Emby 后端改指到 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code>（不是 <code class="rounded bg-[hsl(var(--muted))] px-1">:8096</code>）；② 确认目标已勾选「改写 PlaybackInfo」；③ 确认本容器与 Emby 挂载了同一份宿主 STRM 目录（路径映射留空即可自动适配，多盘同名冲突时再手填）；④ 确认 Lucky 保持透传 <code class="rounded bg-[hsl(var(--muted))] px-1">X-Forwarded-For</code> 且<strong>未覆写客户端 <code class="rounded bg-[hsl(var(--muted))] px-1">User-Agent</code></strong>（115 强绑定播放器 UA）。</td>
+                    <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">确认 Lucky 转发到主站 :8097，保留观众地址和播放器标识。检查是否勾选「改写 PlaybackInfo」，主站与媒体库能否读取同一份 STRM 目录。115 发现播放器标识改变时可能拒绝播放。</td>
                   </tr>
                   <tr class="border-t border-[hsl(var(--border))]">
                     <td class="px-3 py-2 font-medium">WebDAV 播放夸克/UC 报 403</td>
@@ -1215,51 +1711,25 @@ ports:
           </div>
         </section>
 
-        <!-- ===== 自研 /dl2/ 8 盘播放与提速 ===== -->
+        <!-- ===== 自研 /dl2/ 10 盘播放与多路提速 ===== -->
         <section id="dl2-native" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
           <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
-            ⚡ 自研 /dl2/ 8 盘播放与 STRM 提速
+            ⚡ 自研 /dl2/ 10 盘播放与多路提速
             <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('dl2-native')">
               <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
             </button>
           </h2>
           <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
-            <p>自研 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/{drive}/{path}</code> 播放引擎已完整覆盖 8 大网盘，按驱动协议自动分流：</p>
-            <ul class="list-disc space-y-1 pl-5 text-[hsl(var(--muted-foreground))]">
-              <li><strong class="text-[hsl(var(--foreground))]">6 盘支持真 302 直连（redirect 模式）</strong>：天翼云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/189/</code>，&gt;950 MiB 短路直调 <code class="rounded bg-[hsl(var(--muted))] px-1">getFileInfo</code>）、115 网盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/115/</code>，按播放器 UA 分桶缓存防 403）、中国移动云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/139/</code>）、123 云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/123/</code>）、阿里云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/aliyun/</code>）、光鸭云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/guangya/</code>，支持「智能分流 / 始终真 302 / 全局 8 MiB 反代」三档策略，未限速直连免经宿主机流量，小带宽 VPS 可选始终真 302）。<code class="rounded bg-[hsl(var(--muted))] px-1">HEAD</code> 请求由服务端直接返回 <code class="rounded bg-[hsl(var(--muted))] px-1">200 OK + Content-Length</code>，避免跟随 302 触发 S3 403。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">2 盘默认流式反代（proxy 模式）</strong>：夸克（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/quark/</code>）、UC（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/uc/</code>）通过长连接池 + 有界内存<strong>片头 2 MiB / 片尾 1 MiB 快缓</strong>（默认 128 MiB）流式透传，二次探测/起播可低至数毫秒且绝不向播放器泄露 Cookie。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">夸克全场景转码 302</strong>：在「系统设置 → 播放与 302 → 网盘专属策略」可将夸克播放模式设为<strong>「全场景转码 302（推荐）」</strong>，内网默认 <code class="rounded bg-[hsl(var(--muted))] px-1">4k</code>、外网默认 <code class="rounded bg-[hsl(var(--muted))] px-1">super</code>，TV 4K MP4 直链始终走真 302 绝不拉回下载反代，有效规避夸克下载流量额度限速；同时可按需选择无转码文件（如 <code class="rounded bg-[hsl(var(--muted))] px-1">.iso</code>）的策略：<strong>温和降级原画</strong>或<strong>严格仅转码</strong>。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">播放直链 Token 鉴权（按需开启）</strong>：在「系统设置 → 播放与 302 → 302 路由与加速」可一键生成播放 Token（开启后须重建一次 STRM 使链接携带 <code class="rounded bg-[hsl(var(--muted))] px-1">?token=...</code>）。公网直接暴露 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code> 时强烈建议开启以防盗链消耗流量；纯内网或经 WireGuard/Tailscale VPN 外网访问时留空即可。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">核对缺漏 vs 检查坏链</strong>：「STRM 运维 → 三方对账与坏链检查」集成<strong>核对缺漏</strong>（对比网盘缓存、本地 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code> 与 Emby 查漏生成/多余文件，只查不删）与<strong>检查坏链</strong>（抽查前 500 个本系统 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 里的播放网址并按需重建修复，自动跳过 <code class="rounded bg-[hsl(var(--muted))] px-1">.trash/</code> 回收区与外部工具文件）。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">自动下一集预热 &amp; 外部解析 API</strong>：播放当前集时自动异步预热下一集直链；同时开放 <code class="rounded bg-[hsl(var(--muted))] px-1">POST /api/dl2/resolve</code> 供第三方反代按需获取直链与精确 <code class="rounded bg-[hsl(var(--muted))] px-1">expires_in / expires_at</code>（默认隐藏账号名与内部账号 ID）。</li>
+            <p>STRM 里的 <code>/dl2/</code> 地址会让主站按网盘、登录方式和线路选择播放方式。直连时播放器从网盘读取视频，中转时可把大文件分成小段、同时读取多段，缓解单路限速。</p>
+            <ul class="list-disc space-y-1.5 pl-5 text-[hsl(var(--muted-foreground))]">
+              <li><strong>优先直连</strong>。天翼、115、移动、123、阿里、光鸭可先试直连。光鸭遇到限速时，可在允许中转的机器上试多路提速。</li>
+              <li><strong>需要中转</strong>。百度、迅雷要先允许中转并勾选相应网盘。夸克、UC 原画限速也可试多路中转，多人同时看同一片段时可共用已读取的内容。</li>
+              <li><strong>想节约上传带宽</strong>。夸克、UC 可试「内外网都用云端转码直连」。由网盘提供处理过的版本，画质取决于网盘提供的清晰度。要看原片请选原画。</li>
+              <li><strong>播放慢或失败</strong>。在「播放记录」点「看原因」，检查是否遇到账号保护、禁止中转或转发机器未登记。</li>
+              <li><strong>对外开放播放地址</strong>。建议在「302 路由与加速」生成播放密钥，再更新已有 STRM，让播放链接带上密钥。不要公开分享完整地址。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">核对缺漏 vs 检查坏链</strong>：「STRM 运维 → 三方对账与坏链检查」集成<strong>核对缺漏</strong>（对比网盘缓存、本地 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code> 与 Emby 查漏，只查不删）与<strong>检查坏链</strong>（抽查并修复本系统 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code>，自动跳过回收区与外部工具文件）。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">自动下一集预热 &amp; 外部解析 API</strong>：播放当前集时自动异步预热下一集直链；同时开放 <code class="rounded bg-[hsl(var(--muted))] px-1">POST /api/dl2/resolve</code> 供第三方反代按需获取直链与过期时间（默认隐藏账号名与内部账号 ID）。</li>
             </ul>
-          </div>
-        </section>
-
-        <!-- ===== 同网盘主/子号分流与 CAS 跨盘灾备优先级 ===== -->
-        <section id="multi-account-offload" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
-          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
-            🔀 同网盘主 / 子号分流与 CAS 跨盘灾备优先级
-            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('multi-account-offload')">
-              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
-            </button>
-          </h2>
-          <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
-            <p>支持为同一网盘划分<strong>主库号（master）</strong>与<strong>播放子号（sub_player）</strong>：主号专职存片、扫库与生成唯一 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code>，子号不建重复 STRM、不进默认转存池，专注承接多观众播放分流以保护主号零风控。</p>
-            <ul class="list-disc space-y-1 pl-5 text-[hsl(var(--muted-foreground))]">
-              <li><strong class="text-[hsl(var(--foreground))]">三态主号播放策略</strong>：<code class="rounded bg-[hsl(var(--muted))] px-1">master_fallback_only</code>（默认推荐，子号优先、全挂才回退主号）、<code class="rounded bg-[hsl(var(--muted))] px-1">master_storage_only</code>（严格仅存片，子号全挂直接返回 <code class="rounded bg-[hsl(var(--muted))] px-1">503 DL2_MASTER_PLAYBACK_BLOCKED</code>）与 <code class="rounded bg-[hsl(var(--muted))] px-1">master_active</code>（主子按权重并行分流）；修改策略或角色后 &lt;10ms 自动同步高速播放引擎并按账号驱逐热缓存。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">按盘分级物化</strong>：天翼 189 家庭云（显式 <code class="rounded bg-[hsl(var(--muted))] px-1">storage_space=family</code> + 同 <code class="rounded bg-[hsl(var(--muted))] px-1">family_id</code>）走 Tier-0 零拷贝直通；123 云盘 / 移动云盘走 Tier-1 哈希零流量秒传；夸克 / UC / 光鸭 / 天翼个人云走 Tier-2 单文件短效加密分享按需 JIT（严禁分享父目录）并自动单文件预热下一集；115 默认走入库后 <code class="rounded bg-[hsl(var(--muted))] px-1">post_ingest_mirror</code> 低频 &le;50 文件/批镜像；阿里云盘默认 <code class="rounded bg-[hsl(var(--muted))] px-1">mirror_only</code>。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">会话粘性与安全 LRU 自净</strong>：支持 <code class="rounded bg-[hsl(var(--muted))] px-1">dl2_sticky_scope</code>（<code class="rounded bg-[hsl(var(--muted))] px-1">auto</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">client_ip</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">client_ip_path</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">device_id</code>）抗 EWMA 抖动；Wave 2 自动按配额清理隔离目录（默认 <code class="rounded bg-[hsl(var(--muted))] px-1">/_cloudautostrm_play_cache</code>）冷副本，内置 6h 活跃保护窗、越界拒删与源片删改联动清理。</li>
-            </ul>
-            <div class="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3.5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] space-y-2">
-              <div class="font-semibold text-amber-700 dark:text-amber-300">🛡️ 同时启用「同盘主/子号分流」与「CAS 跨盘灾备」时的 3 级嵌套播放优先级</div>
-              <p>两者分工互补、可无缝叠加：<strong>同盘主/子号分流</strong>负责分担单盘并发与隔离主号风控；<strong>CAS 跨盘灾备</strong>负责在整家网盘故障、停用或失效时透明切往其他网盘。同时启用时系统按以下 3 级顺序自动协调：</p>
-              <ol class="list-decimal space-y-1.5 pl-5">
-                <li><strong class="text-[hsl(var(--foreground))]">第 1 层 · 同盘主/子号池内选号（按 STRM 原指网盘）</strong>：优先调度该网盘健康的播放子号（同客户端 IP 会话粘性，缺片时自动按需秒传 JIT 并预热下一集；单子号异常时池内最多轮切 3 个健康子号）。若子号全部不可用，按主号策略决策：<code class="rounded bg-[hsl(var(--muted))] px-1">master_fallback_only</code> 临时用主号兜底；<code class="rounded bg-[hsl(var(--muted))] px-1">master_active</code> 主子按权重并行；<code class="rounded bg-[hsl(var(--muted))] px-1">master_storage_only</code> 严格拒绝主号出播放流量（返回 <code class="rounded bg-[hsl(var(--muted))] px-1">503 DL2_MASTER_PLAYBACK_BLOCKED</code>，保护存片主号绝对隔离）。</li>
-                <li><strong class="text-[hsl(var(--foreground))]">第 2 层 · 同盘全部不可用时自动透明触发 CAS 跨盘灾备</strong>：当原网盘所有启用账号都停用、异常或冷却后，无需修改现有 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/&lt;网盘&gt;/...</code> STRM 链接，系统自动读取本地 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 多源清单并按固定顺序挑选可用备盘：① <strong>健康未冷却</strong> 优先于冷却中账号 → ② <strong>真 302 直链盘</strong>（<code class="rounded bg-[hsl(var(--muted))] px-1">115</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">123</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">189</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">139</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">aliyun</code>）优先于 <strong>流代盘</strong>（<code class="rounded bg-[hsl(var(--muted))] px-1">quark</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">uc</code>）→ ③ <strong>跨盘备源</strong> 优先于原故障网盘。</li>
-                <li><strong class="text-[hsl(var(--foreground))]">第 3 层 · 防穿透保护（目标盘继续遵守主/子号分流）</strong>：若 CAS 选中的备盘本身也配置了「主库号 + 播放子号池」（例如 <code class="rounded bg-[hsl(var(--muted))] px-1">123</code> 不可用自动切往 <code class="rounded bg-[hsl(var(--muted))] px-1">115</code> 备源，而 <code class="rounded bg-[hsl(var(--muted))] px-1">115</code> 配有播放子号），请求会自动进入目标盘的同盘主/子号路由流水线，优先使用目标盘子号播放，绝不绕过子号直接冲击目标盘主号。</li>
-              </ol>
-            </div>
           </div>
         </section>
 
@@ -1305,8 +1775,12 @@ ports:
                   <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">「按账号分目录 / 扁平合并」独立模式<strong>默认内置开启（无需手动配置，新老用户统一生效）</strong>。系统自动在 ID 型网盘的 .strm 直链尾部写入 HMAC-SHA256 防篡改文件编号 <code class="rounded bg-[hsl(var(--muted))] px-1">?fid=&amp;pc=&amp;aid=&amp;sz=&amp;sig=</code>，115 网盘省掉 50% 起播 API 降风控，万级/PB 级大库验签后 0 查表秒播；网盘移动文件后自动安全回退路径查找不报 404（百度/本地/CAS/跨盘自动模式自动跳过；如需应急关闭可配置环境变量 <code class="rounded bg-[hsl(var(--muted))] px-1">STRM_EMBED_FID_ANCHOR=0</code>）。</td>
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
-                  <td class="px-3 py-2 font-medium">伴随字幕/NFO 镜像 &amp; 局部刷库</td>
-                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">开启伴随镜像后自动将网盘同目录 ≤20MB 的外挂字幕（.ass/.srt/.vtt/.sup）、.nfo 与海报异步限速镜像到本地 .strm 旁，并串行衔接 Emby/Jellyfin 目录级局部刷库（支持 <code class="rounded bg-[hsl(var(--muted))] px-1">STRM 路径替换映射</code> 避免跨容器路径双前缀）。</td>
+                  <td class="px-3 py-2 font-medium">伴随字幕/NFO 镜像与多目录分库</td>
+                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">外挂字幕同步分为<strong>「仅新入库增量拉取（推荐）/ 手动全量补扫 / 关闭」</strong>三档，自动将同目录 ≤20MB 的外挂字幕、NFO 与海报限速镜像到本地 .strm 旁，并联动 Emby/Jellyfin 局部刷库；同账号配了多个扫描目录时，可按需开启「保留顶层扫描目录」各自独立分库。</td>
+                </tr>
+                <tr class="border-t border-[hsl(var(--border))]">
+                  <td class="px-3 py-2 font-medium">媒体信息零风控补齐 &amp; 幽灵死链自愈</td>
+                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">「媒体库健康 → 媒体信息补齐」支持优先查询 <strong>SHA-1 媒体信息缓存服务</strong>（仅发文件指纹与体积，不传文件名也不取网盘直链），并内置可选「本地 64 KiB 轻探测」兜底，全程后台进度条执行；同时自动登记非 115 网盘连续 2 次确认 404 的幽灵死链，支持预演后安全清理自有 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code>。</td>
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
                   <td class="px-3 py-2 font-medium">首次全量 4 项防护</td>
@@ -1365,23 +1839,164 @@ ports:
           </div>
         </section>
 
-        <!-- ===== 反代参数 ===== -->
-        <section id="proxy-settings" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+        <div id="strmedge-guide" class="flex scroll-mt-4 items-center gap-2 pt-2">
+          <h2 class="text-lg font-bold text-[hsl(var(--foreground))]">☁️ StrmEdge 边缘云网关</h2>
+          <div class="h-px flex-1 bg-[hsl(var(--border))]" />
+        </div>
+
+        <section id="strmedge-deploy" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
           <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
-            🔀 Emby / Jellyfin 8097 反代参数说明
-            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('proxy-settings')">
+            🚀 StrmEdge v1.3.0 · 4 步部署与一键配对
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('strmedge-deploy')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <div class="space-y-3 break-words text-sm leading-relaxed text-[hsl(var(--foreground))]">
+            <p>先用<a href="#proxy-settings" class="text-[hsl(var(--primary))] hover:underline">主站播放探针</a>试读一部影片。边缘云需要分别连通主站（获取播放地址）和 Emby / Jellyfin（获取媒体库）。如果主站在家，先让两台机器通过专用网络互通，或为节点配置能访问主站的加密地址。</p>
+            <div v-for="step in edgeSetup" :id="`strmedge-${step.id}`" :key="step.id" class="scroll-mt-4 space-y-2.5 rounded-lg border border-[hsl(var(--border))] p-3.5">
+              <h3 class="font-semibold">{{ step.title }}</h3>
+              <p>{{ step.instructions }}</p>
+              <div v-if="step.id === 'pair'" class="space-y-2">
+                <router-link to="/settings?section=plugins&builtin=edge_gateway" class="inline-flex items-center gap-1 font-medium text-[hsl(var(--primary))] hover:underline">
+                  打开主站边缘网关 <ArrowRight class="h-3.5 w-3.5" />
+                </router-link>
+                <p>在边缘云的 <code>/opt/strmedge</code> 下新建下面两个文件。第一个文件的 <code>image</code> 一行要与第一步导入的镜像名和版本完全一致。第二个文件叫 <code>.env</code>，文件名以点开头，别加 .txt。</p>
+                <p>在两个等号后分别填写<strong>自己生成的管理员密钥</strong>（建议至少 16 位随机字母和数字）和<strong>主站生成的完整配对码</strong>。一机一码，10 分钟内用一次。不要把密钥或配对码发给观众，也不要用主站登录密码代替。</p>
+              </div>
+              <div v-for="block in step.blocks" :key="block.label" class="min-w-0 rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))]">
+                <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] px-3 py-1.5 text-xs">
+                  <span class="font-medium">{{ block.label }}</span>
+                  <button type="button" class="rounded px-2 py-1 font-medium text-[hsl(var(--primary))] hover:bg-[hsl(var(--accent))]"
+                    :aria-label="`复制${block.label}`" @click="copyEdgeBlock(block.label, block.code)">
+                    <span aria-live="polite">{{ edgeCopyStatus[block.label] || '复制' }}</span>
+                  </button>
+                </div>
+                <pre class="overflow-x-auto p-3 font-mono text-xs leading-relaxed"><code>{{ block.code }}</code></pre>
+              </div>
+              <p class="text-[hsl(var(--muted-foreground))]">{{ step.note }}</p>
+            </div>
+            <div class="space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3.5">
+              <h3 class="font-semibold text-amber-700 dark:text-amber-300">防多端共享，先观察再拦截</h3>
+              <p>在「播放与配置 → 账号共享与防盗链 → 限制账号共享」按家庭人数填每位用户同时播放上限和设备数上限。填 0 表示该项不限。超限处理方式有三档，选好后点「保存并应用」。</p>
+              <ul class="list-disc space-y-1.5 pl-5">
+                <li><strong>仅提醒</strong>，允许继续播放。刚上线先用这档，看看家人切换手机和电视是否会触发提醒。</li>
+                <li><strong>柔和拦截</strong>，选「拒绝新的播放请求」。已在看的设备继续播，新设备要等有人退出。</li>
+                <li><strong>踢旧设备</strong>，选「依次停止较早的冲突播放，符合限制后放行」。适合希望新设备优先接着看的家庭。</li>
+              </ul>
+            </div>
+          </div>
+        </section>
+
+        <section id="strmedge-nodes" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            🌏 一台主站配多台边缘云
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('strmedge-nodes')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <div class="space-y-3 break-words text-sm leading-relaxed text-[hsl(var(--foreground))]">
+            <p>每加一台机器，都在主站重新生成一个配对码，在新机器上重复<a href="#strmedge-deploy" class="text-[hsl(var(--primary))] hover:underline">上面四步</a>。每台用独立的管理员密钥和数据目录，不要复制第一台的数据库。配对成功并向主站报到后，节点自动继承主站有效的 Pro 权益。</p>
+            <div class="grid gap-3 md:grid-cols-2">
+              <div class="space-y-1.5 rounded-lg border border-[hsl(var(--border))] p-3.5">
+                <h3 class="font-semibold">节点 A · 仅 307 跳转</h3>
+                <p>给能直连网盘的观众用。播放器拿到地址后自己取片，节点不转发视频。适合节约服务器流量。</p>
+              </div>
+              <div class="space-y-1.5 rounded-lg border border-[hsl(var(--border))] p-3.5">
+                <h3 class="font-semibold">节点 B · 307 + 代理中转</h3>
+                <p>给需要中转的网盘或线路用。能直连时照常跳转，需要时由这台 200M 机器取片再转发。只给自己管理、与主站加密互通的机器开这项权限。</p>
+              </div>
+            </div>
+            <p class="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3.5"><strong>主站选了「只直连网盘」，节点也不能中转。</strong>要用节点 B，请在 <router-link to="/drives/routing" class="font-medium text-[hsl(var(--primary))] hover:underline">分流与风控</router-link> 选「允许中转」，勾选对应网盘并设置路数和带宽上限。主站和允许中转的节点会分配这些额度，主站也可能转发视频。40M 主站请从小额度试起，别照搬 200M。</p>
+            <p><strong>逐台验收。</strong>给每台机器各配一个加密播放域名，分别转发到各自的 :8097。让手机用移动网络依次连接两个域名，登录同一媒体库，播放并拖动同一部影片。回到主站「边缘节点实时看板」，确认对应节点在线，查看直连、中转路数和已用带宽。需要换线路就在播放器里换服务器地址。</p>
+          </div>
+        </section>
+
+        <section id="playback-clients" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            📺 播放器设置与 302、307 跳转
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('playback-clients')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <div class="space-y-3 break-words text-sm leading-relaxed text-[hsl(var(--foreground))]">
+            <p>添加 Emby / Jellyfin 服务器时，单机填主站播放入口，多节点填选中的边缘云播放域名。局域网可直接填 <code>http://机器地址:8097</code>。登录用媒体库账号，<strong>:8098 只供管理员使用</strong>。</p>
+            <ul class="list-disc space-y-2 pl-5">
+              <li><strong>Infuse</strong> 推荐「直接模式」，打开媒体库时按需读取海报和片单，不用等整库同步。视频是否直连网盘还要看主站和节点设置。</li>
+              <li><strong>VidHub / SenPlayer / 爆米花</strong> 添加对应媒体服务器，优先用内置播放器和原画。若手动设置过播放器标识，先恢复默认，减少 115 拒绝播放的情况。</li>
+              <li><strong>Emby / Jellyfin 官方端</strong> 把本地和远程画质都设为「原始画质」，关闭自动降画质。设备能直接播放原片时，可在媒体库用户权限中禁用视频转码，避免服务器重新压制。若只有某部片黑屏，先关掉需要压进画面的字幕，或恢复转码再试。</li>
+              <li><strong>MPV / Kodi</strong> 可用 MPV 打开 .strm 里的完整播放地址，或在 Kodi 的媒体库插件里填播放域名。直接打开文件里的地址会走文件指向的服务器，要验证边缘云请从节点入口播放。</li>
+            </ul>
+            <p class="rounded-lg border border-primary/30 bg-primary/5 p-3.5"><strong>302 和 307 会影响画质吗？</strong>主站常用 302，StrmEdge 用 307，都是让播放器跳到真正的取片地址。307 还要求跳转时保留原来的请求方式。主流播放器原生支持这两种跳转，无需另装插件。看同一份原片、走同一条线路时，两种跳转的看片速度和画质一样。卡顿先查网盘限速、线路和是否在转码。</p>
+          </div>
+        </section>
+
+        <section id="strmedge-faq" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            🛠️ 播放与边缘云常见故障速查
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('strmedge-faq')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <div class="space-y-3 break-words text-sm leading-relaxed text-[hsl(var(--foreground))]">
+            <dl class="space-y-3">
+              <div>
+                <dt class="font-semibold">速度卡在 100KB/s 左右</dt>
+                <dd class="mt-1">先看「播放记录 → 看原因」，用同一部片对比直连和中转。夸克、UC 原画直连慢，可到 <router-link to="/settings?section=dl302&sub=quark" class="text-[hsl(var(--primary))] hover:underline">网盘专属策略</router-link> 试云端转码直连。想保留原画且带宽够，再试多路中转。走边缘云时同时检查主站是否允许该盘中转、节点是否有中转额度。</dd>
+              </div>
+              <div>
+                <dt class="font-semibold">宝塔导入 .tar.gz 失败</dt>
+                <dd class="mt-1">检查包是否传完整、是否匹配服务器型号。回到<a href="#strmedge-import" class="text-[hsl(var(--primary))] hover:underline">第一步</a>，在终端从文件所在目录直接导入原包。启动时若提示找不到镜像，按导入结果修改配置里的镜像名和版本。</dd>
+              </div>
+              <div>
+                <dt class="font-semibold">启动报 unable to open database file (14)</dt>
+                <dd class="mt-1">数据库目录无法写入。在 <code>/opt/strmedge</code> 下执行 <code>docker compose stop</code>，核对映射到 <code>/data</code> 的目录，补做<a href="#strmedge-permissions" class="text-[hsl(var(--primary))] hover:underline">第二步权限设置</a>，再执行 <code>docker compose up -d</code>。保留原数据库。</dd>
+              </div>
+              <div>
+                <dt class="font-semibold">配对失败，主站地址填了 127.0.0.1</dt>
+                <dd class="mt-1">这个地址只指向当前机器，在容器里就指容器自己。改用节点能访问的主站域名或专用网络地址，确认能连到主站，再生成新码。若后台已有在线节点，无需重复配对。否则可在 :8098 的「上游与配对」粘贴新码，点「配对并连接」。</dd>
+              </div>
+              <div>
+                <dt class="font-semibold">外网打不开 :8098 后台</dt>
+                <dd class="mt-1">示例限制了公网直连，直接访问公网地址会失败。先在边缘云的 <code>/opt/strmedge</code> 下运行 <code>docker compose ps</code>，确认服务在运行且已映射 8098。再按<a href="#strmedge-admin" class="text-[hsl(var(--primary))] hover:underline">第四步</a>建立通道，确认电脑能登录服务器、终端未关闭。若电脑的 8098 已被占用，把命令中第一个 8098 换成 18098，浏览器改开 <code>http://127.0.0.1:18098</code>。无需向所有人开放管理端口。</dd>
+              </div>
+            </dl>
+          </div>
+        </section>
+
+        <!-- ================= 章节：可视化工作流与 PT 扩展 ================= -->
+        <div id="automation-plugins-guide" class="flex scroll-mt-4 items-center gap-2 pt-2">
+          <h2 class="text-lg font-bold text-[hsl(var(--foreground))]">⚡ 工作流与 PT 扩展</h2>
+          <div class="h-px flex-1 bg-[hsl(var(--border))]" />
+        </div>
+
+        <section id="visual-workflows" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            ⚡ 可视化工作流 V2（6 套一键中文剧本）
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('visual-workflows')">
               <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
             </button>
           </h2>
           <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
-            <p>「播放器反代」用于在<strong>不改动内网 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 地址</strong>的前提下，给 Emby / Jellyfin / 飞牛影视套一层纯 Python 透明 302 反代（默认 <code class="rounded bg-[hsl(var(--muted))] px-1">REVERSE_PROXY_302_ENABLED=auto</code>，零目标零开销，配置并保存有效目标即自动热启；且内置 HTTPS Brotli 编码自适应与 <code class="rounded bg-[hsl(var(--muted))] px-1">/emby/emby/</code> 双前缀容错）。完整外网对接步骤见上方 <a href="#external-playback" class="text-[hsl(var(--primary))] hover:underline">🌍 外网播放三大方案保姆级教程</a>。每个反代目标包含：</p>
+            <p>进入顶栏 <strong>「整理 → 可视化工作流」</strong>（<code class="rounded bg-[hsl(var(--muted))] px-1">/workflows</code>），不用写代码就能把追剧、整理、瘦身、自愈与风控联动串成自动化流水线：</p>
             <ul class="list-disc space-y-1.5 pl-5 text-[hsl(var(--muted-foreground))]">
-              <li><strong class="text-[hsl(var(--foreground))]">系统类型</strong>：<code class="rounded bg-[hsl(var(--muted))] px-1">Emby / Jellyfin</code>＝自动改写 <code class="rounded bg-[hsl(var(--muted))] px-1">PlaybackInfo</code> + 流接口 302 劫持直连网盘 CDN；<code class="rounded bg-[hsl(var(--muted))] px-1">飞牛影视</code>＝响应改写模式；<code class="rounded bg-[hsl(var(--muted))] px-1">通用透传</code>＝纯代理不干预。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">目标地址</strong>：被代理的原生媒体服务内网地址（如 <code class="rounded bg-[hsl(var(--muted))] px-1">http://192.168.1.100:8096</code>）。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">监听端口</strong>：本容器开放的新反代端口（如 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code>，需在 compose 中映射 <code class="rounded bg-[hsl(var(--muted))] px-1">8097:8097</code>，禁止占用保留端口 5115 / 8000）。Lucky 或播放器连接这个端口。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">改写 PlaybackInfo（默认开）</strong>：针对客户端请求 <code class="rounded bg-[hsl(var(--muted))] px-1">/Items/{id}/PlaybackInfo</code>，自动把命中本服务 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 的片源改为 <code class="rounded bg-[hsl(var(--muted))] px-1">SupportsDirectPlay=false</code> + <code class="rounded bg-[hsl(var(--muted))] px-1">SupportsDirectStream=true</code>，迫使客户端走 <code class="rounded bg-[hsl(var(--muted))] px-1">/Videos/{id}/stream</code> 进而由反代 302 跳转到网盘 CDN；同时会自动将返回给客户端「媒体信息」的 <code class="rounded bg-[hsl(var(--muted))] px-1">Path</code> 脱敏为纯相对路径以隐藏内网 IP 与防盗链 <code class="rounded bg-[hsl(var(--muted))] px-1">?token=</code>（客户端里看不到内网 IP 属正常安全保护）。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">STRM 容器路径映射（可选 · 默认全自动自适应）</strong>：默认留空即可在 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code> 沙箱内按最长后缀自动匹配 Emby 挂载路径偏移（兼容任意多挂父层级与单盘子目录，并在首次命中后 O(1) 缓存前缀；即使手填路径少一层也会自动回退兜底）；仅多网盘存在同名镜像路径冲突时按需手填 <code class="rounded bg-[hsl(var(--muted))] px-1">Emby路径 =&gt; 本容器路径</code>。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">Lucky / Nginx 真实 IP 识别</strong>：反代自动识别经本机或局域网 Lucky、Nginx、FRP 透传的 <code class="rounded bg-[hsl(var(--muted))] px-1">X-Forwarded-For</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">X-Real-IP</code>（公网直连防伪造不采信 XFF），配合右侧内网网段为 123 / 夸克等网盘精准区分内外网直连与画质分流。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">6 套开箱即用中文剧本</strong>：PT 全自动下载入库退种闭环、每周日空间自动大瘦身、凌晨全库自愈巡检、账号风控冻结自救、网盘离线全自动入库、网盘与 PT 双源追剧补位联动，点一下就能套用微调。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">8 类触发 + 18 项动作 + 单步试跑</strong>：支持手动、定时、入库完成、离线完成、PT 下载完成、空间达水位、死链发现与播放报错激增触发；每一步都支持「单步试跑」与取消，通知正文支持纯中文动态标签。</li>
+            </ul>
+          </div>
+        </section>
+
+        <section id="pt-qb-plugin" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            🧲 极简 PT × qBittorrent 追剧与保种插件（Pro）
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('pt-qb-plugin')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
+            <p>在 <strong>「系统设置 → 插件扩展」</strong> 中开启「PT × qBittorrent」插件（默认关闭、零后台开销），即可把常用 PT 站和本地 qBittorrent 接入同一套追剧整理体系：</p>
+            <ul class="list-disc space-y-1.5 pl-5 text-[hsl(var(--muted-foreground))]">
+              <li><strong class="text-[hsl(var(--foreground))]">标准订阅与精选推种</strong>：对接标准 RSS 与 Torznab（Jackett / Prowlarr），支持画质优选、自动跳过 H&amp;R 与零下载量优惠筛选、磁盘低空间熔断保护。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">硬链入库与安全退种</strong>：兼容 qB 4.x / 5.x 实时下载进度查看；下载完成后同盘零空间硬链入库并自动补追新集，满足保种时长与分享率达标后支持先预演再安全退种。</li>
             </ul>
           </div>
         </section>
@@ -1443,38 +2058,13 @@ ports:
 
           <div class="mt-4 space-y-2.5 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/.25)] p-4 text-sm">
             <h3 class="font-semibold text-[hsl(var(--foreground))]">
-              转存与主备顺序 vs 302 播放分流权重（怎么填？3 个典型案例）
+              转存顺序和播放账号怎么选？
             </h3>
-            <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-              <strong class="text-[hsl(var(--foreground))]">一句话速记：</strong>左框「越小越优先（10 &gt; 100）」管存片/排队顺序；右框「越大越吃流量（0 = 不主动播）」管播放分流占比，两者方向相反。
-            </p>
-            <div class="overflow-x-auto">
-              <table class="min-w-[540px] w-full text-xs">
-                <thead class="bg-[hsl(var(--muted))] text-left text-[hsl(var(--muted-foreground))]">
-                  <tr>
-                    <th class="px-3 py-1.5">字段</th>
-                    <th class="px-3 py-1.5">方向</th>
-                    <th class="px-3 py-1.5">作用范围</th>
-                  </tr>
-                </thead>
-                <tbody class="divide-y divide-[hsl(var(--border))] text-[hsl(var(--muted-foreground))]">
-                  <tr>
-                    <td class="px-3 py-1.5 font-medium text-[hsl(var(--foreground))]">转存与主备顺序</td>
-                    <td class="px-3 py-1.5">越小越先（10 &gt; 100）</td>
-                    <td class="px-3 py-1.5">追剧自动选号、扁平合并冲突保留谁、302「固定主备」先后顺序（默认账号恒排最前）。</td>
-                  </tr>
-                  <tr>
-                    <td class="px-3 py-1.5 font-medium text-[hsl(var(--foreground))]">302 播放分流权重</td>
-                    <td class="px-3 py-1.5">越大越多（0 = 不主动播）</td>
-                    <td class="px-3 py-1.5">加权轮询 / 智能选路 / IP 粘性时的播放流量占比；填 0 仅在其余号全挂时作备用兜底；「主库号 + 仅存片、禁播主号」时自动灰置禁用。</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-            <ul class="list-disc space-y-1 pl-5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-              <li><strong class="text-[hsl(var(--foreground))]">案例 1 · 主号只存片、子号扛播放（123 / 115 防风控推荐）</strong>：主号选「主库号 + 仅存片、禁播主号」（或右框填 <code class="rounded bg-[hsl(var(--muted))] px-1">0</code>）、左框填 <code class="rounded bg-[hsl(var(--muted))] px-1">10</code>；两个子号选「播放子号」、右框都填 <code class="rounded bg-[hsl(var(--muted))] px-1">100</code>（五五分流播放，主号 0 播放流量）。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">案例 2 · 两个独立盘按比例分担播放</strong>：主力号左框填 <code class="rounded bg-[hsl(var(--muted))] px-1">10</code>、右框填 <code class="rounded bg-[hsl(var(--muted))] px-1">100</code>；辅助号左框填 <code class="rounded bg-[hsl(var(--muted))] px-1">50</code>、右框填 <code class="rounded bg-[hsl(var(--muted))] px-1">50</code> → 播放时按 <code class="rounded bg-[hsl(var(--muted))] px-1">2:1</code> 自动分流。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">案例 3 · 单盘用户或平时不折腾</strong>：两框保持默认 <code class="rounded bg-[hsl(var(--muted))] px-1">100 / 100</code> 即可；多盘想让某号平时不播、仅主盘限速/故障时顶上，右框填 <code class="rounded bg-[hsl(var(--muted))] px-1">0</code>。</li>
+            <p>转存顺序决定优先把影片存到哪个账号，数值小的优先。播放时用哪个账号，请到<a href="#multi-account-offload" class="text-[hsl(var(--primary))] hover:underline">分流与风控</a>单独设置。</p>
+            <ul class="list-disc space-y-1.5 pl-5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+              <li>一个人、一个账号看，保留默认设置即可。多个 115 账号建议选「固定账号」。</li>
+              <li>想按比例分担播放，选「按比例」，在「单号设置」把两个可用账号的分流比例分别填 100 和 50，前者分到的播放请求约为后者的两倍。</li>
+              <li>分流比例填 0 表示最后使用，主号仍可能接手。想让主号只存片，先准备好子号或其他网盘的副本，选「只存片，不播放」，并关闭主号临时播放。</li>
             </ul>
           </div>
         </section>
@@ -1489,8 +2079,8 @@ ports:
           </h2>
           <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
             <ul class="list-disc space-y-1.5 pl-5 text-[hsl(var(--muted-foreground))]">
-              <li><strong class="text-[hsl(var(--foreground))]">扫码一键登录（免 F12 抓包）</strong>：夸克（<code class="rounded bg-[hsl(var(--muted))] px-1">quark</code>）、UC 网盘（<code class="rounded bg-[hsl(var(--muted))] px-1">uc</code>）、115 网盘（<code class="rounded bg-[hsl(var(--muted))] px-1">115</code>）、天翼云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">cloud189</code>）、阿里云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">aliyun</code>）均支持在「添加/编辑网盘账号」弹窗内直接扫码登录；其中<strong>夸克与 UC 同时支持「网页扫码（获取 Cookie · 扫盘/整理必选）」与「TV 扫码（获取 TV 令牌 · 真 302 与 4K 转码必选）」双模式切换</strong>，TV 扫码确认后仅合并回填 TV 刷新令牌，绝不覆盖已有网页 Cookie。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">手机号短信登录</strong>：天翼云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">cloud189</code>）、中国移动云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">cloud139</code>）、光鸭云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">guangya</code>）支持在「添加/编辑网盘账号」弹窗内直接发短信登录；123 云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">123pan</code>）推荐使用账号密码登录；天翼账密登录触发二次风控校验时也会自动弹出图形码/短信验证窗。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">扫码一键登录（免抓包）</strong>：夸克、UC、115、天翼云盘、阿里云盘与<strong>百度网盘（官方 APP 扫码）</strong>均支持在「添加/编辑网盘账号」弹窗内直接扫码登录；其中<strong>夸克与 UC 支持「网页扫码（扫盘/整理必选）」与「电视端扫码（真 302 与 4K 转码必选）」双模式</strong>，电视端扫码不会覆盖已有网页登录态；<strong>迅雷云盘</strong>内置合规设备授权引导与刷新令牌填写说明。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">手机号短信登录与移动 139 云端移动</strong>：天翼云盘、中国移动云盘（139）、光鸭云盘支持弹窗内直接发短信登录；123 云盘推荐账密登录。<strong>中国移动云盘（139）</strong>已完整解锁云端批量移动文件，全面支持监控整理搬迁、手动整理与蓝光目录迁移。</li>
               <li><strong class="text-[hsl(var(--foreground))]">删除分级、软删除隔离区与 115/天翼回收站定时清空</strong>：夸克/UC/115 删除走原生回收站（支持页面浏览与一键还原）；<strong>115 网盘</strong>与<strong>天翼云盘</strong>均支持在账号编辑弹窗开启<strong>「定时清空回收站」</strong>（默认关闭，可配保留天数，填 <code class="rounded bg-[hsl(var(--muted))] px-1">0</code> 为全部清空；115 按需填 6 位安全密码，天翼复用登录态无需密码，每日凌晨 <code class="rounded bg-[hsl(var(--muted))] px-1">03:15</code> 自动清理释放空间）；天翼云盘删除文件同时保留 <code class="rounded bg-[hsl(var(--muted))] px-1">/_回收/YYYY-MM-DD/</code> 软删除隔离区 30 天防误删。</li>
             </ul>
           </div>
@@ -1524,17 +2114,17 @@ ports:
 
         <section id="ai-agent-overview" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
           <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
-            🤖 配置与 30 项业务工具
+            🤖 配置与 35 项业务工具（公益基础版可用）
             <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('ai-agent-overview')">
               <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
             </button>
           </h2>
           <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
-            <p>可通过顶栏右上角 <strong>🤖 AI 助手快捷按钮</strong> 随时唤起悬浮抽屉（全屏页 <code class="rounded bg-[hsl(var(--muted))] px-1">/agent</code> 仍可直接访问），默认复用「设置 → AI 识别配置」的 OpenAI 兼容模型（也支持独立配置 DeepSeek / OpenAI / 阿里云百炼 / 硅基流动 / 本地 Ollama 等预设）。</p>
+            <p><strong>AI 运维助手与 AI 疑难片名识别均已开放给公益基础版直接使用</strong>。可通过顶栏 <strong>🤖 AI 助手</strong> 唤起悬浮抽屉（全屏页 <code class="rounded bg-[hsl(var(--muted))] px-1">/agent</code> 同样可用），默认复用「设置 → TMDB、搜源与 AI → AI 识别模型」配置，也支持独立接入 DeepSeek / OpenAI / 阿里云百炼 / 硅基流动 / 本地 Ollama 等预设。</p>
             <ul class="list-disc space-y-1 pl-5 text-[hsl(var(--muted-foreground))]">
               <li><strong class="text-[hsl(var(--foreground))]">整理与刮削</strong>：查看监控源/整理任务、文件名识别测试、运行监控整理、库内重整预览/应用、综艺重编号、STRM NFO/海报刮削。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">STRM 与 302 播放</strong>：一键巡检 STRM/三方对账/Emby 漂移/<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code> 与 CAS 引擎状态、同步 STRM、刷网盘目录缓存、刷 Emby、跨盘搬运。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">任务与运维排障</strong>：查看/运行追剧任务、监控整理与定时调度、搜云盘资源、审批求片、浏览网盘文件、查询异常日志、触发系统自检。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">STRM、播放与分流巡检</strong>：一键巡检 STRM/三方对账/Emby 差异核对、排查账号冷却与风控状态、同步 STRM、刷网盘目录缓存、刷 Emby、跨盘搬运及副本缓存瘦身（执行需人工审批）。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">任务、工作流与排障</strong>：查看/运行追剧任务与可视化工作流、查看 23 项中文定时调度、搜云盘资源、审批求片、浏览网盘文件、查询异常日志与触发系统自检。</li>
             </ul>
           </div>
         </section>
@@ -1551,6 +2141,44 @@ ports:
             <li><strong class="text-[hsl(var(--foreground))]">常规写入（medium）</strong>：刷缓存、重建 STRM、NFO 刮削、重命名整理、搬运（不删源）等，可在智能体设置中按需选择「自动执行」或「先弹确认卡」。</li>
             <li><strong class="text-[hsl(var(--foreground))]">高危操作（high）</strong>：删除网盘作品/单集、搬运并删源等操作<strong>强制弹出审批卡片</strong>，必须人工点击「批准执行」才落库运行并全程写入审计日志。</li>
           </ul>
+        </section>
+
+        <!-- ================= 章节：版本权益与规则热更新 ================= -->
+        <div id="license-rules-guide" class="flex scroll-mt-4 items-center gap-2 pt-2">
+          <h2 class="text-lg font-bold text-[hsl(var(--foreground))]">💎 版本权益与规则热更新</h2>
+          <div class="h-px flex-1 bg-[hsl(var(--border))]" />
+        </div>
+
+        <section id="license-tiers" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            💎 公益基础版与 Pro 赞助支持版权益说明
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('license-tiers')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
+            <p>基础能力面向个人自建长期开放，Pro 为愿意赞助项目持续开发维护的用户提供多账号分流与进阶扩展能力：</p>
+            <ul class="list-disc space-y-1.5 pl-5 text-[hsl(var(--muted-foreground))]">
+              <li><strong class="text-[hsl(var(--foreground))]">公益基础版</strong>：不限时、无需联网激活；10 大网盘每种限绑 1 个账号；完整支持单账号 302 直连、Emby/Jellyfin 反代、WebDAV、8 路流式代理、追剧整理、<strong>AI 运维助手与 AI 疑难片名识别</strong>、基础 OpenList 跨盘同步、手动创建与播放已有 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 清单、NFO 刮削与媒体库巡检。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">Pro 赞助支持版</strong>：包含基础版全部能力，限绑 1 台自用设备并支持自助换机、联网核验后享 14 天断网宽限及保底版本离线使用；解锁同网盘多账号与主子号分流风控工作台、子号自动复制与互传、CAS 跨盘自动切换与失效补救、64 路流式代理与多节点边缘分流、115 按地区分配与极速全量扫描、123 子号自动清理恢复、插件扩展中心（含 OpenList 海外网盘托管与 PT 插件）、智能洗版、媒体信息云端缓存与规则包在线热更新。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">安全底线承诺</strong>：Pro 到期后保留所有已保存配置，绝不删除 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 文件，不锁媒体库，不限制备份与恢复，不中断单账号正常播放。</li>
+            </ul>
+          </div>
+        </section>
+
+        <section id="rules-hot-update" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            🔄 社区番剧与风控规则包在线热更新（Pro）
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('rules-hot-update')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
+            <ul class="list-disc space-y-1.5 pl-5 text-[hsl(var(--muted-foreground))]">
+              <li><strong class="text-[hsl(var(--foreground))]">无需升级镜像即可跟进新番与网盘策略</strong>：系统内置数字签名校验的规则热更新机制，每日定时从公开加速地址拉取最新的番剧/字幕组/别名识别词典与各网盘风控保护建议，也可在「系统设置 → 授权、网络与外观」随时点击「立即检查更新」。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">失败自动保底与防回滚</strong>：下载失败、网络不通或验签不通过时自动保留当前生效规则，且拒绝被旧版本覆盖，绝不影响日常识别与播放。</li>
+            </ul>
+          </div>
         </section>
 
         <!-- ================= 章节：自定义插件 ================= -->
@@ -1634,6 +2262,9 @@ ports:
               </tbody>
             </table>
           </div>
+          <p class="mt-3 text-xs text-[hsl(var(--muted-foreground))]">
+            💡 <strong>内存与缓存 4 档热切换</strong>：在「运维与日志 → 缓存与维护」顶部可根据 NAS 内存大小随时热切换「自动自适应 / 省内存 / 均衡 / 高性能」档位，无需重启容器即可生效并支持实时释放空闲缓存内存。
+          </p>
         </section>
 
         <!-- ===== TMDB 缓存 ===== -->
@@ -1683,9 +2314,8 @@ ports:
               <li><strong class="text-[hsl(var(--foreground))]">自建/通用</strong>：SMTP 邮件、Gotify、Ntfy、自定义 Webhook。</li>
             </ul>
             <p class="text-[hsl(var(--muted-foreground))]">
-              自定义 Webhook 的 URL 和 Body 支持 <code class="rounded bg-[hsl(var(--muted))] px-1">$title</code> /
-              <code class="rounded bg-[hsl(var(--muted))] px-1">$content</code> 占位符，发送时自动替换为通知标题和正文。
-              追剧任务、同步任务完成或失败时会向所有已启用渠道推送。
+              每个通知渠道卡片均支持<strong>独立勾选需要接收的 7 类通知</strong>（订阅追剧 / 资源转存 / 整理入库 / 同步与 STRM / 媒体库巡检 / 播放风控告警 / 系统与插件），避免一个渠道被刷屏。自定义 Webhook 支持 <code class="rounded bg-[hsl(var(--muted))] px-1">$title</code> /
+              <code class="rounded bg-[hsl(var(--muted))] px-1">$content</code> 占位符。另外，在任意页面按 <code class="rounded bg-[hsl(var(--muted))] px-1">Ctrl + K</code> 可直接模糊搜索追剧任务、网盘账号、监控目录、工作流与设置入口。
             </p>
           </div>
         </section>
@@ -1732,14 +2362,15 @@ ports:
             </button>
           </h2>
           <p class="text-sm leading-relaxed text-[hsl(var(--muted-foreground))]">
-            OpenList（原 AList）是聚合网盘的目录列表服务。配置其 URL 和 Token 后，同步任务可以把文件同步到 OpenList 挂载的存储。
+            OpenList（原 AList）是聚合网盘的目录列表服务。在「跨盘同步」页配置的 OpenList 基础连接（URL 与 Token，标准版直接可用）用于把网盘文件跨盘同步到 OpenList 挂载的存储。
             URL 形如 <code class="rounded bg-[hsl(var(--muted))] px-1">http://localhost:5245</code>，Token 在 OpenList 后台「用户」中获取。
           </p>
           <p class="mt-2 text-sm leading-relaxed text-[hsl(var(--muted-foreground))]">
-            <strong>只读播放逃生舱与安全加固：</strong>
-            当原生网盘接口发生临时变动导致直链解析失败时，可通过环境变量 <code class="rounded bg-[hsl(var(--muted))] px-1">OPENLIST_PLAYBACK_MAPPINGS</code>
+            <strong>海外与边缘网盘及只读播放兜底回退（Pro 专属）：</strong>
+            在「系统设置 → 插件扩展」中开启「OpenList 海外与边缘网盘（Pro）」可将 Google Drive / OneDrive / PikPak 等海外存储纳入播放与只读兜底回退（物理隔离，绝不写入原生网盘目录缓存）；
+            也可通过环境变量 <code class="rounded bg-[hsl(var(--muted))] px-1">OPENLIST_PLAYBACK_MAPPINGS</code>
             或 302 设置中的 <code class="rounded bg-[hsl(var(--muted))] px-1">openlist_fallback_mappings</code>（JSON，如 <code class="rounded bg-[hsl(var(--muted))] px-1">{"189":"/189"}</code>）
-            显式启用只读直链回退（物理隔离，绝不写入原生网盘目录缓存）。
+            显式启用只读直链回退。
             所有外发请求均经过 SSRF 校验（允许局域网地址、拦截云元数据与非法协议），且跨源修改 OpenList URL 时将自动清空旧 Token 防泄露。
           </p>
         </section>
@@ -1806,7 +2437,7 @@ ports:
             <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] p-3.5">
               <div class="font-semibold">1. 播放器提示 403 / 无法播放 / 卡顿缓冲</div>
               <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
-                先去 <router-link to="/drives" class="font-medium text-[hsl(var(--primary))] hover:underline">网盘账号</router-link> 测活，确认 Cookie/Token 未过期；夸克网盘建议在 <router-link to="/dl302" class="font-medium text-[hsl(var(--primary))] hover:underline">播放与 302</router-link> 开启「全场景转码 302」避免下载限速；外网访问 Emby 时若直链仍指内网 IP，可改用 WebDAV <code class="rounded bg-[hsl(var(--muted))] px-1">/dav/</code> 或开启「8097 播放器透明反代」。
+                先去 <router-link to="/drives" class="font-medium text-[hsl(var(--primary))] hover:underline">网盘账号</router-link> 检查登录是否过期，再用<a href="#proxy-settings" class="text-[hsl(var(--primary))] hover:underline">播放探针</a>试读。遇到 100KB/s 限速、StrmEdge 配对失败或管理后台打不开，请看<a href="#strmedge-faq" class="text-[hsl(var(--primary))] hover:underline">播放与边缘云故障速查</a>。
               </p>
             </div>
             <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] p-3.5">
@@ -1836,7 +2467,7 @@ ports:
             <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] p-3.5">
               <div class="font-semibold">6. 走 8097 反代后，Emby 媒体信息里的路径不含内网 IP 正常吗？</div>
               <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
-                完全正常。开启「改写 PlaybackInfo」后，反代在保持磁盘上 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 原始内容不变的前提下，会主动把返回给客户端的 <code class="rounded bg-[hsl(var(--muted))] px-1">Path</code> 脱敏为纯相对路径，防止局域网 IP 与防盗链 <code class="rounded bg-[hsl(var(--muted))] px-1">?token=</code> 泄露到公网客户端；实际播放时仍由 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code> 自动 302 跳转网盘 CDN 直连。
+                正常。「改写 PlaybackInfo」会隐藏媒体信息中的内网地址和播放密钥，磁盘上的 .strm 文件保持不变。播放器仍可从 :8097 获取播放地址。
               </p>
             </div>
           </div>

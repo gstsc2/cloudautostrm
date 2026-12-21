@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.services.notifications.display import display_label, display_message, post_skip_text
 from app.services.telegram_bot.formatters import button, keyboard
 from app.services.telegram_bot.session_store import save_session_data
 
@@ -220,7 +221,7 @@ class AiHandlerMixin:
         else:
             for it in items:
                 st = it.get("offline_state") or {}
-                status_txt = str(st.get("status") or ("启用" if it.get("enabled") else "已停用"))
+                status_txt = display_label(st.get("status") or ("启用" if it.get("enabled") else "已停用"))
                 pct = st.get("percent")
                 pct_txt = f" {pct}%" if pct is not None else ""
                 lines.append(f"• {it.get('taskname') or '-'} [{status_txt}{pct_txt}] → {it.get('savepath') or '-'}")
@@ -242,10 +243,12 @@ class AiHandlerMixin:
 
                 res = run_strm_sync(wdb, mode="incremental", trigger="telegram")
                 if not res.get("ok"):
-                    return str(res.get("message") or "执行失败")
+                    return display_message(res.get("message") or res.get("reason") or "执行失败")
+                if skip := post_skip_text(res):
+                    return skip
                 return (
-                    f"模式={res.get('mode')}，新增/更新={res.get('written', 0)}，"
-                    f"跳过={res.get('skipped', 0)}，总计={res.get('total', 0)}"
+                    f"{display_label(res.get('mode'))}，新增或更新 {res.get('written', 0)}，"
+                    f"跳过 {res.get('skipped', 0)}，总计 {res.get('total', 0)}"
                 )
 
             self._run_async(chat_id, message_id, "⏳ 正在增量生成 STRM，请稍候...", _job_strm, "🎬 STRM 增量同步完成")

@@ -179,7 +179,7 @@ def resolve_proxy_image_cache_dir(*, app_data_dir: str, database_url: str, expli
 
 def ensure_dir(path: str) -> bool:
     try:
-        os.makedirs(path, exist_ok=True)
+        os.makedirs(path, exist_ok=True)  # media-fs-perm: allowed-private-data
         return True
     except OSError as exc:
         logger.debug("proxy_image_cache ensure_dir failed path=%s: %s", path, exc)
@@ -317,7 +317,7 @@ def fetch_store_and_build_response(
             hasher = hashlib.sha256()
             written = 0
             try:
-                with open(tmp_path, "wb") as f:
+                with open(tmp_path, "wb") as f:  # media-fs-perm: allowed-private-data
                     for chunk in res.iter_content(chunk_size=8192):
                         if not chunk:
                             continue
@@ -365,7 +365,7 @@ def _atomic_write_json(path: str, data: dict) -> None:
         ensure_dir(directory)
     tmp_path = f"{path}.{uuid.uuid4().hex}.tmp"
     payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-    with open(tmp_path, "w", encoding="utf-8") as f:
+    with open(tmp_path, "w", encoding="utf-8") as f:  # media-fs-perm: allowed-private-data
         f.write(payload)
     os.replace(tmp_path, path)
 

@@ -36,13 +36,14 @@ def update_role(db: Session, *, role_id: int, description: str | None) -> Role:
     return role
 
 
-def delete_role(db: Session, *, role_id: int) -> None:
+def delete_role(db: Session, *, role_id: int) -> str:
     role = db.get(Role, role_id)
     if role is None:
         raise not_found("ROLE_NOT_FOUND", "角色不存在")
     if str(role.name or "").lower() == ADMIN_ROLE_NAME:
         raise forbidden("ADMIN_ROLE_PROTECTED", "内置 admin 角色不可删除")
     db.delete(role)
+    return role.name
 
 
 def set_role_permissions(

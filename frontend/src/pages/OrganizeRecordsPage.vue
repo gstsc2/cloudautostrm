@@ -9,6 +9,7 @@ import {
   ClipboardList,
   Clock,
   Cloud,
+  EyeOff,
   Film,
   FolderOpen,
   HardDrive,
@@ -30,9 +31,10 @@ import { Button } from '@/components/ui/button'
 import ManualOrganizeDrawer, { type ManualOrganizeContext } from '@/components/business/organize/ManualOrganizeDrawer.vue'
 import ThoroughDeleteDialog, { type ThoroughDeleteTarget } from '@/components/business/organize/ThoroughDeleteDialog.vue'
 import OrganizeRunDrawer from '@/components/business/monitor/OrganizeRunDrawer.vue'
-import { fetchOrganizeRecords, fetchOrganizeWorkItems } from '@/api/organizeHub'
+import { fetchOrganizeRecords, fetchOrganizeWorkItems, ignoreOrganizeRecords } from '@/api/organizeHub'
 import { useAgentDrawer } from '@/composables/useAgentDrawer'
 import { useDriveTopologyMode } from '@/composables/useDriveTopologyMode'
+import { useRangeSelection } from '@/composables/useRangeSelection'
 import { useToast } from '@/composables/useToast'
 import { useUiPreferences } from '@/composables/useUiPreferences'
 import { TASK_WRITE } from '@/constants/permissions'
@@ -114,8 +116,8 @@ const items = ref<OrganizeRecordItem[]>([])
 const works = ref<OrganizeWorkGroup[]>([])
 
 // 批量选择状态（支持 Shift 区间多选 + Esc 清空）
-const selectedIds = ref<string[]>([])
-const lastAnchorIndex = ref<number | null>(null)
+const { selected: selectedSet, ids: selectedIds, toggle: toggleSelectItem, replace: replaceSelection } =
+  useRangeSelection(() => items.value.map(row => row.record_id))
 const openMenuId = ref<string | null>(null)
 
 // 抽屉与三档删除弹窗
@@ -165,7 +167,6 @@ function closeConfirmDrawer() {
   void loadRecords()
 }
 
-const selectedSet = computed(() => new Set(selectedIds.value))
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / filters.page_size)))
 const allOnPageSelected = computed(
   () => items.value.length > 0 && items.value.every((r) => selectedSet.value.has(r.record_id)),
@@ -248,7 +249,7 @@ function clearSearch() {
   void loadRecords()
 }
 
-async function loadRecords() {
+async function loadRecords(manual = false) {
   const seq = ++loadSeq
   if (loadAbort) {
     loadAbort.abort()
@@ -278,9 +279,9 @@ async function loadRecords() {
     accounts.value = res.accounts || []
     items.value = res.items || []
     works.value = res.works || []
-    selectedIds.value = []
-    lastAnchorIndex.value = null
+    replaceSelection()
     openMenuId.value = null
+    if (manual === true) toast.success('已刷新')
   } catch (err) {
     if (seq !== loadSeq || isAbortError(err)) return
     toast.error(extractErrorMessage(err, '加载整理记录失败'))
@@ -297,33 +298,25 @@ function setFilterAndReload<K extends keyof typeof filters>(key: K, val: (typeof
   void loadRecords()
 }
 
-function toggleSelectItem(id: string, index: number, ev?: MouseEvent) {
-  const next = new Set(selectedIds.value)
-  if (ev?.shiftKey && lastAnchorIndex.value !== null && filters.group_by === 'item') {
-    const start = Math.min(lastAnchorIndex.value, index)
-    const end = Math.max(lastAnchorIndex.value, index)
-    for (let i = start; i <= end; i++) {
-      const row = items.value[i]
-      if (row) next.add(row.record_id)
-    }
-  } else {
-    if (next.has(id)) next.delete(id)
-    else next.add(id)
-    lastAnchorIndex.value = index
-  }
-  selectedIds.value = Array.from(next)
-}
-
 function toggleSelectAllPage() {
   if (filters.group_by !== 'item') return
   const allOnPage = items.value.map((r) => r.record_id)
-  selectedIds.value = allOnPageSelected.value ? [] : allOnPage
+  replaceSelection(allOnPageSelected.value ? [] : allOnPage)
 }
 
 function selectFailedOnPage() {
-  selectedIds.value = items.value
+  replaceSelection(items.value
     .filter((r) => r.status === 'failed' || r.status === 'needs_confirm')
-    .map((r) => r.record_id)
+    .map((r) => r.record_id))
+}
+
+type RecordOrder = Pick<ManualOrganizeContext, 'episode_order_mode' | 'tmdb_episode_group_id'>
+
+function recordOrder(rec: OrganizeRecordItem & RecordOrder & { episode_group_id?: string | null }) {
+  return {
+    episode_order_mode: rec.episode_order_mode,
+    tmdb_episode_group_id: rec.tmdb_episode_group_id ?? rec.episode_group_id,
+  }
 }
 
 function openManualOrganizeForRecord(rec: OrganizeRecordItem) {
@@ -340,13 +333,14 @@ function openManualOrganizeForRecord(rec: OrganizeRecordItem) {
     season: rec.season,
     episode: rec.episode,
     tmdb_id: rec.tmdb_id,
+    ...recordOrder(rec),
     category: rec.category,
     plan_item_id: rec.source_kind === 'monitor' ? rec.raw_id : null,
     items: [
       {
-        path: rec.target_path || rec.origin_path,
+        path: rec.status === 'success' ? rec.target_path || rec.origin_path : rec.origin_path,
         origin_path: rec.origin_path || rec.target_path,
-        name: rec.target_name || rec.origin_name,
+        name: rec.status === 'success' ? rec.target_name || rec.origin_name : rec.origin_name,
         origin_name: rec.origin_name,
         fid: rec.fid,
         record_id: rec.record_id,
@@ -357,6 +351,13 @@ function openManualOrganizeForRecord(rec: OrganizeRecordItem) {
 }
 
 const selectedRecords = computed(() => items.value.filter((r) => selectedSet.value.has(r.record_id)))
+const selectedAbnormalIds = computed(() =>
+  selectedRecords.value
+    .filter((r) => r.status === 'failed' || r.status === 'needs_confirm')
+    .map((r) => r.record_id),
+)
+const ignoringId = ref<string | null>(null)
+const batchIgnoring = ref(false)
 const hasMixedBatchSelection = computed(() => {
   const list = selectedRecords.value
   if (list.length <= 1) return false
@@ -389,11 +390,12 @@ function openBatchManualOrganize(records: OrganizeRecordItem[]) {
     year: first.year,
     season: first.season,
     tmdb_id: first.tmdb_id,
+    ...recordOrder(first),
     category: first.category,
     items: records.map((r) => ({
-      path: r.target_path || r.origin_path,
+      path: r.status === 'success' ? r.target_path || r.origin_path : r.origin_path,
       origin_path: r.origin_path || r.target_path,
-      name: r.target_name || r.origin_name,
+      name: r.status === 'success' ? r.target_name || r.origin_name : r.origin_name,
       origin_name: r.origin_name,
       fid: r.fid,
       record_id: r.record_id,
@@ -442,6 +444,27 @@ function openDeleteForIds(ids: string[], title?: string) {
   deleteDialogOpen.value = true
 }
 
+async function handleIgnoreRecords(ids: string[], singleId?: string) {
+  openMenuId.value = null
+  if (!ids.length || ignoringId.value || batchIgnoring.value) return
+  if (singleId) ignoringId.value = singleId
+  else batchIgnoring.value = true
+  try {
+    const res = await ignoreOrganizeRecords(ids)
+    if (res.ignored > 0) {
+      toast.success(`已标记忽略 ${res.ignored} 条异常提醒，未改动任何网盘文件或 STRM`)
+      await loadRecords()
+    } else {
+      toast.info('当前选中记录无需忽略')
+    }
+  } catch (err) {
+    toast.error(extractErrorMessage(err, '标记已忽略失败'))
+  } finally {
+    ignoringId.value = null
+    batchIgnoring.value = false
+  }
+}
+
 function isMovieMedia(mediaType?: string | null) {
   return String(mediaType || '').toLowerCase() === 'movie'
 }
@@ -473,7 +496,10 @@ function workRailClass(w: OrganizeWorkGroup) {
   return 'bg-emerald-500/75'
 }
 
-function statusText(st: string) {
+function statusText(st: string, rawStatus?: string) {
+  const raw = String(rawStatus || '').trim().toLowerCase()
+  if (raw === 'ignored') return '已忽略'
+  if (raw === 'resolved') return '已解决'
   if (st === 'success') return '已整理'
   if (st === 'needs_confirm') return '待确认'
   if (st === 'failed') return '失败'
@@ -505,7 +531,7 @@ function handleGlobalKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape') {
     openMenuId.value = null
     if (selectedIds.value.length > 0 && !organizeDrawerOpen.value && !deleteDialogOpen.value) {
-      selectedIds.value = []
+      replaceSelection()
     }
   }
 }
@@ -556,12 +582,12 @@ onBeforeUnmount(() => {
   <div class="min-h-full">
     <PageHeader
       title="整理记录"
-      subtitle="全站统一整理总账（自动汇总云盘监控整理、本地整理与追剧转存明细），支持按作品聚合、一键手动重整、AI 诊断与三档防复活清理"
+      subtitle="跳过、失败、待确认或无法确认由本次整理写入的记录，只能单独清理记录，不会删除本地正片。"
       :icon="ClipboardList"
     >
       <template #actions>
         <div class="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" :disabled="loading" @click="loadRecords">
+          <Button variant="outline" size="sm" :disabled="loading" @click="loadRecords(true)">
             <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
             刷新
           </Button>
@@ -709,11 +735,11 @@ onBeforeUnmount(() => {
                   ? 'border-violet-500 bg-violet-500/15 text-violet-700 dark:text-violet-300 font-semibold shadow-2xs'
                   : 'border-[hsl(var(--border))] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))] hover:border-violet-500/40 hover:text-violet-600 dark:hover:text-violet-300'
               "
-              title="筛选经过 AI 兜底（AI 救回或 AI 未命中）的整理记录"
+              title="查看曾尝试用 AI 识别的整理记录"
               @click="setFilterAndReload('identify_source', filters.identify_source === 'ai' ? 'all' : 'ai')"
             >
               <Sparkles class="h-3 w-3" />
-              <span>仅看 AI 兜底</span>
+              <span>仅看 AI 参与识别</span>
               <span
                 v-if="(counts.ai_fallback || 0) > 0"
                 class="rounded-full bg-violet-500/20 px-1.5 py-0.2 text-[10px] font-semibold text-violet-700 dark:text-violet-200"
@@ -747,7 +773,7 @@ onBeforeUnmount(() => {
         </p>
         <div class="pt-1 flex flex-wrap items-center justify-center gap-2">
           <Button size="sm" @click="router.push('/organize/files')">前往文件管理整理</Button>
-          <Button size="sm" variant="outline" @click="router.push('/organize/directories')">配置监控与整理目录</Button>
+          <Button size="sm" variant="outline" @click="router.push('/organize/directories')">配置监控整理</Button>
         </div>
       </div>
 
@@ -843,7 +869,7 @@ onBeforeUnmount(() => {
                 @click="openDeleteForIds(w.record_ids, w.title)"
               >
                 <Trash2 class="mr-1 h-3 w-3" />
-                彻底清理
+                查看删除范围
               </Button>
             </div>
           </div>
@@ -903,7 +929,7 @@ onBeforeUnmount(() => {
         <!-- 独立记录卡片列表（v2.39.13 拍板预设 A：紧凑双行条带卡片 · 约 74px/条 · 一屏 8~9 条） -->
         <div class="space-y-2">
           <article
-            v-for="(rec, idx) in items"
+            v-for="rec in items"
             :key="rec.record_id"
             class="group relative rounded-xl border bg-[hsl(var(--card))] px-3.5 py-2.5 pl-4.5 shadow-2xs transition-all duration-150"
             :class="
@@ -922,7 +948,7 @@ onBeforeUnmount(() => {
                   type="checkbox"
                   class="h-3.5 w-3.5 shrink-0 rounded accent-[hsl(var(--primary))] cursor-pointer"
                   :checked="selectedSet.has(rec.record_id)"
-                  @click="toggleSelectItem(rec.record_id, idx, $event)"
+                  @click="toggleSelectItem(rec.record_id, $event)"
                 />
 
                 <div
@@ -980,10 +1006,10 @@ onBeforeUnmount(() => {
                 <span
                   class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
                   :class="[statusPillClass(rec.status), rec.reason ? 'cursor-help' : '']"
-                  :title="rec.reason || statusText(rec.status)"
+                  :title="rec.reason || statusText(rec.status, rec.raw_status)"
                 >
                   <span class="h-1.5 w-1.5 rounded-full" :class="statusDotClass(rec.status)" />
-                  {{ statusText(rec.status) }}
+                  {{ statusText(rec.status, rec.raw_status) }}
                 </span>
 
                 <span class="hidden items-center gap-1 text-[11px] tabular-nums text-[hsl(var(--muted-foreground))] lg:inline-flex">
@@ -1021,13 +1047,26 @@ onBeforeUnmount(() => {
                     <span>重整</span>
                   </button>
                   <button
+                    v-if="canWrite && (rec.status === 'failed' || rec.status === 'needs_confirm')"
+                    type="button"
+                    data-testid="record-ignore-btn"
+                    class="inline-flex h-7 items-center gap-1 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 text-[11px] font-medium text-[hsl(var(--muted-foreground))] transition hover:border-[hsl(var(--foreground)/0.3)] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] cursor-pointer disabled:opacity-50"
+                    title="仅消除此条异常红点提示，不会改动任何网盘文件或 STRM"
+                    :disabled="ignoringId === rec.record_id"
+                    @click="handleIgnoreRecords([rec.record_id], rec.record_id)"
+                  >
+                    <Loader2 v-if="ignoringId === rec.record_id" class="h-3 w-3 animate-spin" />
+                    <EyeOff v-else class="h-3 w-3" />
+                    <span>标记已忽略</span>
+                  </button>
+                  <button
                     v-if="canWrite"
                     type="button"
                     class="inline-flex h-7 items-center gap-1 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 text-[11px] font-medium text-rose-500 transition hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-600 cursor-pointer"
                     @click="openDeleteForIds([rec.record_id], rec.title)"
                   >
                     <Trash2 class="h-3 w-3" />
-                    <span>删除</span>
+                    <span>{{ rec.status === 'success' ? '查看删除范围' : '只删记录' }}</span>
                   </button>
                 </div>
 
@@ -1062,9 +1101,19 @@ onBeforeUnmount(() => {
                       <Wand2 class="h-3.5 w-3.5" />
                       重新整理
                     </button>
+                    <button
+                      v-if="canWrite && (rec.status === 'failed' || rec.status === 'needs_confirm')"
+                      type="button"
+                      data-testid="record-mobile-ignore-btn"
+                      class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))]"
+                      @click="handleIgnoreRecords([rec.record_id], rec.record_id)"
+                    >
+                      <EyeOff class="h-3.5 w-3.5" />
+                      标记已忽略
+                    </button>
                     <button v-if="canWrite" type="button" class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-rose-500 hover:bg-rose-500/10" @click="openDeleteForIds([rec.record_id], rec.title)">
                       <Trash2 class="h-3.5 w-3.5" />
-                      删除 / 防复活
+                      {{ rec.status === 'success' ? '查看删除范围' : '只删记录' }}
                     </button>
                   </div>
                 </div>
@@ -1094,7 +1143,7 @@ onBeforeUnmount(() => {
                       : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
                   "
                 >
-                  新
+                  {{ rec.status === 'success' ? '整理后' : '计划位置' }}
                 </span>
                 <span
                   class="truncate font-medium text-[hsl(var(--foreground)/0.92)]"
@@ -1157,7 +1206,7 @@ onBeforeUnmount(() => {
     <!-- 底部悬浮批量操作栏 -->
     <div
       v-if="canWrite && selectedIds.length > 0"
-      class="fixed bottom-20 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-[hsl(var(--primary)/0.45)] bg-[hsl(var(--card)/0.95)] px-4 py-2 shadow-xl backdrop-blur-md md:bottom-6"
+      class="fixed bottom-[calc(84px+env(safe-area-inset-bottom,0px))] left-1/2 z-40 flex max-w-[calc(100vw-1.5rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-2.5 rounded-2xl border border-[hsl(var(--primary)/0.45)] bg-[hsl(var(--card)/0.95)] px-4 py-2 shadow-xl backdrop-blur-md md:bottom-6 md:rounded-full"
     >
       <span class="text-xs font-semibold text-[hsl(var(--foreground))]">已选 {{ selectedIds.length }} 项</span>
       <Button
@@ -1172,34 +1221,46 @@ onBeforeUnmount(() => {
         {{ hasMixedBatchSelection ? '跨源不可批量重整' : '批量重整' }}
       </Button>
       <Button
+        v-if="selectedAbnormalIds.length > 0"
+        size="sm"
+        variant="outline"
+        class="h-7 rounded-full text-xs"
+        :disabled="batchIgnoring"
+        title="仅消除选中失败或待确认记录的红点提示，不改动任何文件"
+        @click="handleIgnoreRecords(selectedAbnormalIds)"
+      >
+        <Loader2 v-if="batchIgnoring" class="mr-1 h-3.5 w-3.5 animate-spin" />
+        <EyeOff v-else class="mr-1 h-3.5 w-3.5" />
+        标记已忽略 ({{ selectedAbnormalIds.length }})
+      </Button>
+      <Button
         size="sm"
         variant="destructive"
         class="h-7 rounded-full text-xs"
         @click="openDeleteForIds(selectedIds, `${selectedIds.length} 条记录`)"
       >
         <Trash2 class="mr-1 h-3.5 w-3.5" />
-        批量三档删除
+        查看批量删除范围
       </Button>
       <button
         type="button"
         class="rounded-full p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
         title="清空选择 (Esc)"
-        @click="selectedIds = []"
+        @click="replaceSelection()"
       >
         <X class="h-3.5 w-3.5" />
       </button>
     </div>
 
-    <!-- 全站复用：手动整理抽屉 + 三档防复活删除弹窗 + 监控运行校对抽屉 -->
-    <ManualOrganizeDrawer v-model:open="organizeDrawerOpen" :context="organizeContext" @applied="loadRecords" />
-    <ThoroughDeleteDialog v-model:open="deleteDialogOpen" :target="deleteTarget" @deleted="loadRecords" />
+    <ManualOrganizeDrawer v-model:open="organizeDrawerOpen" :context="organizeContext" @applied="loadRecords()" />
+    <ThoroughDeleteDialog v-model:open="deleteDialogOpen" :target="deleteTarget" @deleted="loadRecords()" />
     <OrganizeRunDrawer
       :open="confirmRunDrawer.open"
       :task-id="confirmRunDrawer.taskId"
       :task-name="confirmRunDrawer.taskName"
       :selected-run-id="confirmRunDrawer.selectedRunId"
       @close="closeConfirmDrawer"
-      @changed="loadRecords"
+      @changed="loadRecords()"
     />
   </div>
 </template>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, toRaw, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -11,9 +11,11 @@ import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import { useResourceSearchSourcesQuery } from '@/hooks/queries/settings'
 import { usePatchResourceSearchSourceMutation } from '@/hooks/mutations/settings'
-import { checkinJuyingSource, checkinRe0Source, testTgUserSearch, type TgUserSearchTestResult } from '@/api/resourceSearch'
+import { useSearchRequest } from '@/lib/searchRequest'
+import { enableBuiltinSources, checkinJuyingSource, checkinRe0Source, testTgUserSearch, type patchResourceSearchSource, type TgUserSearchTestResult } from '@/api/resourceSearch'
 import { fetchResourceSearchHealth, type ResourceSearchHealthItem } from '@/api/opsCenter'
-import type { ResourceSearchSourceKey } from '@/types/resourceSearch'
+import { registerSettingsDirtyChecker } from '@/composables/useSettingsDirtyGuard'
+import Re0CredentialFields from './Re0CredentialFields.vue'
 
 const router = useRouter()
 const auth = useAuthStore()
@@ -32,6 +34,34 @@ const tgTestKeyword = ref('')
 const tgTesting = ref(false)
 const tgTestResult = ref<TgUserSearchTestResult | null>(null)
 
+const healthRequest = useSearchRequest(() => { probingHealth.value = false })
+const testRequest = useSearchRequest(() => { tgTesting.value = false })
+const refreshRequest = useSearchRequest(() => { refreshing.value = false })
+const enabling = ref(false)
+const enableRequest = useSearchRequest(() => { enabling.value = false })
+const telegram = computed(() => rsData.value?.sources.find(s => s.key === 'tg_web'))
+const channelNames = computed(() => telegram.value?.default_channels ?? [])
+const enabledCount = computed(() => rsData.value?.sources.filter(s => s.enabled).length ?? 0)
+const builtins = ['tg_web', 'mikan'] as const
+
+async function enableSources(includeTelegram: boolean) {
+  const req = enableRequest.start()
+  enabling.value = true
+  try {
+    await enableBuiltinSources(req.signal, includeTelegram)
+    if (!req.current()) return
+    await refetch()
+    if (req.current()) void loadSourceHealth(true)
+  } catch (err) {
+    if (!req.ignore(err)) {
+      toast.error('未能启用全部搜索源，请检查设置')
+      void refetch()
+    }
+  } finally {
+    if (req.current()) enabling.value = false
+  }
+}
+
 function healthFor(key: string): ResourceSearchHealthItem | null {
   return sourceHealthMap.value[key] || null
 }
@@ -49,10 +79,11 @@ function cooldownLabel(key: string): string {
 }
 
 async function loadSourceHealth(force = false) {
-  if (probingHealth.value) return
+  const req = healthRequest.start()
   probingHealth.value = true
   try {
-    const res = await fetchResourceSearchHealth(force)
+    const res = await fetchResourceSearchHealth(force, req.signal)
+    if (!req.current()) return
     const nextMap: Record<string, ResourceSearchHealthItem> = {}
     for (const item of res?.items || []) {
       if (item?.key) nextMap[item.key] = item
@@ -62,11 +93,11 @@ async function loadSourceHealth(force = false) {
       toast.success(`已完成搜索源探活（可用 ${res.healthy_count}/${res.enabled_count}）`)
     }
   } catch (err: any) {
-    if (force) {
+    if (force && !req.ignore(err)) {
       toast.error(err?.response?.data?.message || '搜索源探活失败')
     }
   } finally {
-    probingHealth.value = false
+    if (req.current()) probingHealth.value = false
   }
 }
 
@@ -76,7 +107,8 @@ onMounted(() => {
 
 async function handleTestTgUserSearch() {
   const kw = tgTestKeyword.value.trim()
-  if (!kw || tgTesting.value) return
+  if (!kw) return
+  const req = testRequest.start()
   tgTesting.value = true
   tgTestResult.value = null
   try {
@@ -84,7 +116,8 @@ async function handleTestTgUserSearch() {
       keyword: kw,
       limit: 15,
       scope: form.tg_user.server === 'all' ? 'all' : 'monitored',
-    })
+    }, req.signal)
+    if (!req.current()) return
     tgTestResult.value = res
     if (res.ok) {
       toast.success(`TG 测试检索完成：命中 ${res.count} 条（${res.latency_ms}ms）`)
@@ -92,9 +125,9 @@ async function handleTestTgUserSearch() {
       toast.error(res.error || 'TG 频道检索测试失败')
     }
   } catch (err: any) {
-    toast.error(err?.response?.data?.message || 'TG 频道检索测试失败')
+    if (!req.ignore(err)) toast.error(err?.response?.data?.message || 'TG 频道检索测试失败')
   } finally {
-    tgTesting.value = false
+    if (req.current()) tgTesting.value = false
   }
 }
 
@@ -108,10 +141,14 @@ const DRIVE_SCOPE_OPTIONS: Array<{ key: string; label: string }> = [
   { key: '123pan', label: '123 云盘' },
   { key: 'cloud139', label: '移动云盘' },
   { key: 'baidu', label: '百度' },
+  { key: 'xunlei', label: '迅雷' },
+  { key: 'guangya', label: '光鸭' },
 ]
 
-const form = reactive({
-  net: { enabled: false, drive_scopes: [] as string[], default_drive_scopes: [] as string[], drive_scopes_source: 'default' as string },
+const defaults = {
+  tg_web: { enabled: false, server: '', drive_scopes: [] as string[], default_drive_scopes: [] as string[], drive_scopes_source: 'default' },
+  mikan: { enabled: false, server: '', drive_scopes: ['115', 'magnet'], default_drive_scopes: ['115', 'magnet'], drive_scopes_source: 'default' },
+  net: { enabled: false, server: '', drive_scopes: [] as string[], default_drive_scopes: [] as string[], drive_scopes_source: 'default' as string },
   cloudsaver: {
     enabled: false,
     server: '',
@@ -164,9 +201,19 @@ const form = reactive({
     last_checkin_at: '' as string | null,
     last_checkin_result: '' as string | null,
   },
-})
+}
 
-function toggleDriveScope(sourceKey: 'net' | 'cloudsaver' | 'pansou' | 'juying' | 're0' | 'tg_user', driveKey: string) {
+type SourceKey = keyof typeof defaults
+const sourceKeys = Object.keys(defaults) as SourceKey[]
+const form = reactive(structuredClone(defaults))
+const loaded = reactive(structuredClone(defaults))
+
+registerSettingsDirtyChecker(
+  () => sourceKeys.some(key => JSON.stringify(form[key]) !== JSON.stringify(loaded[key])),
+  () => Object.assign(form, structuredClone(toRaw(loaded))),
+)
+
+function toggleDriveScope(sourceKey: keyof typeof form, driveKey: string) {
   const list = form[sourceKey].drive_scopes
   const idx = list.indexOf(driveKey)
   if (idx >= 0) list.splice(idx, 1)
@@ -174,12 +221,12 @@ function toggleDriveScope(sourceKey: 'net' | 'cloudsaver' | 'pansou' | 'juying' 
   form[sourceKey].drive_scopes_source = 'explicit'
 }
 
-function clearDriveScopes(sourceKey: 'net' | 'cloudsaver' | 'pansou' | 'juying' | 're0' | 'tg_user') {
+function clearDriveScopes(sourceKey: keyof typeof form) {
   form[sourceKey].drive_scopes = []
   form[sourceKey].drive_scopes_source = 'explicit'
 }
 
-function resetDriveScopesToDefault(sourceKey: 'net' | 'cloudsaver' | 'pansou' | 'juying' | 're0' | 'tg_user') {
+function resetDriveScopesToDefault(sourceKey: keyof typeof form) {
   form[sourceKey].drive_scopes = [...form[sourceKey].default_drive_scopes]
   form[sourceKey].drive_scopes_source = 'default'
   mutation.mutate(
@@ -191,84 +238,76 @@ function resetDriveScopesToDefault(sourceKey: 'net' | 'cloudsaver' | 'pansou' | 
   )
 }
 
-function syncFormFromSources(d: typeof rsData.value) {
+function syncFormFromSources(d: typeof rsData.value, saved?: { key: SourceKey; submitted: Record<string, unknown> }) {
   if (!d?.sources) return
-  const net = d.sources.find((s) => s.key === 'net')
-  if (net) {
-    form.net.enabled = net.enabled
-    form.net.drive_scopes = Array.isArray(net.drive_scopes) ? [...net.drive_scopes] : []
-    form.net.default_drive_scopes = Array.isArray(net.default_drive_scopes) ? [...net.default_drive_scopes] : []
-    form.net.drive_scopes_source = net.drive_scopes_source || 'default'
-  }
-  const cs = d.sources.find((s) => s.key === 'cloudsaver')
-  if (cs) {
-    form.cloudsaver.enabled = cs.enabled
-    form.cloudsaver.server = cs.server || ''
-    form.cloudsaver.username = cs.username || ''
-    form.cloudsaver.configured = Boolean(cs.configured)
-    form.cloudsaver.tokenConfigured = Boolean(cs.token_configured)
-    form.cloudsaver.passwordConfigured = Boolean(cs.password_configured)
-    form.cloudsaver.drive_scopes = Array.isArray(cs.drive_scopes) ? [...cs.drive_scopes] : []
-    form.cloudsaver.default_drive_scopes = Array.isArray(cs.default_drive_scopes) ? [...cs.default_drive_scopes] : []
-    form.cloudsaver.drive_scopes_source = cs.drive_scopes_source || 'default'
-  }
-  const ps = d.sources.find((s) => s.key === 'pansou')
-  if (ps) {
-    form.pansou.enabled = ps.enabled
-    form.pansou.server = ps.server || ''
-    form.pansou.drive_scopes = Array.isArray(ps.drive_scopes) ? [...ps.drive_scopes] : []
-    form.pansou.default_drive_scopes = Array.isArray(ps.default_drive_scopes) ? [...ps.default_drive_scopes] : []
-    form.pansou.drive_scopes_source = ps.drive_scopes_source || 'default'
-  }
-  const jy = d.sources.find((s) => s.key === 'juying')
-  if (jy) {
-    form.juying.enabled = jy.enabled
-    form.juying.checkin_enabled = jy.enabled ? (jy.checkin_enabled ?? true) : false
-    form.juying.drive_scopes = Array.isArray(jy.drive_scopes) ? [...jy.drive_scopes] : ['115', 'magnet']
-    form.juying.default_drive_scopes = Array.isArray(jy.default_drive_scopes) ? [...jy.default_drive_scopes] : ['115', 'magnet']
-    form.juying.drive_scopes_source = jy.drive_scopes_source || 'default'
-    form.juying.server = jy.server || 'https://www.jying.top'
-    form.juying.username = jy.username || ''
-    form.juying.configured = Boolean(jy.configured)
-    form.juying.tokenConfigured = Boolean(jy.token_configured)
-    form.juying.last_checkin_at = jy.last_checkin_at || null
-    form.juying.last_checkin_result = jy.last_checkin_result || null
-  }
-  const r0 = d.sources.find((s) => s.key === 're0')
-  if (r0) {
-    form.re0.enabled = r0.enabled
-    form.re0.checkin_enabled = r0.enabled ? (r0.checkin_enabled ?? true) : false
-    form.re0.checkin_is_gambler = Boolean(r0.checkin_is_gambler)
-    form.re0.drive_scopes = Array.isArray(r0.drive_scopes) ? [...r0.drive_scopes] : ['115', 'magnet']
-    form.re0.default_drive_scopes = Array.isArray(r0.default_drive_scopes) ? [...r0.default_drive_scopes] : ['115', 'magnet']
-    form.re0.drive_scopes_source = r0.drive_scopes_source || 'default'
-    form.re0.server = r0.server || 'https://re0.me'
-    form.re0.username = r0.username || ''
-    form.re0.configured = Boolean(r0.configured)
-    form.re0.tokenConfigured = Boolean(r0.token_configured)
-    form.re0.last_checkin_at = r0.last_checkin_at || null
-    form.re0.last_checkin_result = r0.last_checkin_result || null
-  }
-  const tg = d.sources.find((s) => s.key === 'tg_user')
-  if (tg) {
-    form.tg_user.enabled = tg.enabled
-    form.tg_user.server = tg.server === 'all' ? 'all' : 'monitored'
-    form.tg_user.configured = Boolean(tg.configured)
-    form.tg_user.monitoredChatsCount = Number(tg.tg_monitored_chats_count || 0)
-    form.tg_user.monitorConnected = Boolean(tg.tg_monitor_connected)
-    form.tg_user.drive_scopes = Array.isArray(tg.drive_scopes) ? [...tg.drive_scopes] : []
-    form.tg_user.default_drive_scopes = Array.isArray(tg.default_drive_scopes) ? [...tg.default_drive_scopes] : []
-    form.tg_user.drive_scopes_source = tg.drive_scopes_source || 'default'
+  for (const key of sourceKeys) {
+    const row = d.sources.find(s => s.key === key)
+    if (!row) continue
+    const checkin = key === 'juying' || key === 're0'
+    const fallbackScopes = checkin ? ['115', 'magnet'] : []
+    const next = {
+      ...defaults[key],
+      enabled: row.enabled,
+      server: row.server || (checkin ? defaults[key].server : ''),
+      drive_scopes: Array.isArray(row.drive_scopes) ? [...row.drive_scopes] : [...fallbackScopes],
+      default_drive_scopes: Array.isArray(row.default_drive_scopes) ? [...row.default_drive_scopes] : fallbackScopes,
+      drive_scopes_source: row.drive_scopes_source || 'default',
+    }
+    if (checkin || key === 'cloudsaver') {
+      Object.assign(next, {
+        username: row.username || '',
+        configured: Boolean(row.configured),
+        tokenConfigured: Boolean(row.token_configured),
+      })
+    }
+    if (checkin) {
+      Object.assign(next, {
+        checkin_enabled: row.enabled && (row.checkin_enabled ?? true),
+        last_checkin_at: row.last_checkin_at || null,
+        last_checkin_result: row.last_checkin_result || null,
+      })
+    }
+    if (key === 're0') Object.assign(next, { checkin_is_gambler: Boolean(row.checkin_is_gambler) })
+    if (key === 'cloudsaver') Object.assign(next, { passwordConfigured: Boolean(row.password_configured) })
+    if (key === 'tg_user') {
+      Object.assign(next, {
+        server: row.server === 'all' ? 'all' : 'monitored',
+        configured: Boolean(row.configured),
+        monitoredChatsCount: Number(row.tg_monitored_chats_count || 0),
+        monitorConnected: Boolean(row.tg_monitor_connected),
+      })
+    }
+
+    // Compare against the submitted values on save so edits made in flight survive too.
+    const draft: Record<string, unknown> = form[key]
+    const base: Record<string, unknown> = saved?.key === key ? saved.submitted : loaded[key]
+    // Keep credentials with the site the user entered them for, even if the server changed remotely.
+    const editingCredentials = ['username', 'tokenInput', 'passwordInput'].some(field => draft[field] !== base[field])
+    for (const [field, value] of Object.entries(next)) {
+      if (field === 'server' && editingCredentials) continue
+      if (JSON.stringify(draft[field]) === JSON.stringify(base[field])) {
+        draft[field] = Array.isArray(value) ? [...value] : value
+      }
+    }
+    Object.assign(loaded[key], next)
   }
 }
+
+watch([tgTestKeyword, () => form.tg_user.server], () => {
+  testRequest.cancel()
+  tgTestResult.value = null
+}, { flush: 'sync' })
 
 watch(rsData, (d) => syncFormFromSources(d), { immediate: true })
 
 async function handleRefresh() {
-  if (refreshing.value) return
+  const req = refreshRequest.start()
+  healthRequest.cancel()
+  testRequest.cancel()
   refreshing.value = true
   try {
     const res = await refetch()
+    if (!req.current() || (res.error && req.ignore(res.error))) return
     if (res.error) {
       toast.error((res.error as any)?.response?.data?.message || (res.error as any)?.message || '刷新资源搜索配置失败')
       return
@@ -276,8 +315,10 @@ async function handleRefresh() {
     syncFormFromSources(res.data || rsData.value)
     void loadSourceHealth(false)
     toast.success('已刷新资源搜索配置')
+  } catch (err) {
+    if (!req.ignore(err)) toast.error('刷新资源搜索配置失败')
   } finally {
-    refreshing.value = false
+    if (req.current()) refreshing.value = false
   }
 }
 
@@ -289,52 +330,39 @@ watch(() => form.re0.enabled, (on) => {
   if (!on) form.re0.checkin_enabled = false
 })
 
-function saveSource(key: ResourceSearchSourceKey) {
-  let payload: any = {}
-  if (key === 'net') payload = { enabled: form.net.enabled, drive_scopes: [...form.net.drive_scopes] }
-  else if (key === 'pansou') {
-    payload = { enabled: form.pansou.enabled, server: form.pansou.server.trim(), drive_scopes: [...form.pansou.drive_scopes] }
-  } else if (key === 'tg_user') {
-    payload = { enabled: form.tg_user.enabled, server: form.tg_user.server === 'all' ? 'all' : 'monitored', drive_scopes: [...form.tg_user.drive_scopes] }
-  } else if (key === 'juying') {
-    const tk = form.juying.tokenInput.trim()
-    const autoEnable = Boolean(tk && !form.juying.tokenConfigured)
-    payload = {
-      enabled: autoEnable ? true : form.juying.enabled,
-      checkin_enabled: form.juying.checkin_enabled,
-      drive_scopes: [...form.juying.drive_scopes],
-      server: form.juying.server.trim() || 'https://www.jying.top',
-      username: form.juying.username.trim(),
+function saveSource(key: SourceKey) {
+  const row = form[key]
+  const payload: Parameters<typeof patchResourceSearchSource>[1] = {
+    enabled: row.enabled,
+    server: row.server.trim(),
+  }
+  // An explicit empty list means unrestricted. Omit inherited scopes on unrelated saves.
+  if (row.drive_scopes_source === 'explicit') payload.drive_scopes = [...row.drive_scopes]
+  else if (loaded[key].drive_scopes_source === 'explicit') payload.reset_drive_scopes = true
+
+  if (key === 'tg_user') {
+    payload.server = row.server === 'all' ? 'all' : 'monitored'
+  } else if (key === 'juying' || key === 're0') {
+    const source = form[key]
+    const token = source.tokenInput.trim()
+    payload.server ||= defaults[key].server
+    payload.username = source.username.trim()
+    payload.checkin_enabled = source.checkin_enabled
+    if (key === 're0') payload.checkin_is_gambler = form.re0.checkin_is_gambler
+    if (token) {
+      payload.token = token
+      if (!source.tokenConfigured) payload.enabled = true
     }
-    if (tk) payload.token = tk
-  } else if (key === 're0') {
-    const tk = form.re0.tokenInput.trim()
-    const autoEnable = Boolean(tk && !form.re0.tokenConfigured)
-    payload = {
-      enabled: autoEnable ? true : form.re0.enabled,
-      checkin_enabled: form.re0.checkin_enabled,
-      checkin_is_gambler: form.re0.checkin_is_gambler,
-      drive_scopes: [...form.re0.drive_scopes],
-      server: form.re0.server.trim() || 'https://re0.me',
-      username: form.re0.username.trim(),
-    }
-    if (tk) payload.token = tk
-  } else {
-    payload = {
-      enabled: form.cloudsaver.enabled,
-      server: form.cloudsaver.server.trim(),
-      username: form.cloudsaver.username.trim(),
-      drive_scopes: [...form.cloudsaver.drive_scopes],
-    }
+  } else if (key === 'cloudsaver') {
+    payload.username = form.cloudsaver.username.trim()
     const pw = form.cloudsaver.passwordInput.trim()
     if (pw) payload.password = pw
   }
+  const submitted = structuredClone(toRaw(form[key]))
   mutation.mutate({ key, payload }, {
     onSuccess: (data) => {
-      if (data) syncFormFromSources(data)
-      form.cloudsaver.passwordInput = ''
-      form.juying.tokenInput = ''
-      form.re0.tokenInput = ''
+      syncFormFromSources(data, { key, submitted })
+      void loadSourceHealth()
       toast.success(
         key === 'net' && form.net.enabled
           ? '已启用网络搜索 (net)：注意该公共源通常有 3–5 秒延迟且结果偏杂，建议仅作临时应急'
@@ -417,6 +445,60 @@ async function handleRe0Checkin() {
     </div>
 
     <div v-else class="grid grid-cols-1 items-start gap-5 xl:grid-cols-2">
+      <div class="modal-inset flex flex-wrap items-center gap-3 rounded-2xl p-4 text-xs xl:col-span-2">
+        <span class="flex-1 min-w-[min(12.5rem,100%)]">已启用 {{ enabledCount }} 个搜索源。直连推荐蜜柑和内置聚合，有代理时可用蜜柑和 Telegram 公开频道。</span>
+        <Button size="sm" :disabled="!canWrite || enabling" @click="enableSources(telegram?.proxy_mode !== 'direct')">一键启用内置免配源</Button>
+        <Button size="sm" variant="outline" :disabled="!canWrite || enabling" @click="enableSources(telegram?.proxy_mode === 'direct')">
+          {{ telegram?.proxy_mode === 'direct' ? '我有透明代理，启用代理组合' : '启用直连组合' }}
+        </Button>
+      </div>
+      <SettingCard v-for="key in builtins" :key="key" :icon="Search"
+        :title="key === 'tg_web' ? 'Telegram 公开频道直搜' : '蜜柑计划动漫源'"
+        :description="key === 'tg_web' ? '无需登录，按已启用网盘优先搜索相关频道。' : '搜索动漫磁力链接，默认用于 115 网盘离线下载。'">
+        <template #actions><ToggleSwitch v-model="form[key].enabled" /></template>
+        <div class="space-y-3 text-xs leading-relaxed">
+          <template v-if="key === 'tg_web'">
+            <div class="rounded-xl p-3" :class="telegram?.proxy_mode === 'direct' ? 'bg-amber-500/10 text-amber-700 dark:text-amber-300' : 'bg-emerald-500/10'">
+              {{ telegram?.proxy_summary }} · 已保存 {{ telegram?.effective_channels_count ?? 0 }} 个生效频道
+              <p v-if="telegram?.proxy_mode === 'direct'">国内直连通常无法访问 Telegram。路由器已开启代理时可忽略。
+                <button type="button" class="underline" @click="router.push('/settings?section=system&sub=network')">去配置出站代理 →</button>
+              </p>
+            </div>
+            <label class="block">自定义频道（最多 30 个）
+              <textarea v-model="form.tg_web.server" maxlength="4096" rows="3" class="mt-1 w-full rounded-xl border bg-transparent p-2"
+                placeholder="每行一个频道名、@频道名、t.me 链接，或直接粘贴 CloudSaver 频道清单（JSON）" />
+            </label>
+            <div v-if="!form.tg_web.server.trim()" class="space-y-2 rounded-xl bg-muted/40 p-3">
+              <p>留空使用以下 {{ channelNames.length }} 个内置频道</p>
+              <ul class="grid gap-1 sm:grid-cols-2">
+                <li v-for="name in channelNames" :key="name" class="break-all">
+                  {{ telegram?.default_channel_labels?.[name] || '社区频道' }} <span class="text-muted-foreground">@{{ name }}</span>
+                </li>
+              </ul>
+              <button type="button" class="underline" :disabled="channelNames.length > 30" @click="form.tg_web.server = channelNames.join('\n')">载入内置清单以便增删</button>
+            </div>
+            <button v-else type="button" class="underline" @click="form.tg_web.server = ''">恢复内置默认</button>
+          </template>
+          <template v-else>
+            <label class="block">自定义镜像地址<Input v-model="form.mikan.server" placeholder="留空自动选择镜像" /></label>
+            <p v-if="!form.mikan.server.trim()" class="rounded-xl bg-muted/40 p-3">默认优先使用 https://mikanime.tv，连接失败时切换至备用镜像 https://mikanani.me，并优先使用最近连接成功的镜像。</p>
+            <button v-else type="button" class="underline" @click="form.mikan.server = ''">恢复默认镜像</button>
+          </template>
+          <p>适用网盘（不选表示不限）</p>
+          <div class="flex flex-wrap gap-1.5">
+            <button v-for="opt in DRIVE_SCOPE_OPTIONS" :key="opt.key" type="button"
+              class="rounded-full border px-2.5 py-1" :aria-pressed="form[key].drive_scopes.includes(opt.key)"
+              :class="{ 'border-primary bg-primary/10 text-primary': form[key].drive_scopes.includes(opt.key) }"
+              @click="toggleDriveScope(key, opt.key)">{{ opt.label }}</button>
+            <button type="button" class="underline" @click="form[key].drive_scopes = [...form[key].default_drive_scopes]; form[key].drive_scopes_source = 'default'">恢复默认范围</button>
+          </div>
+          <p v-if="form[key].enabled && healthFor(key)?.enabled">{{ healthFor(key)?.message }}</p>
+        </div>
+        <template #footer>
+          <Button size="sm" :disabled="!canWrite || mutation.isPending.value" @click="saveSource(key)">保存</Button>
+        </template>
+      </SettingCard>
+
       <!-- Net -->
       <SettingCard title="网络搜索 (net)" description="公共聚合接口（第三方站点可能波动，推荐优先使用 PanSou / CloudSaver / TG / HDHive）" :icon="Search">
         <template #actions>
@@ -431,6 +513,10 @@ async function handleRe0Checkin() {
             <ToggleSwitch v-model="form.net.enabled" />
           </div>
         </template>
+        <label class="block text-xs">聚合地址（最多 5 个，支持 PanSou）
+          <textarea v-model="form.net.server" maxlength="4096" rows="3" class="mt-1 w-full rounded-xl border bg-transparent p-2" placeholder="每行一个地址，按顺序尝试" />
+        </label>
+        <p v-if="!form.net.server.trim()" class="rounded-xl bg-muted/40 p-3 text-xs">留空使用内置公共聚合站，未找到结果或连接失败时会依次尝试容器配置的备用地址。</p>
         <div
           v-if="form.net.enabled"
           data-testid="net-source-latency-warning"
@@ -683,7 +769,7 @@ async function handleRe0Checkin() {
       <!-- RE0 / HDHive (re0.me) -->
       <SettingCard
         title="RE0 / 影巢 (re0.me)"
-        description="115 及多网盘影视资源站（支持浏览器 Cookie 或兼容 OpenAPI Key；因站点限制大陆 IP 与 Cloudflare，建议启用出站代理）"
+        description="支持 115 等多个网盘。若无法连接影巢，可尝试启用出站代理。"
       >
         <template #actions>
           <div class="flex items-center gap-2">
@@ -697,24 +783,12 @@ async function handleRe0Checkin() {
             <ToggleSwitch v-model="form.re0.enabled" />
           </div>
         </template>
-        <div>
-          <label class="mb-1 block text-xs text-[hsl(var(--muted-foreground))]">站点地址</label>
-          <Input v-model="form.re0.server" placeholder="https://re0.me" />
-        </div>
-        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div>
-            <label class="mb-1 block text-xs text-[hsl(var(--muted-foreground))]">浏览器 Cookie 或 OpenAPI Key（留空不修改）</label>
-            <Input
-              v-model="form.re0.tokenInput"
-              type="password"
-              :placeholder="form.re0.tokenConfigured ? '已配置凭据（留空保持不变）' : '粘贴登录后的 Cookie（含 cf_clearance）或 API Key'"
-            />
-          </div>
-          <div>
-            <label class="mb-1 block text-xs text-[hsl(var(--muted-foreground))]">Next-Action ID（Cookie 网页签到必填，OpenAPI 留空）</label>
-            <Input v-model="form.re0.username" placeholder="F12 点一次「每日签到」复制请求头 next-action" />
-          </div>
-        </div>
+        <Re0CredentialFields
+          v-model:token="form.re0.tokenInput"
+          v-model:next-action="form.re0.username"
+          v-model:base-url="form.re0.server"
+          :configured="form.re0.tokenConfigured"
+        />
         <div class="space-y-1.5 rounded-lg border border-[hsl(var(--border))] px-3 py-2">
           <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
             <div class="flex flex-wrap items-center gap-1.5">

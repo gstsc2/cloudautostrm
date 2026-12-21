@@ -8,9 +8,12 @@ import hashlib
 import json
 import logging
 import threading
+import time
+from contextlib import nullcontext
 from typing import Any, Dict, List, Optional, Type
+from urllib.parse import urlsplit
 
-from app.extensions.adapters.base_adapter import BaseCloudDriveAdapter
+from app.extensions.adapters.base_adapter import BaseCloudDriveAdapter, configure_drive_proxy
 from app.extensions.adapters.quark_adapter import QuarkAdapter
 from app.extensions.adapters.cloud115_adapter import Cloud115Adapter
 from app.extensions.adapters.baidu_adapter import BaiduAdapter
@@ -89,7 +92,6 @@ class AdapterFactory:
         r"(?:(?:[a-z0-9-]+\.)?cloud\.189\.cn|content\.21cn\.com)": "cloud189",
         r"(?:yun|caiyun|mcloud)\.139\.com": "cloud139",
         r"(?:www\.|app\.)?(?:guangyapan\.com|guangya\.cn)": "guangya",
-        r"^magnet:\?xt=urn:btih:": "magnet",
     }
 
     # 实例缓存: (drive_type, config_hash) -> adapter_instance
@@ -192,6 +194,8 @@ class AdapterFactory:
         config: dict[str, Any] | None = None,
         account_name: str = "",
         no_login: bool = False,
+        use_cache: bool = True,
+        generation: tuple[int, int] | None = None,
     ) -> Optional[BaseCloudDriveAdapter]:
         """
         创建或获取缓存的适配器实例。
@@ -202,6 +206,7 @@ class AdapterFactory:
             index: 账户索引
             config: 结构化配置
             account_name: 账户名称
+            use_cache: 临时核验传 False，禁止复用、替换或淘汰在线会话
         Returns:
             适配器实例，失败返回 None
         """
@@ -212,12 +217,16 @@ class AdapterFactory:
 
         runtime_config = adapter_class.resolve_runtime_config(config=config, cookie=cookie)
 
+        if generation is None:
+            from app.extensions.runtime.adapter_credential_store import callback_generation
+
+            generation = callback_generation(drive_type, account_name)
         # 查找缓存（线程安全）
-        cache_key = cls._make_cache_key(drive_type, runtime_config, account_name, no_login=no_login)
-        with cls._cache_lock:
-            cached = cls._instance_cache.get(cache_key)
+        cache_config = runtime_config if generation is None else {**runtime_config, "_generation": generation}
+        cache_key = cls._make_cache_key(drive_type, cache_config, account_name, no_login=no_login)
+        with cls._cache_lock if use_cache else nullcontext():
+            cached = cls._instance_cache.get(cache_key) if use_cache else None
             if cached is not None:
-                setattr(cached, "account_name", account_name or "")
                 return cached
 
             # 创建新实例并缓存
@@ -230,19 +239,21 @@ class AdapterFactory:
                     no_login=no_login,
                 )
                 # v2.46.1 / v2.54.0: 统一加固全部网盘适配器 HTTP 连接池（pool_maxsize=32）并按账号绑定独立可选代理
-                from app.core.net_safety import normalize_account_proxy_url
                 from app.extensions.runtime.drive_op import configure_session_pool
 
                 raw_proxy = str((runtime_config or {}).get("proxy_url") or "").strip()
-                norm_proxy = normalize_account_proxy_url(raw_proxy) if raw_proxy else ""
+                proxies = BaseCloudDriveAdapter.build_proxy_dict_from_url(raw_proxy)
 
                 for sess_obj in iter_adapter_sessions(adapter):
                     if hasattr(sess_obj, "mount"):
                         configure_session_pool(sess_obj, pool_connections=16, pool_maxsize=32)
-                        if norm_proxy:
-                            sess_obj.trust_env = False
-                            sess_obj.proxies = {"http": norm_proxy, "https": norm_proxy}
+                        configure_drive_proxy(sess_obj, proxies.copy() if proxies else None)
                 setattr(adapter, "account_name", account_name or "")
+                if generation is not None:
+                    adapter._ingest_generation = generation
+                    adapter.account_id, adapter.credential_epoch = generation
+                if not use_cache:
+                    return adapter
                 # v2.54.0 / v3.2.1: 同一 (drive_type, account_name, mode) 新配置覆盖旧缓存键，
                 # 既防 50 号 2h 令牌轮换泄漏 Session，又防匿名分享预览(no_login)误逐出已登录实号缓存。
                 if account_name:
@@ -303,8 +314,26 @@ class AdapterFactory:
         Returns:
             网盘类型标识，无法识别返回 None
         """
+        raw = str(url or "").strip()
+        # 离线下载的 BTIH 标识单独处理，不参与网盘域名匹配。
+        if re.match(r"^magnet:\?xt=urn:btih:[a-z0-9]+(?:[&#]|$)", raw, re.I | re.ASCII):
+            return "magnet"
+        if not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", raw):
+            raw = ("https:" if raw.startswith("//") else "https://") + raw
+        try:
+            parsed = urlsplit(raw)
+            if parsed.scheme not in ("http", "https") or "@" in parsed.netloc or "\\" in parsed.netloc:
+                return None
+            host = (parsed.hostname or "").lower().removesuffix(".")
+            if parsed.netloc.endswith(":") or parsed.port == 0:
+                return None
+            if len(host) > 253 or not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*", host):
+                return None
+        except ValueError:
+            logger.debug("分享链接的主机或端口无效")
+            return None
         for pattern, drive_type in cls.URL_PATTERNS.items():
-            if re.search(pattern, url, re.IGNORECASE):
+            if re.search(rf"(?:^|\.)(?:{pattern})\Z", host, re.I | re.ASCII):
                 return drive_type
         return None
 
@@ -345,6 +374,12 @@ class AccountManager:
 
     def __init__(self):
         self.adapters: Dict[str, BaseCloudDriveAdapter] = {}
+        self.account_meta: dict[str, dict[str, Any]] = {}
+        self.last_init_errors: dict[str, str] = {}
+        self.initialized_names: set[str] = set()
+        self._selection_lock = threading.RLock()
+        self._cold_failures: dict[str, int] = {}
+        self._retry_after: dict[str, float] = {}
         self.default_adapter: Optional[BaseCloudDriveAdapter] = None
         self.default_adapters_by_type: Dict[str, BaseCloudDriveAdapter] = {}
 
@@ -357,6 +392,11 @@ class AccountManager:
         Returns:
             是否成功加载
         """
+        from app.services.drive_account_roles import get_account_role, is_non_ingest_role
+
+        self.account_meta.clear()
+        self.last_init_errors.clear()
+        self.initialized_names.clear()
         self.adapters.clear()
         self.default_adapter = None
         self.default_adapters_by_type.clear()
@@ -387,12 +427,13 @@ class AccountManager:
                     config=config,
                     account_name=name,
                     no_login=no_login,
+                    generation=(account["id"], account["credential_epoch"]) if "credential_epoch" in account else None,
                 )
                 if adapter:
                     self.adapters[name] = adapter
-                    if not hasattr(self, "account_meta"):
-                        self.account_meta = {}
+                    role = get_account_role(account)
                     self.account_meta[name] = {
+                        "account_role": role,
                         "id": int(account.get("id", i) or i),
                         "name": name,
                         "drive_type": str(drive_type or "").strip().lower(),
@@ -401,6 +442,9 @@ class AccountManager:
                         "runtime_status": str(account.get("runtime_status") or "").strip().lower(),
                         "free_ratio": float(account.get("free_ratio")) if account.get("free_ratio") is not None else 0.5,
                     }
+                    # 仅显式按名获取可访问非入库号，不让默认任务插件拿到播放或备份账号。
+                    if is_non_ingest_role(role):
+                        continue
                     # 已按 priority 升序排列，首个进入的即为该网盘最优先账号
                     self.default_adapters_by_type.setdefault(drive_type, adapter)
                     if self.default_adapter is None:
@@ -422,9 +466,8 @@ class AccountManager:
                 adapter = AdapterFactory.create_adapter("quark", cookie.strip(), i, no_login=no_login)
                 if adapter:
                     self.adapters[name] = adapter
-                    if not hasattr(self, "account_meta"):
-                        self.account_meta = {}
                     self.account_meta[name] = {
+                        "account_role": "standalone",
                         "id": i,
                         "name": name,
                         "drive_type": "quark",
@@ -457,9 +500,16 @@ class AccountManager:
         """
         F-044: 为任务选择适配器（支持多账号负载均衡、冷却跳过与指定账号故障回落）。
         """
+        with self._selection_lock:
+            return self._select_task_adapter(task, allow_inactive, exclude)
+
+    def _select_task_adapter(self, task, allow_inactive, exclude):
         from app.services import account_selector
 
+        task.pop("_cold_login_limited", None)
         meta_map = getattr(self, "account_meta", {}) or {}
+        initialized = getattr(self, "initialized_names", set())
+        errors = getattr(self, "last_init_errors", {})
         candidates = []
         for idx, (name, adapter) in enumerate(self.adapters.items()):
             meta = meta_map.get(name) or {}
@@ -470,22 +520,48 @@ class AccountManager:
                     "name": name,
                     "drive_type": dt,
                     "priority": int(meta.get("priority", 100) or 100),
-                    "is_default": bool(meta.get("is_default", self.default_adapters_by_type.get(dt) is adapter)),
+                    "is_default": bool(meta.get("is_default", getattr(self, "default_adapters_by_type", {}).get(dt) is adapter)),
                     "runtime_status": str(meta.get("runtime_status") or "").strip().lower(),
                     "free_ratio": float(meta.get("free_ratio")) if meta.get("free_ratio") is not None else 0.5,
-                    "is_active": True if bool(getattr(adapter, "no_login", False)) else bool(getattr(adapter, "is_active", False)),
+                    "account_role": meta.get("account_role"),
+                    "is_active": (
+                        bool(getattr(adapter, "is_active", False))
+                        if task.get("_prewarm")
+                        else bool(getattr(adapter, "no_login", False) or getattr(adapter, "is_active", False))
+                    ),
+                    "pending_init": name not in initialized and name not in errors,
                     "adapter": adapter,
                 }
             )
-        selected = account_selector.select_for_task(
-            None,
-            task,
-            exclude=exclude,
-            allow_inactive=allow_inactive,
-            candidates=candidates,
-        )
-        if selected is not None:
-            return selected.get("adapter")
+        requested = str(task.get("account_name") or "").strip()
+        # 同一管理器内每盘共享预算，退避结束只放行一次探测，避免整批重新遍历。
+        while candidates:
+            selected = account_selector.select_for_task(
+                None, task, exclude=exclude, allow_inactive=allow_inactive, candidates=candidates,
+                record_fallback_log=not task.get("_prewarm"),
+            )
+            if not selected:
+                break
+            adapter = selected["adapter"]
+            if selected["is_active"] or allow_inactive:
+                if selected["is_active"]:
+                    initialized.add(selected["name"])
+                return adapter
+            drive, name = selected["drive_type"], selected["name"]
+            candidates = [c for c in candidates if c["name"] != name]
+            if name != requested and time.monotonic() < self._retry_after.get(drive, 0):
+                task["_cold_login_limited"] = True
+                candidates = [c for c in candidates if c["drive_type"] != drive or c["is_active"]
+                              or c["name"] == requested]
+                continue
+            if self._init_adapters({name: adapter}):
+                return adapter
+            failures = self._cold_failures.get(drive, 0) + 1
+            self._cold_failures[drive] = failures
+            if failures >= 4:
+                self._retry_after[drive] = time.monotonic() + 30
+            if task.get("_prewarm"):
+                break
         return None
 
     def get_all_adapters(self) -> Dict[str, BaseCloudDriveAdapter]:
@@ -517,32 +593,21 @@ class AccountManager:
         Returns:
             成功初始化的数量
         """
-        needed_names = set()
-        needed_types = set()
+        from app.services import account_selector
 
+        ready = set()
+        seen = set()
         for task in tasklist:
-            # 任务已显式指定账户名时精准只初始化该账户，避免 40 个同类型账号串行重登风暴
-            account_name = str(task.get("account_name") or "").strip()
-            if account_name:
-                needed_names.add(account_name)
+            drive = AdapterFactory.get_drive_type_by_url(task.get("shareurl")) or task.get("drive_type")
+            key = (task.get("account_name"), drive, tuple(account_selector.preferred_accounts(task)))
+            if key in seen:
                 continue
-            # 未指定账户名时再根据分享链接判断网盘类型
-            if shareurl := task.get("shareurl", ""):
-                if drive_type := AdapterFactory.get_drive_type_by_url(shareurl):
-                    needed_types.add(drive_type)
-
-        # 筛选需要初始化的适配器
-        needed_adapters = {
-            name: adapter
-            for name, adapter in self.adapters.items()
-            if name in needed_names or adapter.DRIVE_TYPE in needed_types
-        }
-
-        if not needed_adapters:
-            # 没有匹配到任何适配器，回退到全部初始化
-            return self._init_adapters(self.adapters)
-
-        return self._init_adapters(needed_adapters)
+            seen.add(key)
+            # 同一套选择逻辑同时处理点名、跨盘旧链接和优先级。无匹配时不扩大范围。
+            adapter = self.get_adapter_for_task({**task, "_prewarm": True})
+            if adapter is not None:
+                ready.add(id(adapter))
+        return len(ready)
 
     def _init_adapters(self, adapters: Dict[str, "BaseCloudDriveAdapter"]) -> int:
         """
@@ -555,20 +620,23 @@ class AccountManager:
         success_count = 0
         if not hasattr(self, "last_init_errors"):
             self.last_init_errors: Dict[str, str] = {}
+        if not hasattr(self, "initialized_names"):
+            self.initialized_names = set()
         for name, adapter in adapters.items():
+            self.initialized_names.add(name)
             if getattr(adapter, "is_active", False):
                 success_count += 1
                 self.last_init_errors.pop(name, None)
                 continue
             try:
-                ok = bool(adapter.init())
+                ok = bool(adapter.init() and adapter.is_active)
             except Exception as exc:
                 ok = False
                 adapter.last_init_error = str(exc).strip() or type(exc).__name__
             if ok:
                 success_count += 1
                 self.last_init_errors.pop(name, None)
-                logger.info("账户 '%s' (%s) 登录成功: %s", name, adapter.DRIVE_TYPE, adapter.nickname)
+                logger.info("账户 '%s' (%s) 登录成功: %s", name, adapter.DRIVE_TYPE, getattr(adapter, "nickname", ""))
             else:
                 err_msg = str(getattr(adapter, "last_init_error", None) or "登录态校验未通过").strip()
                 adapter.last_init_error = err_msg

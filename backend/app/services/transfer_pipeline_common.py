@@ -26,6 +26,21 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 
+def verify_copy_size(expected_size: int, remote_size: Any, *, before_delete: bool = False) -> None:
+    """源大小已知时拒绝空文件。删源前还必须确认目标大小完全一致。"""
+    if expected_size <= 0:
+        return
+    if remote_size is None:
+        if before_delete:
+            raise RuntimeError("无法确认目标文件大小，已保留源文件")
+        return
+    actual = int(remote_size)
+    if actual <= 0:
+        raise RuntimeError("目标文件大小为 0 字节，传输失败，已保留源文件")
+    if before_delete and actual != expected_size:
+        raise RuntimeError("目标文件大小与预期不一致，已保留源文件")
+
+
 class SyncCancelled(Exception):
     def __init__(self, message: str = "cancelled"):
         super().__init__(message)

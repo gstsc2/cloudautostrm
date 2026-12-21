@@ -8,23 +8,69 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import logging
+import os
+import posixpath
+import re
+import threading
+from weakref import WeakSet
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from sqlalchemy import select
 
-from app.models.dl302_setting import DL302Setting
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
-from app.models.media_replica import MediaReplica, normalize_replica_rel_path
-from app.services.dl302_settings import load_dl302_config
+from app.models.media_replica import MediaReplica, compute_origin_path_hash, normalize_replica_rel_path
+from app.services.dl302_settings import get_dl302_setting_readonly, load_dl302_config
+from app.services.lsdir_engine import cache_versions
 
 logger = logging.getLogger(__name__)
 
 _BLOCKED_REMOTE_DELETE_DRIVES: frozenset[str] = frozenset({"xunlei", "guangya"})
+
+# Order: one manifest path, then the reference gate. Registrations can run in
+# parallel. Deletion never waits for a writer while holding a path or a DB row.
+_REFERENCE_GATE = threading.RLock()
+_MUTATIONS = defaultdict(int)
+_PENDING_REGISTRATIONS = WeakSet()
+
+
+@contextmanager
+def cas_reference_mutation():
+    owner = threading.get_ident()
+    with _REFERENCE_GATE:
+        _MUTATIONS[owner] += 1
+    try:
+        yield
+    finally:
+        with _REFERENCE_GATE:
+            _MUTATIONS[owner] -= 1
+            if not _MUTATIONS[owner]:
+                del _MUTATIONS[owner]
+
+
+def track_replica_registration(db):
+    """A caller-owned session can commit the flushed row after upsert returns."""
+    transaction = db.get_transaction()
+    if transaction is not None:
+        with _REFERENCE_GATE:
+            _PENDING_REGISTRATIONS.add(transaction)
+
+
+def _other_registrations_pending():
+    return (any(owner != threading.get_ident() for owner in _MUTATIONS)
+            or any(tx.session.get_transaction() is tx for tx in _PENDING_REGISTRATIONS))
+
+
+def _configured_root(db):
+    cfg = load_dl302_config(get_dl302_setting_readonly(db))
+    return str(cfg.get("cas_root_dir") or "/cas").strip() or "/cas"
 
 
 def _is_remote_path_within_cas_root(remote_path: str, cas_root_dir: str) -> bool:
@@ -41,15 +87,29 @@ def _is_remote_path_within_cas_root(remote_path: str, cas_root_dir: str) -> bool
     return [s.casefold() for s in raw_parts[: len(root_parts)]] == [s.casefold() for s in root_parts]
 
 
-def _has_valid_origin_source(sources: list[dict[str, Any]]) -> bool:
-    for src in sources:
-        if not isinstance(src, dict):
-            continue
-        role = str(src.get("role") or "").strip().lower()
-        if role == "rapid_replica" or bool(src.get("rapid_uploaded")):
-            continue
+def is_legacy_casx(data: dict) -> bool:
+    if data.get("legacy_casx_source") or data.get("legacy_casx_converted") or data.get("format") == "legacy_casx_converted":
         return True
-    return False
+    return any(s.get("legacy_casx_converted") or s.get("role") == "legacy_casx_converted"
+               or "_legacy_casx" in normalize_replica_rel_path(gc_source_path(s)).lower().split("/")
+               for s in data.get("sources") or [] if isinstance(s, dict))
+
+
+def _has_valid_origin_source(sources: list[dict[str, Any]]) -> bool:
+    return any(not _is_replica_source(s) for s in sources if isinstance(s, dict))
+
+
+def evict_cas_dataplane(account_ids, rel_path=""):
+    from app.services import playback_sync
+
+    for aid in set(account_ids):
+        if aid > 0:
+            try:
+                playback_sync.evict_storage_account(account_id=aid)
+            except Exception as exc:
+                logger.warning("CAS dataplane eviction failed: %s", type(exc).__name__)
+    if rel_path:
+        playback_sync.evict_playback_path_cache(drive_key="cas", clean_path=rel_path)
 
 
 def _is_replica_source(src: dict[str, Any]) -> bool:
@@ -137,7 +197,7 @@ def evaluate_remote_replica_for_delete(
             }
         return None, None
     orig_norm = "/" + normalize_replica_rel_path(rep.origin_rel_path).strip("/")
-    rep_norm = "/" + rep_path.replace("\\", "/").strip("/")
+    rep_norm = "/" + normalize_replica_rel_path(rep_path)
     if int(rep.replica_account_id) == int(rep.origin_account_id) and rep_norm.casefold() == orig_norm.casefold():
         return None, {
             "replica_id": int(rep.id),
@@ -175,23 +235,12 @@ def evaluate_remote_replica_for_delete(
 
 
 def _public_candidate(snap: dict[str, Any]) -> dict[str, Any]:
-    return {
-        k: snap[k]
-        for k in (
-            "replica_id",
-            "origin_account_id",
-            "replica_account_id",
-            "replica_drive_type",
-            "replica_fid",
-            "replica_path",
-            "file_size",
-            "state",
-            "reason",
-        )
-    }
+    return {k: snap[k] for k in ("replica_id", "origin_account_id", "replica_account_id", "replica_drive_type",
+                                  "replica_fid", "replica_path", "file_size", "state", "reason")}
 
 
-def mark_replica_ids_deleted(db: Any | None, replica_ids: list[int], *, session_bind: Any = None) -> int:
+def mark_replica_ids_deleted(db: Any | None, replica_ids: list[int], *, session_bind: Any = None,
+                             backup_account: int | None = None, expected_fid: str | None = None) -> int:
     if not replica_ids:
         return 0
     from app.db.session import session_scope
@@ -199,9 +248,17 @@ def mark_replica_ids_deleted(db: Any | None, replica_ids: list[int], *, session_
     now_utc = datetime.now(timezone.utc)
 
     def _do(wdb: Any) -> int:
-        rows = wdb.execute(select(MediaReplica).where(MediaReplica.id.in_(replica_ids))).scalars().all()
+        stmt = select(MediaReplica).where(MediaReplica.id.in_(replica_ids), *_backup_filters())
+        if backup_account is not None:
+            stmt = stmt.where(MediaReplica.replica_account_id == backup_account).with_for_update()
+            if expected_fid is not None:
+                stmt = stmt.where(MediaReplica.replica_fid == expected_fid)
+            stmt = stmt.execution_options(populate_existing=True)
+        rows = wdb.execute(stmt).scalars().all()
         cnt = 0
         for r in rows:
+            if expected_fid is not None and r.replica_fid != expected_fid:
+                continue
             if str(r.state or "") != "deleted":
                 r.state = "deleted"
                 r.updated_at = now_utc
@@ -224,36 +281,41 @@ def execute_safe_remote_cas_deletes(
     reason: str,
     eff_cas_root: str,
     scrub_err: Callable[..., str],
-    evict_account_path: Callable[[int, str], Any],
+    evict_account_path: Callable[[int, str], Any] | None,
     on_remote_deleted: Callable[[dict[str, Any]], None] | None = None,
+    revalidate: Callable[[dict[str, Any]], bool] | None = None,
+    orphan_check: Callable[[Any], bool] | None = None,
     session_bind: Any = None,
 ) -> tuple[int, int, list[str], set[int]]:
     """逐条独立检查活跃引用计数 -> 独立短会话仅按 fids 移入回收站（paths=None）-> 标记 MediaReplica deleted。"""
     from app.db.session import session_scope
     from app.services import drive_trash
 
-    remote_deleted = 0
-    remote_reclaimed_bytes = 0
+    remote_deleted = remote_reclaimed_bytes = 0
     remote_errors: list[str] = []
     marked_ids: set[int] = set()
+    guarded = trigger in ("cas_remove_backup_account", "cas_asset_delete", "cas_orphan_cleanup")
 
-    def _has_other_active_ref(rep_id: int, rep_acc_id: int, rep_fid: str) -> bool:
+    def _blocked_by_ledger(snap: dict[str, Any]) -> bool:
+        rep_id, rep_acc_id, rep_fid = snap["replica_id"], snap["replica_account_id"], snap["replica_fid"]
+
         def _q(sess: Any) -> bool:
-            return (
-                sess.execute(
-                    select(MediaReplica.id)
-                    .where(
-                        MediaReplica.replica_account_id == rep_acc_id,
-                        MediaReplica.replica_fid == rep_fid,
-                        MediaReplica.state == "active",
-                        MediaReplica.id != rep_id,
-                    )
-                    .limit(1)
-                )
-                .scalars()
-                .first()
-                is not None
-            )
+            if guarded and sess.scalar(select(MediaReplica.id).where(
+                *_backup_filters(rep_acc_id), MediaReplica.id == rep_id,
+                MediaReplica.replica_fid == rep_fid, MediaReplica.replica_path == snap["replica_path"],
+                MediaReplica.replica_drive_type == snap["replica_drive_type"],
+                DriveAccount.id == rep_acc_id, DriveAccount.enabled.is_(True),
+                DriveAccount.drive_type == MediaReplica.replica_drive_type,
+            )) is None:
+                return True
+            shared = MediaReplica.replica_fid == rep_fid
+            if trigger == "cas_orphan_cleanup":
+                shared |= MediaReplica.replica_path == snap["replica_path"]
+            return sess.scalar(select(MediaReplica.id).where(
+                MediaReplica.replica_account_id == rep_acc_id, shared,
+                MediaReplica.state != "deleted" if guarded else MediaReplica.state == "active",
+                MediaReplica.id != rep_id,
+            ).limit(1)) is not None
 
         if db is not None:
             return _q(db)
@@ -268,10 +330,9 @@ def execute_safe_remote_cas_deletes(
             remote_errors.append(f"replica_id={rep_id}: 目标账号不可用")
             continue
         try:
-            if _has_other_active_ref(rep_id, rep_acc_id, rep_fid):
-                mark_replica_ids_deleted(db, [rep_id], session_bind=session_bind)
-                marked_ids.add(rep_id)
-                remote_deleted += 1
+            adapter = _verified_gc_adapter(snap, eff_cas_root, session_bind) if revalidate else None
+            if revalidate and not revalidate(snap):
+                remote_errors.append(f"replica_id={rep_id}: 副本状态已变化，跳过本次回收")
                 continue
             call_kw = dict(
                 account_id=rep_acc_id,
@@ -285,26 +346,312 @@ def execute_safe_remote_cas_deletes(
                 trigger=trigger,
                 reason=reason,
             )
-            if db is not None:
-                trash_res = drive_trash.trash_drive_files(db, **call_kw)
-            else:
-                with session_scope(bind=session_bind, auto_commit=False) as tdb:
+            if adapter is not None:
+                call_kw["adapter_override"] = adapter
+            orphan = trigger == "cas_orphan_cleanup"
+            with _REFERENCE_GATE if orphan else nullcontext():
+                if orphan and (_other_registrations_pending() or not orphan_check):
+                    continue
+                if _blocked_by_ledger(snap):
+                    if revalidate or guarded:
+                        remote_errors.append(f"replica_id={rep_id}: 副本已变化或存在其他引用")
+                        continue
+                    mark_replica_ids_deleted(db, [rep_id], session_bind=session_bind)
+                    marked_ids.add(rep_id)
+                    remote_deleted += 1
+                    continue
+                trash_session = nullcontext(db) if db is not None else session_scope(bind=session_bind, auto_commit=False)
+                with trash_session as tdb:
+                    if orphan and not orphan_check(tdb):
+                        continue
                     trash_res = drive_trash.trash_drive_files(tdb, **call_kw)
-            if not isinstance(trash_res, dict) or not trash_res.get("ok"):
+            if (not isinstance(trash_res, dict) or not trash_res.get("ok")
+                    or (guarded and (trash_res["ok"] is not True or type(trash_res.get("trashed_count")) is not int
+                                     or trash_res["trashed_count"] != 1))
+                    or (revalidate and trash_res.get("trashed_count", 1) != 1)):
                 remote_errors.append(scrub_err(f"replica_id={rep_id}: {trash_res}", max_len=240))
                 continue
-            mark_replica_ids_deleted(db, [rep_id], session_bind=session_bind)
-            marked_ids.add(rep_id)
             remote_deleted += 1
             remote_reclaimed_bytes += rep_size
-            evict_account_path(rep_acc_id, rep_path)
-            if on_remote_deleted is not None:
-                on_remote_deleted(snap)
+            try:
+                if rep_id:
+                    if revalidate:
+                        _finish_gc_claim(snap, session_bind)
+                    elif guarded:
+                        if not mark_replica_ids_deleted(db, [rep_id], session_bind=session_bind,
+                                                        backup_account=rep_acc_id, expected_fid=rep_fid):
+                            remote_errors.append(f"replica_id={rep_id}: 台账已变化，保留新记录")
+                            continue
+                    else:
+                        mark_replica_ids_deleted(db, [rep_id], session_bind=session_bind)
+                    marked_ids.add(rep_id)
+                if evict_account_path:
+                    evict_account_path(rep_acc_id, rep_path)
+            finally:
+                if on_remote_deleted is not None:
+                    on_remote_deleted(snap)
         except Exception as exc:
             safe_exc = scrub_err(exc, max_len=200)
             logger.warning("delete remote cas replica failed id=%s path=%s err=%s", rep_id, rep_path, safe_exc)
             remote_errors.append(f"replica_id={rep_id}: {safe_exc}")
     return remote_deleted, remote_reclaimed_bytes, remote_errors, marked_ids
+
+
+def _reference_path(remote):
+    return posixpath.normpath("/" + normalize_replica_rel_path(remote)).casefold()
+
+
+def _orphan_manifest_index(store):
+    """Account-less sources can bind at playback. An incomplete scan proves nothing."""
+    refs, legacy_rels = defaultdict(set), set()
+
+    def failed(exc):
+        raise exc
+
+    if store.is_symlink():
+        return {}, set()
+    try:
+        for parent, dirs, files in os.walk(store, onerror=failed):
+            if any((Path(parent) / d).is_symlink() for d in dirs):
+                return {}, set()
+            for filename in files:
+                if not filename.lower().endswith(".cas"):
+                    continue
+                rel = (Path(parent) / filename).relative_to(store)
+                path = resolve_safe_cas_target(store, rel)
+                data = read_gc_manifest(path) if path else {}
+                if not data or not all(isinstance(s, dict) for s in data["sources"]):
+                    return {}, set()
+                if is_legacy_casx(data):
+                    legacy_rels.add(normalize_replica_rel_path(data.get("rel_path") or path.name[:-4]))
+                for i, src in enumerate(data["sources"]):
+                    aid = gc_int(src.get("account_id"))
+                    for key in ("fid", "file_id"):
+                        if fid := str(src.get(key) or "").strip():
+                            refs[aid, "fid", fid].add((path, i))
+                    fallback = data.get("rel_path") if not gc_source_path(src) else ""
+                    for remote in (src.get("path"), src.get("remote_path"), fallback):
+                        if remote:
+                            refs[aid, "path", _reference_path(remote)].add((path, i))
+    except OSError as exc:
+        logger.warning("CAS reference scan incomplete: %s", type(exc).__name__)
+        return {}, set()
+    return refs, legacy_rels
+
+
+def _sole_orphan_manifest(index, aid, fid, remote, origin):
+    refs, legacy_rels = index
+    if normalize_replica_rel_path(origin) in legacy_rels:
+        return None
+    matches = set()
+    for account in (aid, 0):
+        matches.update(refs.get((account, "fid", fid), ()))
+        matches.update(refs.get((account, "path", _reference_path(remote)), ()))
+    return next(iter(matches))[0] if len(matches) == 1 else None
+
+
+def _manifest_identity_matches(store, path, data, root):
+    rel = normalize_replica_rel_path(data.get("rel_path"))
+    if not rel or any(p in (".", "..") for p in rel.split("/")):
+        return False
+    name = str(data.get("name") or "")
+    if name and (name[:-4] if name.lower().endswith(".cas") else name) != path.stem:
+        return False
+    actual = path.relative_to(store.resolve()).as_posix()[:-4]
+    return actual == rel or any(actual == f"{prefix}/{rel}" for prefix in (root.strip("/"), "cas", "CAS"))
+
+
+def _healthy_lsdir(db, aid):
+    from app.services import drive_account_lsdir_refresh_status
+
+    cache = DriveAccountLsdirCache
+    if not db.scalar(select(cache.id).where(cache.account_id == aid).limit(1)):
+        return False
+    status = drive_account_lsdir_refresh_status.get_status(aid, refresh_from_disk=True)
+    code = str(status.get("status") or "").strip().lower()
+    error = str(status.get("last_error") or "").lower()
+    return code not in ("running", "queued", "failed", "interrupted") and "断崖" not in error and "cliff" not in error
+
+
+def _orphan_reason(db, rep, extract_base_paths, bases):
+    rel = normalize_replica_rel_path(rep.origin_rel_path)
+    # The ledger stores a prefix at the column limit but hashes the entire relative path.
+    if (not rel or len(rep.origin_rel_path) in (750, 2048) or len(rep.replica_path) in (750, 2048)
+            or rep.origin_path_hash != compute_origin_path_hash(rel)):
+        return ""
+    if rep.state == "orphaned":
+        return "media_replicas_orphaned"
+    aid = rep.origin_account_id
+    if aid not in bases:
+        account = db.get(DriveAccount, aid)
+        if account is None:
+            return "origin_account_deleted"
+        bases[aid] = extract_base_paths(account) if _healthy_lsdir(db, aid) else None
+    if bases[aid] is None:
+        return ""
+    paths = ["/" + rel] + [f"/{base}/{rel}" for bp in bases[aid] if (base := normalize_replica_rel_path(bp))]
+    cache = DriveAccountLsdirCache
+    # Even a digest hit with missing/ambiguous overflow text precludes proving absence.
+    hit = db.scalar(select(cache.id).where(
+        cache.account_id == aid, cache.is_dir.is_(False), cache_versions.match_paths(db, paths)).limit(1))
+    return "" if hit is not None else "origin_missing_in_lsdir"
+
+
+def _playable_account(account, default_policy):
+    from app.extensions.runtime.adapter_registry import AdapterRegistry
+    from app.services.drive_account_roles import CORRUPTED_ACCOUNT_ROLE, extract_account_role_fields
+
+    if not account or not account.enabled:
+        return False
+    config = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
+    role = extract_account_role_fields(config)
+    policy = role["master_playback_policy_explicit"] or default_policy
+    return role["account_role"] != CORRUPTED_ACCOUNT_ROLE and not (
+        role["account_role"] == "master" and policy == "master_storage_only")
+
+
+def _whole_file_hashes(fields):
+    """Keep native content_hash alongside named digests so neither can mask a conflict."""
+    native = str(fields.get("content_hash") or "").strip().lower()
+    tag, separator, value = native.partition(":")
+    for algorithm, length in (("sha256", 64), ("sha1", 40), ("md5", 32)):
+        digest = str(fields.get(algorithm) or "").strip().lower()
+        if digest:
+            yield algorithm, digest.removeprefix(f"{algorithm}:").strip()
+        if separator and tag.strip().replace("-", "") == algorithm:
+            yield algorithm, value.strip()
+        elif len(native) == length and re.fullmatch(r"[0-9a-f]+", native):
+            yield algorithm, native
+
+
+@dataclass(frozen=True)
+class _Survivor:
+    account_id: int
+    drive: str
+    name: str
+    path: str
+    fid: str
+    size: int
+    hashes: frozenset[tuple[str, str]]
+    cookie: str = field(repr=False)
+    config_json: str | None = field(repr=False)
+
+    def live(self):
+        """Resolve every path component on the provider, bypassing cached FIDs."""
+        from app.extensions.adapters.adapter_factory import AdapterFactory
+        from app.extensions.runtime.adapter_registry import AdapterRegistry
+        from app.services.lsdir_engine.profiles import get_drive_scan_profile
+        from app.services.trash_verification import _live_lookup
+
+        try:
+            config = AdapterRegistry.parse_config_json(self.drive, self.config_json, self.cookie)
+            adapter = AdapterFactory.create_adapter(
+                self.drive, cookie=self.cookie, config=config, account_name=self.name, use_cache=False)
+            if adapter.DRIVE_TYPE != self.drive or (not getattr(adapter, "is_active", False) and not adapter.init()):
+                return False
+            root = str(get_drive_scan_profile(self.drive).root_fid or "0")
+            fid, row = _live_lookup(adapter, [self.path], root)[self.path]
+            for algorithm, digest in _whole_file_hashes(row):
+                if any(name == algorithm and expected != digest for name, expected in self.hashes):
+                    return False
+            return (fid == self.fid and str(row.get("fid")) == self.fid
+                    and row.get("dir", row.get("is_dir")) is False and not row.get("is_dir")
+                    and not row.get("deleted") and not row.get("trashed")
+                    and str(row.get("size", row.get("file_size"))) == str(self.size))
+        except Exception as exc:
+            logger.debug("CAS survivor unverified account=%s error=%s", self.account_id, type(exc).__name__)
+            return False
+
+
+def _survivors(db, data, rep, scheduled, eligible):
+    """Snapshot eligible objects for a live check outside the read transaction."""
+    sources = data.get("sources", [])
+    if not eligible or not sources or not all(isinstance(s, dict) for s in sources) or is_legacy_casx(data):
+        return
+    if normalize_replica_rel_path(data.get("rel_path")) != normalize_replica_rel_path(rep.origin_rel_path):
+        return
+    if not rep.file_size or str(data.get("size")) != str(rep.file_size):
+        return
+    target = rep.replica_account_id, rep.replica_fid
+    matches = [s for s in sources if gc_source_pair(s) == target]
+    if (len(matches) != 1 or not _is_replica_source(matches[0]) or matches[0].get("reused")
+            or normalize_replica_rel_path(gc_source_path(matches[0])) != normalize_replica_rel_path(rep.replica_path)):
+        return
+    # Playback parses every account ID before ranking. A malformed sibling can
+    # prevent even an otherwise eligible file from being selected.
+    ids = [src.get("account_id") for src in sources]
+    exclusions = data.get("excluded_account_ids") or []
+    if not isinstance(exclusions, list) or any(
+            value is not None and not str(value).isdecimal() for value in [*ids, *exclusions]):
+        return
+    excluded = {gc_int(i) for i in exclusions}
+    after_prune = [s for s in sources if s is not matches[0]]
+    kept = [s for s in after_prune if gc_source_pair(s) not in scheduled]
+    # The orphan-pruning callback requires an origin to keep a nonlegacy manifest.
+    if not _has_valid_origin_source(kept):
+        return
+    payloads = [data, dict(data, sources=after_prune)]
+    if after_prune != kept:
+        payloads.append(dict(data, sources=kept))
+    policy = load_dl302_config(get_dl302_setting_readonly(db)).get("dl2_default_master_policy")
+    ledger = dict(sha256=rep.content_sha256, sha1=rep.content_sha1, md5=rep.content_md5, content_hash=rep.content_hash)
+    hashes = frozenset(_whole_file_hashes(data.get("hashes") or {})) | frozenset(_whole_file_hashes(ledger))
+    cache = DriveAccountLsdirCache
+    for src in kept:
+        aid, fid = gc_source_pair(src)
+        path = "/" + normalize_replica_rel_path(gc_source_path(src) or data.get("rel_path"))
+        if (not aid or not fid or aid in excluded or src.get("state", "active") != "active"
+                or path == "/" or any(p in (".", "..") for p in path.split("/"))):
+            continue
+        account = db.get(DriveAccount, aid)
+        if not _playable_account(account, policy) or not _healthy_lsdir(db, aid):
+            continue
+        stmt = select(cache_versions.real_path(), cache.fid, cache.size, cache.drive_type).where(
+            cache.account_id == aid, cache.is_dir.is_(False), cache.fid == fid,
+            cache_versions.match_paths(db, [path]))
+        if not any(real == path and actual == fid and size in (None, rep.file_size)
+                   and (not drive or drive == account.drive_type) for real, actual, size, drive in db.execute(stmt)):
+            continue
+        if eligible(db, account, src, payloads, target):
+            yield _Survivor(aid, account.drive_type, account.name, path, fid, rep.file_size, hashes,
+                            account.cookie or "", account.config_json)
+
+
+def _orphan_candidate(db, rep, path, root, extract_base_paths, bases, scheduled, store, eligible):
+    if (rep.materialized_via in ("manual_mirror", "family_cloud")
+            or "_legacy_casx" in normalize_replica_rel_path(rep.replica_path).lower().split("/")):
+        return None, None
+    reason = _orphan_reason(db, rep, extract_base_paths, bases)
+    if not reason:
+        return None, None
+    account = db.get(DriveAccount, rep.replica_account_id)
+    if not account or not account.enabled or account.drive_type != rep.replica_drive_type:
+        return None, None
+    data = read_gc_manifest(path)
+    if not _manifest_identity_matches(store, path, data, root):
+        return None, None
+    snap, blocked = evaluate_remote_replica_for_delete(
+        rep, eff_cas_root=root, acc_enabled_map={account.id: True}, reason=reason)
+    if snap:
+        try:
+            survivors = list(_survivors(db, data, rep, scheduled, eligible))
+        except Exception as exc:
+            logger.warning("CAS playback eligibility unavailable: %s", type(exc).__name__)
+            return None, None
+        if not survivors:
+            return None, None
+        snap["_survivors"] = survivors
+    return snap, blocked
+
+
+def _still_orphan(db, path, store, root):
+    data = read_gc_manifest(path)
+    if (not _manifest_identity_matches(store, path, data, root) or is_dormant_manifest(data)
+            or is_legacy_casx(data) or not all(isinstance(s, dict) for s in data["sources"])):
+        return False
+    aids = {gc_source_pair(s)[0] for s in data["sources"]}
+    return 0 not in aids and not db.scalar(select(DriveAccount.id).where(
+        DriveAccount.id.in_(aids), DriveAccount.enabled.is_(True)).limit(1))
 
 
 def run_cleanup_orphan_cas_manifests(
@@ -319,82 +666,52 @@ def run_cleanup_orphan_cas_manifests(
     adjust_file_count: Callable[[Path, int], None],
     scrub_err: Callable[..., str],
     evict_account_path: Callable[[int, str], Any],
-    prune_after_remote_delete: Callable[[dict[str, Any], str], None],
+    prune_after_remote_delete: Callable[[dict[str, Any], Path], None],
+    eligible_survivor: Callable[..., bool] | None = None,
     session_bind: Any = None,
 ) -> dict[str, Any]:
     from app.db.session import session_scope
 
     paths: list[str] = []
+    scan_error = ""
     deleted = 0
     remote_candidates: list[dict[str, Any]] = []
     remote_blocked: list[dict[str, Any]] = []
     remote_reclaimable_bytes = 0
-    remote_deleted = 0
-    remote_reclaimed_bytes = 0
+    remote_deleted = remote_reclaimed_bytes = 0
     remote_errors: list[str] = []
     eff_cas_root = "/cas"
-    deletable_snaps: list[dict[str, Any]] = []
+    planned: list[tuple[Path, dict[str, Any]]] = []
+    deletable_snaps: list[tuple[Path, dict[str, Any], _Survivor]] = []
+    scheduled: set[tuple[int, str]] = set()
 
     def _collect(rdb: Any) -> None:
-        nonlocal paths, eff_cas_root, remote_reclaimable_bytes
+        nonlocal paths, eff_cas_root, scan_error
         if store_dir.exists():
-            paths = list_orphan_paths(rdb)
+            try:
+                paths = list_orphan_paths(rdb)
+            except (ValueError, TypeError, OverflowError) as exc:
+                logger.warning("CAS orphan listing invalid: %s", type(exc).__name__)
+                scan_error = "清单信息无效，已跳过本次孤儿清理"
+                return
+        eff_cas_root = _configured_root(rdb)
         if not include_remote_replicas:
             return
-        from app.services import drive_account_lsdir_refresh_status
 
-        setting_row = rdb.execute(select(DL302Setting).order_by(DL302Setting.id.asc())).scalars().first()
-        dl_cfg = load_dl302_config(setting_row) if setting_row is not None else {}
-        eff_cas_root = str(dl_cfg.get("cas_root_dir") or "/cas").strip() or "/cas"
-        accounts = rdb.execute(select(DriveAccount)).scalars().all()
-        acc_by_id = {int(a.id): a for a in accounts}
-        acc_enabled_map = {int(a.id): bool(a.enabled) for a in accounts}
-        origin_base_cache: dict[int, list[str]] = {}
-        origin_healthy_cache: dict[int, bool] = {}
-
-        def _is_healthy(origin_acc_id: int) -> bool:
-            if origin_acc_id in origin_healthy_cache:
-                return origin_healthy_cache[origin_acc_id]
-            has_row = rdb.execute(select(DriveAccountLsdirCache.id).where(DriveAccountLsdirCache.account_id == origin_acc_id).limit(1)).scalars().first()
-            if not has_row:
-                origin_healthy_cache[origin_acc_id] = False
-                return False
-            st = drive_account_lsdir_refresh_status.get_status(origin_acc_id, refresh_from_disk=True)
-            st_code = str(st.get("status") or "").strip().lower()
-            st_err = str(st.get("last_error") or "").lower()
-            ok = not (st_code in ("running", "queued", "failed", "interrupted") or "断崖" in st_err or "cliff" in st_err)
-            origin_healthy_cache[origin_acc_id] = ok
-            return ok
-
-        for rep in rdb.execute(select(MediaReplica).where(MediaReplica.state.in_(("active", "orphaned")))).scalars().all():
-            orphan_reason = ""
-            if str(rep.state or "") == "orphaned":
-                orphan_reason = "media_replicas_orphaned"
-            else:
-                orig_aid = int(rep.origin_account_id)
-                orig_acc = acc_by_id.get(orig_aid)
-                if orig_acc is None:
-                    orphan_reason = "origin_account_deleted"
-                elif _is_healthy(orig_aid):
-                    if orig_aid not in origin_base_cache:
-                        origin_base_cache[orig_aid] = extract_base_paths(orig_acc)
-                    norm_rel = normalize_replica_rel_path(rep.origin_rel_path)
-                    cand_fulls = ["/" + norm_rel] + [
-                        f"/{str(bp).strip().strip('/')}/{norm_rel}" for bp in origin_base_cache[orig_aid] if str(bp or "").strip().strip("/")
-                    ]
-                    if rdb.execute(select(DriveAccountLsdirCache.id).where(DriveAccountLsdirCache.account_id == orig_aid, DriveAccountLsdirCache.is_dir.is_(False), DriveAccountLsdirCache.full_path.in_(cand_fulls)).limit(1)).scalars().first() is None:
-                        orphan_reason = "origin_missing_in_lsdir"
-            if not orphan_reason:
+        index = _orphan_manifest_index(store_dir)
+        bases = {}
+        for rep in rdb.scalars(select(MediaReplica).where(*_backup_filters())):
+            aid = rep.replica_account_id
+            path = _sole_orphan_manifest(index, aid, rep.replica_fid, rep.replica_path, rep.origin_rel_path)
+            if not path:
                 continue
-            snap, blocked = evaluate_remote_replica_for_delete(
-                rep, eff_cas_root=eff_cas_root, acc_enabled_map=acc_enabled_map, reason=orphan_reason
-            )
+            snap, blocked = _orphan_candidate(rdb, rep, path, eff_cas_root, extract_base_paths, bases,
+                                              scheduled, store_dir, eligible_survivor)
             if blocked is not None:
                 remote_blocked.append(blocked)
             elif snap is not None:
-                remote_reclaimable_bytes += int(snap["file_size"])
-                remote_candidates.append(_public_candidate(snap))
-                deletable_snaps.append(snap)
+                planned.append((path, snap))
+                scheduled.add((aid, rep.replica_fid))
 
     if db is not None:
         _collect(db)
@@ -402,36 +719,71 @@ def run_cleanup_orphan_cas_manifests(
         with session_scope(bind=session_bind, auto_commit=False) as rdb:
             _collect(rdb)
 
+    for path, snap in planned:
+        survivor = next((s for s in snap.pop("_survivors") if s.live()), None)
+        if survivor:
+            remote_reclaimable_bytes += int(snap["file_size"])
+            remote_candidates.append(_public_candidate(snap))
+            deletable_snaps.append((path, snap, survivor))
+
     if not dry_run and store_dir.exists() and not store_dir.is_symlink() and paths:
         for rel in paths:
             target = resolve_safe_cas_target(store_dir, rel)
             if target is None:
                 continue
             try:
-                if target.is_file():
-                    with lock_for_path(target, eff_cas_root):
-                        if target.is_file():
-                            target.unlink()
-                            deleted += 1
-                            adjust_file_count(target, -1)
+                with lock_for_path(target, eff_cas_root):
+                    if store_dir.is_symlink() or resolve_safe_cas_target(store_dir, rel) != target:
+                        continue
+                    with session_scope(bind=db.get_bind() if db is not None else session_bind, auto_commit=False) as reader:
+                        if not _still_orphan(reader, target, store_dir, eff_cas_root):
+                            continue
+                    target.unlink()
+                    deleted += 1
+                    adjust_file_count(target, -1)
             except OSError as exc:
                 logger.warning("delete orphan cas manifest failed path=%s err=%s", rel, exc)
 
-    if not dry_run and include_remote_replicas and deletable_snaps:
-        remote_deleted, remote_reclaimed_bytes, remote_errors, _ = execute_safe_remote_cas_deletes(
-            db,
-            deletable_snaps,
-            trigger="cas_orphan_cleanup",
-            reason="CAS 孤儿远端副本清理",
-            eff_cas_root=eff_cas_root,
-            scrub_err=scrub_err,
-            evict_account_path=evict_account_path,
-            on_remote_deleted=lambda snap: prune_after_remote_delete(snap, eff_cas_root),
-            session_bind=session_bind,
-        )
+    if not dry_run and deletable_snaps:
+        bind = db.get_bind() if db is not None else session_bind
+        evicted = set()
+        for target, snap, survivor in deletable_snaps:
+            rel = target.relative_to(store_dir.resolve())
+            with lock_for_path(target, eff_cas_root):
+                if store_dir.is_symlink() or resolve_safe_cas_target(store_dir, rel) != target:
+                    continue
+                if not survivor.live():
+                    continue
+
+                def still_exclusive(reader):
+                    # Run in the fresh trash session under both locks, after the live probe.
+                    rep = reader.scalar(select(MediaReplica).where(
+                        MediaReplica.id == snap["replica_id"], *_backup_filters()))
+                    if not rep or _configured_root(reader) != eff_cas_root:
+                        return False
+                    current, _ = _orphan_candidate(reader, rep, target, eff_cas_root, extract_base_paths, {},
+                                                   scheduled, store_dir, eligible_survivor)
+                    if not current or survivor not in current.pop("_survivors") or current != snap:
+                        return False
+                    return _sole_orphan_manifest(
+                        _orphan_manifest_index(store_dir), snap["replica_account_id"], snap["replica_fid"],
+                        snap["replica_path"], snap["origin_rel_path"]) == target
+
+                count, size, errors, marked = execute_safe_remote_cas_deletes(
+                    None, [snap], trigger="cas_orphan_cleanup", reason="CAS 孤儿远端副本清理",
+                    eff_cas_root=eff_cas_root, scrub_err=scrub_err, evict_account_path=evict_account_path,
+                    orphan_check=still_exclusive,
+                    on_remote_deleted=lambda s: prune_after_remote_delete(s, target), session_bind=bind,
+                )
+                remote_deleted += count
+                remote_reclaimed_bytes += size
+                remote_errors.extend(errors)
+                if marked:
+                    evicted.add(snap["replica_account_id"])
+        evict_cas_dataplane(evicted)
 
     return {
-        "ok": True,
+        "ok": not scan_error,
         "dry_run": bool(dry_run),
         "include_remote_replicas": bool(include_remote_replicas),
         "orphan_count": len(paths),
@@ -444,7 +796,7 @@ def run_cleanup_orphan_cas_manifests(
         "remote_reclaimed_bytes": remote_reclaimed_bytes,
         "remote_blocked": remote_blocked[:50],
         "remote_errors": remote_errors[:20],
-        "message": (
+        "message": scan_error or (
             f"[预览] 发现 {len(paths)} 份孤儿 .cas 清单"
             + (f"、{len(remote_candidates)} 个可回收远端副本（{remote_reclaimable_bytes} B）" if include_remote_replicas else "")
             if dry_run
@@ -484,10 +836,13 @@ def run_delete_single_cas_asset(
     except Exception as exc:
         logger.debug("read cas manifest for single delete failed path=%s err=%s", clean_rel, exc)
         manifest = {}
-    sources = [s for s in (manifest.get("sources") or []) if isinstance(s, dict)] if isinstance(manifest, dict) else []
-    rel_path = str((manifest or {}).get("rel_path") or clean_rel[:-4]) if isinstance(manifest, dict) else clean_rel[:-4]
-    name = str((manifest or {}).get("name") or PurePosixPath(rel_path).name) if isinstance(manifest, dict) else target.name
+    manifest = manifest if isinstance(manifest, dict) else {}
+    sources = [s for s in (manifest.get("sources") or []) if isinstance(s, dict)]
+    rel_path = str(manifest.get("rel_path") or clean_rel[:-4])
+    name = str(manifest.get("name") or PurePosixPath(rel_path).name)
     norm_rel = normalize_replica_rel_path(rel_path)
+    origin = next((s for s in sources if s.get("role") == "origin"), {})
+    origin_aid = gc_int(manifest.get("origin_account_id") or origin.get("account_id"))
 
     replica_ids_all: list[int] = []
     remote_candidates: list[dict[str, Any]] = []
@@ -499,23 +854,15 @@ def run_delete_single_cas_asset(
 
     def _collect(rdb: Any) -> None:
         nonlocal eff_cas_root, remote_reclaimable_bytes
-        setting_row = rdb.execute(select(DL302Setting).order_by(DL302Setting.id.asc())).scalars().first()
-        dl_cfg = load_dl302_config(setting_row) if setting_row is not None else {}
-        eff_cas_root = str(dl_cfg.get("cas_root_dir") or "/cas").strip() or "/cas"
+        eff_cas_root = _configured_root(rdb)
         acc_enabled_map = {int(a.id): bool(a.enabled) for a in rdb.execute(select(DriveAccount)).scalars().all()}
-        rep_source_keys = {
-            (int(s.get("account_id") or 0), str(s.get("fid") or "").strip())
-            for s in sources
-            if _is_replica_source(s) and int(s.get("account_id") or 0) > 0 and str(s.get("fid") or "").strip()
-        }
-        for s in sources:
-            s_aid, s_path = int(s.get("account_id") or 0), str(s.get("path") or "").strip()
-            if s_aid > 0 and s_path:
-                evict_targets.append((s_aid, s_path))
-        for rep in rdb.execute(select(MediaReplica).where(MediaReplica.state.in_(("active", "orphaned")))).scalars().all():
+        rep_source_keys = {gc_source_pair(s) for s in sources if _is_replica_source(s)}
+        evict_targets.extend((gc_int(s.get("account_id")), gc_source_path(s)) for s in sources)
+        for rep in rdb.scalars(select(MediaReplica).where(*_backup_filters())):
             if not (
                 (int(rep.replica_account_id), str(rep.replica_fid or "").strip()) in rep_source_keys
-                or normalize_replica_rel_path(rep.origin_rel_path) == norm_rel
+                or (origin_aid > 0 and rep.origin_account_id == origin_aid
+                    and normalize_replica_rel_path(rep.origin_rel_path) == norm_rel)
             ):
                 continue
             replica_ids_all.append(int(rep.id))
@@ -539,8 +886,7 @@ def run_delete_single_cas_asset(
             _collect(rdb)
 
     deleted_manifest = False
-    remote_deleted = 0
-    remote_reclaimed_bytes = 0
+    remote_deleted = remote_reclaimed_bytes = 0
     remote_errors: list[str] = []
     replicas_marked_deleted = 0
     if not dry_run:
@@ -555,15 +901,18 @@ def run_delete_single_cas_asset(
                 db, deletable_snaps, trigger="cas_asset_delete", reason="主动删除 CAS 秒传副本",
                 eff_cas_root=eff_cas_root, scrub_err=scrub_err, evict_account_path=evict_account_path, session_bind=session_bind,
             )
-        remaining_ids = [rid for rid in replica_ids_all if rid not in marked_remote_ids]
-        replicas_marked_deleted = len(marked_remote_ids) + mark_replica_ids_deleted(db, remaining_ids, session_bind=session_bind)
+        replicas_marked_deleted = (len(marked_remote_ids) if delete_remote_replicas else
+                                   mark_replica_ids_deleted(db, replica_ids_all, session_bind=session_bind))
+        evict_cas_dataplane({origin_aid, *(a for a, _ in evict_targets)}, norm_rel)
         for e_aid, e_path in evict_targets:
-            evict_account_path(e_aid, e_path)
+            if e_aid and e_path:
+                evict_account_path(e_aid, e_path)
         evict_account_path(0, norm_rel)
         clear_cooldown()
 
     return {
-        "ok": True, "dry_run": bool(dry_run), "store_rel_path": clean_rel, "rel_path": rel_path, "name": name,
+        "ok": not (delete_remote_replicas and not dry_run and replicas_marked_deleted < len(replica_ids_all)),
+        "dry_run": bool(dry_run), "store_rel_path": clean_rel, "rel_path": rel_path, "name": name,
         "delete_remote_replicas": bool(delete_remote_replicas), "deleted_manifest": deleted_manifest,
         "replica_records_count": len(replica_ids_all), "replicas_marked_deleted": replicas_marked_deleted,
         "remote_candidate_count": len(remote_candidates), "remote_reclaimable_bytes": remote_reclaimable_bytes,
@@ -578,6 +927,11 @@ def run_delete_single_cas_asset(
             + (f"，并移入回收站 {remote_deleted} 个远端 /cas/ 副本" if delete_remote_replicas else "")
         ),
     }
+
+
+def _backup_filters(account_id: int | None = None):
+    filters = (MediaReplica.replica_role == "cas_backup", MediaReplica.state.in_(("active", "orphaned")))
+    return filters if account_id is None else (*filters, MediaReplica.replica_account_id == account_id)
 
 
 def run_remove_cas_backup_account_replicas(
@@ -614,11 +968,15 @@ def run_remove_cas_backup_account_replicas(
     deletable_snaps: list[dict[str, Any]] = []
     remote_reclaimable_bytes = 0
 
+    def selected_source(src):
+        role = str(src.get("role") or "").strip().lower()
+        replica_role = str(src.get("replica_role") or "").strip().lower()
+        return (int(src.get("account_id") or 0) == aid and _is_replica_source(src)
+                and role not in ("origin", "sub_player") and replica_role in ("", "cas_backup"))
+
     def _collect(rdb: Any) -> None:
         nonlocal eff_cas_root, acc_name, acc_drive, remote_reclaimable_bytes
-        setting_row = rdb.execute(select(DL302Setting).order_by(DL302Setting.id.asc())).scalars().first()
-        dl_cfg = load_dl302_config(setting_row) if setting_row is not None else {}
-        eff_cas_root = str(dl_cfg.get("cas_root_dir") or "/cas").strip() or "/cas"
+        eff_cas_root = _configured_root(rdb)
         accounts = rdb.execute(select(DriveAccount)).scalars().all()
         acc_enabled_map = {int(a.id): bool(a.enabled) for a in accounts}
         for a in accounts:
@@ -645,18 +1003,17 @@ def run_remove_cas_backup_account_replicas(
                 if not isinstance(data, dict):
                     continue
                 sources = [s for s in (data.get("sources") or []) if isinstance(s, dict)]
-                if not any(int(s.get("account_id") or 0) == aid and _is_replica_source(s) for s in sources):
+                if not any(selected_source(s) for s in sources):
                     continue
-                kept = [s for s in sources if not (int(s.get("account_id") or 0) == aid and _is_replica_source(s))]
+                kept = [s for s in sources if not selected_source(s)]
                 preview_paths.append(rel_cf)
-                # B-1: 只要主盘 origin 健康，即使剩余 0 个备盘也必须保留并更新 .cas（写入 excluded_account_ids），
-                # 严禁 unlink() 导致 /dl2/cas/ 404 断播及 cas_automation 判定缺失复活！
-                if kept and _has_valid_origin_source(kept):
+                # 仅解绑选中的备盘，保留其他源及排除记录，包括只剩备盘的清单。
+                if kept:
                     manifests_to_update.append(safe_cf)
                 else:
                     manifests_to_remove.append(safe_cf)
         rows = rdb.execute(
-            select(MediaReplica).where(MediaReplica.replica_account_id == aid, MediaReplica.state.in_(("active", "orphaned")))
+            select(MediaReplica).where(*_backup_filters(aid))
         ).scalars().all()
         for rep in rows:
             replica_ids_all.append(int(rep.id))
@@ -665,6 +1022,8 @@ def run_remove_cas_backup_account_replicas(
                     rep, eff_cas_root=eff_cas_root, acc_enabled_map=acc_enabled_map,
                     reason="manual_remove_backup_account", enforce_cas_root_block=True,
                 )
+                if snap is None and blocked is None:
+                    blocked = {"replica_id": int(rep.id), "reason": "缺少远端文件标识，无法确认删除"}
                 if blocked is not None:
                     remote_blocked.append(blocked)
                 elif snap is not None:
@@ -681,13 +1040,7 @@ def run_remove_cas_backup_account_replicas(
     updated_cnt = removed_cnt = remote_deleted = remote_reclaimed_bytes = replicas_marked_deleted = 0
     remote_errors: list[str] = []
     if not dry_run:
-        for cf in manifests_to_remove:
-            with lock_for_path(cf, eff_cas_root):
-                if cf.is_file():
-                    cf.unlink()
-                    adjust_file_count(cf, -1)
-                    removed_cnt += 1
-        for cf in manifests_to_update:
+        for cf in manifests_to_remove + manifests_to_update:
             with lock_for_path(cf, eff_cas_root):
                 if not cf.is_file():
                     continue
@@ -699,8 +1052,10 @@ def run_remove_cas_backup_account_replicas(
                 if not isinstance(data, dict):
                     continue
                 sources = [s for s in (data.get("sources") or []) if isinstance(s, dict)]
-                kept = [s for s in sources if not (int(s.get("account_id") or 0) == aid and _is_replica_source(s))]
-                if not kept or not _has_valid_origin_source(kept):
+                kept = [s for s in sources if not selected_source(s)]
+                if len(kept) == len(sources):
+                    continue
+                if not kept:
                     cf.unlink()
                     adjust_file_count(cf, -1)
                     removed_cnt += 1
@@ -716,13 +1071,17 @@ def run_remove_cas_backup_account_replicas(
                 db, deletable_snaps, trigger="cas_remove_backup_account", reason=f"按备盘移除 CAS 副本 ({acc_name})",
                 eff_cas_root=eff_cas_root, scrub_err=scrub_err, evict_account_path=evict_account_path, session_bind=session_bind,
             )
-        remaining_ids = [rid for rid in replica_ids_all if rid not in marked_remote_ids]
-        replicas_marked_deleted = len(marked_remote_ids) + mark_replica_ids_deleted(db, remaining_ids, session_bind=session_bind)
+        replicas_marked_deleted = (len(marked_remote_ids) if delete_remote_replicas else
+                                   mark_replica_ids_deleted(db, replica_ids_all, session_bind=session_bind,
+                                                            backup_account=aid))
         evict_account(aid)
+        evict_cas_dataplane({aid})
         clear_cooldown()
 
+    failed = len(replica_ids_all) - replicas_marked_deleted if delete_remote_replicas and not dry_run else 0
     return {
-        "ok": True, "dry_run": bool(dry_run), "account_id": aid, "account_name": acc_name, "drive_type": acc_drive,
+        "ok": not failed, "dry_run": bool(dry_run), "account_id": aid, "account_name": acc_name, "drive_type": acc_drive,
+        "remote_failed": failed, "remote_blocked_count": len(remote_blocked),
         "delete_remote_replicas": bool(delete_remote_replicas),
         "manifests_to_update": len(manifests_to_update), "manifests_to_remove": len(manifests_to_remove),
         "manifests_updated": updated_cnt, "manifests_removed": removed_cnt, "paths": preview_paths[:50],
@@ -731,11 +1090,12 @@ def run_remove_cas_backup_account_replicas(
         "remote_candidates": remote_candidates[:100], "remote_deleted": remote_deleted,
         "remote_reclaimed_bytes": remote_reclaimed_bytes, "remote_blocked": remote_blocked[:50], "remote_errors": remote_errors[:20],
         "message": (
-            f"[预览] 备盘 {acc_name}：更新 {len(manifests_to_update)} 份 / 移除 {len(manifests_to_remove)} 份 .cas、清理 {len(replica_ids_all)} 条台账"
-            + (f"、回收 {len(remote_candidates)} 个远端 /cas/ 副本" if delete_remote_replicas else "")
+            f"[预览] 备盘 {acc_name}：更新 {len(manifests_to_update)} 份 / 移除 {len(manifests_to_remove)} 份 .cas"
+            + (f"、尝试回收 {len(remote_candidates)} 个远端副本，拦截 {len(remote_blocked)} 个"
+               if delete_remote_replicas else f"、仅解绑 {len(replica_ids_all)} 条台账")
             if dry_run
             else f"已移除备盘 {acc_name}：更新 {updated_cnt} 份 / 移除 {removed_cnt} 份 .cas、清理 {replicas_marked_deleted} 条台账"
-            + (f"，并移入回收站 {remote_deleted} 个远端 /cas/ 副本" if delete_remote_replicas else "")
+            + (f"，已回收 {remote_deleted} 个远端副本，失败 {failed} 条已保留台账" if delete_remote_replicas else "，未删除远端文件")
         ),
     }
 
@@ -759,28 +1119,6 @@ def run_batch_delete_cas_assets(
 ) -> dict[str, Any]:
     """批量删除多条选中 CAS 资产：空数组严格返回 0 条拒全库、上限 200 条、逐条路径穿越/软链校验与迅雷/光鸭物理强删阻断。"""
     raw_list = list(store_rel_paths or [])
-    if not raw_list:
-        return {
-            "ok": True,
-            "dry_run": bool(dry_run),
-            "delete_remote_replicas": bool(delete_remote_replicas),
-            "requested_count": 0,
-            "matched_count": 0,
-            "deleted_manifests": 0,
-            "replica_records_count": 0,
-            "replicas_marked_deleted": 0,
-            "remote_candidate_count": 0,
-            "remote_reclaimable_bytes": 0,
-            "remote_candidates": [],
-            "remote_deleted": 0,
-            "remote_reclaimed_bytes": 0,
-            "remote_blocked": [],
-            "remote_errors": [],
-            "skipped": [],
-            "paths": [],
-            "message": "未选中任何 CAS 资产，已安全跳过（0 条）",
-        }
-
     deduped: list[str] = []
     seen: set[str] = set()
     for item in raw_list:
@@ -902,3 +1240,140 @@ def run_batch_delete_cas_assets(
             + (f"，并移入回收站 {remote_deleted} 个远端 /cas/ 副本" if delete_remote_replicas else "")
         ),
     }
+
+
+def gc_int(value: Any) -> int:
+    try:
+        return max(0, int(value)) if not isinstance(value, bool) else 0
+    except (ValueError, TypeError, OverflowError) as exc:
+        logger.debug("CAS invalid numeric field: %s", type(exc).__name__)
+        return 0
+
+
+def has_gc_fingerprint(data: dict) -> bool:
+    hashes = data.get("hashes")
+    if not isinstance(hashes, dict):
+        return False
+    size = gc_int(data.get("size") or hashes.get("size"))
+    if not size or (hashes.get("size") and size != gc_int(hashes["size"])):
+        return False
+    return any(isinstance(hashes.get(k), str) and re.fullmatch(rf"[a-fA-F0-9]{{{n}}}", hashes[k].strip())
+               for k, n in (("md5", 32), ("sha1", 40)))
+
+
+def is_dormant_manifest(data: dict) -> bool:
+    return data.get("dormant_by_gc") is True and has_gc_fingerprint(data)
+
+
+def read_gc_manifest(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("sources"), list):
+            return data
+    except (ValueError, OSError) as exc:
+        logger.debug("CAS manifest unavailable: %s", type(exc).__name__)
+    return {}
+
+
+def gc_manifest_paths(store: Path):
+    """Stream local registrations. Provider listings are used only to verify a selected object."""
+    if not store.is_dir() or store.is_symlink():
+        return
+    for path in store.rglob("*.cas"):
+        safe = resolve_safe_cas_target(store, path.relative_to(store))
+        if safe and safe.is_file():
+            yield safe
+
+
+def gc_source_pair(src: dict) -> tuple[int, str]:
+    return gc_int(src.get("account_id")), str(src.get("fid") or src.get("file_id") or "").strip()
+
+
+def gc_source_path(src: dict) -> str:
+    return str(src.get("path") or src.get("remote_path") or "").strip()
+
+
+def gc_source_live(src: dict, enabled: set[int]) -> bool:
+    aid, fid = gc_source_pair(src)
+    return bool(aid in enabled and (fid or gc_source_path(src)) and src.get("state", "active") == "active")
+
+
+def gc_source_timestamp(value: Any) -> float:
+    if not value:
+        return 0.0
+    try:
+        if isinstance(value, (float, int)):
+            return float(value) if 0 < value < 253402300800 else 0.0
+        dt = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return max(0.0, (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp())
+    except (ValueError, TypeError, OSError, OverflowError) as exc:
+        logger.debug("CAS invalid timestamp: %s", type(exc).__name__)
+        return 0.0
+
+
+def _finish_gc_claim(snap, bind):
+    """A concurrent rematerialization can have reused this row for a different fid."""
+    from sqlalchemy import update
+    from app.db.session import session_scope
+
+    rep = MediaReplica
+    with session_scope(bind=bind) as writer:
+        writer.execute(update(rep).where(
+            rep.id == snap["replica_id"], rep.state == "evicting", rep.replica_role == "cas_backup",
+            rep.replica_account_id == snap["replica_account_id"],
+            rep.replica_fid == snap["replica_fid"], rep.replica_path == snap["replica_path"],
+        ).values(state="deleted", updated_at=datetime.now(timezone.utc)))
+
+
+def _verified_gc_adapter(snap, root, bind):
+    """An old registration cannot authorize removal of a moved object or a replacement."""
+    from app.db.session import session_scope
+    from app.extensions.adapters.adapter_factory import AdapterFactory
+    from app.extensions.adapters.replica_directory import replica_directory
+    from app.extensions.runtime.adapter_registry import AdapterRegistry
+    from app.services.lsdir_engine.profiles import get_drive_scan_profile
+
+    path = snap["replica_path"]
+    if not _is_remote_path_within_cas_root(path, root):
+        raise ValueError("CAS path outside managed root")
+    with session_scope(bind=bind, auto_commit=False) as db:
+        account = db.get(DriveAccount, snap["replica_account_id"])
+        if not account or not account.enabled or account.drive_type != snap["replica_drive_type"]:
+            raise ValueError("CAS target unavailable")
+        drive, name, cookie = account.drive_type, account.name, account.cookie
+        generation = (account.id, account.credential_epoch)
+        config = AdapterRegistry.parse_config_json(drive, account.config_json, cookie)
+    adapter = AdapterFactory.create_adapter(drive, cookie=cookie or "", config=config, account_name=name,
+                                            generation=generation)
+    if not getattr(adapter, "is_active", False) and adapter.init() is False:
+        raise ValueError("CAS adapter unavailable")
+    root_fid = str(get_drive_scan_profile(drive).root_fid or "0")
+
+    class Directory:
+        def ls_dir(self, parent):
+            # replica_directory uses a logical "0" root, including providers whose physical root is "/".
+            if parent != "0" or root_fid == "0":
+                return adapter.ls_dir(parent)
+            reply = adapter.ls_dir(root_fid)
+            data = reply.get("data") or {}
+            if not isinstance(data.get("list"), list):
+                raise ValueError("unverified root directory")
+            rows = [dict(row) for row in data["list"]]
+            for row in rows:
+                for key in ("parent_fid", "pid", "pdir_fid"):
+                    if row.get(key) == root_fid:
+                        row[key] = "0"
+            return dict(reply, data=dict(data, list=rows))
+
+    parent, leaf = normalize_replica_rel_path(path).rsplit("/", 1)
+    chain, entries = replica_directory(Directory(), "/" + parent, confirm_ancestors=True)
+    matches = [r for r in entries if (r.get("file_name") or r.get("name")) == leaf]
+    if len(matches) != 1:
+        raise ValueError("CAS object missing or ambiguous")
+    row = matches[0]
+    if (str(row.get("fid") or row.get("file_id") or row.get("id") or "") != snap["replica_fid"]
+            or row.get("dir") or row.get("is_dir") or not snap["file_size"]
+            or gc_int(row.get("size") or row.get("file_size")) != snap["file_size"]
+            or any(str(row[k]) != chain[-1] for k in ("parent_fid", "pid", "pdir_fid") if row.get(k) is not None)):
+        raise ValueError("CAS object identity changed")
+    return adapter

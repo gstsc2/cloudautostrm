@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import ipaddress
 import logging
@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 from app.core.net_safety import validate_outbound_url
 from app.core.version import APP_VERSION
+from app.services.community_rules_bundle import get_drive_risk_hints
 
 logger = logging.getLogger(__name__)
 
@@ -407,16 +408,33 @@ def normalize_drive_type_key(drive_type: str | None) -> str:
     return dt
 
 
+def _apply_risk_hints(profile: DriveScanProfile) -> DriveScanProfile:
+    hints = get_drive_risk_hints().get(profile.drive_type)
+    if not hints:
+        return profile
+    updates = {}
+    if "default_rps_x100" in hints:
+        rps = hints["default_rps_x100"] / 100.0
+        updates["default_rps"] = round(max(profile.min_rps, min(profile.max_rps, rps)), 2)
+    if "default_concurrency" in hints:
+        updates["default_concurrency"] = max(1, min(profile.max_concurrency, hints["default_concurrency"]))
+    for key in ("rate_limit_cooldown_sec", "risk_cooldown_sec"):
+        if key in hints:
+            updates[key] = float(hints[key])
+    return replace(profile, **updates) if updates else profile
+
+
 def get_drive_scan_profile(drive_type: str | None) -> DriveScanProfile:
     key = normalize_drive_type_key(drive_type)
-    return _DRIVE_SCAN_PROFILES.get(key, _FALLBACK_PROFILE)
+    return _apply_risk_hints(_DRIVE_SCAN_PROFILES.get(key, _FALLBACK_PROFILE))
 
 
 def list_drive_scan_profiles() -> dict[str, dict[str, Any]]:
     from app.core.settings import get_settings
 
     include_openlist = bool(get_settings().enable_openlist_drive_plugin)
-    return {k: v.to_dict() for k, v in _DRIVE_SCAN_PROFILES.items() if include_openlist or k != "openlist"}
+    return {k: _apply_risk_hints(v).to_dict() for k, v in _DRIVE_SCAN_PROFILES.items()
+            if include_openlist or k != "openlist"}
 
 
 def _parse_optional_float(val: Any) -> float | None:

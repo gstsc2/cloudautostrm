@@ -92,6 +92,7 @@ class Auto_unarchive:
                     probe_name,
                     media_type=str(task.get("tmdb_media_type") or "").strip().lower(),
                     tmdb_title=tmdb_series_title,
+                    tmdb_id=task.get("tmdb_id"),
                     tmdb_year=int(task["tmdb_year"]) if isinstance(task.get("tmdb_year"), int) else None,
                     tv_seasons=task.get("tmdb_tv_seasons") if isinstance(task.get("tmdb_tv_seasons"), list) else None,
                     tv_seasons_full=task.get("tmdb_tv_seasons_full") if isinstance(task.get("tmdb_tv_seasons_full"), list) else None,

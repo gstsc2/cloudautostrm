@@ -5,7 +5,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, Query, Request
 from sqlalchemy.orm import Session
 
-from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.deps import CurrentUser, get_current_user, get_current_user_scoped, require_permissions, require_permissions_scoped
 from app.core.net_safety import get_client_ip
 from app.core.errors import bad_request
 from app.core.permissions import TASK_READ, TASK_WRITE
@@ -20,6 +20,12 @@ from app.schemas.system_settings import (
     UserUiPreferencesPatchIn,
 )
 from app.services import audit
+from app.services.runtime_memory_profile import (
+    MemoryProfileIn,
+    MemoryProfileOut,
+    get_runtime_memory_profile,
+    update_runtime_memory_profile,
+)
 from app.services.login_background import (
     get_login_background_config,
     get_public_login_background,
@@ -40,6 +46,20 @@ from app.services.user_ui_preferences import (
 
 router = APIRouter()
 settings_router = APIRouter()
+
+
+@router.get("/memory-profile", dependencies=[Depends(require_permissions(TASK_READ))])
+def memory_profile(db: Session = Depends(get_db)) -> MemoryProfileOut:
+    return get_runtime_memory_profile(db)
+
+
+@router.put("/memory-profile", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
+def put_memory_profile(
+    request: Request,
+    payload: MemoryProfileIn,
+    current: CurrentUser = Depends(get_current_user_scoped),
+) -> MemoryProfileOut:
+    return update_runtime_memory_profile(payload, actor_user_id=current.user.id, ip=get_client_ip(request))
 
 
 @router.get("/save-rules", response_model=SaveRuleConfigOut, dependencies=[Depends(require_permissions(TASK_READ))])

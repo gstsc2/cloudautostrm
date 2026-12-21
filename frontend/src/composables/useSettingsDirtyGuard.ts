@@ -1,4 +1,4 @@
-import { onBeforeUnmount } from 'vue'
+import { onBeforeUnmount, shallowReactive, watch } from 'vue'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 
 type DirtyChecker = () => boolean
@@ -9,7 +9,8 @@ interface DirtyEntry {
   onDiscard?: DirtyDiscardHandler
 }
 
-const activeCheckers = new Map<symbol, DirtyEntry>()
+// Settings sections register after the page mounts, including on a direct URL load.
+const activeCheckers = shallowReactive(new Map<symbol, DirtyEntry>())
 
 export function registerSettingsDirtyChecker(checker: DirtyChecker, onDiscard?: DirtyDiscardHandler) {
   const token = Symbol('settings-dirty')
@@ -45,8 +46,31 @@ export function discardAllDirtySettings(): void {
   }
 }
 
+// Reload only the current section and keep its draft until the request succeeds.
+export function confirmSettingsReload(section: string, action: string) {
+  return useConfirmDialog().confirm({
+    title: `当前${section}还有未保存的修改`,
+    description: `${action}将丢弃这些改动，确定继续吗？`,
+    confirmText: `放弃修改并${action}`,
+    cancelText: '继续编辑',
+    variant: 'destructive',
+  })
+}
+
 export function useSettingsDirtyGuard() {
   const { confirm } = useConfirmDialog()
+
+  if (typeof window !== 'undefined') {
+    watch(hasAnyDirtySettings, (dirty, _, onCleanup) => {
+      if (!dirty) return
+      const beforeUnload = (event: BeforeUnloadEvent) => {
+        event.preventDefault()
+        event.returnValue = ''
+      }
+      window.addEventListener('beforeunload', beforeUnload)
+      onCleanup(() => window.removeEventListener('beforeunload', beforeUnload))
+    }, { immediate: true, flush: 'sync' })
+  }
 
   async function confirmLeaveIfDirty(customDesc?: string): Promise<boolean> {
     if (!hasAnyDirtySettings()) return true

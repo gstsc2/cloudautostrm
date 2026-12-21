@@ -13,6 +13,9 @@ from app.services.media_parser.types import (
 
 # 高频港台/动漫繁体 → 简体一对一映射表（零外部 C 依赖）
 _TRAD_TO_SIMP_PAIRS: tuple[tuple[str, str], ...] = (
+    ("員", "员"), ("靂", "雳"), ("樞", "枢"), ("譚", "谭"), ("爾", "尔"),
+    ("窯", "窑"), ("駛", "驶"), ("嶼", "屿"), ("橫", "横"),
+    ("戶", "户"), ("爲", "为"), ("衆", "众"), ("綫", "线"), ("峯", "峰"), ("羣", "群"), ("祕", "秘"),
     ("進", "进"), ("擊", "击"), ("俠", "侠"), ("義", "义"), ("風", "风"), ("雲", "云"),
     ("龍", "龙"), ("傳", "传"), ("戰", "战"), ("國", "国"), ("無", "无"), ("愛", "爱"),
     ("時", "时"), ("間", "间"), ("夢", "梦"), ("記", "记"), ("錄", "录"), ("語", "语"),
@@ -73,7 +76,7 @@ _TRAD_TO_SIMP_PAIRS: tuple[tuple[str, str], ...] = (
     ("斷", "断"), ("連", "连"), ("畢", "毕"), ("勝", "胜"), ("敗", "败"), ("輸", "输"),
     ("贏", "赢"), ("奪", "夺"), ("亞", "亚"), ("獎", "奖"), ("盃", "杯"), ("稱", "称"),
     ("遠", "远"), ("內", "内"), ("側", "侧"), ("頂", "顶"), ("盡", "尽"), ("滿", "满"),
-    ("虧", "亏"), ("餘", "余"), ("個", "个"), ("夥", "伙"), ("黨", "党"), ("係", "系"),
+    ("虧", "亏"), ("慶", "庆"), ("餘", "余"), ("個", "个"), ("夥", "伙"), ("黨", "党"), ("係", "系"),
     ("質", "质"), ("譯", "译"), ("壓", "压"), ("佈", "布"), ("賞", "赏"), ("爛", "烂"),
     ("綜", "综"), ("藝", "艺"), ("陸", "陆"), ("臺", "台"), ("歐", "欧"), ("烏", "乌"),
     ("蘭", "兰"), ("紐", "纽"), ("倫", "伦"), ("羅", "罗"), ("麥", "麦"), ("韓", "韩"),
@@ -81,6 +84,7 @@ _TRAD_TO_SIMP_PAIRS: tuple[tuple[str, str], ...] = (
     ("鍊", "链"), ("鏈", "链"), ("鋸", "锯"), ("職", "职"), ("迴", "回"), ("櫻", "樱"),
     ("鳴", "鸣"), ("澤", "泽"), ("遙", "遥"), ("蒼", "苍"), ("瓊", "琼"), ("瑤", "瑶"),
     ("鳳", "凤"), ("嵐", "岚"), ("淵", "渊"), ("凜", "凛"), ("熾", "炽"), ("燼", "烬"),
+    ("訣", "诀"), ("誅", "诛"),
     ("魘", "魇"), ("魅", "魅"), ("軀", "躯"), ("骸", "骸"), ("詭", "诡"), ("謎", "谜"),
     ("諜", "谍"), ("劍", "剑"), ("鋒", "锋"), ("鎧", "铠"), ("煉", "炼"), ("獄", "狱"),
     ("審", "审"), ("懲", "惩"), ("懺", "忏"), ("憐", "怜"), ("戀", "恋"), ("懼", "惧"),
@@ -294,7 +298,9 @@ _RE_LEADING_PLATFORM_PREFIX = re.compile(
 
 # 新番前缀与港台地区/字幕尾标剥离
 _RE_ANIME_SEASON_PREFIX = re.compile(
-    r"^(?:[\s★☆※●◆■]*[\[【(（]?\s*(?:19|20)?\d{0,2}年?\s*\d{1,2}月新番\s*[\]】)）]?[\s★☆._\-/|]*(?=$|[\s\[【(（\u4e00-\u9fffA-Za-z0-9]))+",
+    # 每个前缀独立提交。引导符和括号内空白各只扫描一次，年份数字仍可回退给月份。
+    r"^(?>[\s★☆※●◆■]*+(?:[\[【(（]\s*+)?(?:19|20)?\d{0,2}年?\s*+\d{1,2}月新番"
+    r"(?:\s*+[\]】)）])?[\s★☆._\-/|]*(?=$|[\s\[【(（\u4e00-\u9fffA-Za-z0-9]))+",
     re.I,
 )
 _RE_ANIME_NOISE_TAGS = re.compile(
@@ -332,7 +338,8 @@ _RE_HAS_ANTI_CENSOR_SIGNAL = re.compile(r"(?<=[\u4e00-\u9fff])[!@#$%^&*｜＊丶
 # 单汉字间防和谐插符折叠（繁_花 → 繁花、黑·神·话·悟·空 → 黑神话悟空、流｜浪｜地｜球｜2 → 流浪地球2、满＊江＊红 → 满江红），
 # 严防破坏多字译名（哈利·波特）、英文下划线（Spider_Man）或联合字幕组（[漫猫字幕组&爱恋字幕社]）
 _RE_SINGLE_CJK_INTERLEAVED = re.compile(
-    r"(?<![\u4e00-\u9fff])([\u4e00-\u9fff](?:[_\u00b7\u30fb\uff5c\uff0a][\u4e00-\u9fff])+(?:[\uff5c\uff0a_](?=\d(?![\d])))?)(?![\u4e00-\u9fff])"
+    r"(?<![\u4e00-\u9fff])([\u4e00-\u9fff](?:[_·・｜＊][\u4e00-\u9fff])+"
+    r"(?:[｜＊_](?=\d(?!\d))|[·・](?=\d+(?:\b|_)))?)(?![\u4e00-\u9fff])"
 )
 _RE_SINGLE_CJK_SEP = re.compile(r"[_\u00b7\u30fb\uff5c\uff0a]+")
 _RE_EDGE_ANTI_CENSOR_NOISE = re.compile(
@@ -554,52 +561,9 @@ def rescue_obfuscated_bracket_title(raw: str | None) -> str:
 
 
 def extract_homophone_dir_hint(parent_dir: str | None, *, skip_names: set[str] | frozenset[str] = frozenset()) -> str:
-    """将防和谐谐音/符号干扰目录路径洗成紧凑中文候选（如 `厚毁/油期-` → `厚毁油期`）。"""
-    segs = [s.strip()[:512] for s in str(parent_dir or "").replace("\\", "/").split("/") if s.strip()]
-    if not segs:
-        return ""
-    skip_low = {s.lower() for s in skip_names} | STOP_ROOT_DIRS | TRANSPARENT_WRAPPER_DIRS
-    tail_cjk_frags: list[str] = []
-    frag_has_obf = False
-    for seg in reversed(segs[-3:]):
-        if is_transparent_wrapper_dir(seg):
-            break
-        if has_anti_censor_obfuscation(seg):
-            frag_has_obf = True
-        cleaned = re.sub(r"[\s\-_/·・.,，、|~*+!@#$%^&丶丿丨]+", "", seg)
-        if (
-            cleaned
-            and cleaned.lower() not in skip_low
-            and seg.lower() not in skip_low
-            and not is_transparent_wrapper_dir(cleaned)
-            and _RE_ONLY_CJK_OR_NOISE.match(seg)
-            and 1 <= len(cleaned) <= 3
-        ):
-            tail_cjk_frags.append(cleaned)
-        else:
-            break
-    if len(tail_cjk_frags) >= 2:
-        joined = "".join(reversed(tail_cjk_frags))
-        if frag_has_obf:
-            joined, _ = clean_anti_censorship_text(joined, force_obfuscated=True)
-        if 2 <= len(joined) <= 12:
-            return joined
+    from app.services import pro_engine_bridge as _pro
 
-    leaf = segs[-1]
-    if leaf.lower() not in skip_low:
-        rescued_leaf = rescue_obfuscated_bracket_title(leaf)
-        if rescued_leaf != leaf and _RE_CJK_CHAR.search(rescued_leaf):
-            cleaned_rescued, _ = clean_anti_censorship_text(rescued_leaf)
-            compacted = re.sub(r"^[\s\-_·・.,|~*+!@#$%^&丶丿丨]+|[\s\-_·・.,|~*+!@#$%^&丶丿丨]+$", "", cleaned_rescued)
-            if len(compacted) >= 2:
-                return compacted
-        if _RE_INTER_CJK_NOISE.search(leaf):
-            cleaned_leaf, detected = clean_anti_censorship_text(leaf)
-            compacted = _RE_INTER_CJK_NOISE.sub("", cleaned_leaf) if not detected else cleaned_leaf
-            compacted = re.sub(r"^[\s\-_·・.,|~*+!@#$%^&丶丿丨]+|[\s\-_·・.,|~*+!@#$%^&丶丿丨]+$", "", compacted)
-            if compacted != leaf and len(compacted) >= 2:
-                return compacted
-    return ""
+    return _pro.call("identify", "extract_homophone_dir_hint", "", parent_dir, skip_names=skip_names)
 
 
 def _is_generic_savepath(savepath: str | None) -> bool:

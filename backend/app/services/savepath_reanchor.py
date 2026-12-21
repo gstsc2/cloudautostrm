@@ -95,6 +95,7 @@ def find_account_managed_root(
     account_name: str | None = None,
     drive_type: str | None = None,
     mode: str = "transfer",
+    strict_account: bool = False,
 ) -> tuple[str, str]:
     """查询目标账号/网盘的受管根目录（`mode='transfer'` 或 `'library'`）。"""
     mode_norm = "library" if str(mode or "").strip().lower() == "library" else "transfer"
@@ -113,7 +114,8 @@ def find_account_managed_root(
                 if not dt_norm:
                     dt_norm = cand_dt
 
-    same_type_accounts = _ordered_enabled_accounts(db, drive_type=dt_norm or None)
+    # 自动故障切换只能使用指定账号自己的根，不能借同盘其他账号的路径。
+    same_type_accounts = [] if strict_account else _ordered_enabled_accounts(db, drive_type=dt_norm or None)
     if target_acc is None and same_type_accounts:
         target_acc = same_type_accounts[0]
 
@@ -253,6 +255,16 @@ def collect_other_drive_managed_roots(
     return roots
 
 
+def reanchor_blocked(path, meta) -> bool:
+    if not isinstance(meta, dict):
+        return False
+    applied = str(meta.get("applied_path") or "").strip()
+    relative = str(meta.get("relative_subpath") or "").replace("\\", "/")
+    return (meta.get("user_customized") is True
+            or bool(applied and normalize_cloud_path(applied) != normalize_cloud_path(path))
+            or any(part.strip() == ".." for part in relative.split("/")))
+
+
 def compute_reanchored_savepath(
     *,
     current_savepath: str,
@@ -276,8 +288,17 @@ def compute_reanchored_savepath(
     if not norm_cur or not norm_target or norm_target == "/":
         return norm_cur or current_savepath, meta, None
 
-    if meta is not None and meta.get("user_customized") is True:
+    if reanchor_blocked(norm_cur, meta):
         return norm_cur, meta, None
+
+    # 根目录本身对应空相对路径。先处理嵌套根，避免误判为已在目标目录。
+    previous = normalize_cloud_path((meta or {}).get("managed_root"))
+    if norm_cur != "/" and (norm_cur == previous or any(
+            norm_cur == normalize_cloud_path(r) for r in known_other_roots)):
+        updated = {**(meta or {}), "drive_type": dt_norm, "managed_root": norm_target,
+                   "relative_subpath": "", "applied_path": norm_target, "user_customized": False}
+        updated.setdefault("mode", "transfer")
+        return norm_target, updated, "cross_drive_reanchor:root" if norm_target != norm_cur else None
 
     # 已处于目标网盘受管根内，无需搬动
     if is_cloud_path_within(norm_cur, norm_target):
@@ -295,13 +316,6 @@ def compute_reanchored_savepath(
 
     # 路径 A：显式 savepath_auto 元数据（前端推荐路径写入）
     if meta is not None:
-        applied_raw = str(meta.get("applied_path") or "").strip()
-        if applied_raw:
-            norm_applied = normalize_cloud_path(applied_raw)
-            if norm_applied and norm_cur != norm_applied:
-                # 用户在建任务后通过编辑/API 手动改过保存路径，严格保守不覆写
-                return norm_cur, meta, None
-
         rel = str(meta.get("relative_subpath") or "").strip().replace("\\", "/").strip("/")
         if not rel:
             old_root = normalize_cloud_path(str(meta.get("managed_root") or ""))

@@ -1,11 +1,12 @@
 {
   "name": "cloudautostrm",
   "private": true,
-  "version": "3.2.6",
+  "version": "3.5.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "test": "vitest run",
+    "test:run": "vitest run",
     "build": "vue-tsc -b && vite build",
     "gen:openapi": "openapi-typescript ./openapi.json -o ./src/types/openapi.gen.ts",
     "preview": "vite preview"

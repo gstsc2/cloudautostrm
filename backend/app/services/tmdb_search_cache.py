@@ -69,7 +69,7 @@ def get_cached_search(
             except (TypeError, ValueError) as _exc:
                 logger.debug("handled exception at services/tmdb_search_cache.py:60: %s", _exc)
                 return None
-            if not isinstance(raw_parsed, list):
+            if not isinstance(raw_parsed, list) or not raw_parsed:
                 return None
             parsed = raw_parsed
             row_id = int(row.id)
@@ -102,7 +102,8 @@ def put_cached_search(
     ttl_hours: int = DEFAULT_SEARCH_TTL_HOURS,
 ) -> TMDBSearchCache | None:
     lang, mt, q, y = _norm_key(language, media_type, query, year)
-    if not q:
+    if not q or not results:
+        # F-04: 空结果绝不写入 24h DB 持久负缓存（防反代异常或新剧刚上架锁死 24 小时）
         return None
     if sqlite_session_holds_write_lock(db):
         logger.debug("tmdb_search_cache put skipped (caller holds sqlite write lock) q=%r", q)

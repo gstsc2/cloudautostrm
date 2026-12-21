@@ -16,6 +16,12 @@ from app.services.media_parser import (
     resolve_season_single,
 )
 from app.services.media_parser.normalizers import parse_cn_number
+from app.services.media_tags import (
+    clean_rendered_filename,
+    escape_tmdb_id_wrapper,
+    extract_media_tags,
+    template_tmdb_id,
+)
 from app.services.monitor_organize.episode_seq import (
     SHARED_VARIETY_VERSION_TAGS as _SHARED_VARIETY_VERSION_TAGS,
 )
@@ -456,11 +462,14 @@ def _try_tmdb_season_direct_target(
     variety_episode_mode: str | None,
     parent_dir: str,
     trace_tag: str | None,
+    rename_template: str | None = None,
+    tmdb_id: int | str | None = None,
 ) -> tuple[bool, str | None]:
     """追剧 tmdb_season 精确对齐模式。返回 `(handled, target_name)`。"""
     if str(variety_episode_mode or "").strip().lower() != "tmdb_season" or not tv_seasons_full:
         return False, None
     from app.services.monitor_organize import tmdb_season_matcher
+    from app.services.monitor_organize.naming import add_variety_template_id
 
     has_explicit_regular_se = bool(re.search(r"(?<![A-Za-z0-9])S0*[1-9]\d?E\d{1,4}(?![A-Za-z0-9])", base, re.I))
     has_var_sig = bool(
@@ -491,6 +500,7 @@ def _try_tmdb_season_direct_target(
             ext=ext,
             min_ep_width=min_w,
         )
+        target_name = add_variety_template_id(target_name, rename_template, tmdb_id)
         _trace(trace_tag, f"tmdb_season matched S{mres.season:02d}E{mres.episode:0{min_w}d} -> {target_name!r}")
         return True, target_name
     return True, None
@@ -611,6 +621,7 @@ def guessit_episode_target(
     file_name: str,
     *,
     series_title: str | None = None,
+    tmdb_id: int | str | None = None,
     tv_seasons: list[dict] | None = None,
     tv_seasons_full: list[dict] | None = None,
     rename_template: str | None = None,
@@ -655,6 +666,7 @@ def guessit_episode_target(
         origin, base, ext,
         series_title=series_title, signals=signals, tv_seasons_full=tv_seasons_full,
         variety_episode_mode=variety_episode_mode, parent_dir=parent_dir, trace_tag=trace_tag,
+        rename_template=rename_template, tmdb_id=tmdb_id,
     )
     if handled:
         return tmdb_season_target
@@ -724,7 +736,6 @@ def guessit_episode_target(
         else:
             template = template.replace("{ext}", " - {variety_suffix}{ext}", 1)
 
-    from app.services.media_tags import extract_media_tags
     from app.services.monitor_organize.naming import truncate_filename_utf8
 
     tags = extract_media_tags(origin)
@@ -733,6 +744,7 @@ def guessit_episode_target(
     ctx = _SafeDict(
         {
             **tags,
+            "tmdb_id": template_tmdb_id(tmdb_id),
             "title": title,
             "title_dot": _dot_title(title),
             "title_clean": title.replace(" ", ""),
@@ -759,19 +771,11 @@ def guessit_episode_target(
         }
     )
     try:
-        target = template.format_map(ctx)
+        target = escape_tmdb_id_wrapper(template).format_map(ctx)
     except Exception as exc:
         _trace(trace_tag, f"template.format failed: {exc}")
         target = f"{title}.S{season:02d}E{episode:02d}{ext}"
-    cleaned_target = _RE_INVALID_FS.sub(" ", str(target or ""))
-    cleaned_target = re.sub(r"\.+\s*-\s+", " - ", cleaned_target)
-    cleaned_target = re.sub(r"\s*\.\s*", ".", cleaned_target)
-    cleaned_target = re.sub(r"\.{2,}", ".", cleaned_target)
-    cleaned_target = re.sub(r"\s*-\s*(?=\.)", "", cleaned_target)
-    target = _RE_SPACES.sub(" ", cleaned_target).strip()
-    if ext and not target.lower().endswith(ext.lower()):
-        target = f"{target}{ext}"
-    return truncate_filename_utf8(target.strip(". "))
+    return truncate_filename_utf8(clean_rendered_filename(target, ext=ext))
 
 
 def guessit_episode_numbers(
@@ -831,6 +835,7 @@ def guessit_media_target(
     file_name: str,
     *,
     media_type: str | None = None,
+    tmdb_id: int | str | None = None,
     tmdb_title: str | None = None,
     tmdb_year: int | None = None,
     tv_seasons: list[dict] | None = None,
@@ -856,6 +861,7 @@ def guessit_media_target(
         return guessit_episode_target(
             file_name,
             series_title=tmdb_title,
+            tmdb_id=tmdb_id,
             tv_seasons=tv_seasons,
             tv_seasons_full=tv_seasons_full,
             rename_template=tv_rename_template,
@@ -894,12 +900,12 @@ def guessit_media_target(
     template = str(movie_rename_template or "").strip() or "{title_dot}.{year}{ext}"
     if "{ext}" not in template:
         template = f"{template}{{ext}}"
-    from app.services.media_tags import extract_media_tags
 
     tags = extract_media_tags(origin)
     ctx = _SafeDict(
         {
             **tags,
+            "tmdb_id": template_tmdb_id(tmdb_id),
             "title": title,
             "title_dot": dot,
             "title_clean": title.replace(" ", ""),
@@ -916,21 +922,18 @@ def guessit_media_target(
         }
     )
     try:
-        target = template.format_map(ctx)
+        target = escape_tmdb_id_wrapper(template).format_map(ctx)
     except Exception as exc:
         _trace(trace_tag, f"movie template.format failed: {exc}")
         target = f"{dot}.{year}{ext}" if year else f"{dot}{ext}"
-    target = re.sub(r"\(\s*\)", "", _RE_SPACES.sub(" ", re.sub(r"\.{2,}", ".", re.sub(r"\s*\.\s*", ".", _RE_INVALID_FS.sub(" ", str(target or "")))))).strip()
-    if ext and not target.lower().endswith(ext.lower()):
-        target = f"{target}{ext}"
-    return target.strip(". ")
+    return clean_rendered_filename(target, ext=ext)
 
 
 def resolve_drama_ai_fallback_target(
     filename: str,
     *,
     media_type: str | None = None,
-    tmdb_id: int | None = None,
+    tmdb_id: int | str | None = None,
     tmdb_title: str | None = None,
     tmdb_year: int | None = None,
     parent_dir: str = "",
@@ -946,6 +949,7 @@ def resolve_drama_ai_fallback_target(
     title = str(tmdb_title or "").strip()
     if not filename or not title:
         return None
+    id_text = template_tmdb_id(tmdb_id)
     try:
         from app.db.session import SessionLocal
         from app.services.monitor_organize import ai_provider
@@ -956,8 +960,8 @@ def resolve_drama_ai_fallback_target(
                 state["failures"] = 3
                 return None
             candidates = (
-                [{"tmdb_id": int(tmdb_id), "media_type": "movie" if str(media_type or "").lower() == "movie" else "tv", "title": title, "year": tmdb_year}]
-                if (tmdb_id and int(tmdb_id) > 0)
+                [{"tmdb_id": int(id_text), "media_type": "movie" if str(media_type or "").lower() == "movie" else "tv", "title": title, "year": tmdb_year}]
+                if id_text
                 else []
             )
             ai_res = ai_provider.identify_with_ai(
@@ -979,12 +983,13 @@ def resolve_drama_ai_fallback_target(
     state["failures"] = 0
     mt = "movie" if str(media_type or ai_res.get("media_type") or "").lower() == "movie" else "tv"
     ext = os.path.splitext(filename)[1] or ""
+    rendered = _SafeDict(title=title, title_dot=_dot_title(title), tmdb_id=id_text, ext=ext)
     if mt == "movie":
         tpl = str(movie_rename_template or "").strip() or "{title}.{year}{ext}"
         yr = str(tmdb_year or ai_res.get("year") or "").strip()
         try:
-            out = re.sub(r"\.{2,}", ".", tpl.format_map(_SafeDict({"title": title, "title_dot": _dot_title(title), "year": yr, "ext": ext}))).strip(".")
-            return out or None
+            rendered["year"] = yr
+            return clean_rendered_filename(escape_tmdb_id_wrapper(tpl).format_map(rendered), ext=ext) or None
         except Exception as exc:
             logger.debug("drama AI fallback movie format failed: %s", exc)
             return f"{title}.{yr}{ext}" if yr else f"{title}{ext}"
@@ -998,14 +1003,11 @@ def resolve_drama_ai_fallback_target(
     if ep <= 0:
         return None
     tpl = str(tv_rename_template or "").strip() or "{title}.S{season}E{episode}{ext}"
-    rendered = _SafeDict(
-        {
-            "title": title, "title_dot": _dot_title(title), "year": str(tmdb_year or ""),
-            "season": f"{sn:02d}", "episode": f"{ep:02d}", "season_episode": f"S{sn:02d}E{ep:02d}", "ext": ext,
-        }
+    rendered.update(
+        year=str(tmdb_year or ""), season=f"{sn:02d}", episode=f"{ep:02d}", season_episode=f"S{sn:02d}E{ep:02d}",
     )
     try:
-        out = re.sub(r"\.{2,}", ".", tpl.format_map(rendered)).strip(".")
+        out = clean_rendered_filename(escape_tmdb_id_wrapper(tpl).format_map(rendered), ext=ext)
         return out or f"{title}.S{sn:02d}E{ep:02d}{ext}"
     except Exception as exc:
         logger.debug("drama AI fallback tv format failed: %s", exc)

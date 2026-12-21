@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationInfo, field_validator
 
 
 class _Out(BaseModel):
@@ -71,7 +71,19 @@ class PlaybackRecordOut(_Out):
     total_ms: int
     error_stage: str | None = None
     error_reason: str | None = None
-    created_at: datetime
+    is_seeded: bool = False
+    seed_source_label: str | None = None
+    created_at: datetime | None
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def normalize_legacy_null(cls, value: Any, info: ValidationInfo) -> Any:
+        """旧记录可能缺少统计值。仅为必填标量补零值，保留可空字段的原意。"""
+        if value is None:
+            scalar = cls.model_fields[info.field_name].annotation
+            if scalar in (int, float, bool, str):
+                return scalar()
+        return value
 
 
 class PlaybackRecordListOut(BaseModel):
@@ -141,13 +153,36 @@ class PlaybackSessionListOut(BaseModel):
 
 
 class PlaybackAccelConfigIn(BaseModel):
+    multichunk_enabled: StrictBool | None = None
+    multichunk_lanes: StrictInt | None = None
+    multichunk_chunk_mb: StrictInt | None = None
+    shared_block_cache_enabled: StrictBool | None = None
+    shared_block_cache_dir: str | None = Field(default=None, max_length=512, strict=True)
+    shared_block_cache_max_gb: StrictInt | None = Field(default=None, ge=1, le=200)
     head_cache_enabled: StrictBool | None = None
     head_cache_mb_per_file: int | None = Field(default=None, ge=2, le=64)
     head_cache_max_total_mb: int | None = Field(default=None, ge=64, le=8192)
     prefetch_chunks: int | None = Field(default=None, ge=1, le=4)
 
+    @field_validator(
+        "multichunk_enabled", "multichunk_lanes", "multichunk_chunk_mb",
+        "shared_block_cache_enabled", "shared_block_cache_dir", "shared_block_cache_max_gb",
+    )
+    @classmethod
+    def validate_multichunk(cls, value: bool | int | str | None, info: ValidationInfo) -> bool | int | str:
+        from app.core.playback_contract import normalize_accel_config
+
+        key = info.field_name
+        return normalize_accel_config({key: value}, strict=True)[key]
+
 
 class PlaybackAccelConfigOut(BaseModel):
+    multichunk_enabled: bool = True
+    multichunk_lanes: int = 0
+    multichunk_chunk_mb: int = 0
+    shared_block_cache_enabled: bool = False
+    shared_block_cache_dir: str = ""
+    shared_block_cache_max_gb: int = 20
     head_cache_enabled: bool
     head_cache_mb_per_file: int
     head_cache_max_total_mb: int
@@ -156,9 +191,10 @@ class PlaybackAccelConfigOut(BaseModel):
 
 
 class PlaybackFirstPlayConfigIn(BaseModel):
-    """v2.60.0: 首播秒开 / 增量 MediaInfo 预探测配置写入模型（交由 normalize_playback_first_play_config 严格校验转 400）。"""
+    """v2.60.0 / v3.5.0: 首播秒开 / 增量 MediaInfo 预探测与直链预热配置写入模型（交由 normalize_playback_first_play_config 严格校验转 400）。"""
 
-    mediainfo_preprobe_enabled: Any = Field(default=None, description="是否启用新入库 .strm 自动增量 MediaInfo 预探测")
+    mediainfo_preprobe_enabled: Any = Field(default=None, description="是否启用新入库 .strm 自动增量 MediaInfo 预探测（默认关闭）")
+    dl2_prewarm_enabled: Any = Field(default=None, description="是否启用播放/入库自动直链预热（默认关闭，对 115 始终禁用）")
     max_changed_strm_trigger: Any = Field(default=None, description="单次最多允许多少条变更 .strm 触发自动预探测（1-500）")
     max_batch_items: Any = Field(default=None, description="单批最多预探测条数（1-30）")
     delay_seconds: Any = Field(default=None, description="入库刷新后延迟等待秒数（0-120）")
@@ -169,9 +205,56 @@ class PlaybackFirstPlayConfigIn(BaseModel):
 
 class PlaybackFirstPlayConfigOut(BaseModel):
     mediainfo_preprobe_enabled: bool
+    dl2_prewarm_enabled: bool = False
     max_changed_strm_trigger: int
     max_batch_items: int
     delay_seconds: float
     interval_115_seconds: float
     interval_other_seconds: float
     write_sidecar_json: bool
+
+
+class PlaybackSeedingSummaryOut(BaseModel):
+    total: int = 0
+    success: int = 0
+    failed: int = 0
+    seeded_accounts_count: int = 0
+
+
+class PlaybackSeedingTargetOut(BaseModel):
+    account_name: str
+    drive: str
+    total: int
+    success: int
+    failed: int
+    ratio: float
+    last_at: datetime
+
+
+class PlaybackSeedingSourceOut(BaseModel):
+    source_name: str
+    drive: str
+    total: int
+    success: int
+    failed: int
+    ratio: float
+    last_at: datetime
+
+
+class PlaybackActiveLeaseOut(BaseModel):
+    account_id: int
+    account_name: str
+    drive_type: str = ""
+    active_ips: int = 0
+    max_ips: int = 0
+
+
+class PlaybackSeedingDashboardOut(BaseModel):
+    hours: int
+    summary: PlaybackSeedingSummaryOut
+    by_target: list[PlaybackSeedingTargetOut] = Field(default_factory=list)
+    by_source: list[PlaybackSeedingSourceOut] = Field(default_factory=list)
+    active_leases: list[PlaybackActiveLeaseOut] = Field(default_factory=list)
+    bound_accounts_count: int = 0
+    total_active_ips: int = 0
+    write_budget_snapshot: dict[str, Any] = Field(default_factory=dict)

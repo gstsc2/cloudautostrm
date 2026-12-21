@@ -16,10 +16,10 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.deps import CurrentUser, get_current_user, require_permissions, get_current_user_scoped, require_permissions_scoped
 from app.core.net_safety import get_client_ip
 from app.core.permissions import TASK_READ, TASK_WRITE
-from app.db.session import get_db
+from app.db.session import get_db, session_scope
 from app.services import audit
 from app.services.emby_drift import build_emby_drift_report, reconcile_emby_drift
 from app.services.emby_webhook import masked_config, update_emby_webhook_config
@@ -51,33 +51,33 @@ class EmbyDriftReconcileIn(BaseModel):
     action: str = Field(default="refresh_emby", max_length=32, description="refresh_emby | prune_stale_cache")
 
 
-@router.post("/delete", dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.post("/delete", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
 def post_library_delete(
     request: Request,
     payload: LibraryDeleteIn,
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ) -> dict:
-    result = delete_work(
-        db,
-        work_path=payload.work_path,
-        account_name=payload.account_name,
-        dry_run=payload.dry_run,
-        permanent=payload.permanent,
-        refresh_emby=payload.refresh_emby,
-        deleted_by=str(getattr(current.user, "username", "") or ""),
-        trigger="api",
-    )
-    audit.write_audit_log(
-        db,
-        actor_user_id=current.user.id,
-        action="library_admin.delete",
-        target_type="drive_path",
-        target_id=payload.work_path,
-        ip=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-        success=True,
-    )
+    with session_scope() as db:
+        result = delete_work(
+            db,
+            work_path=payload.work_path,
+            account_name=payload.account_name,
+            dry_run=payload.dry_run,
+            permanent=payload.permanent,
+            refresh_emby=payload.refresh_emby,
+            deleted_by=str(getattr(current.user, "username", "") or ""),
+            trigger="api",
+        )
+        audit.write_audit_log(
+            db,
+            actor_user_id=current.user.id,
+            action="library_admin.delete",
+            target_type="drive_path",
+            target_id=payload.work_path,
+            ip=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+            success=True,
+        )
     return result
 
 

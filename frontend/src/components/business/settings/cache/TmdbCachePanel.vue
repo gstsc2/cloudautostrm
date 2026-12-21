@@ -86,7 +86,7 @@ const query = reactive({
 
 const list = reactive({
   loading: false,
-  configured: false,
+  configured: null as boolean | null,
   page: 1,
   pageSize: 20,
   total: 0,
@@ -489,6 +489,31 @@ function mediaTypeLabel(mt?: string | null): string {
   if (mt === 'movie') return '电影'
   return mt || '-'
 }
+
+const TMDB_STATUS_LABELS: Record<string, string> = {
+  'returning series': '连载中',
+  ended: '已完结',
+  released: '已上映',
+  'in production': '制作中',
+  planned: '筹备中',
+  'post production': '后期制作',
+  canceled: '已取消',
+  cancelled: '已取消',
+  pilot: '试播集',
+  rumored: '传闻中',
+  ok: '正常',
+  success: '正常',
+  failed: '失败',
+  error: '异常',
+  pending: '等待中',
+  running: '刷新中',
+}
+
+function tmdbStatusLabel(st?: string | null): string {
+  const raw = String(st || '').trim()
+  if (!raw) return '-'
+  return TMDB_STATUS_LABELS[raw.toLowerCase()] || raw
+}
 const TTL_UNITS: { label: string; value: TTLUnit }[] = [
   { label: '分钟', value: 'minute' },
   { label: '小时', value: 'hour' },
@@ -526,7 +551,7 @@ onBeforeUnmount(() => {
         <p class="mt-0.5 text-sm text-[hsl(var(--muted-foreground))]">TMDB 详情缓存（任务统计/追剧信息复用），支持定时刷新、批量刷新与冷数据清理。</p>
       </div>
       <div class="flex items-center gap-2">
-        <Badge v-if="!list.configured" variant="secondary" class="text-[10px]">TMDB 未配置</Badge>
+        <Badge v-if="list.configured === false && !list.loading && !scheduler.loading" variant="secondary" class="text-[10px]">TMDB 未配置</Badge>
         <Button variant="outline" size="sm" :disabled="list.loading || scheduler.loading" @click="refreshAll">
           <RefreshCw class="mr-1 h-3.5 w-3.5" :class="{ 'animate-spin': list.loading || scheduler.loading }" />
           刷新
@@ -612,7 +637,7 @@ onBeforeUnmount(() => {
                 <div class="text-xs text-[hsl(var(--muted-foreground))]">{{ row.original_title || '' }}</div>
               </td>
               <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">{{ row.year || '-' }}</td>
-              <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">{{ row.status || '-' }}</td>
+              <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]" :title="row.status || ''">{{ tmdbStatusLabel(row.status) }}</td>
               <td class="whitespace-nowrap px-3 py-2 text-[hsl(var(--muted-foreground))]">{{ fmtTime(row.expires_at) }}</td>
               <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">{{ row.fail_count || 0 }}</td>
               <td class="px-3 py-2 text-right">
@@ -729,7 +754,7 @@ onBeforeUnmount(() => {
           <div>
             <div class="text-sm font-semibold text-[hsl(var(--foreground))]">定时刷新设置</div>
             <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-              按 Crontab 定期增量刷新临期或在播剧集的 TMDB 季集信息，保持追剧日历与连载进度准确，同时避免对已完结冷数据高频请求。
+              按定时规则定期增量刷新临期或在播剧集的 TMDB 季集信息，保持追剧日历与连载进度准确，同时避免对已完结冷数据高频请求。
             </p>
           </div>
           <Button size="sm" class="h-8 shrink-0 text-xs" :disabled="!canWrite || scheduler.saving" @click="saveScheduler">

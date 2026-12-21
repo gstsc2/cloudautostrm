@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import {
   AlertTriangle,
@@ -502,11 +502,15 @@ async function loadAll(opts?: { silent?: boolean; resetPage?: boolean; pruneSele
   }
 }
 
-function goPage(nextPage: number) {
+const tableContainer = ref<HTMLElement | null>(null)
+
+async function goPage(nextPage: number) {
   const clamped = Math.max(1, Math.min(totalPages.value, nextPage))
   if (clamped === currentPage.value) return
   currentPage.value = clamped
-  void loadAll()
+  await loadAll()
+  await nextTick()
+  tableContainer.value?.scrollIntoView({ block: 'start', inline: 'nearest' })
 }
 
 async function handleRefreshIndex() {
@@ -1298,7 +1302,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 列表 -->
-    <div class="overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
+    <div ref="tableContainer" class="scroll-mt-16 overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
       <div v-if="loading && !items.length" class="px-4 py-14 text-center text-sm text-[hsl(var(--muted-foreground))]">
         <Loader2 class="mx-auto mb-2.5 h-7 w-7 animate-spin text-[hsl(var(--primary))]" />
         正在加载 STRM 索引，请稍候…

@@ -11,6 +11,7 @@ from fastapi import APIRouter, Body, Depends, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.api.routes.resource_search import run_manual_search
 from app.core.deps import CurrentUser, get_current_user, get_current_user_scoped, require_permissions, require_permissions_scoped
 from app.core.errors import bad_request
 from app.core.net_safety import get_client_ip
@@ -20,17 +21,20 @@ from app.extensions.runtime.task_executor import TaskExecutor
 from app.extensions.runtime.task_scheduler import task_scheduler_manager
 from app.schemas.resource_search import TaskSuggestionListOut, TaskSuggestionVerifyIn, TaskSuggestionVerifyOut
 from app.schemas.task import (
+    EpisodeSlotConflictsOut,
     SavepathSnapshotSyncOut,
     StopCompletedDramaTasksOut,
-    TaskCreateIn,
+    TaskCreateIn as BaseTaskCreateIn,
     TaskExecutionOut,
-    TaskOut,
+    TaskGapFillConfigUpdateIn,
+    TaskGapFillOut,
+    TaskOut as BaseTaskOut,
     TaskShareUrlActivateIn,
     TaskShareUrlsCheckIn,
     TaskShareUrlsCheckItemOut,
     TaskShareUrlsCheckOut,
     TaskStatusIn,
-    TaskUpdateIn,
+    TaskUpdateIn as BaseTaskUpdateIn,
 )
 from app.schemas.task_browse import (
     DriveBrowseIn,
@@ -39,13 +43,17 @@ from app.schemas.task_browse import (
     DriveMkdirOut,
     SharePreviewBatchIn,
     SharePreviewBatchOut,
-    SharePreviewIn,
+    SharePreviewIn as BaseSharePreviewIn,
     SharePreviewOut,
 )
 from app.schemas.task_magic_regex import MagicRegexOut, MagicRegexRuleOut
 from app.schemas.task_repair import RepairBannedTasksOut
 from app.schemas.task_scheduler import TaskSchedulerSettingOut, TaskSchedulerSettingUpdateIn
-from app.services import audit
+from app.schemas.drama_slot_cutover import (
+    SlotCutoverConfirmIn, SlotCutoverConfirmOut, SlotCutoverPreviewOut,
+    SlotCutoverRollbackIn, SlotCutoverRollbackOut, SlotCutoverStatusOut,
+)
+from app.services import audit, drama_slot_cutover
 from app.services.drama_share_autoupdate import trigger_async_auto_search_for_task
 from app.services.drama_share_repair import repair_banned_drama_tasks
 from app.services.drive_browse import browse_drive_directory
@@ -53,10 +61,10 @@ from app.services.magic_regex import list_enabled_effective_rules_for_picker
 from app.services.share_preview_batch import cache_clear as _preview_batch_cache_clear
 from app.services.share_preview_batch import preview_share_batch
 from app.services.task_drama_ops import (
+    activate_task_shareurl_checked,
     build_drama_progress_summary,
     clone_existing_task,
     derive_is_ended as _derive_is_ended,
-    execution_out as _execution_out,
     fetch_task_suggestions_view,
     flush_pending_quality_wait,
     get_active_account as _get_active_account,
@@ -67,7 +75,7 @@ from app.services.task_drama_ops import (
     rollback_task_shareurl,
     stop_completed_drama_tasks,
     sync_drama_savepath_snapshots,
-    task_out as _task_out,
+    task_out as _base_task_out,
     tmdb_lang_pair as _tmdb_lang_pair,
     verify_task_suggestions_view,
 )
@@ -92,7 +100,41 @@ from app.services.task_stream_runner import (
     stream_run_task_by_payload,
 )
 from app.services.task_transfer_plan import plan_drama_task_transfer, plan_drama_task_transfer_short_session
-from app.services.tasks import create_task, delete_task, get_task, list_task_executions, set_task_enabled, update_task
+from app.services.tasks import (
+    create_task, delete_task, get_task, list_task_executions, set_task_enabled,
+    skip_drama_background_jobs, trigger_async_initial_run_for_task, update_task,
+)
+
+from app.api.routes.tmdb_episode_groups import EpisodeFields
+from app.services.monitor_organize.episode_groups import ordered_tasks_out
+
+
+class TaskCreateIn(EpisodeFields, BaseTaskCreateIn):
+    pass
+
+
+class TaskUpdateIn(EpisodeFields, BaseTaskUpdateIn):
+    pass
+
+
+class TaskOut(EpisodeFields, BaseTaskOut):
+    pass
+
+
+class SharePreviewIn(EpisodeFields, BaseSharePreviewIn):
+    pass
+
+
+def _set_episode_order(task, payload):
+    if payload.model_fields_set.intersection({"episode_order_mode", "tmdb_episode_group_id"}):
+        task.episode_order_mode = payload.episode_order_mode
+        task.tmdb_episode_group_id = payload.tmdb_episode_group_id
+
+
+def _task_out(db, task):
+    data = _base_task_out(db, task).model_dump()
+    return TaskOut(**data, episode_order_mode=task.episode_order_mode, tmdb_episode_group_id=task.tmdb_episode_group_id)
+
 
 router = APIRouter()
 _ORIG_SESSION_LOCAL = SessionLocal
@@ -120,8 +162,9 @@ def list_magic_regex(db: Session = Depends(get_db)) -> MagicRegexOut:
     return MagicRegexOut(rules=rules)
 
 
-@router.get("/suggestions", response_model=TaskSuggestionListOut, dependencies=[Depends(require_permissions(TASK_READ))])
-def get_task_suggestions(
+@router.get("/suggestions", response_model=TaskSuggestionListOut, dependencies=[Depends(require_permissions_scoped(TASK_READ))])
+async def get_task_suggestions(
+    request: Request,
     q: str = "",
     d: int = 0,
     drive_type: str = "",
@@ -132,10 +175,9 @@ def get_task_suggestions(
     tmdb_id: int | None = Query(default=None, ge=1),
     media_type: str = "",
     season: int | None = Query(default=None, ge=1, le=50),
-    db: Session = Depends(get_db),
 ) -> TaskSuggestionListOut:
-    return fetch_task_suggestions_view(
-        db,
+    return await run_manual_search(
+        request, fetch_task_suggestions_view, db=None,
         q=q,
         d=d,
         drive_type=drive_type,
@@ -164,15 +206,16 @@ def get_tasks(
     include_run_log: bool = Query(default=False),
     db: Session = Depends(get_db),
 ):
-    return list_tasks_enriched(
+    rows = list_tasks_enriched(
         db,
         page=page,
         page_size=page_size,
         q=q,
         enabled=enabled,
         executions_limit=executions_limit,
-        include_run_log=include_run_log,
+        include_run_log=include_run_log, output_model=TaskOut,
     )
+    return rows
 
 
 @router.post("/run-all", dependencies=[Depends(require_permissions(TASK_RUN))])
@@ -233,6 +276,7 @@ def post_sync_drama_savepath_snapshots(
 @router.post("", response_model=TaskOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
 def post_task(request: Request, payload: TaskCreateIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     task = create_task(db, **payload.model_dump())
+    _set_episode_order(task, payload)
     audit.write_audit_log(
         db,
         actor_user_id=current.user.id,
@@ -245,10 +289,12 @@ def post_task(request: Request, payload: TaskCreateIn, current: CurrentUser = De
     )
     db.commit()
     db.refresh(task)
-    # F-073: 零链接追剧任务创建后立即后台异步自动搜源并回填
-    if str(getattr(task, "task_type", "") or "") == "drama":
-        if not str(getattr(task, "shareurl", "") or "").strip():
+    if task.task_type == "drama" and task.enabled:
+        if task.shareurl.strip():
+            trigger_async_initial_run_for_task(int(task.id), task_name=task.taskname)
+        else:
             trigger_async_auto_search_for_task(int(task.id), action="initial_backfill", trigger="auto", task_name=task.taskname)
+    if task.task_type == "drama" and not skip_drama_background_jobs():
         try:
             from app.services.notifications.task_notify import notify_drama_task_added_async
 
@@ -323,6 +369,7 @@ def post_task_plan_transfer(
 @router.patch("/{task_id:int}", response_model=TaskOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
 def patch_task(request: Request, task_id: int, payload: TaskUpdateIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     task = update_task(db, task_id, **payload.model_dump(exclude_unset=True))
+    _set_episode_order(task, payload)
     audit.write_audit_log(
         db,
         actor_user_id=current.user.id,
@@ -423,13 +470,18 @@ def post_batch_task_action(
 @router.post("/{task_id:int}/clone", response_model=TaskOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
 def post_clone_task(request: Request, task_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     """v2.9.0: 一键克隆任务（默认停用并带「- 副本」后缀，跳过 shareurl 防重拦截）。"""
-    return clone_existing_task(
+    original = get_task(db, task_id)
+    cloned = clone_existing_task(
         db,
         task_id=task_id,
         actor_user_id=current.user.id,
         client_ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
     )
+    task = get_task(db, cloned.id)
+    task.episode_order_mode, task.tmdb_episode_group_id = original.episode_order_mode, original.tmdb_episode_group_id
+    db.commit()
+    return _task_out(db, task)
 
 
 @router.get(
@@ -443,8 +495,7 @@ def get_task_executions(
     db: Session = Depends(get_db),
 ):
     """返回单个追剧任务的近期执行记录（供追剧卡片左下角日志弹窗使用）。"""
-    rows = list_task_executions(db, task_id, limit=limit)
-    return [_execution_out(item) for item in rows]
+    return list_task_executions(db, task_id, limit=limit)
 
 
 @router.post("/{task_id:int}/run", response_model=TaskExecutionOut, dependencies=[Depends(require_permissions(TASK_RUN))])
@@ -541,26 +592,17 @@ def post_check_task_shareurls(
 
 @router.post("/{task_id:int}/shareurls/activate", response_model=TaskOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
 def post_activate_task_shareurl(request: Request, task_id: int, payload: TaskShareUrlActivateIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    task = get_task(db, task_id)
-    url = str(payload.shareurl or "").strip()
-    known = {x["url"] for x in load_share_links(task)}
-    if url not in known:
-        raise bad_request("TASK_SHAREURL_NOT_IN_LIST", "指定链接不在任务的分享链接列表中")
-    promote_link(db, task_id, url)
-    audit.write_audit_log(
+    return activate_task_shareurl_checked(
         db,
+        task_id=task_id,
+        shareurl=payload.shareurl,
         actor_user_id=current.user.id,
-        action="task.shareurl_switch",
-        target_type="task",
-        target_id=str(task_id),
-        ip=get_client_ip(request),
+        client_ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
-        success=True,
-        detail=f"手动切换主链接：{url}",
+        expected_binding_version=payload.expected_binding_version,
+        manual_override_work=payload.manual_override_work,
+        learn_alias=payload.learn_alias,
     )
-    db.commit()
-    db.refresh(task)
-    return _task_out(db, task)
 
 
 @router.post("/{task_id:int}/shareurl/rollback", response_model=TaskOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
@@ -571,13 +613,14 @@ def post_rollback_task_shareurl(
     db: Session = Depends(get_db),
 ):
     """T4 (R2-111): 一键回滚任务主链接至上次换链前的旧主链（优先读取 extra.auto_search.last_switch_diff.old.shareurl）。"""
-    return rollback_task_shareurl(
+    output = rollback_task_shareurl(
         db,
         task_id=task_id,
         actor_user_id=current.user.id,
         client_ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
     )
+    return ordered_tasks_out(db, [output])[0]
 
 
 @router.post("/share/preview", response_model=SharePreviewOut, dependencies=[Depends(require_permissions(TASK_READ))])
@@ -603,7 +646,105 @@ def post_drive_mkdir(payload: DriveMkdirIn, db: Session = Depends(get_db)):
     return mkdir_for_task_drive(db, payload)
 
 
+def _cutover_no_options(request: Request):
+    if request.query_params:
+        raise bad_request("VALIDATION_ERROR", "切流接口不支持额外参数")
+
+
+@router.get("/{task_id:int}/slot-cutover/preview", response_model=SlotCutoverPreviewOut,
+            dependencies=[Depends(require_permissions_scoped(TASK_READ)), Depends(_cutover_no_options)])
+def preview_slot_cutover(task_id: int, db: Session = Depends(get_db)):
+    return drama_slot_cutover.preview_slot_cutover(db, task_id)
+
+
+@router.get("/{task_id:int}/slot-cutover/status", response_model=SlotCutoverStatusOut,
+            dependencies=[Depends(require_permissions_scoped(TASK_READ)), Depends(_cutover_no_options)])
+def slot_cutover_status(task_id: int, db: Session = Depends(get_db)):
+    return drama_slot_cutover.get_slot_cutover_status(db, task_id)
+
+
+@router.post("/{task_id:int}/slot-cutover/confirm", response_model=SlotCutoverConfirmOut,
+             dependencies=[Depends(require_permissions_scoped(TASK_WRITE)), Depends(_cutover_no_options)])
+def confirm_slot_cutover(task_id: int, payload: SlotCutoverConfirmIn, db: Session = Depends(get_db)):
+    return drama_slot_cutover.confirm_slot_cutover(db, task_id, payload)
+
+
+@router.post("/{task_id:int}/slot-cutover/rollback", response_model=SlotCutoverRollbackOut,
+             dependencies=[Depends(require_permissions_scoped(TASK_WRITE)), Depends(_cutover_no_options)])
+def rollback_slot_cutover(task_id: int, payload: SlotCutoverRollbackIn, db: Session = Depends(get_db)):
+    return drama_slot_cutover.rollback_slot_cutover(db, task_id, payload)
+
+
+@router.get("/{task_id:int}/slot-conflicts", response_model=EpisodeSlotConflictsOut,
+            dependencies=[Depends(require_permissions(TASK_READ))])
+def get_episode_slot_conflicts(
+    task_id: int,
+    cursor: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=200),
+    include_diagnostics: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    """分页查看追剧分集核验结果，包括原任务已不存在的记录；可选附带只读诊断预览。"""
+    from app.services.drama_slot_v2_conflicts import conflict_page
+
+    return conflict_page(db, task_id, cursor, limit, include_diagnostics=include_diagnostics)
+
+
 @router.get("/progress-summary", dependencies=[Depends(require_permissions(TASK_READ))])
 def get_drama_progress_summary(db: Session = Depends(get_db)):
     """F-045: 追剧进度视图汇总（基于媒体库真实缓存计算已入库集数、缺集明细与版本计数）。"""
     return build_drama_progress_summary(db)
+
+
+@router.get("/{task_id:int}/gap-fill", response_model=TaskGapFillOut, dependencies=[Depends(require_permissions(TASK_READ))])
+def get_task_gap_fill_status(task_id: int, db: Session = Depends(get_db)):
+    """只读查看单个 115 追剧任务的缺集明细、4 态进度与大白话迟滞原因（零数据库写入）。"""
+    from app.services.drama_gap_fill import inspect_task_episode_gaps
+
+    task = get_task(db, task_id)
+    return inspect_task_episode_gaps(db, task)
+
+
+@router.patch("/{task_id:int}/gap-fill", response_model=TaskGapFillOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
+def patch_task_gap_fill_config(
+    request: Request,
+    task_id: int,
+    payload: TaskGapFillConfigUpdateIn,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """显式配置单个 115 追剧任务的单集漏集自动补全开关与策略参数（严格布尔校验）。"""
+    from app.services.drama_gap_fill import inspect_task_episode_gaps, set_task_gap_fill_config
+
+    task = get_task(db, task_id)
+    try:
+        updated_cfg = set_task_gap_fill_config(
+            db,
+            int(task.id),
+            enabled=payload.enabled,
+            search_budget_per_run=payload.search_budget_per_run,
+            search_backoff_minutes=payload.search_backoff_minutes,
+            allow_low_quality_after_deadline=payload.allow_low_quality_after_deadline,
+            target_quality=payload.target_quality,
+            wait_max_hours=payload.wait_max_hours,
+            wait_cutoff_time=payload.wait_cutoff_time,
+            min_episode=payload.min_episode,
+            max_episode=payload.max_episode,
+            commit=False,
+        )
+    except ValueError as exc:
+        raise bad_request("VALIDATION_ERROR", str(exc))
+    audit.write_audit_log(
+        db,
+        actor_user_id=current.user.id,
+        action="task.gap_fill.update",
+        target_type="task",
+        target_id=str(task_id),
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        success=True,
+        detail=f"enabled={updated_cfg.get('enabled')} budget={updated_cfg.get('search_budget_per_run')}",
+    )
+    db.commit()
+    db.refresh(task)
+    return inspect_task_episode_gaps(db, task)

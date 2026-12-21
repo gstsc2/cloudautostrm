@@ -138,7 +138,6 @@ function safeExternalHttpUrl(raw: string | null | undefined): string | undefined
 const buildSha = ref<string | null>(null)
 const githubUrl = ref<string>('https://github.com/hufangchao123/cloudautostrm')
 const telegramGroupUrl = ref<string>('')
-const telegramGroupHandle = ref<string>('')
 const versionCheck = ref<VersionCheckOut | null>(null)
 const checkingVersion = ref(false)
 const hasUpdate = computed(() => Boolean(versionCheck.value?.has_update))
@@ -380,9 +379,6 @@ onMounted(async () => {
     if (typeof health.telegram_group_url === 'string') {
       telegramGroupUrl.value = health.telegram_group_url
     }
-    if (typeof health.telegram_group_handle === 'string') {
-      telegramGroupHandle.value = health.telegram_group_handle
-    }
   } catch {
     buildTag.value = ''
     buildSha.value = null
@@ -483,6 +479,10 @@ onBeforeUnmount(() => {
               >
                 <component :is="child.icon" :size="15" class="shrink-0" />
                 <span class="flex-1 truncate">{{ child.label }}</span>
+                <span
+                  v-if="child.proOnly"
+                  class="shrink-0 rounded-full border border-[#E5B869]/50 bg-[#E5B869]/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[#795018] dark:text-[#E5B869]"
+                >Pro</span>
               </button>
             </div>
           </div>
@@ -593,7 +593,7 @@ onBeforeUnmount(() => {
 
           <div
             v-if="compactSearchOpen"
-            class="cinema-dropdown fixed inset-x-3 top-[72px] z-50 p-2.5 sm:absolute sm:inset-x-auto sm:right-0 sm:top-[calc(100%+12px)] sm:w-[320px]"
+            class="cinema-dropdown absolute right-0 top-[calc(100%+10px)] z-50 w-[min(320px,calc(100vw-1.5rem))] p-2.5"
           >
             <div class="relative flex items-center gap-1.5">
               <Search class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
@@ -637,19 +637,6 @@ onBeforeUnmount(() => {
         <!-- Top-bar MP v2 Style Shortcuts Popover (replaces large HomePage toolbox card & hosts Ctrl+K entry) -->
         <HeaderShortcutsPopover v-if="canReadLogs" />
 
-        <!-- Telegram 交流群快捷入口 -->
-        <a
-          v-if="safeExternalHttpUrl(telegramGroupUrl)"
-          :href="safeExternalHttpUrl(telegramGroupUrl)"
-          target="_blank"
-          rel="noopener noreferrer"
-          class="cinema-ghost-ico hidden sm:inline-flex"
-          :title="`加入 Telegram 交流群${telegramGroupHandle ? ` (${telegramGroupHandle})` : ''}`"
-          aria-label="Telegram 交流群"
-        >
-          <Send :size="16" class="text-sky-500 dark:text-[var(--apple-gold)]" />
-        </a>
-
         <!-- Daylight Warm Alabaster ↔ Dark Cinema Noir Gold Toggle -->
         <button
           type="button"
@@ -661,6 +648,16 @@ onBeforeUnmount(() => {
           <Moon v-else :size="17" />
         </button>
 
+        <button
+          v-if="hasUpdate"
+          type="button"
+          class="hidden shrink-0 items-center rounded-full border border-[#E5B869]/50 bg-[#E5B869]/10 px-2.5 py-1 text-xs font-medium transition hover:bg-[#E5B869]/25 md:inline-flex"
+          :aria-expanded="userMenuOpen"
+          @click="toggleUserMenu"
+        >
+          有新版本
+        </button>
+
         <!-- User Account Dropdown Menu -->
         <div class="relative shrink-0">
           <button
@@ -669,8 +666,11 @@ onBeforeUnmount(() => {
             :title="`${userName} · ${versionText}`"
             @click="toggleUserMenu"
           >
-            <span class="mp-gradient-btn flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-[hsl(var(--primary-foreground))]">
+            <span class="mp-gradient-btn relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-[hsl(var(--primary-foreground))]">
               {{ userInitial }}
+              <span v-if="hasUpdate" class="absolute right-0 top-0 size-2.5 rounded-full bg-rose-500 ring-2 ring-[hsl(var(--background))]">
+                <span class="sr-only">有新版本</span>
+              </span>
             </span>
             <span class="hidden max-w-[78px] truncate min-[1120px]:inline">{{ userName }}</span>
             <ChevronDown
@@ -753,10 +753,7 @@ onBeforeUnmount(() => {
                 @click="closeAllMenus"
               >
                 <Send :size="14" class="shrink-0 text-sky-500 dark:text-[var(--apple-gold)]" />
-                <span class="shrink-0 whitespace-nowrap">Telegram 群</span>
-                <span v-if="telegramGroupHandle" class="ml-auto truncate font-mono text-[10px] text-[hsl(var(--muted-foreground))]">
-                  {{ telegramGroupHandle }}
-                </span>
+                <span class="shrink-0 whitespace-nowrap">Telegram 交流群</span>
               </a>
 
               <button

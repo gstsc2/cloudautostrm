@@ -19,6 +19,7 @@ import { http } from '@/api/http'
 import { useToast } from '@/composables/useToast'
 import { useUiPreferences } from '@/composables/useUiPreferences'
 import { extractErrorMessage } from '@/lib/driveAuth'
+import { getDriveTypeLabel } from '@/utils/driveType'
 
 const route = useRoute()
 const router = useRouter()
@@ -46,6 +47,38 @@ const nocache = ref(true)
 const probing = ref(false)
 const loadingMeta = ref(false)
 const probeResult = ref<Dl2PlaybackProbeResult | null>(null)
+let inputRevision = 0
+watch(
+  [inputMode, targetUrl, strmRelPath, driveKey, drivePath, userAgent, probeUpstream, nocache],
+  () => {
+    inputRevision++
+    probeResult.value = null
+  },
+  { flush: 'sync' },
+)
+
+const probeLabels: Record<string, string> = {
+  valid: '有效', mismatch: '不匹配', invalid: '无效', expired: '已过期', none: '无',
+  not_required: '无需验证', not_applicable: '不适用', extra_unused: '未使用', unsigned_or_invalid: '未验证或已失效',
+  redirect: '直连', '302': '直连', direct: '直连', proxy: '代理播放',
+  drive_default: '网盘默认设置', query_override: '按播放链接指定的方式',
+  head: '检查文件信息', range_fallback: '改用分段读取', blocked: '已拦截', error: '检查失败',
+}
+function probeLabel(value: unknown, fallback = '未知') {
+  const text = String(value ?? '').trim()
+  return probeLabels[text.toLowerCase()] || (/[\u4e00-\u9fff]/.test(text) ? text : fallback)
+}
+const transportReason = computed(() => probeLabel(probeResult.value?.stage3_resolve?.transport_reason, ''))
+const probeMethod = computed(() => probeLabel(probeResult.value?.stage4_upstream?.probe_method, ''))
+const upstreamStatus = computed(() => {
+  const status = probeResult.value?.stage4_upstream?.http_status
+  return Number(status) === 206 ? '206（分段试读正常）' : status ?? '未收到响应'
+})
+const probeDrives = ['115', '189', '139', '123', 'aliyun', 'quark', 'uc', 'guangya', 'baidu', 'xunlei', 'cas']
+const driveAliases: Record<string, string> = { '189': '天翼云盘', '139': '移动云盘', '123': '123 盘', cas: '多源播放' }
+function probeDrive(key: string) {
+  return driveAliases[key] || getDriveTypeLabel(key)
+}
 const stats = ref<Dl2ExtendedStats | null>(null)
 const hints = ref<Dl2DiagnosticHint[]>([])
 
@@ -107,9 +140,12 @@ async function handleRunProbe() {
     payload.path = drivePath.value.trim()
   }
 
+  const revision = inputRevision
+  probeResult.value = null
   probing.value = true
   try {
     const res = await runDl2PlaybackProbe(payload)
+    if (revision !== inputRevision) return
     probeResult.value = res
     if (res.ok) {
       toast.success(`播放链路探针通过（总耗时 ${res.elapsed_ms} ms）`)
@@ -121,6 +157,7 @@ async function handleRunProbe() {
     }
     void loadObservability()
   } catch (err) {
+    if (revision !== inputRevision) return
     toast.error(extractErrorMessage(err, '执行播放链路探针失败'))
   } finally {
     probing.value = false
@@ -183,6 +220,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  inputRevision++
   if (focusHighlightTimer) {
     clearTimeout(focusHighlightTimer)
     focusHighlightTimer = null
@@ -198,14 +236,14 @@ onBeforeUnmount(() => {
     :class="focusHighlighted ? 'ring-2 ring-[hsl(var(--cinema-gold))] shadow-[0_0_24px_hsl(var(--cinema-gold)/0.28)]' : ''"
   >
   <SettingCard
-    title="302 播放链路一键探针与运行可观测"
-    description="模拟播放器发起全链路诊断（STRM 锚点验签 → 目录缓存路由 → 直链解析耗时 → SSRF 安全 Range 上游探活），同步观测命中率、负缓存与反代上游错误。"
+    title="302 播放链路一键测试与状态"
+    description="模拟播放器完整测试一遍直链获取、缓存命中和网盘连通速度，方便快速排查播放卡顿或打不开的原因。"
     :icon="Activity"
   >
     <template #actions>
       <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" :disabled="loadingMeta" @click="loadObservability">
         <RefreshCw class="mr-1 h-3.5 w-3.5" :class="{ 'animate-spin': loadingMeta }" />
-        刷新观测
+        刷新状态
       </Button>
     </template>
 
@@ -222,16 +260,16 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
-          <div class="text-[11px] text-[hsl(var(--muted-foreground))]">短期负缓存</div>
+          <div class="text-[11px] text-[hsl(var(--muted-foreground))]">短期失败缓存</div>
           <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
             {{ stats.negative_cache?.size ?? 0 }} 条
           </div>
           <div class="text-[10px] text-[hsl(var(--muted-foreground))]">
-            拦截 {{ stats.negative_cache?.hits ?? 0 }} 次重复 404
+            拦截 {{ stats.negative_cache?.hits ?? 0 }} 次重复失效请求
           </div>
         </div>
         <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
-          <div class="text-[11px] text-[hsl(var(--muted-foreground))]">解析 / 跳链 p95</div>
+          <div class="text-[11px] text-[hsl(var(--muted-foreground))]">获取直链 / 跳转耗时</div>
           <div class="mt-0.5 font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
             {{ stats.by_stage?.resolve_p95_ms ?? '—' }} / {{ stats.by_stage?.hop_p95_ms ?? '—' }} ms
           </div>
@@ -240,7 +278,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">
-          <div class="text-[11px] text-[hsl(var(--muted-foreground))]">反代上游错误 / 刷链</div>
+          <div class="text-[11px] text-[hsl(var(--muted-foreground))]">中转播放报错 / 刷链次数</div>
           <div
             class="mt-0.5 font-mono text-sm font-semibold"
             :class="proxyErrorsTotal > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-[hsl(var(--foreground))]'"
@@ -259,7 +297,7 @@ onBeforeUnmount(() => {
           <div class="min-w-0">
             <div class="text-xs font-semibold text-[hsl(var(--foreground))]">零配置自动抽样测速</div>
             <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
-              O(1) 抽样库内 1 条真实 .strm 文件，自动完成 302 验签、直链解析与上游 Range 起播测试。
+              快速抽样检查库中的一个播放文件，确认播放链接有效并能正常起播。
             </p>
           </div>
           <Button
@@ -284,7 +322,7 @@ onBeforeUnmount(() => {
             <Button
               size="sm"
               class="h-7 px-2.5 text-[11px]"
-              @click="router.push('/tasks?action=create')"
+              @click="router.push('/tasks')"
             >
               去添加第 1 部追剧（零链接自动搜源）
               <ArrowRight class="ml-1 h-3 w-3" />
@@ -293,7 +331,7 @@ onBeforeUnmount(() => {
               size="sm"
               variant="outline"
               class="h-7 px-2.5 text-[11px]"
-              @click="router.push('/settings?section=dl302&sub=strm')"
+              @click="router.push('/drives/strm')"
             >
               已有网盘影片？去立即生成 STRM
             </Button>
@@ -350,15 +388,7 @@ onBeforeUnmount(() => {
             v-model="driveKey"
             class="h-9 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs"
           >
-            <option value="115">115</option>
-            <option value="189">189 (天翼)</option>
-            <option value="139">139 (移动)</option>
-            <option value="123">123</option>
-            <option value="aliyun">aliyun (阿里)</option>
-            <option value="quark">quark (夸克)</option>
-            <option value="uc">uc</option>
-            <option value="guangya">guangya (光鸭)</option>
-            <option value="cas">cas (多源)</option>
+            <option v-for="key in probeDrives" :key="key" :value="key">{{ probeDrive(key) }}</option>
           </select>
           <Input
             v-model="drivePath"
@@ -371,7 +401,7 @@ onBeforeUnmount(() => {
           <div class="flex flex-wrap items-center gap-3 text-[11px] text-[hsl(var(--muted-foreground))]">
             <label class="inline-flex items-center gap-1.5 cursor-pointer">
               <input v-model="probeUpstream" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
-              安全探活上游 CDN（Range 0-1023）
+              试读文件开头，检查是否可播放
             </label>
             <label class="inline-flex items-center gap-1.5 cursor-pointer">
               <input v-model="nocache" type="checkbox" class="h-3.5 w-3.5 accent-[hsl(var(--primary))]" />
@@ -381,7 +411,7 @@ onBeforeUnmount(() => {
           <Button size="sm" class="h-8 text-xs" :disabled="probing" @click="handleRunProbe">
             <Loader2 v-if="probing" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
             <Play v-else class="mr-1.5 h-3.5 w-3.5" />
-            {{ probing ? '探针运行中...' : '一键探测全链路' }}
+            {{ probing ? '检查中…' : '检查播放' }}
           </Button>
         </div>
       </div>
@@ -400,48 +430,49 @@ onBeforeUnmount(() => {
           <div class="flex items-center gap-1.5 font-semibold text-[hsl(var(--foreground))]">
             <CheckCircle2 v-if="probeResult.ok" class="h-4 w-4 text-emerald-500" />
             <XCircle v-else class="h-4 w-4 text-rose-500" />
-            <span>{{ probeResult.ok ? '全链路探测通过' : '探测发现链路异常' }}</span>
+            <span>{{ probeResult.ok ? '播放检查通过' : '播放检查发现异常' }}</span>
           </div>
           <span class="font-mono text-[11px] text-[hsl(var(--muted-foreground))]">
-            总耗时 {{ probeResult.elapsed_ms }} ms
+            总耗时 {{ probeResult.elapsed_ms }} 毫秒
           </span>
         </div>
 
         <div class="grid gap-2 sm:grid-cols-3 text-[11px]">
           <div class="rounded-lg bg-[hsl(var(--background)/0.85)] p-2 border border-[hsl(var(--border)/0.7)]">
-            <div class="font-semibold text-[hsl(var(--foreground))]">1. 输入与防盗链校验</div>
+            <div class="font-semibold text-[hsl(var(--foreground))]">1. 检查播放地址</div>
             <div class="mt-1 space-y-0.5 text-[hsl(var(--muted-foreground))]">
-              <div>驱动：<code class="text-[hsl(var(--foreground))]">{{ probeResult.stage1_input?.drive || '—' }}</code></div>
-              <div>Token：<b>{{ probeResult.stage1_input?.token_status }}</b> · 锚点：<b>{{ probeResult.stage1_input?.anchor_status }}</b></div>
+              <div>驱动：{{ probeDrive(probeResult.stage1_input?.drive || probeResult.drive || '—') }}</div>
+              <div>访问凭证：<b>{{ probeLabel(probeResult.stage1_input?.token_status) }}</b> · 文件标识：<b>{{ probeLabel(probeResult.stage1_input?.anchor_status) }}</b></div>
               <div v-if="probeResult.stage1_input?.error" class="text-rose-500">{{ probeResult.stage1_input.error }}</div>
             </div>
           </div>
           <div class="rounded-lg bg-[hsl(var(--background)/0.85)] p-2 border border-[hsl(var(--border)/0.7)]">
-            <div class="font-semibold text-[hsl(var(--foreground))]">2. 直链解析与策略</div>
+            <div class="font-semibold text-[hsl(var(--foreground))]">2. 获取播放链接</div>
             <div class="mt-1 space-y-0.5 text-[hsl(var(--muted-foreground))]">
               <template v-if="probeResult.stage3_resolve?.ok">
-                <div>模式：<b>{{ probeResult.stage3_resolve.effective_transport }}</b>（{{ probeResult.stage3_resolve.transport_reason }}）</div>
-                <div>耗时：<b>{{ probeResult.stage3_resolve.resolve_ms }} ms</b> / 跳链 {{ probeResult.stage3_resolve.hop_ms }} ms</div>
-                <div class="truncate">CDN：<code>{{ probeResult.stage3_resolve.upstream_host || '—' }}</code></div>
+                <div>模式：<b>{{ probeLabel(probeResult.stage3_resolve.effective_transport) }}</b><span v-if="transportReason">（{{ transportReason }}）</span></div>
+                <div>耗时：<b>{{ probeResult.stage3_resolve.resolve_ms }} 毫秒</b> / 跳转 {{ probeResult.stage3_resolve.hop_ms }} 毫秒</div>
+                <div class="truncate">播放来源：{{ probeResult.stage3_resolve.upstream_host || '—' }}</div>
               </template>
               <div v-else class="text-rose-500">
-                {{ probeResult.stage3_resolve?.error_code }}：{{ probeResult.stage3_resolve?.error || '未执行' }}
+                {{ probeResult.stage3_resolve?.error || '未执行' }}
               </div>
             </div>
           </div>
           <div class="rounded-lg bg-[hsl(var(--background)/0.85)] p-2 border border-[hsl(var(--border)/0.7)]">
-            <div class="font-semibold text-[hsl(var(--foreground))]">3. 上游 CDN 安全探活</div>
+            <div class="font-semibold text-[hsl(var(--foreground))]">3. 检查文件能否读取</div>
             <div class="mt-1 space-y-0.5 text-[hsl(var(--muted-foreground))]">
-              <div v-if="probeResult.stage4_upstream?.skipped">已跳过上游网络探测</div>
+              <div v-if="probeResult.stage4_upstream?.skipped">已跳过文件试读</div>
               <template v-else>
                 <div>
                   状态：<b :class="probeResult.stage4_upstream?.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'">
-                    HTTP {{ probeResult.stage4_upstream?.http_status ?? 'ERR' }}
+                    {{ upstreamStatus }}
                   </b>
-                  （{{ probeResult.stage4_upstream?.probe_method }} · {{ probeResult.stage4_upstream?.latency_ms }} ms）
+                  <span v-if="probeMethod"> · {{ probeMethod }}</span>
+                  <span v-if="probeResult.stage4_upstream?.latency_ms != null"> · {{ probeResult.stage4_upstream.latency_ms }} 毫秒</span>
                 </div>
                 <div class="truncate">
-                  类型：{{ probeResult.stage4_upstream?.content_type || '—' }} · Range：{{ probeResult.stage4_upstream?.accept_ranges || '—' }}
+                  类型：{{ probeResult.stage4_upstream?.content_type || '—' }} · 分段读取：{{ probeResult.stage4_upstream?.accept_ranges === 'bytes' ? '支持' : probeResult.stage4_upstream?.accept_ranges === 'none' ? '不支持' : '未知' }}
                 </div>
                 <div v-if="probeResult.stage4_upstream?.error" class="text-rose-500">{{ probeResult.stage4_upstream.error }}</div>
               </template>
@@ -493,7 +524,7 @@ onBeforeUnmount(() => {
         <div class="text-[11px] font-medium text-[hsl(var(--muted-foreground))]">近期直链异常记录（最新 {{ stats.recent_errors.length }} 条，已自动脱敏）</div>
         <div class="max-h-32 overflow-y-auto rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.2)] p-2 font-mono text-[10.5px] space-y-1">
           <div v-for="(err, idx) in stats.recent_errors.slice().reverse().slice(0, 8)" :key="idx" class="flex items-start justify-between gap-2">
-            <span class="truncate text-rose-600 dark:text-rose-400">[{{ err.drive || '-' }}] {{ err.code }} {{ err.detail }}</span>
+            <span class="truncate text-rose-600 dark:text-rose-400">[{{ probeDrive(err.drive) }}] {{ err.detail }}</span>
             <span class="shrink-0 text-[hsl(var(--muted-foreground))]">{{ err.at?.slice(11, 19) }}</span>
           </div>
         </div>

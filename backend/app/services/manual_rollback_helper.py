@@ -90,26 +90,32 @@ def rollback_single_cloud_move(
             raise ValueError(f"云盘回滚重命名失败：code={rresp.get('code')} {rresp.get('message') or ''}")
 
 
-def post_cloud_rollback_sync(db: Session, *, account_id: int, touched_paths: list[str]) -> None:
+def capture_rollback(db, aid, moves):
+    from app.services.storage_mutation_bus import capture_moves
+    pending = [m for m in moves if isinstance(m, dict) and not m.get("rolled_back")]
+    return pending, capture_moves(db, aid, pending, key="target_path")
+
+
+def post_cloud_rollback_sync(db: Session, *, account_id: int, touched_paths: list[str], captured=None) -> None:
     """回滚后联动清 lsdir_cache、标孤儿副本、发刷新通知并通知 CAS 源生命周期变更（全 POSIX 路径）。"""
     if not account_id or not touched_paths:
         return
     from app.services import organize_records
-    from app.services.cache_freshness_coordinator import notify_mutation
+    from app.services.storage_mutation_bus import retire_moves, emit_simple_mutation
 
+    pending, original = captured or ([], {})
+    completed = [move for move in pending if move.get("rolled_back")]
+    metadata = retire_moves(db, account_id, completed, original, key="target_path")
     organize_records.invalidate_lsdir_cache_for_paths(db, account_id=int(account_id), paths=touched_paths)
-    core_client.mark_media_replicas_orphaned(db, account_id=int(account_id), rel_paths=touched_paths)
     acc_obj = db.get(DriveAccount, int(account_id))
-    if acc_obj is not None:
-        parent_dirs = [posixpath.dirname(str(p).replace("\\", "/")) or "/" for p in touched_paths if p]
-        notify_mutation(
-            acc_obj,
-            parent_dirs or ["/"],
-            write_through_done=False,
-            invalidate_adapter_cache=True,
-            source="manual_organize:rollback",
-        )
     paths_copy = list(touched_paths)
+    if acc_obj is not None:
+        name, drive = acc_obj.name, acc_obj.drive_type
+        parents = sorted({posixpath.dirname(str(p).replace("\\", "/")) or "/" for p in paths_copy if p})
+        metadata["cache_invalidation_dirs"] = parents
+        core_client.run_after_commit(db, lambda: emit_simple_mutation(
+            account_id=account_id, account_name=name, drive_type=drive, ops=["move", "rename"],
+            paths=parents, metadata=metadata, source="manual_organize:rollback", rebuild_strm=False, refresh_media=False))
     core_client.run_after_commit(
         db,
         lambda aid=int(account_id), pcopy=paths_copy: core_client.notify_cas_source_lifecycle_change(

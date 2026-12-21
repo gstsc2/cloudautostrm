@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import BaseModal from '@/components/ui/BaseModal.vue'
 import { provide } from 'vue'
+import { useModalLeaveGuard } from '@/lib/useModalLeaveGuard'
 import { Button } from '@/components/ui/button'
 import { X, Loader2, Play, Film } from 'lucide-vue-next'
 import ResourceSearchDialog from '@/components/business/drama/ResourceSearchDialog.vue'
@@ -15,6 +16,7 @@ import {
   type CreateTaskSheetProps,
 } from './createTask/useCreateTaskForm'
 
+defineOptions({ inheritAttrs: false })
 const props = defineProps<CreateTaskSheetProps>()
 
 const emit = defineEmits<{
@@ -23,6 +25,7 @@ const emit = defineEmits<{
 }>()
 
 const ctx = useCreateTaskForm(props, emit)
+useModalLeaveGuard(ctx.isDirty, ctx.resetAndClose)
 provide(CREATE_TASK_FORM_KEY, ctx)
 
 const {

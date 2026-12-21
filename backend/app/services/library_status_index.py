@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
+from app.services.dl302_strm_parts.manifest_paths import effective_manifest_rel_path
 from app.models.strm_manifest_entry import StrmManifestEntry
 from app.models.strm_scrape import StrmScrapeItem
 from app.models.task import Task
@@ -82,7 +83,7 @@ def _merge_strm_scrape_entries(
     accounts_by_name: dict[str, DriveAccount],
 ) -> None:
     try:
-        manifest_rows = db.execute(select(StrmManifestEntry.rel_path)).scalars().all()
+        manifest_rows = db.execute(select(effective_manifest_rel_path(StrmManifestEntry))).scalars().all()
         manifest_paths: set[str] = {str(p).replace("\\", "/").lstrip("/") for p in manifest_rows if p}
         manifest_prefixes: set[str] = {p.split("/", 1)[0] for p in manifest_paths if "/" in p}
 

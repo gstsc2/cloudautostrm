@@ -28,6 +28,7 @@ from app.models.sync_file_snapshot import SyncFileSnapshot
 from app.models.sync_task import SyncTask
 from app.models.sync_task_drama_link import SyncTaskDramaLink
 from app.models.task import Task
+from app.services.openlist_mount_mappings import discover_sources, snapshot_in_scope, valid_source_task
 
 logger = logging.getLogger(__name__)
 
@@ -44,18 +45,23 @@ class DedupScanTargets:
     local_target_dirs: list[str] = field(default_factory=list)
     linked_target_account_ids: set[int] = field(default_factory=set)
     linked_sync_tasks: list[SyncTask] = field(default_factory=list)
+    snapshot_prefixes: dict[int, str] = field(default_factory=dict)
     has_delete_source_sync: bool = False
 
 
-def _sync_task_deletes_source(strategy_json: str | None) -> bool:
+def _sync_strategy(strategy_json: str | None) -> dict[str, Any]:
     if not strategy_json:
-        return False
+        return {}
     try:
         obj = json.loads(strategy_json)
     except (TypeError, ValueError) as exc:
         logger.debug("parse sync_task.strategy_json skipped: %s", exc)
-        return False
-    return bool(isinstance(obj, dict) and obj.get("delete_source_after_sync") is True)
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+def _sync_task_deletes_source(strategy_json: str | None) -> bool:
+    return _sync_strategy(strategy_json).get("delete_source_after_sync") is True
 
 
 def _normalize_cloud_rel_path(raw: str | None) -> str:
@@ -64,6 +70,35 @@ def _normalize_cloud_rel_path(raw: str | None) -> str:
         return ""
     stripped = text.strip("/")
     return "/" if not stripped else "/" + stripped
+
+
+def _strategy_fake_ext(raw: str | None) -> str:
+    ext = str(_sync_strategy(raw).get("fake_ext") or "").strip().lower()
+    if ext and not ext.startswith("."):
+        ext = "." + ext
+    return "" if len(ext) > 12 or any(c in ext for c in ("/", "\\", "..")) else ext
+
+
+def load_sync_fake_exts(db: Session, account_ids: list[int]) -> dict[int, list[tuple[str, str]]]:
+    """按目标账号和目录边界限定假后缀，避免把其他目录的图片当作视频。"""
+    rules: dict[int, list[tuple[str, str]]] = {}
+    rows = db.execute(select(SyncTask.target_account_id, SyncTask.target_path, SyncTask.strategy_json).where(
+        SyncTask.target_account_id.in_(account_ids), SyncTask.enabled.is_(True),
+    ))
+    for aid, root, strategy in rows:
+        if ext := _strategy_fake_ext(strategy):
+            prefix = _normalize_cloud_rel_path(root).rstrip("/") + "/"
+            rules.setdefault(int(aid), []).append((prefix, ext))
+    return rules
+
+
+def strip_sync_fake_ext(path: str, rules: Iterable[tuple[str, str]], video_exts: set[str] | frozenset[str]) -> str:
+    for prefix, ext in rules:
+        if ext and path.startswith(prefix) and path.lower().endswith(ext):
+            original = path[:-len(ext)]
+            if posixpath.splitext(original)[1].lower() in video_exts:
+                return original
+    return path
 
 
 def _paths_overlap_segment(norm_savepath: str, norm_src: str) -> bool:
@@ -88,6 +123,7 @@ def _find_linked_sync_tasks(
     taskname: str,
     requested_acc_ids: list[int],
     savepath: str | None = None,
+    snapshot_prefixes: dict[int, str] | None = None,
 ) -> list[SyncTask]:
     uids: list[str] = []
     clean_uid = str(task_uid or "").strip()
@@ -110,14 +146,15 @@ def _find_linked_sync_tasks(
     if uids:
         rows = (
             db.execute(
-                select(SyncTask)
+                select(SyncTask, SyncTaskDramaLink.task_uid, SyncTaskDramaLink.sync_task_uid)
                 .join(SyncTaskDramaLink, SyncTaskDramaLink.sync_task_uid == SyncTask.uid)
                 .where(SyncTaskDramaLink.task_uid.in_(uids), SyncTask.enabled.is_(True))
             )
-            .scalars()
             .all()
         )
-        for st in rows:
+        for st, linked_uid, sync_uid in rows:
+            if st.source_type == "openlist" and (uids != [linked_uid] or sync_uid != st.uid or not valid_source_task(st)):
+                continue
             linked_tasks[int(st.id)] = st
 
     if not linked_tasks and requested_acc_ids:
@@ -127,6 +164,7 @@ def _find_linked_sync_tasks(
                 .join(SyncTaskDramaLink, SyncTaskDramaLink.sync_task_uid == SyncTask.uid)
                 .where(
                     SyncTask.source_account_id.in_(requested_acc_ids),
+                    SyncTask.source_type != "openlist",
                     SyncTask.enabled.is_(True),
                 )
             )
@@ -137,6 +175,7 @@ def _find_linked_sync_tasks(
             linked_tasks[int(st.id)] = st
 
     # v3.3.0 WP-5 Stage 3: 无条件按源账号 + 段边界路径自动发现独立「同步后删除源文件」同步任务（不被 Stage 1/2 遮蔽）
+    raw_savepath = savepath
     eff_savepath = _normalize_cloud_rel_path(savepath)
     if not eff_savepath:
         lookup_sp: str | None = None
@@ -146,6 +185,7 @@ def _find_linked_sync_tasks(
             lookup_sp = db.execute(
                 select(Task.savepath).where(Task.taskname == str(taskname).strip()).limit(1)
             ).scalar_one_or_none()
+        raw_savepath = lookup_sp if len(uids) == 1 else None
         eff_savepath = _normalize_cloud_rel_path(lookup_sp)
 
     if requested_acc_ids and eff_savepath:
@@ -168,6 +208,15 @@ def _find_linked_sync_tasks(
             norm_src = _normalize_cloud_rel_path(getattr(st, "source_path", None))
             if _paths_overlap_segment(eff_savepath, norm_src):
                 linked_tasks[int(st.id)] = st
+
+        try:
+            for st, prefix in discover_sources(db, requested_acc_ids, raw_savepath):
+                if _sync_task_deletes_source(st.strategy_json) and int(st.id) not in linked_tasks:
+                    linked_tasks[int(st.id)] = st
+                    if prefix and snapshot_prefixes is not None:
+                        snapshot_prefixes[int(st.id)] = prefix
+        except (ValueError, RuntimeError) as exc:
+            logger.warning("OpenList 挂载配置无法确认，仅保留显式关联的任务（%s）", type(exc).__name__)
 
     return list(linked_tasks.values())
 
@@ -247,6 +296,7 @@ def resolve_dedup_scan_targets(
             taskname=taskname,
             requested_acc_ids=list(targets.acc_ids),
             savepath=savepath,
+            snapshot_prefixes=targets.snapshot_prefixes,
         )
         for st in linked_syncs:
             targets.linked_sync_tasks.append(st)
@@ -254,7 +304,10 @@ def resolve_dedup_scan_targets(
                 targets.has_delete_source_sync = True
             t_type = str(st.target_type or "").strip().lower()
             if t_type == "local":
-                for resolved_dir in _resolve_local_sync_dirs(str(st.target_path or "")):
+                local_root = str(st.target_path or "")
+                if prefix := targets.snapshot_prefixes.get(int(st.id)):
+                    local_root = posixpath.join(local_root, prefix)
+                for resolved_dir in _resolve_local_sync_dirs(local_root):
                     if resolved_dir not in targets.local_target_dirs:
                         targets.local_target_dirs.append(resolved_dir)
             elif st.target_account_id is not None:
@@ -418,16 +471,17 @@ def scan_sync_snapshots_for_episodes(
             SyncFileSnapshot.is_dir.is_(False),
         )
     ).all()
+    suffixes = {key: [("", _strategy_fake_ext(task.strategy_json))] for key, task in sync_by_id.items()}
     for st_id, rel_path, size in rows:
         st = sync_by_id.get(int(st_id))
-        if st is None:
+        if st is None or not snapshot_in_scope(st, rel_path, targets.snapshot_prefixes.get(int(st_id))):
             continue
         rel = str(rel_path or "").replace("\\", "/").lstrip("/")
         if not rel:
             continue
         base = "/" + str(st.target_path or "").replace("\\", "/").strip("/")
         fp = posixpath.join(base, rel) if base != "/" else "/" + rel
-        fn = posixpath.basename(fp)
+        fn = strip_sync_fake_ext(posixpath.basename(fp), suffixes[int(st_id)], video_exts)
         if os.path.splitext(fn)[1].lower() not in video_exts:
             continue
         work_matched = path_matches_work(fp, work_tokens)
@@ -480,16 +534,17 @@ def scan_sync_snapshots_for_detailed(
             SyncFileSnapshot.is_dir.is_(False),
         )
     ).all()
+    suffixes = {key: [("", _strategy_fake_ext(task.strategy_json))] for key, task in sync_by_id.items()}
     for st_id, rel_path, size, modified_at in rows:
         st = sync_by_id.get(int(st_id))
-        if st is None:
+        if st is None or not snapshot_in_scope(st, rel_path, targets.snapshot_prefixes.get(int(st_id))):
             continue
         rel = str(rel_path or "").replace("\\", "/").lstrip("/")
         if not rel:
             continue
         base = "/" + str(st.target_path or "").replace("\\", "/").strip("/")
         fp = posixpath.join(base, rel) if base != "/" else "/" + rel
-        fn = posixpath.basename(fp)
+        fn = strip_sync_fake_ext(posixpath.basename(fp), suffixes[int(st_id)], video_exts)
         if os.path.splitext(fn)[1].lower() not in video_exts:
             continue
         work_matched = path_matches_work(fp, work_tokens)
@@ -562,6 +617,7 @@ def scan_lsdir_cache_for_episodes(
 
     if not acc_ids:
         return
+    suffixes = load_sync_fake_exts(db, acc_ids)
     last_cache_id = 0
     while True:
         batch_rows = (
@@ -593,6 +649,8 @@ def scan_lsdir_cache_for_episodes(
             if is_staging_path(fp) or is_excluded_path(norm_fp, custom_redundant_root=custom_redundant_by_acc.get(int(row_aid))):
                 continue
             fn = str(name or posixpath.basename(fp))
+            if rules := suffixes.get(int(row_aid)):
+                fn = posixpath.basename(strip_sync_fake_ext(norm_fp, rules, video_exts))
             if os.path.splitext(fn)[1].lower() not in video_exts:
                 continue
             work_matched = path_matches_work(fp, work_tokens)
@@ -746,6 +804,7 @@ def scan_lsdir_cache_for_detailed(
 
     if not targets.acc_ids:
         return
+    suffixes = load_sync_fake_exts(db, targets.acc_ids)
     last_cache_id = 0
     while True:
         batch_rows = (
@@ -783,6 +842,8 @@ def scan_lsdir_cache_for_detailed(
             if is_staging_path(norm_fp) or is_excluded_path(norm_fp, custom_redundant_root=custom_redundant_by_acc.get(aid_int)):
                 continue
             fn = str(name or posixpath.basename(norm_fp)).strip()
+            if rules := suffixes.get(aid_int):
+                fn = posixpath.basename(strip_sync_fake_ext(norm_fp, rules, video_exts))
             ext = os.path.splitext(fn)[1].lower()
             if ext not in video_exts or ext == ".strm":
                 continue

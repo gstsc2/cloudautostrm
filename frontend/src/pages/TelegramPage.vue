@@ -11,6 +11,7 @@ import {
   fetchTelegramUserMonitorConfig,
   fetchTelegramUserMonitorStatus,
   logoutTelegramUserMonitor,
+  resolveTelegramUserMonitorChat,
   retryTelegramCapture,
   saveTelegramBotConfig,
   saveTelegramUserMonitorConfig,
@@ -36,6 +37,7 @@ import { useToast } from '@/composables/useToast'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { NOTIFY_READ, NOTIFY_WRITE, TASK_READ, TASK_WRITE } from '@/constants/permissions'
 import { formatTime } from '@/lib/monitorOrganize'
+import { getDriveTypeLabel } from '@/utils/driveType'
 import { useAuthStore } from '@/stores/auth'
 
 type TabKey = 'bot' | 'monitor' | 'captures'
@@ -91,6 +93,14 @@ const loading = ref(false)
 const botStatus = ref<TelegramBotStatus | null>(null)
 const monitorStatus = ref<TelegramUserMonitorStatus | null>(null)
 const captures = ref<TelegramCaptureItem[]>([])
+const captureSources: Record<string, string> = {
+  user_monitor: '账号监控', user_monitor_scan: '近期消息扫描', bot: '机器人', bot_update: '机器人消息',
+  manual: '手动添加', retry: '手动重试',
+}
+const captureStates: Record<string, string> = {
+  saving: '转存中', submitted: '已提交', queued: '排队中', queue_busy: '队列繁忙', preview: '预览',
+  duplicate: '已重复', skipped: '已跳过', failed: '失败', success: '成功', ok: '成功', saved: '已转存',
+}
 const tgLogs = ref<TelegramLogItem[]>([])
 const botTestResult = ref<TelegramBotTestResult | null>(null)
 
@@ -190,19 +200,23 @@ const savingMon = ref(false)
 const testText = ref('')
 const testResult = ref<{ matched_links: number; processed: number; skipped_reason?: string; results: TelegramCaptureItem[] } | null>(null)
 
-async function loadAll() {
+async function loadTelegram(config: 'both' | 'bot' | 'monitor' | 'none' = 'none') {
   loading.value = true
   try {
     const [bCfg, bSt, mCfg, mSt, caps, logs] = await Promise.all([
-      canReadNotify.value ? fetchTelegramBotConfig() : Promise.resolve(null),
+      canReadNotify.value && (config === 'both' || config === 'bot') ? fetchTelegramBotConfig() : null,
       canReadNotify.value ? fetchTelegramBotStatus() : Promise.resolve(null),
-      canReadTask.value ? fetchTelegramUserMonitorConfig() : Promise.resolve(null),
+      canReadTask.value && (config === 'both' || config === 'monitor') ? fetchTelegramUserMonitorConfig() : null,
       canReadTask.value ? fetchTelegramUserMonitorStatus() : Promise.resolve(null),
       canReadTask.value ? fetchTelegramCaptures(100) : Promise.resolve([] as TelegramCaptureItem[]),
       canReadTask.value ? fetchTelegramLogs(80).catch(() => [] as TelegramLogItem[]) : Promise.resolve([] as TelegramLogItem[]),
     ])
     botStatus.value = bSt
     monitorStatus.value = mSt
+    if (mSt) {
+      monForm.logged_in = mSt.logged_in
+      monForm.telethon_available = mSt.telethon_available
+    }
     captures.value = caps
     tgLogs.value = logs
 
@@ -224,8 +238,6 @@ async function loadAll() {
 
     if (mCfg) {
       monForm.enabled = mCfg.enabled
-      monForm.logged_in = mCfg.logged_in
-      monForm.telethon_available = mCfg.telethon_available
       monForm.api_id = mCfg.api_id || ''
       monForm.api_hash = mCfg.api_hash || ''
       monForm.phone = mCfg.phone || ''
@@ -238,7 +250,7 @@ async function loadAll() {
       monForm.auto_execute_share = mCfg.auto_execute_share
     }
   } catch {
-    toast.error('加载 Telegram 配置失败')
+    toast.error(config === 'none' ? '刷新 Telegram 状态失败' : '加载 Telegram 配置失败')
   } finally {
     loading.value = false
   }
@@ -271,7 +283,7 @@ async function handleSaveBot() {
     })
     toast.success('Telegram 机器人配置已保存并立即重载轮询')
     botTestResult.value = null
-    await loadAll()
+    await loadTelegram('bot')
   } catch {
     // 全局提示
   } finally {
@@ -286,7 +298,7 @@ async function handleTestBot() {
     botTestResult.value = res
     if (res.ok) toast.success(res.message)
     else toast.error(res.message)
-    await loadAll()
+    await loadTelegram()
   } catch (err: any) {
     const msg = err?.response?.data?.message || err?.message || '测试请求失败'
     botTestResult.value = { ok: false, step: 'request', message: msg }
@@ -334,7 +346,7 @@ async function handleVerifyCode() {
       authStep.password = ''
       authStep.needs2fa = false
       toast.success(res.message)
-      await loadAll()
+      await loadTelegram()
     }
   } catch {
     // 全局提示
@@ -355,7 +367,7 @@ async function handleLogoutUser() {
     const res = await logoutTelegramUserMonitor()
     toast.success(res.message)
     dialogs.value = []
-    await loadAll()
+    await loadTelegram()
   } catch {
     // 全局提示
   }
@@ -370,6 +382,34 @@ async function handleLoadDialogs() {
     // 全局提示
   } finally {
     loadingDialogs.value = false
+  }
+}
+
+const chatRef = ref('')
+const autoJoin = ref(true)
+const resolvingChat = ref(false)
+const canResolveChat = computed(() =>
+  canWriteTask.value && monForm.logged_in && Boolean(chatRef.value.trim()) && !resolvingChat.value && !savingMon.value,
+)
+
+async function handleResolveChat() {
+  if (!canResolveChat.value) return
+  resolvingChat.value = true
+  try {
+    const res = await resolveTelegramUserMonitorChat({
+      chat_ref: chatRef.value.trim(),
+      auto_join: autoJoin.value,
+      add_to_monitor: true,
+    })
+    monForm.monitored_chats = res.monitored_chats
+    chatRef.value = ''
+    if (res.warning) toast.info(res.warning)
+    else toast.success(res.message)
+    monitorStatus.value = await fetchTelegramUserMonitorStatus()
+  } catch {
+    // 请求错误由全局提示，解析失败时保留输入。
+  } finally {
+    resolvingChat.value = false
   }
 }
 
@@ -409,7 +449,7 @@ async function handleSaveMonitor() {
       auto_execute_share: monForm.auto_execute_share,
     })
     toast.success('账号群组监控配置已保存并热重载')
-    await loadAll()
+    await loadTelegram('monitor')
   } catch {
     // 全局提示
   } finally {
@@ -424,7 +464,7 @@ async function handleScanRecent(dryRun: boolean) {
     toast.success(
       `扫描 ${res.scanned_chats} 个群组共 ${res.scanned_messages} 条消息：命中 ${res.matched_links} 条链接，${dryRun ? '预演' : `自动执行 ${res.processed} 条`}`,
     )
-    if (!dryRun) await loadAll()
+    if (!dryRun) await loadTelegram()
   } catch {
     // 全局提示
   } finally {
@@ -438,7 +478,7 @@ async function handleTestExtract(dryRun: boolean) {
     testResult.value = await testTelegramExtract(testText.value, dryRun)
     if (!dryRun) {
       toast.success(`已执行 ${testResult.value.processed} 条链接`)
-      await loadAll()
+      await loadTelegram()
     }
   } catch {
     // 全局提示
@@ -449,13 +489,13 @@ async function handleRetryCapture(id: string) {
   try {
     const res = await retryTelegramCapture(id)
     toast.success(`重试完成：${res.message}`)
-    await loadAll()
+    await loadTelegram()
   } catch {
     // 全局提示
   }
 }
 
-onMounted(() => void loadAll())
+onMounted(() => void loadTelegram('both'))
 </script>
 
 <template>
@@ -467,7 +507,7 @@ onMounted(() => void loadAll())
       :icon="Bot"
     >
       <template #actions>
-        <Button size="sm" variant="outline" :disabled="loading" @click="loadAll">
+        <Button size="sm" variant="outline" :disabled="loading" @click="loadTelegram()">
           <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
           刷新状态
         </Button>
@@ -475,52 +515,19 @@ onMounted(() => void loadAll())
     </PageHeader>
 
     <div v-else class="flex flex-wrap items-center justify-between gap-2">
-      <div class="mp-tabs flex-wrap">
-        <button
-          v-if="canReadNotify"
-          type="button"
-          class="mp-tab shrink-0 text-xs"
-          :class="{ 'mp-tab--active': activeTab === 'bot' }"
-          @click="activeTab = 'bot'"
-        >
-          <Bot class="h-3.5 w-3.5" />
-          <span>Telegram 机器人</span>
-        </button>
-        <button
-          v-if="canReadTask"
-          type="button"
-          class="mp-tab shrink-0 text-xs"
-          :class="{ 'mp-tab--active': activeTab === 'monitor' }"
-          @click="activeTab = 'monitor'"
-        >
-          <Users class="h-3.5 w-3.5" />
-          <span>账号群组监控（MTProto）</span>
-        </button>
-        <button
-          v-if="canReadTask"
-          type="button"
-          class="mp-tab shrink-0 text-xs"
-          :class="{ 'mp-tab--active': activeTab === 'captures' }"
-          @click="activeTab = 'captures'"
-        >
-          <History class="h-3.5 w-3.5" />
-          <span>捕获与诊断日志</span>
-          <span
-            v-if="failedLogCount > 0"
-            class="ml-1 rounded-full bg-rose-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-rose-600 dark:text-rose-400"
-          >
-            {{ failedLogCount }}
-          </span>
-        </button>
-      </div>
-      <Button size="sm" variant="outline" :disabled="loading" @click="loadAll">
+      <select v-model="activeTab" aria-label="Telegram 功能" class="max-w-full rounded-xl border bg-[hsl(var(--card))] px-3 py-2 text-xs">
+        <option v-for="item in telegramRailItems" :key="item.key" :value="item.key">
+          {{ item.label }}{{ item.badge ? '（' + item.badge + '）' : '' }}
+        </option>
+      </select>
+      <Button size="sm" variant="outline" :disabled="loading" @click="loadTelegram()">
         <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
         刷新状态
       </Button>
     </div>
 
     <div :class="props.embedded ? 'space-y-4' : 'px-4 py-6 sm:px-6'">
-      <div :class="props.embedded ? 'space-y-4' : 'mx-auto max-w-7xl'">
+      <div :class="props.embedded ? 'space-y-4' : 'mx-auto max-w-[1680px]'">
         <component :is="!props.embedded ? PageFrame : 'div'" :class="props.embedded ? 'space-y-4' : 'space-y-5'">
           <component
             :is="!props.embedded ? SettingsSubRail : 'div'"
@@ -799,13 +806,30 @@ onMounted(() => void loadAll())
               点击「拉取我的群组与频道」勾选需要监控的资源频道，匹配到网盘分享链接或磁力后按下方关键词规则自动落盘转存或提交 115 离线。
             </p>
           </div>
-          <div class="flex items-center gap-3">
+          <div class="flex flex-wrap items-center gap-3">
             <label class="inline-flex items-center gap-2">开启后台实时监听 <ToggleSwitch v-model="monForm.enabled" :disabled="!canWriteTask" /></label>
             <Button size="sm" variant="outline" :disabled="!monForm.logged_in || loadingDialogs" @click="handleLoadDialogs">
               拉取我的群组与频道
             </Button>
           </div>
         </div>
+
+        <form class="flex flex-wrap items-center gap-3" @submit.prevent="handleResolveChat">
+          <Input
+            v-model="chatRef"
+            class="min-w-0 basis-full md:flex-1"
+            aria-label="群组或频道链接"
+            placeholder="粘贴群链接（https://t.me/xxx、t.me/+邀请码）、@username 或 -100 群 ID"
+            maxlength="256"
+            autocomplete="off"
+            :disabled="!canWriteTask || resolvingChat"
+          />
+          <label class="inline-flex items-center gap-2 text-xs">
+            <input v-model="autoJoin" type="checkbox" class="accent-[#E5B869]" :disabled="!canWriteTask || resolvingChat" />
+            未入群自动加入
+          </label>
+          <Button type="submit" size="sm" :disabled="!canResolveChat">{{ resolvingChat ? '解析中…' : '一键解析并添加' }}</Button>
+        </form>
 
         <div v-if="dialogs.length" class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 max-h-60 overflow-y-auto rounded-lg border border-[hsl(var(--border))]/70 p-2.5">
           <button
@@ -814,6 +838,7 @@ onMounted(() => void loadAll())
             type="button"
             class="flex items-center justify-between rounded-lg border px-2.5 py-2 text-left transition"
             :class="isChatMonitored(d.id) ? 'border-primary bg-primary/10' : 'border-[hsl(var(--border))] hover:bg-[hsl(var(--muted))]/40'"
+            :disabled="!canWriteTask || resolvingChat"
             @click="toggleMonitorChat(d)"
           >
             <div class="min-w-0">
@@ -834,7 +859,7 @@ onMounted(() => void loadAll())
             class="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-2.5 py-0.5 text-[11px]"
           >
             {{ c.title }}
-            <button type="button" class="hover:text-destructive" @click="toggleMonitorChat(c)">×</button>
+            <button type="button" class="hover:text-destructive" :disabled="!canWriteTask || resolvingChat" @click="toggleMonitorChat(c)">×</button>
           </span>
         </div>
 
@@ -846,7 +871,7 @@ onMounted(() => void loadAll())
         </div>
 
         <div class="flex flex-wrap items-center gap-2 pt-1">
-          <Button size="sm" :disabled="!canWriteTask || savingMon" @click="handleSaveMonitor">保存监控配置并生效</Button>
+          <Button size="sm" :disabled="!canWriteTask || savingMon || resolvingChat" @click="handleSaveMonitor">保存监控配置并生效</Button>
           <Button size="sm" variant="outline" :disabled="!canWriteTask || !monForm.logged_in || scanningRecent" @click="handleScanRecent(true)">
             预演扫描最近 20 条
           </Button>
@@ -890,7 +915,7 @@ onMounted(() => void loadAll())
         <div v-if="testResult" class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/30 p-2.5 space-y-1">
           <div>命中 {{ testResult.matched_links }} 条链接 <span v-if="testResult.skipped_reason" class="text-amber-500">（{{ testResult.skipped_reason }}）</span></div>
           <div v-for="r in testResult.results" :key="r.url" class="font-mono text-[11px] text-[hsl(var(--muted-foreground))]">
-            [{{ r.drive_type }}] {{ r.title }} → {{ r.message }}
+            [{{ getDriveTypeLabel(r.drive_type) }}] {{ r.title }} → {{ r.message }}
           </div>
         </div>
       </div>
@@ -912,15 +937,15 @@ onMounted(() => void loadAll())
               <td class="px-3 py-2 whitespace-nowrap text-[11px] text-[hsl(var(--muted-foreground))]">{{ formatTime(c.created_at) }}</td>
               <td class="px-3 py-2">
                 <div class="font-medium">{{ c.chat_title }}</div>
-                <div class="text-[10px] text-[hsl(var(--muted-foreground))]">{{ c.source }}</div>
+                <div class="text-[10px] text-[hsl(var(--muted-foreground))]">{{ captureSources[c.source] || '其他来源' }}</div>
               </td>
               <td class="px-3 py-2">
-                <div class="font-medium">[{{ c.drive_type }}] {{ c.title }}</div>
+                <div class="font-medium">[{{ getDriveTypeLabel(c.drive_type) }}] {{ c.title }}</div>
                 <div class="text-[10px] font-mono text-[hsl(var(--muted-foreground))] truncate max-w-[320px]">{{ c.url }}</div>
               </td>
               <td class="px-3 py-2">
                 <span class="font-medium" :class="c.status === 'failed' ? 'text-destructive' : 'text-emerald-600 dark:text-emerald-400'">
-                  {{ c.status === 'failed' ? '失败' : c.status === 'success' || c.status === 'ok' ? '成功' : c.status === 'skipped' ? '已跳过' : c.status }}
+                  {{ captureStates[c.status] || '状态未知' }}
                 </span>
                 <div class="text-[10px] text-[hsl(var(--muted-foreground))]">{{ c.message }}</div>
               </td>
@@ -939,7 +964,7 @@ onMounted(() => void loadAll())
             <FileText class="h-4 w-4 text-primary" />
             <span>Telegram 运行与诊断日志（最近 {{ tgLogs.length }} 条，已自动脱敏 Bot Token）</span>
           </div>
-          <Button size="sm" variant="outline" :disabled="loading" @click="loadAll">
+          <Button size="sm" variant="outline" :disabled="loading" @click="loadTelegram()">
             <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
             刷新日志
           </Button>

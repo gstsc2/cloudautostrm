@@ -14,14 +14,16 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
-from typing import Any
+import re
+from typing import Any, Callable
 
 import requests
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.net_safety import validate_outbound_url
+from app.core.net_safety import mask_secrets, validate_outbound_url
 from app.models.media_post import ExternalMediaTarget
 from app.services.dl302_strm import load_effective_strm_config
 
@@ -29,48 +31,258 @@ logger = logging.getLogger(__name__)
 
 _ITEM_TYPES = "Movie,Episode"
 _PAGE = 500
+_MAX_ITEMS = 500_000
+_BARE_EPISODE = re.compile(r"^(?:s\d+e\d+|ep?\d+|第\d+集|\d+)(?:[ ._-]|$)", re.I)
 
 
 def text(value: Any) -> str:
     return "" if value is None else str(value).strip()
 
 
-def suffix_index(local: set[str]) -> dict[str, str]:
+def suffix_index(local: set[str]) -> dict[str, str | None]:
     """建立「任意后缀 → 完整相对路径」索引。
 
     原因：Emby 媒体库的 Locations 可能指向 strm 根的子目录（例如
     `/media/strm/cloudautostrm/电影/外语电影`），此时从条目 Path 减去 location
     得到的相对路径比本地 rel 少几级；用后缀匹配才能正确对齐。
     """
-    index: dict[str, str] = {}
+    index: dict[str, str | None] = {}
     for rel in local:
         parts = rel.split("/")
         for i in range(len(parts)):
             suffix = "/".join(parts[i:])
-            index.setdefault(suffix, rel)
+            if index.setdefault(suffix, rel) != rel:
+                index[suffix] = None
     return index
 
 
+def build_strict_strm_match_index(
+    local: set[str], *, is_safe_suffix: Callable[[str], bool], allowed: set[str] | None = None,
+) -> dict[str, Any]:
+    """一次性预建严格 STRM 匹配索引，将全库 Emby 对齐复杂度从 O(M*N) 降至 O(M+N)。"""
+    rel_lower_map: dict[str, list[str]] = {}
+    safe_suffix_unique: dict[str, str | None] = {}
+    # 相同后缀必有相同文件名。增量时仍检查全库，仅为可能撞名的路径分配索引。
+    names = None if allowed is None or allowed == local else {p.rsplit("/", 1)[-1].lower() for p in allowed}
+    for rel in local:
+        if names is not None and rel.rsplit("/", 1)[-1].lower() not in names:
+            continue
+        low = rel.lower()
+        rel_lower_map.setdefault(low, []).append(rel)
+        parts = [p for p in low.split("/") if p]
+        for i in range(len(parts)):
+            if len(parts) - i < 2:
+                break
+            suf = "/".join(parts[i:])
+            if not is_safe_suffix(suf):
+                continue
+            if suf not in safe_suffix_unique:
+                safe_suffix_unique[suf] = rel
+            elif safe_suffix_unique[suf] != rel:
+                safe_suffix_unique[suf] = None
+    return {
+        "scoped_names": names,
+        "rel_lower_map": rel_lower_map,
+        "safe_suffix_unique": safe_suffix_unique,
+    }
+
+
+def _path(value: Any) -> str:
+    return text(value).replace("\\", "/").rstrip("/")
+
+
+def select_emby_source(
+    item: dict[str, Any], target_path: str, override: list[dict[str, Any]] | None = None,
+    *, expected_media_source_id: str = "",
+) -> tuple[dict[str, Any] | None, bool]:
+    """先锁定条目版本，再核验 PlaybackInfo。路径和源 ID 任何一项冲突都不能接收。"""
+    original = item.get("MediaSources") or []
+    if not isinstance(original, list):
+        return None, True
+    sources = override if override is not None else original
+    multi = len(original) > 1 or len(sources) > 1
+    expected = _path(target_path or item.get("Path")).lower()
+    source_id = text(item.get("MediaSourceId"))
+    if source_id and expected_media_source_id and source_id != expected_media_source_id:
+        return None, True
+    source_id = source_id or text(expected_media_source_id)
+    if override is not None and original:
+        previous, _ = select_emby_source(item, target_path, expected_media_source_id=source_id)
+        if previous is None:
+            return None, True
+        source_id = text(previous.get("Id")) or source_id
+        expected = expected or _path(previous.get("Path")).lower()
+    if not sources and override is None:
+        return {}, False  # 允许读取条目级缓存，或继续探测未入库的媒体流。
+    valid = []
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        path = _path(source.get("Path")).lower()
+        sid = text(source.get("Id"))
+        if (expected and path and path != expected) or (source_id and sid and sid != source_id):
+            continue
+        if source_id and not sid and not (expected and path == expected):
+            continue
+        # 路径已核实时，保留上次明确给出的源 ID，即使本页省略了这个字段。
+        valid.append({**source, "Id": source_id} if source_id and not sid else source)
+    if not multi:
+        return (valid[0], False) if valid else (None, True)
+    by_path = [s for s in valid if expected and _path(s.get("Path")).lower() == expected]
+    if len(by_path) == 1:
+        return by_path[0], True
+    # Jellyfin 有时用条目 ID 作为默认源 ID。只在没有明确版本时用于消歧。
+    lookup = source_id or text(item.get("Id"))
+    by_id = [s for s in (by_path or valid) if lookup and text(s.get("Id")) == lookup]
+    if len(by_id) == 1:
+        return by_id[0], True
+    return None, True
+
+
+class StrmMatches:
+    """全库索引用于消歧，只有 allowed 中的路径可成为写入目标。"""
+
+    FULL_PATH = 2
+    MAPPED = 3
+
+    def __init__(
+        self, allowed: set[str], index: dict[str, Any], *, strm_root_dir: str = "",
+        path_prefix: str = "", strm_path_map: Any = None,
+    ) -> None:
+        self.allowed = allowed
+        self.names = index.get("scoped_names")
+        self.by_rel = index["rel_lower_map"]
+        self.by_suffix = index["safe_suffix_unique"]
+        self.root = _path(strm_root_dir)
+        self.prefix = _path(path_prefix)
+        self.mappings: list[tuple[str, str]] = []
+        if strm_path_map:
+            from app.services.media_post.refresh import parse_strm_path_map
+
+            self.mappings = sorted(
+                [(_path(src), _path(dst)) for src, dst in parse_strm_path_map(strm_path_map)],
+                key=lambda pair: len(pair[1]), reverse=True,
+            )
+        self.best: dict[str, tuple[int, dict[str, Any] | None]] = {}
+        self.ambiguous_skipped = 0
+        self.unmatched = 0
+
+    def _exact(self, rel: str, rank: int) -> tuple[str | None, int]:
+        hits = self.by_rel.get(rel.lower(), ())
+        if len(hits) > 1:
+            return None, -1
+        if not hits:
+            return None, -1 if self.by_suffix.get(rel.lower(), "") is None else 0
+        return (hits[0] if hits[0] in self.allowed else None), rank
+
+    def resolve(self, path: str, locations: list[str]) -> tuple[str | None, int]:
+        """只接受显式映射或完整本地相对路径。负值表示歧义。"""
+        norm = _path(path)
+        low = norm.lower()
+        if not low.endswith(".strm") or ".." in low.split("/"):
+            return None, 0
+        mapped: set[str] = set()
+        longest = -1
+        for src, dst in self.mappings:
+            if len(dst) < longest:
+                break
+            if low.startswith(dst.lower() + "/"):
+                longest = len(dst)
+                local = src + norm[len(dst):]
+                if self.root and local.lower().startswith(self.root.lower() + "/"):
+                    local = local[len(self.root):]
+                mapped.add(local.lstrip("/"))
+        if mapped:
+            # 显式映射即使指向未变更、范围外或不存在的文件，也不能丢弃父目录再猜。
+            return self._exact(mapped.pop(), self.MAPPED) if len(mapped) == 1 else (None, -1)
+        for prefix in (self.prefix, self.root):
+            if prefix and low.startswith(prefix.lower() + "/"):
+                return self._exact(norm[len(prefix) + 1:], self.MAPPED)
+
+        # 保留 Location 本身携带的分类信息，不得剥掉 Location 下的分类再尝试短后缀。
+        anchors = (_path(loc).lower() for loc in locations)
+        anchor = max((loc for loc in anchors if low.startswith(loc + "/")), key=len, default=None)
+        tail = low[len(anchor) + 1:] if anchor is not None else None
+        parts = low.strip("/").split("/")
+        for i in range(len(parts) - 1):
+            suffix = "/".join(parts[i:])
+            if tail is not None and len(suffix) < len(tail):
+                break
+            if suffix not in self.by_suffix:
+                continue
+            rel = self.by_suffix[suffix]
+            if rel is None:
+                return None, -1
+            if rel.lower() == suffix:
+                return (rel if rel in self.allowed else None), self.FULL_PATH
+            # Location 是媒体服务器的子库边界，不足以证明两个不同的盘目录相等。
+            if suffix == tail:
+                return None, -1
+        if tail and "/" not in tail and not _BARE_EPISODE.match(tail):
+            # 仅直接位于库根下的文件可按精确文件名命中，不搜索其他目录。
+            return self._exact(tail, self.FULL_PATH)
+        return None, 0
+
+    def consume(self, rows: list[dict[str, Any]], locations: list[str]) -> None:
+        for item in rows:
+            if not isinstance(item, dict) or not item.get("Path"):
+                continue
+            rel, rank = self.resolve(item["Path"], locations)
+            if not rel:
+                if rank < 0:
+                    self.ambiguous_skipped += 1
+                elif rank == 0 and self.names is None:
+                    self.unmatched += 1
+                continue
+            old_rank, old = self.best.get(rel, (0, None))
+            if rank > old_rank:
+                self.best[rel] = rank, item
+            elif rank == old_rank and old is not None:
+                # 同一条目可出现在多个子库或两次检索中。不同条目同级撞名时拒写。
+                if old.get("Id") != item.get("Id") or _path(old["Path"]) != _path(item["Path"]) or (
+                    not item.get("Id") and old != item
+                ):
+                    self.best[rel] = rank, None
+
+    def remaining(self) -> set[str]:
+        return self.allowed - {rel for rel, (rank, item) in self.best.items() if rank >= self.FULL_PATH and item is not None}
+
+    def results(self, stats: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+        resolved = [
+            (rel, item) for rel, (_, item) in self.best.items()
+            if item is not None and select_emby_source(item, item["Path"])[0] is not None
+        ]
+        stats["ambiguous_skipped"] = self.ambiguous_skipped + len(self.best) - len(resolved)
+        stats["unmatched"] = self.unmatched
+        return resolved
+
+
 def local_strm_paths(root: Path) -> set[str]:
-    out: set[str] = set()
+    """全库只枚举文件名。遇到不可读目录时不能用残缺索引判定唯一性。"""
     if not root.exists():
-        return out
-    try:
-        for p in root.rglob("*.strm"):
-            if p.is_file():
-                rel = p.relative_to(root).as_posix()
-                if rel:
-                    out.add(rel)
-    except OSError as exc:  # pragma: no cover
-        logger.warning("扫描本地 STRM 失败 root=%s err=%s", root, exc)
+        return set()
+
+    def fail(exc: OSError) -> None:
+        raise exc
+
+    out: set[str] = set()
+    for directory, dirs, files in os.walk(root, onerror=fail):
+        if os.name == "nt" and hasattr(os.path, "isjunction"):
+            dirs[:] = [name for name in dirs if not os.path.isjunction(os.path.join(directory, name))]
+        parent = Path(directory).relative_to(root)
+        out.update((parent / name).as_posix() for name in files if name.lower().endswith(".strm"))
     return out
+
+
+def _request_timeout(timeout: float) -> tuple[float, float]:
+    return min(5.0, timeout), timeout
 
 
 def emby_libraries(url: str, token: str, timeout: int) -> list[dict[str, Any]]:
     resp = requests.get(
         f"{url}/emby/Library/VirtualFolders",
         headers={"X-Emby-Token": token},
-        timeout=timeout,
+        timeout=_request_timeout(timeout),
         allow_redirects=False,
     )
     resp.raise_for_status()
@@ -100,10 +312,92 @@ _local_strm_paths = local_strm_paths
 _emby_libraries = emby_libraries
 
 
-def _emby_items(url: str, token: str, library_id: str, timeout: int) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    start = 0
+class EmbyItems(list[dict[str, Any]]):
+    """保持列表接口，同时让调用方区分完整结果与安全上限截断。"""
+
+    truncated = False
+    remaining: int | None = 0
+
+    @property
+    def partial(self) -> bool:
+        return self.truncated
+
+
+def read_emby_pages(fetch: Callable[[int, int], Any], *, names: set[str] | None = None) -> EmbyItems:
+    items = EmbyItems()
+    start = total = 0
+    previous_page: set[str] | None = None
     while True:
+        limit = min(_PAGE, _MAX_ITEMS - start)
+        try:
+            raw = fetch(start, limit)
+        except Exception as exc:
+            reason = mask_secrets(str(exc) or type(exc).__name__)[:120]
+            raise RuntimeError(f"从第 {start + 1} 项开始读取失败：{reason}") from exc
+        rows = raw.get("Items") if isinstance(raw, dict) else None
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise ValueError(f"媒体库第 {start + 1} 项起返回的列表无效")
+        total = max(total, int(raw.get("TotalRecordCount") or 0))
+        if not rows:
+            if start < total:
+                items.truncated, items.remaining = True, total - start
+            break
+        # 在按文件名过滤前检查原始页。部分服务器会忽略 StartIndex，甚至重排同一页。
+        page = {text(row.get("Id")) or _path(row.get("Path")) for row in rows}
+        if page == previous_page and "" not in page:
+            items.truncated = True
+            items.remaining = total - start if total > start else None
+            break
+        previous_page = page
+        count = min(len(rows), _MAX_ITEMS - start)
+        # 按原始行数推进分页。限定目录时尽早释放无关条目的媒体流数据。
+        if names is None:
+            items.extend(rows[:count])
+        else:
+            items.extend(row for row in rows[:count] if _path(row.get("Path")).rsplit("/", 1)[-1].lower() in names)
+        start += count
+        if count < len(rows) or (start >= _MAX_ITEMS and (not total or start < total)):
+            items.truncated = True
+            items.remaining = total - start if total > start else None
+            break
+        if total > 0 and start >= total:
+            break
+    return items
+
+
+def library_result(lib: dict[str, Any], items: EmbyItems | None = None, *, error: Exception | None = None) -> dict[str, Any]:
+    result = {"id": lib.get("id"), "name": lib.get("name"), "ok": error is None}
+    if error is not None:
+        result["message"] = mask_secrets(str(error) or type(error).__name__)[:140]
+    elif getattr(items, "truncated", False):
+        result.update(partial=True, truncated=True, remaining=items.remaining)
+    return result
+
+
+def read_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    failed = sum(row.get("failed_libraries", int(not row["ok"])) for row in rows)
+    truncated = [row for row in rows if row.get("truncated")]
+    remaining = [row["remaining"] for row in truncated]
+    return {
+        "failed_libraries": failed,
+        "partial": any(not row["ok"] or row.get("partial") for row in rows),
+        "truncated": bool(truncated),
+        "remaining": None if None in remaining else sum(remaining),
+    }
+
+
+def incomplete_message(stats: dict[str, Any]) -> str:
+    parts = []
+    if stats["failed_libraries"]:
+        parts.append(f"{stats['failed_libraries']} 个媒体库读取失败")
+    if stats["truncated"]:
+        count = stats["remaining"]
+        parts.append("列表未读完，" + (f"剩余 {count} 项" if count is not None else "剩余数量未知"))
+    return "，".join(parts) or "部分目标读取失败"
+
+
+def _emby_items(url: str, token: str, library_id: str, timeout: int) -> EmbyItems:
+    def fetch(start: int, limit: int) -> Any:
         resp = requests.get(
             f"{url}/emby/Items",
             params={
@@ -112,26 +406,20 @@ def _emby_items(url: str, token: str, library_id: str, timeout: int) -> list[dic
                 "IncludeItemTypes": _ITEM_TYPES,
                 "Fields": "Path",
                 "EnableImages": "false",
-                "Limit": _PAGE,
+                "Limit": limit,
                 "StartIndex": start,
             },
             headers={"X-Emby-Token": token},
-            timeout=timeout,
+            timeout=_request_timeout(timeout),
             allow_redirects=False,
         )
         resp.raise_for_status()
-        raw = resp.json()
-        rows = raw.get("Items") if isinstance(raw, dict) else []
-        rows = rows or []
-        items.extend([r for r in rows if isinstance(r, dict)])
-        total = int((raw or {}).get("TotalRecordCount") or 0) if isinstance(raw, dict) else 0
-        start += len(rows)
-        if not rows or start >= total or len(items) >= 20000:
-            break
-    return items
+        return resp.json()
+
+    return read_emby_pages(fetch)
 
 
-def build_emby_drift_report(db: Session, *, sample_limit: int = 20, timeout: int = 15) -> dict[str, Any]:
+def build_emby_drift_report(db: Session, *, sample_limit: int = 20, timeout: int = 25) -> dict[str, Any]:
     """对账 Emby 条目 vs 本地 `.strm`，只报告不修改（提前提取目标并释放 DB 事务后再做磁盘/HTTP I/O）。"""
     cfg = load_effective_strm_config(db, create_if_missing=False)
     root = Path(str(cfg.get("strm_root_dir") or "/strm"))
@@ -157,7 +445,7 @@ def build_emby_drift_report(db: Session, *, sample_limit: int = 20, timeout: int
     # 释放只读事务，避免遍历大量 .strm 或请求 Emby HTTP 时长期占住 SQLite 读快照/连接
     db.commit()
 
-    local = _local_strm_paths(root)
+    local = _local_strm_paths(root) if raw_targets else set()
     local_index = _suffix_index(local)
 
     report: dict[str, Any] = {
@@ -165,6 +453,7 @@ def build_emby_drift_report(db: Session, *, sample_limit: int = 20, timeout: int
         "strm_root": str(root),
         "local_strm_count": len(local),
         "targets": [],
+        **read_summary([]),
         "strm_only_total": 0,
         "emby_only_total": 0,
         "strm_only_samples": [],
@@ -190,13 +479,14 @@ def build_emby_drift_report(db: Session, *, sample_limit: int = 20, timeout: int
             validate_outbound_url(url)
             libs = _emby_libraries(url, token, timeout)
         except Exception as exc:
-            entry.update({"ok": False, "message": f"读取媒体库失败：{exc}"[:200]})
+            entry.update({"ok": False, "message": f"读取媒体库失败：{mask_secrets(str(exc))}"[:200]})
             report["targets"].append(entry)
             continue
 
         emby_rel: set[str] = set()
         lib_stats: list[dict[str, Any]] = []
         ignored_total = 0
+        ambiguous = 0
         for lib in libs:
             locs = [loc.rstrip("/") for loc in lib["locations"] if loc]
             if not locs:
@@ -204,7 +494,7 @@ def build_emby_drift_report(db: Session, *, sample_limit: int = 20, timeout: int
             try:
                 items = _emby_items(url, token, lib["id"], timeout)
             except Exception as exc:
-                lib_stats.append({"id": lib["id"], "name": lib["name"], "ok": False, "message": f"{exc}"[:160]})
+                lib_stats.append(library_result(lib, error=exc))
                 continue
             counted = 0
             ignored = 0
@@ -218,22 +508,36 @@ def build_emby_drift_report(db: Session, *, sample_limit: int = 20, timeout: int
                 for loc in locs:
                     if path.startswith(loc + "/"):
                         rel = path[len(loc) + 1 :]
-                        # Emby 的 location 可能比 strm 根更靠里：用后缀索引补齐层级
-                        emby_rel.add(local_index.get(rel, rel))
+                        # 子库根可能已包含盘名，补齐的每一级都必须实际出现在原路径中。
+                        hit = local_index.get(rel, rel)
+                        if hit is None or hit != rel or ("/" not in rel and _BARE_EPISODE.match(rel)):
+                            # 相同后缀的子库优先核对 Location 中包含的完整本地目录。
+                            parts = path.strip("/").split("/")
+                            full = [s for i in range(len(parts) - 1) if (s := "/".join(parts[i:])) in local]
+                            if len(full) != 1:
+                                ambiguous += 1
+                                break
+                            hit = full[0]
+                        emby_rel.add(hit)
                         counted += 1
                         break
             ignored_total += ignored
             lib_stats.append(
-                {"id": lib["id"], "name": lib["name"], "ok": True, "strm_items": counted, "ignored_items": ignored}
+                {**library_result(lib, items), "strm_items": counted, "ignored_items": ignored}
             )
 
-        lib_failures = [ls for ls in lib_stats if not ls.get("ok")]
-        if lib_failures:
-            entry["ok"] = False
-            entry["message"] = f"{len(lib_failures)} 个媒体库读取失败"
+        entry.update(read_summary(lib_stats))
+        if not lib_stats:
+            entry.update(ok=False, partial=True, message="没有可对账的媒体库目录")
+        elif entry["partial"]:
+            reason = next((lib["message"] for lib in lib_stats if not lib["ok"]), "")
+            entry.update(ok=False, message=incomplete_message(entry) + (f"（{reason}）" if reason else ""))
 
-        strm_only = sorted(local - emby_rel)
-        emby_only = sorted(emby_rel - local)
+        entry["ambiguous_skipped"] = ambiguous
+        if ambiguous and entry["ok"]:
+            entry.update(ok=False, partial=True, message=f"{ambiguous} 项路径有多个候选，未判断缺失")
+        strm_only = sorted(local - emby_rel) if entry["ok"] else []
+        emby_only = sorted(emby_rel - local) if entry["ok"] else []
         entry.update(
             {
                 "libraries": lib_stats,
@@ -248,17 +552,17 @@ def build_emby_drift_report(db: Session, *, sample_limit: int = 20, timeout: int
         emby_only_all.extend(emby_only)
 
     failed_targets = [t for t in report["targets"] if not t.get("ok")]
-    report["ok"] = len(failed_targets) == 0
+    report.update(read_summary(report["targets"]))
+    report["ambiguous_skipped"] = sum(t.get("ambiguous_skipped", 0) for t in report["targets"])
+    report["ok"] = not failed_targets
     report["strm_only_total"] = len(set(strm_only_all))
     report["emby_only_total"] = len(set(emby_only_all))
     report["strm_only_samples"] = sorted(set(strm_only_all))[:sample_limit]
     report["emby_only_samples"] = sorted(set(emby_only_all))[:sample_limit]
     if failed_targets:
-        err_names = "、".join(str(t.get("name") or f"#{t.get('target_id')}") for t in failed_targets[:3])
-        report["message"] = (
-            f"Emby 对账异常（{len(failed_targets)}/{len(report['targets'])} 个目标失败：{err_names}）；"
-            f"本地 {len(local)} 个 .strm，已比对目标缺失 {report['strm_only_total']} 个、死条目 {report['emby_only_total']} 个"
-        )
+        reason = next((t["message"] for t in failed_targets if t.get("message")), "")
+        details = reason if len(failed_targets) == 1 and reason else incomplete_message(report)
+        report["message"] = f"Emby 对账未完成：{details}，未对不完整的目标判断缺失"
     else:
         report["message"] = (
             f"Emby 对账完成：本地 {len(local)} 个 .strm，"
@@ -346,9 +650,10 @@ def reconcile_emby_drift(db: Session, *, action: str = "refresh_emby", trigger: 
                         stale_mfr_ids.append(int(mid))
 
         pruned_mfr = 0
-        if stale_mfr_ids:
-            res = db.execute(sa_delete(MonitorFileRecord).where(MonitorFileRecord.id.in_(stale_mfr_ids)))
-            pruned_mfr = int(res.rowcount or len(stale_mfr_ids))
+        for i in range(0, len(stale_mfr_ids), 500):
+            batch = stale_mfr_ids[i:i + 500]
+            res = db.execute(sa_delete(MonitorFileRecord).where(MonitorFileRecord.id.in_(batch)))
+            pruned_mfr += res.rowcount
         db.commit()
         return {
             "ok": True,

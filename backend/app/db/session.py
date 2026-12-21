@@ -1,19 +1,84 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from functools import wraps
 import logging
 import time
 from typing import TypeVar
 
+from sqlalchemy import event
 from sqlalchemy.exc import OperationalError, PendingRollbackError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.db.memory_profile import release_db_and_python_memory, sqlite_heavy_scan_boost
 from app.db.runtime import SessionLocal, driver, engine, session_scope
 from app.db.uow import UnitOfWork, unit_of_work
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
+
+
+def _committed(db: Session) -> None:
+    tx = db.get_nested_transaction() or db.get_transaction()
+    callbacks = db.info["_on_commit"]
+    # A released savepoint still depends on the outer commit.
+    callbacks.setdefault(tx.parent, []).extend(callbacks.pop(tx, []))
+
+
+def _transaction_ended(db: Session, tx) -> None:
+    callbacks = db.info["_on_commit"]
+    callbacks.pop(tx, None)
+    if tx.parent is None:
+        for callback in callbacks.pop(None, []):
+            try:
+                callback()
+            except Exception as exc:
+                logger.warning("Post-commit callback failed: %s", type(exc).__name__)
+
+
+def after_session_commit(db: Session, callback: Callable[[], None]) -> None:
+    """Defer side effects until the owning transaction has released its connection."""
+    tx = db.get_nested_transaction() or db.get_transaction()
+    if tx is None:
+        callback()
+        return
+    if "_on_commit" not in db.info:
+        db.info["_on_commit"] = {}
+        event.listen(db, "after_commit", _committed)
+        event.listen(db, "after_transaction_end", _transaction_ended)
+    db.info["_on_commit"].setdefault(tx, []).append(callback)
+
+
+def _release_after_transaction(db: Session, tx) -> None:
+    if tx.parent is None and db.info.pop("_release_scan_memory", False):
+        release_db_and_python_memory(bind=db.get_bind())
+
+
+def boost_sqlite_snapshot(read):
+    """Wrap only the read stage, including when a caller supplies the session."""
+    @wraps(read)
+    def wrapped(db, *args, **kwargs):
+        with sqlite_heavy_scan_boost(db):
+            return read(db, *args, **kwargs)
+    return wrapped
+
+
+def release_after_scan(scan):
+    """Free snapshots after unwinding, respecting caller-owned transactions."""
+    @wraps(scan)
+    def wrapped(*args, **kwargs):
+        db = args[0] if args else kwargs.get("db")
+        try:
+            return scan(*args, **kwargs)
+        finally:
+            if db is not None and db.in_transaction():
+                db.info["_release_scan_memory"] = True
+                if not event.contains(db, "after_transaction_end", _release_after_transaction):
+                    event.listen(db, "after_transaction_end", _release_after_transaction)
+            else:
+                release_db_and_python_memory(bind=db.get_bind() if db is not None else None)
+    return wrapped
 
 
 def is_lock_error(exc: Exception) -> bool:
@@ -147,6 +212,13 @@ def isolated_short_session(db: Session) -> Iterator[Session]:
         sdb.close()
 
 
+def worker_read_session(db: Session):
+    """Release worker lookup connections before HTTP. Other callers retain their own uncommitted view."""
+    if isinstance(db, Session) and db.info.get("short_worker_reads"):
+        return isolated_short_session(db)
+    return nullcontext(db)
+
+
 def sqlite_session_holds_write_lock(db: Session) -> bool:
     """仅在 SQLite 方言且调用方 Session 处于事务中时，检查已借出连接是否已持有写事务（raw_conn.in_transaction）。
 
@@ -188,8 +260,22 @@ def get_uow() -> Generator[UnitOfWork, None, None]:
         yield uow
 
 
+def _install_generation_write_hooks_once() -> None:
+    try:
+        from app.services.backup_restore_parts.generational_state import install_generation_write_hooks
+
+        install_generation_write_hooks()
+    except Exception as exc:
+        logger.debug("install_generation_write_hooks skipped: %s", exc)
+
+
+_install_generation_write_hooks_once()
+
+
 __all__ = [
     "SessionLocal",
+    "after_session_commit",
+    "boost_sqlite_snapshot",
     "UnitOfWork",
     "driver",
     "engine",
@@ -199,9 +285,13 @@ __all__ = [
     "is_lock_error",
     "is_sqlite_locked_error",
     "isolated_short_session",
+    "release_after_scan",
+    "release_db_and_python_memory",
     "session_from_db",
     "session_scope",
+    "sqlite_heavy_scan_boost",
     "sqlite_session_holds_write_lock",
     "unit_of_work",
     "with_db_retry",
+    "worker_read_session",
 ]

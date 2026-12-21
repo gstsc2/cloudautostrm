@@ -181,7 +181,7 @@ function applyFromServer(data: AIConfigItem) {
   form.model = data.model || 'gpt-4o-mini'
   form.visionModel = data.vision_model || ''
   form.timeout = Number(data.timeout || 60)
-  form.minConfidence = Number(data.min_confidence ?? 0.6)
+  form.minConfidence = Math.round(Number(data.min_confidence ?? 0.6) * 100) / 100
   form.maxCandidates = Number(data.max_candidates || 5)
   form.extraPrompt = data.extra_prompt || ''
 }
@@ -224,7 +224,7 @@ async function save() {
       model: form.model.trim(),
       vision_model: form.visionModel.trim(),
       timeout: Number(form.timeout) || 60,
-      min_confidence: Number(form.minConfidence) || 0.6,
+      min_confidence: Number(form.minConfidence ?? 0.6),
       max_candidates: Number(form.maxCandidates) || 5,
       extra_prompt: form.extraPrompt.trim(),
       ...(form.apiKeyInput.trim() ? { api_key: form.apiKeyInput.trim() } : {}),

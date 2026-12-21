@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import {
-  CircleAlert,
   Database,
   FlaskConical,
   Pencil,
@@ -288,16 +287,17 @@ onMounted(loadTargets)
               </td>
               <td class="whitespace-nowrap px-2.5 py-2">
                 <div class="text-[11px]">{{ formatTime(row.last_test_at) }}</div>
-                <span
-                  class="pill mt-0.5"
-                  :class="row.last_test_ok === true ? 'pill--success' : row.last_test_ok === false ? 'pill--danger' : 'pill--muted'"
-                >
-                  {{ row.last_test_ok === true ? '成功' : row.last_test_ok === false ? '失败' : '未测试' }}
+                <span v-if="row.last_test_ok && row.last_error?.trim()" class="pill pill--warning mt-0.5" :title="row.last_error">
+                  成功（有提醒）
                 </span>
-                <span v-if="row.last_error" class="pill pill--danger mt-0.5 ml-1" :title="row.last_error">
-                  <CircleAlert class="h-3 w-3" />
-                  错误
-                </span>
+                <span v-else-if="row.last_test_ok" class="pill pill--success mt-0.5">成功</span>
+                <span v-else-if="row.last_test_ok === false" class="pill pill--danger mt-0.5">失败</span>
+                <span v-else class="pill pill--muted mt-0.5">未测试</span>
+                <p
+                  v-if="row.last_error?.trim()"
+                  class="mt-1 max-w-64 whitespace-normal break-words text-[11px]"
+                  :class="row.last_test_ok ? 'text-amber-700 dark:text-amber-300' : 'text-rose-600 dark:text-rose-400'"
+                >{{ row.last_error }}</p>
               </td>
               <td class="whitespace-nowrap px-2.5 py-2">
                 <div class="flex items-center justify-end gap-0.5">

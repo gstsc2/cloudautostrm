@@ -9,10 +9,11 @@ from pathlib import Path
 import posixpath
 from typing import Any
 
-from sqlalchemy import desc, select
-from sqlalchemy.orm import Session
+from sqlalchemy import desc, event, select
+from sqlalchemy.orm import Session, object_session
 
 from app.core.net_safety import validate_local_organize_path
+from app.core.path_utils import media_identity
 from app.db.config_store import read_config_raw, write_config_raw
 from app.models.drive_account import DriveAccount
 from app.models.monitor_organize_task import MonitorOrganizeTask
@@ -20,7 +21,9 @@ from app.models.monitor_source import MonitorSource
 from app.models.operation_log import OperationLog
 from app.services import drive_trash, media_sync_hooks, operation_logs
 from app.services.lsdir_engine.profiles import get_drive_scan_profile
-from app.services.monitor_organize import applier, runner
+from app.services.monitor_organize import applier, local_adapter, runner
+from app.services.monitor_organize.execution_boundary import provider_file_identity, storage_generation
+from app.services.monitor_organize.remote_entries import accepted_code
 
 logger = logging.getLogger(__name__)
 
@@ -320,15 +323,118 @@ def _parse_log_detail(row: OperationLog) -> dict[str, Any]:
         return {}
 
 
-def get_redundant_stats(db: Session) -> dict[str, Any]:
-    rows = list(
-        db.scalars(
-            select(OperationLog)
-            .where(OperationLog.module == "organize_redundant", OperationLog.action == "move", OperationLog.status == "success")
-            .order_by(desc(OperationLog.id))
-            .limit(2000)
-        ).all()
+_LOCAL_STAT_FIELDS = {"st_dev": "st_dev", "st_ino": "st_ino", "st_mtime_ns": "mtime_ns"}
+
+
+def move_local_with_receipt(source, destination, *, dest_root=None, expected=None):
+    """One exclusive move, including the final filename. Never infer ownership from the destination."""
+    from app.core.path_utils import (copy_media_no_replace, ensure_world_readable_file, media_identity,
+                                     verify_published_media)
+
+    src = Path(validate_local_organize_path(str(source), field_name="src_path"))
+    dst = Path(validate_local_organize_path(str(destination), field_name="dst_path"))
+    local_adapter.check_parents(src)
+    local_adapter.check_parents(dst, dest_root)
+    original = media_identity(src) if expected is None else expected
+    verify_published_media(original)
+    if original["path"] != src.as_posix():
+        raise ValueError("原文件路径已变化")
+    if local_adapter._rename_exclusive(src, dst):
+        receipt = dict(original, path=dst.as_posix())
+    else:
+        with local_adapter._quarantined_source(src, original) as isolated:
+            receipt = copy_media_no_replace(isolated, dst, stop_at=dest_root)
+            if receipt["size"] != original["size"]:
+                raise OSError("跨卷复制未完成，已保留源文件")
+            verify_published_media(receipt)
+    verify_published_media(receipt)
+    ensure_world_readable_file(dst, stop_at=dest_root)
+    return receipt
+
+
+def move_local_redundant(fid, red_dest, redundant_root, on_stage):
+    from app.core.net_safety import scrub_sensitive_text
+
+    try:
+        receipt = move_local_with_receipt(fid, red_dest, dest_root=redundant_root)
+    except (ValueError, OSError) as exc:
+        return applier.ApplyOutcome(status="failed", error=scrub_sensitive_text(str(exc)))
+    if on_stage:
+        on_stage(red_dest, red_dest)
+    return applier.ApplyOutcome(status="redundant", applied_file_fid=red_dest, dest_path=red_dest,
+                                dest_fid=red_dest, redundant_identity=receipt, message=f"已移入冗余区：{red_dest}")
+
+
+def _local_identity(dst_path: str, root: str | None) -> dict:
+    path = Path(validate_local_organize_path(dst_path, field_name="dst_path"))
+    local_adapter.check_parents(path, root)
+    return media_identity(path)
+
+
+def cloud_move_receipt(adapter, path, fid):
+    """A completed move still needs an audit row if its identity cannot be confirmed."""
+    try:
+        return provider_file_identity(adapter, path, fid)
+    except Exception as exc:
+        logger.warning("无法核实冗余文件身份，禁止自动还原：%s", type(exc).__name__)
+        return {}
+
+
+def _storage_identity(source, account_id: int | None) -> dict:
+    kind = str(source.source_type or "").strip().lower()
+    return {
+        "source_kind": kind,
+        "account_id": None if kind == "local" else account_id,
+        "storage_scope": {"source_id": source.id, "account_name": source.account_name,
+                          "dir_path": source.dir_path, "recursive": source.recursive},
+    }
+
+
+@event.listens_for(OperationLog, "before_insert")
+def _capture_move_identity(mapper, connection, row: OperationLog) -> None:
+    """Verify the move receipt at insertion. An unverified row never grants purge rights."""
+    if (row.module, row.action, row.status) != ("organize_redundant", "move", "success"):
+        return
+    detail = _parse_log_detail(row)
+    source = connection.execute(
+        select(MonitorSource.id, MonitorSource.source_type, MonitorSource.account_name, MonitorSource.dir_path,
+               MonitorSource.recursive, DriveAccount.id.label("account_id"))
+        .outerjoin(DriveAccount, DriveAccount.name == MonitorSource.account_name)
+        .where(MonitorSource.id == detail.get("source_id"))
+    ).one_or_none()
+    if source is None:
+        return
+    storage = _storage_identity(source, source.account_id)
+    session = object_session(row)
+    receipt, generation = session.info.get("wash_receipt", (None, None)) if session else (None, None)
+    receipt = detail.pop("move_identity", receipt)
+    if "storage_generation" not in detail:
+        detail["storage_generation"] = generation or storage_generation(connection, source)
+    for key, value in storage.items():
+        detail.setdefault(key, value)
+    if storage["source_kind"] == "local":
+        try:
+            if (not isinstance(receipt, dict) or receipt != _local_identity(detail.get("dst_path"), detail.get("redundant_root"))
+                    or any(key in detail and detail[key] != receipt[field] for key, field in _LOCAL_STAT_FIELDS.items())):
+                raise ValueError("移入时的文件身份缺失或已变化")
+        except (ValueError, OSError) as exc:
+            logger.warning("无法记录冗余文件身份，禁止自动删除：%s", exc)
+            receipt = {}
+        for key, field in _LOCAL_STAT_FIELDS.items():
+            detail[key] = receipt.get(field)
+    else:
+        detail["object_identity"] = receipt if isinstance(receipt, dict) else {}
+    row.detail_json = json.dumps(detail, ensure_ascii=False)
+
+
+def _successful_moves():
+    return select(OperationLog).where(
+        OperationLog.module == "organize_redundant", OperationLog.action == "move", OperationLog.status == "success"
     )
+
+
+def get_redundant_stats(db: Session) -> dict[str, Any]:
+    rows = db.scalars(_successful_moves().order_by(desc(OperationLog.id)).limit(2000))
     by_month: dict[str, dict[str, Any]] = {}
     total_size = 0
     active_count = 0
@@ -390,24 +496,17 @@ def _confirm_cloud_path_absent_strict(adapter: Any, dst_path: str, drive_type: s
     for idx, seg in enumerate(segs):
         is_last = idx == len(segs) - 1
         try:
-            resp = adapter.ls_dir(cur_fid)
-        except Exception as exc:
-            return False, f"列举目录失败({exc})"
-        if not isinstance(resp, dict):
-            return False, "列举目录返回非字典响应"
-        code = resp.get("code")
-        if code not in (0, "0"):
-            msg = resp.get("message") or resp.get("msg") or f"code={code}"
-            return False, f"网盘接口异常({msg})"
-        data = resp.get("data")
-        if not isinstance(data, dict) or not isinstance(data.get("list"), list):
-            return False, "网盘返回缺少目录列表"
+            entries = applier._list_entries(adapter, cur_fid, strict=True)
+        except OSError as exc:
+            return False, str(exc)
         matched_fid = ""
-        for entry in data["list"]:
+        for entry in entries:
             if not isinstance(entry, dict):
                 continue
             ename = str(entry.get("file_name") or entry.get("server_filename") or entry.get("fileName") or entry.get("name") or "").strip()
             if ename == seg:
+                if not any(entry.get(k) for k in ("fid", "fs_id", "file_id", "id")):
+                    return False, "目录项缺少文件标识"
                 matched_fid = str(entry.get("fid") or entry.get("fs_id") or entry.get("file_id") or entry.get("id") or "").strip()
                 break
         if not matched_fid:
@@ -459,6 +558,55 @@ def list_redundant_items(db: Session, *, page: int = 1, page_size: int = 20) -> 
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
+def _require_storage(db, source, detail, account_name):
+    db.refresh(source, attribute_names=["source_type", "account_name", "dir_path", "recursive"], with_for_update=True)
+    account = None
+    if source.source_type != "local":
+        account = db.scalar(select(DriveAccount).where(DriveAccount.name == source.account_name)
+                            .execution_options(populate_existing=True).with_for_update())
+        if account is None or not account.enabled:
+            raise ValueError("原网盘账号不可用，已保留文件")
+    storage = _storage_identity(source, account.id if account else None)
+    if (account_name != source.account_name or detail.get("account_name", account_name) != account_name
+            or any(k not in detail or detail[k] != v for k, v in storage.items())
+            or detail.get("storage_generation") != storage_generation(db, source, lock=True)):
+        raise ValueError("冗余台账缺少原始存储身份或监控范围已更改，已保留文件")
+    return account
+
+
+def _require_cloud_identity(adapter, detail, dst_fid):
+    saved = detail.get("object_identity")
+    if not saved:
+        raise ValueError("缺少移入时的网盘对象身份，已保留文件")
+    current = cloud_move_receipt(adapter, detail["dst_path"], dst_fid)
+    if current != saved or (detail.get("size") and detail["size"] != current.get("size")):
+        raise ValueError("冗余文件身份已变化或无法核实，已保留文件")
+
+
+def _restore_cloud_file(adapter, dst_fid, detail, src_path, orig_dir_fid, orig_name, log_id):
+    directory, current = posixpath.split(detail["dst_path"])
+    if current != orig_name:
+        parent = applier.resolve_fid_with_fallback(adapter, directory)
+        if not parent or any(applier._entry_name(e) == orig_name for e in applier._list_entries(adapter, parent, strict=True)):
+            raise ValueError("冗余区内还原文件名已占用或无法确认")
+    _require_cloud_identity(adapter, detail, dst_fid)
+    move_fid = dst_fid
+    if current != orig_name:
+        reply = adapter.rename(dst_fid, orig_name)
+        if not isinstance(reply, dict) or not accepted_code(reply.get("code")):
+            raise ValueError("网盘未确认还原重命名")
+        move_fid = applier._derive_renamed_fid(dst_fid, orig_name, reply.get("data"))
+    response = adapter.move_files([move_fid], orig_dir_fid)
+    if not isinstance(response, dict) or not accepted_code(response.get("code")):
+        if current != orig_name:
+            try:
+                adapter.rename(move_fid, current)
+            except Exception as exc:
+                logger.warning("redundant restore rename rollback failed log_id=%s err=%s", log_id, exc)
+        raise ValueError("网盘未确认还原移动")
+    return applier.derive_moved_fid(move_fid, src_path, response)
+
+
 def restore_redundant_item(db: Session, log_id: int) -> dict[str, Any]:
     row = db.get(OperationLog, int(log_id))
     if row is None or row.module != "organize_redundant" or row.action != "move":
@@ -479,82 +627,104 @@ def restore_redundant_item(db: Session, log_id: int) -> dict[str, Any]:
     if source is None:
         return {"ok": False, "error": "关联监控源已不存在，无法自动还原", "status_code": 404}
 
-    adapter = runner.get_source_adapter(db, source)
-    if adapter is None:
-        return {"ok": False, "error": "网盘适配器不可用", "status_code": 400}
-
-    # R2-24: 优先用台账记录的 dst_fid，再退回 path_to_fid + 逐层 ls_dir 兜底解析
-    dst_fid = str(detail.get("dst_fid") or "").strip() or None
-    resolved_by_path = applier.resolve_fid_with_fallback(adapter, dst_path)
-    if resolved_by_path:
-        dst_fid = resolved_by_path
-    if not dst_fid:
-        return {"ok": False, "error": f"冗余文件在目标位置不存在：{dst_path}", "status_code": 404}
-
-    orig_dir = posixpath.dirname(src_path.replace("\\", "/")) or "/"
-    orig_name = posixpath.basename(src_path.replace("\\", "/"))
-    dir_cache: dict[str, str] = {}
-    orig_dir_fid = applier.ensure_dir_path(adapter, orig_dir, dir_cache, create=True)
-    if not orig_dir_fid:
-        return {"ok": False, "error": f"无法确保原目录存在：{orig_dir}", "status_code": 400}
-
-    existing_names = applier.list_dir_names(adapter, orig_dir_fid, only_files=True)
-    if orig_name in existing_names:
-        return {"ok": False, "error": f"原路径已存在同名文件，拒绝覆盖：{src_path}", "status_code": 409}
-
-    move_fid = dst_fid
-    cur_name = posixpath.basename(dst_path.replace("\\", "/"))
     from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
     from app.services.cache_freshness_coordinator import notify_mutation
 
     is_local_src = str(getattr(source, "source_type", "") or "").strip().lower() == "local"
     acc_name = str(getattr(source, "account_name", "") or "").strip()
     write_key = normalize_account_key(acc_name, is_local=is_local_src)
-    mutated_ok = False
-    renamed_ok = False
-    acc_row_for_sync: DriveAccount | None = None
+    if db.info.get("short_worker_reads"):
+        db.commit()
     with acquire_account_write(
         write_key,
         paths=[dst_path, src_path],
         owner=f"redundant_restore:{log_id}",
         wait_seconds=60.0,
     ):
+        from app.services.delete_protection import live_cache_fid
         try:
-            if orig_name and cur_name != orig_name:
-                r_ren = adapter.rename(dst_fid, orig_name)
-                if isinstance(r_ren, dict) and r_ren.get("code") not in (None, 0, "0"):
-                    return {"ok": False, "error": f"还原重命名失败：code={r_ren.get('code')}", "status_code": 400}
-                renamed_ok = True
-                data = r_ren.get("data") if isinstance(r_ren, dict) else None
-                if isinstance(data, dict) and data.get("fid"):
-                    move_fid = str(data["fid"])
+            db.refresh(row, with_for_update=True)
+            if row.status != "success" or _parse_log_detail(row) != detail:
+                raise ValueError("冗余台账已变化，请刷新后重试")
+            account = _require_storage(db, source, detail, acc_name)
+            if is_local_src != (account is None):
+                raise ValueError("监控范围已更改")
+            local_receipt = _owned_local(detail, dst_path) if is_local_src else None
+            adapter = runner.get_source_adapter(db, source)
+            if adapter is None:
+                raise ValueError("网盘适配器不可用")
+            drive = getattr(adapter, "DRIVE_TYPE", "")
+            saved = str(detail.get("dst_fid") or "")
+            if not is_local_src and (not saved or saved.startswith("/") and saved != dst_path):
+                raise ValueError("原冗余文件标识缺失或路径不一致")
+            dst_fid = dst_path if is_local_src else live_cache_fid(saved, dst_path, drive)
+            if not is_local_src:
+                _require_storage(db, source, detail, acc_name)  # Adapter initialization can commit.
+                _require_cloud_identity(adapter, detail, dst_fid)
+        except (ValueError, OSError) as exc:
+            return {"ok": False, "error": str(exc), "status_code": 409}
 
-            resp = adapter.move_files([move_fid], orig_dir_fid)
-            code = resp.get("code") if isinstance(resp, dict) else None
-            if code not in (None, 0, "0"):
-                if renamed_ok and cur_name:
-                    try:
-                        adapter.rename(move_fid, cur_name)
-                    except Exception as rb_exc:
-                        logger.warning("redundant restore rename rollback failed log_id=%s err=%s", log_id, rb_exc)
-                return {"ok": False, "error": f"还原移动失败：code={code}", "status_code": 400}
-            mutated_ok = True
-        finally:
-            if mutated_ok and not is_local_src and acc_name:
-                acc_row_for_sync = db.scalars(select(DriveAccount).where(DriveAccount.name == acc_name)).first()
-                if acc_row_for_sync is not None:
-                    from app.services.organize_records import invalidate_lsdir_cache_for_paths
+        orig_dir = posixpath.dirname(src_path.replace("\\", "/")) or "/"
+        orig_name = posixpath.basename(src_path.replace("\\", "/"))
+        dir_cache: dict[str, str] = {}
+        orig_dir_fid = applier.ensure_dir_path(adapter, orig_dir, dir_cache, create=True)
+        if not orig_dir_fid:
+            return {"ok": False, "error": f"无法确保原目录存在：{orig_dir}", "status_code": 400}
 
-                    invalidate_lsdir_cache_for_paths(db, account_id=int(acc_row_for_sync.id), paths=[dst_path, src_path])
-                    dst_parent = posixpath.dirname(dst_path.replace("\\", "/")) or "/"
-                    notify_mutation(
-                        acc_row_for_sync,
-                        [orig_dir, dst_parent],
-                        write_through_done=False,
-                        invalidate_adapter_cache=True,
-                        source=f"redundant_restore:{log_id}",
-                    )
+        existing_names = {applier._entry_name(e) for e in applier._list_entries(adapter, orig_dir_fid, strict=True)}
+        if orig_name in existing_names:
+            return {"ok": False, "error": f"原路径已存在同名文件，拒绝覆盖：{src_path}", "status_code": 409}
 
+        try:
+            if is_local_src:
+                final_fid = move_local_with_receipt(dst_path, src_path, expected=local_receipt)["path"]
+                dst_fid = applier._norm_compare_fid(dst_fid)
+            else:
+                _require_storage(db, source, detail, acc_name)
+                final_fid = _restore_cloud_file(adapter, dst_fid, detail, src_path, orig_dir_fid, orig_name, log_id)
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": str(exc), "status_code": 409}
+        if not applier.verify_move_landed(adapter, orig_dir_fid, moved_fid=final_fid, expected_name=orig_name)[0]:
+            return {"ok": False, "error": "还原目标尚未确认落盘", "status_code": 409}
+        detail["restored_fid"] = final_fid
+        if account is not None:
+            from app.services.organize_records import invalidate_lsdir_cache_for_paths
+
+            invalidate_lsdir_cache_for_paths(db, account_id=int(account.id), paths=[dst_path, src_path])
+            dst_parent = posixpath.dirname(dst_path.replace("\\", "/")) or "/"
+            notify_mutation(account, [orig_dir, dst_parent], write_through_done=False, invalidate_adapter_cache=True,
+                            source=f"redundant_restore:{log_id}")
+
+    from app.models.monitor_file_record import MonitorFileRecord
+    from app.models.monitor_organize_override import MonitorOrganizeOverride
+    from app.services.drive_account_lsdir_cache import compact_lsdir_cache_fid
+    raw_dst_fid = str(dst_fid or "")
+    detail_dst_fid = str(detail.get("dst_fid") or "")
+    norm_dst_path = applier._norm_compare_fid(dst_path) if is_local_src else dst_path
+    candidate_dst_fids = {
+        f for f in (
+            raw_dst_fid,
+            compact_lsdir_cache_fid(raw_dst_fid, drive) if raw_dst_fid else "",
+            detail_dst_fid,
+            compact_lsdir_cache_fid(detail_dst_fid, drive) if detail_dst_fid else "",
+            norm_dst_path,
+            compact_lsdir_cache_fid(norm_dst_path, drive) if norm_dst_path else "",
+        ) if f
+    }
+    final_fid = compact_lsdir_cache_fid(final_fid, drive)
+    for record in db.scalars(select(MonitorFileRecord).where(
+            MonitorFileRecord.source_id == source.id, MonitorFileRecord.fid.in_(candidate_dst_fids))):
+        record.fid, record.dest_path = final_fid, src_path
+        record.status = "pending"
+    if detail.get("task_id"):
+        for ov in db.scalars(select(MonitorOrganizeOverride).where(
+                MonitorOrganizeOverride.task_id == detail["task_id"], MonitorOrganizeOverride.fid.in_(candidate_dst_fids))):
+            ov.fid = final_fid
+    if detail.get("plan_item_id"):
+        from app.models.monitor_organize_run import MonitorOrganizePlanItem
+        plan_item = db.get(MonitorOrganizePlanItem, detail["plan_item_id"])
+        if plan_item and plan_item.fid in candidate_dst_fids:
+            plan_item.fid = final_fid
     detail["restored"] = True
     detail["restored_at"] = _iso_z(datetime.now(timezone.utc))
     row.detail_json = json.dumps(detail, ensure_ascii=False)
@@ -574,86 +744,84 @@ def restore_redundant_item(db: Session, log_id: int) -> dict[str, Any]:
     media_sync_hooks.sync_after_storage_mutation(
         db,
         storage_kind="local" if is_local_src else "cloud",
-        account_id=int(acc_row_for_sync.id) if acc_row_for_sync is not None else None,
+        account_id=int(account.id) if account is not None else None,
         touched_paths=[dst_path, src_path],
         trigger=f"redundant_restore:{log_id}",
         rebuild_strm=not is_local_src,
         refresh_media=True,
     )
-    return {"ok": True, "restored_to": src_path, "message": f"已还原至 {src_path}"}
+    return {"ok": True, "restored_to": src_path, "fid": final_fid, "message": f"已还原至 {src_path}"}
+
+
+def _owned_local(detail, dst_path):
+    current = _local_identity(dst_path, detail.get("redundant_root"))
+    expected = {field: detail.get(key) for key, field in _LOCAL_STAT_FIELDS.items()}
+    expected["size"] = detail.get("size")
+    if not current["st_ino"] or any(type(v) is not int or current[k] != v for k, v in expected.items()):
+        raise ValueError("本地冗余文件大小或身份已变化，已保留文件")
+    return current
+
+
+def _purge_local(detail: dict, dst_path: str, cleanup_missing_ghosts: bool) -> None:
+    try:
+        current = _owned_local(detail, dst_path)
+    except FileNotFoundError:
+        if cleanup_missing_ghosts:
+            return
+        raise ValueError(f"本地冗余文件不存在（{dst_path}），如需销账请使用「清理失联幽灵台账」") from None
+    if cleanup_missing_ghosts:
+        raise ValueError("本地文件仍存在，非幽灵台账")
+    # 同卷独占改名后再次核对身份才删除，避免误删检查后占用原路径的新文件。
+    with local_adapter._quarantined_source(Path(dst_path), current):
+        pass
+
+
+def _trash_redundant_file(
+    db: Session, account: DriveAccount, adapter: Any, detail: dict, dst_path: str, log_id: int, allow_permanent_delete: bool,
+) -> None:
+    dst_fid = str(detail.get("dst_fid") or "").strip()
+    if not dst_fid or not dst_path:
+        raise ValueError("冗余台账缺少网盘文件编号或路径，已停止删除")
+    # 只按路径解析一个目标，保留原始 fid 供 check_selection 核对（含路径型 fid）。
+    result = drive_trash.trash_drive_files(
+        db, account_id=int(account.id), paths=[dst_path],
+        selected_items=[{"fid": dst_fid, "path": dst_path}],
+        dry_run=False, confirm=True, permanent=False, sync_strm_delete=False,
+        require_safe_trash=not allow_permanent_delete, adapter_override=adapter,
+        reason=f"冗余区清理(#{log_id})",
+    )
+    if not result.get("ok") or result.get("trashed_count") != 1:
+        errors = result.get("errors") or []
+        raise ValueError("; ".join(map(str, errors[:2])) or "云端删除数量异常")
+    detail["purged_fid"] = result["targets"][0]["fid"]
 
 
 def _purge_one_redundant_row(
-    db: Session,
-    *,
-    row: OperationLog,
-    detail: dict[str, Any],
-    src: MonitorSource | None,
-    acc_name: str,
-    dst_path: str,
-    accounts_by_name: dict[str, DriveAccount],
-    allow_permanent_delete: bool,
-    cleanup_missing_ghosts: bool,
+    db: Session, *, row: OperationLog, detail: dict[str, Any], src: MonitorSource | None,
+    acc_name: str, dst_path: str,
+    allow_permanent_delete: bool, cleanup_missing_ghosts: bool,
 ) -> tuple[bool, str | None]:
     if src is None:
         return False, f"#{row.id}: 监控源不存在"
-    is_local_src = str(getattr(src, "source_type", "") or "").strip().lower() == "local"
     try:
-        if is_local_src:
-            validate_local_organize_path(dst_path, field_name="dst_path")
-            p_obj = Path(dst_path).resolve()
-            if p_obj.is_symlink() or p_obj.is_file():
-                if cleanup_missing_ghosts:
-                    return False, f"#{row.id}: 本地文件仍存在，非幽灵台账"
-                p_obj.unlink()
-                detail["purged"] = True
-                detail["purged_at"] = _iso_z(datetime.now(timezone.utc))
-                row.detail_json = json.dumps(detail, ensure_ascii=False)
-                return True, None
-            if cleanup_missing_ghosts:
-                detail["purged"] = True
-                detail["purged_ghost"] = True
-                detail["purged_at"] = _iso_z(datetime.now(timezone.utc))
-                row.detail_json = json.dumps(detail, ensure_ascii=False)
-                return True, None
-            return False, f"#{row.id}: 本地冗余文件不存在（{dst_path}），如需销账请使用「清理失联幽灵台账」"
-
-        acc_row = accounts_by_name.get(acc_name)
+        acc_row = _require_storage(db, src, detail, acc_name)
         if acc_row is None:
-            return False, f"#{row.id}: 未找到对应云盘账号（{acc_name}）"
-        adapter = runner.get_source_adapter(db, src)
-        if adapter is None:
-            return False, f"#{row.id}: 网盘适配器不可用，未执行删除"
+            _purge_local(detail, dst_path, cleanup_missing_ghosts)
+        else:
+            adapter = runner.get_source_adapter(db, src)
+            if adapter is None:
+                return False, f"#{row.id}: 网盘适配器不可用，未执行删除"
+            if db.info.get("short_worker_reads"):
+                db.commit()
+            if cleanup_missing_ghosts:
+                absent, reason = _confirm_cloud_path_absent_strict(adapter, dst_path, str(acc_row.drive_type or ""))
+                if not absent:
+                    return False, f"#{row.id}: 拒绝销账（{reason}）"
+            else:
+                _trash_redundant_file(db, acc_row, adapter, detail, dst_path, row.id, allow_permanent_delete)
         if cleanup_missing_ghosts:
-            absent, reason_msg = _confirm_cloud_path_absent_strict(adapter, dst_path, str(acc_row.drive_type or ""))
-            if not absent:
-                return False, f"#{row.id}: 拒绝销账（{reason_msg}）"
-            detail["purged"] = True
             detail["purged_ghost"] = True
-            detail["purged_at"] = _iso_z(datetime.now(timezone.utc))
-            row.detail_json = json.dumps(detail, ensure_ascii=False)
-            return True, None
-
-        dst_fid = str(detail.get("dst_fid") or "").strip()
-        trash_res = drive_trash.trash_drive_files(
-            db,
-            account_id=int(acc_row.id),
-            fids=[dst_fid] if dst_fid else None,
-            paths=[dst_path] if dst_path else None,
-            dry_run=False,
-            confirm=True,
-            permanent=False,
-            sync_strm_delete=False,
-            require_safe_trash=(not bool(allow_permanent_delete)),
-            adapter_override=adapter,
-            reason=f"冗余区清理(#{row.id})",
-        ) or {}
-        if not bool(trash_res.get("ok")) or int(trash_res.get("trashed_count") or 0) <= 0:
-            raw_errs = trash_res.get("errors") or []
-            hint = "; ".join(str(x) for x in raw_errs[:2]) if raw_errs else "云端删除返回 0 项"
-            return False, f"#{row.id}: {hint}"
         detail["purged"] = True
-        detail["purged_fid"] = dst_fid
         detail["purged_at"] = _iso_z(datetime.now(timezone.utc))
         row.detail_json = json.dumps(detail, ensure_ascii=False)
         return True, None
@@ -670,6 +838,10 @@ def purge_redundant_items(
     allow_permanent_delete: bool = False,
     cleanup_missing_ghosts: bool = False,
 ) -> dict[str, Any]:
+    if not dry_run and not cleanup_missing_ghosts:
+        from app.services.backup_restore_parts.generational_state import assert_external_writes_enabled
+
+        assert_external_writes_enabled("冗余区清理")
     if item_ids is not None:
         clean_ids = [int(x) for x in item_ids if isinstance(x, int) or (isinstance(x, str) and x.isdigit())]
         if not clean_ids:
@@ -678,27 +850,10 @@ def purge_redundant_items(
                 "candidates_count": 0, "total_bytes": 0, "purged": 0, "candidates": [], "errors": [],
                 "message": "未选中任何冗余记录，已保守跳过",
             }
-        rows = list(
-            db.scalars(
-                select(OperationLog)
-                .where(
-                    OperationLog.module == "organize_redundant",
-                    OperationLog.action == "move",
-                    OperationLog.status == "success",
-                    OperationLog.id.in_(clean_ids),
-                )
-                .order_by(OperationLog.id.asc())
-            ).all()
-        )
+        query = _successful_moves().where(OperationLog.id.in_(clean_ids))
     else:
-        rows = list(
-            db.scalars(
-                select(OperationLog)
-                .where(OperationLog.module == "organize_redundant", OperationLog.action == "move", OperationLog.status == "success")
-                .order_by(OperationLog.id.asc())
-                .limit(2000)
-            ).all()
-        )
+        query = _successful_moves().limit(2000)
+    rows = db.scalars(query.order_by(OperationLog.id.asc())).all()
 
     cutoff = datetime.now(timezone.utc) - timedelta(days=max(0, int(keep_days)))
     sources_by_id = {int(s.id): s for s in db.scalars(select(MonitorSource)).all()}
@@ -731,9 +886,11 @@ def purge_redundant_items(
         )
         if dry_run:
             continue
+        if db.info.get("short_worker_reads"):
+            db.commit()
         ok_one, err_one = _purge_one_redundant_row(
             db, row=row, detail=detail, src=src, acc_name=acc_name, dst_path=dst_path,
-            accounts_by_name=accounts_by_name, allow_permanent_delete=allow_permanent_delete,
+            allow_permanent_delete=allow_permanent_delete,
             cleanup_missing_ghosts=cleanup_missing_ghosts,
         )
         if ok_one:

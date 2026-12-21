@@ -51,6 +51,13 @@ def _ensure_wide_version_table(connection) -> None:
 
 
 def run_migrations_online() -> None:
+    # Restore runs migrations against a staged SQLite file, never the runtime URL.
+    connection = config.attributes.get("connection")
+    if connection is not None:
+        context.configure(connection=connection, target_metadata=target_metadata, compare_type=True)
+        with context.begin_transaction():
+            context.run_migrations()
+        return
     runtime = build_runtime(for_migrations=True)
     connectable = runtime.engine
 

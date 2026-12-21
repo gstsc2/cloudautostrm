@@ -75,8 +75,7 @@ onUnmounted(() => {
     <!-- F-052 PWA 新版本轻提示条 -->
     <div
       v-if="swUpdateAvailable"
-      class="fixed left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-full border border-amber-400/40 bg-[#14141a]/95 px-4 py-2 text-xs text-amber-100 shadow-lg backdrop-blur md:bottom-5"
-      style="bottom: calc(82px + env(safe-area-inset-bottom, 0px))"
+      class="fixed bottom-[calc(82px+env(safe-area-inset-bottom,0px))] left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-full border border-amber-400/40 bg-[#14141a]/95 px-4 py-2 text-xs text-amber-100 shadow-lg backdrop-blur md:bottom-5"
     >
       <button type="button" class="font-medium text-amber-300 hover:underline" @click="reloadApp">
         有新版本，点此刷新
