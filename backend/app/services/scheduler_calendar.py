@@ -343,6 +343,10 @@ _LIGHT_POLL_JOB_IDS: frozenset[str] = frozenset(
         "edge_nodes_health_check",
         "poll_offline_downloads",
         "flush_quiet_notifications",
+        "life_delta_115_poll",
+        "listener_refresh",
+        "storage_mutation_recovery",
+        "sync_execution_recovery",
     }
 )
 
@@ -420,7 +424,11 @@ def _build_scheduler_heatmap_and_conflicts(
     now_local: datetime,
     end_local: datetime,
 ) -> dict[str, Any]:
-    # 峰值统计全部触发次数；UI 的「≥3 Job」冲突按不同任务数判断。
+    # 峰值统计全部触发次数，冲突只计不同的重任务。
+    hours_clamped = max(1, (end_local - now_local) // timedelta(hours=1))
+    minute_start = now_local.replace(second=0, microsecond=0)
+    hour_start = minute_start.replace(minute=0)
+    grid_end = min(end_local, hour_start + timedelta(hours=hours_clamped) - timedelta(microseconds=1))
     minute_jobs: dict[datetime, Counter[str]] = defaultdict(Counter)
     for jid, trig in triggers_by_id.items():
         job = jobs_by_id[jid]
@@ -428,16 +436,14 @@ def _build_scheduler_heatmap_and_conflicts(
             continue
         first = job.get("next_run_time")
         for dt in _expand_trigger_minutes(
-            trig, start_dt=now_local, end_dt=end_local,
+            trig, start_dt=now_local, end_dt=grid_end,
             first_fire=datetime.fromisoformat(first) if first else None,
         ):
             minute_jobs[dt][jid] += 1
 
-    minute_start = now_local.replace(second=0, microsecond=0)
-    minute_buckets = [0] * (1 + (end_local - minute_start) // timedelta(minutes=1))
-    hour_start = minute_start.replace(minute=0)
+    minute_buckets = [0] * max(1, hours_clamped * 60 - minute_start.minute)
     hourly_heatmap: list[dict[str, Any]] = []
-    for offset in range(1 + (end_local - hour_start) // timedelta(hours=1)):
+    for offset in range(hours_clamped):
         h_dt = hour_start + timedelta(hours=offset)
         hourly_heatmap.append({
             "hour_iso": h_dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -453,16 +459,20 @@ def _build_scheduler_heatmap_and_conflicts(
     conflicts: list[dict[str, Any]] = []
     conflict_count = 0
     for dt, counts in sorted(minute_jobs.items()):
+        hour_index = (dt - hour_start) // timedelta(hours=1)
+        if hour_index >= hours_clamped:
+            continue
         total = counts.total()
-        heavy = sum(n for jid, n in counts.items() if jobs_by_id[jid].get("job_tier") != "light")
+        heavy_ids = [j for j in counts if jobs_by_id[j].get("job_tier") != "light"]
+        heavy = sum(counts[j] for j in heavy_ids)
         minute_buckets[(dt - minute_start) // timedelta(minutes=1)] = total
-        hour = hourly_heatmap[(dt - hour_start) // timedelta(hours=1)]
+        hour = hourly_heatmap[hour_index]
         hour["fire_count"] += total
         hour["heavy_fire_count"] += heavy
         hour["light_fire_count"] += total - heavy
         hour["max_per_minute"] = max(hour["max_per_minute"], total)
         hour["heavy_max_per_minute"] = max(hour["heavy_max_per_minute"], heavy)
-        if len(counts) >= 3:
+        if len(heavy_ids) >= 3:
             hour["has_conflict"] = True
             conflict_count += 1
             if len(conflicts) >= 100:
@@ -471,9 +481,9 @@ def _build_scheduler_heatmap_and_conflicts(
                 {
                     "minute": dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
                     "local_time": dt.strftime("%Y-%m-%d %H:%M"),
-                    "count": len(counts),
-                    "job_ids": list(counts),
-                    "job_names": [jobs_by_id[j]["name"] for j in counts],
+                    "count": len(heavy_ids),
+                    "job_ids": heavy_ids,
+                    "job_names": [jobs_by_id[j]["name"] for j in heavy_ids],
                 }
             )
     return {

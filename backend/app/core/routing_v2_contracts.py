@@ -83,6 +83,7 @@ class Deployment(Contract):
 
 class DrivePack(Contract):
     route_strategy: RouteStrategy | None = None
+    auto_proxy_on_direct_failure: StrictBool = False
 
     @field_validator("route_strategy", mode="before")
     @classmethod
@@ -186,7 +187,7 @@ def _compile_drive(key, pack):
     cap = PROVIDER_CAPABILITIES[key]
     if pack.seed_mode not in (None, cap.seed_mode, "existing_only"):
         raise ValueError(f"{key}: invalid seed mode")
-    overrides = pack.model_dump(exclude_none=True, exclude={"enabled", "route_strategy"})
+    overrides = pack.model_dump(exclude_none=True, exclude={"enabled", "route_strategy", "auto_proxy_on_direct_failure"})
     for field, value in overrides.items():
         if field.startswith("write_"):
             overrides[field] = min(value, getattr(cap, field))

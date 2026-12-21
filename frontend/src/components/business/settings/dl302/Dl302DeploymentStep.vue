@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Input } from '@/components/ui/input'
 import { getDriveTypeLabel } from '@/utils/driveType'
 import type { RoutingDeployment, RoutingWorkbenchV2 } from '@/types/dl302'
@@ -10,6 +10,40 @@ const deployment = defineModel<RoutingDeployment>({ required: true })
 const trustedText = defineModel<string>('trustedText', { default: '' })
 const props = defineProps<{ state: RoutingWorkbenchV2; trusted: string[] }>()
 defineEmits<{ trust: [address: string] }>()
+
+const enabledProxyEdgeCount = ref(0)
+const edgeAbort = new AbortController()
+
+onMounted(async () => {
+  try {
+    const { fetchEdgeNodes } = await import('@/api/edgeGateway')
+    const nodes = await fetchEdgeNodes({ signal: edgeAbort.signal })
+    if (edgeAbort.signal.aborted) return
+    enabledProxyEdgeCount.value = nodes.filter(node => node?.enabled && node.scope === 'stream_headers').length
+  } catch {
+    if (!edgeAbort.signal.aborted) enabledProxyEdgeCount.value = 0
+  }
+})
+
+onBeforeUnmount(() => {
+  edgeAbort.abort()
+})
+
+const proxySplit = computed(() => {
+  const shares = enabledProxyEdgeCount.value + 1
+  const maxMbps = Math.max(0, Number(deployment.value.proxy.max_mbps) || 0)
+  const maxStreams = Math.max(0, Number(deployment.value.proxy.max_streams) || 0)
+  const perNodeMbps = Math.floor(maxMbps / shares)
+  const perNodeMBs = (perNodeMbps / 8).toFixed(1)
+  const perNodeStreams = Math.floor(maxStreams / shares)
+  return {
+    shares,
+    perNodeMbps,
+    perNodeMBs,
+    perNodeStreams,
+    suggestedMbps: 180 * shares,
+  }
+})
 
 const pure = computed(() => deployment.value.environment === 'cloud_vps')
 const limitRevproxy = computed({
@@ -61,6 +95,14 @@ const hasProxyOnlyAccount = computed(() =>
           <Input v-model.number="deployment.proxy.max_mbps" name="max_mbps" type="number" :min="deployment.proxy.enabled_drives.length ? 1 : 0" :max="10000" />
           <span class="block text-[11px] leading-relaxed text-muted-foreground">所有中转影片共享的总速率上限（最高 10000 Mbps，如 300 Mbps ≈ 37.5 MB/s）。</span>
         </label>
+      </div>
+      <div
+        v-if="enabledProxyEdgeCount > 0"
+        role="status"
+        data-testid="proxy-edge-split-banner"
+        class="rounded-lg border border-amber-500/35 bg-amber-500/10 p-2.5 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
+      >
+        你当前有 {{ proxySplit.shares }} 台可中转机器（本机 + {{ enabledProxyEdgeCount }} 台边缘云），这里填的是所有机器加起来的总上限：本机约分得 {{ proxySplit.perNodeMbps }} Mbps · 每台边缘云约分得 {{ proxySplit.perNodeMbps }} Mbps（约 {{ proxySplit.perNodeMBs }} MB/s）、{{ proxySplit.perNodeStreams }} 路。（想让单台 200M 边缘云跑满约 180 Mbps，这里直接填 {{ proxySplit.suggestedMbps }} 即可）
       </div>
       <p v-if="proxyBudgetError(deployment)" role="alert" class="text-amber-700 dark:text-amber-300">{{ proxyBudgetError(deployment) }}</p>
     </fieldset>

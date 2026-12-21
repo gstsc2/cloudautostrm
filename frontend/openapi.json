@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v3.5.0"
+    "version": "v3.5.1"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -43825,6 +43825,11 @@
               }
             ],
             "title": "Route Strategy"
+          },
+          "auto_proxy_on_direct_failure": {
+            "type": "boolean",
+            "title": "Auto Proxy On Direct Failure",
+            "default": false
           },
           "enabled": {
             "type": "boolean",

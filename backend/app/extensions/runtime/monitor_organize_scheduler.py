@@ -114,16 +114,20 @@ def apply_monitor_organize_jobs(scheduler: Any) -> None:
             scheduler.remove_job(job_id)
             logger.info("已移除监控整理调度 job_id=%s", job_id)
 
-    for job_id, poll_seconds in desired.items():
+    now = datetime.now(timezone.utc)
+    ordered = sorted(desired.items(), key=lambda kv: int(kv[0][len(JOB_ID_PREFIX):]))
+    for idx, (job_id, poll_seconds) in enumerate(ordered):
         source_id = int(job_id[len(JOB_ID_PREFIX):])
         try:
-            trigger_kwargs: dict[str, Any] = {"seconds": poll_seconds}
-            # R3-2: 仅短间隔（<20s）才推迟 20s 首发，长间隔保持默认 now + poll_seconds 避免开机/reload 惊群
+            # R3-2: 短间隔至少推迟 20s，长间隔在首个轮询周期后错峰。
             if poll_seconds < 20:
-                trigger_kwargs["start_date"] = datetime.now(timezone.utc) + timedelta(seconds=20)
+                start_date = now + timedelta(seconds=20 + idx * 3)
+            else:
+                offset_sec = (idx * 65) % max(poll_seconds, 1)
+                start_date = now + timedelta(seconds=poll_seconds + offset_sec)
             scheduler.add_job(
                 run_monitor_source,
-                trigger=IntervalTrigger(**trigger_kwargs),
+                trigger=IntervalTrigger(seconds=poll_seconds, start_date=start_date),
                 args=[source_id],
                 id=job_id,
                 replace_existing=True,

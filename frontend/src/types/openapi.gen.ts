@@ -15581,6 +15581,11 @@ export interface components {
             /** Route Strategy */
             route_strategy?: ("priority" | "weighted_rr" | "smart" | "sticky_ip" | "least_used") | null;
             /**
+             * Auto Proxy On Direct Failure
+             * @default false
+             */
+            auto_proxy_on_direct_failure: boolean;
+            /**
              * Enabled
              * @default true
              */

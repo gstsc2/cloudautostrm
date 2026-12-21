@@ -10,6 +10,7 @@ const props = withDefaults(defineProps<{ hideRefresh?: boolean }>(), { hideRefre
 const { toast } = useToast()
 const loading = ref(false)
 const hours = ref(24)
+const lastRefreshedAt = ref('')
 type CalendarJob = SchedulerCalendarResult['jobs'][number] & { trigger_label?: string; job_tier?: string }
 const data = ref<(Omit<SchedulerCalendarResult, 'jobs'> & { jobs: CalendarJob[] }) | null>(null)
 
@@ -17,6 +18,7 @@ async function loadCalendar() {
   loading.value = true
   try {
     data.value = await fetchSchedulerCalendar(hours.value)
+    lastRefreshedAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
     return true
   } catch {
     toast.error('加载调度日历失败')
@@ -105,7 +107,14 @@ onMounted(() => void loadCalendar())
       <div class="text-xs text-[hsl(var(--muted-foreground))]">
         查看未来 {{ hours }} 小时全部定时任务（系统定时任务 / 追剧与探活）的触发密度、同分钟冲突告警与历史耗时
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <span
+          v-if="lastRefreshedAt"
+          data-testid="scheduler-calendar-last-refreshed"
+          class="text-[11px] tabular-nums text-[hsl(var(--muted-foreground))]"
+        >
+          最近刷新 {{ lastRefreshedAt }}
+        </span>
         <select
           v-model.number="hours"
           class="h-8 rounded-lg border border-border bg-background px-2.5 text-xs"
@@ -133,7 +142,7 @@ onMounted(() => void loadCalendar())
         <div class="glass-tile__value text-emerald-500">{{ data?.enabled_jobs ?? 0 }}</div>
       </div>
       <div class="glass-tile">
-        <div class="glass-tile__top"><span class="glass-tile__label">同分钟冲突桶（≥3 Job）</span></div>
+        <div class="glass-tile__top"><span class="glass-tile__label">同分钟重任务冲突（≥3 项）</span></div>
         <div
           class="glass-tile__value"
           :class="(data?.conflict_count ?? 0) > 0 ? 'text-rose-500' : 'text-emerald-500'"
@@ -157,7 +166,7 @@ onMounted(() => void loadCalendar())
         <div class="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
           <span class="inline-flex items-center gap-1"><i class="h-2 w-2 rounded-xs bg-primary/65" />业务重任务</span>
           <span class="inline-flex items-center gap-1"><i class="h-2 w-2 rounded-xs bg-sky-500/35" />仅轻巡检</span>
-          <span class="inline-flex items-center gap-1"><i class="h-2 w-2 rounded-xs bg-rose-500" />单分钟 ≥3 任务冲突</span>
+          <span class="inline-flex items-center gap-1"><i class="h-2 w-2 rounded-xs bg-rose-500" />单分钟 ≥3 重任务冲突</span>
         </div>
       </div>
       <div class="grid grid-cols-6 gap-1.5 sm:grid-cols-12">
@@ -183,7 +192,7 @@ onMounted(() => void loadCalendar())
     <div v-if="data?.conflicts?.length" class="rounded-2xl border border-rose-500/35 bg-rose-500/5 p-4 space-y-2.5">
       <div class="flex items-center gap-2 text-sm font-semibold text-rose-500">
         <AlertTriangle class="h-4 w-4" />
-        <span>发现 {{ data.conflict_count }} 处同分钟并发冲突（≥3 任务同时触发）</span>
+        <span>发现 {{ data.conflict_count }} 处同分钟重任务冲突（≥3 项同时触发）</span>
       </div>
       <div class="grid gap-2 md:grid-cols-2">
         <div
@@ -193,7 +202,7 @@ onMounted(() => void loadCalendar())
         >
           <div class="flex items-center justify-between font-medium">
             <span class="font-mono text-rose-500">{{ c.local_time }}</span>
-            <span>{{ c.count }} 个任务冲突</span>
+            <span>{{ c.count }} 项重任务冲突</span>
           </div>
           <p class="mt-1 text-[11px] text-muted-foreground">{{ c.job_names.join(' / ') }}</p>
         </div>
@@ -204,7 +213,7 @@ onMounted(() => void loadCalendar())
       class="flex items-center gap-2 rounded-2xl border border-emerald-500/30 bg-emerald-500/5 px-4 py-3 text-xs text-emerald-600 dark:text-emerald-400"
     >
       <ShieldCheck class="h-4 w-4 shrink-0" />
-      <span>未来 {{ hours }} 小时无同分钟 ≥3 任务撞车冲突，所有内置定时任务均已错峰并配置随机抖动。</span>
+      <span>未来 {{ hours }} 小时无同分钟 ≥3 项业务重任务撞车冲突，轻巡检不计入冲突告警。</span>
     </div>
 
     <!-- 全部任务明细表 -->

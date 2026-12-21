@@ -9,10 +9,14 @@ export type AccountTopology = ApiSchemas['AccountTopology'] & {
   offload_mode?: SavedOffloadMode
   always_proxy?: boolean
 }
+export type DrivePack = Omit<ApiSchemas['DrivePack'], 'auto_proxy_on_direct_failure'> & {
+  auto_proxy_on_direct_failure?: boolean
+}
 export type RoutingDrive = AccountTopology['drive_type']
 export type RoutingDeployment = ApiSchemas['Deployment']
-export type RoutingPolicyV2 = Omit<ApiSchemas['RoutingPolicyV2'], 'account_topology'> & {
+export type RoutingPolicyV2 = Omit<ApiSchemas['RoutingPolicyV2'], 'account_topology' | 'drive_packs'> & {
   account_topology: AccountTopology[]
+  drive_packs: Record<string, DrivePack>
 }
 export type PolicyPatch = ApiJsonBody<'/api/dl302/routing-workbench', 'patch'>
 

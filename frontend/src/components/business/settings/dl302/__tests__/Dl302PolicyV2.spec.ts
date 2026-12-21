@@ -145,6 +145,60 @@ describe('Policy V2 workbench', () => {
     expect(vi.mocked(http.post).mock.calls[0][1].policy_v2.drive_packs).toEqual(payload.policy_v2.drive_packs)
   })
 
+  it('toggles per-drive auto_proxy_on_direct_failure, tracks dirty state, and preserves untouched drive pack fields', async () => {
+    const state = fixture()
+    state.accounts[1].drive_type = state.policy_v2.account_topology[1].drive_type = '123pan'
+    const pack123 = { enabled: true, write_per_min: 5, route_strategy: 'least_used' as const }
+    Object.assign(state.policy_v2.drive_packs, { '123pan': pack123 })
+    await mount(state)
+    await click(byId('drive-nav-123pan')!)
+    const checkbox = byId('drive-auto-proxy-123pan')!
+    expect(checkbox.props.checked).toBe(false)
+    expect(checkbox.props.disabled).toBeFalsy()
+    expect(root.content).toContain('直连受限时自动借中转兜底')
+    const label = nodes().find(n => n.tag === 'label' && n.content.includes('直连受限时自动借中转兜底'))!
+    expect(label.props.title).toBe('仅在所有直连账号因异地地址受限或 403/限流无法播放时，自动借已开启的本机/边缘中转临时救场，不影响正常直连。')
+
+    // Turn ON -> dirty, then turn back OFF -> clean again (field originally absent)
+    checkbox.props.onChange({ target: { checked: true } })
+    await nextTick()
+    expect(byId('workbench-save-bar')!.content).toContain('1 项未保存')
+    checkbox.props.onChange({ target: { checked: false } })
+    await nextTick()
+    expect(button('保存并生效').props.disabled).toBe(true)
+
+    // Turn ON and save + simulate
+    checkbox.props.onChange({ target: { checked: true } })
+    await nextTick()
+    await click(byId('workbench-simulate-open-btn')!)
+    vi.mocked(http.post).mockResolvedValueOnce({ data: { results: [] } })
+    await click(byId('workbench-simulate-run-btn')!)
+    await click(button('关闭'))
+    await click(button('保存并生效'))
+    const payload = vi.mocked(http.put).mock.calls[0][1]
+    expect(payload.policy_v2.drive_packs).toEqual({
+      '115': { enabled: true, write_per_hour: 7 },
+      '123pan': { ...pack123, auto_proxy_on_direct_failure: true },
+    })
+    expect(vi.mocked(http.post).mock.calls[0][1].policy_v2.drive_packs).toEqual(payload.policy_v2.drive_packs)
+  })
+
+  it('preserves explicit false when disabling a previously enabled auto_proxy_on_direct_failure drive pack', async () => {
+    const state = fixture()
+    Object.assign(state.policy_v2.drive_packs['115'], { auto_proxy_on_direct_failure: true })
+    await mount(state)
+    await click(byId('drive-nav-115')!)
+    const checkbox = byId('drive-auto-proxy-115')!
+    expect(checkbox.props.checked).toBe(true)
+    checkbox.props.onChange({ target: { checked: false } })
+    await nextTick()
+    expect(byId('workbench-save-bar')!.content).toContain('1 项未保存')
+    await click(button('保存并生效'))
+    expect(vi.mocked(http.put).mock.calls[0][1].policy_v2.drive_packs['115']).toEqual({
+      enabled: true, write_per_hour: 7, auto_proxy_on_direct_failure: false,
+    })
+  })
+
   it.each([[12.4 * 1024 ** 3, '12.4 GB'], [512 * 1024 ** 2, '512 MB'], [0, '']])('shows 123 usage for %s bytes', async (bytes, label) => {
     const state = fixture()
     state.accounts[1].drive_type = '123pan'

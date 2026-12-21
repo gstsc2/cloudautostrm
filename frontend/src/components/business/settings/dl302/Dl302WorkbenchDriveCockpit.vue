@@ -17,6 +17,7 @@ const {
   quarkDownload, normalizeDriveLabel, hasStrictLease, playing, activeViewerIpTotal, cooling, isStorage, routingStatsById, dl2Stats,
   writeBudgetActiveList, hasWriteBudgetRejection, recentSeeds, autoAssigning, handleAutoAssignRoles,
   ROUTE_STRATEGY_LABELS, getDriveRouteStrategy, setDriveRouteStrategy,
+  getDriveAutoProxyOnDirectFailure, setDriveAutoProxyOnDirectFailure,
   ROLE_LABELS, getBoundMasterNames, getBoundSubCount, releaseHint, formatDurationCompact,
   allRecommended, blank115, presetAutoFilled115Ids, fill115, undo115, tuningId, openLeaseDetailModal, openRoleModal,
 } = props.state
@@ -418,16 +419,34 @@ function getAccountGuardChips(acc: RoutingWorkbenchAccountRow): Array<{ text: st
                   仅存不删 · 保护原片
                 </Badge>
                 <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-1 text-xs">{{ group.capacityLabel }}</span>
-                <label class="ml-auto flex min-w-0 max-w-full items-center gap-1.5">
-                  <span class="shrink-0">分流方式</span>
-                  <select :data-testid="`drive-route-strategy-${group.driveType}`" :disabled="busy || stale"
-                    class="min-w-0 max-w-full rounded-md border bg-background px-2 py-1.5 text-xs disabled:opacity-60"
-                    :value="getDriveRouteStrategy(group.driveType)"
-                    @change="setDriveRouteStrategy(group.driveType, ($event.target as HTMLSelectElement).value)">
-                    <option value="">跟随全局（{{ ROUTE_STRATEGY_LABELS[globalDraft.route_strategy] || '按顺序' }}）</option>
-                    <option v-for="(label, strategy) in driveStrategies" :key="strategy" :value="strategy">{{ label }}</option>
-                  </select>
-                </label>
+                <div class="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-2.5">
+                  <label class="flex min-w-0 max-w-full items-center gap-1.5">
+                    <span class="shrink-0">分流方式</span>
+                    <select :data-testid="`drive-route-strategy-${group.driveType}`" :disabled="busy || stale"
+                      class="min-w-0 max-w-full rounded-md border bg-background px-2 py-1.5 text-xs disabled:opacity-60"
+                      :value="getDriveRouteStrategy(group.driveType)"
+                      @change="setDriveRouteStrategy(group.driveType, ($event.target as HTMLSelectElement).value)">
+                      <option value="">跟随全局（{{ ROUTE_STRATEGY_LABELS[globalDraft.route_strategy] || '按顺序' }}）</option>
+                      <option v-for="(label, strategy) in driveStrategies" :key="strategy" :value="strategy">{{ label }}</option>
+                    </select>
+                  </label>
+                  <label
+                    class="flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-[hsl(var(--border))] bg-background/70 px-2 py-1 text-xs"
+                    :class="busy || stale ? 'cursor-not-allowed opacity-60' : 'hover:border-[var(--rim)]'"
+                    title="仅在所有直连账号因异地地址受限或 403/限流无法播放时，自动借已开启的本机/边缘中转临时救场，不影响正常直连。"
+                  >
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      class="size-3.5 shrink-0 accent-amber-500 disabled:cursor-not-allowed"
+                      :data-testid="`drive-auto-proxy-${group.driveType}`"
+                      :disabled="busy || stale"
+                      :checked="getDriveAutoProxyOnDirectFailure(group.driveType)"
+                      @change="setDriveAutoProxyOnDirectFailure(group.driveType, ($event.target as HTMLInputElement).checked)"
+                    />
+                    <span class="min-w-0 whitespace-normal">直连受限时自动借中转兜底</span>
+                  </label>
+                </div>
                 <span v-if="group.seedingLabel" class="text-xs text-[hsl(var(--muted-foreground))]">{{ group.seedingLabel }}</span>
               </template>
             </div>

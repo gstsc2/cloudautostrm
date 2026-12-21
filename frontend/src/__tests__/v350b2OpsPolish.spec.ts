@@ -81,3 +81,43 @@ it('prefers server labels and formats older triggers while retaining raw tooltip
   expect(html).toContain('title="workflow:1"')
   expect(html).toContain('title="custom">每天 04:50')
 })
+
+it('shows plain-Chinese heavy-conflict copy and updates refresh timestamp on SchedulerCalendarSection', async () => {
+  calendar.mockResolvedValueOnce({
+    total_jobs: 4,
+    enabled_jobs: 4,
+    conflict_count: 1,
+    timezone: 'Asia/Shanghai',
+    hourly_heatmap: [],
+    conflicts: [{ minute: '2026-12-21T12:00', local_time: '12:00', count: 3, job_names: ['甲', '乙', '丙'] }],
+    jobs: [],
+  })
+  app = renderer.createApp({ ...SchedulerCalendarSection, render: () => null })
+  app.provide(ssrContextKey, {})
+  const vm = app.mount(root)
+  await Promise.resolve()
+  await nextTick()
+  const conflictHtml = await renderToString(createSSRApp({ ...SchedulerCalendarSection, setup: () => vm.$.setupState }))
+  expect(conflictHtml).toContain('同分钟重任务冲突（≥3 项）')
+  expect(conflictHtml).toContain('单分钟 ≥3 重任务冲突')
+  expect(conflictHtml).toContain('发现 1 处同分钟重任务冲突（≥3 项同时触发）')
+  expect(conflictHtml).toContain('3 项重任务冲突')
+  expect(conflictHtml).not.toContain('同分钟冲突桶')
+  expect(conflictHtml).not.toContain('≥3 Job')
+  expect(conflictHtml).toMatch(/最近刷新 \d{2}:\d{2}:\d{2}/)
+
+  calendar.mockResolvedValueOnce({
+    total_jobs: 4,
+    enabled_jobs: 4,
+    conflict_count: 0,
+    timezone: 'Asia/Shanghai',
+    hourly_heatmap: [],
+    conflicts: [],
+    jobs: [],
+  })
+  await vm.$.exposed!.refresh()
+  await nextTick()
+  const emptyHtml = await renderToString(createSSRApp({ ...SchedulerCalendarSection, setup: () => vm.$.setupState }))
+  expect(emptyHtml).toContain('未来 24 小时无同分钟 ≥3 项业务重任务撞车冲突，轻巡检不计入冲突告警。')
+  expect(emptyHtml).toMatch(/最近刷新 \d{2}:\d{2}:\d{2}/)
+})

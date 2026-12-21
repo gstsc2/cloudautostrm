@@ -598,7 +598,8 @@ def get_routing_workbench_state(db: Session, *, request=None, reconcile_sync=Fal
     state = v2.state_fields(db, request)
     has_custom_global = (
         global_policy["route_strategy"] != "priority"
-        or any(pack.get("route_strategy") for pack in state["policy_v2"]["drive_packs"].values())
+        or any(pack.get("route_strategy") or pack.get("auto_proxy_on_direct_failure")
+               for pack in state["policy_v2"]["drive_packs"].values())
         or not global_policy["prefer_cached_account"]
         or global_policy["sticky_scope"] != "auto"
         or global_policy["default_master_policy"] != "master_fallback_only"

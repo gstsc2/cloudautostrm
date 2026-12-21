@@ -196,6 +196,21 @@ export function useRoutingWorkbenchState() {
     if (!val) delete pack.route_strategy
     else pack.route_strategy = val as RoutingWorkbenchGlobalPolicy['route_strategy']
   }
+  function getDriveAutoProxyOnDirectFailure(driveType: string): boolean {
+    return Boolean(drivePacks.value[driveType]?.auto_proxy_on_direct_failure)
+  }
+  function setDriveAutoProxyOnDirectFailure(driveType: string, val: boolean) {
+    const next = Boolean(val)
+    const savedPack = workbench.value?.policy_v2.drive_packs?.[driveType]
+    const hadField = Boolean(savedPack && Object.prototype.hasOwnProperty.call(savedPack, 'auto_proxy_on_direct_failure'))
+    if (!next && !hadField) {
+      const existing = drivePacks.value[driveType]
+      if (existing) delete existing.auto_proxy_on_direct_failure
+      return
+    }
+    const pack = drivePacks.value[driveType] ??= { enabled: true }
+    pack.auto_proxy_on_direct_failure = next
+  }
 
   const globalDraft = reactive<RoutingWorkbenchGlobalPolicy>({
     route_strategy: 'priority',
@@ -546,6 +561,7 @@ export function useRoutingWorkbenchState() {
     const fields = new Map<string, unknown>(Object.entries(globalDraft))
     for (const { drive_type } of workbench.value?.accounts ?? []) {
       fields.set('strategy.' + drive_type, getDriveRouteStrategy(drive_type))
+      fields.set('auto_proxy_on_direct_failure.' + drive_type, getDriveAutoProxyOnDirectFailure(drive_type))
     }
     for (const [id, draft] of Object.entries(accountDrafts)) {
       for (const [name, value] of Object.entries(draft)) fields.set(id + '.' + name, value)
@@ -1051,6 +1067,7 @@ export function useRoutingWorkbenchState() {
   return {
     workbench, topology, driveScanProfiles, driveBuiltinPolicy, loading, busy, checking, stale, refreshFailed, loadWorkbench, refreshStatus,
     getDriveRouteStrategy, setDriveRouteStrategy,
+    getDriveAutoProxyOnDirectFailure, setDriveAutoProxyOnDirectFailure,
     accountDrafts, coldMiss, isStorage, globalDraft, deployment, allowProxy, setProxyAllowed,
     trustedCidrsText, parseTrustedCidrsInput, confirmProxy, preflightWarnings, syncWarnings,
     isDirty, locked, changeCount, saveDisabled, saveLabel, saveStatus, handleSaveAll, handleDiscardDraft,
