@@ -234,8 +234,9 @@ def prepare_shares(db, batch, titles):
             batch.shares[title] = (None, None)
             continue
         entry = entries.get(title, {})
+        raw_tmdb = entry.get("tmdb_id") or (entry.get("tmdb", {}).get("id") if isinstance(entry.get("tmdb"), dict) else None)
         url, error = _search_shareurl_for_title(db, title, media_type=entry.get("media_type") or "tv",
-                                                tmdb_id=entry.get("tmdb_id"))
+                                                tmdb_id=int(raw_tmdb) if raw_tmdb else None)
         batch.shares[title] = (url, scrub_sensitive_text(error) if error else None)
 
 

@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 from app.extensions.runtime.drama_orchestrator.common import (
+    _ARCHIVE_EXTS,
     DramaPlanItem,
     _get_fid,
     _get_name,
@@ -24,6 +25,83 @@ logger = logging.getLogger(__name__)
 
 
 class DramaSharePlanStageMixin:
+    def _task_media_exts(self) -> set[str]:
+        media_exts = {
+            ".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv",
+            ".rmvb", ".rm", ".webm", ".mpg", ".mpeg", ".iso", ".m4v", ".strm",
+        }
+        if self._allow_archives_for_task():
+            media_exts = media_exts | _ARCHIVE_EXTS
+        return media_exts
+
+    def _share_dir_has_eligible_media(
+        self,
+        *,
+        pwd_id: str,
+        stoken: str,
+        pdir_fid: str,
+        file_pattern: re.Pattern[str] | None = None,
+        subdir_pattern: re.Pattern[str] | None = None,
+        _depth: int = 0,
+        _visited: set[str] | None = None,
+    ) -> bool:
+        if _depth > 3:
+            self._share_walk_skipped_dirs = True
+            return False
+        if not pdir_fid:
+            return False
+        visited = _visited if _visited is not None else set()
+        if pdir_fid in visited:
+            return False
+        visited.add(pdir_fid)
+        items = self._fetch_share_items(pwd_id=pwd_id, stoken=stoken, pdir_fid=pdir_fid)
+        if not items:
+            return False
+        from app.services.library_episode_dedup import is_transfer_junk
+
+        allow_archives = self._allow_archives_for_task()
+        media_exts = self._task_media_exts()
+        selected_fids = self._selected_fid_set()
+        task_exclude_kws = self._task_exclude_keywords()
+        match_exclude_keyword = None
+        if selected_fids is None and task_exclude_kws:
+            from app.services.monitor_organize.episode_seq import match_exclude_keyword as _match_exclude_keyword
+
+            match_exclude_keyword = _match_exclude_keyword
+        subdirs: list[str] = []
+        for raw in items:
+            name = _get_name(raw)
+            fid = _get_fid(raw)
+            if not name or not fid:
+                continue
+            if _is_dir(raw):
+                if subdir_pattern is None or subdir_pattern.search(name):
+                    subdirs.append(fid)
+                else:
+                    self._share_walk_skipped_dirs = True
+                continue
+            if file_pattern and not file_pattern.search(name):
+                continue
+            if is_transfer_junk(name, allow_archives=allow_archives, file_size=raw.get("size")):
+                continue
+            if os.path.splitext(name)[1].lower() not in media_exts:
+                continue
+            if match_exclude_keyword is not None and match_exclude_keyword(name, task_exclude_kws):
+                continue
+            return True
+        for sub_fid in subdirs:
+            if self._share_dir_has_eligible_media(
+                pwd_id=pwd_id,
+                stoken=stoken,
+                pdir_fid=sub_fid,
+                file_pattern=file_pattern,
+                subdir_pattern=subdir_pattern,
+                _depth=_depth + 1,
+                _visited=visited,
+            ):
+                return True
+        return False
+
     def _filter_covered_companion_archives(
         self,
         items: list[dict[str, Any]],

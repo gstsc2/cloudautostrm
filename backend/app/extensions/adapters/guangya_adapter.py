@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 import json
 import logging
+import posixpath
 import re
 import threading
 import time
@@ -1382,6 +1383,85 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
 
     def delete(self, filelist: List[str]) -> Dict:
         raise RuntimeError("光鸭云盘无回收站，系统底层已硬性禁止远程删除云端文件")
+
+    def lookup_savepath_fid(self, savepath: str) -> str | None:
+        """Strictly resolve a directory path; return None only when absence is positively confirmed."""
+        raw = _clean_text(savepath).replace("\\", "/")
+        if not raw:
+            raise RuntimeError("保存目录路径无效")
+        self._ensure_login()
+        if raw in {"0", "/"}:
+            return "0"
+        normalized = posixpath.normpath("/" + raw.lstrip("/"))
+        if normalized == "/":
+            return "0"
+
+        parent_id = "0"
+        incomplete_keys = (
+            "truncated",
+            "_has_more",
+            "has_more",
+            "has_next",
+            "hasMore",
+            "sampled",
+            "early_stopped",
+            "next_cursor",
+            "next_marker",
+            "error_code",
+        )
+        for part in [item for item in normalized.split("/") if item]:
+            listing = self.ls_dir(parent_id)
+            if not isinstance(listing, dict):
+                raise RuntimeError("查询光鸭保存目录失败：响应格式异常")
+            code = listing.get("code")
+            if isinstance(code, bool) or code not in (0, "0") or listing.get("status") not in (200, "200", None):
+                reason = _clean_text(listing.get("message") or listing.get("msg")) or f"code={code}"
+                raise RuntimeError(f"查询光鸭保存目录失败：{reason}")
+            if listing.get("protocol_drift"):
+                reason = _clean_text(listing.get("message") or listing.get("protocol_drift_reason")) or "protocol_drift"
+                raise RuntimeError(f"查询光鸭保存目录失败：{reason}")
+            data = listing.get("data")
+            meta = listing.get("metadata")
+            if not isinstance(data, dict) or (meta is not None and not isinstance(meta, dict)):
+                raise RuntimeError("查询光鸭保存目录失败：目录数据不完整")
+            items = data.get("list")
+            if not isinstance(items, list):
+                raise RuntimeError("查询光鸭保存目录失败：目录列表缺失")
+            boxes = (listing, data, meta or {})
+            for box in boxes:
+                if any(box.get(key) not in (None, "", False, "0", "false") for key in incomplete_keys):
+                    raise RuntimeError("查询光鸭保存目录失败：目录分页不完整")
+                for total_key in ("_total", "total"):
+                    total = box.get(total_key)
+                    if total is not None and (isinstance(total, bool) or not str(total).isdigit() or int(total) != len(items)):
+                        raise RuntimeError("查询光鸭保存目录失败：目录条目数不完整")
+
+            matched_dirs: list[dict[str, Any]] = []
+            matched_file = False
+            for row in items:
+                if not isinstance(row, dict):
+                    raise RuntimeError("查询光鸭保存目录失败：目录条目格式异常")
+                name = row.get("file_name")
+                is_dir = row.get("dir")
+                if not isinstance(name, str) or not name.strip() or not isinstance(is_dir, bool):
+                    raise RuntimeError("查询光鸭保存目录失败：目录条目信息不完整")
+                if name != part:
+                    continue
+                if is_dir:
+                    matched_dirs.append(row)
+                else:
+                    matched_file = True
+            if len(matched_dirs) > 1:
+                raise RuntimeError(f"查询光鸭保存目录失败：存在同名目录 {part}")
+            if not matched_dirs:
+                if matched_file:
+                    raise RuntimeError(f"保存路径对应的是文件而非目录：{part}")
+                return None
+            next_fid = _clean_text(matched_dirs[0].get("fid"))
+            if not valid_id(next_fid):
+                raise RuntimeError("查询光鸭保存目录失败：目录标识无效")
+            parent_id = next_fid
+        return parent_id
 
     def get_fids(self, file_paths: List[str]) -> List[Dict]:
         try:

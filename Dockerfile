@@ -80,7 +80,7 @@ RUN cp /etc/apk/repositories /etc/apk/repositories.orig && (( \
     && chmod 700 /app/backend/data /app/backend/data/backups
 
 ARG BUILD_SHA=local
-ARG BUILD_TAG=v3.5.2
+ARG BUILD_TAG=v3.5.3
 LABEL org.opencontainers.image.title="cloudautostrm-oss" \
       org.opencontainers.image.description="cloudautostrm 开源控制面外壳（不含专有核心数据面）" \
       org.opencontainers.image.revision="$BUILD_SHA" \

@@ -218,8 +218,8 @@ def _link(src, dest, target, task, created_files):
                                               video_origin_name=src.name, video_target_name=dest.name,
                                               eff_action="hardlink")
     for item in outcomes:
-        if item.status == "done" and item.target_path:
-            created_files.append(Path(item.target_path))
+        if item.status == "applied" and item.dest_path:
+            created_files.append(Path(item.dest_path))
     if any(item.status == "failed" for item in outcomes):
         raise ValueError
     return dest

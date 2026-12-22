@@ -27,7 +27,6 @@ from app.extensions.runtime.drama_orchestrator.common import (
     DramaExecutorCoreMixin,
     DramaPlanItem,
     SkipTask,
-    _ARCHIVE_EXTS,
     _get_fid,
     _get_name,
     _is_dir,
@@ -236,12 +235,7 @@ class DramaTaskExecutor(
         mode = str((extra.get("update_subdir_resave_mode") or "none")).strip()
         compiled_subdir = safe_compile_regex(update_subdir, max_length=512) if update_subdir else None
 
-        media_exts = {
-            ".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv",
-            ".rmvb", ".rm", ".webm", ".mpg", ".mpeg", ".iso", ".m4v", ".strm",
-        }
-        if self._allow_archives_for_task():
-            media_exts = media_exts | _ARCHIVE_EXTS
+        media_exts = self._task_media_exts()
         has_root_media = any(os.path.splitext(_get_name(raw))[1].lower() in media_exts for raw in ctx["root_files"])
         selected_fids = self._selected_fid_set()
         unwrap_single_wrapper = False
@@ -383,22 +377,34 @@ class DramaTaskExecutor(
         if multi and not any(item.replace_target is not None for item in plan):
             self._validated_save_inputs(plan, dest_root_fid)
             self._wash_plan.sources = {str(item.fid) for item in plan}
+            any_saved = False
+            empty_receipt_chunks = 0
             for start in range(0, len(plan), 100):
                 if self.partial_reason == "quota_exhausted":
                     self.missing_episodes.extend(item.target_name for item in plan[start:])
                     break
-                self._execute_root_chunk(ctx, plan[start:start + 100], tree, dest_root_fid, relative, offset + start)
+                chunk_saved = self._execute_root_chunk(
+                    ctx, plan[start:start + 100], tree, dest_root_fid, relative, offset + start,
+                    keep_empty_positions=True,
+                )
+                if chunk_saved:
+                    if any(str(x or "").strip() for x in chunk_saved):
+                        any_saved = True
+                    else:
+                        empty_receipt_chunks += 1
             self._verified_receipts = self._wash_plan.proofs
+            if not any_saved and empty_receipt_chunks > 0 and self.partial_reason != "quota_exhausted":
+                raise RuntimeError("转存任务完成但未返回转存后 fid 列表")
             return
         self._execute_root_chunk(ctx, plan, tree, dest_root_fid, relative, offset)
 
-    def _execute_root_chunk(self, ctx, plan, tree, dest_root_fid, relative, offset):
+    def _execute_root_chunk(self, ctx, plan, tree, dest_root_fid, relative, offset, *, keep_empty_positions=False):
         requested = len(plan)
         plan, locked_map = self._filter_root_batch_by_gap_fill_slots(plan, relative)
         if len(plan) != requested:
             self._wash_plan.complete = False
         if not plan:
-            return
+            return []
         self._line_file_details([(item.origin_name, item.target_name) for item in plan])
         self._set_stage("save_file")
         self._section("执行转存")
@@ -408,6 +414,7 @@ class DramaTaskExecutor(
                 stoken=ctx["stoken"],
                 dest_root_fid=dest_root_fid,
                 plan=plan, relative=relative, allow_rename_retry=True,
+                keep_empty_positions=keep_empty_positions,
             )
             self._require_trial_landing(saved_fids, plan)
             if self._pending_rename:
@@ -424,7 +431,7 @@ class DramaTaskExecutor(
         )
         self._wash_plan.observe(saved_fids, len(plan), self._verified_receipts)
         if not any(saved_fids):
-            return
+            return saved_fids
         self._mark_changed_dir(relative)
         handoff_rename = self._handoff_rename()
         limit = min(len(plan), len(saved_fids))
@@ -493,6 +500,7 @@ class DramaTaskExecutor(
             elif destination:
                 destination.record_saved(final_name, eff_fid)
         self._wash_plan.persist_history(self)
+        return saved_fids
 
     def _checkpoint_landed_batch(self, saved, plan, parent, relative):
         """A deferred replacement may span several provider calls. Never run its recycle hook here."""
@@ -556,11 +564,19 @@ class DramaTaskExecutor(
             name = _get_name(raw)
             fid = _get_fid(raw)
             if not name or not fid or not compiled_subdir.search(name):
+                if name and fid and not compiled_subdir.search(name):
+                    self._share_walk_skipped_dirs = True
                 continue
             if unwrap_single_wrapper:
                 if mode == "delete_then_resave":
-                    if not self._fetch_share_items(pwd_id=ctx["pwd_id"], stoken=ctx["stoken"], pdir_fid=fid):
-                        self._line(f"跳过重存: 分享子目录 {name} 为空或读取失败，已保留本地旧目录")
+                    if not self._share_dir_has_eligible_media(
+                        pwd_id=ctx["pwd_id"],
+                        stoken=ctx["stoken"],
+                        pdir_fid=fid,
+                        file_pattern=subdir_file_pattern,
+                        subdir_pattern=re.compile(r".*"),
+                    ):
+                        self._line(f"跳过重存: 分享子目录 {name} 未包含可转存媒体文件或读取失败，已保留本地旧目录")
                         continue
                     delete_then_resave_paths.append(ctx["savepath"] or "/")
                 self._sync_share_dir(
@@ -572,8 +588,14 @@ class DramaTaskExecutor(
                 )
                 continue
             if mode == "delete_then_resave" and self._can_resave_source_folder(name):
-                if not self._fetch_share_items(pwd_id=ctx["pwd_id"], stoken=ctx["stoken"], pdir_fid=fid):
-                    self._line(f"跳过重存: 分享子目录 {name} 为空或读取失败，已保留本地旧目录")
+                if not self._share_dir_has_eligible_media(
+                    pwd_id=ctx["pwd_id"],
+                    stoken=ctx["stoken"],
+                    pdir_fid=fid,
+                    file_pattern=subdir_file_pattern,
+                    subdir_pattern=compiled_subdir,
+                ):
+                    self._line(f"跳过重存: 分享子目录 {name} 未包含可转存媒体文件或读取失败，已保留本地旧目录")
                     continue
                 existing_dest_fid = ctx["dest_dir_map"].get(name)
                 if existing_dest_fid:
@@ -626,6 +648,22 @@ class DramaTaskExecutor(
     def _execute_finalize_tree(self, *, tree: Tree, had_root_plan: bool) -> Tree:
         effective_waiting_eps = self.quality_waiting_ep_keys - self.quality_saved_ep_keys
         self.quality_waiting_count = len(effective_waiting_eps)
+        dest_deferred = (
+            self.task_data.get("_savepath_deferred_missing") is True
+            and not self.destinations.root.fid and self.transfer_count == 0
+            and not had_root_plan and not self.partial_reason and not self._subdir_sync_failures
+        )
+        confirmed_zero_video = (
+            not getattr(self, "_saw_share_video", False)
+            and not getattr(self, "_share_walk_skipped_dirs", False)
+            and self.transfer_count == 0
+            and not had_root_plan
+            and not self.partial_reason
+            and not self._subdir_sync_failures
+            and self.quality_waiting_count == 0
+            and not self._selected_fid_set()
+            and not self._allow_archives_for_task()
+        )
         if tree.size() <= 1:
             if self.partial_reason == "quota_exhausted":
                 empty_msg = f"空间/配额不足（quota_exhausted）：{self.partial_message or '已停止后续转存'}"
@@ -633,6 +671,10 @@ class DramaTaskExecutor(
                 empty_msg = f"已挂起 {self.quality_waiting_count} 项等待高画质"
             elif had_root_plan:
                 empty_msg = "落点目录不可写/未创建"
+            elif confirmed_zero_video:
+                from app.services.share_preview_outcome import ZERO_VIDEO_EXEC_MESSAGE
+
+                empty_msg = ZERO_VIDEO_EXEC_MESSAGE
             else:
                 empty_msg = "无可转存文件"
             tree.create_node(empty_msg, "empty", parent="root")
@@ -653,16 +695,12 @@ class DramaTaskExecutor(
             saved_ep_keys=self.quality_saved_ep_keys,
             now_utc=self.quality_now_utc,
         )
-        dest_deferred = (
-            self.task_data.get("_savepath_deferred_missing") is True
-            and not self.destinations.root.fid and self.transfer_count == 0
-            and not had_root_plan and not self.partial_reason and not self._subdir_sync_failures
-        )
         self.task_data["_savepath_deferred_missing"] = dest_deferred
         for attr, val in (
             ("_transfer_count", self.transfer_count),
             ("_dest_dir_deferred", dest_deferred),
             ("_saw_share_video", getattr(self, "_saw_share_video", False)),
+            ("_confirmed_zero_video", confirmed_zero_video),
             ("_changed_relative_dirs", sorted(self.changed_relative_dirs)),
             ("_transferred_history_entries", list(self.saved_history_entries)),
             ("_partial_reason", self.partial_reason),

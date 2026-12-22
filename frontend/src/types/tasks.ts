@@ -306,6 +306,7 @@ export type SharePreviewBatchItem = {
   shareurl: string
   preview_complete?: boolean | null
   preview_state?: string | null
+  failure_kind?: string | null
   video_count?: number | null
   identified_title?: string | null
   identified_tmdb_id?: number | null

@@ -540,8 +540,9 @@ def reconcile_trial(adapter, dest, operation):
         for f, name, size, hashes, slot in listings[path]:
             if name not in item["names"] and slot != pair:
                 continue
+            if index < len(confirmed) and f != confirmed[index]:
+                continue
             if (name not in item["names"] or slot != pair or f in existing or f in batch_existing[item["batch"]]
-                    or (index < len(confirmed) and f != confirmed[index])
                     or not valid_saved_fid(f, item["source"]) or size != item["size"]
                     or any(hashes.get(k) != v for k, v in item["hashes"].items())):
                 return unknown

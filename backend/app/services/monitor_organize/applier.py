@@ -290,8 +290,9 @@ def ensure_dir_path(adapter: Any, path: str, cache: dict[str, str], *, create: b
     target = str(path or "").strip().replace("\\", "/") or "/"
     if target == "/":
         return ensure_dir_fid(adapter, "/", cache, create=create)
-    if _RE_WIN_DRIVE.match(target):
-        # Windows 本地路径直接探测/建全路径，避免逐段 mkdir 触发根盘符权限问题
+    if _RE_WIN_DRIVE.match(target) or getattr(adapter, "DRIVE_TYPE", "") == "local":
+        # LocalAdapter validates the full destination and creates parents itself.
+        # Probing /tmp or /vol3 separately would step outside the allowed root.
         return ensure_dir_fid(adapter, target, cache, create=create)
     fid: str | None = None
     current = ""

@@ -29,6 +29,7 @@ class _WriteLease:
     owner: str
     thread_id: int
     acquired_at: float
+    planning: bool = False
 
 
 _COND_LOCK = threading.Lock()
@@ -151,6 +152,7 @@ def _lease(
         owner=str(owner or "write")[:80],
         thread_id=tid,
         acquired_at=time.time(),
+        planning=planning,
     )
 
     with _COND:
@@ -195,6 +197,22 @@ def mark_account_write_epoch(
         return _record_write_event_locked(acc, norm_paths)
 
 
+def _write_epoch_locked(acc: str, target: str) -> int:
+    latest = 0
+    for key, events in _WRITE_EVENTS.items():
+        if not _key_matches(key, acc):
+            continue
+        for seq, ev_paths in reversed(events):
+            if any(paths_overlap(p, target) for p in ev_paths):
+                latest = max(latest, seq)
+                break
+        else:
+            latest = max(latest, max(
+                (seq for p, seq in _EVICTED_PATH_EPOCH.get(key, {}).items() if paths_overlap(p, target)),
+                default=_EVICTED_THROUGH.get(key, 0)))
+    return latest
+
+
 def get_write_epoch(account_key: str, path: str = "/") -> int:
     """返回与指定账号/目录重叠的最近一次写代际号（0 表示尚未发生写操作）。"""
     acc = str(account_key or "").strip()
@@ -202,19 +220,21 @@ def get_write_epoch(account_key: str, path: str = "/") -> int:
         return 0
     target = _norm_path(path)
     with _COND:
-        latest = 0
-        for key, events in _WRITE_EVENTS.items():
-            if not _key_matches(key, acc):
-                continue
-            for seq, ev_paths in reversed(events):
-                if any(paths_overlap(p, target) for p in ev_paths):
-                    latest = max(latest, seq)
-                    break
-            else:
-                latest = max(latest, max(
-                    (seq for p, seq in _EVICTED_PATH_EPOCH.get(key, {}).items() if paths_overlap(p, target)),
-                    default=_EVICTED_THROUGH.get(key, 0)))
-        return latest
+        return _write_epoch_locked(acc, target)
+
+
+def is_write_snapshot_stale(account_key: str, path: str, epoch_before: int) -> bool:
+    """在同一把锁下检查代际与实际写入。整理计划本身不写盘，嵌套的写租约仍须拦截。"""
+    acc = str(account_key or "").strip()
+    if not acc:
+        return False
+    target = _norm_path(path)
+    with _COND:
+        return _write_epoch_locked(acc, target) != epoch_before or any(
+            not lease.planning and _key_matches(lease.account_key, acc)
+            and any(paths_overlap(p, target) for p in lease.paths)
+            for lease in _ACTIVE_LEASES
+        )
 
 
 def wait_until_writes_clear(
@@ -246,7 +266,7 @@ def wait_until_writes_clear(
 
 
 def find_overlapping_active_writes(account_key: str, path: str = "/") -> list[dict[str, Any]]:
-    """返回当前与指定账号和目录重叠的活跃写租约列表（供文件管理前台防撞横幅与扫描 ABA 判定）。"""
+    """供文件管理前台显示冲突，包含整理计划预留的目录。"""
     acc = str(account_key or "").strip()
     if not acc:
         return []

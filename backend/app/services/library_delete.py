@@ -506,6 +506,41 @@ def _refresh_emby(
     return results
 
 
+def _cleanup_confirmed_strm_sidecars(strm_files: list[Path], strm_root: Path) -> int:
+    """仅对本账号已确认删除的 .strm 清理同 stem 伴随产物与空父目录，严禁触碰 .trash 或他号目录。"""
+    from app.core.net_safety import is_path_within
+    from app.services.dl302_strm_parts.orphan_cleanup import DirectoryIndex, _linked, clean_parents
+
+    if not strm_files or _linked(strm_root) or not strm_root.is_dir():
+        return 0
+    base = strm_root.resolve()
+    by_parent: dict[Path, list[Path]] = {}
+    for f in strm_files:
+        if f.exists() or _linked(f) or _linked(f.parent) or not f.parent.is_dir():
+            continue
+        parent = f.parent.resolve()
+        if not is_path_within(parent, base, strict_child=True):
+            continue
+        if any(seg.casefold() == ".trash" for seg in parent.relative_to(base).parts):
+            continue
+        by_parent.setdefault(parent, []).append(parent / f.name)
+    removed_files = 0
+    for parent, files in by_parent.items():
+        index = DirectoryIndex()
+        index._load(parent)
+        if index.parent != parent:
+            continue
+        for target in files:
+            key = target.stem.lower()
+            if index.stems[key]:
+                continue
+            index.stems[key] = 1
+            removed_files += index.remove_sidecars(target, base)
+    if by_parent:
+        clean_parents(list(by_parent), base)
+    return removed_files
+
+
 def _refresh_emby_after_delete(db: Session, path: str, *, strm_files: list[Path], strm_dirs: list[Path], strm_root: Path) -> list[dict[str, Any]]:
     del_strm_abs = [str(p).replace("\\", "/") for p in strm_files if str(p or "").strip()]
     del_dir_abs = [str(d).replace("\\", "/") for d in strm_dirs if str(d or "").strip()]
@@ -674,6 +709,8 @@ def delete_work(
     sidecar = {"removed_files": int(sync.get("removed_sidecars") or 0), "removed_dirs": len(sync.get("removed_dirs") or [])}
     strm_files = [p for p in strm_files if not p.exists() and not p.is_symlink()]
     strm_dirs = [p for p in strm_dirs if not p.exists() and not p.is_symlink()]
+    if strm_files and not int(sync.get("removed_sidecars") or 0):
+        sidecar["removed_files"] += _cleanup_confirmed_strm_sidecars(strm_files, strm_root)
     db_rows = (
         _cleanup_db_rows(db, account_id, path, work_name, fid=cache_fid)
         if account_id

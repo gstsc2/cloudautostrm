@@ -562,12 +562,12 @@ def _execute_batch_115(leases, cancel_event):
 
 
 def run_replica_jobs_batch_once(limit=5, *, cancel_event=None):
+    from app.services import core_client
+    core_client.require_inprocess()
     from app.services import pro_engine_bridge
     routing = pro_engine_bridge.module("routing")
     if not routing or not routing.can_materialize():
         return {"processed": 0, "states": []}
-    from app.services import core_client
-    core_client.require_inprocess()
     with session_scope() as db:
         recover_replica_jobs(db)
         ids = _candidates(db, datetime.now(timezone.utc), limit)

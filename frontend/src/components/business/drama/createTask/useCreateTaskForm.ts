@@ -1398,6 +1398,23 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     }
   }
 
+  const ZERO_VIDEO_SHARE_MSG = '该分享链接内未检测到任何视频文件，已拦截避免创建空追剧任务'
+
+  function isConfirmedZeroVideoPreview(item?: SharePreviewBatchItem): boolean {
+    if (!item?.ok || item.preview_complete !== true) return false
+    if (
+      item.preview_state === 'content_defect' &&
+      (item.failure_kind === 'no_main_video' || (item.video_count ?? 0) === 0)
+    ) {
+      return true
+    }
+    return item.preview_state === 'complete' && item.video_count === 0
+  }
+
+  function isZeroVideoReason(message?: string | null): boolean {
+    return String(message || '').includes('未检测到任何视频文件')
+  }
+
   function usablePreview(item?: SharePreviewBatchItem): item is SharePreviewBatchItem {
     return !!item?.ok && item.preview_complete === true && item.preview_state === 'complete'
       && (item.video_count ?? 0) > 0
@@ -1467,10 +1484,20 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
           return { ...row, status: hit.ok ? 'ok' : 'invalid', reason: hit.ok ? null : (hit.message || null) }
         })
       }
+      let hasZeroVideo = false
       if (isEditing.value && props.editTask?.id) {
         // 传入表单当前列表：尚未保存的备用链接也能拿到验证结果（已保存的同时落库）
         const res = await checkShareUrlsMutation.mutateAsync({ taskId: props.editTask.id, shareurls: urls })
-        applyResults((res.items || []).map((x) => ({ url: x.url, ok: x.ok, message: x.message })))
+        const mapped = (res.items || []).map((x) => {
+          const zeroVideo = !x.ok && isZeroVideoReason(x.message)
+          if (zeroVideo) hasZeroVideo = true
+          return {
+            url: x.url,
+            ok: x.ok,
+            message: zeroVideo ? (x.message || ZERO_VIDEO_SHARE_MSG) : x.message,
+          }
+        })
+        applyResults(mapped)
       } else {
         const { identify, source: { account_name } } = run
         const batches = [previewShareBatch({ shareurls: identify ? [main] : urls, account_name, identify })]
@@ -1481,9 +1508,21 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
           mainBatchPreview.value = (Boolean(pinnedMainUrl) || hasShareDirectory(main)) ? null : mainBatchRow
         }
         applyMainIdentification(run, mainBatchRow ?? undefined)
-        applyResults(rows.map((x) => ({ url: String(x.shareurl || '').trim(), ok: Boolean(x.ok), message: x.message })))
+        const mapped = rows.map((x) => {
+          const zeroVideo = isConfirmedZeroVideoPreview(x)
+          if (zeroVideo) hasZeroVideo = true
+          return {
+            url: String(x.shareurl || '').trim(),
+            ok: Boolean(x.ok) && !zeroVideo,
+            message: zeroVideo ? (x.message || ZERO_VIDEO_SHARE_MSG) : x.message,
+          }
+        })
+        applyResults(mapped)
       }
-      if (run.current()) toast.success('链接验证完成')
+      if (run.current()) {
+        if (hasZeroVideo) toast.error(ZERO_VIDEO_SHARE_MSG)
+        else toast.success('链接验证完成')
+      }
     } catch (e: any) {
       if (run.current()) toast.error(e?.message || '链接验证失败')
     } finally {
@@ -1879,6 +1918,12 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
 
         const row = (batchRes.items || []).find(x => String(x.shareurl || '').trim() === url)
         mainBatchPreview.value = directorySelected ? null : (row || null)
+        if (row && isConfirmedZeroVideoPreview(row)) {
+          mainLinkStatus.value = 'invalid'
+          mainLinkReason.value = row.message || ZERO_VIDEO_SHARE_MSG
+          previewHint.value = row.message || ZERO_VIDEO_SHARE_MSG
+          return
+        }
         const identified = applyMainIdentification(run, row)
         if (directorySelected) {
           previewHint.value = ''
@@ -2452,6 +2497,10 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       toast.error('请填写保存路径')
       return
     }
+    if (hasUrl && mainLinkStatus.value === 'invalid' && isZeroVideoReason(mainLinkReason.value)) {
+      toast.error(ZERO_VIDEO_SHARE_MSG)
+      return
+    }
     if (state.quality_override === 'custom') {
       const ct = String(state.quality_wait_cutoff_time || '').trim()
       if (ct && !/^([01]\d|2[0-3]):([0-5]\d)$/.test(ct)) {
@@ -2494,6 +2543,10 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     }
     if (!state.savepath.trim()) {
       toast.error('请填写保存路径')
+      return
+    }
+    if (Boolean(effectiveMain.value) && mainLinkStatus.value === 'invalid' && isZeroVideoReason(mainLinkReason.value)) {
+      toast.error(ZERO_VIDEO_SHARE_MSG)
       return
     }
     if (state.quality_override === 'custom') {

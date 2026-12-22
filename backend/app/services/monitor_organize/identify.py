@@ -1352,6 +1352,20 @@ def _initial_confidence(parse):
     return 0.6 if parse.media_type and parse.title else 0.2
 
 
+def _apply_path_type(result: IdentifyResult, path_hint: str, parent_dir: str, media_type_hint: str) -> bool:
+    path_type = media_type_from_path(path_hint, parent_dir)
+    conflict = bool(path_type and result.media_type and result.media_type != path_type)
+    if conflict:
+        result.reason = "；".join(filter(None, (result.reason, f"路径先验纠正类型 {result.media_type}→{path_type}")))
+    if path_type:
+        result.media_type = path_type
+        if path_type == "movie" and result.episode is not None and not result.is_variety:
+            result.episode = None
+    if media_type_hint in ("movie", "tv"):
+        result.media_type = media_type_hint
+    return conflict
+
+
 def identify_file(
     db: Session,
     *,
@@ -1434,17 +1448,7 @@ def identify_file(
         return result
 
     result.confidence = _initial_confidence(parse)
-    path_type_conflict = False
-    path_type = media_type_from_path(path_hint, parent_dir)
-    if path_type:
-        if result.media_type and result.media_type != path_type:
-            path_type_conflict = True
-            result.reason = "；".join(filter(None, (result.reason, f"路径先验纠正类型 {result.media_type}→{path_type}")))
-        result.media_type = path_type
-        if path_type == "movie" and result.episode is not None and not result.is_variety:
-            result.episode = None
-    if media_type_hint in ("movie", "tv"):
-        result.media_type = media_type_hint
+    path_type_conflict = _apply_path_type(result, path_hint, parent_dir, media_type_hint)
 
     date_only_variety = bool(parse.is_variety and parse.episode is None and parse.date_period is not None)
     must_confirm = bool(parse.is_pack or parse.is_split or parse.episode_range or path_type_conflict or date_only_variety)

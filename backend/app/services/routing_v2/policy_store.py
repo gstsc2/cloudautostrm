@@ -280,7 +280,13 @@ def bind_physical_accounts(policy, accounts, *, migrate_db=None):
         # choices on reads and the first save without overriding V2 edits.
         missing = {"master_playback_policy", "offload_mode", "always_proxy"} - node.model_fields_set
         physical = node.drive_type == "115"
-        cfg = _load_raw_account_config_dict(acc)
+        from app.core.errors import ApiError
+
+        try:
+            cfg = _load_raw_account_config_dict(acc)
+        except ApiError:
+            node.enabled = False
+            continue
         if missing:
             roles = extract_account_role_fields(cfg)
             if "master_playback_policy" in missing and roles["master_playback_policy_explicit"]:

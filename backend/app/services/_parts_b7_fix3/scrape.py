@@ -45,7 +45,7 @@ def discover(root, existing, indexes, report_progress):
             return stopped(root, "mount_changed", "挂载目录已变化，已保留原索引")
     except OSError as exc:
         return stopped(root, "mount_error", f"STRM 目录读取失败，已保留原索引（{type(exc).__name__}）")
-    if not paths or len(paths) * 2 <= len(existing):
+    if existing and (not paths or len(paths) * 2 <= len(existing)):
         return stopped(root, "output_cliff", "STRM 目录为空或文件数量骤降，已保留原索引")
     if report_progress and scraper._STOP_EVENT.is_set():
         return stopped(root, "cancelled", "索引扫描已安全暂停")

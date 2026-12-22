@@ -256,6 +256,7 @@ AUDIT_ACTIONS: dict[str, tuple[str, str]] = {
     "system_settings.save_rules.update": ("system_settings", "更新保存规则"),
     "monitor_organize.ai_config.update": ("system_settings", "更新 AI 兜底识别配置"),
     "monitor_organize.identify_words.update": ("system_settings", "更新全局自定义识别词"),
+    "monitor_organize.identify_words.import": ("system_settings", "导入全局自定义识别词"),
     "monitor_organize.redundant.settings.update": ("system_settings", "更新整理冗余区目录配置"),
     "monitor_organize.redundant.restore": ("task", "还原整理冗余区文件"),
     "monitor_organize.redundant.purge": ("task", "清理整理冗余区文件"),

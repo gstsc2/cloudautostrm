@@ -164,7 +164,10 @@ def classify(exc):
             r"timeout|timed out|超时|(?:^|http\s*|status[=: ]+)(?:5\d\d|403)\b", msg):
         return "upstream_error"
     if isinstance(exc, (Dl2PathNotFoundError, FileNotFoundError)) or status == 404 or (
-            not status and re.search(r"^(?:http\s*)?404\b|文件不存在|路径不存在|file not found|path not found", msg)):
+            not status and re.search(
+                r"^(?:http\s*)?404\b|文件不存在|路径不存在|file not found|path not found|\bfile\b[^\r\n:,;]{0,40}\bnot found\b",
+                msg,
+            )):
         return "not_found"
     return "upstream_error"
 

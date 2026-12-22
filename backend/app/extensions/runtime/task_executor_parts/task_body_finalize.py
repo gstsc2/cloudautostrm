@@ -223,7 +223,11 @@ class TaskBodyFinalizeMixin:
                 from app.services.drama_share_repair import repair_banned_drama_tasks
 
                 repair_result = self._write_with_session(
-                    lambda db: repair_banned_drama_tasks(db, task_ids={task_id})
+                    lambda db: repair_banned_drama_tasks(
+                        db,
+                        task_ids={task_id},
+                        allow_backup_requeue=False,
+                    )
                 )
                 repaired_items = list((repair_result or {}).get("items") or [])
                 if repaired_items:

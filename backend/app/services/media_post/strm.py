@@ -103,7 +103,7 @@ def _refresh_target_lsdir_cache_if_needed(
 
     aid, name = account.id, account.name
     try:
-        from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
+        from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths, scan_is_complete
         from app.services.dl302_settings import extract_dl302_cache_base_paths, extract_dl302_strm_scan_base_paths
         from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache as Cache
         from sqlalchemy import delete
@@ -124,7 +124,7 @@ def _refresh_target_lsdir_cache_if_needed(
             # R2-43: 交由后续 generate_strm 统一生成 STRM，避免二次生成把新增文件算进 unchanged
             trigger_strm=False,
         )
-        if getattr(stats, "failed_dirs", 0):
+        if not scan_is_complete(stats):
             raise OSError("目标目录缓存未完整刷新")
         for parent in sorted(parents - {"", "/", savepath, *(posixpath.join(savepath, d) for d in rel_dirs)}):
             if not any(parent == root or parent.startswith(root.rstrip("/") + "/") for root in roots):
@@ -138,7 +138,7 @@ def _refresh_target_lsdir_cache_if_needed(
                     (Cache.full_path == parent) | Cache.full_path.startswith(parent + "/", autoescape=True)))
                 db.commit()
                 continue
-            if getattr(src_stats, "failed_dirs", 0) or not getattr(src_stats, "scanned_dirs", 0):
+            if not scan_is_complete(src_stats) or not getattr(src_stats, "scanned_dirs", 0):
                 raise OSError("源目录缓存未刷新")
         scanned_dirs = int(getattr(stats, "scanned_dirs", 0) or 0)
         cached_items = int(getattr(stats, "cached_items", 0) or 0)

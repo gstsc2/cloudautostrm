@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 import threading
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -30,7 +32,10 @@ KIND_CAS_OUTPUT = "cas_output"
 
 _states: dict[int, dict[str, Any]] = {}
 _lock = threading.Lock()
+_tmp_cleanup_lock = threading.Lock()
 _recovered = False
+_STALE_TMP_MAX_AGE_SECONDS = 600.0
+_last_tmp_cleanup_mono = 0.0
 
 
 def _now_text() -> str:
@@ -43,19 +48,58 @@ def _state_path(account_id: int) -> str:
     return os.path.join(directory, f"account_{int(account_id)}.json")
 
 
+def _cleanup_stale_tmp_files(directory: str, max_age_seconds: float = _STALE_TMP_MAX_AGE_SECONDS) -> None:
+    """Best-effort cleanup of stale .account_*.tmp files left behind by a prior SIGKILL."""
+    global _last_tmp_cleanup_mono
+    now_mono = time.monotonic()
+    with _tmp_cleanup_lock:
+        if _last_tmp_cleanup_mono > 0.0 and (now_mono - _last_tmp_cleanup_mono) < max_age_seconds:
+            return
+        _last_tmp_cleanup_mono = now_mono
+    cutoff = time.time() - max_age_seconds
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = entry.name
+                if not (name.startswith(".account_") and name.endswith(".tmp")):
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                        os.unlink(entry.path)
+                except OSError as exc:
+                    logger.debug("lsdir stale temp cleanup skipped path=%s errno=%s", name, exc.errno)
+    except OSError as exc:
+        logger.debug("lsdir stale temp scan skipped errno=%s", exc.errno)
+
+
 def _persist(state: dict[str, Any]) -> None:
     """把状态跃迁落盘（进度 tick 不落盘，避免高频 IO）。"""
     account_id = int(state.get("account_id") or 0)
     if account_id <= 0:
         return
-    path = _state_path(account_id)
-    tmp_path = f"{path}.tmp"
+    tmp_path = None
     try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:  # media-fs-perm: allowed-private-data
+        path = _state_path(account_id)
+        directory = os.path.dirname(path)
+        _cleanup_stale_tmp_files(directory)
+        with tempfile.NamedTemporaryFile(  # media-fs-perm: allowed-private-data
+            mode="w", encoding="utf-8", dir=directory,
+            prefix=f".account_{account_id}.", suffix=".tmp", delete=False,
+        ) as fh:
+            tmp_path = fh.name
             json.dump(state, fh, ensure_ascii=False, indent=2)
         os.replace(tmp_path, path)
+        tmp_path = None
     except OSError as exc:
-        logger.warning("lsdir refresh state persist failed account_id=%s err=%s", account_id, exc)
+        logger.warning("lsdir refresh state persist failed account_id=%s errno=%s", account_id, exc.errno)
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError as exc:
+                logger.debug("lsdir state temp cleanup failed account_id=%s errno=%s", account_id, exc.errno)
 
 
 def _load_persisted(account_id: int) -> dict[str, Any] | None:
@@ -145,31 +189,30 @@ def mark_queued(
             state["pending_count"] = int(state.get("pending_count") or 0) + 1
             state["updated_at"] = _now_text()
             snapshot = dict(state)
-            _persist(snapshot)
-            return True
-        state.update(
-            {
-                "drive_type": str(drive_type or state.get("drive_type") or ""),
-                "status": STATUS_QUEUED,
-                "kind": str(kind or ""),
-                "source": str(source or ""),
-                "savepath": str(savepath or ""),
-                "target_dirs": int(target_dirs or 0),
-                "queued_at": _now_text(),
-                "started_at": None,
-                "updated_at": _now_text(),
-                "finished_at": None,
-                "scanned_dirs": 0,
-                "cached_items": 0,
-                "current_path": "",
-                "pending_dirs": 0,
-                "duration_ms": 0,
-                "waiting": False,
-                "last_error": None,
-                "dedup_key": str(dedup_key or ""),
-            }
-        )
-        snapshot = dict(state)
+        else:
+            state.update(
+                {
+                    "drive_type": str(drive_type or state.get("drive_type") or ""),
+                    "status": STATUS_QUEUED,
+                    "kind": str(kind or ""),
+                    "source": str(source or ""),
+                    "savepath": str(savepath or ""),
+                    "target_dirs": int(target_dirs or 0),
+                    "queued_at": _now_text(),
+                    "started_at": None,
+                    "updated_at": _now_text(),
+                    "finished_at": None,
+                    "scanned_dirs": 0,
+                    "cached_items": 0,
+                    "current_path": "",
+                    "pending_dirs": 0,
+                    "duration_ms": 0,
+                    "waiting": False,
+                    "last_error": None,
+                    "dedup_key": str(dedup_key or ""),
+                }
+            )
+            snapshot = dict(state)
     _persist(snapshot)
     return True
 

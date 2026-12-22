@@ -277,6 +277,7 @@ def _notify(cfg, ctx, cancel, run_id):
     with session_scope() as db:
         db.info["notification_worker"] = True
         sent = send_runtime(db, title, content, channels=cfg["channels"] or None,
+                            event_key=f"workflow:{run_id}:{cfg['event_category'] or 'notify'}",
                             ctx={**ctx, "event_category": cfg["event_category"]}, bypass_dedup=True)
     if not sent:
         return _skip(ctx, "当前没有可用的通知渠道")
@@ -303,7 +304,13 @@ def _scrape(cfg, ctx, cancel, run_id):
             with session_scope() as db:
                 result = scraper.refresh_index(db, report_progress=True)
             if result.get("stopped"):
-                cancel.set()
+                stop_reason = str(result.get("reason") or "")
+                stop_msg = str(result.get("message") or "刷新刮削索引已停止，本次未执行刮削")
+                if stop_reason == "cancelled":
+                    cancel.set()
+                else:
+                    scraper.finish_backfill_paused(stop_msg)
+                    raise RuntimeError(stop_msg)
         if cancel.is_set():
             scraper.finish_backfill_paused()
             return _skip(ctx, "已停止刮削")
@@ -320,7 +327,10 @@ def _scrape(cfg, ctx, cancel, run_id):
     ctx["scraped_items"] = int(res.get("scraped") or 0)
     ctx["issues_count"] += int(res.get("failed") or 0)
     if res.get("stopped"):
-        cancel.set()
+        if str(res.get("reason") or "") in ("", "cancelled"):
+            cancel.set()
+        else:
+            raise RuntimeError(str(res.get("message") or "刮削已停止"))
     if res.get("failed"):
         raise RuntimeError(f"已补全 {ctx['scraped_items']} 项，另有 {res['failed']} 项刮削失败")
     return _success(ctx, f"已增量补全 {ctx['scraped_items']} 项影视资料与海报")

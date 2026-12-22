@@ -333,6 +333,11 @@ _EXPLICIT_CATALOG: dict[str, dict[str, Any]] = {
         "请确认链接包含完整协议头（https://）且属于已支持的网盘域名。",
         retryable=False,
     ),
+    "TASK_SHAREURL_NO_VIDEO": _entry(
+        "该分享链接内未检测到任何视频文件，已拦截避免创建空追剧任务",
+        "请检查分享链接是否为有效影视资源（勿提交空文件夹、纯压缩包或仅含预告片/说明文件的链接）。",
+        retryable=False,
+    ),
     "TASK_SHAREURL_ROLLBACK_UNAVAILABLE": _entry(
         "没有可回滚的历史主链接",
         "该任务尚未发生自动换链，或当前没有其他可用的历史备用链接。",

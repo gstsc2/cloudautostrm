@@ -5,6 +5,18 @@
 
 ---
 
+## [v3.5.3] - 2026-12-22（CI 24 批 SQLite 全绿收口 · 追剧 0 视频前置拦截与 7 天精确日历 · 光鸭目录存在性严格核验与 ABA 防误报 · 监控整理去黑话改造）
+
+> **数据库迁移**：**0 DDL**，延续单一 Alembic Head **`20261225_edge_node_independent_proxy_quota`**（`APP_VERSION = v3.5.3`，OpenAPI `v3.5.3` / `628` 路径〔`727` 接口〕+ `openapi.gen.ts` 零漂移；PWA `sw.js` `cloudautostrm-shell-v3.5.3-r1`）。
+
+- **CI 24 批 SQLite 回归全绿与发版流水线加固**：修复全量测试套件与 `v3.5.0` 安全/授权门禁对齐问题，完善 `ci.yml` Go 环境安装与全量 `-race` 回归，并在 `docker-publish.yml` 强制串联同 Commit SHA 完整 CI 门禁，杜绝漏跑门禁直接发包。
+- **追剧分享链 0 视频前置拦截与精确 7 天官方追剧日历**：在分享预检与转存派发前置拦截仅含广告/文档/压缩包的 0 视频僵尸分享链，避免无效建任务与空目录；重构 `DramaCalendar.vue` 并抽离 `dramaCalendarSchedule.ts`，精确按未来 7 天展示排期并清晰区分「官方排期」与「推测更新」。
+- **光鸭云盘 `lookup_savepath_fid` 严格核验与监控整理稳定性修复**：为 `GuangyaAdapter` 补齐 `lookup_savepath_fid`，严格区分「确认目录不存在」（返回 `None`）与接口异常/截断/协议漂移（直接抛错阻断误判）；修复 115 增量事件与 `incremental_ops` 循环导入风险、监控整理每 10 分钟 ABA 误报刷新与 `.tmp` 并发原子写问题，并对 `runner.py` 节流进度提交遇 SQLite 短暂锁冲突安全回滚跳过待下次重试。
+- **前端可视化去黑话改造与诊断零泄密回归**：升级 `OrganizeTasksSection.vue` 可视化文案与状态展示，移除晦涩技术缩写并补齐大白话说明；更新排障摘要版本标识与 `golden_paths.spec.ts` 真实搜索、诊断快照零泄密断言。
+- **10+ 项线上稳定性顺手收口**：调整 `drive_resolver.py` 在迅雷/百度风控停止路径重试前先驱逐失效认证缓存适配器；保存出站代理配置时仅重置非限流类熔断并保留 HTTP `429` 频率限制冷却；修正豆瓣订阅 TMDB ID 识别、PT 硬链字幕回滚、跨盘切换防撤销竞态及 `guangya.py` 分页空页终止判断。
+
+---
+
 ## [v3.5.2] - 2026-12-22（边缘节点独立中转配额与纯边缘零回源 · 家庭 NAS 局域网带宽豁免与反代探测升级 · 假红快照与重复解析去重 · 4 项社区修复 · StrmEdge 双端口部署指南）
 
 > **数据库迁移**：新增无损可逆单一 Alembic Head **`20261225_edge_node_independent_proxy_quota`**（`edge_gateway_nodes` 新增 `max_proxy_mbps`、`max_proxy_streams`、`proxy_policy_revision` 列并自动将存量多节点共享额度平滑回填为各节点独立配额，降级同事务无损归还；`APP_VERSION = v3.5.2`，OpenAPI `v3.5.2` / `628` 路径〔`727` 接口〕+ `openapi.gen.ts` 零漂移；PWA `sw.js` `cloudautostrm-shell-v3.5.2-r1`；配套外部边缘网关 `StrmEdge v1.3.0` 零升级直接兼容）。

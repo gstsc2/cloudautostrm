@@ -22,8 +22,17 @@ import { fetchTMDBDetail } from '@/api/media'
 import { runTask } from '@/api/tasks'
 import { useToast } from '@/composables/useToast'
 import { parseServerDate } from '@/lib/datetime'
+import {
+  buildDramaSchedules,
+  buildEntriesForDates,
+  dateOnly,
+  formatYYYYMMDD,
+  isoWeekdayFromDate,
+  parseDateOnly,
+  type CalendarEntry,
+  type WeekdayKey,
+} from './dramaCalendarSchedule'
 import type { TMDBDetail } from '@/types/media'
-import type { TaskItem } from '@/types/tasks'
 import type { HomeWidgetSize } from '@/composables/useHomeLayout'
 
 const props = withDefaults(
@@ -35,22 +44,7 @@ const props = withDefaults(
   },
 )
 
-// ── Types ──
-type WeekdayKey = 1 | 2 | 3 | 4 | 5 | 6 | 7
-
-type CalendarEntry = {
-  taskId: number
-  tmdbId: number | null
-  task: TaskItem
-  title: string
-  posterUrl: string
-  episodeInfo: string
-  progressPercent: number | null
-}
-
 // ── Constants ──
-const TMDB_IMAGE_BASE = 'https://image.tmdb.org/t/p/w200'
-
 const weekdayLabels: Array<{ key: WeekdayKey; label: string; short: string }> = [
   { key: 1, label: '周一', short: '一' },
   { key: 2, label: '周二', short: '二' },
@@ -144,118 +138,20 @@ const tmdbLoading = ref(false)
 const { data: tasks, isLoading: tasksLoading } = useTasksQuery()
 
 // ── Utility functions ──
-function parseDateOnly(yyyyMMdd: string): Date | null {
-  const s = String(yyyyMMdd || '').trim()
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null
-  const [y, m, d] = s.split('-').map((x) => Number(x))
-  const dt = new Date(y, (m || 1) - 1, d || 1)
-  return Number.isNaN(dt.getTime()) ? null : dt
-}
-
-function dateOnly(d: Date): Date {
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate())
-}
-
-function formatYYYYMMDD(d: Date): string {
-  const y = String(d.getFullYear())
-  const m = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
-  return `${y}-${m}-${day}`
-}
-
 function formatMMDD(d: Date): string {
   return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-}
-
-function isoWeekdayFromDate(d: Date): WeekdayKey {
-  const js = d.getDay()
-  return (((js + 6) % 7) + 1) as WeekdayKey
-}
-
-function normalizeWeekdays(value: any): WeekdayKey[] {
-  const arr = Array.isArray(value) ? value : []
-  const days = arr.map((x: any) => Number(x)).filter((x: number) => x >= 1 && x <= 7) as WeekdayKey[]
-  return Array.from(new Set(days)).sort((a, b) => a - b) as WeekdayKey[]
 }
 
 function isToday(date: Date): boolean {
   return date.getTime() === todayStart.value
 }
 
-// ── TMDB helpers ──
-function tvTotalEpisodesFromDetail(data: any): number | null {
-  const n = data?.number_of_episodes
-  if (typeof n === 'number' && n > 0) return n
-  const seasons = Array.isArray(data?.seasons) ? data.seasons : []
-  const sum = seasons
-    .filter((s: any) => s && Number(s.season_number) > 0)
-    .reduce((acc: number, s: any) => acc + (Number(s.episode_count) || 0), 0)
-  return sum > 0 ? sum : null
-}
-
-function tvAiredEpisodesFromDetail(data: any, total: number | null): number | null {
-  const status = String(data?.status || '').toLowerCase()
-  if (status === 'ended' && total && total > 0) return total
-  const last = data?.last_episode_to_air
-  if (!last) return null
-  const seasonNumber = Number(last.season_number) || 0
-  const episodeNumber = Number(last.episode_number) || 0
-  if (seasonNumber <= 0 || episodeNumber <= 0) return null
-  const seasons = Array.isArray(data?.seasons) ? data.seasons : []
-  const prev = seasons
-    .filter((s: any) => s && Number(s.season_number) > 0 && Number(s.season_number) < seasonNumber)
-    .reduce((acc: number, s: any) => acc + (Number(s.episode_count) || 0), 0)
-  const aired = prev + episodeNumber
-  return aired > 0 ? aired : null
-}
-
-function displayTitle(task: TaskItem, detail: TMDBDetail | undefined): string {
-  const data = detail?.data || {}
-  const name = String(data?.name || data?.title || '').trim()
-  return name || String(task.taskname || '').trim() || `任务 #${task.id}`
-}
-
-function posterUrlFromDetail(detail: TMDBDetail | undefined): string {
-  const p = String(detail?.data?.poster_path || '').trim()
-  return p ? `${TMDB_IMAGE_BASE}${p}` : ''
-}
-
-function nextAirDateFromDetail(detail: TMDBDetail | undefined): string | null {
-  const d = detail?.data?.next_episode_to_air?.air_date
-  return String(d || '').trim() || null
-}
-
-function episodeInfoFromDetail(task: TaskItem, detail: TMDBDetail | undefined): string {
-  const data = detail?.data
-  if (!data) {
-    const progress = task.drama_update_progress
-    if (progress?.behind_episodes) return `落后 ${progress.behind_episodes} 集`
-    return ''
+function entryTooltip(entry: CalendarEntry): string {
+  if (!entry.episodeInfo) {
+    return `${entry.title}（点击查看详情与立即追更）`
   }
-  const next = data.next_episode_to_air
-  const last = data.last_episode_to_air
-  if (next?.episode_number) {
-    const sn = Number(next.season_number) || 0
-    const en = Number(next.episode_number) || 0
-    return sn > 0 ? `S${String(sn).padStart(2, '0')}E${String(en).padStart(2, '0')}` : `第${en}集`
-  }
-  if (last?.episode_number) {
-    const sn = Number(last.season_number) || 0
-    const en = Number(last.episode_number) || 0
-    return sn > 0 ? `S${String(sn).padStart(2, '0')}E${String(en).padStart(2, '0')}` : `第${en}集`
-  }
-  const total = tvTotalEpisodesFromDetail(data)
-  const aired = tvAiredEpisodesFromDetail(data, total)
-  if (aired != null && total != null) return `${aired}/${total}`
-  if (aired != null) return `已播 ${aired} 集`
-  return ''
-}
-
-function progressPercentFromDetail(data: any): number | null {
-  const total = tvTotalEpisodesFromDetail(data)
-  const aired = tvAiredEpisodesFromDetail(data, total)
-  if (aired == null || total == null || total <= 0) return null
-  return Math.max(0, Math.min(100, Math.floor((aired / total) * 100)))
+  const epDetail = entry.episodeTitle ? ` ${entry.episodeTitle}` : ''
+  return `${entry.title} · ${entry.episodeInfo}${epDetail}（${entry.airSourceLabel}，点击查看详情与立即追更）`
 }
 
 // ── Week logic ──
@@ -324,97 +220,26 @@ watch(
   { immediate: true },
 )
 
-// ── Schedule computation ──
-type ScheduleItem = {
-  task: TaskItem
-  tmdbId: number | null
-  title: string
-  posterUrl: string
-  episodeInfo: string
-  progressPercent: number | null
-  weekdays: WeekdayKey[]
-  nextAirDate: string | null
-}
-
-const schedules = computed<ScheduleItem[]>(() => {
-  const list: ScheduleItem[] = []
-  for (const task of enabledDramaTasks.value) {
-    const tmdbId = Number(task.tmdb_id) || 0
-    const mt = String(task.tmdb_media_type || '').toLowerCase()
-    const detail = mt === 'tv' && tmdbId > 0 ? detailsById[tmdbId] : undefined
-
-    const tmdbWeekdays = normalizeWeekdays(detail?.update_weekdays || detail?.episode_weekdays)
-    const runWeekdays = normalizeWeekdays((task.extra as any)?.runweek)
-
-    let airDateWeekdays: WeekdayKey[] = []
-    const airDate = nextAirDateFromDetail(detail)
-    if (airDate) {
-      const d = parseDateOnly(airDate)
-      if (d) airDateWeekdays = [isoWeekdayFromDate(d)]
-    }
-
-    const days = tmdbWeekdays.length ? tmdbWeekdays : airDateWeekdays.length ? airDateWeekdays : runWeekdays
-    if (!days.length) continue
-
-    list.push({
-      task,
-      tmdbId: mt === 'tv' && tmdbId > 0 ? tmdbId : null,
-      title: displayTitle(task, detail),
-      posterUrl: posterUrlFromDetail(detail),
-      episodeInfo: episodeInfoFromDetail(task, detail),
-      progressPercent: detail?.data ? progressPercentFromDetail(detail.data) : null,
-      weekdays: days,
-      nextAirDate: airDate,
-    })
-  }
-  return list
-})
+// ── Schedule computation (exact official episode dates first, fallback to cadence) ──
+const schedules = computed(() => buildDramaSchedules(enabledDramaTasks.value, detailsById))
 
 // ── Week entries (grouped by date) ──
-const weekEntriesByDate = computed(() => {
-  const by = new Map<string, CalendarEntry[]>()
-  const start = dateOnly(weekDates.value[0])
-  const end = dateOnly(weekDates.value[6])
-
-  for (const s of schedules.value) {
-    for (const d of weekDates.value) {
-      const dd = dateOnly(d)
-      if (dd.getTime() < start.getTime() || dd.getTime() > end.getTime()) continue
-      const wd = isoWeekdayFromDate(d)
-      if (!s.weekdays.includes(wd)) continue
-
-      const key = formatYYYYMMDD(d)
-      if (!by.has(key)) by.set(key, [])
-      const list = by.get(key)!
-      if (list.some((e) => e.taskId === s.task.id)) continue
-      list.push({
-        taskId: s.task.id,
-        tmdbId: s.tmdbId,
-        task: s.task,
-        title: s.title,
-        posterUrl: s.posterUrl,
-        episodeInfo: s.episodeInfo,
-        progressPercent: s.progressPercent,
-      })
-    }
-  }
-
-  return by
-})
+const weekEntriesByDate = computed(() => buildEntriesForDates(schedules.value, weekDates.value))
 
 const todayCount = computed(() => {
-  const weekday = isoWeekdayFromDate(new Date(todayStart.value))
-  const ids = new Set<number>()
-  for (const { task, weekdays } of schedules.value) {
-    if (weekdays.includes(weekday)) ids.add(task.id)
-  }
-  return ids.size
+  const today = new Date(todayStart.value)
+  const key = formatYYYYMMDD(today)
+  const by = buildEntriesForDates(schedules.value, [today])
+  return (by.get(key) || []).length
 })
 
 const weekTotalCount = computed(() => {
   let total = 0
   for (const d of weekDates.value) {
-    total += (weekEntriesByDate.value.get(formatYYYYMMDD(d)) || []).length
+    const list = weekEntriesByDate.value.get(formatYYYYMMDD(d)) || []
+    for (const entry of list) {
+      total += entry.episodeCountOnDay || 1
+    }
   }
   return total
 })
@@ -481,34 +306,17 @@ const monthGridDates = computed(() => {
 
 const monthEntriesByDate = computed(() => {
   const cur = monthCursor.value
-  const by = new Map<string, CalendarEntry[]>()
   const mStart = startOfMonth(cur)
   const mEnd = endOfMonth(cur)
-
-  for (const s of schedules.value) {
-    for (const d of monthGridDates.value) {
-      if (d.getFullYear() !== cur.getFullYear() || d.getMonth() !== cur.getMonth()) continue
-      const wd = isoWeekdayFromDate(d)
-      if (!s.weekdays.includes(wd)) continue
-      if (d.getTime() < mStart.getTime() || d.getTime() > mEnd.getTime()) continue
-
-      const key = formatYYYYMMDD(d)
-      if (!by.has(key)) by.set(key, [])
-      const list = by.get(key)!
-      if (list.some((e) => e.taskId === s.task.id)) continue
-      list.push({
-        taskId: s.task.id,
-        tmdbId: s.tmdbId,
-        task: s.task,
-        title: s.title,
-        posterUrl: s.posterUrl,
-        episodeInfo: s.episodeInfo,
-        progressPercent: s.progressPercent,
-      })
-    }
-  }
-
-  return by
+  return buildEntriesForDates(
+    schedules.value,
+    monthGridDates.value,
+    (d) =>
+      d.getFullYear() === cur.getFullYear() &&
+      d.getMonth() === cur.getMonth() &&
+      d.getTime() >= mStart.getTime() &&
+      d.getTime() <= mEnd.getTime(),
+  )
 })
 
 const monthCells = computed(() => {
@@ -591,7 +399,7 @@ const totalShows = computed(() => schedules.value.length)
         </span>
       </div>
       <p class="w-full text-xs text-[hsl(var(--muted-foreground))]">
-        按 TMDB 首播与更新日自动排布当前已启用的追剧任务，点击具体剧目可快速查看进度或触发一次转存。
+        优先展示官方精确排期（精确到播出日期与集号），暂无官方排期时按更新规律标注“推测更新”，点击具体剧目可快速查看进度或触发一次转存。
       </p>
 
       <div class="flex items-center gap-2">
@@ -742,7 +550,7 @@ const totalShows = computed(() => schedules.value.length)
             :key="entry.taskId"
             type="button"
             class="flex w-full items-center gap-1.5 rounded-[10px] border border-[var(--apple-hairline)] bg-[hsl(var(--card))] px-1.5 py-1 text-left transition-all hover:border-[var(--apple-gold-ring)] hover:shadow-xs cursor-pointer"
-            :title="`${entry.title}${entry.episodeInfo ? ' · ' + entry.episodeInfo : ''}（点击查看详情与立即追更）`"
+            :title="entryTooltip(entry)"
             @click.stop="openEntry(entry)"
           >
             <!-- Mini Poster 20x27 -->
@@ -772,16 +580,26 @@ const totalShows = computed(() => schedules.value.length)
               </div>
             </div>
 
-            <!-- Title & Episode -->
+            <!-- Title & Episode & Airing Source -->
             <div class="min-w-0 flex-1 leading-tight">
               <div class="text-[11px] font-medium truncate text-[hsl(var(--foreground))]">
                 {{ entry.title }}
               </div>
-              <div
-                v-if="entry.episodeInfo"
-                class="text-[9.5px] truncate tabular-nums text-[hsl(var(--muted-foreground))] mt-[1px]"
-              >
-                {{ entry.episodeInfo }}
+              <div class="flex items-center gap-1 mt-[1px] min-w-0">
+                <span
+                  v-if="entry.episodeInfo"
+                  class="text-[9.5px] truncate tabular-nums text-[hsl(var(--muted-foreground))]"
+                >
+                  {{ entry.episodeInfo }}
+                </span>
+                <span
+                  class="shrink-0 rounded-[4px] px-1 py-[0.5px] text-[8.5px] font-medium leading-none"
+                  :class="entry.airSource === 'official'
+                    ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-[var(--apple-recessed)] text-[hsl(var(--muted-foreground))]'"
+                >
+                  {{ entry.airSourceLabel }}
+                </span>
               </div>
             </div>
           </button>
@@ -984,11 +802,32 @@ const totalShows = computed(() => schedules.value.length)
                   {{ activeEntry.episodeInfo }}
                 </span>
                 <span
+                  class="rounded-full px-2 py-0.5 text-[11px] font-medium"
+                  :class="activeEntry.airSource === 'official'
+                    ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-[var(--apple-recessed)] text-[hsl(var(--muted-foreground))]'"
+                >
+                  {{ activeEntry.airSourceLabel }}
+                </span>
+                <span
                   v-if="activeEntry.task.drama_update_progress?.behind_episodes"
                   class="rounded-full bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
                 >
                   待补 {{ activeEntry.task.drama_update_progress.behind_episodes }} 集
                 </span>
+              </div>
+
+              <div
+                v-if="activeEntry.episodes.length"
+                class="mt-2 space-y-0.5 text-[11px] text-[hsl(var(--muted-foreground))]"
+              >
+                <div
+                  v-for="ep in activeEntry.episodes"
+                  :key="`${ep.dateKey}-${ep.seasonNumber}-${ep.episodeNumber}`"
+                  class="truncate tabular-nums"
+                >
+                  {{ ep.label }}
+                </div>
               </div>
 
               <div v-if="activeEntry.progressPercent != null" class="mt-2.5">

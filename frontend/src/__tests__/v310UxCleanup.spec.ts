@@ -162,7 +162,7 @@ describe('UX31-INV-3: troubleshootingSnapshot whitelist skeleton & zero secret l
       maxRecent: 5,
     })
 
-    expect(text).toContain('[cloudautostrm 排障摘要 v3.5.2]')
+    expect(text).toContain('[cloudautostrm 排障摘要 v3.5.3]')
     expect(text).toContain('错误码: DB_BUSY')
     expect(text).toContain('请求 ID (rid): rid_safe_01')
     expect(text).toContain('/api/inbound/emby/<REDACTED>?token')

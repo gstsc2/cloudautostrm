@@ -156,7 +156,7 @@ class TaskBodyRunnerMixin:
             log.section("转存任务")
             from app.services.drama_start_anchor import binding_version
             task_data["_transfer_binding"] = (task.task_uid, task.shareurl, binding_version(task),
-                                              active_acc_name, task_data["savepath"])
+                                              getattr(task, "account_name", None), task_data["savepath"])
             from app.services.drama_writer_scope import transfer_sequence
             with transfer_sequence(task.id, active_adapter) as guarded:
                 res_tree = self._execute_drama_all_links(

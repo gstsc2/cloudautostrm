@@ -112,6 +112,7 @@ def capture_removed_strm_paths(db):
 
 
 def apply_links(db, account, items, links):
+    import posixpath
     from app.services import dl302_strm as strm
 
     removed, errors = [], []
@@ -134,7 +135,9 @@ def apply_links(db, account, items, links):
                 if not target or media_identity(target) != proof["identity"]:
                     raise ValueError("播放文件已变化")
                 target.unlink()
-                db.delete(db.get(Entry, proof["id"]))
+                entry_row = db.get(Entry, proof["id"])
+                if entry_row is not None:
+                    db.delete(entry_row)
                 removed.append(rel)
                 if strm.is_full_strm_rebuild_active(root.as_posix()):
                     strm.record_strm_deleted_during_full_rebuild(rel, root_key=root.as_posix())
@@ -142,7 +145,8 @@ def apply_links(db, account, items, links):
             errors.append(f"未清理播放链接 {rel}：{exc}")
     if "removed_strm_rel_paths" in db.info:
         db.info["removed_strm_rel_paths"].extend(removed)
-    return dict(applied=True, removed=len(removed), removed_dirs=sorted({str(Path(p).parent) for p in removed}),
+    return dict(ok=not errors, applied=True, removed=len(removed), removed_sidecars=0,
+                removed_dirs=sorted({posixpath.dirname(p) for p in removed if posixpath.dirname(p)}),
                 removed_strm_rel_paths=removed, errors=errors, needs_full_rebuild=False)
 
 

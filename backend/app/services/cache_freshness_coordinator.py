@@ -321,7 +321,9 @@ def register_dirty_drain_handler(handler: Callable[[int, list[str], str], Any] |
 
 def reset_coordinator_state() -> None:
     """仅供单元测试重置协调器进程内状态。"""
+    global _DIRTY_DRAIN_HANDLER
     with _LOCK:
+        _DIRTY_DRAIN_HANDLER = None
         for timer in _DEBOUNCE_TIMERS.values():
             try:
                 timer.cancel()

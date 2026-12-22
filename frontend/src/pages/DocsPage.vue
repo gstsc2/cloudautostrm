@@ -727,7 +727,7 @@ const cronExamples = [
         <div>
           <h1 class="text-xl font-bold text-[hsl(var(--foreground))]">用户手册与新手向导</h1>
           <p class="text-xs text-[hsl(var(--muted-foreground))]">
-            先按场景 5 分钟开播，遇到问题看 1 秒自救卡；下方进阶百科按需查阅（同步至 v3.5.2），点击标题旁 🔗 可复制直达链接
+            先按场景 5 分钟开播，遇到问题看 1 秒自救卡；下方进阶百科按需查阅（同步至 v3.5.3），点击标题旁 🔗 可复制直达链接
           </p>
         </div>
       </div>

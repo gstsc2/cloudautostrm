@@ -41,6 +41,9 @@ def _canon_account_key(raw: Any) -> str:
     cleaned = str(raw or "").strip()
     if not cleaned:
         return "default"
+    # Saved overrides and the concurrency lane already carry the cloud prefix.
+    if cleaned.casefold().startswith("cloud:"):
+        return cleaned.casefold()[:128]
     return normalize_account_key(cleaned).casefold()[:128] or "default"
 
 
@@ -249,6 +252,7 @@ def resolution_slot(aid, prewarm):
     except (RuntimeError, TimeoutError) as exc:
         if entered:
             raise
-        reason = "scheduler_paused" if isinstance(exc, SchedulerPaused) else (
+        paused = isinstance(exc, SchedulerPaused) or (isinstance(exc, BudgetBusy) and str(exc) == "scheduler_paused")
+        reason = "scheduler_paused" if paused else (
             "slot_timeout" if isinstance(exc, TimeoutError) else "account_paused")
         raise Dl2AdmissionDeniedError(reason) from exc

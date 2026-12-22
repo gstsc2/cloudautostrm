@@ -1003,6 +1003,10 @@ def verify_manual_drama_share_switch(
         db, SharePreviewBatchIn(shareurls=[url], account_name=str(getattr(task, "account_name", "") or "").strip() or None),
     )
     preview = next((row for row in (out.items or []) if str(getattr(row, "shareurl", "") or "").strip() == url), None)
+    from app.services.share_preview_outcome import ZERO_VIDEO_MESSAGE, is_confirmed_zero_video_preview
+
+    if preview is not None and is_confirmed_zero_video_preview(preview):
+        raise bad_request("TASK_SHAREURL_NO_VIDEO", ZERO_VIDEO_MESSAGE)
 
     cand_season: int | None = None
     cand_episode: int | None = None

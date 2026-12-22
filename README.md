@@ -6,7 +6,7 @@
 
 **Open-Core 一体化云盘影视自动化中心：10 大网盘无主链追剧 · PB 级嵌入式 Go STRM 引擎 · 自适应监控整理 · NFO 刮削 · 302 秒播 / 64 路流式 / WebDAV / CAS 多盘灾备 · AI 运维助手**
 
-[![Version](https://img.shields.io/badge/Version-v3.5.2-15803d?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v3.5.3-15803d?style=flat-square)](./CHANGELOG.md)
 [![License](https://img.shields.io/badge/License-AGPL--3.0%20(Shell)%20%2B%20Compiled%20Core-blue?style=flat-square)](./LICENSE)
 [![Multi-Arch](https://img.shields.io/badge/Docker-linux%2Famd64%20%7C%20linux%2Farm64-0f766e?style=flat-square)](https://github.com/hufangchao123/cloudautostrm/pkgs/container/cloudautostrm)
 [![Official Wiki](https://img.shields.io/badge/Official%20Wiki-hfchfc.top-111315?style=flat-square&logo=googlechrome&logoColor=white)](https://www.hfchfc.top/)
@@ -346,7 +346,7 @@ cloudautostrm/
 ├── README.md                 # 项目总览、架构说明、10 盘矩阵与快速上手
 ├── ORIGIN.md                 # 早期历史起点与开源归属说明
 ├── LICENSE                   # GNU Affero General Public License v3.0 (AGPL-3.0)
-├── CHANGELOG.md              # v2.0.0 ~ v3.5.2 全版本详细变更日志
+├── CHANGELOG.md              # v2.0.0 ~ v3.5.3 全版本详细变更日志
 ├── Dockerfile                # 纯开源控制面构建文件（官方完整镜像由 CI 发布至 GHCR）
 ├── backend/                  # FastAPI 控制面后端源码、Alembic 迁移、门禁脚本与 pytest
 ├── frontend/                 # Vue 3 + Tailwind CSS + Radix-Vue 管理控制台源码

@@ -33,6 +33,74 @@ def _normalize_shareurls(value: list[str] | None) -> list[str]:
     return list(dict.fromkeys(x for x in urls if x))
 
 
+def _share_identity_or_url(url: str) -> Any:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    from app.services.resource_share_identity import normalize_share_identity
+
+    return normalize_share_identity(raw) or raw
+
+
+def _guard_drama_shareurls_not_zero_video(
+    urls: list[str],
+    *,
+    account_name: str | None = None,
+) -> None:
+    """Pre-ingest guard: reject drama share links already confirmed by complete preview scan to have 0 video files.
+
+    Strictly zero-I/O cache check: unprobed/offline links and transient/incomplete preview failures are never blocked.
+    """
+    from app.services.share_preview_batch import is_shareurl_confirmed_zero_video_in_cache
+    from app.services.share_preview_outcome import ZERO_VIDEO_MESSAGE
+
+    for raw_url in urls:
+        url = str(raw_url or "").strip()
+        if not url:
+            continue
+        if is_shareurl_confirmed_zero_video_in_cache(url, account_name=account_name):
+            raise bad_request("TASK_SHAREURL_NO_VIDEO", ZERO_VIDEO_MESSAGE)
+
+
+def _guard_updated_drama_shareurls(
+    *,
+    prev_task_type: str = "drama",
+    eff_task_type: str,
+    payload: dict[str, Any],
+    shareurls: list[str] | None,
+    eff_account_name: Any,
+    account_changed: bool,
+    prev_existing_urls: list[str],
+    prev_existing_identities: set[Any],
+    prev_shareurl_identity: Any,
+) -> None:
+    if eff_task_type != "drama":
+        return
+    promoted_to_drama = prev_task_type != "drama"
+    if shareurls:
+        if account_changed or promoted_to_drama:
+            urls_to_guard = shareurls
+        else:
+            urls_to_guard = [
+                u for idx, u in enumerate(shareurls)
+                if _share_identity_or_url(u) not in prev_existing_identities
+                or (idx == 0 and _share_identity_or_url(u) != prev_shareurl_identity)
+            ]
+        if urls_to_guard:
+            _guard_drama_shareurls_not_zero_video(urls_to_guard, account_name=eff_account_name)
+    elif "shareurl" in payload:
+        active_in = sanitize_shareurl(payload.get("shareurl"))
+        if active_in:
+            if account_changed or promoted_to_drama:
+                _guard_drama_shareurls_not_zero_video([active_in, *prev_existing_urls], account_name=eff_account_name)
+            elif _share_identity_or_url(active_in) != prev_shareurl_identity:
+                _guard_drama_shareurls_not_zero_video([active_in], account_name=eff_account_name)
+        elif promoted_to_drama and prev_existing_urls:
+            _guard_drama_shareurls_not_zero_video(prev_existing_urls, account_name=eff_account_name)
+    elif (account_changed or promoted_to_drama) and prev_existing_urls:
+        _guard_drama_shareurls_not_zero_video(prev_existing_urls, account_name=eff_account_name)
+
+
 def _normalize_uids(value: list[str] | None) -> list[str]:
     if not value:
         return []
@@ -526,6 +594,11 @@ def create_task(db: Session, **payload) -> Task:
             if drive_type == "magnet":
                 raise bad_request('TASK_SHAREURL_INVALID', '磁力链接仅支持离线下载任务（task_type=offline）')
             _check_share_account(db, payload.get("account_name"), shareurl_clean)
+            if task_type == "drama" and not force:
+                _guard_drama_shareurls_not_zero_video(
+                    shareurls or [shareurl_clean],
+                    account_name=payload.get("account_name"),
+                )
     else:
         # 无链接的追剧任务创建后异步查找资源。
         # T10: 模板实例化生成的未启用草稿（force=True 且 enabled=False）允许先空链接占位，后续补填
@@ -640,7 +713,10 @@ def clear_transfer_history(task: Task) -> None:
         task.addition_json = json.dumps(addition, ensure_ascii=False)
 
 
-def _check_updated_share_account(db, task, payload, shareurls):
+def _check_updated_share_account(db, task, payload, shareurls, *, old_type: str = "", old_shareurl: str = ""):
+    if (old_type == "offline" and payload.get("shareurl") is None and shareurls is None
+            and old_shareurl and not old_shareurl.lower().startswith(("http://", "https://"))):
+        raise bad_request("TASK_SHAREURL_INVALID", "离线任务切换为追剧或普通转存时，请先替换为有效的网盘分享链接")
     if "account_name" not in payload and payload.get("shareurl") is None and shareurls is None:
         return
     effective_url = sanitize_shareurl(payload["shareurl"]) if payload.get("shareurl") is not None else task.shareurl
@@ -661,8 +737,16 @@ def update_task(db: Session, task_id: int, **payload) -> Task:
     sync_task_uids = payload.get("sync_task_uids") if sync_task_uids_present else None
     shareurls = _normalize_shareurls(payload.get("shareurls")) if payload.get("shareurls") is not None else None
     old_shareurl = str(getattr(task, "shareurl", "") or "").strip()
+    prev_account_name = str(old_account or "").strip()
+    prev_existing_urls = [x["url"] for x in load_share_links(task)]
+    prev_existing_identities = {_share_identity_or_url(u) for u in prev_existing_urls if u}
+    prev_shareurl_identity = _share_identity_or_url(old_shareurl)
     old_savepath = str(getattr(task, "savepath", "") or "").strip().rstrip("/")
     eff_task_type = str(payload.get("task_type") or getattr(task, "task_type", "") or "drama").strip().lower() or "drama"
+    eff_account_name = payload.get("account_name") if "account_name" in payload else old_account
+    if isinstance(eff_account_name, str) and not eff_account_name.strip():
+        eff_account_name = None
+    account_changed = str(eff_account_name or "").strip() != prev_account_name
     _validate_task_accounts_ingest_allowed(
         db,
         task_type=eff_task_type,
@@ -670,7 +754,19 @@ def update_task(db: Session, task_id: int, **payload) -> Task:
         preferred_accounts=(payload.get("extra") or {}).get("preferred_accounts") if isinstance(payload.get("extra"), dict) else None,
     )
     if eff_task_type != "offline":
-        _check_updated_share_account(db, task, payload, shareurls)
+        _check_updated_share_account(db, task, payload, shareurls,
+                                     old_type=str(old_type or "").strip().lower(), old_shareurl=old_shareurl)
+    _guard_updated_drama_shareurls(
+        prev_task_type=str(old_type or "").strip().lower(),
+        eff_task_type=eff_task_type,
+        payload=payload,
+        shareurls=shareurls,
+        eff_account_name=eff_account_name,
+        account_changed=account_changed,
+        prev_existing_urls=prev_existing_urls,
+        prev_existing_identities=prev_existing_identities,
+        prev_shareurl_identity=prev_shareurl_identity,
+    )
     task.shareurl_ban = None
     clearable_fields = {'pattern', 'replace', 'enddate', 'sort_index', 'startfid', 'account_name', 'update_subdir', 'tmdb_id', 'tmdb_media_type'}
     for key in (
@@ -758,8 +854,10 @@ def update_task(db: Session, task_id: int, **payload) -> Task:
         active = str(getattr(task, "shareurl", "") or "").strip()
         if active:
             # F-066: 放开跨网盘备用链接，更新主链接时不再静默丢弃其他网盘的备用链接
-            existing = [x["url"] for x in load_share_links(task)]
-            kept = [u for u in existing if u != active]
+            kept = [
+                u for u in prev_existing_urls
+                if u != active and str(u).strip().lower().startswith(("http://", "https://"))
+            ]
             set_share_links_from_urls(db, task, [active] + kept)
 
     if (shareurls is not None or payload.get("shareurl") is not None) and task.shareurl:

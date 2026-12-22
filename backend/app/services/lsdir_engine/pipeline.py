@@ -23,8 +23,8 @@ from app.extensions.runtime.drive_op import (
 )
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.services.account_write_coordinator import (
-    find_overlapping_active_writes,
     get_write_epoch,
+    is_write_snapshot_stale,
 )
 from app.services.drive_account_lsdir_cache import (
     _delete_drive_account_lsdir_cache_descendants_by_path,
@@ -65,13 +65,6 @@ class DirFetchOutcome:
     @property
     def scan_incomplete(self):
         return bool(self.error or self.paused or self.aba_stale or self.risk_dir_names or self.raw_items is None)
-
-
-def _snapshot_is_stale(acc_write_key: str, parent_path: str, epoch_before: int) -> bool:
-    return bool(acc_write_key) and (
-        get_write_epoch(acc_write_key, parent_path) != epoch_before
-        or bool(find_overlapping_active_writes(acc_write_key, parent_path))
-    )
 
 
 class DirBatchBuffer:
@@ -150,8 +143,7 @@ def persist_dir_batch_in_single_tx(
                     raise ProtocolDriftError("ls_dir scan_incomplete", drive_type=drive_type, reason="scan_incomplete")
                 normalized_items = normalize_lsdir_items(entry.parent_path, entry.raw_items)
                 # 攒批和大目录归一化期间都可能发生写入。旧快照不能参与清理或断崖判定。
-                if _snapshot_is_stale(acc_write_key, entry.parent_path, entry.epoch_before):
-                    entry.scan_incomplete = True
+                if is_write_snapshot_stale(acc_write_key, entry.parent_path, entry.epoch_before):
                     local_stale.append(entry)
                     continue
                 if not valid_normalization(entry.raw_items, normalized_items, has_valid_listing_item_keys):
@@ -204,7 +196,9 @@ def persist_dir_batch_in_single_tx(
             db.commit()
             if aba_stale_out is not None:
                 aba_stale_out.extend(local_stale)
-            # A lock retry must re-evaluate the original batch, including frozen entries.
+            # A lock retry must re-evaluate the original batch, including stale/frozen entries.
+            for entry in local_stale:
+                entry.scan_incomplete = True
             for entry, _ in local_frozen:
                 entry.scan_incomplete = True
             if cliff_frozen_out is not None and local_frozen:
@@ -277,7 +271,7 @@ def fetch_dir_once(
             raw_items = extract_items_fn("ls_dir", listing)
         if len(raw_items) != len(listing["data"]["list"]):
             raise ProtocolDriftError("ls_dir dropped items", drive_type=drive_type, reason="truncated_listing")
-        if _snapshot_is_stale(acc_write_key, parent_path, epoch_before):
+        if is_write_snapshot_stale(acc_write_key, parent_path, epoch_before):
             return DirFetchOutcome(
                 parent_fid=parent_fid,
                 spec=spec,

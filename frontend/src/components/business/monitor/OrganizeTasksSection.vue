@@ -525,18 +525,18 @@ const ACTION_TYPE_OPTIONS: { value: 'move' | 'rename'; label: string }[] = [
 ]
 
 const VARIETY_EPISODE_MODE_OPTIONS: { value: '' | VarietyEpisodeMode; label: string }[] = [
-  { value: '', label: '继承全局策略' },
-  { value: 'tmdb_season', label: 'TMDB 全季与特别篇精准对齐 (tmdb_season · 推荐大综艺)' },
-  { value: 'slot', label: 'Emby 槽位编号 (slot · 推荐综艺)' },
-  { value: 'per_file', label: '每文件顺延 (per_file)' },
-  { value: 'per_period', label: '每期同号 (per_period)' },
+  { value: '', label: '沿用全站默认' },
+  { value: 'tmdb_season', label: 'TMDB 全季与特别篇精准对齐（推荐大综艺）' },
+  { value: 'slot', label: '固定槽位编号（推荐综艺，按期号自动排开）' },
+  { value: 'per_file', label: '每个文件顺延编号（E01、E02、E03…）' },
+  { value: 'per_period', label: '同一期共用同一集号（多版本折叠）' },
 ]
 
 const VARIETY_EXTRA_POLICY_OPTIONS: { value: '' | VarietyExtraPolicy; label: string }[] = [
-  { value: '', label: '继承全局策略' },
-  { value: 'same_season', label: '同季保留（按集号/槽位留在当季）' },
-  { value: 'season00', label: '独立归入 Season 00（特别篇 S00E...）' },
-  { value: 'exclude', label: '排除跳过（加更/花絮不入库）' },
+  { value: '', label: '沿用全站默认' },
+  { value: 'same_season', label: '同季保留（按集号或槽位留在当季）' },
+  { value: 'season00', label: '独立归入特别篇目录（Season 00）' },
+  { value: 'exclude', label: '跳过不整理（加更、花絮不入库）' },
 ]
 
 function parseExtraKeywords(raw: string): string[] {
@@ -560,39 +560,46 @@ const VARIETY_MODE_DETAIL_MAP: Record<
 > = {
   tmdb_season: {
     badge: '精准对齐',
-    title: 'TMDB 全季与特别篇精准对齐（tmdb_season · 按播出日期+标题+上下部）',
+    title: 'TMDB 全季与特别篇精准对齐（按播出日期 + 标题 + 上下部）',
     summary:
-      '自动拉取 TMDB 全季分集（含 Season 0 特别篇），按播出日期、期号、上下部与标题综合打分，精准归入 Season 00（纯享/加更/先导）与正片季绝对集号，不再把衍生版与正片混编错号；低置信度自动转「待确认」人工核对。普通电视剧完全不受影响。',
+      '自动拉取 TMDB 全季分集（含 Season 0 特别篇），按播出日期、期号、上下部与标题综合打分，精准归入特别篇（Season 00，如纯享/加更/先导）与正片季绝对集号，不再把衍生版与正片混编错号；把握不足时自动转「待确认」方便人工核对。普通电视剧完全不受影响。',
     example: '2026-10-10 第1期上 → Season 04/S04E01 · 2026-10-10 第1期上纯享 → Season 00/S00E134',
     tip: '适合《现在就出发》等在 TMDB 上维护了完整 Season 0 特别篇与正片分集表的国产综艺。',
   },
   slot: {
     badge: '推荐综艺',
-    title: 'Emby 槽位编号（slot · 期号 × 100 + 档位）',
+    title: '固定槽位编号（期号 × 100 + 档位）',
     summary:
-      '同一期的上/中/下、沉浸版、抢先/抢鲜版、加更版、纯享/花絮各自落入固定 4 位槽位集号，乱序入库或事后补发绝不错位；写 NFO 与 STRM 刮削时自动用「真实期号」拉取 TMDB 简介与剧照并写入 <lockdata>true</lockdata> 防止 Emby 覆盖。普通电视剧完全不受影响。',
+      '同一期的上/中/下、沉浸版、抢先/抢鲜版、加更版、纯享/花絮各自落入固定 4 位集号，乱序入库或事后补发也不会错位；生成简介文件时会自动用真实期号拉取 TMDB 简介与剧照并锁定简介，防止被媒体库覆盖。普通电视剧完全不受影响。',
     example: '第3期上 → S01E0301 · 第3期中 → S01E0305 · 第3期下 → S01E0310 · 抢鲜版 → S01E0330 · 加更版 → S01E0340 · 先导片 → S01E0001',
-    tip: '建议同时保持「文件名输出第N期」开启，便于 Emby 刮削与存量重编精准提取真实期号。',
+    tip: '建议同时保持「文件名输出第N期」开启，便于媒体库刮削与存量重编准确识别真实期号。',
   },
   per_file: {
     badge: '独立集号',
-    title: '每文件顺延（per_file · S01E01, E02, E03…）',
+    title: '每个文件顺延编号（S01E01、E02、E03…）',
     summary:
-      '同季每个视频文件（含上/下、加更、花絮）按入库顺序各占一个连续集号，保证 Emby 独立展示不折叠；但若先入第 3 期后补第 2 期或事后补发加更，后续集号会顺延错位并与 TMDB 集数对不上（超过季总集数将无 TMDB 简介）。',
+      '同季每个视频文件（含上/下、加更、花絮）按入库顺序各占一个连续集号，保证媒体库里独立展示不折叠；但若先入第 3 期后补第 2 期或事后补发加更，后续集号会顺延错位并与 TMDB 集数对不上（超过季总集数时将没有简介）。',
     example: '第1期上 → S01E01 · 第1期下 → S01E02 · 第1期加更 → S01E03 · 第2期上 → S01E04',
-    tip: '适合习惯老版连续集号且基本按播出顺序单次入库的存量习惯；新追更综艺更推荐 slot。',
+    tip: '适合习惯老版连续集号且基本按播出顺序单次入库的用户；新追更综艺更推荐「固定槽位编号」。',
   },
   per_period: {
     badge: '默认兼容',
-    title: '每期同号（per_period · 同一个期号共用集号）',
+    title: '同一期共用同一集号（多版本折叠）',
     summary:
-      '同一期的上/下、沉浸版、加更版等共用同一个期号（如都编成 S01E03），能直接对应 TMDB 第 3 集；但 Emby 默认会把相同 S01E03 的多个文件折叠成「多版本下拉框」而非列表里的独立卡片，若不含区分词还可能同名冲突。',
+      '同一期的上/下、沉浸版、加更版等共用同一个期号（如都编成 S01E03），能直接对应 TMDB 第 3 集；但 Emby 默认会把相同集号的多个文件折叠成「多版本下拉框」而非列表里的独立卡片，若不含区分词还可能同名冲突。',
     example: '第3期上 / 第3期下 / 第3期加更版 → 全部编为 S01E03（在 Emby 内折叠为一个条目）',
-    tip: '适合仅保留每期单文件正片，或明确希望 Emby 将多版本合并为单一集卡片的场景。',
+    tip: '适合仅保留每期单文件正片，或明确希望媒体库将多版本合并为单一集卡片的场景。',
   },
 }
 
 const globalEpisodeMode = ref<VarietyEpisodeMode>('per_period')
+
+const VARIETY_MODE_SHORT_LABEL: Record<VarietyEpisodeMode, string> = {
+  tmdb_season: '精准对齐',
+  slot: '固定槽位',
+  per_file: '顺延编号',
+  per_period: '每期同号',
+}
 
 const selectedTaskVarietyModeDetail = computed(() => {
   const chosen = taskDialog.form.variety_episode_mode
@@ -601,9 +608,122 @@ const selectedTaskVarietyModeDetail = computed(() => {
   return {
     isInherit: !chosen,
     effective,
+    effectiveLabel: VARIETY_MODE_SHORT_LABEL[effective] || effective,
     ...base,
   }
 })
+
+// 任务级片名纠正：可视化行编辑 <-> 兼容后端的 words_replace 字符串
+type TaskIdentifyRuleType = 'replace' | 'ignore' | 'regex_replace'
+interface TaskIdentifyRuleRow {
+  rule_type: TaskIdentifyRuleType
+  pattern: string
+  replacement: string
+}
+
+const taskWordRows = ref<TaskIdentifyRuleRow[]>([])
+const taskWordsRawMode = ref(false)
+const taskWordsRawNotice = ref('')
+
+function parseTaskWordsReplaceForEditor(raw: string): {
+  rows: TaskIdentifyRuleRow[]
+  rawMode: boolean
+  notice: string
+} {
+  const text = String(raw || '').trim()
+  if (!text) return { rows: [], rawMode: false, notice: '' }
+  if (text.startsWith('[') || text.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(text)
+      const list = Array.isArray(parsed) ? parsed : [parsed]
+      const rows: TaskIdentifyRuleRow[] = []
+      let unsupported = false
+      for (const item of list) {
+        if (!item || typeof item !== 'object') {
+          unsupported = true
+          break
+        }
+        const rawType = String((item as Record<string, unknown>).rule_type || 'replace').trim().toLowerCase()
+        if (rawType !== 'replace' && rawType !== 'ignore' && rawType !== 'regex_replace') {
+          unsupported = true
+          break
+        }
+        const pattern = String((item as Record<string, unknown>).pattern ?? '')
+        const replacement = rawType === 'ignore'
+          ? ''
+          : String((item as Record<string, unknown>).replacement ?? (item as Record<string, unknown>).replace ?? '')
+        rows.push({
+          rule_type: rawType,
+          pattern,
+          replacement,
+        })
+      }
+      if (!unsupported) return { rows, rawMode: false, notice: '' }
+    } catch {
+      // fall through to raw mode to preserve user's existing text without silent data loss
+    }
+  }
+  return {
+    rows: [],
+    rawMode: true,
+    notice: '检测到已有旧格式或自定义文本规则，已自动展开「直接编辑规则原文」以完整保留原配置。',
+  }
+}
+
+function serializeTaskWordRows(rows: TaskIdentifyRuleRow[]): string {
+  const cleaned = rows
+    .filter((row) => row.pattern.trim().length > 0)
+    .map((row) =>
+      row.rule_type === 'ignore'
+        ? { rule_type: 'ignore', pattern: row.pattern }
+        : { rule_type: row.rule_type, pattern: row.pattern, replacement: row.replacement },
+    )
+  return cleaned.length ? JSON.stringify(cleaned) : ''
+}
+
+function syncTaskWordsFromRows() {
+  taskDialog.form.words_replace = serializeTaskWordRows(taskWordRows.value)
+}
+
+function addTaskWordRow() {
+  taskWordRows.value.push({ rule_type: 'replace', pattern: '', replacement: '' })
+  syncTaskWordsFromRows()
+}
+
+function removeTaskWordRow(index: number) {
+  taskWordRows.value.splice(index, 1)
+  syncTaskWordsFromRows()
+}
+
+function updateTaskWordRowType(index: number, nextType: TaskIdentifyRuleType) {
+  const row = taskWordRows.value[index]
+  if (!row) return
+  row.rule_type = nextType
+  if (nextType === 'ignore') row.replacement = ''
+  syncTaskWordsFromRows()
+}
+
+function toggleTaskWordsRawMode() {
+  if (!taskWordsRawMode.value) {
+    taskWordsRawNotice.value = ''
+    taskWordsRawMode.value = true
+    return
+  }
+  const parsed = parseTaskWordsReplaceForEditor(taskDialog.form.words_replace)
+  if (parsed.rawMode) {
+    toast.info('当前规则原文包含旧格式或非标准内容，暂无法转为逐行表格，已为你保留原文。')
+    return
+  }
+  taskWordRows.value = parsed.rows
+  taskWordsRawMode.value = false
+  taskWordsRawNotice.value = ''
+}
+
+function taskWordPatternPlaceholder(ruleType: TaskIdentifyRuleType): string {
+  if (ruleType === 'ignore') return '要删掉的词，如：广告水印'
+  if (ruleType === 'regex_replace') return '匹配格式，如：\\[.+?\\]'
+  return '原文字，如：WEB-DL'
+}
 
 const selectClass =
   'h-10 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 text-sm text-[hsl(var(--foreground))] focus:outline-none focus:ring-2 focus:ring-[hsl(var(--ring))]'
@@ -1205,6 +1325,10 @@ function openTaskDialog(row?: OrganizeTaskItem & Partial<EpisodeOrder> & { work_
     : ''
   taskDialog.form.tmdb_season_skip_unmatched = Boolean(row?.tmdb_season_skip_unmatched)
   taskDialog.form.words_replace = row?.words_replace || ''
+  const parsedWords = parseTaskWordsReplaceForEditor(taskDialog.form.words_replace)
+  taskWordRows.value = parsedWords.rows
+  taskWordsRawMode.value = parsedWords.rawMode
+  taskWordsRawNotice.value = parsedWords.notice
   taskDialog.form.enabled = row ? Boolean(row.enabled) : true
   showOrganizeNamingOverride.value = hasOrganizeNamingOverride.value
   activeScenarioPreset.value = ''
@@ -2723,7 +2847,7 @@ defineExpose({
                 class="inline-flex items-center gap-1 rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 py-1 text-[11px] font-medium text-[hsl(var(--foreground))] hover:bg-[hsl(var(--muted)/0.5)] cursor-pointer"
                 @click="showOrganizeNamingOverride = !showOrganizeNamingOverride"
               >
-                <span>{{ showOrganizeNamingOverride ? '收起高级覆写' : '仅对本任务单独覆写（高级）' }}</span>
+                <span>{{ showOrganizeNamingOverride ? '收起单独设置' : '仅对本任务单独设置（可选）' }}</span>
               </button>
             </div>
           </div>
@@ -2744,7 +2868,7 @@ defineExpose({
                     {{ selectedTaskVarietyModeDetail.isInherit ? `当前继承全局：${selectedTaskVarietyModeDetail.title}` : selectedTaskVarietyModeDetail.title }}
                   </span>
                   <span class="rounded-full bg-[hsl(var(--primary)/0.14)] px-2 py-0.5 text-[10px] font-medium text-[hsl(var(--primary))]">
-                    {{ selectedTaskVarietyModeDetail.isInherit ? `跟随全局 (${selectedTaskVarietyModeDetail.effective})` : selectedTaskVarietyModeDetail.badge }}
+                    {{ selectedTaskVarietyModeDetail.isInherit ? `跟随全站（${selectedTaskVarietyModeDetail.effectiveLabel}）` : selectedTaskVarietyModeDetail.badge }}
                   </span>
                 </div>
                 <p class="leading-relaxed text-[hsl(var(--muted-foreground))]">
@@ -2791,7 +2915,7 @@ defineExpose({
                           v-if="!taskDialog.form.variety_episode_mode && globalEpisodeMode === 'tmdb_season'"
                           class="rounded-full bg-[hsl(var(--primary)/0.14)] px-1.5 py-0.5 text-[10px] font-normal text-[hsl(var(--primary))]"
                         >
-                          继承全局 tmdb_season
+                          沿用全站「精准对齐」策略
                         </span>
                       </div>
                       <p class="mt-0.5 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
@@ -2807,7 +2931,7 @@ defineExpose({
             <div class="border-t border-[hsl(var(--border))] pt-3">
               <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <p class="text-xs font-semibold text-[hsl(var(--muted-foreground))]">
-                  单任务模板覆写（留空 = 继承全站默认）
+                  本任务命名格式（留空 = 沿用全站默认）
                 </p>
                 <div class="flex flex-wrap items-center gap-1.5">
                   <Button type="button" variant="outline" size="sm" class="h-7 text-[11px]" @click="resetNamingTemplatesToRecommended">
@@ -2815,7 +2939,7 @@ defineExpose({
                     恢复推荐默认
                   </Button>
                   <Button type="button" variant="outline" size="sm" class="h-7 text-[11px]" @click="applyMpAutoFormatTemplates">
-                    ✨ 套用 MP 多版本格式
+                    ✨ 套用多版本兼容格式
                   </Button>
                   <select
                     v-if="customNamingTemplates.length"
@@ -2854,7 +2978,7 @@ defineExpose({
                 </label>
               </div>
               <p v-if="appendFolderTmdbId" class="mt-1.5 text-[11px] text-[hsl(var(--muted-foreground))]">
-                全站已开启自动追加 [tmdbid=ID]
+                全站已开启文件夹自动附带影片编号
               </p>
               <div class="mt-4 grid gap-4 sm:grid-cols-2">
                 <div class="space-y-1.5">
@@ -2867,7 +2991,7 @@ defineExpose({
                     v-if="taskDialog.form.movie_rename_template.trim().startsWith('$')"
                     class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]"
                   >
-                    当前沿用历史 <code class="rounded bg-[hsl(var(--muted))] px-1 font-mono">{{ taskDialog.form.movie_rename_template.trim() }}</code> 规则（运行期仍兼容）；如需切换至全站统一输出模板，可点击上方「恢复推荐默认」。
+                    当前沿用历史 <code class="rounded bg-[hsl(var(--muted))] px-1 font-mono">{{ taskDialog.form.movie_rename_template.trim() }}</code> 旧格式（仍可正常使用）；如需切换至全站统一格式，可点击上方「恢复推荐默认」。
                   </p>
                 </div>
                 <div class="space-y-1.5">
@@ -2880,7 +3004,7 @@ defineExpose({
                     v-if="taskDialog.form.tv_rename_template.trim().startsWith('$')"
                     class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]"
                   >
-                    当前沿用历史 <code class="rounded bg-[hsl(var(--muted))] px-1 font-mono">{{ taskDialog.form.tv_rename_template.trim() }}</code> 规则（运行期仍兼容）；如需切换至全站统一输出模板，可点击上方「恢复推荐默认」。
+                    当前沿用历史 <code class="rounded bg-[hsl(var(--muted))] px-1 font-mono">{{ taskDialog.form.tv_rename_template.trim() }}</code> 旧格式（仍可正常使用）；如需切换至全站统一格式，可点击上方「恢复推荐默认」。
                   </p>
                 </div>
               </div>
@@ -2903,23 +3027,105 @@ defineExpose({
               </div>
             </div>
 
-            <label class="block">
-              <div class="flex items-center justify-between gap-2">
-                <span class="field-label !mb-0">任务级识别词覆盖（words_replace，JSON 数组，留空 = 继承全局）</span>
-                <router-link
-                  to="/settings?section=magic_regex&sub=identify_words"
-                  class="text-[11px] font-medium text-[hsl(var(--primary))] hover:underline"
-                >
-                  管理全站片名纠正 →
-                </router-link>
+            <div class="space-y-2 border-t border-[hsl(var(--border))] pt-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="field-label !mb-0">本任务专属片名纠正（留空 = 沿用全站设置）</span>
+                <div class="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    class="text-[11px] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] hover:underline cursor-pointer"
+                    @click="toggleTaskWordsRawMode"
+                  >
+                    {{ taskWordsRawMode ? '切回逐行编辑' : '高级：直接编辑规则原文' }}
+                  </button>
+                  <router-link
+                    to="/settings?section=magic_regex&sub=identify_words"
+                    class="text-[11px] font-medium text-[hsl(var(--primary))] hover:underline"
+                  >
+                    管理全站片名纠正 →
+                  </router-link>
+                </div>
               </div>
-              <textarea
-                v-model="taskDialog.form.words_replace"
-                rows="3"
-                class="field-input mt-1.5 h-auto py-2 font-mono text-xs"
-                placeholder='例如：[{"rule_type":"replace","source":"WEB-DL","target":""}]'
-              />
-            </label>
+              <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                识别片名前，先按这里的规则替换或删掉多余文字（例如去掉文件名里的压制组水印、清晰度后缀，或把易混淆别名改成标准片名）。
+              </p>
+
+              <div v-if="!taskWordsRawMode" class="space-y-2">
+                <div
+                  v-for="(wordRow, idx) in taskWordRows"
+                  :key="idx"
+                  class="grid gap-2 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.22)] p-2 sm:grid-cols-[120px_1fr_1fr_auto] sm:items-center"
+                >
+                  <select
+                    :value="wordRow.rule_type"
+                    class="h-8 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))] focus:outline-none focus:ring-2 focus:ring-[hsl(var(--ring))]"
+                    @change="updateTaskWordRowType(idx, ($event.target as HTMLSelectElement).value as TaskIdentifyRuleType)"
+                  >
+                    <option value="replace">替换文字</option>
+                    <option value="ignore">删掉词语</option>
+                    <option value="regex_replace">按格式替换</option>
+                  </select>
+                  <Input
+                    v-model="wordRow.pattern"
+                    class="h-8 text-xs"
+                    :placeholder="taskWordPatternPlaceholder(wordRow.rule_type)"
+                    @update:model-value="syncTaskWordsFromRows"
+                  />
+                  <Input
+                    v-if="wordRow.rule_type !== 'ignore'"
+                    v-model="wordRow.replacement"
+                    class="h-8 text-xs"
+                    placeholder="改成（留空表示直接删掉）"
+                    @update:model-value="syncTaskWordsFromRows"
+                  />
+                  <span
+                    v-else
+                    class="px-2 text-[11px] text-[hsl(var(--muted-foreground))]"
+                  >
+                    匹配到即自动删除
+                  </span>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    class="h-8 w-8 p-0 text-[hsl(var(--muted-foreground))] hover:text-rose-600"
+                    title="删除这条规则"
+                    aria-label="删除这条规则"
+                    @click="removeTaskWordRow(idx)"
+                  >
+                    <Trash2 class="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2">
+                  <Button type="button" variant="outline" size="sm" class="h-7 text-[11px]" @click="addTaskWordRow">
+                    <Plus class="mr-1 h-3 w-3" />
+                    添加一条纠正规则
+                  </Button>
+                  <span v-if="!taskWordRows.length" class="text-[11px] text-[hsl(var(--muted-foreground))]">
+                    当前未单独设置，默认沿用全站片名纠正词表。
+                  </span>
+                </div>
+              </div>
+
+              <div v-else class="space-y-1.5">
+                <p
+                  v-if="taskWordsRawNotice"
+                  class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200"
+                >
+                  {{ taskWordsRawNotice }}
+                </p>
+                <textarea
+                  v-model="taskDialog.form.words_replace"
+                  rows="3"
+                  class="field-input h-auto py-2 font-mono text-xs"
+                  placeholder='每行一条「原文字 => 替换文字」，或高级规则列表：[{"rule_type":"replace","pattern":"WEB-DL","replacement":""}]'
+                />
+                <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+                  示例：输入 <code class="rounded bg-[hsl(var(--muted))] px-1 font-mono">WEB-DL =&gt; </code> 可删掉该标签；留空则沿用全站片名纠正。
+                </p>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -2952,7 +3158,7 @@ defineExpose({
         >
           <TriangleAlert class="mt-0.5 h-4 w-4 shrink-0" />
           <span>
-            高风险提醒：该任务从未运行过，且冲突策略为「覆盖（replace）」。如不确定目标路径是否符合预期，强烈建议先点击下方「改为先试运行」预览计划。
+            高风险提醒：该任务从未运行过，且冲突策略为「覆盖（直接替换旧版）」。如不确定目标路径是否符合预期，强烈建议先点击下方「改为先试运行」预览计划。
           </span>
         </div>
       </div>

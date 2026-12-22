@@ -13,6 +13,22 @@ from app.services.resource_share_identity import normalize_share_identity
 PREVIEW_SCHEMA_VERSION = "b7.1"
 RECOGNITION_VERSION = "primary-slots.1"
 
+ZERO_VIDEO_MESSAGE = "该分享链接内未检测到任何视频文件，已拦截避免创建空追剧任务"
+ZERO_VIDEO_EXEC_MESSAGE = "该分享链接内未检测到任何视频文件"
+
+
+def is_confirmed_zero_video_preview(preview: Any) -> bool:
+    """Strictly distinguish a completed 0-video share scan from transient/incomplete/auth errors."""
+    if preview is None:
+        return False
+    return bool(
+        getattr(preview, "ok", False)
+        and getattr(preview, "preview_complete", False)
+        and getattr(preview, "preview_state", None) == "content_defect"
+        and getattr(preview, "failure_kind", None) == "no_main_video"
+        and (getattr(preview, "video_count", None) or 0) == 0
+    )
+
 
 def is_preview_usable_for_binding(preview: Any) -> bool:
     """Eligibility only. Consumers must still verify identity, role and write permissions."""
@@ -71,8 +87,17 @@ def preview_from_probe(url: str, drive_type: str, probe: tuple) -> SharePreviewB
     if not complete and not reasons:
         reasons.append("incomplete")
     fields.update(scan_outcome(int(fields.get("video_count") or 0), reasons, set(fields.get("episode_pairs", ()))))
+    message = fields.pop("message", None)
+    if (
+        fields.get("preview_complete") is True
+        and fields.get("preview_state") == "content_defect"
+        and fields.get("failure_kind") == "no_main_video"
+        and int(fields.get("video_count") or 0) == 0
+        and not str(message or "").strip()
+    ):
+        message = ZERO_VIDEO_MESSAGE
     return SharePreviewBatchItemOut(
-        shareurl=url, drive_type=drive_type, ok=True, suggested_account_name=account,
+        shareurl=url, drive_type=drive_type, ok=True, message=message, suggested_account_name=account,
         pdir_fid=parent, resolved_pdir_fid=parent, latest_video=latest, **fields,
     )
 

@@ -15,7 +15,7 @@ from app.services.drama_cross_drive import backup_urls, valid_saved_fid
 from app.services.drama_cross_progress import covered_pairs, reconcile_trial, trial_dispatched
 from app.services.drama_run_policy import pending_trial
 from app.services.drama_share_expiry import classify_share_failure, is_invalid_share
-from app.services.ingest_account_guard import verify_ingest_account
+from app.services.ingest_account_guard import IngestAccountError, verify_ingest_account
 from app.services.media_parser import is_video_filename
 from app.services.task_savepath_snapshot import is_whole_episode
 
@@ -245,10 +245,15 @@ def _switch(executor, lease, manager, task, data, log):
 
             try:
                 tree, adapter, trial = _attempt(executor, lease, manager, task, data, url, dest, log, operation, persist)
+                executor._read_with_session(lambda db: verify_ingest_account(
+                    db, adapter, dest.name, dest.drive, trial["_account_generation"]
+                ))
                 proof = _landing_proof(executor, task, snapshot, url, dest, tree, operation,
                                        reconcile_trial(adapter, dest, operation))
             except SwitchConflict:
                 raise
+            except IngestAccountError as exc:
+                raise SwitchConflict(f"备用账号状态已变化：{exc}") from exc
             except Exception as exc:
                 if not operation.get("batches"):
                     raise
@@ -310,7 +315,14 @@ def transfer_with_backups(executor, *, banned, **kwargs):
             raise RuntimeError("原账号不可用")
         return executor._run_transfer_with_account_failover(**kwargs)
     except Exception as exc:
-        if not can_try(task, data, kwargs["persist_execution"]) or (isinstance(exc, SkipTask) and not banned):
+        from app.services.share_preview_outcome import ZERO_VIDEO_EXEC_MESSAGE
+        zero_video_banned = bool(
+            isinstance(exc, SkipTask)
+            and task.shareurl_ban
+            and log.stage == "fetch_share_items"
+            and str(exc) == ZERO_VIDEO_EXEC_MESSAGE
+        )
+        if not can_try(task, data, kwargs["persist_execution"]) or (isinstance(exc, SkipTask) and not banned and not zero_video_banned):
             raise
         eligible_stages = SHARE_LINK_STAGES | {"shareurl_ban", "validate_account"}
         if log.stage not in eligible_stages and not account_selector.is_account_level_error(exc):

@@ -65,6 +65,7 @@ from app.services.share_preview_outcome import (
     PreviewKey,
     digest,
     failed_preview,
+    is_confirmed_zero_video_preview,
     is_preview_usable_for_binding,
     preview_cache_key as _preview_cache_key,
     preview_from_probe,
@@ -77,6 +78,7 @@ _share_preview_batch_cache = TTLCache(
     ttl=max(1, int(getattr(settings, "tasks_share_preview_batch_cache_ttl_seconds", 300) or 300)),
 )
 _share_preview_batch_cache_lock = threading.Lock()
+_share_preview_batch_cache_seq = 0
 
 
 def _is_stale_cached_preview_item(item: SharePreviewBatchItemOut) -> bool:
@@ -95,6 +97,44 @@ def cache_clear() -> None:
         _share_preview_batch_cache.clear()
 
 
+def is_shareurl_confirmed_zero_video_in_cache(
+    shareurl: str,
+    *,
+    account_name: str | None = None,
+) -> bool:
+    """Zero-I/O check: True only if a non-expired completed preview scan confirmed 0 video files."""
+    url = str(shareurl or "").strip()
+    if not url:
+        return False
+    requested = str(account_name or "").strip() or None
+    from app.services.resource_share_identity import normalize_share_identity
+
+    target_ident = normalize_share_identity(url)
+    now = time.time()
+    with _share_preview_batch_cache_lock:
+        entries = list(_share_preview_batch_cache.items())
+    matches: list[tuple[tuple[float, int], Any]] = []
+    for key, entry in entries:
+        if not isinstance(entry, tuple) or len(entry) not in (2, 3):
+            continue
+        hit, expires = entry[0], entry[1]
+        raw_ts = entry[2] if len(entry) == 3 else (0.0, -1)
+        ts_key = raw_ts if isinstance(raw_ts, tuple) else (float(raw_ts or 0.0), 0)
+        if expires is not None and now >= expires:
+            continue
+        hit_url = str(getattr(hit, "shareurl", "") or "").strip()
+        if hit_url != url:
+            if target_ident is None or normalize_share_identity(hit_url) != target_ident:
+                continue
+        if requested is not None and getattr(key, "requested_account_scope", None) not in (None, requested):
+            continue
+        matches.append((ts_key, hit))
+    if not matches:
+        return False
+    matches.sort(key=lambda pair: pair[0], reverse=True)
+    return is_confirmed_zero_video_preview(matches[0][1])
+
+
 def _share_preview_batch_cache_get(
     *, shareurl: str, account_name: str | None = None, key: PreviewKey | None = None,
 ) -> SharePreviewBatchItemOut | None:
@@ -103,10 +143,10 @@ def _share_preview_batch_cache_get(
         entry = _share_preview_batch_cache.get(key)
         if entry is None:
             return None
-        if not isinstance(entry, tuple):
+        if not isinstance(entry, tuple) or len(entry) not in (2, 3):
             _share_preview_batch_cache.pop(key, None)
             return None
-        hit, expires = entry
+        hit, expires = entry[0], entry[1]
         if (expires is not None and time.time() >= expires) or _is_stale_cached_preview_item(hit):
             _share_preview_batch_cache.pop(key, None)
             return None
@@ -123,17 +163,20 @@ def _share_preview_batch_cache_set(
         return
     key = key or _preview_cache_key(shareurl, account_name)
     snapshot = item.model_copy(deep=True)
+    global _share_preview_batch_cache_seq
     with _share_preview_batch_cache_lock:
+        _share_preview_batch_cache_seq += 1
+        now = time.time()
+        ts = (now, _share_preview_batch_cache_seq)
         expires = None
         if not snapshot.ok:
-            now = time.time()
             expires = now + _share_preview_batch_cache.ttl
             if neg_expires_ts is not None:
                 expires = min(expires, neg_expires_ts)
             prior = _share_preview_batch_cache.get(key)
             if prior and prior[1] is not None and prior[1] > now:
                 expires = min(expires, prior[1])
-        _share_preview_batch_cache[key] = snapshot, expires
+        _share_preview_batch_cache[key] = (snapshot, expires, ts)
 
 
 class _SharePreviewTransientError(RuntimeError):

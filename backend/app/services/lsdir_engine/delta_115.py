@@ -42,8 +42,20 @@ from app.services.drive_account_lsdir_cache import (
     delete_drive_account_lsdir_cache_subtree_by_path,
     upsert_drive_account_lsdir_items,
 )
-from app.services.dl302_strm_parts.incremental_ops import IncrementalStrmOp, apply_incremental_strm_ops
 from .cache_versions import generation, match_paths, path_fields, real_path
+
+
+def _new_strm_op(**kwargs: Any) -> Any:
+    """Lazy import avoids incremental_ops -> lsdir_engine.cache_versions init cycle."""
+    from app.services.dl302_strm_parts.incremental_ops import IncrementalStrmOp
+
+    return IncrementalStrmOp(**kwargs)
+
+
+def _apply_strm_ops(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    from app.services.dl302_strm_parts.incremental_ops import apply_incremental_strm_ops
+
+    return apply_incremental_strm_ops(*args, **kwargs)
 
 logger = logging.getLogger(__name__)
 
@@ -757,7 +769,7 @@ def _apply_semantic_life_events(
     affected_paths: set[str] = set()
     monitor_wakeup_paths: set[str] = set()
     unresolved_parent_paths: set[str] = set()
-    strm_ops: list[IncrementalStrmOp] = []
+    strm_ops: list[Any] = []
     event_logs: list[dict[str, Any]] = []
     counts = {
         "mutation": 0,
@@ -806,7 +818,7 @@ def _apply_semantic_life_events(
                 counts["direct_ops"] += 1
                 affected_paths.add(old_parent)
                 # M-22: 删除事件不唤醒监控整理（只更新缓存与可选 STRM）
-                strm_ops.append(IncrementalStrmOp(op="delete", full_path=old_path, is_dir=bool(existing.is_dir), fid=fid))
+                strm_ops.append(_new_strm_op(op="delete", full_path=old_path, is_dir=bool(existing.is_dir), fid=fid))
                 target_path_display = old_path
                 action_note = "deleted"
             else:
@@ -876,7 +888,7 @@ def _apply_semantic_life_events(
                     affected_paths.add(new_path if bool(existing.is_dir) else parent_path)
                     monitor_wakeup_paths.add(new_path if bool(existing.is_dir) else parent_path)
                     strm_ops.append(
-                        IncrementalStrmOp(
+                        _new_strm_op(
                             op="move",
                             full_path=new_path,
                             old_path=old_path,
@@ -955,7 +967,7 @@ def _apply_semantic_life_events(
                 affected_paths.add(new_parent_path)
                 monitor_wakeup_paths.add(new_parent_path)
                 strm_ops.append(
-                    IncrementalStrmOp(
+                    _new_strm_op(
                         op="move",
                         full_path=new_path,
                         old_path=old_path,
@@ -981,7 +993,7 @@ def _apply_semantic_life_events(
                 counts["direct_ops"] += 1
                 affected_paths.add(old_parent)
                 # M-22: 移出同步范围不唤醒监控整理
-                strm_ops.append(IncrementalStrmOp(op="delete", full_path=old_path, is_dir=bool(existing.is_dir), fid=fid))
+                strm_ops.append(_new_strm_op(op="delete", full_path=old_path, is_dir=bool(existing.is_dir), fid=fid))
                 target_path_display = old_path
                 action_note = "moved_out_removed"
             elif existing is not None and dst_status == "unresolved":
@@ -1012,7 +1024,7 @@ def _apply_semantic_life_events(
                     affected_paths.add(new_parent_path)
                     monitor_wakeup_paths.add(new_parent_path)
                     strm_ops.append(
-                        IncrementalStrmOp(
+                        _new_strm_op(
                             op="upsert",
                             full_path=new_path,
                             is_dir=False,
@@ -1083,7 +1095,7 @@ def _apply_semantic_life_events(
                     affected_paths.add(parent_path)
                     monitor_wakeup_paths.add(parent_path)
                     strm_ops.append(
-                        IncrementalStrmOp(
+                        _new_strm_op(
                             op="upsert",
                             full_path=new_path,
                             is_dir=False,
@@ -1488,7 +1500,7 @@ def _apply_life_events_and_finalize(
     affected_paths: set[str] = applied["affected_paths"]
     monitor_wakeup_paths: set[str] = set(applied.get("monitor_wakeup_paths") or ())
     unresolved_parent_paths: set[str] = set(applied.get("unresolved_parent_paths") or ())
-    strm_ops: list[IncrementalStrmOp] = list(applied.get("strm_ops") or [])
+    strm_ops: list[Any] = list(applied.get("strm_ops") or [])
     new_event_logs: list[dict[str, Any]] = applied["event_logs"]
 
     if counts["direct_ops"] > 0:
@@ -1504,7 +1516,7 @@ def _apply_life_events_and_finalize(
     affected_paths.update(refreshed_paths)
     monitor_wakeup_paths.update(refreshed_paths)
     for rpath in refreshed_paths:
-        strm_ops.append(IncrementalStrmOp(op="upsert", full_path=rpath, is_dir=True))
+        strm_ops.append(_new_strm_op(op="upsert", full_path=rpath, is_dir=True))
 
     max_event_ts = int(ev_res.get("max_time") or begin_time)
     max_event_id = max(from_id, int(ev_res.get("max_id") or 0))
@@ -1543,7 +1555,7 @@ def _apply_life_events_and_finalize(
             raw_del = acc_cfg.get("life_delete_sync_strm")
             allow_del = False if raw_del is None or str(raw_del).strip() == "" else _parse_bool_flag(raw_del)
         try:
-            inc_res = apply_incremental_strm_ops(
+            inc_res = _apply_strm_ops(
                 db,
                 account=account,
                 ops=strm_ops,

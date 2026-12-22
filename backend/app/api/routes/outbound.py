@@ -78,11 +78,20 @@ def put_outbound_proxy(
         detail={"enabled": saved.get("enabled"), "scope": saved.get("scope"), "no_proxy_count": len(saved.get("no_proxy") or [])},
     )
     db.commit()
-    from app.services.resource_search import clear_suggestions_cache, reset_search_circuit_breakers
+    from app.services.resource_search import (
+        _SELF_HOSTED_PROVIDER_KEYS,
+        clear_suggestions_cache,
+        outbound_probe_coordinator,
+        provider_keys,
+    )
 
     clear_suggestions_cache()
     if saved.get("enabled") and saved.get("url"):
-        reset_search_circuit_breakers()
+        # 切换出站代理时重置非限流类熔断，但保留 HTTP 429 频率限制冷却，避免通过保存代理配置绕过退避
+        for _key in (*provider_keys(), *_SELF_HOSTED_PROVIDER_KEYS):
+            _reason = str(outbound_probe_coordinator.get_source_status(_key).get("cooldown_reason") or "")
+            if "429" not in _reason and "频率限制" not in _reason:
+                outbound_probe_coordinator.reset_source(_key)
     try:
         from app.extensions.runtime.telegram_bot_manager import telegram_bot_manager
         from app.services.telegram_user_monitor import telegram_user_monitor_manager

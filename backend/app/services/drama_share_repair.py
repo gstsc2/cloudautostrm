@@ -93,6 +93,7 @@ def _try_activate_backup_link(
     debug: bool,
     transfer_dispatch_fn: Any = None,
     transfer_reconcile_fn: Any = None,
+    _meta: dict[str, Any] | None = None,
 ) -> tuple[dict | None, bool]:
     """优先启用任务自身的健康备用链接（零外部搜索成本）；返回 (repaired_item, db_changed)。"""
     from app.services.drama_share_autoupdate import (
@@ -209,6 +210,8 @@ def _try_activate_backup_link(
     backup_url = str(best.shareurl or "").strip()
     new_shareurl = _repair_url(best)
     if transfer_dispatch_fn is None:
+        if _meta is not None:
+            _meta["verified_same_drive_backup"] = True
         # A preview alone cannot switch the primary. Let the caller try other sources.
         return None, db_changed
     tr_res = repair_gates.reconcile_or_dispatch_transfer(
@@ -271,14 +274,20 @@ def repair_banned_drama_tasks(
     task_ids: set[int] | None = None,
     audit_actor: object = None,
     audit_source: str = audit.SOURCE_AUTO,
+    transfer_dispatch_fn: Any = None,
+    transfer_reconcile_fn: Any = None,
+    allow_backup_requeue: bool = True,
 ) -> dict:
     """修复封禁/失效的追剧任务分享链接。task_ids 非空时仅处理指定任务（单任务手动运行后触发）。"""
     from app.services.drama_share_autoupdate import resolve_drama_shareurl_update
 
     debug = _debug_enabled()
     stmt = select(Task).where(Task.enabled.is_(True), Task.task_type == "drama")
-    if task_ids:
-        stmt = stmt.where(Task.id.in_([int(x) for x in task_ids]))
+    if task_ids is not None:
+        clean_ids = [int(x) for x in task_ids if x is not None]
+        if not clean_ids:
+            return {"checked": 0, "repaired": 0, "items": [], "skipped": []}
+        stmt = stmt.where(Task.id.in_(clean_ids))
     rows = db.execute(stmt.order_by(Task.id.asc())).scalars().all()
     logger.info("[repair] start scanned=%s", len(rows))
     if debug:
@@ -332,7 +341,13 @@ def repair_banned_drama_tasks(
                 "[repair] process task_id=%s name=%s drive_type=%s",
                 task_id, taskname, drive_type,
             )
-            backup_item, backup_changed = _try_activate_backup_link(db, task, debug=debug)
+            backup_meta: dict[str, Any] = {}
+            backup_item, backup_changed = _try_activate_backup_link(
+                db, task, debug=debug,
+                transfer_dispatch_fn=transfer_dispatch_fn,
+                transfer_reconcile_fn=transfer_reconcile_fn,
+                _meta=backup_meta,
+            )
             if backup_changed:
                 db_changed = True
             if backup_item is not None:
@@ -343,20 +358,39 @@ def repair_banned_drama_tasks(
 
             urls = backup_urls(task)
             dead = list_invalid_shareurls(db, shareurls=urls) if urls else set()
-            if any(drive_targets(db, task, url) for url in urls if url not in dead):
+            if allow_backup_requeue and any(drive_targets(db, task, url) for url in urls if url not in dead):
                 # 跨盘需真实试存，交给统一执行器，预览不能标记修复成功。
                 transfer_after_commit(db, [task_id])
                 db_changed = True
                 continue
             result = resolve_drama_shareurl_update(
                 db, task, respect_toggle=False, repair_drive=drive_type, trigger="repair",
+                transfer_dispatch_fn=transfer_dispatch_fn,
+                transfer_reconcile_fn=transfer_reconcile_fn,
             )
             db_changed |= bool(result.get("db_changed"))
             if result.get("queued"):
-                transfer_after_commit(db, [task_id])
-                db_changed = True
+                if allow_backup_requeue:
+                    transfer_after_commit(db, [task_id])
+                    db_changed = True
                 continue
             if not result.get("updated"):
+                if allow_backup_requeue and backup_meta.get("verified_same_drive_backup"):
+                    # 同盘备链预览已通过但未在事务内完成真实试存，交给统一执行器落地确认后再自动切主链。
+                    transfer_after_commit(db, [task_id])
+                    db_changed = True
+                    skipped.append({
+                        "task_id": task_id, "taskname": taskname, "reason": "backup_transfer_queued",
+                        "outcome_state": repair_gates.OUTCOME_UNVERIFIED_OR_BUDGET,
+                        "has_unpreviewed_candidates": False,
+                    })
+                    operation_logs.write_operation_log(
+                        db, module="drama_share_repair", action="replace", status="skipped", trigger=audit_source,
+                        target_type="task", target_id=str(task_id), target_name=taskname,
+                        summary="原分享链接已失效，已安排使用同盘备用链接试存，确认保存成功后自动切换",
+                        detail={"reason": "backup_transfer_queued", "verified_same_drive_backup": True},
+                    )
+                    continue
                 outcome_state = result.get("outcome_state")
                 report = result.get("repair_report")
                 logger.info("[repair] skip task_id=%s reason=%s outcome=%s", task_id, result.get("reason"), outcome_state)

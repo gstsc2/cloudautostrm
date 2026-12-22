@@ -522,7 +522,12 @@ def check_task_share_links(db: Session, task: Task, *, shareurls: list[str] | No
     """
     from app.schemas.task_browse import SharePreviewBatchIn
     from app.services.share_preview_batch import preview_share_batch
-    from app.services.share_preview_outcome import is_preview_usable_for_binding, preview_link_status
+    from app.services.share_preview_outcome import (
+        ZERO_VIDEO_MESSAGE,
+        is_confirmed_zero_video_preview,
+        is_preview_usable_for_binding,
+        preview_link_status,
+    )
 
     links = load_share_links(task)
     stored_by_url = {x["url"]: x for x in links}
@@ -541,7 +546,11 @@ def check_task_share_links(db: Session, task: Task, *, shareurls: list[str] | No
     for url in urls:
         row = by_url.get(url)
         ok = is_preview_usable_for_binding(row)
-        message = (str(getattr(row, "message", "") or "").strip() or None) if row is not None else "验证无结果"
+        zero_video = is_confirmed_zero_video_preview(row)
+        if zero_video:
+            message = (str(getattr(row, "message", "") or "").strip() or ZERO_VIDEO_MESSAGE)
+        else:
+            message = (str(getattr(row, "message", "") or "").strip() or None) if row is not None else "验证无结果"
         status = preview_link_status(row)
         link = stored_by_url.get(url)
         if link is not None:

@@ -18,8 +18,9 @@ import time
 from typing import Any
 
 from sqlalchemy import delete, inspect, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.pool import StaticPool
 
 from app.core.errors import bad_request
@@ -1448,16 +1449,29 @@ def _flush_run_progress(
     stats["progress_done"] = done_i
     stats["progress_total"] = total_i
     stats["progress_file"] = file_short
-    run.stats_json = _json_dumps(stats)
-    run.log_text = scrub_sensitive_text("\n".join(log), max_len=200000)
-    if phase != "done":
-        if total_i > 0:
-            file_part = f" · {file_short[:50]}" if file_short else ""
-            run.message = f"{label} ({done_i}/{total_i}{file_part})"
-        else:
-            run.message = label
-    if commit:
-        db.commit()
+    stats_json = _json_dumps(stats)
+    log_text = scrub_sensitive_text("\n".join(log), max_len=200000)
+    msg = (f"{label} ({done_i}/{total_i}{' · ' + file_short[:50] if file_short else ''})" if total_i > 0 else label) if phase != "done" else None
+    if force or not commit:
+        run.stats_json, run.log_text = stats_json, log_text
+        if msg is not None:
+            run.message = msg
+        if commit:
+            db.commit()
+    else:
+        vals: dict[str, Any] = {"stats_json": stats_json, "log_text": log_text, **({"message": msg} if msg is not None else {})}
+        run_id = run.id
+        try:
+            with Session(bind=getattr(db.get_bind(), "engine", db.get_bind())) as pdb:
+                pdb.execute(update(MonitorOrganizeRun).where(MonitorOrganizeRun.id == run_id).values(**vals))
+                pdb.commit()
+        except SQLAlchemyError as exc:
+            if progress_state is not None:
+                progress_state["last_flush"], progress_state["last_done"] = now_mono, float(done_i)
+            logger.debug("监控整理节流进度提交跳过（下次重试）：%s", exc)
+            return False
+        for k, v in vals.items():
+            set_committed_value(run, k, v)
     if progress_state is not None:
         progress_state["last_flush"] = now_mono
         progress_state["last_done"] = float(done_i)
@@ -1561,16 +1575,8 @@ def _run_scan_and_plan_stage(
 ) -> tuple[list[MonitorOrganizePlanItem], bool]:
     """Stage 2：网盘扫描 → 纯规划器 `planner.scan_and_plan` → 批量落库与洗版/质量预检。"""
     _flush_run_progress(
-        db,
-        run,
-        stats,
-        log,
-        phase="scan",
-        label="正在扫描目录",
-        done=0,
-        total=0,
-        progress_state=progress_state,
-        force=True,
+        db, run, stats, log, phase="scan", label="正在扫描目录", done=0, total=0,
+        progress_state=progress_state, force=True,
     )
     outcome = scan_for_plan(db, ctx, trigger, dirty_rel_dirs)
     stats["scanned_files"] = outcome.scanned_files
@@ -1600,16 +1606,8 @@ def _run_scan_and_plan_stage(
 
     global_words = get_global_identify_words(db)
     _flush_run_progress(
-        db,
-        run,
-        stats,
-        log,
-        phase="identify",
-        label="正在识别并生成计划",
-        done=0,
-        total=len(todo),
-        progress_state=progress_state,
-        force=True,
+        db, run, stats, log, phase="identify", label="正在识别并生成计划", done=0, total=len(todo),
+        progress_state=progress_state, force=True,
     )
 
     use_parallel = len(todo) >= 4 and bool(ctx.task.use_tmdb) and _can_use_parallel_identify(db)

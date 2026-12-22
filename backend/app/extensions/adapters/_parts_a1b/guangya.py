@@ -85,7 +85,7 @@ def collect(adapter, parent, *, limit=0, access_token=None):
             return rows[:limit]
         if more is False or complete:
             return rows
-        if not cursor and more is None and total is None and len(batch) < size:
+        if (page == 0 or batch) and not cursor and more is None and total is None and len(batch) < size:
             return rows
         if not batch:
             incomplete()
